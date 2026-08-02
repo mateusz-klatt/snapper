@@ -62,38 +62,22 @@ def ensure_operator_in_claims(
 ) -> None:
     """Reject when the caller picks an operator outside their authenticated set.
 
-    ``IMPERSONATE_OPERATOR`` mirrors the wallet gate: a role permission
-    set that covers every operator does not need this check. Other callers
-    must select one of the operators listed on their JWT claims. A
-    ``None`` selection is admitted because the caller defers to
-    :attr:`TokenClaims.primary_operator_public_id`, which the tool
-    plugs in downstream; the claim set is the source of truth for
-    that fallback so no extra validation is required.
+    ``IMPERSONATE_OPERATOR`` mirrors the wallet gate: an effective permission
+    set that covers every operator does not need this membership check. Other
+    callers must select one of the operators listed on their JWT claims. A
+    ``None`` selection is admitted for globally unattributed or legacy call
+    paths; manual-order tools resolve a primary operator before calling this
+    helper.
 
-    Wiring pairs with :func:`validate_user_wallet_scope`, and the pair
-    proves LESS than the `(operator, wallet)` tuple an MCP write tool
-    stamps onto the persisted row. The wallet gate proves the wallet
-    sits inside *some* operator the caller holds; this helper proves the
-    selection is *some* operator the caller holds. Neither proves the
-    two are the SAME operator, so a caller belonging to operators A and
-    B, acting on a wallet only B grants, may stamp the row with A. The
-    row is then misattributed between two operators the caller
-    legitimately holds — it is not an escalation, because no
-    authorization surface reads the row's ``operator_public_id`` back
-    (the WS filters key on wallet or on delegate grants), and the same
-    shape exists on the REST writers, which stamp
-    ``principal.primary_operator_public_id`` without proving it covers
-    the wallet either. Narrowing the wallet lookup to the SELECTED
-    operator would close it, and would also start refusing calls that
-    are legal today, so it is a product decision rather than a defect
-    fix. Recorded here so the next surface that wants to authorize off a
-    row's operator knows it may not.
+    Wiring pairs with :func:`validate_user_wallet_scope`, whose optional
+    selected-operator argument proves the stamped operator and wallet belong
+    to the same desk scope rather than two independent members of the caller's
+    union.
 
     Args:
         claims: Verified :class:`TokenClaims` for the current call.
-        operator_public_id: Caller-supplied operator selection.
-            ``None`` means "fall back to the primary operator" and
-            is always admitted.
+        operator_public_id: Resolved operator selection. ``None`` is always
+            admitted and leaves wallet validation on its legacy union path.
 
     Raises:
         PermissionError: when a caller without global scope picks an operator
@@ -123,22 +107,24 @@ async def validate_user_wallet_scope(
     wallet_public_id: str,
     repository: Repository,
     *,
+    operator_public_id: str | None = None,
     as_of: datetime | None = None,
 ) -> None:
     """Reject the current MCP call when the caller cannot act on the wallet.
 
     Wallet access is derived — not stored on :class:`TokenClaims` —
     so a grant revoked after token issue immediately blocks the next
-    tool call even with a still-valid JWT. The derivation walks the
-    caller's :attr:`TokenClaims.operator_public_ids` set and asks
-    the repository for the union of wallets covered by any of those
-    operators at ``as_of``. A wallet outside that union is
-    rejected.
+    tool call even with a still-valid JWT. When ``operator_public_id``
+    names the desk stamped on a write, the derivation queries exactly
+    that desk so another membership cannot satisfy the wallet half of the
+    tuple. Callers that do not select a desk retain the established union
+    across :attr:`TokenClaims.operator_public_ids`.
 
-    Global-scope bypass: a caller whose role permission set grants
-    :attr:`Permission.IMPERSONATE_OPERATOR` implicitly covers every wallet,
-    matching the REST ``resolve_tradable_wallets`` behaviour. Every other caller
-    goes through the repository lookup.
+    Global-scope bypass: a caller whose effective permission set grants
+    :attr:`Permission.IMPERSONATE_OPERATOR` and selects no operator implicitly
+    covers every wallet, matching the REST ``resolve_tradable_wallets``
+    behaviour. An explicit operator still narrows a global caller to that
+    desk's grants and therefore goes through the repository lookup.
 
     A caller with *no* operator memberships (``operator_public_ids``
     is empty) is rejected without hitting the repository — the
@@ -152,6 +138,9 @@ async def validate_user_wallet_scope(
             strings to a wallet-less code path before getting here.
         repository: Shared :class:`Repository` singleton resolved by
             the tool via its ``repository_getter``.
+        operator_public_id: Optional selected desk identity. When supplied,
+            the wallet must be accessible through this exact operator rather
+            than any operator in the caller's membership union.
         as_of: Optional bus time for the temporal lookup. Defaults
             to ``datetime.now(UTC)``. Tests override this to pin a
             deterministic instant.
@@ -162,21 +151,26 @@ async def validate_user_wallet_scope(
             message includes :data:`WALLET_SCOPE_ERROR_CODE` so
             MCPServer-surfaced errors carry a stable classifier.
     """
-    if has_effective_permission(
+    has_global_scope = has_effective_permission(
         claims.role,
         claims.permissions,
         claims.permission_scope_version,
         Permission.IMPERSONATE_OPERATOR,
-    ):
+    )
+    if has_global_scope and operator_public_id is None:
         return
-    if not claims.operator_public_ids:
+    ensure_operator_in_claims(claims, operator_public_id)
+    operator_public_ids = (
+        [operator_public_id] if operator_public_id is not None else list(claims.operator_public_ids)
+    )
+    if not operator_public_ids:
         raise PermissionError(
             f"{WALLET_SCOPE_ERROR_CODE}: caller has no operator memberships; "
             f"wallet '{wallet_public_id}' is out of scope."
         )
     lookup_time = as_of or datetime.now(UTC)
     accessible_rows = await repository.list_accessible_wallets_for_operators(
-        list(claims.operator_public_ids),
+        operator_public_ids,
         lookup_time,
     )
     accessible_ids = {row["public_id"] for row in accessible_rows}

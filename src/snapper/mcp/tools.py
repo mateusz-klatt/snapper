@@ -754,22 +754,39 @@ async def _prepare_manual_order(
     repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
     created_at = datetime.now(UTC)
     manual_order_mode = derive_manual_execution_mode(order.exchange)
-    ensure_operator_in_claims(claims, order.operator_public_id)
+    resolved_operator_public_id = (
+        order.operator_public_id or claims.primary_operator_public_id or None
+    )
+    ensure_operator_in_claims(claims, resolved_operator_public_id)
     if order.wallet_public_id is not None and order.wallet_public_id.strip() == "":
         return _manual_order_wallet_blank_result()
-    if order.wallet_public_id is None and not claims.operator_public_ids:
+    if (
+        order.wallet_public_id is None
+        and not claims.operator_public_ids
+        and resolved_operator_public_id is None
+    ):
         return _manual_order_wallet_unresolved_result()
     try:
         wallet_public_id = await resolve_wallet_or_default(
             repo,
             explicit_wallet_public_id=order.wallet_public_id,
-            operator_public_ids=list(claims.operator_public_ids),
+            operator_public_ids=(
+                [resolved_operator_public_id]
+                if resolved_operator_public_id is not None
+                else list(claims.operator_public_ids)
+            ),
             mode=manual_order_mode,
             as_of=created_at,
         )
     except (WalletAmbiguousError, WalletUnresolvedError) as exc:
         return _manual_order_wallet_resolution_result(exc)
-    await validate_user_wallet_scope(claims, wallet_public_id, repo, as_of=created_at)
+    await validate_user_wallet_scope(
+        claims,
+        wallet_public_id,
+        repo,
+        operator_public_id=resolved_operator_public_id,
+        as_of=created_at,
+    )
     try:
         execution_exchange = await resolve_execution_venue(
             repo,
@@ -809,7 +826,6 @@ async def _prepare_manual_order(
         strategy_tag=None,
     )
     client_order_id = str(uuid7())
-    resolved_operator_public_id = order.operator_public_id or claims.primary_operator_public_id
     user_public_id = claims.user_public_id or claims.username
     submission = TradeCommandSubmission(
         user_public_id=claims.user_public_id,

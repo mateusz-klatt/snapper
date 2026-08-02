@@ -25,10 +25,13 @@ from snapper.auth.dependencies import require_permission
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.process_routes import _coordinator_label
 from snapper.server.process_routes import _resolve_ownership
+from snapper.server.process_routes import _strategy_config_visible_to_principal
 from snapper.server.process_routes import get_remote_summary_cache
+from snapper.server.process_routes import get_repository_for_processes
 from snapper.strategies.factory import StrategyFactory
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -63,7 +66,8 @@ def _resolve_strategy_class(tags: tuple[str, ...]) -> str | None:
 @router.get("")
 async def list_strategies(
     request: Request,
-    _user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_STRATEGIES))],
+    repo: Annotated[Repository, Depends(get_repository_for_processes)],
+    user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_STRATEGIES))],
 ) -> StrategyListResponse:
     """List configured strategy processes with lightweight status.
 
@@ -75,9 +79,14 @@ async def list_strategies(
     reports ``running=True`` + ``managed_remotely=True`` with its
     coordinator slug instead of a stale local ``Stopped``.
 
+    Configurations are filtered through their persisted desk identity:
+    members see only their desks, while an effective
+    ``IMPERSONATE_OPERATOR`` principal is the explicit global exception.
+
     Args:
         request: FastAPI request containing app state.
-        _user: Authenticated user with READ_STRATEGIES permission.
+        repo: Repository used to resolve persisted ``label:`` desk ownership.
+        user: Authenticated user with READ_STRATEGIES permission.
 
     Returns:
         Strategy list with running status.
@@ -91,6 +100,8 @@ async def list_strategies(
     strategies: list[StrategyProcess] = []
     for config in configs:
         if config.role is not ProcessRoleEnum.STRATEGY:
+            continue
+        if not await _strategy_config_visible_to_principal(config, user, repo):
             continue
         running, coordinator, managed_remotely = _resolve_ownership(
             factory,

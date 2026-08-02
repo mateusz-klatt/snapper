@@ -26,6 +26,9 @@ def _claims(
 ) -> TokenClaims:
     """Build a :class:`TokenClaims` pinned to the given role + operators."""
     now = int(datetime.now(UTC).timestamp())
+    resolved_operator_public_ids = (
+        operator_public_ids if operator_public_ids is not None else ["op-1"]
+    )
     return TokenClaims(
         sub="u1",
         username="u1",
@@ -36,8 +39,10 @@ def _claims(
         jti="jti",
         sid="sid",
         user_public_id="u1",
-        operator_public_ids=operator_public_ids if operator_public_ids is not None else ["op-1"],
-        primary_operator_public_id="op-1",
+        operator_public_ids=resolved_operator_public_ids,
+        primary_operator_public_id=(
+            resolved_operator_public_ids[0] if resolved_operator_public_ids else ""
+        ),
     )
 
 
@@ -141,6 +146,54 @@ class TestValidateUserWalletScope:
         assert args[0] == ["op-a", "op-b"]
 
     @pytest.mark.asyncio
+    async def test_selected_operator_rejects_wallet_reachable_only_through_other_desk(
+        self,
+    ) -> None:
+        """The selected operator narrows a two-desk caller instead of using the union."""
+        repo = AsyncMock()
+
+        async def _wallets_for_operators(
+            operator_public_ids: list[str], _as_of: datetime
+        ) -> list[dict[str, str]]:
+            wallets = {
+                "op-a": {"public_id": "wallet-a"},
+                "op-b": {"public_id": "wallet-b"},
+            }
+            return [wallets[operator] for operator in operator_public_ids]
+
+        repo.list_accessible_wallets_for_operators = AsyncMock(side_effect=_wallets_for_operators)
+
+        with pytest.raises(PermissionError) as exc_info:
+            await validate_user_wallet_scope(
+                _claims(operator_public_ids=["op-a", "op-b"]),
+                wallet_public_id="wallet-b",
+                operator_public_id="op-a",
+                repository=repo,
+            )
+
+        assert WALLET_SCOPE_ERROR_CODE in str(exc_info.value)
+        args, _kwargs = repo.list_accessible_wallets_for_operators.call_args
+        assert args[0] == ["op-a"]
+
+    @pytest.mark.asyncio
+    async def test_global_scope_with_selected_operator_still_checks_that_desk(self) -> None:
+        """An explicit desk narrows even an otherwise global MCP principal."""
+        repo = AsyncMock()
+        repo.list_accessible_wallets_for_operators = AsyncMock(
+            return_value=[{"public_id": "wallet-a"}]
+        )
+
+        await validate_user_wallet_scope(
+            _claims(role=UserRole.ADMIN, operator_public_ids=[]),
+            wallet_public_id="wallet-a",
+            operator_public_id="op-a",
+            repository=repo,
+        )
+
+        args, _kwargs = repo.list_accessible_wallets_for_operators.call_args
+        assert args[0] == ["op-a"]
+
+    @pytest.mark.asyncio
     async def test_as_of_is_forwarded_when_provided(self) -> None:
         """Explicit ``as_of`` overrides ``datetime.now(UTC)`` default.
 
@@ -166,12 +219,12 @@ class TestEnsureOperatorInClaims:
     """Coverage for the operator-binding re-validation helper."""
 
     def test_none_selection_is_admitted(self) -> None:
-        """``operator_public_id=None`` → caller defers to primary; admit.
+        """``operator_public_id=None`` leaves the caller on the legacy union path.
 
         Given: a non-ADMIN caller who passes no operator selection,
         When: the gate runs,
-        Then: it returns without raising so the tool can fall back to
-            ``primary_operator_public_id`` from the claims.
+        Then: it returns without raising; manual-order tools resolve their
+            primary before this helper, while legacy callers retain union scope.
         """
         ensure_operator_in_claims(_claims(), None)
 

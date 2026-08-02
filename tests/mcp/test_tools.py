@@ -1392,6 +1392,52 @@ class TestSubmitManualOrderTool:
         repo.insert_trade_command.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_operator_wallet_tuple_must_belong_to_same_desk(self) -> None:
+        """A two-desk delegate cannot stamp desk A onto desk B's wallet."""
+        repo = AsyncMock()
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "plan-pid"))
+        repo.insert_trade_command = AsyncMock(return_value=(2, "cmd-pid"))
+
+        async def _wallets_for_operators(
+            operator_public_ids: list[str], _as_of: datetime
+        ) -> list[dict[str, object]]:
+            wallets = {
+                "desk-a": _wallet_row("wallet-a"),
+                "desk-b": _wallet_row("wallet-b"),
+            }
+            return [wallets[operator] for operator in operator_public_ids]
+
+        repo.list_accessible_wallets_for_operators = AsyncMock(side_effect=_wallets_for_operators)
+        _allow_execution_venue(repo, "wallet-b")
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-1")
+        server = _build_server(
+            repository=repo,
+            caps_enforcer=self._make_enforcer_admit(),
+            claims=_make_claims(operator_public_ids=["desk-a", "desk-b"]),
+        )
+
+        with pytest.raises(ToolError) as exc_info:
+            await call_raw_tool(
+                server,
+                "submit_manual_order",
+                {
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "side": "buy",
+                    "order_type": "market",
+                    "quantity": 1.0,
+                    "wallet_public_id": "wallet-b",
+                    "operator_public_id": "desk-a",
+                    "idempotency_key": "idem-cross-desk-tuple",
+                },
+            )
+
+        assert "wallet_out_of_scope" in str(exc_info.value)
+        repo.insert_execution_plan.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_ai_review_citation_threads_through_to_caps_enforcer_guard(self) -> None:
         """Valid ai_review_public_id citation lands on the caps-guard submission.
 

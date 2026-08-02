@@ -134,6 +134,18 @@ def _make_command(
     )
 
 
+def _with_operator(
+    command: CreateOrderCommand,
+    operator_public_id: str,
+) -> CreateOrderCommand:
+    """Return a validated-shape command carrying one explicit desk selection."""
+    return command.model_copy(
+        update={
+            "payload": command.payload.model_copy(update={"operator_public_id": operator_public_id})
+        }
+    )
+
+
 def _make_unvalidated_command(
     *,
     wallet_public_id: str | None,
@@ -163,14 +175,26 @@ def _make_unvalidated_command(
     )
 
 
-def _make_principal(operator_public_ids: list[str] | None = None) -> AuthPrincipal:
+def _make_principal(
+    operator_public_ids: list[str] | None = None,
+    *,
+    primary_operator_public_id: str | None = None,
+) -> AuthPrincipal:
     """Build an operator principal for REST wallet-scope checks."""
+    resolved_operator_public_ids = (
+        operator_public_ids if operator_public_ids is not None else ["op-1"]
+    )
+    resolved_primary_operator_public_id = (
+        primary_operator_public_id
+        if primary_operator_public_id is not None
+        else (resolved_operator_public_ids[0] if resolved_operator_public_ids else "")
+    )
     return AuthPrincipal(
         username="operator",
         role=UserRole.OPERATOR,
         user_public_id="user-1",
-        operator_public_ids=operator_public_ids if operator_public_ids is not None else ["op-1"],
-        primary_operator_public_id="op-1",
+        operator_public_ids=resolved_operator_public_ids,
+        primary_operator_public_id=resolved_primary_operator_public_id,
     )
 
 
@@ -327,8 +351,120 @@ async def test_create_order_omitted_wallet_resolves_single_live_wallet() -> None
     cmd_insert = repo.insert_trade_command.await_args.args[0]
     assert response.payload.wallet_public_id == "wallet-live"
     assert plan_insert["wallet_public_id"] == "wallet-live"
+    assert plan_insert["operator_public_id"] == "op-1"
     assert cmd_insert["wallet_public_id"] == "wallet-live"
+    assert cmd_insert["operator_public_id"] == "op-1"
     assert repo.list_accessible_wallets_for_operators.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_create_order_selected_operator_narrows_omitted_wallet_lookup() -> None:
+    """A two-desk caller's selected desk determines the default wallet candidate set.
+
+    Given: a caller belongs to desks A and B and explicitly selects desk A,
+    When: the caller omits ``wallet_public_id`` from a manual order,
+    Then: both wallet lookup and persisted attribution use only desk A.
+    """
+    repo = _make_repo(plan_wallet_public_id="wallet-a")
+
+    async def _wallets_for_operators(
+        operator_public_ids: list[str], _as_of: datetime
+    ) -> list[WalletRow]:
+        wallets = {
+            "desk-a": _make_wallet("wallet-a"),
+            "desk-b": _make_wallet("wallet-b"),
+        }
+        return [wallets[operator] for operator in operator_public_ids]
+
+    repo.list_accessible_wallets_for_operators = AsyncMock(side_effect=_wallets_for_operators)
+
+    await order_routes.create_order(
+        request=_make_request(),
+        principal=_make_principal(
+            ["desk-a", "desk-b"],
+            primary_operator_public_id="desk-a",
+        ),
+        _csrf=None,
+        command=_with_operator(
+            _make_command(wallet_public_id=None),
+            "desk-a",
+        ),
+        repo=repo,
+        caps_enforcer=_make_enforcer(),
+    )
+
+    assert repo.list_accessible_wallets_for_operators.await_count == 2
+    for call in repo.list_accessible_wallets_for_operators.await_args_list:
+        assert call.args[0] == ["desk-a"]
+    plan_insert = repo.insert_execution_plan.await_args.args[0]
+    assert plan_insert["operator_public_id"] == "desk-a"
+    assert plan_insert["wallet_public_id"] == "wallet-a"
+
+
+@pytest.mark.asyncio
+async def test_global_create_order_with_selected_operator_narrows_wallet_lookup() -> None:
+    """A global principal's explicit desk still selects that desk's wallet grants.
+
+    Given: a global admin has no expanded desk IDs and explicitly selects desk A,
+    When: the admin omits the wallet from a manual order,
+    Then: desk A is validated and supplies the persisted default wallet.
+    """
+    repo = _make_repo(plan_wallet_public_id="wallet-a")
+    repo.list_accessible_wallets_for_operators = AsyncMock(return_value=[_make_wallet("wallet-a")])
+
+    await order_routes.create_order(
+        request=_make_request(),
+        principal=AuthPrincipal(
+            username="admin",
+            role=UserRole.ADMIN,
+            user_public_id="admin-1",
+            operator_public_ids=[],
+            primary_operator_public_id="",
+        ),
+        _csrf=None,
+        command=_with_operator(
+            _make_command(wallet_public_id=None),
+            "desk-a",
+        ),
+        repo=repo,
+        caps_enforcer=_make_enforcer(),
+    )
+
+    assert repo.list_accessible_wallets_for_operators.await_count == 3
+    for call in repo.list_accessible_wallets_for_operators.await_args_list:
+        assert call.args[0] == ["desk-a"]
+    plan_insert = repo.insert_execution_plan.await_args.args[0]
+    assert plan_insert["operator_public_id"] == "desk-a"
+    assert plan_insert["wallet_public_id"] == "wallet-a"
+
+
+@pytest.mark.asyncio
+async def test_create_order_rejects_blank_operator_before_persistence() -> None:
+    """A present but blank operator cannot become manual-order attribution.
+
+    Given: a defensively constructed REST command carries a blank operator ID,
+    When: the manual-order handler resolves the selected desk,
+    Then: it returns 400 before persisting an execution plan or command.
+    """
+    repo = _make_repo()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await order_routes.create_order(
+            request=_make_request(),
+            principal=_make_principal(),
+            _csrf=None,
+            command=_with_operator(
+                _make_command(wallet_public_id="wallet-1"),
+                "   ",
+            ),
+            repo=repo,
+            caps_enforcer=_make_enforcer(),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "operator_public_id must not be blank"
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -569,8 +705,49 @@ async def test_create_order_explicit_wallet_bypasses_autolookup_but_keeps_scope_
     plan_insert = repo.insert_execution_plan.await_args.args[0]
     cmd_insert = repo.insert_trade_command.await_args.args[0]
     assert plan_insert["wallet_public_id"] == "wallet-1"
+    assert plan_insert["operator_public_id"] == "op-1"
     assert cmd_insert["wallet_public_id"] == "wallet-1"
+    assert cmd_insert["operator_public_id"] == "op-1"
     assert repo.list_accessible_wallets_for_operators.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_create_order_rejects_operator_wallet_tuple_from_different_desks() -> None:
+    """A two-desk caller cannot attribute desk B's wallet to desk A.
+
+    Given: a caller belongs to desks A and B but pairs A with B's wallet,
+    When: the REST manual-order handler validates the selected tuple,
+    Then: it returns 403 before persisting an execution plan or command.
+    """
+    repo = _make_repo(plan_wallet_public_id="wallet-b")
+
+    async def _wallets_for_operators(
+        operator_public_ids: list[str], _as_of: datetime
+    ) -> list[WalletRow]:
+        wallets = {
+            "desk-a": _make_wallet("wallet-a"),
+            "desk-b": _make_wallet("wallet-b"),
+        }
+        return [wallets[operator] for operator in operator_public_ids]
+
+    repo.list_accessible_wallets_for_operators = AsyncMock(side_effect=_wallets_for_operators)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await order_routes.create_order(
+            request=_make_request(),
+            principal=_make_principal(["desk-a", "desk-b"]),
+            _csrf=None,
+            command=_with_operator(
+                _make_command(wallet_public_id="wallet-b"),
+                "desk-a",
+            ),
+            repo=repo,
+            caps_enforcer=_make_enforcer(),
+        )
+
+    assert exc_info.value.status_code == 403
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
 
 
 @pytest.mark.asyncio

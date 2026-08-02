@@ -101,12 +101,14 @@ from snapper.application.process_manager.strategy_scope import (
     reference_identity_params_for_registry_name,
 )
 from snapper.application.process_manager.strategy_scope import resolve_role_for_class_path
+from snapper.application.process_manager.strategy_scope import resolve_strategy_operator_public_id
 from snapper.auth.dependencies import enforce_permission
 from snapper.auth.dependencies import enforce_permissions
 from snapper.auth.dependencies import require_any_permission
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
+from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -719,11 +721,11 @@ async def _classify_process_for_start(
     return fallback_classification, fallback_params
 
 
-async def _resolve_process_role_for_stop(
+async def _resolve_process_target_for_stop(
     factory: ProcessLauncherService,
     name: str,
-) -> ProcessRoleEnum | None:
-    """Resolve a stop target's role without mutating launcher state.
+) -> tuple[ProcessRoleEnum | None, ProcessConfigModel | None]:
+    """Resolve a stop target's role and persisted configuration.
 
     Live role tracking is authoritative for running and task-only survivors.
     The configured catalogue supplies the role for a known process that is not
@@ -736,13 +738,14 @@ async def _resolve_process_role_for_stop(
         name: Process name being stopped.
 
     Returns:
-        Resolved process role, or ``None`` for an unknown target.
+        Resolved process role plus its configured catalogue row. The row may
+        be absent for a live-only target.
     """
+    config = await _find_configured_process(factory, name)
     live_role = factory.process_roles.get(name)
     if isinstance(live_role, ProcessRoleEnum):
-        return live_role
-    config = await _find_configured_process(factory, name)
-    return config.role if config is not None else None
+        return live_role, config
+    return (config.role if config is not None else None), config
 
 
 def _classification_treats_as_strategy(
@@ -866,12 +869,11 @@ async def _enforce_strategy_scope(
     exchange templates, matching the dataclass defaults used by existing
     paper strategy templates. A live strategy requires an operator. A
     wallet without an operator is invalid. A populated operator must
-    already be present on ``principal.operator_public_ids``; ADMIN
-    principals satisfy that check through the operator expansion
-    performed during principal construction. When the wallet is empty
-    but the operator is present, the operator-scoped wallet set must
-    contain exactly one matching wallet for the strategy's exchange mode
-    and that resolved ID is written back into ``parameters``. SQL
+    already be present on ``principal.operator_public_ids`` unless the
+    principal has the effective global ``IMPERSONATE_OPERATOR`` capability.
+    When the wallet is empty but the operator is present, the operator-scoped
+    wallet set must contain exactly one matching wallet for the strategy's
+    exchange mode and that resolved ID is written back into ``parameters``. SQL
     repositories must show an active grant for the final pair and every
     configured live-exchange output instrument must be covered by that
     grant set. Non-SQL repositories skip the DB-backed grant checks after
@@ -884,13 +886,16 @@ async def _enforce_strategy_scope(
     """
     if role is not ProcessRoleEnum.STRATEGY:
         return
+    operator_public_ids = (
+        None if _has_global_desk_scope(principal) else principal.operator_public_ids
+    )
     try:
         scope = await enforce_strategy_process_scope_complete(
             repo,
             raw_role=role,
             class_path="",
             raw_parameters=parameters,
-            principal_operator_public_ids=principal.operator_public_ids,
+            principal_operator_public_ids=operator_public_ids,
             allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=True,
             require_operator_for_explicit_wallet=True,
@@ -917,6 +922,62 @@ async def _enforce_strategy_scope(
         ) from exc
     parameters.clear()
     parameters.update(cast(dict[str, object], scope.parameters))
+
+
+def _has_global_desk_scope(principal: AuthPrincipal) -> bool:
+    """Return whether the principal may target every desk."""
+    return has_effective_permission(
+        principal.role,
+        principal.permissions,
+        principal.permission_scope_version,
+        Permission.IMPERSONATE_OPERATOR,
+    )
+
+
+async def _enforce_strategy_target_ownership(
+    config: ProcessConfigModel,
+    principal: AuthPrincipal,
+    repo: Repository,
+) -> None:
+    """Require membership in the desk owning a strategy configuration.
+
+    Core infrastructure is intentionally not desk-bound. Legacy paper
+    strategies with an empty operator remain shared; every concrete or
+    ``label:`` operator reference must resolve inside the caller's desk set.
+    The check deliberately ignores wallet grants so a revoked grant cannot
+    prevent a caller from stopping or disabling a strategy they still own.
+    """
+    if config.role is not ProcessRoleEnum.STRATEGY:
+        return
+    operator_public_ids = (
+        None if _has_global_desk_scope(principal) else principal.operator_public_ids
+    )
+    try:
+        await resolve_strategy_operator_public_id(
+            repo,
+            config.parameters,
+            operator_public_ids,
+        )
+    except StrategyScopeError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Strategy '{config.name}' is outside the caller's desk scope",
+        ) from exc
+
+
+async def _strategy_config_visible_to_principal(
+    config: ProcessConfigModel,
+    principal: AuthPrincipal,
+    repo: Repository,
+) -> bool:
+    """Return whether a configured row may appear on a desk-scoped read."""
+    if config.role is not ProcessRoleEnum.STRATEGY:
+        return True
+    try:
+        await _enforce_strategy_target_ownership(config, principal, repo)
+    except HTTPException:
+        return False
+    return True
 
 
 @router.get("/available")
@@ -959,6 +1020,7 @@ async def list_configured_processes(
     request: Request,
     factory: Annotated[ProcessLauncherService, Depends(get_process_factory)],
     cache: Annotated[RemoteSummaryCache | None, Depends(get_remote_summary_cache)],
+    repo: Annotated[Repository, Depends(get_repository_for_processes)],
     _user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_PROCESSES))],
 ) -> ConfiguredProcessesResponse:
     """List configured processes — DB templates plus runtime per-wallet instances.
@@ -981,11 +1043,18 @@ async def list_configured_processes(
     render feed-container-owned publishers as running (via the
     cross-coordinator summary cache) and disable Start/Stop on them
     instead of spawning a duplicate publisher in the API container.
+
+    Only role-STRATEGY configurations are desk-bound and filtered through
+    their persisted ``operator_public_id``. Broker, feed, executor template,
+    synthetic executor instance, and other core rows are shared infrastructure
+    and remain visible globally to principals holding READ_PROCESSES.
     """
     sid, seq, pid, ts = _mint_provenance(request)
     configs = await factory.get_process_configs()
     processes: list[ConfiguredProcess] = []
     for config in configs:
+        if not await _strategy_config_visible_to_principal(config, _user, repo):
+            continue
         is_template_row = is_executor_template(config.name)
         kind: Literal["template", "instance"] = "template" if is_template_row else "instance"
         local_running = False if is_template_row else config.name in factory.started_processes
@@ -1160,6 +1229,11 @@ async def create_process_configuration(
 ) -> ProcessCreateResponse:
     """Create a new process configuration from a template.
 
+    Strategy creation validates the final merged parameters against the
+    caller's desk membership and active operator-wallet grant before either a
+    disabled configuration or an enabled/autostart configuration is persisted.
+    Core infrastructure creation remains governed solely by MANAGE_PROCESSES.
+
     Args:
         http_request: FastAPI request (provides REST tracker for provenance).
         body: Process creation request with template name and config.
@@ -1193,6 +1267,7 @@ async def create_process_configuration(
         enforce_permission(user, Permission.CONFIGURE_STRATEGIES)
         if final_enabled:
             enforce_permission(user, Permission.START_STRATEGIES)
+        await _enforce_strategy_scope(base_parameters, entry.role, user, repo)
     else:
         enforce_permission(user, Permission.MANAGE_PROCESSES)
     try:
@@ -1386,9 +1461,17 @@ async def stop_process(
             )
         ),
     ],
+    repo: Annotated[Repository, Depends(get_repository_for_processes)],
     _csrf: Annotated[None, Depends(validate_csrf_token)],
 ) -> ProcessStopResponse:
-    role = await _resolve_process_role_for_stop(factory, name)
+    """Stop a process after capability and persisted target-ownership checks.
+
+    A strategy requires STOP_STRATEGIES plus membership in its persisted desk;
+    a non-global caller cannot stop a live-only strategy whose ownership cannot
+    be proven from configuration. Core infrastructure is not desk-bound and
+    retains the MANAGE_PROCESSES contract.
+    """
+    role, config = await _resolve_process_target_for_stop(factory, name)
     enforce_permission(
         user,
         (
@@ -1397,6 +1480,15 @@ async def stop_process(
             else Permission.MANAGE_PROCESSES
         ),
     )
+    if role is ProcessRoleEnum.STRATEGY:
+        if config is None:
+            if not _has_global_desk_scope(user):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Strategy '{name}' has no persisted desk ownership",
+                )
+        else:
+            await _enforce_strategy_target_ownership(config, user, repo)
     result = await factory.stop_process_by_name(name)
     sid, seq, pid, ts = _mint_provenance(request)
     data = ProcessStopData(
@@ -1449,8 +1541,6 @@ async def _desired_state_values(
 ) -> tuple[bool | None, str | None]:
     """Resolve the persisted enabled flag and restart generation."""
     if action == "enable":
-        if config.role is ProcessRoleEnum.STRATEGY:
-            await _enforce_strategy_scope(dict(config.parameters), config.role, principal, repo)
         return True, None
     if action == "disable":
         return False, None
@@ -1464,6 +1554,8 @@ async def _desired_state_values(
             status_code=422,
             detail="A restart action requires a client-minted restart_nonce",
         )
+    if config.role is ProcessRoleEnum.STRATEGY:
+        await _enforce_strategy_scope(dict(config.parameters), config.role, principal, repo)
     return None, restart_nonce
 
 
@@ -1507,8 +1599,12 @@ async def set_process_desired_state(
     a bare executor template is config-only and never runnable (422). A
     ``restart`` requires the process to be enabled (409) and a client-minted
     ``restart_nonce`` (422) so a retried request cannot double-bounce.
-    Enabling a strategy re-runs the operator/wallet/grant scope check
-    (fail-closed) before the write.
+    Every strategy action first proves ownership of the persisted target desk.
+    Enable and restart additionally re-run the full operator/wallet/grant scope
+    check before the write. Disable intentionally requires desk ownership only,
+    so revoking a wallet grant cannot strand an unsafe strategy in enabled
+    state. Non-strategy infrastructure remains governed solely by
+    MANAGE_PROCESSES and is not desk-bound.
 
     Args:
         http_request: FastAPI request (provenance).
@@ -1543,6 +1639,10 @@ async def set_process_desired_state(
     if config is None:
         raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured")
     is_strategy = _enforce_desired_state_permission(config, action, principal)
+    if is_strategy:
+        await _enforce_strategy_target_ownership(config, principal, repo)
+        if action == "enable":
+            await _enforce_strategy_scope(dict(config.parameters), config.role, principal, repo)
     enabled, restart_nonce = await _desired_state_values(
         config,
         action,
@@ -1649,24 +1749,22 @@ async def update_process_scope_config(
     Replaces the scope-bearing parameters of the ``process_<name>`` config so an
     operator can retarget a strategy WITHOUT hand-editing the config JSON. The
     endpoint does NOT restart the process — the change applies on the next
-    (re)start — but it FULLY enforces the caller's authorization AT EDIT TIME
-    (it does NOT defer cross-tenant checks to the trusted (re)start resolver,
-    which resolves with ``principal_operator_public_ids=None``). Gated by
-    CONFIGURE_STRATEGIES + CSRF.
+    (re)start — but it FULLY enforces the caller's authorization AT EDIT TIME.
+    Gated by CONFIGURE_STRATEGIES + CSRF.
 
     Enforcement, all fail-closed against the CALLER's principal:
     - Only STRATEGY-role configs are editable (executor instance 404, unknown
       404, non-strategy 400).
+    - The existing target's persisted operator is checked first, so membership
+      in a new desk cannot be used to seize and retarget another desk's config.
     - ``reference_identity_params`` keys are whitelisted against the strategy's
       DECLARED reference identities (400 on an undeclared key) so the endpoint
       cannot reach arbitrary runtime params.
     - The merged parameters are run through :func:`_enforce_strategy_scope`
-      (operator membership, wallet grant, output coverage) on a throwaway copy;
-      a non-member operator or ungranted wallet raises 403/400. Because that
-      check membership-tests the LITERAL operator value, a ``label:`` operator
-      reference (which the UI resolves to a concrete public_id before sending)
-      also fails closed here — callers must supply a concrete operator/wallet
-      they are authorized for, so the persisted config carries concrete UUIDs.
+      (operator membership, wallet grant, output coverage); a non-member
+      operator or ungranted wallet raises 403/400. Existing persisted
+      ``label:`` references resolve through the active catalogue and remain
+      subject to the same old-target and new-target desk checks.
 
     Args:
         http_request: FastAPI request (provenance).
@@ -1704,6 +1802,7 @@ async def update_process_scope_config(
             detail=f"Process '{name}' is not a strategy; only strategy scope is editable",
         )
     enforce_permission(principal, Permission.CONFIGURE_STRATEGIES)
+    await _enforce_strategy_target_ownership(config, principal, repo)
     scope = body.payload
     new_parameters: dict[str, object] = dict(config.parameters)
     if scope.operator_public_id is not None:

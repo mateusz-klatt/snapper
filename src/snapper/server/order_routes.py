@@ -199,25 +199,43 @@ async def _resolve_create_order_wallet(
     repo: Repository,
     principal: AuthPrincipal,
     body: CreateOrderBody,
+    operator_public_id: str | None,
     as_of: datetime,
 ) -> str:
-    """Resolve and scope-check the wallet for a create-order request."""
+    """Resolve a wallet and prove it belongs to the selected desk scope."""
     if _is_blank_wallet_public_id(body.wallet_public_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="wallet_public_id must not be blank",
         )
-    if body.wallet_public_id is None and body.mode == ExecutionModeEnum.LIVE.value:
-        if not principal.operator_public_ids:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=_wallet_resolution_error_detail(0),
-            )
+    if (
+        body.wallet_public_id is None
+        and body.mode == ExecutionModeEnum.LIVE.value
+        and not principal.operator_public_ids
+        and operator_public_id is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_wallet_resolution_error_detail(0),
+        )
+    if (
+        body.wallet_public_id is None
+        and operator_public_id is not None
+        and operator_public_id not in principal.operator_public_ids
+    ):
+        await resolve_tradable_wallets(
+            principal=principal,
+            repo=repo,
+            operator_public_id=operator_public_id,
+        )
+    wallet_lookup_operator_ids = (
+        [operator_public_id] if operator_public_id is not None else principal.operator_public_ids
+    )
     try:
         wallet_public_id = await resolve_wallet_or_default(
             repo,
             explicit_wallet_public_id=body.wallet_public_id,
-            operator_public_ids=principal.operator_public_ids,
+            operator_public_ids=wallet_lookup_operator_ids,
             mode=body.mode,
             as_of=as_of,
         )
@@ -229,9 +247,44 @@ async def _resolve_create_order_wallet(
     await resolve_tradable_wallets(
         principal=principal,
         repo=repo,
+        operator_public_id=operator_public_id,
         wallet_public_id=wallet_public_id,
     )
     return wallet_public_id
+
+
+def _resolve_create_order_operator(
+    principal: AuthPrincipal,
+    body: CreateOrderBody,
+) -> str | None:
+    """Resolve the desk identity stamped on every manual-order row."""
+    if body.operator_public_id is not None:
+        if not body.operator_public_id.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="operator_public_id must not be blank",
+            )
+        return body.operator_public_id
+    return principal.primary_operator_public_id or None
+
+
+async def _resolve_create_order_scope(
+    *,
+    repo: Repository,
+    principal: AuthPrincipal,
+    body: CreateOrderBody,
+    as_of: datetime,
+) -> tuple[str | None, str]:
+    """Resolve the selected desk and its same-scope wallet as one tuple."""
+    operator_public_id = _resolve_create_order_operator(principal, body)
+    wallet_public_id = await _resolve_create_order_wallet(
+        repo=repo,
+        principal=principal,
+        body=body,
+        operator_public_id=operator_public_id,
+        as_of=as_of,
+    )
+    return operator_public_id, wallet_public_id
 
 
 def _require_paper_mode_for_paper_exchange(body: CreateOrderBody) -> None:
@@ -478,10 +531,10 @@ async def create_order(
         ExecutionPlanResponse wrapping the newly-created plan.
 
     Raises:
-        HTTPException: 422 if params invalid, 403 if wallet not accessible
-            409 if idempotency key already used, 400 on a mode/wallet/
-            exchange consistency violation (see
-            :func:`_resolve_execution_venue`).
+        HTTPException: 422 if params are invalid; 403 if the selected
+            operator-wallet tuple is outside the caller's desk scope; 409 if
+            an idempotency key was already used; 400 on a mode/wallet/exchange
+            consistency violation (see :func:`_resolve_execution_venue`).
     """
     tracker: SequenceTracker = request.app.state.rest_tracker
     body = command.payload
@@ -524,7 +577,7 @@ async def create_order(
             },
         )
 
-    wallet_public_id = await _resolve_create_order_wallet(
+    operator_public_id, wallet_public_id = await _resolve_create_order_scope(
         repo=repo,
         principal=principal,
         body=body,
@@ -577,7 +630,7 @@ async def create_order(
 
     submission = TradeCommandSubmission(
         user_public_id=principal.user_public_id,
-        operator_public_id=body.operator_public_id,
+        operator_public_id=operator_public_id,
         wallet_public_id=wallet_public_id,
         instrument_public_id=resolved_instrument_public_id,
         command_type="create",
@@ -602,7 +655,7 @@ async def create_order(
                     "mode": body.mode,
                     "shard_key": shard_key,
                     "wallet_public_id": wallet_public_id,
-                    "operator_public_id": body.operator_public_id,
+                    "operator_public_id": operator_public_id,
                     "total_quantity": body.quantity,
                     "side": body.side,
                     "params": plan_params,
@@ -652,7 +705,7 @@ async def create_order(
                     "sequence_id": cmd_seq,
                     "timestamp": ts,
                     "wallet_public_id": wallet_public_id,
-                    "operator_public_id": body.operator_public_id,
+                    "operator_public_id": operator_public_id,
                     "user_public_id": user_pid,
                     "plan_public_id": plan_public_id,
                     "ai_review_public_id": body.ai_review_public_id,

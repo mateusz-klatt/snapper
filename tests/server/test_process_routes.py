@@ -53,6 +53,7 @@ from snapper.server.app import create_app
 from snapper.server.process_routes import _classify_persisted_process_for_start
 from snapper.server.process_routes import _enforce_strategy_outputs_covered
 from snapper.server.process_routes import _enforce_strategy_scope
+from snapper.server.process_routes import _enforce_strategy_target_ownership
 from snapper.server.process_routes import _enforce_wallet_grant_exists
 from snapper.server.process_routes import _read_persisted_strategy_parameters
 from snapper.server.process_routes import _resolve_role_for_class_path
@@ -328,7 +329,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(True, "coord-1"))
         cache.label_for = MagicMock(return_value="Feed")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         row = result.payload[0]
         assert row.name == "kraken_feed_publisher"
@@ -370,7 +375,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(False, None))
         cache.has_fresh_snapshot = MagicMock(return_value=False)
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         row = result.payload[0]
         assert row.name == "zmq_broker"
@@ -414,7 +423,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(False, "coord-2"))
         cache.has_fresh_snapshot = MagicMock(return_value=True)
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         row = result.payload[0]
         assert row.name == "zmq_broker"
@@ -456,12 +469,99 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(True, "coord-2"))
         cache.label_for = MagicMock(return_value="Strategies")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         row = result.payload[0]
         assert row.running is True
         assert row.managed_remotely is True
         assert row.coordinator == "coord-2"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("role", "operator_public_ids", "expected_names"),
+        [
+            (
+                UserRole.VIEWER,
+                ["desk-a"],
+                {"strategy_desk_a", "kraken_feed_publisher"},
+            ),
+            (UserRole.VIEWER, [], {"kraken_feed_publisher"}),
+            (
+                UserRole.ADMIN,
+                [],
+                {
+                    "strategy_desk_a",
+                    "strategy_desk_b",
+                    "kraken_feed_publisher",
+                },
+            ),
+        ],
+        ids=("desk-a-member", "no-memberships", "global-admin"),
+    )
+    async def test_configured_processes_scope_only_strategy_rows(
+        self,
+        role: UserRole,
+        operator_public_ids: list[str],
+        expected_names: set[str],
+    ) -> None:
+        """Strategy rows follow desk scope while core infrastructure stays global."""
+        mock_factory = MagicMock()
+        mock_factory.get_process_configs = AsyncMock(
+            return_value=[
+                ProcessConfigModel(
+                    name="strategy_desk_a",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={"operator_public_id": "desk-a"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+                ProcessConfigModel(
+                    name="strategy_desk_b",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={"operator_public_id": "desk-b"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+                ProcessConfigModel(
+                    name="kraken_feed_publisher",
+                    enabled=True,
+                    mode="process",
+                    class_path="snapper.feeds.KrakenFeed",
+                    method="run",
+                    parameters={},
+                    role=ProcessRoleEnum.CORE,
+                ),
+            ]
+        )
+        mock_factory.started_processes = {}
+        mock_factory.active_runs = {}
+        mock_factory.instance_configs = {}
+        mock_factory.autostart_includes = MagicMock(return_value=True)
+        mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
+        mock_factory.coordinator_label = MagicMock(return_value="API")
+        principal = AuthPrincipal(
+            username="desk-a-viewer",
+            role=role,
+            operator_public_ids=operator_public_ids,
+        )
+
+        result = await list_configured_processes(
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=principal,
+        )
+
+        assert {process.name for process in result.payload} == expected_names
 
     @pytest.mark.asyncio
     async def test_configured_local_duplicate_stays_controllable(self) -> None:
@@ -495,7 +595,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(True, "coord-1"))
         cache.label_for = MagicMock(return_value="Feed")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         row = result.payload[0]
         assert row.running is True
@@ -531,7 +635,11 @@ class TestCrossCoordinatorOwnership:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
         mock_factory.coordinator_label = MagicMock(return_value="API")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         row = result.payload[0]
         assert row.running is False
@@ -679,7 +787,11 @@ class TestListConfiguredProcesses:
         mock_factory.active_runs = {}
         mock_factory.instance_configs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.count == 1
         assert len(result.payload) == 1
@@ -711,7 +823,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {}
         mock_factory.instance_configs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.count == 0
         assert result.payload == []
@@ -745,7 +861,11 @@ class TestListConfiguredProcesses:
         mock_factory.active_runs = {"executor_kraken": "stale-public-id"}
         mock_factory.instance_configs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.count == 1
         process = result.payload[0]
@@ -783,7 +903,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {"executor_kraken_w0000000000a1": MagicMock()}
         mock_factory.active_runs = {"executor_kraken_w0000000000a1": "run-public-id"}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.count == 1
         synthetic = result.payload[0]
@@ -818,7 +942,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {"zmq_broker": MagicMock()}
         mock_factory.active_runs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.count == 0
 
@@ -860,7 +988,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {"executor_kraken_w0000000000a1": MagicMock()}
         mock_factory.active_runs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.count == 2
         kinds = {row.name: row.kind for row in result.payload}
@@ -1591,6 +1723,7 @@ class TestStopProcess:
             name="zmq_broker",
             factory=mock_factory,
             user=_operator_principal(),
+            repo=MagicMock(),
             _csrf=None,
         )
         assert result.payload.status == "success"
@@ -1623,7 +1756,15 @@ class TestProcessLifecyclePermissionSubsets:
     def _entry(role: ProcessRoleEnum, *, enabled: bool = False) -> ProcessRegistryEntry:
         """Build one authoritative registry entry for create tests."""
         process_class = MagicMock()
-        process_class.get_default_parameters.return_value = {}
+        process_class.get_default_parameters.return_value = (
+            _strategy_params(
+                exchange="paper",
+                operator_public_id="",
+                wallet_public_id="",
+            )
+            if role is ProcessRoleEnum.STRATEGY
+            else {}
+        )
         return ProcessRegistryEntry(
             class_ref=process_class,
             class_path="snapper.fake.Process",
@@ -1707,6 +1848,112 @@ class TestProcessLifecyclePermissionSubsets:
             )
         assert exc_info.value.status_code == 403
         assert exc_info.value.detail == "Permission 'start:strategies' required"
+        factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [False, True])
+    async def test_strategy_create_and_autostart_reject_foreign_desk_scope(
+        self, enabled: bool
+    ) -> None:
+        """Neither disabled creation nor autostart may persist desk B scope from desk A."""
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+        entry = self._entry(ProcessRoleEnum.STRATEGY)
+        body = ProcessCreateRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessCreateBody(
+                name="foreign_strategy",
+                template="target",
+                enabled=enabled,
+                mode=None,
+                parameters=_strategy_params(
+                    exchange="kraken",
+                    operator_public_id="desk-b",
+                    wallet_public_id="wallet-b",
+                ),
+                note=None,
+            ),
+        )
+        permissions = [Permission.CONFIGURE_STRATEGIES]
+        if enabled:
+            permissions.append(Permission.START_STRATEGIES)
+        principal = _scoped_operator(*permissions, operator_public_ids=["desk-a"])
+
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value={"target": entry},
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=principal,
+                repo=MagicMock(),
+                _csrf=None,
+                body=body,
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_strategy_create_rejects_cross_desk_operator_wallet_tuple(self) -> None:
+        """Membership in both desks cannot pair desk A ownership with desk B's wallet."""
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+        entry = self._entry(ProcessRoleEnum.STRATEGY)
+        repo = MagicMock(spec=SQLAlchemyRepository)
+        repo.list_active_scope_grants_for_wallet = AsyncMock(
+            return_value=[{"operator_public_id": "desk-b"}]
+        )
+        body = ProcessCreateRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessCreateBody(
+                name="cross_desk_tuple",
+                template="target",
+                enabled=False,
+                mode=None,
+                parameters=_strategy_params(
+                    exchange="kraken",
+                    operator_public_id="desk-a",
+                    wallet_public_id="wallet-b",
+                ),
+                note=None,
+            ),
+        )
+
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value={"target": entry},
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=_scoped_operator(
+                    Permission.CONFIGURE_STRATEGIES,
+                    operator_public_ids=["desk-a", "desk-b"],
+                ),
+                repo=repo,
+                _csrf=None,
+                body=body,
+            )
+
+        assert exc_info.value.status_code == 403
+        assert "desk-a" in exc_info.value.detail
+        assert "wallet-b" in exc_info.value.detail
         factory.create_process_config.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1849,9 +2096,10 @@ class TestProcessLifecyclePermissionSubsets:
     @pytest.mark.asyncio
     async def test_live_strategy_stop_requires_stop_strategies(self) -> None:
         """Live strategy role tracking selects STOP_STRATEGIES before mutation."""
+        config = self._config("strategy_target", ProcessRoleEnum.STRATEGY)
         factory = MagicMock()
         factory.process_roles = {"strategy_target": ProcessRoleEnum.STRATEGY}
-        factory.get_process_configs = AsyncMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
         factory.stop_process_by_name = AsyncMock(
             return_value=ProcessStopResult(status="success", message="stopped")
         )
@@ -1860,9 +2108,10 @@ class TestProcessLifecyclePermissionSubsets:
             name="strategy_target",
             factory=factory,
             user=_scoped_operator(Permission.STOP_STRATEGIES),
+            repo=MagicMock(),
             _csrf=None,
         )
-        factory.get_process_configs.assert_not_awaited()
+        factory.get_process_configs.assert_awaited_once()
         factory.stop_process_by_name.assert_awaited_once()
 
         factory.stop_process_by_name.reset_mock()
@@ -1872,10 +2121,133 @@ class TestProcessLifecyclePermissionSubsets:
                 name="strategy_target",
                 factory=factory,
                 user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=MagicMock(),
                 _csrf=None,
             )
         assert exc_info.value.status_code == 403
         factory.stop_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_live_only_strategy_stop_fails_closed_except_for_global_scope(self) -> None:
+        """A live-only strategy has no provable desk owner for a scoped caller.
+
+        Given: launcher role tracking reports a strategy with no persisted config,
+        When: a scoped operator and then a global admin attempt to stop it,
+        Then: the operator is denied before mutation while the explicit global
+            exception may stop the orphaned live process.
+        """
+        factory = MagicMock()
+        factory.process_roles = {"live_only_strategy": ProcessRoleEnum.STRATEGY}
+        factory.get_process_configs = AsyncMock(return_value=[])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="success", message="stopped")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await stop_process(
+                request=_make_rest_request(),
+                name="live_only_strategy",
+                factory=factory,
+                user=_scoped_operator(
+                    Permission.STOP_STRATEGIES,
+                    operator_public_ids=["desk-a"],
+                ),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.stop_process_by_name.assert_not_awaited()
+
+        await stop_process(
+            request=_make_rest_request(),
+            name="live_only_strategy",
+            factory=factory,
+            user=AuthPrincipal(
+                username="admin",
+                role=UserRole.ADMIN,
+                operator_public_ids=[],
+            ),
+            repo=MagicMock(),
+            _csrf=None,
+        )
+
+        factory.stop_process_by_name.assert_awaited_once_with("live_only_strategy")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operator_public_ids",
+        [["desk-a"], []],
+        ids=("foreign-desk-member", "no-memberships"),
+    )
+    async def test_live_strategy_stop_rejects_unowned_desk_target(
+        self,
+        operator_public_ids: list[str],
+    ) -> None:
+        """A STOP_STRATEGIES token cannot stop a strategy outside its desk set."""
+        config = self._config(
+            "strategy_desk_b",
+            ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(operator_public_id="desk-b", wallet_public_id="wallet-b"),
+        )
+        factory = MagicMock()
+        factory.process_roles = {config.name: ProcessRoleEnum.STRATEGY}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="success", message="stopped")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(
+                    Permission.STOP_STRATEGIES,
+                    operator_public_ids=operator_public_ids,
+                ),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.stop_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_live_strategy_stop_resolves_persisted_operator_label_in_scope(self) -> None:
+        """A strategy's persisted operator label remains controllable by that desk member."""
+        config = self._config(
+            "strategy_desk_a",
+            ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(
+                operator_public_id="label:Desk A",
+                wallet_public_id="wallet-a",
+            ),
+        )
+        factory = MagicMock()
+        factory.process_roles = {config.name: ProcessRoleEnum.STRATEGY}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="success", message="stopped")
+        )
+        repo = MagicMock()
+        repo.list_active_operators = AsyncMock(
+            return_value=[{"public_id": "desk-a", "label": "Desk A"}]
+        )
+
+        await stop_process(
+            request=_make_rest_request(),
+            name=config.name,
+            factory=factory,
+            user=_scoped_operator(
+                Permission.STOP_STRATEGIES,
+                operator_public_ids=["desk-a"],
+            ),
+            repo=repo,
+            _csrf=None,
+        )
+
+        factory.stop_process_by_name.assert_awaited_once_with(config.name)
 
     @pytest.mark.asyncio
     async def test_persisted_strategy_stop_accepts_stop_without_manage(self) -> None:
@@ -1892,6 +2264,7 @@ class TestProcessLifecyclePermissionSubsets:
             name=config.name,
             factory=factory,
             user=_scoped_operator(Permission.STOP_STRATEGIES),
+            repo=MagicMock(),
             _csrf=None,
         )
         factory.stop_process_by_name.assert_awaited_once()
@@ -1911,6 +2284,7 @@ class TestProcessLifecyclePermissionSubsets:
                 name="unknown",
                 factory=factory,
                 user=_scoped_operator(Permission.STOP_STRATEGIES),
+                repo=MagicMock(),
                 _csrf=None,
             )
         assert exc_info.value.status_code == 403
@@ -1921,6 +2295,7 @@ class TestProcessLifecyclePermissionSubsets:
             name="unknown",
             factory=factory,
             user=_scoped_operator(Permission.MANAGE_PROCESSES),
+            repo=MagicMock(),
             _csrf=None,
         )
         assert result.payload.status == "not_running"
@@ -2028,7 +2403,7 @@ class TestCreateProcessConfiguration:
             "parameters": {
                 "name": "default_strategy",
                 "inputs": ["BTC-USD:1h"],
-                "output": "signals.default_strategy",
+                "outputs": ["signals.default_strategy"],
             },
             "lifecycle": ProcessLifecycleEnum.LONG_RUNNING,
             "role": ProcessRoleEnum.STRATEGY,
@@ -2040,7 +2415,7 @@ class TestCreateProcessConfiguration:
         strategy_class.get_default_parameters.return_value = {
             "name": "default_strategy",
             "inputs": ["BTC-USD:1h"],
-            "output": "signals.default_strategy",
+            "outputs": ["signals.default_strategy"],
         }
         mock_get_registry.return_value = {
             "strategy_macd_btc_1h": ProcessRegistryEntry(
@@ -2091,7 +2466,7 @@ class TestCreateProcessConfiguration:
             parameters={
                 "name": "macd_custom",
                 "inputs": ["BTC-USD:1h"],
-                "output": "signals.default_strategy",
+                "outputs": ["signals.default_strategy"],
             },
             lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
             role=ProcessRoleEnum.STRATEGY,
@@ -2166,6 +2541,11 @@ class TestCreateProcessConfiguration:
         }
         mock_factory.create_process_config = AsyncMock(side_effect=ValueError("exists"))
         strategy_class = MagicMock()
+        strategy_class.get_default_parameters.return_value = _strategy_params(
+            exchange="paper",
+            operator_public_id="",
+            wallet_public_id="",
+        )
         mock_get_registry.return_value = {
             "strategy_macd_btc_1h": ProcessRegistryEntry(
                 class_ref=strategy_class,
@@ -2533,6 +2913,39 @@ class TestEnforceStrategyScope:
         )
 
     @pytest.mark.asyncio
+    async def test_core_target_ownership_is_not_desk_bound(self) -> None:
+        """Infrastructure target ownership remains global rather than desk-scoped.
+
+        Given: a core process and a principal with no desk memberships,
+        When: the shared target-ownership helper receives that infrastructure row,
+        Then: it returns without consulting the desk catalogue or raising.
+        """
+        config = ProcessConfigModel(
+            name="zmq_broker",
+            enabled=True,
+            mode="thread",
+            class_path="snapper.messaging.infrastructure.broker.ZmqBrokerProcess",
+            method="start",
+            parameters={},
+            role=ProcessRoleEnum.CORE,
+        )
+        repo = MagicMock()
+        repo.list_active_operators = AsyncMock(
+            side_effect=AssertionError("core infrastructure must not resolve a desk")
+        )
+
+        await _enforce_strategy_target_ownership(
+            config,
+            _scoped_operator(
+                Permission.MANAGE_PROCESSES,
+                operator_public_ids=[],
+            ),
+            repo,
+        )
+
+        repo.list_active_operators.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_paper_empty_defaults_allowed(self) -> None:
         """Paper strategy with empty operator/wallet keeps legacy behavior."""
         await _enforce_strategy_scope(
@@ -2590,6 +3003,24 @@ class TestEnforceStrategyScope:
         assert exc_info.value.status_code == 403
         assert "alice" in exc_info.value.detail
         assert "op-x" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_global_admin_targets_desk_without_membership_claim_expansion(self) -> None:
+        """Effective global scope admits a concrete desk even when the token lists no desks."""
+        await _enforce_strategy_scope(
+            parameters=_strategy_params(
+                operator_public_id="desk-b",
+                wallet_public_id="wallet-b",
+                exchange="kraken",
+            ),
+            role=ProcessRoleEnum.STRATEGY,
+            principal=AuthPrincipal(
+                username="admin",
+                role=UserRole.ADMIN,
+                operator_public_ids=[],
+            ),
+            repo=MagicMock(),
+        )
 
     @pytest.mark.asyncio
     async def test_operator_only_passes_without_wallet(self) -> None:
@@ -4210,7 +4641,11 @@ class TestSetProcessDesiredState:
 
     @staticmethod
     def _config(
-        name: str, *, enabled: bool, role: ProcessRoleEnum = ProcessRoleEnum.CORE
+        name: str,
+        *,
+        enabled: bool,
+        role: ProcessRoleEnum = ProcessRoleEnum.CORE,
+        parameters: dict[str, object] | None = None,
     ) -> ProcessConfigModel:
         """Build a minimal process config for the desired-state handler.
 
@@ -4218,17 +4653,29 @@ class TestSetProcessDesiredState:
             name: Process name.
             enabled: Current persisted enabled flag.
             role: Process role (STRATEGY triggers the scope check).
+            parameters: Optional persisted parameter mapping.
 
         Returns:
             A populated ProcessConfigModel.
         """
+        resolved_parameters = parameters
+        if resolved_parameters is None:
+            resolved_parameters = (
+                _strategy_params(
+                    exchange="paper",
+                    operator_public_id="",
+                    wallet_public_id="",
+                )
+                if role is ProcessRoleEnum.STRATEGY
+                else {}
+            )
         return ProcessConfigModel(
             name=name,
             enabled=enabled,
             mode="thread",
             class_path="x.Y",
             method="start",
-            parameters={},
+            parameters=resolved_parameters,
             role=role,
         )
 
@@ -4471,6 +4918,41 @@ class TestSetProcessDesiredState:
         factory.update_process_config.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_strategy_disable_checks_desk_ownership_without_requiring_wallet_grant(
+        self,
+    ) -> None:
+        """A revoked wallet grant cannot strand an owned strategy in enabled state."""
+        config = self._config(
+            "strategy_desk_a",
+            enabled=True,
+            role=ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(
+                operator_public_id="desk-a",
+                wallet_public_id="wallet-a",
+                exchange="kraken",
+            ),
+        )
+        factory = self._factory(config, autostart_includes=True)
+        repo = MagicMock()
+        repo.list_accessible_wallets_for_operators = AsyncMock(
+            side_effect=AssertionError("disable must not require an active wallet grant")
+        )
+
+        await self._patch(
+            config.name,
+            factory,
+            self._body("disable"),
+            repo=repo,
+            principal=_scoped_operator(
+                Permission.STOP_STRATEGIES,
+                operator_public_ids=["desk-a"],
+            ),
+        )
+
+        repo.list_accessible_wallets_for_operators.assert_not_awaited()
+        factory.update_process_config.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_strategy_restart_requires_start_and_stop_permissions(self) -> None:
         """A strategy restart enforces the lifecycle permission pair before write."""
         config = self._config("strategy_x", enabled=True, role=ProcessRoleEnum.STRATEGY)
@@ -4497,6 +4979,82 @@ class TestSetProcessDesiredState:
             ),
         )
         factory.update_process_config.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_global_admin_restarts_desk_strategy_without_membership_claims(self) -> None:
+        """Global scope is the explicit exception to persisted desk ownership checks."""
+        config = self._config(
+            "strategy_desk_b",
+            enabled=True,
+            role=ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(
+                operator_public_id="desk-b",
+                wallet_public_id="wallet-b",
+                exchange="kraken",
+            ),
+        )
+        factory = self._factory(config, autostart_includes=True)
+
+        await self._patch(
+            config.name,
+            factory,
+            self._body("restart", restart_nonce="nonce-global-admin-01"),
+            principal=AuthPrincipal(
+                username="admin",
+                role=UserRole.ADMIN,
+                operator_public_ids=[],
+            ),
+        )
+
+        factory.update_process_config.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "enabled", "permissions", "restart_nonce"),
+        [
+            ("enable", False, (Permission.START_STRATEGIES,), None),
+            ("disable", True, (Permission.STOP_STRATEGIES,), None),
+            (
+                "restart",
+                True,
+                (Permission.START_STRATEGIES, Permission.STOP_STRATEGIES),
+                "nonce-desk-isolation-01",
+            ),
+        ],
+    )
+    async def test_strategy_desired_state_rejects_foreign_persisted_scope(
+        self,
+        action: str,
+        enabled: bool,
+        permissions: tuple[Permission, ...],
+        restart_nonce: str | None,
+    ) -> None:
+        """Every lifecycle action checks ownership of the persisted desk B target."""
+        config = self._config(
+            "strategy_desk_b",
+            enabled=enabled,
+            role=ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(operator_public_id="desk-b", wallet_public_id="wallet-b"),
+        )
+        factory = self._factory(config, autostart_includes=True)
+        principal = _scoped_operator(*permissions, operator_public_ids=["desk-a"])
+
+        with (
+            patch(
+                "snapper.server.process_routes._enforce_strategy_scope",
+                new_callable=AsyncMock,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await self._patch(
+                config.name,
+                factory,
+                self._body(action, restart_nonce=restart_nonce),
+                principal=principal,
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.update_process_config.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_nonstrategy_desired_state_requires_manage_processes(self) -> None:
@@ -4775,7 +5333,7 @@ class TestUpdateProcessScopeConfig:
                     wallet="wal-1",
                     reference={"ai_review_user_public_id": "label:bob"},
                 ),
-                operator_public_ids=["op-a"],
+                operator_public_ids=["op-old", "op-a"],
             )
         assert result.payload.restart_required is True
         assert result.payload.parameters == persisted
@@ -4835,6 +5393,36 @@ class TestUpdateProcessScopeConfig:
         ):
             await self._invoke("p7_rsi_eth_1h", factory, self._body(operator="op-foreign"))
         assert exc.value.status_code == 403
+        factory.update_process_config_parameters.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_retarget_rejects_foreign_existing_target_before_new_scope(self) -> None:
+        """Desk A cannot seize desk B's config by retargeting it to desk A."""
+        config = self._config(
+            "strategy_desk_b",
+            parameters={
+                "operator_public_id": "desk-b",
+                "wallet_public_id": "wallet-b",
+            },
+        )
+        factory = self._factory(config, persisted={})
+
+        with (
+            patch(self._ENFORCE, new_callable=AsyncMock) as mock_new_scope,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await self._invoke(
+                config.name,
+                factory,
+                self._body(operator="desk-a", wallet="wallet-a"),
+                principal=_scoped_operator(
+                    Permission.CONFIGURE_STRATEGIES,
+                    operator_public_ids=["desk-a"],
+                ),
+            )
+
+        assert exc_info.value.status_code == 403
+        mock_new_scope.assert_not_awaited()
         factory.update_process_config_parameters.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -4913,7 +5501,12 @@ class TestUpdateProcessScopeConfig:
             patch(self._ENFORCE, new_callable=AsyncMock),
             patch(self._REF_LOOKUP, return_value={}) as mock_ref,
         ):
-            await self._invoke("p7_rsi_eth_1h", factory, self._body(wallet="wal-new"))
+            await self._invoke(
+                "p7_rsi_eth_1h",
+                factory,
+                self._body(wallet="wal-new"),
+                operator_public_ids=["op-a"],
+            )
         merged = factory.update_process_config_parameters.await_args.kwargs["parameters"]
         assert merged["wallet_public_id"] == "wal-new"
         assert merged["operator_public_id"] == "op-a"

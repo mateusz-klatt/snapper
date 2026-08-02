@@ -470,6 +470,50 @@ async def _resolve_operator_label(
     return _single_label_match(matches, kind="operator", label=label)
 
 
+async def resolve_strategy_operator_public_id(
+    repository: StrategyScopeRepository,
+    parameters: Mapping[str, object],
+    principal_operator_public_ids: list[str] | None,
+) -> str:
+    """Resolve and authorize only a strategy's owning desk identifier.
+
+    Lifecycle operations that reduce authority, such as stop and disable,
+    must prove ownership without requiring the strategy's wallet grant to
+    remain active. This narrower resolver handles concrete and ``label:``
+    operator references, enforces the caller's desk memberships, and leaves
+    the intentionally legacy unscoped-paper value empty.
+
+    Args:
+        repository: Repository exposing the active operator catalogue.
+        parameters: Persisted strategy parameters.
+        principal_operator_public_ids: Caller desk memberships, or ``None``
+            for a globally scoped principal.
+
+    Returns:
+        Concrete operator public ID, or the empty string for an unscoped
+        legacy strategy.
+
+    Raises:
+        StrategyScopeError: The persisted operator field has an invalid type
+            or its label cannot be resolved safely.
+        StrategyOperatorScopeError: The resolved operator is outside the
+            caller's authenticated desk set.
+    """
+    raw_operator = parameters.get("operator_public_id", "")
+    if not isinstance(raw_operator, str):
+        raise StrategyScopeError("invalid strategy operator_public_id")
+    operator_public_id = raw_operator
+    if operator_public_id.startswith(_LABEL_REFERENCE_PREFIX):
+        operator_public_id = await _resolve_operator_label(
+            repository,
+            operator_public_id,
+            principal_operator_public_ids,
+            datetime.now(UTC),
+        )
+    _enforce_operator_membership(operator_public_id, principal_operator_public_ids)
+    return operator_public_id
+
+
 async def _resolve_wallet_label(
     repository: StrategyScopeRepository,
     value: str,
@@ -792,8 +836,7 @@ async def enforce_wallet_grant_exists(
     if matching:
         return
     raise StrategyGrantScopeError(
-        f"Operator '{operator_public_id}' has no active scope grant on "
-        f"wallet '{wallet_public_id}'"
+        f"Operator '{operator_public_id}' has no active scope grant on wallet '{wallet_public_id}'"
     )
 
 
