@@ -114,35 +114,40 @@ def _install_registry(
 def _mock_update_repository(
     monkeypatch: pytest.MonkeyPatch,
     stored_config: JsonObject,
-) -> tuple[ProcessRegistrySyncer, AsyncMock]:
+) -> tuple[ProcessRegistrySyncer, MagicMock]:
     settings = AppSettings(
         BootstrapSettingsLoader(DB_URL="sqlite+aiosqlite:///:memory:"),
         settings_service=None,
     )
     syncer = ProcessRegistrySyncer(settings)
     existing = SimpleNamespace(
+        id=41,
+        public_id="setting-public-id",
+        key="process_target",
         value=json.dumps(stored_config),
         category="process",
         description=None,
         is_encrypted=False,
     )
-    result = MagicMock()
-    result.scalar_one_or_none.return_value = existing
     session = MagicMock()
-    session.execute = AsyncMock(return_value=result)
     session.commit = AsyncMock()
     repository = MagicMock()
     repository.session.return_value.__aenter__ = AsyncMock(return_value=session)
     repository.session.return_value.__aexit__ = AsyncMock(return_value=False)
-    close_and_insert = AsyncMock()
+    add_successor = MagicMock()
 
     def _get_repository(db_url: str) -> MagicMock:
         del db_url
         return repository
 
     monkeypatch.setattr(registry_syncer_module, "get_repository", _get_repository)
-    monkeypatch.setattr(registry_syncer_module, "close_and_insert", close_and_insert)
-    return syncer, close_and_insert
+    monkeypatch.setattr(
+        syncer,
+        "_close_expected_process_setting",
+        AsyncMock(return_value=existing),
+    )
+    monkeypatch.setattr(syncer, "_add_process_setting_successor", add_successor)
+    return syncer, add_successor
 
 
 _REJECTED_PARAMETERS: tuple[JsonObject, ...] = (
@@ -571,17 +576,18 @@ async def test_update_persistence_rejects_delegate_values_before_writer(
         "template": _DELEGATE_NAME,
         "parameters": _valid_parameters(),
     }
-    syncer, close_and_insert = _mock_update_repository(monkeypatch, stored_config)
+    syncer, add_successor = _mock_update_repository(monkeypatch, stored_config)
     _install_registry(monkeypatch, {_DELEGATE_NAME: _delegate_entry()})
 
     with pytest.raises(DelegateConfigReferenceError):
         await syncer.update_process_config_parameters(
             name="delegate_research_primary",
+            expected_setting_version_id=41,
             parameters=_replace("delegate_token_file", "inline-delegate-token"),
             updated_by="operator",
         )
 
-    close_and_insert.assert_not_awaited()
+    add_successor.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -595,20 +601,21 @@ async def test_update_persistence_leaves_non_delegate_parameters_untouched(
     Then: The same mapping is returned and serialized without delegate checks.
     """
     stored_config: JsonObject = {"parameters": {}}
-    syncer, close_and_insert = _mock_update_repository(monkeypatch, stored_config)
+    syncer, add_successor = _mock_update_repository(monkeypatch, stored_config)
     parameters: JsonObject = {"inline_secret": "sentinel-secret-value"}
     _install_registry(monkeypatch, {"ordinary": _entry(("core",), False)})
 
     returned = await syncer.update_process_config_parameters(
         name="ordinary",
+        expected_setting_version_id=41,
         parameters=parameters,
         updated_by="operator",
     )
 
-    awaited_write = close_and_insert.await_args
-    if awaited_write is None:
+    successor_call = add_successor.call_args
+    if successor_call is None:
         pytest.fail("Expected the non-delegate temporal writer to run")
-    persisted = json.loads(awaited_write.kwargs["new_values"]["value"])
+    persisted = successor_call.args[2]
     assert returned == parameters
     assert persisted["parameters"] == parameters
 

@@ -200,6 +200,9 @@ class ProcessConfigModel:
             nonce it last applied, so an operator restart survives retries
             and coordinator restarts idempotently. None for a config that
             has never been restarted through the control plane.
+        setting_version_id: Internal physical Setting row identity used for
+            compare-and-swap mutations. It is deliberately excluded from
+            representation and equality and is never serialized to the API.
     """
 
     name: str
@@ -216,6 +219,7 @@ class ProcessConfigModel:
     parameters_schema: JsonObject | None = None
     template: str | None = None
     restart_nonce: str | None = None
+    setting_version_id: int | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -231,6 +235,16 @@ class ProcessStartResult:
     status: StartProcessStatus
     message: str
     public_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ProcessRunScope:
+    """Immutable authorization scope stamped on one active process run."""
+
+    public_id: str
+    process_name: str
+    role: ProcessRoleEnum | None
+    operator_public_id: str | None
 
 
 @dataclass

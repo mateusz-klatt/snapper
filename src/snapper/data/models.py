@@ -2604,6 +2604,7 @@ class ProcessRun(TemporalMixin, Base):
         ),
     )
     process_name: Mapped[str] = mapped_column(String(64), index=True)
+    operator_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True, index=True)
     wallet_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     role: Mapped[str] = mapped_column(String(16))
     lifecycle: Mapped[str] = mapped_column(String(16))

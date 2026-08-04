@@ -27,6 +27,7 @@ from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
+from snapper.application.process_manager.process_conflicts import ProcessConfigVersionConflictError
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
@@ -1065,14 +1066,14 @@ class TestGetProcessConfigs:
                 assert configs[0].lifecycle == ProcessLifecycleEnum.LONG_RUNNING
 
     @pytest.mark.asyncio
-    async def test_get_process_configs_unknown_role_defaults(
+    async def test_get_process_configs_unknown_role_is_rejected(
         self, launcher: ProcessLauncherService
     ) -> None:
-        """Test unknown role defaults to CORE.
+        """Test an unknown persisted role fails closed.
 
         Given: Config with unrecognized role value.
         When: get_process_configs is called.
-        Then: Role defaults to CORE.
+        Then: The malformed config is omitted from runnable configs.
         """
         mock_setting = MagicMock()
         mock_setting.key = "process_test"
@@ -1102,8 +1103,7 @@ class TestGetProcessConfigs:
             ) as mock_registry:
                 mock_registry.return_value = {}
                 configs = await launcher.get_process_configs()
-                assert len(configs) == 1
-                assert configs[0].role == ProcessRoleEnum.CORE
+                assert configs == []
 
     @pytest.mark.asyncio
     async def test_get_process_configs_uses_metadata_parameters_schema(
@@ -1183,7 +1183,10 @@ class TestProcessRunRecords:
             mode="thread",
             class_path="test.TestClass",
             method="start",
-            parameters={},
+            parameters={
+                "operator_public_id": "desk-a",
+                "wallet_public_id": "wallet-a",
+            },
             lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
             role=ProcessRoleEnum.CORE,
             tags=("tag1", "tag2"),
@@ -1200,6 +1203,9 @@ class TestProcessRunRecords:
             run_id = await launcher._create_process_run_record(config, {"mode": "thread"})
             assert run_id is not None
             mock_session.add.assert_called_once()
+            added_run = mock_session.add.call_args.args[0]
+            assert added_run.operator_public_id == "desk-a"
+            assert added_run.wallet_public_id == "wallet-a"
             mock_session.commit.assert_called_once()
 
     @pytest.mark.asyncio
@@ -1242,6 +1248,8 @@ class TestProcessRunRecords:
         mock_run = MagicMock()
         mock_run.public_id = "test-run-id"
         mock_run.process_name = "test-proc"
+        mock_run.operator_public_id = "desk-a"
+        mock_run.wallet_public_id = "wallet-a"
         mock_run.role = "worker"
         mock_run.lifecycle = "transient"
         mock_run.parameters = None
@@ -1269,6 +1277,9 @@ class TestProcessRunRecords:
             )
             assert mock_session.execute.call_count == 2
             mock_session.add.assert_called_once()
+            successor = mock_session.add.call_args.args[0]
+            assert successor.operator_public_id == "desk-a"
+            assert successor.wallet_public_id == "wallet-a"
             mock_session.commit.assert_called_once()
 
 
@@ -1492,6 +1503,8 @@ class TestGetRecentRuns:
         mock_run.sequence_id = 1
         mock_run.timestamp = datetime(2024, 1, 1, tzinfo=UTC)
         mock_run.process_name = "test_process"
+        mock_run.operator_public_id = "desk-a"
+        mock_run.wallet_public_id = "wallet-a"
         mock_run.status = "succeeded"
         mock_run.role = "core"
         mock_run.lifecycle = "long-running"
@@ -1512,10 +1525,15 @@ class TestGetRecentRuns:
             mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             mock_repo.session.return_value.__aexit__ = AsyncMock()
             mock_get_repo.return_value = mock_repo
-            runs = await launcher.get_recent_runs(limit=10)
+            runs = await launcher.get_recent_runs(
+                strategy_operator_public_ids=None,
+                limit=10,
+            )
             assert len(runs) == 1
             assert runs[0]["public_id"] == "run-123"
             assert runs[0]["process_name"] == "test_process"
+            assert runs[0]["operator_public_id"] == "desk-a"
+            assert runs[0]["wallet_public_id"] == "wallet-a"
             assert runs[0]["tags"] == ["tag1"]
 
 
@@ -1790,6 +1808,7 @@ class TestUpdateProcessConfig:
         mock_result.scalar_one_or_none.return_value = existing
         mock_session.execute = AsyncMock(return_value=mock_result)
         mock_session.commit = AsyncMock()
+        mock_session.rollback = AsyncMock()
         mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
         mock_repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
         return mock_repo, mock_session
@@ -1805,6 +1824,9 @@ class TestUpdateProcessConfig:
             A mock Setting with category/description/is_encrypted set.
         """
         existing = MagicMock()
+        existing.id = 41
+        existing.public_id = "setting-public-id"
+        existing.key = "process_p"
         existing.value = json.dumps(value)
         existing.category = "process"
         existing.description = None
@@ -1819,7 +1841,7 @@ class TestUpdateProcessConfig:
 
         Given: an active config with enabled=True and extra parameters,
         When: update_process_config(enabled=False) is called,
-        Then: close_and_insert persists enabled=False with parameters intact,
+        Then: the exact-version successor persists enabled=False with parameters intact,
             no restart_nonce added, and the operator principal stamped.
         """
         existing = self._existing_setting(
@@ -1831,21 +1853,25 @@ class TestUpdateProcessConfig:
                 "snapper.application.process_manager.registry_syncer.get_repository",
                 return_value=mock_repo,
             ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-            ) as mock_cai,
+            patch.object(
+                launcher._registry_syncer,
+                "_close_expected_process_setting",
+                new=AsyncMock(return_value=existing),
+            ) as mock_close,
         ):
             await launcher._registry_syncer.update_process_config(
-                name="p", enabled=False, updated_by="alice"
+                name="p",
+                expected_setting_version_id=41,
+                enabled=False,
+                updated_by="alice",
             )
-        await_args = mock_cai.await_args
-        assert await_args is not None
-        written = json.loads(await_args.kwargs["new_values"]["value"])
+        successor = mock_session.add.call_args.args[0]
+        written = json.loads(successor.value)
         assert written["enabled"] is False
         assert written["parameters"] == {"k": "v"}
         assert "restart_nonce" not in written
-        assert await_args.kwargs["new_values"]["updated_by"] == "alice"
+        assert successor.updated_by == "alice"
+        mock_close.assert_awaited_once()
         mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -1865,112 +1891,84 @@ class TestUpdateProcessConfig:
                 "snapper.application.process_manager.registry_syncer.get_repository",
                 return_value=mock_repo,
             ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-            ) as mock_cai,
+            patch.object(
+                launcher._registry_syncer,
+                "_close_expected_process_setting",
+                new=AsyncMock(return_value=existing),
+            ),
         ):
             await launcher._registry_syncer.update_process_config(
-                name="p", restart_nonce="n1", updated_by="bob"
+                name="p",
+                expected_setting_version_id=41,
+                restart_nonce="n1",
+                updated_by="bob",
             )
-        await_args = mock_cai.await_args
-        assert await_args is not None
-        written = json.loads(await_args.kwargs["new_values"]["value"])
+        successor = mock_repo.session.return_value.__aenter__.return_value.add.call_args.args[0]
+        written = json.loads(successor.value)
         assert written["restart_nonce"] == "n1"
         assert written["enabled"] is True
 
     @pytest.mark.asyncio
-    async def test_retried_nonce_update_writes_identical_harmless_versions(
+    async def test_retried_nonce_update_with_stale_version_conflicts(
         self, launcher: ProcessLauncherService
     ) -> None:
-        """§8 PATCH retry idempotency (syncer leg): a re-sent nonce write is harmless.
-
-        Given: an active config with enabled=True and extra parameters behind
-            a STATEFUL close_and_insert stub — every write becomes the Setting
-            the NEXT active-row read returns, mirroring the real SCD2 table,
-        When: update_process_config(restart_nonce='n1') is called TWICE (the
-            client retried the same PATCH after a lost response), so the
-            second call reads a Setting whose value ALREADY carries
-            restart_nonce='n1' (asserted between the calls),
-        Then: the second write still succeeds against the first written
-            version and both SCD2 versions carry EQUAL JSON — same
-            restart_nonce and every other key round-tripped — so the
-            reconcile loop's equal-nonce no-op is the only dedup needed
-            downstream.
-        """
+        """A retried write cannot replace a successor it never authorized."""
         existing = self._existing_setting(
             {"class": "a.B", "enabled": True, "mode": "thread", "parameters": {"k": "v"}}
         )
-        current: dict[str, MagicMock] = {"setting": existing}
-
-        async def _read_active(*args: object, **kwargs: object) -> MagicMock:
-            result = MagicMock()
-            result.scalar_one_or_none.return_value = current["setting"]
-            return result
-
-        def _persist_version(
-            *,
-            session: object,
-            model: object,
-            match_filters: object,
-            new_values: dict[str, object],
-            bus_time: object,
-        ) -> None:
-            successor = MagicMock()
-            successor.value = new_values["value"]
-            successor.category = new_values["category"]
-            successor.description = new_values["description"]
-            successor.is_encrypted = new_values["is_encrypted"]
-            current["setting"] = successor
-
-        mock_repo = MagicMock()
-        mock_session = MagicMock()
-        mock_session.execute = AsyncMock(side_effect=_read_active)
-        mock_session.commit = AsyncMock()
-        mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
+        mock_repo, mock_session = self._mock_repo_with_existing(existing)
+        close_mock = AsyncMock(side_effect=[existing, ProcessConfigVersionConflictError("p")])
         with (
             patch(
                 "snapper.application.process_manager.registry_syncer.get_repository",
                 return_value=mock_repo,
             ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-                side_effect=_persist_version,
-            ) as mock_cai,
+            patch.object(
+                launcher._registry_syncer,
+                "_close_expected_process_setting",
+                new=close_mock,
+            ),
         ):
             await launcher._registry_syncer.update_process_config(
-                name="p", restart_nonce="n1", updated_by="alice"
+                name="p",
+                expected_setting_version_id=41,
+                restart_nonce="n1",
+                updated_by="alice",
             )
-            assert json.loads(current["setting"].value)["restart_nonce"] == "n1"
-            await launcher._registry_syncer.update_process_config(
-                name="p", restart_nonce="n1", updated_by="alice"
-            )
-        assert mock_cai.await_count == 2
-        first = json.loads(mock_cai.await_args_list[0].kwargs["new_values"]["value"])
-        second = json.loads(mock_cai.await_args_list[1].kwargs["new_values"]["value"])
-        assert first == second
-        assert second["restart_nonce"] == "n1"
-        assert second["enabled"] is True
-        assert second["parameters"] == {"k": "v"}
-        assert second["class"] == "a.B"
+            with pytest.raises(ProcessConfigVersionConflictError):
+                await launcher._registry_syncer.update_process_config(
+                    name="p",
+                    expected_setting_version_id=41,
+                    restart_nonce="n1",
+                    updated_by="alice",
+                )
+        assert close_mock.await_count == 2
+        assert mock_session.add.call_count == 1
+        mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_update_raises_keyerror_when_config_absent(
+    async def test_update_absent_or_stale_config_raises_version_conflict(
         self, launcher: ProcessLauncherService
     ) -> None:
-        """A missing active config raises KeyError (the REST layer maps to 404)."""
+        """A missing or stale exact version raises the same opaque conflict."""
         mock_repo, _ = self._mock_repo_with_existing(None)
         with (
             patch(
                 "snapper.application.process_manager.registry_syncer.get_repository",
                 return_value=mock_repo,
             ),
-            pytest.raises(KeyError),
+            patch.object(
+                launcher._registry_syncer,
+                "_close_expected_process_setting",
+                new=AsyncMock(side_effect=ProcessConfigVersionConflictError("ghost")),
+            ),
+            pytest.raises(ProcessConfigVersionConflictError),
         ):
             await launcher._registry_syncer.update_process_config(
-                name="ghost", enabled=True, updated_by="alice"
+                name="ghost",
+                expected_setting_version_id=999,
+                enabled=True,
+                updated_by="alice",
             )
 
     @pytest.mark.asyncio
@@ -1982,7 +1980,7 @@ class TestUpdateProcessConfig:
         Given: an active strategy config with class/enabled/role/template and
             old parameters,
         When: update_process_config_parameters(parameters={new}) is called,
-        Then: close_and_insert persists the new parameters, every other config
+        Then: the exact-version successor persists the new parameters, every other config
             key survives, NO restart_nonce is added, and the persisted
             parameters dict is returned.
         """
@@ -2007,41 +2005,52 @@ class TestUpdateProcessConfig:
                 "snapper.application.process_manager.registry_syncer.get_repository",
                 return_value=mock_repo,
             ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-            ) as mock_cai,
+            patch.object(
+                launcher._registry_syncer,
+                "_close_expected_process_setting",
+                new=AsyncMock(return_value=existing),
+            ),
         ):
             returned = await launcher._registry_syncer.update_process_config_parameters(
-                name="p", parameters=new_params, updated_by="alice"
+                name="p",
+                expected_setting_version_id=41,
+                parameters=new_params,
+                updated_by="alice",
             )
-        await_args = mock_cai.await_args
-        assert await_args is not None
-        written = json.loads(await_args.kwargs["new_values"]["value"])
+        successor = mock_session.add.call_args.args[0]
+        written = json.loads(successor.value)
         assert written["parameters"] == new_params
         assert written["class"] == "a.B"
         assert written["enabled"] is True
         assert written["role"] == "strategy"
         assert "restart_nonce" not in written
-        assert await_args.kwargs["new_values"]["updated_by"] == "alice"
+        assert successor.updated_by == "alice"
         assert returned == new_params
         mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_update_parameters_raises_keyerror_when_config_absent(
+    async def test_update_parameters_absent_or_stale_raises_version_conflict(
         self, launcher: ProcessLauncherService
     ) -> None:
-        """A missing active config raises KeyError (the REST layer maps to 404)."""
+        """A missing or stale exact version raises the same opaque conflict."""
         mock_repo, _ = self._mock_repo_with_existing(None)
         with (
             patch(
                 "snapper.application.process_manager.registry_syncer.get_repository",
                 return_value=mock_repo,
             ),
-            pytest.raises(KeyError),
+            patch.object(
+                launcher._registry_syncer,
+                "_close_expected_process_setting",
+                new=AsyncMock(side_effect=ProcessConfigVersionConflictError("ghost")),
+            ),
+            pytest.raises(ProcessConfigVersionConflictError),
         ):
             await launcher._registry_syncer.update_process_config_parameters(
-                name="ghost", parameters={}, updated_by="alice"
+                name="ghost",
+                expected_setting_version_id=999,
+                parameters={},
+                updated_by="alice",
             )
 
 
@@ -3311,7 +3320,11 @@ class TestEmitSitesIntegration:
         launcher.get_process_configs = AsyncMock(return_value=[])
 
         await launcher.update_process_config(
-            name="momentum", enabled=False, updated_by="op", is_strategy=True
+            name="momentum",
+            expected_setting_version_id=41,
+            enabled=False,
+            updated_by="op",
+            is_strategy=True,
         )
         topics = [topic for topic, _ in publisher.sent]
         assert any(t.startswith("processes.events.configured.") for t in topics)
@@ -3329,7 +3342,10 @@ class TestEmitSitesIntegration:
         launcher.get_process_configs = AsyncMock(return_value=[])
 
         await launcher.update_process_config(
-            name="kraken_feed_publisher", restart_nonce="n1", updated_by="op"
+            name="kraken_feed_publisher",
+            expected_setting_version_id=41,
+            restart_nonce="n1",
+            updated_by="op",
         )
         topics = [topic for topic, _ in publisher.sent]
         assert any(t.startswith("processes.events.configured.") for t in topics)
@@ -3356,6 +3372,7 @@ class TestEmitSitesIntegration:
 
         returned = await launcher.update_process_config_parameters(
             name="momentum",
+            expected_setting_version_id=41,
             parameters={"operator_public_id": "label:default"},
             updated_by="op",
         )

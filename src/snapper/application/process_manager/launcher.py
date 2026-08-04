@@ -22,12 +22,15 @@ import re
 import time
 import zlib
 from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 from typing import Final
+from typing import TypedDict
+from typing import Unpack
 from typing import cast
 from uuid import uuid7
 
@@ -56,10 +59,13 @@ from snapper.application.process_manager.executor_topology import resolve_execut
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.process_manager.models import ProcessRunScope
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import ProcessStatusResult
 from snapper.application.process_manager.models import ProcessStopResult
 from snapper.application.process_manager.models import RegisterableProcess
+from snapper.application.process_manager.process_conflicts import ProcessConfigVersionConflictError
+from snapper.application.process_manager.process_conflicts import ProcessRunVersionConflictError
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.run_recorder import ProcessRunRecorder
@@ -69,6 +75,7 @@ from snapper.application.process_manager.strategy_scope import classify_strategy
 from snapper.application.process_manager.strategy_scope import (
     enforce_classified_strategy_scope_complete,
 )
+from snapper.application.process_manager.strategy_scope import resolve_effective_process_role
 from snapper.application.services.market_persist_policy import MarketPersistPolicy
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
@@ -195,6 +202,14 @@ _EXECUTOR_INSTANCE_RE: Final[re.Pattern[str]] = re.compile(
 )
 """Per-wallet executor instance names as minted by spawn_per_wallet_executors."""
 _MAX_TOTAL_FAILED_RESTARTS: Final[int] = 20
+
+
+class _ProcessConfigUpdateOptions(TypedDict, total=False):
+    """Optional desired-state and projection fields for one config write."""
+
+    enabled: bool | None
+    restart_nonce: str | None
+    is_strategy: bool
 
 
 class _DesiredState(StrEnum):
@@ -338,6 +353,7 @@ def _copy_process_config_with_mode(
         parameters_schema=config.parameters_schema,
         template=config.template,
         restart_nonce=config.restart_nonce,
+        setting_version_id=config.setting_version_id,
     )
 
 
@@ -368,6 +384,7 @@ def _copy_process_config_with_parameters(
         parameters_schema=config.parameters_schema,
         template=config.template,
         restart_nonce=config.restart_nonce,
+        setting_version_id=config.setting_version_id,
     )
 
 
@@ -817,6 +834,21 @@ class ProcessLauncherService:
     ) -> None:
         """Delegate to run_recorder.update_run_record."""
         await self._run_recorder.update_run_record(public_id, status, result=result, error=error)
+
+    async def get_active_process_run_scope(self, name: str) -> ProcessRunScope | None:
+        """Return immutable authorization evidence for the launcher's active run.
+
+        Args:
+            name: Logical process name whose current run is requested.
+
+        Returns:
+            Immutable active-run scope, or None when the launcher has no
+            matching active run.
+        """
+        public_id = self.active_runs.get(name)
+        if public_id is None:
+            return None
+        return await self._run_recorder.get_active_run_scope(public_id, name)
 
     async def _finalize_process_run(
         self,
@@ -1513,10 +1545,10 @@ class ProcessLauncherService:
     ) -> ProcessConfigModel:
         """Return ``config`` with boot-time strategy wallet scope resolved.
 
-        Non-strategy configs return unchanged. Strategy configs use their
-        persisted operator when present; otherwise boot resolves against
-        the admin active-wallet catalogue. Explicit persisted wallet IDs
-        pass through unchanged.
+        Non-strategy configs return unchanged. Strategy configs require their
+        persisted operator and resolve only inside that desk. Ownerless legacy
+        strategies fail closed at boot and require an explicit global-admin
+        repair/start operation. Explicit persisted wallet IDs pass through.
 
         Args:
             config: Enabled process configuration selected for autostart.
@@ -1534,6 +1566,8 @@ class ProcessLauncherService:
             class_path=config.class_path,
             raw_parameters=config.parameters,
             registry_name=config.template or config.name,
+            process_name=config.name,
+            template=config.template,
         )
         if not classification.treat_as_strategy:
             return config
@@ -1542,7 +1576,7 @@ class ProcessLauncherService:
             repository,
             classification=classification,
             principal_operator_public_ids=None,
-            allow_admin_lookup_without_operator=True,
+            allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=True,
         )
@@ -1591,7 +1625,8 @@ class ProcessLauncherService:
                 started_count += 1
             except StrategyScopeError, WalletAmbiguousError, WalletUnresolvedError:
                 logger.warning(
-                    "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+                    "strategy {} not started: scope unresolved/ambiguous; set "
+                    "operator_public_id and wallet_public_id",
                     config.name,
                 )
                 failed_count += 1
@@ -3755,6 +3790,7 @@ class ProcessLauncherService:
         name: str,
         config_dict: dict[str, Any],
         autostart_enabled: bool,
+        setting_version_id: int | None = None,
     ) -> ProcessConfigModel:
         """Build ProcessConfigModel for start_process_by_name.
 
@@ -3766,6 +3802,7 @@ class ProcessLauncherService:
             name: Process name.
             config_dict: Parsed and overridden config dictionary.
             autostart_enabled: Resolved autostart value.
+            setting_version_id: Active Setting version used for later CAS writes.
 
         Returns:
             Fully resolved ProcessConfigModel.
@@ -3775,9 +3812,14 @@ class ProcessLauncherService:
         lifecycle_raw = config_dict.get("lifecycle")
         if lifecycle_raw is None:
             lifecycle_raw = entry.lifecycle if entry else ProcessLifecycleEnum.LONG_RUNNING
-        role_raw = config_dict.get("role")
-        if role_raw is None:
-            role_raw = entry.role if entry else ProcessRoleEnum.CORE
+        role, _row_role, _registry_role = resolve_effective_process_role(
+            raw_role=config_dict.get("role"),
+            process_name=name,
+            template=config_dict.get("template"),
+            registry_name=None,
+            class_path=config_dict.get("class"),
+            raw_parameters=config_dict.get("parameters"),
+        )
         restart_policy_raw = config_dict.get("restart_policy")
         if restart_policy_raw is None:
             restart_policy_raw = (
@@ -3799,12 +3841,13 @@ class ProcessLauncherService:
             parameters=config_dict.get("parameters", {}),
             note=config_dict.get("note"),
             lifecycle=self._resolve_lifecycle(lifecycle_raw, name),
-            role=self._resolve_role(role_raw, name),
+            role=role,
             restart_policy=resolve_restart_policy(restart_policy_raw, name),
             tags=tags_tuple,
             parameters_schema=parameters_schema,
             template=config_dict.get("template"),
             restart_nonce=config_dict.get("restart_nonce"),
+            setting_version_id=setting_version_id,
         )
 
     async def _load_config_for_start_by_name(
@@ -3812,6 +3855,7 @@ class ProcessLauncherService:
         name: str,
         mode: ProcessMode | None,
         parameters: dict[str, Any] | None,
+        expected_setting_version_id: int | None,
     ) -> tuple[dict[str, Any], ProcessConfigModel] | ProcessStartResult:
         """Load and resolve the persisted config used by ``start_process_by_name``."""
         repository = get_repository(self.settings.db_url)
@@ -3826,10 +3870,41 @@ class ProcessLauncherService:
                     status=StartProcessStatusEnum.ERROR,
                     message=f"Process '{name}' not found in configuration",
                 )
+            if (
+                expected_setting_version_id is not None
+                and setting.id != expected_setting_version_id
+            ):
+                raise ProcessConfigVersionConflictError(name)
             config_dict = cast(dict[str, Any], json.loads(setting.value))
             autostart_enabled = self._apply_overrides_to_config_dict(config_dict, mode, parameters)
-            config = self._build_config_for_start_by_name(name, config_dict, autostart_enabled)
+            config = self._build_config_for_start_by_name(
+                name,
+                config_dict,
+                autostart_enabled,
+                setting.id,
+            )
         return config_dict, config
+
+    async def _assert_process_setting_version_current(
+        self,
+        name: str,
+        expected_setting_version_id: int | None,
+    ) -> None:
+        """Require the authorized Setting version at the lifecycle barrier."""
+        if expected_setting_version_id is None:
+            return
+        repository = get_repository(self.settings.db_url)
+        config_key = f"process_{name}"
+        async with repository.session() as session:
+            result = await session.execute(
+                select(Setting.id).where(
+                    Setting.key == config_key,
+                    *where_active_now(Setting),
+                )
+            )
+            active_setting_version_id = result.scalar_one_or_none()
+        if active_setting_version_id != expected_setting_version_id:
+            raise ProcessConfigVersionConflictError(name)
 
     def _reject_external_process_start(
         self,
@@ -3895,12 +3970,18 @@ class ProcessLauncherService:
         self,
         name: str,
         config: ProcessConfigModel,
+        expected_setting_version_id: int | None,
     ) -> ProcessStartResult:
         """Start a resolved process config under the per-process restart lock."""
         was_watchdog_managed = name in self._desired_state
-        await self._cancel_pending_restart(name)
         try:
             async with self._restart_lock_for(name):
+                await self._assert_process_setting_version_current(
+                    name,
+                    expected_setting_version_id,
+                )
+                await self._cancel_restart_tasks_locked(name)
+                self._terminal_no_restart_generation.pop(name, None)
                 running_result = self._already_running_start_result(name)
                 if running_result is not None:
                     return running_result
@@ -3909,6 +3990,8 @@ class ProcessLauncherService:
                 stopped_result = await self._handle_manual_start_stop_race(name)
                 if stopped_result is not None:
                     return stopped_result
+        except ProcessConfigVersionConflictError:
+            raise
         except Exception as exc:
             if was_watchdog_managed:
                 self._rearm_recovery_after_manual_start_failure(name)
@@ -4073,9 +4156,10 @@ class ProcessLauncherService:
         prior_instance_config = self.instance_configs.get(name)
         self.instance_configs[name] = instance_config
         was_watchdog_managed = name in self._desired_state
-        await self._cancel_pending_restart(name)
         try:
             async with self._restart_lock_for(name):
+                await self._cancel_restart_tasks_locked(name)
+                self._terminal_no_restart_generation.pop(name, None)
                 running_result = self._already_running_start_result(name)
                 if running_result is not None:
                     if prior_instance_config is not None:
@@ -4123,10 +4207,10 @@ class ProcessLauncherService:
         4. Apply the optional ``mode`` override on the resolved config
            so the operator's selection in the execution-mode modal
            (Thread vs Process) actually takes effect at start time.
-        5. Cancel any pending watchdog restart for the name, then call
-           :meth:`start_process` UNDER ``_restart_lock_for(name)`` with an
-           in-lock re-check of ``started_processes`` (returning
+        5. Under ``_restart_lock_for(name)``, cancel any pending watchdog
+           restart and re-check ``started_processes`` (returning
            ``ALREADY_RUNNING`` if a watchdog respawn won the race), and
+           then call :meth:`start_process` while still holding that lock. Also
            register the live config in ``instance_configs`` so the API
            surface keeps mirroring it. The boot-time per-wallet spawner
            (:meth:`_spawn_one_per_wallet_instance`) does NOT take the lock
@@ -4160,7 +4244,12 @@ class ProcessLauncherService:
         """
         running_result = self._already_running_start_result(name)
         if running_result is not None:
-            return running_result
+            async with self._restart_lock_for(name):
+                running_result = self._already_running_start_result(name)
+                if running_result is not None:
+                    await self._cancel_restart_tasks_locked(name)
+                    self._terminal_no_restart_generation.pop(name, None)
+                    return running_result
         target = self._resolve_per_wallet_start_target(name)
         if isinstance(target, ProcessStartResult):
             return target
@@ -4183,6 +4272,7 @@ class ProcessLauncherService:
         name: str,
         mode: ProcessMode | None = None,
         parameters: dict[str, Any] | None = None,
+        expected_setting_version_id: int | None = None,
     ) -> ProcessStartResult:
         """Start a process by its registered name.
 
@@ -4218,11 +4308,11 @@ class ProcessLauncherService:
             name: Process name from registry.
             mode: Execution mode override (thread/process).
             parameters: Constructor parameters override for the process.
+            expected_setting_version_id: Setting version authorized by the caller.
 
         Returns:
             Typed result with operation status, message, and optional public_id.
         """
-        self._terminal_no_restart_generation.pop(name, None)
         if is_executor_instance(name):
             return await self.start_per_wallet_instance_by_name(name, mode=mode)
         if is_executor_template(name):
@@ -4234,16 +4324,30 @@ class ProcessLauncherService:
                 ),
             )
         running_result = self._already_running_start_result(name)
-        if running_result is not None:
-            return running_result
-        loaded = await self._load_config_for_start_by_name(name, mode, parameters)
+        if running_result is not None and expected_setting_version_id is None:
+            async with self._restart_lock_for(name):
+                running_result = self._already_running_start_result(name)
+                if running_result is not None:
+                    await self._cancel_restart_tasks_locked(name)
+                    self._terminal_no_restart_generation.pop(name, None)
+                    return running_result
+        loaded = await self._load_config_for_start_by_name(
+            name,
+            mode,
+            parameters,
+            expected_setting_version_id,
+        )
         if isinstance(loaded, ProcessStartResult):
             return loaded
         config_dict, config = loaded
         external_result = self._reject_external_process_start(name, config, config_dict)
         if external_result is not None:
             return external_result
-        return await self._start_loaded_process_by_name(name, config)
+        return await self._start_loaded_process_by_name(
+            name,
+            config,
+            expected_setting_version_id,
+        )
 
     async def _cancel_pending_restart(self, name: str) -> None:
         """Cancel and join every pending delayed-restart task for ``name``.
@@ -4291,7 +4395,42 @@ class ProcessLauncherService:
                 await task
         del self.process_tasks[name]
 
-    async def stop_process_by_name(self, name: str) -> ProcessStopResult:
+    async def _stop_process_under_restart_lock(self, name: str) -> ProcessStopResult:
+        """Stop one process while the caller owns its per-name restart lock."""
+        await self._cancel_restart_tasks_locked(name)
+        live_task = self.process_tasks.get(name)
+        has_live_task = live_task is not None and not live_task.done()
+        if name not in self.started_processes and not has_live_task:
+            logger.warning(f"Process '{name}' is not running")
+            self._clear_watchdog_state(name)
+            self._unpark(name)
+            return ProcessStopResult(
+                status=StopProcessStatusEnum.NOT_RUNNING,
+                message=f"Process '{name}' is not running",
+            )
+        self.expected_terminations.add(name)
+        await self._cancel_process_task(name)
+        instance = self.started_processes.get(name)
+        if instance is not None:
+            logger.info(f"Stopping process '{name}'")
+            await instance.stop()
+        self.started_processes.pop(name, None)
+        self.process_lifecycles.pop(name, None)
+        self.process_roles.pop(name, None)
+        logger.info(f"Process '{name}' stopped successfully")
+        await self._finalize_process_run(name, ProcessRunStatusEnum.CANCELLED)
+        self._clear_watchdog_state(name)
+        self._unpark(name)
+        return ProcessStopResult(
+            status=StopProcessStatusEnum.SUCCESS,
+            message=f"Process '{name}' stopped successfully",
+        )
+
+    async def stop_process_by_name(
+        self,
+        name: str,
+        expected_run_public_id: str | None = None,
+    ) -> ProcessStopResult:
         """Stop a running process by name.
 
         Emits a ``processes.events.summary`` snapshot — and a
@@ -4331,46 +4470,32 @@ class ProcessLauncherService:
 
         Args:
             name: Process name to stop.
+            expected_run_public_id: Active run authorized by the caller, when bound.
 
         Returns:
             Typed result with operation status and message.
         """
-        self._desired_state[name] = _DesiredState.STOPPED
-        await self._cancel_pending_restart(name)
         was_strategy = self.process_roles.get(name) is ProcessRoleEnum.STRATEGY
         try:
+            if expected_run_public_id is None:
+                self._desired_state[name] = _DesiredState.STOPPED
+                await self._cancel_pending_restart(name)
             async with self._restart_lock_for(name):
-                await self._cancel_restart_tasks_locked(name)
-                live_task = self.process_tasks.get(name)
-                has_live_task = live_task is not None and not live_task.done()
-                if name not in self.started_processes and not has_live_task:
-                    logger.warning(f"Process '{name}' is not running")
-                    self._clear_watchdog_state(name)
-                    self._unpark(name)
-                    return ProcessStopResult(
-                        status=StopProcessStatusEnum.NOT_RUNNING,
-                        message=f"Process '{name}' is not running",
-                    )
-                self.expected_terminations.add(name)
-                await self._cancel_process_task(name)
-                instance = self.started_processes.get(name)
-                if instance is not None:
-                    logger.info(f"Stopping process '{name}'")
-                    await instance.stop()
-                self.started_processes.pop(name, None)
-                self.process_lifecycles.pop(name, None)
-                self.process_roles.pop(name, None)
-                logger.info(f"Process '{name}' stopped successfully")
-                await self._finalize_process_run(name, ProcessRunStatusEnum.CANCELLED)
-                self._clear_watchdog_state(name)
-                self._unpark(name)
+                if (
+                    expected_run_public_id is not None
+                    and self.active_runs.get(name) != expected_run_public_id
+                ):
+                    raise ProcessRunVersionConflictError(name)
+                self._desired_state[name] = _DesiredState.STOPPED
+                result = await self._stop_process_under_restart_lock(name)
+            if result.status is not StopProcessStatusEnum.SUCCESS:
+                return result
             await self._emit_summary_snapshot()
             if was_strategy:
                 await self._emit_strategy_list_snapshot()
-            return ProcessStopResult(
-                status=StopProcessStatusEnum.SUCCESS,
-                message=f"Process '{name}' stopped successfully",
-            )
+            return result
+        except ProcessRunVersionConflictError:
+            raise
         except Exception as e:
             logger.error(f"Failed to stop process '{name}': {e}")
             return ProcessStopResult(status=StopProcessStatusEnum.ERROR, message=str(e))
@@ -4407,19 +4532,26 @@ class ProcessLauncherService:
     async def get_recent_runs(
         self,
         *,
+        strategy_operator_public_ids: Sequence[str] | None,
         limit: int = 50,
         name: str | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve recent process run records.
 
         Args:
+            strategy_operator_public_ids: Strategy desks visible to the
+                caller, empty for core-only, or ``None`` for global/internal.
             limit: Maximum number of records to return.
             name: Optional process name filter.
 
         Returns:
             List of run record dictionaries.
         """
-        return await self._run_recorder.get_recent_runs(limit=limit, name=name)
+        return await self._run_recorder.get_recent_runs(
+            strategy_operator_public_ids=strategy_operator_public_ids,
+            limit=limit,
+            name=name,
+        )
 
     async def get_core_health(self) -> HealthStatus:
         """Check health of enabled long-running CORE processes.
@@ -4566,10 +4698,9 @@ class ProcessLauncherService:
         self,
         *,
         name: str,
-        enabled: bool | None = None,
-        restart_nonce: str | None = None,
+        expected_setting_version_id: int,
         updated_by: str,
-        is_strategy: bool = False,
+        **updates: Unpack[_ProcessConfigUpdateOptions],
     ) -> None:
         """Mutate a process's DB desired-state (enabled / restart nonce).
 
@@ -4584,12 +4715,10 @@ class ProcessLauncherService:
 
         Args:
             name: Process name whose desired state to mutate.
-            enabled: New enabled flag, or None to leave it unchanged.
-            restart_nonce: New restart generation token, or None to leave
-                it unchanged.
+            expected_setting_version_id: Active Setting version authorized by the caller.
             updated_by: Principal recorded in the temporal audit trail.
-            is_strategy: Whether the target carries the STRATEGY role, so
-                the strategy-list snapshot is refreshed too.
+            updates: Optional enabled state, restart generation, and whether
+                the target is a strategy requiring a strategy-list snapshot.
 
         Raises:
             KeyError: If no active config exists for ``name`` (mapped to
@@ -4597,19 +4726,21 @@ class ProcessLauncherService:
         """
         await self._registry_syncer.update_process_config(
             name=name,
-            enabled=enabled,
-            restart_nonce=restart_nonce,
+            expected_setting_version_id=expected_setting_version_id,
+            enabled=updates.get("enabled"),
+            restart_nonce=updates.get("restart_nonce"),
             updated_by=updated_by,
         )
         await self._emit_configured_snapshot()
         await self._emit_summary_snapshot()
-        if is_strategy:
+        if updates.get("is_strategy", False):
             await self._emit_strategy_list_snapshot()
 
     async def update_process_config_parameters(
         self,
         *,
         name: str,
+        expected_setting_version_id: int,
         parameters: dict[str, Any],
         updated_by: str,
     ) -> dict[str, Any]:
@@ -4624,6 +4755,7 @@ class ProcessLauncherService:
 
         Args:
             name: Process name whose parameters to replace.
+            expected_setting_version_id: Active Setting version authorized by the caller.
             parameters: The new full ``parameters`` dict to persist.
             updated_by: Principal recorded in the temporal audit trail.
 
@@ -4637,6 +4769,7 @@ class ProcessLauncherService:
         """
         persisted = await self._registry_syncer.update_process_config_parameters(
             name=name,
+            expected_setting_version_id=expected_setting_version_id,
             parameters=parameters,
             updated_by=updated_by,
         )

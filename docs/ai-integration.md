@@ -479,6 +479,13 @@ to `caps_enforcer_getter` at registration.
     out-of-membership `operator_public_id` values when the caller's effective
     grant lacks `impersonate:operator`, rechecks wallet scope against active
     grants on every call, and fails closed on any cap violation.
+    When `operator_public_id` is omitted, Snapper binds the caller's primary
+    desk. Every token without a primary desk, including a globally scoped
+    admin token, must provide an explicit non-blank value; otherwise the tool returns
+    `invalid_argument` before wallet lookup or persistence. The selected desk
+    and wallet must be covered by the same active desk-wallet grant. Global
+    scope widens which explicit desk may be selected; it never permits an
+    unattributed order.
     Validates order params with the same evaluator rule as REST:
     `price` is required for `limit`/`stop_limit` and `stop_price` is
     required for `stop`/`stop_limit` order types.

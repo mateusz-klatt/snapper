@@ -4,25 +4,40 @@ Provides database operations for creating, updating, and querying
 process run records that track execution history.
 """
 
+from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 from typing import Any
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy import and_
 from sqlalchemy import desc
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.application.process_manager.models import ProcessConfigModel
+from snapper.application.process_manager.models import ProcessRunScope
+from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.process_manager.strategy_scope import resolve_process_role_evidence
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import ProcessRun
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+
+def _config_scope_public_id(config: ProcessConfigModel, field: str) -> str | None:
+    """Read one resolved scope identifier from a launch configuration."""
+    value = config.parameters.get(field)
+    if not isinstance(value, str) or not value:
+        return None
+    return value
 
 
 class ProcessRunRecorder:
@@ -66,6 +81,8 @@ class ProcessRunRecorder:
             run = ProcessRun(
                 public_id=public_id,
                 process_name=config.name,
+                operator_public_id=_config_scope_public_id(config, "operator_public_id"),
+                wallet_public_id=_config_scope_public_id(config, "wallet_public_id"),
                 role=config.role.value,
                 lifecycle=config.lifecycle.value,
                 status=ProcessRunStatusEnum.RUNNING.value,
@@ -115,6 +132,8 @@ class ProcessRunRecorder:
             new_run = ProcessRun(
                 public_id=process_run.public_id,
                 process_name=process_run.process_name,
+                operator_public_id=process_run.operator_public_id,
+                wallet_public_id=process_run.wallet_public_id,
                 role=process_run.role,
                 lifecycle=process_run.lifecycle,
                 status=status.value,
@@ -132,15 +151,62 @@ class ProcessRunRecorder:
             session.add(new_run)
             await session.commit()
 
+    async def get_active_run_scope(
+        self,
+        public_id: str,
+        process_name: str,
+    ) -> ProcessRunScope | None:
+        """Return immutable authorization evidence for one active running run.
+
+        Args:
+            public_id: Exact run public ID captured by the launcher.
+            process_name: Logical process name the run must still belong to.
+
+        Returns:
+            Immutable scope for a matching active RUNNING row, or None when
+            the row is absent, terminal, or belongs to another process.
+        """
+        repository = get_repository(self.settings.db_url)
+        async with repository.session() as session:
+            result = await session.execute(
+                select(ProcessRun).where(
+                    ProcessRun.public_id == public_id,
+                    *where_active_now(ProcessRun),
+                )
+            )
+            run = result.scalar_one_or_none()
+        if (
+            run is None
+            or run.process_name != process_name
+            or run.status != ProcessRunStatusEnum.RUNNING.value
+        ):
+            return None
+        if not isinstance(run.role, str) or not run.role:
+            raise StrategyScopeError("invalid active process run role")
+        role = resolve_process_role_evidence(
+            (run.role,),
+            invalid_detail="invalid active process run role",
+        )
+        return ProcessRunScope(
+            public_id=run.public_id,
+            process_name=run.process_name,
+            role=role,
+            operator_public_id=run.operator_public_id,
+        )
+
     async def get_recent_runs(
         self,
         *,
+        strategy_operator_public_ids: Sequence[str] | None,
         limit: int = 50,
         name: str | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve recent process run history.
 
         Args:
+            strategy_operator_public_ids: Concrete desks whose strategy runs
+                may be returned, an empty sequence for core-only visibility,
+                or ``None`` for the trusted global/internal view.
             limit: Maximum number of runs to return.
             name: Filter by process name.
 
@@ -150,14 +216,27 @@ class ProcessRunRecorder:
         repository = get_repository(self.settings.db_url)
         async with repository.session() as session:
             pr_ts, pr_kt = where_active_now(ProcessRun)
-            stmt = (
-                select(ProcessRun)
-                .where(pr_ts, pr_kt)
-                .order_by(desc(ProcessRun.started_at))
-                .limit(limit)
-            )
+            stmt = select(ProcessRun).where(pr_ts, pr_kt)
+            if strategy_operator_public_ids is not None:
+                allowed_operators = tuple(dict.fromkeys(strategy_operator_public_ids))
+                shared_roles = tuple(
+                    role.value for role in ProcessRoleEnum if role is not ProcessRoleEnum.STRATEGY
+                )
+                if allowed_operators:
+                    stmt = stmt.where(
+                        or_(
+                            ProcessRun.role.in_(shared_roles),
+                            and_(
+                                ProcessRun.role == ProcessRoleEnum.STRATEGY.value,
+                                ProcessRun.operator_public_id.in_(allowed_operators),
+                            ),
+                        )
+                    )
+                else:
+                    stmt = stmt.where(ProcessRun.role.in_(shared_roles))
             if name:
                 stmt = stmt.where(ProcessRun.process_name == name)
+            stmt = stmt.order_by(desc(ProcessRun.started_at)).limit(limit)
             result = await session.execute(stmt)
             runs = result.scalars().all()
         return [
@@ -167,6 +246,8 @@ class ProcessRunRecorder:
                 "sequence_id": run.sequence_id,
                 "timestamp": run.timestamp,
                 "process_name": run.process_name,
+                "operator_public_id": run.operator_public_id,
+                "wallet_public_id": run.wallet_public_id,
                 "status": run.status,
                 "role": run.role,
                 "lifecycle": run.lifecycle,

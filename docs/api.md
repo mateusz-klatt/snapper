@@ -1077,14 +1077,23 @@ X-CSRF-Token: <csrf_token>
 | `post_only` | boolean | no | Maker-only order flag (`false` default) |
 | `leverage` | int | no | Optional leverage multiplier |
 | `reduce_only` | boolean | no | Reduce-only flag for closing exposure (`false` default) |
-| `wallet_public_id` | string | no | Target wallet UUID; when omitted, the server resolves the caller's single accessible wallet for the requested mode |
-| `operator_public_id` | string | no | Operator identity |
+| `wallet_public_id` | string | no | Target wallet UUID; when omitted, the server resolves the caller's single accessible wallet for the requested mode and selected operator |
+| `operator_public_id` | string | no | Desk identity; omission binds the caller's primary desk, and every caller without a primary (including a global admin) must supply it explicitly |
 | `idempotency_key` | string | no | Dedup key (409 on duplicate) |
 | `ai_review_public_id` | string | no | Approved `ai_reviews` row cited for AI-mediated manual orders |
 
 **Response (200):** `ExecutionPlanResponse` envelope with plan details.
 
-**Errors:** 403 (disabled/forbidden), 409 (idempotency conflict), 422 (validation).
+The selected `operator_public_id` and `wallet_public_id` must be covered by the
+same active desk-wallet grant. A caller without effective
+`impersonate:operator` may select only one of its authenticated desks. The
+route fails closed rather than persisting an unattributed order when no primary
+or explicit desk is available. Global scope widens which explicit desk may be
+selected; it never waives desk attribution.
+
+**Errors:** 400 (blank or ambiguous desk attribution), 403
+(disabled/forbidden or desk-wallet scope mismatch), 409 (idempotency conflict),
+422 (validation).
 
 ### POST /api/orders/{plan_public_id}/cancel
 
@@ -2095,7 +2104,9 @@ List registered process templates that can be instantiated. Requires
 ### GET /api/processes/configured
 
 List configured process instances with runtime state. Requires
-`read:processes` permission.
+`read:processes` permission. Core infrastructure is shared; strategy rows are
+limited to the caller's desk memberships. An effective
+`impersonate:operator` grant retains the global administrative view.
 
 **Response (200):**
 
@@ -2144,7 +2155,10 @@ List configured process instances with runtime state. Requires
 ### GET /api/processes/summary
 
 Lightweight process category counts for the overview dashboard. Requires
-`read:system_status` permission.
+`read:system_status` permission. Core categories remain global, while strategy
+counts and per-process status rows are limited to the caller's desk
+memberships. An effective `impersonate:operator` grant retains the global
+administrative view.
 
 **Response (200):**
 
@@ -2178,7 +2192,8 @@ Lightweight process category counts for the overview dashboard. Requires
 Create a new process configuration from a registered template. A non-strategy
 template requires `manage:processes`. A strategy template requires
 `configure:strategies`; creating it enabled also requires `start:strategies`.
-Returns 201 on success.
+Every newly persisted strategy resolves to a concrete operator-wallet tuple;
+ownerless paper defaults are rejected. Returns 201 on success.
 
 **Request:**
 
@@ -2424,7 +2439,8 @@ operator/wallet/grant scope check (fail-closed) before the write.
 
 **Errors:** 404 (per-wallet executor instance or unknown process), 422 (bare
 executor template, or a `restart` without `restart_nonce`), 409 (`restart` of a
-disabled process), 403/400 (strategy operator/wallet/grant scope denied).
+disabled process, or the authorized config version was concurrently replaced;
+refresh and retry), 403/400 (strategy operator/wallet/grant scope denied).
 
 ### PATCH /api/processes/{name}/config
 
@@ -2510,11 +2526,18 @@ against the registry; an undeclared key returns 400).
 executor template), 400 (not a strategy, undeclared reference-identity key,
 blank/unresolved/ambiguous operator or wallet label, or wallet resolution
 failure), 403
-(operator not a member / missing wallet grant / output not covered).
+(operator not a member / missing wallet grant / output not covered), 409 (the
+authorized config version was concurrently replaced; refresh and retry).
 
 ### GET /api/processes/runs
 
-List historical process runs. Requires `read:processes` permission.
+List historical process runs. Requires `read:processes` permission. Core runs
+remain global; strategy runs are filtered in the database by immutable,
+first-class operator provenance before ordering and applying `limit`. Captured
+parameter JSON and the current strategy config are never authorization inputs.
+Legacy strategy runs with NULL operator provenance are global-admin-only. An
+effective `impersonate:operator` grant retains the global administrative view;
+the internal provenance fields are not added to the REST response contract.
 
 **Parameters:**
 
@@ -2562,7 +2585,8 @@ List historical process runs. Requires `read:processes` permission.
 ### GET /api/strategies
 
 List configured strategy processes with lightweight status. Requires
-`read:strategies` permission.
+`read:strategies` permission. Results are limited to the caller's desk
+memberships unless the principal has effective `impersonate:operator` scope.
 
 **Response (200):**
 

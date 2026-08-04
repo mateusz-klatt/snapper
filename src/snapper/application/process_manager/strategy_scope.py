@@ -1,16 +1,21 @@
 """Shared strategy scope classification and wallet resolution."""
 
+from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
+from typing import NotRequired
 from typing import Protocol
+from typing import TypedDict
+from typing import Unpack
 
 from pydantic import ValidationError
 
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.core.ids import is_uuid7
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ProcessRoleEnum
@@ -21,6 +26,7 @@ from snapper.data.repository_types import OperatorRow
 from snapper.data.repository_types import UserOperatorMembershipRow
 
 _STRATEGY_PARAMETER_KEYS = frozenset(("inputs", "outputs"))
+_REFERENCE_IDENTITY_KINDS = frozenset(("user", "operator", "wallet"))
 _STRATEGY_OPERATOR_REQUIRED_DETAIL = (
     "operator_public_id required for live strategy wallet resolution"
 )
@@ -58,6 +64,10 @@ class StrategyLabelUnresolvedError(StrategyScopeError):
 
 class StrategyLabelAmbiguousError(StrategyScopeError):
     """Raised when a ``label:`` scope reference matches multiple active rows."""
+
+
+class StrategyIdentityScopeError(StrategyScopeError):
+    """Raised when a declared identity is outside the strategy's desk scope."""
 
 
 class StrategyScopeRepository(WalletResolutionRepository, Protocol):
@@ -99,6 +109,19 @@ class StrategyScopeRepository(WalletResolutionRepository, Protocol):
         """
         ...
 
+    async def get_active_user_public_id(self, public_id: str, as_of: datetime) -> str | None:
+        """Return an active non-deactivated user's canonical public id.
+
+        Args:
+            public_id: Canonical user public ID to validate.
+            as_of: Temporal anchor for the active-user catalogue.
+
+        Returns:
+            The matching active user public ID, or None when absent or
+            deactivated at ``as_of``.
+        """
+        ...
+
     async def get_user_operator_memberships(
         self, user_public_id: str, as_of: datetime
     ) -> list[UserOperatorMembershipRow]:
@@ -112,6 +135,17 @@ class StrategyScopeRepository(WalletResolutionRepository, Protocol):
             Active membership rows for the user.
         """
         ...
+
+
+class _ProcessRoleEvidenceArgs(TypedDict):
+    """Keyword evidence accepted by the unified role classifier."""
+
+    raw_role: object
+    class_path: object
+    raw_parameters: object
+    process_name: NotRequired[str | None]
+    template: NotRequired[object]
+    registry_name: NotRequired[str | None]
 
 
 @dataclass(frozen=True)
@@ -130,6 +164,8 @@ class StrategyProcessClassification:
     parameters: dict[str, object] | None
     row_role: ProcessRoleEnum | None
     registry_role: ProcessRoleEnum | None
+    effective_role: ProcessRoleEnum | None = None
+    setting_version_id: int | None = None
     reference_identity_params: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -142,6 +178,16 @@ class StrategyWalletScope:
     operator_public_id: str
     wallet_public_id: str
     mode: ExecutionModeEnum | None
+
+
+@dataclass(frozen=True)
+class _IdentityReferenceContext:
+    """Shared desk and temporal context for declared identity validation."""
+
+    operator_public_id: str
+    wallet_resolution_mode: ExecutionModeEnum
+    principal_operator_public_ids: list[str] | None
+    as_of: datetime
 
 
 def parse_persisted_process_role(raw_role: object) -> ProcessRoleEnum | None:
@@ -163,6 +209,48 @@ def parse_persisted_process_role(raw_role: object) -> ProcessRoleEnum | None:
     return None
 
 
+def resolve_process_role_evidence(
+    raw_roles: Iterable[object],
+    *,
+    default_role: ProcessRoleEnum | None = None,
+    invalid_detail: str = "invalid process role evidence",
+    ambiguous_detail: str = "ambiguous process role evidence",
+) -> ProcessRoleEnum | None:
+    """Resolve independent role evidence with fail-closed conflict rules.
+
+    Every populated value must parse as a known process role. A positive
+    STRATEGY signal is authoritative over other valid role evidence so a
+    stale shared-role cache cannot downgrade a desk-bound target. Conflicting
+    non-strategy roles are ambiguous and fail closed.
+
+    Args:
+        raw_roles: Independent persisted, registry, run, or live role values.
+        default_role: Result when no populated evidence exists.
+        invalid_detail: Diagnostic used for malformed populated evidence.
+        ambiguous_detail: Diagnostic used for conflicting shared roles.
+
+    Returns:
+        The resolved role, or ``default_role`` when all evidence is absent.
+
+    Raises:
+        StrategyScopeError: Any populated evidence is malformed or valid
+            non-strategy evidence conflicts.
+    """
+    roles: set[ProcessRoleEnum] = set()
+    for raw_role in raw_roles:
+        if raw_role is None or raw_role == "":
+            continue
+        role = parse_persisted_process_role(raw_role)
+        if role is None:
+            raise StrategyScopeError(invalid_detail)
+        roles.add(role)
+    if ProcessRoleEnum.STRATEGY in roles:
+        return ProcessRoleEnum.STRATEGY
+    if len(roles) > 1:
+        raise StrategyScopeError(ambiguous_detail)
+    return next(iter(roles), default_role)
+
+
 def has_strategy_parameter_shape(raw_parameters: object) -> bool:
     """Return whether persisted parameters carry strategy I/O fields.
 
@@ -175,8 +263,18 @@ def has_strategy_parameter_shape(raw_parameters: object) -> bool:
     return isinstance(raw_parameters, dict) and _STRATEGY_PARAMETER_KEYS.issubset(raw_parameters)
 
 
+def _role_from_registry_matches(
+    roles: set[ProcessRoleEnum],
+) -> ProcessRoleEnum | None:
+    """Resolve registry evidence, preserving the strict strategy signal."""
+    return resolve_process_role_evidence(
+        roles,
+        ambiguous_detail="ambiguous registered process role",
+    )
+
+
 def resolve_role_for_class_path(class_path: str) -> ProcessRoleEnum | None:
-    """Look up a registered process entry by class path.
+    """Look up every registered process entry sharing a class path.
 
     Args:
         class_path: Fully qualified class path from persisted config.
@@ -184,11 +282,77 @@ def resolve_role_for_class_path(class_path: str) -> ProcessRoleEnum | None:
     Returns:
         Registered process role, or None when no registry entry matches.
     """
+    roles = {
+        entry.role
+        for entry in get_registered_processes().values()
+        if entry.class_path == class_path
+    }
+    return _role_from_registry_matches(roles)
+
+
+def _validated_registry_name(raw_name: object, field_name: str) -> str | None:
+    """Return one optional registry key or reject malformed metadata."""
+    if raw_name is None or raw_name == "":
+        return None
+    if not isinstance(raw_name, str):
+        raise StrategyScopeError(f"invalid persisted process {field_name}")
+    return raw_name
+
+
+def _registry_role_for_process(
+    *,
+    process_name: str | None,
+    template: object,
+    registry_name: str | None,
+    class_path: object,
+) -> ProcessRoleEnum | None:
+    """Resolve trusted registry role evidence by name, template, and class."""
     registry = get_registered_processes()
-    for entry in registry.values():
-        if entry.class_path == class_path:
-            return entry.role
-    return None
+    template_name = _validated_registry_name(template, "template")
+    class_name = _validated_registry_name(class_path, "class")
+    names = {name for name in (process_name, template_name, registry_name) if name}
+    roles = {registry[name].role for name in names if name in registry}
+    if class_name is not None:
+        class_role = resolve_role_for_class_path(class_name)
+        if class_role is not None:
+            roles.add(class_role)
+    return _role_from_registry_matches(roles)
+
+
+def resolve_effective_process_role(
+    **evidence: Unpack[_ProcessRoleEvidenceArgs],
+) -> tuple[ProcessRoleEnum, ProcessRoleEnum | None, ProcessRoleEnum | None]:
+    """Resolve one authoritative process role from persisted and registry evidence.
+
+    Args:
+        evidence: Raw persisted role, class, parameters, and optional registry
+            identity fields consumed as one typed evidence bundle.
+
+    Returns:
+        Effective role plus the independently parsed row and registry roles.
+
+    Raises:
+        StrategyScopeError: Populated evidence is malformed or ambiguous.
+    """
+    raw_role = evidence["raw_role"]
+    row_role = parse_persisted_process_role(raw_role)
+    if raw_role is not None and raw_role != "" and row_role is None:
+        raise StrategyScopeError("invalid persisted process role")
+    registry_role = _registry_role_for_process(
+        process_name=evidence.get("process_name"),
+        template=evidence.get("template"),
+        registry_name=evidence.get("registry_name"),
+        class_path=evidence["class_path"],
+    )
+    effective_role = resolve_process_role_evidence(
+        (row_role, registry_role),
+        ambiguous_detail="ambiguous persisted process role",
+    )
+    if effective_role is not None:
+        return effective_role, row_role, registry_role
+    if has_strategy_parameter_shape(evidence["raw_parameters"]):
+        raise StrategyScopeError("unable to classify persisted strategy process")
+    return ProcessRoleEnum.CORE, row_role, registry_role
 
 
 def reference_identity_params_for_registry_name(registry_name: str | None) -> Mapping[str, str]:
@@ -226,10 +390,8 @@ def _copy_string_keyed_parameters(raw_parameters: object) -> dict[str, object] |
 
 def classify_strategy_process(
     *,
-    raw_role: object,
-    class_path: object,
-    raw_parameters: object,
-    registry_name: str | None = None,
+    setting_version_id: int | None = None,
+    **evidence: Unpack[_ProcessRoleEvidenceArgs],
 ) -> StrategyProcessClassification:
     """Classify persisted process parameters for strategy scope enforcement.
 
@@ -239,14 +401,10 @@ def classify_strategy_process(
     trusted registry classification fail closed.
 
     Args:
-        raw_role: Persisted row role value.
-        class_path: Persisted class path value.
-        raw_parameters: Persisted constructor parameters.
-        registry_name: Registered process name (``template or name`` from
-            the launch caller) used to attach the strategy's declared
-            nested reference-identity params to the classification. None
-            leaves them empty, so nested ``label:`` refs pass through
-            unresolved and fail closed at the strategy constructor.
+        setting_version_id: Internal active Setting version used for CAS writes.
+        evidence: Raw persisted role, class, parameters, and optional process,
+            template, and registry identities. The registry identity attaches
+            declared nested reference parameters when strategy-scoped.
 
     Returns:
         Strategy classification with copied parameters when enforcement applies.
@@ -254,23 +412,9 @@ def classify_strategy_process(
     Raises:
         StrategyScopeError: The shape or role cannot be handled safely.
     """
-    row_role = parse_persisted_process_role(raw_role)
-    raw_role_present = raw_role is not None and raw_role != ""
-    if raw_role_present and row_role is None and has_strategy_parameter_shape(raw_parameters):
-        raise StrategyScopeError("invalid persisted process role for strategy launch")
-    registry_role: ProcessRoleEnum | None = None
-    if isinstance(class_path, str) and class_path:
-        registry_role = resolve_role_for_class_path(class_path)
-    treat_as_strategy = (
-        row_role is ProcessRoleEnum.STRATEGY or registry_role is ProcessRoleEnum.STRATEGY
-    )
-    if (
-        not treat_as_strategy
-        and registry_role is None
-        and has_strategy_parameter_shape(raw_parameters)
-    ):
-        raise StrategyScopeError("unable to classify persisted strategy process")
-    parameters = _copy_string_keyed_parameters(raw_parameters)
+    effective_role, row_role, registry_role = resolve_effective_process_role(**evidence)
+    treat_as_strategy = effective_role is ProcessRoleEnum.STRATEGY
+    parameters = _copy_string_keyed_parameters(evidence["raw_parameters"])
     if treat_as_strategy and parameters is None:
         raise StrategyScopeError("invalid persisted strategy parameters")
     return StrategyProcessClassification(
@@ -278,8 +422,12 @@ def classify_strategy_process(
         parameters=parameters if treat_as_strategy else None,
         row_role=row_role,
         registry_role=registry_role,
+        effective_role=effective_role,
+        setting_version_id=setting_version_id,
         reference_identity_params=(
-            reference_identity_params_for_registry_name(registry_name) if treat_as_strategy else {}
+            reference_identity_params_for_registry_name(evidence.get("registry_name"))
+            if treat_as_strategy
+            else {}
         ),
     )
 
@@ -446,6 +594,7 @@ async def _resolve_operator_label(
         value: Parameter value carrying the label prefix.
         principal_operator_public_ids: Caller operator memberships, or
             None for the trusted boot or admin path.
+        as_of: Shared temporal anchor for all scope catalogue reads.
         as_of: Temporal anchor for the active-operator catalogue.
 
     Returns:
@@ -474,20 +623,25 @@ async def resolve_strategy_operator_public_id(
     repository: StrategyScopeRepository,
     parameters: Mapping[str, object],
     principal_operator_public_ids: list[str] | None,
+    *,
+    as_of: datetime | None = None,
 ) -> str:
     """Resolve and authorize only a strategy's owning desk identifier.
 
     Lifecycle operations that reduce authority, such as stop and disable,
     must prove ownership without requiring the strategy's wallet grant to
     remain active. This narrower resolver handles concrete and ``label:``
-    operator references, enforces the caller's desk memberships, and leaves
-    the intentionally legacy unscoped-paper value empty.
+    operator references, enforces concrete caller desk memberships, and leaves
+    a legacy unscoped-paper value empty so the calling surface can apply its
+    explicit global-only repair policy.
 
     Args:
         repository: Repository exposing the active operator catalogue.
         parameters: Persisted strategy parameters.
         principal_operator_public_ids: Caller desk memberships, or ``None``
             for a globally scoped principal.
+        as_of: Optional temporal anchor for label resolution. Current bus
+            time is used when omitted.
 
     Returns:
         Concrete operator public ID, or the empty string for an unscoped
@@ -508,7 +662,7 @@ async def resolve_strategy_operator_public_id(
             repository,
             operator_public_id,
             principal_operator_public_ids,
-            datetime.now(UTC),
+            as_of if as_of is not None else datetime.now(UTC),
         )
     _enforce_operator_membership(operator_public_id, principal_operator_public_ids)
     return operator_public_id
@@ -565,6 +719,7 @@ async def _resolve_scope_reference_labels(
     parameters: dict[str, object],
     wallet_resolution_mode: ExecutionModeEnum,
     principal_operator_public_ids: list[str] | None,
+    as_of: datetime,
 ) -> None:
     """Rewrite ``label:`` operator and wallet references in place.
 
@@ -582,8 +737,8 @@ async def _resolve_scope_reference_labels(
         wallet_resolution_mode: Paper or live wallet selection mode.
         principal_operator_public_ids: Caller operator memberships, or
             None for the trusted boot or admin path.
+        as_of: Shared temporal anchor for all scope catalogue reads.
     """
-    as_of = datetime.now(UTC)
     operator_value = _string_parameter(parameters, "operator_public_id")
     if operator_value.startswith(_LABEL_REFERENCE_PREFIX):
         parameters["operator_public_id"] = await _resolve_operator_label(
@@ -613,7 +768,7 @@ async def _resolve_user_label(
     RESOLVED operator, so a nested user reference can never bind a strategy
     to a user outside the operator that owns it. Fail-closed: an unknown
     username or a user with no membership on the operator raises. The caller
-    (:func:`_resolve_nested_reference_labels`) guarantees a non-empty
+    (:func:`_resolve_nested_identity_references`) guarantees a non-empty
     ``operator_public_id`` before dispatch.
 
     Args:
@@ -642,21 +797,172 @@ async def _resolve_user_label(
     return public_id
 
 
-async def _resolve_nested_reference_labels(
+async def _validate_direct_user_reference(
     repository: StrategyScopeRepository,
-    parameters: dict[str, object],
-    reference_identity_params: Mapping[str, str],
+    public_id: str,
     operator_public_id: str,
-    wallet_resolution_mode: ExecutionModeEnum,
+    as_of: datetime,
+) -> None:
+    """Require a direct user id to be active and a member of the owning desk."""
+    active_public_id = await repository.get_active_user_public_id(public_id, as_of)
+    memberships = await repository.get_user_operator_memberships(public_id, as_of)
+    if active_public_id is not None and any(
+        row["operator_public_id"] == operator_public_id for row in memberships
+    ):
+        return
+    raise StrategyIdentityScopeError("declared user reference is outside strategy scope")
+
+
+async def _validate_direct_operator_reference(
+    repository: StrategyScopeRepository,
+    public_id: str,
+    operator_public_id: str,
     principal_operator_public_ids: list[str] | None,
     as_of: datetime,
 ) -> None:
-    """Rewrite declared ``label:`` references in nested ``params`` in place.
+    """Require a direct operator id to equal the active owning desk."""
+    operators = await repository.list_active_operators(as_of)
+    active_ids = {row["public_id"] for row in operators}
+    _enforce_operator_membership(public_id, principal_operator_public_ids)
+    if public_id == operator_public_id and public_id in active_ids:
+        return
+    raise StrategyIdentityScopeError("declared operator reference is outside strategy scope")
+
+
+async def _validate_direct_wallet_reference(
+    repository: StrategyScopeRepository,
+    public_id: str,
+    operator_public_id: str,
+    wallet_resolution_mode: ExecutionModeEnum,
+    as_of: datetime,
+) -> None:
+    """Require a direct wallet id to be accessible and mode-compatible."""
+    wallets = await repository.list_accessible_wallets_for_operators([operator_public_id], as_of)
+    want_paper = wallet_resolution_mode == ExecutionModeEnum.PAPER
+    if any(row["public_id"] == public_id and row["is_paper"] == want_paper for row in wallets):
+        return
+    raise StrategyIdentityScopeError("declared wallet reference is outside strategy scope")
+
+
+async def _validate_direct_identity_reference(
+    repository: StrategyScopeRepository,
+    kind: str,
+    public_id: str,
+    context: _IdentityReferenceContext,
+) -> None:
+    """Validate one non-label declared identity against its owning desk."""
+    if not is_uuid7(public_id):
+        raise StrategyIdentityScopeError(f"declared {kind} reference must be a canonical UUID7")
+    if kind == "user":
+        await _validate_direct_user_reference(
+            repository, public_id, context.operator_public_id, context.as_of
+        )
+        return
+    if kind == "operator":
+        await _validate_direct_operator_reference(
+            repository,
+            public_id,
+            context.operator_public_id,
+            context.principal_operator_public_ids,
+            context.as_of,
+        )
+        return
+    if kind == "wallet":
+        await _validate_direct_wallet_reference(
+            repository,
+            public_id,
+            context.operator_public_id,
+            context.wallet_resolution_mode,
+            context.as_of,
+        )
+        return
+    raise StrategyLabelInvalidError(f"unknown reference kind {kind!r}")
+
+
+def _declared_identity_reference(
+    nested: Mapping[object, object],
+    param_name: str,
+    kind: str,
+) -> str | None:
+    """Return one declared identity reference or reject malformed metadata."""
+    if kind not in _REFERENCE_IDENTITY_KINDS:
+        raise StrategyLabelInvalidError(
+            f"unknown reference kind {kind!r} for nested param {param_name!r}"
+        )
+    raw_value = nested.get(param_name)
+    if raw_value is None or raw_value == "":
+        return None
+    if not isinstance(raw_value, str):
+        raise StrategyLabelInvalidError(
+            f"invalid declared {kind} reference for nested param {param_name!r}"
+        )
+    return raw_value
+
+
+async def _resolve_label_identity_reference(
+    repository: StrategyScopeRepository,
+    kind: str,
+    value: str,
+    context: _IdentityReferenceContext,
+) -> str:
+    """Resolve one label identity and require it to remain in desk scope."""
+    if kind == "user":
+        return await _resolve_user_label(
+            repository,
+            value,
+            context.operator_public_id,
+            context.as_of,
+        )
+    if kind == "operator":
+        resolved = await _resolve_operator_label(
+            repository,
+            value,
+            context.principal_operator_public_ids,
+            context.as_of,
+        )
+        if resolved != context.operator_public_id:
+            raise StrategyIdentityScopeError(
+                "declared operator reference is outside strategy scope"
+            )
+        return resolved
+    return await _resolve_wallet_label(
+        repository,
+        value,
+        context.operator_public_id,
+        context.wallet_resolution_mode,
+        context.as_of,
+    )
+
+
+async def _resolve_declared_identity_reference(
+    repository: StrategyScopeRepository,
+    kind: str,
+    value: str,
+    context: _IdentityReferenceContext,
+) -> str | None:
+    """Validate a direct identity or resolve a label to its canonical id."""
+    if not context.operator_public_id:
+        raise StrategyIdentityScopeError(
+            f"cannot scope nested {kind} reference without a resolved operator"
+        )
+    if not value.startswith(_LABEL_REFERENCE_PREFIX):
+        await _validate_direct_identity_reference(repository, kind, value, context)
+        return None
+    return await _resolve_label_identity_reference(repository, kind, value, context)
+
+
+async def _resolve_nested_identity_references(
+    repository: StrategyScopeRepository,
+    parameters: dict[str, object],
+    reference_identity_params: Mapping[str, str],
+    context: _IdentityReferenceContext,
+) -> None:
+    """Resolve labels and validate direct IDs in declared nested identities.
 
     For each declared ``{param_name: kind}`` reference, a
     ``label:``-prefixed value under ``parameters["params"]`` is resolved to
-    a canonical public ID; every other value (empty, a UUID7, or an
-    explicit id) passes through unchanged. Runs AFTER the top-level
+    a canonical public ID; direct IDs are validated against the same desk,
+    activity, accessibility, and mode constraints. Runs AFTER the top-level
     operator/wallet resolution so a ``user`` reference resolves against the
     final operator. A nested label reference of ANY kind requires a resolved
     operator to scope it: when the launch has no operator (the unscoped-paper
@@ -671,11 +977,8 @@ async def _resolve_nested_reference_labels(
         parameters: Mutable resolved strategy parameters; nested ``params``
             is replaced with a rewritten copy when a reference resolves.
         reference_identity_params: Declared ``{param_name: kind}`` map.
-        operator_public_id: The resolved operator scope (empty means no
-            nested label may be resolved).
-        wallet_resolution_mode: Paper or live wallet selection mode.
-        principal_operator_public_ids: Caller operator memberships, or None.
-        as_of: Temporal anchor for the catalogue reads.
+        context: Resolved operator, wallet mode, caller desk memberships, and
+            temporal anchor shared by each nested identity check.
 
     Raises:
         StrategyLabelInvalidError: A reference is blank after the prefix, or
@@ -692,30 +995,18 @@ async def _resolve_nested_reference_labels(
     nested = dict(nested_raw)
     changed = False
     for param_name, kind in reference_identity_params.items():
-        raw_value = nested.get(param_name)
-        if not isinstance(raw_value, str) or not raw_value.startswith(_LABEL_REFERENCE_PREFIX):
+        raw_value = _declared_identity_reference(nested, param_name, kind)
+        if raw_value is None:
             continue
-        if not operator_public_id:
-            raise StrategyLabelUnresolvedError(
-                f"cannot scope nested {kind} label {raw_value!r} for {param_name!r} "
-                f"without a resolved operator"
-            )
-        if kind == "user":
-            resolved = await _resolve_user_label(repository, raw_value, operator_public_id, as_of)
-        elif kind == "operator":
-            resolved = await _resolve_operator_label(
-                repository, raw_value, principal_operator_public_ids, as_of
-            )
-        elif kind == "wallet":
-            resolved = await _resolve_wallet_label(
-                repository, raw_value, operator_public_id, wallet_resolution_mode, as_of
-            )
-        else:
-            raise StrategyLabelInvalidError(
-                f"unknown reference kind {kind!r} for nested param {param_name!r}"
-            )
-        nested[param_name] = resolved
-        changed = True
+        resolved = await _resolve_declared_identity_reference(
+            repository,
+            kind,
+            raw_value,
+            context,
+        )
+        if resolved is not None:
+            nested[param_name] = resolved
+            changed = True
     if changed:
         parameters["params"] = nested
 
@@ -753,6 +1044,7 @@ async def resolve_classified_strategy_scope(
     """
     if not classification.treat_as_strategy or classification.parameters is None:
         return _empty_strategy_wallet_scope()
+    as_of = datetime.now(UTC)
     parameters = dict(classification.parameters)
     operator_public_id = _string_parameter(parameters, "operator_public_id")
     wallet_public_id = _string_parameter(parameters, "wallet_public_id")
@@ -761,7 +1053,11 @@ async def resolve_classified_strategy_scope(
         _LABEL_REFERENCE_PREFIX
     ):
         await _resolve_scope_reference_labels(
-            repository, parameters, wallet_resolution_mode, principal_operator_public_ids
+            repository,
+            parameters,
+            wallet_resolution_mode,
+            principal_operator_public_ids,
+            as_of,
         )
         operator_public_id = _string_parameter(parameters, "operator_public_id")
         wallet_public_id = _string_parameter(parameters, "wallet_public_id")
@@ -775,14 +1071,16 @@ async def resolve_classified_strategy_scope(
             require_operator_for_explicit_wallet=require_operator_for_explicit_wallet,
         )
         if scope is not None:
-            await _resolve_nested_reference_labels(
+            await _resolve_nested_identity_references(
                 repository,
                 parameters,
                 classification.reference_identity_params,
-                operator_public_id,
-                wallet_resolution_mode,
-                principal_operator_public_ids,
-                datetime.now(UTC),
+                _IdentityReferenceContext(
+                    operator_public_id=operator_public_id,
+                    wallet_resolution_mode=wallet_resolution_mode,
+                    principal_operator_public_ids=principal_operator_public_ids,
+                    as_of=as_of,
+                ),
             )
             return scope
     _enforce_operator_membership(operator_public_id, principal_operator_public_ids)
@@ -793,14 +1091,16 @@ async def resolve_classified_strategy_scope(
             operator_public_id,
             wallet_resolution_mode,
         )
-    await _resolve_nested_reference_labels(
+    await _resolve_nested_identity_references(
         repository,
         parameters,
         classification.reference_identity_params,
-        operator_public_id,
-        wallet_resolution_mode,
-        principal_operator_public_ids,
-        datetime.now(UTC),
+        _IdentityReferenceContext(
+            operator_public_id=operator_public_id,
+            wallet_resolution_mode=wallet_resolution_mode,
+            principal_operator_public_ids=principal_operator_public_ids,
+            as_of=as_of,
+        ),
     )
     return StrategyWalletScope(
         True,

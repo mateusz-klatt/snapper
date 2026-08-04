@@ -7,6 +7,8 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
+from typing import Unpack
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -32,8 +34,11 @@ from snapper.api.schemas.process import ProcessStartRequest
 from snapper.api.schemas.process import ProcessSummaryData
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.process_manager.models import ProcessRunScope
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import ProcessStopResult
+from snapper.application.process_manager.process_conflicts import ProcessConfigVersionConflictError
+from snapper.application.process_manager.process_conflicts import ProcessRunVersionConflictError
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
 from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
 from snapper.application.process_manager.strategy_scope import StrategyWalletScope
@@ -85,10 +90,13 @@ def _operator_principal(
     operator_public_ids: list[str] | None = None,
 ) -> AuthPrincipal:
     """Build an operator principal with its complete named permission set."""
+    resolved_operator_public_ids = (
+        operator_public_ids if operator_public_ids is not None else ["op-1"]
+    )
     return AuthPrincipal(
         username="alice",
         role=UserRole.OPERATOR,
-        operator_public_ids=operator_public_ids or [],
+        operator_public_ids=resolved_operator_public_ids,
     )
 
 
@@ -97,10 +105,13 @@ def _scoped_operator(
     operator_public_ids: list[str] | None = None,
 ) -> AuthPrincipal:
     """Build an operator token narrowed to an explicit permission subset."""
+    resolved_operator_public_ids = (
+        operator_public_ids if operator_public_ids is not None else ["op-1"]
+    )
     return AuthPrincipal(
         username="scoped-operator",
         role=UserRole.OPERATOR,
-        operator_public_ids=operator_public_ids or [],
+        operator_public_ids=resolved_operator_public_ids,
         permissions=[permission.value for permission in permissions],
         permission_scope_version=3,
     )
@@ -179,6 +190,51 @@ def _strategy_params(**overrides: object) -> dict[str, object]:
     }
     params.update(overrides)
     return params
+
+
+class _ProcessRunRowOverrides(TypedDict, total=False):
+    """Optional process-run fixture fields."""
+
+    operator_public_id: str | None
+    captured_operator_public_id: str | None
+    sentinel: str | None
+
+
+def _process_run_row(
+    public_id: str,
+    process_name: str,
+    role: ProcessRoleEnum | str,
+    **overrides: Unpack[_ProcessRunRowOverrides],
+) -> dict[str, object]:
+    """Build one process-run route row with captured constructor parameters."""
+    operator_public_id = overrides.get("operator_public_id")
+    captured_operator_public_id = overrides.get("captured_operator_public_id")
+    sentinel = overrides.get("sentinel")
+    constructor_parameters: dict[str, object] = {}
+    captured_operator = captured_operator_public_id or operator_public_id
+    if captured_operator is not None:
+        constructor_parameters["operator_public_id"] = captured_operator
+    return {
+        "public_id": public_id,
+        "process_name": process_name,
+        "status": "succeeded",
+        "role": role.value if isinstance(role, ProcessRoleEnum) else role,
+        "lifecycle": "long_running",
+        "parameters": {
+            "mode": "thread",
+            "parameters": constructor_parameters,
+        },
+        "result": {"sentinel": sentinel} if sentinel is not None else None,
+        "error": None,
+        "tags": [],
+        "started_at": "2026-01-04T10:00:00Z",
+        "completed_at": "2026-01-04T11:00:00Z",
+        "session_id": "test-sid",
+        "sequence_id": 1,
+        "timestamp": datetime(2024, 1, 1, tzinfo=UTC),
+        "operator_public_id": operator_public_id,
+        "wallet_public_id": None,
+    }
 
 
 class _SettingResultDouble:
@@ -333,7 +389,7 @@ class TestCrossCoordinatorOwnership:
             factory=mock_factory,
             cache=cache,
             repo=MagicMock(),
-            _user=MagicMock(),
+            _user=_operator_principal(),
         )
         row = result.payload[0]
         assert row.name == "kraken_feed_publisher"
@@ -453,7 +509,7 @@ class TestCrossCoordinatorOwnership:
                     mode="thread",
                     class_path="snapper.strategies.process_wrapper.X",
                     method="start",
-                    parameters={},
+                    parameters={"operator_public_id": "op-1"},
                     role=ProcessRoleEnum.STRATEGY,
                     tags=("strategy", "HeartbeatConsult"),
                 )
@@ -473,7 +529,7 @@ class TestCrossCoordinatorOwnership:
             factory=mock_factory,
             cache=cache,
             repo=MagicMock(),
-            _user=MagicMock(),
+            _user=_operator_principal(),
         )
         row = result.payload[0]
         assert row.running is True
@@ -496,6 +552,7 @@ class TestCrossCoordinatorOwnership:
                 {
                     "strategy_desk_a",
                     "strategy_desk_b",
+                    "strategy_legacy_unscoped",
                     "kraken_feed_publisher",
                 },
             ),
@@ -528,6 +585,15 @@ class TestCrossCoordinatorOwnership:
                     class_path="snapper.strategies.process_wrapper.X",
                     method="start",
                     parameters={"operator_public_id": "desk-b"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+                ProcessConfigModel(
+                    name="strategy_legacy_unscoped",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={},
                     role=ProcessRoleEnum.STRATEGY,
                 ),
                 ProcessConfigModel(
@@ -681,7 +747,11 @@ class TestCrossCoordinatorOwnership:
         cache = MagicMock()
         cache.lookup = MagicMock(return_value=(True, "coord-1"))
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.payload.feeds.total == 1
         assert result.payload.feeds.running == 1
@@ -1022,7 +1092,11 @@ class TestGetProcessSummary:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
         mock_factory.coordinator_label = MagicMock(return_value="API")
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.payload.feeds.running == 0
         assert result.payload.feeds.total == 0
@@ -1120,7 +1194,11 @@ class TestGetProcessSummary:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
         mock_factory.coordinator_label = MagicMock(return_value="API")
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.payload.feeds.running == 1
         assert result.payload.feeds.total == 2
@@ -1130,6 +1208,136 @@ class TestGetProcessSummary:
         assert result.payload.executors.total == 2
         assert result.payload.brokers.running == 1
         assert result.payload.brokers.total == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("principal", "expected_names", "expected_strategy_count"),
+        [
+            (
+                AuthPrincipal(
+                    username="desk-a-viewer",
+                    role=UserRole.VIEWER,
+                    operator_public_ids=["desk-a"],
+                ),
+                {"strategy_desk_a", "kraken_feed_publisher"},
+                1,
+            ),
+            (
+                AuthPrincipal(
+                    username="zero-memberships",
+                    role=UserRole.VIEWER,
+                    operator_public_ids=[],
+                ),
+                {"kraken_feed_publisher"},
+                0,
+            ),
+            (
+                AuthPrincipal(
+                    username="global-admin",
+                    role=UserRole.ADMIN,
+                    operator_public_ids=[],
+                ),
+                {
+                    "strategy_desk_a",
+                    "strategy_desk_b_secret",
+                    "strategy_legacy_unscoped",
+                    "live_only_strategy_secret",
+                    "kraken_feed_publisher",
+                },
+                3,
+            ),
+        ],
+        ids=("desk-member", "zero-memberships", "global-admin"),
+    )
+    async def test_summary_filters_strategy_counts_and_status_rows_by_desk(
+        self,
+        principal: AuthPrincipal,
+        expected_names: set[str],
+        expected_strategy_count: int,
+    ) -> None:
+        """Foreign and ownerless strategy names never cross the summary boundary."""
+        configs = [
+            ProcessConfigModel(
+                name="strategy_desk_a",
+                enabled=True,
+                mode="thread",
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                parameters={"operator_public_id": "desk-a"},
+                role=ProcessRoleEnum.STRATEGY,
+            ),
+            ProcessConfigModel(
+                name="strategy_desk_b_secret",
+                enabled=True,
+                mode="thread",
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                parameters={"operator_public_id": "desk-b"},
+                role=ProcessRoleEnum.STRATEGY,
+            ),
+            ProcessConfigModel(
+                name="strategy_legacy_unscoped",
+                enabled=True,
+                mode="thread",
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                parameters={},
+                role=ProcessRoleEnum.STRATEGY,
+            ),
+            ProcessConfigModel(
+                name="kraken_feed_publisher",
+                enabled=True,
+                mode="process",
+                class_path="snapper.feeds.KrakenFeed",
+                method="run",
+                parameters={},
+                role=ProcessRoleEnum.CORE,
+            ),
+        ]
+        items = [
+            ProcessSummaryItem(
+                name=config.name,
+                running=True,
+                enabled=True,
+                role=config.role.value,
+                lifecycle="long_running",
+            )
+            for config in configs
+        ]
+        items.append(
+            ProcessSummaryItem(
+                name="live_only_strategy_secret",
+                running=True,
+                enabled=True,
+                role="strategy",
+                lifecycle="long_running",
+            )
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=configs)
+        factory.started_processes = {item.name: MagicMock() for item in items}
+        factory.instance_configs = {}
+        factory.build_process_summary_items = AsyncMock(return_value=items)
+        factory.autostart_includes = MagicMock(return_value=True)
+        factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
+        factory.coordinator_label = MagicMock(return_value="API")
+
+        result = await get_process_summary(
+            request=_make_rest_request(),
+            factory=factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=principal,
+        )
+
+        assert {item.name for item in result.payload.processes} == expected_names
+        assert result.payload.strategies.total == expected_strategy_count
+        assert result.payload.strategies.running == expected_strategy_count
+        serialized = result.model_dump_json()
+        if principal.role is not UserRole.ADMIN:
+            assert "strategy_desk_b_secret" not in serialized
+            assert "strategy_legacy_unscoped" not in serialized
+            assert "live_only_strategy_secret" not in serialized
 
     @pytest.mark.asyncio
     async def test_summary_broker_running_via_transitive_liveness(self) -> None:
@@ -1175,7 +1383,11 @@ class TestGetProcessSummary:
         cache.lookup = MagicMock(return_value=(False, "coord-1"))
         cache.has_fresh_snapshot = MagicMock(return_value=True)
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.payload.brokers.total == 1
         assert result.payload.brokers.running == 1
@@ -1224,7 +1436,11 @@ class TestGetProcessSummary:
         cache.lookup = MagicMock(return_value=(False, None))
         cache.has_fresh_snapshot = MagicMock(return_value=False)
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.payload.brokers.total == 1
         assert result.payload.brokers.running == 0
@@ -1254,7 +1470,11 @@ class TestGetProcessSummary:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
         mock_factory.coordinator_label = MagicMock(return_value="API")
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.payload.executors.total == 0
         assert result.payload.executors.running == 0
@@ -1282,7 +1502,11 @@ class TestGetProcessSummary:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
         mock_factory.coordinator_label = MagicMock(return_value="API")
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.payload.feeds.total == 0
         assert result.payload.strategies.total == 0
@@ -1329,7 +1553,11 @@ class TestGetProcessSummary:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-3")
         mock_factory.coordinator_label = MagicMock(return_value="Strategies")
         result = await get_process_summary(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=MagicMock(),
         )
         assert result.payload.coordinator == "coord-3"
         by_name = {item.name: item for item in result.payload.processes}
@@ -1742,14 +1970,22 @@ class TestProcessLifecyclePermissionSubsets:
         parameters: dict[str, object] | None = None,
     ) -> ProcessConfigModel:
         """Build one configured process for target classification."""
+        resolved_parameters = parameters
+        if resolved_parameters is None:
+            resolved_parameters = (
+                _strategy_params(operator_public_id="op-1", wallet_public_id="wallet-1")
+                if role is ProcessRoleEnum.STRATEGY
+                else {}
+            )
         return ProcessConfigModel(
             name=name,
             enabled=False,
             mode="thread",
             class_path="snapper.fake.Process",
             method="start",
-            parameters=parameters or {},
+            parameters=resolved_parameters,
             role=role,
+            setting_version_id=41,
         )
 
     @staticmethod
@@ -1759,8 +1995,8 @@ class TestProcessLifecyclePermissionSubsets:
         process_class.get_default_parameters.return_value = (
             _strategy_params(
                 exchange="paper",
-                operator_public_id="",
-                wallet_public_id="",
+                operator_public_id="op-1",
+                wallet_public_id="wallet-1",
             )
             if role is ProcessRoleEnum.STRATEGY
             else {}
@@ -2008,7 +2244,48 @@ class TestProcessLifecyclePermissionSubsets:
                 _csrf=None,
                 body=self._start_body(),
             )
-        factory.start_process_by_name.assert_awaited_once()
+        factory.start_process_by_name.assert_awaited_once_with(
+            name=config.name,
+            mode=None,
+            parameters=config.parameters,
+            expected_setting_version_id=41,
+        )
+
+    @pytest.mark.asyncio
+    async def test_start_setting_version_conflict_returns_http_409(self) -> None:
+        """A Setting replacement after authorization becomes a public conflict."""
+        config = self._config(
+            "strategy_target",
+            ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(),
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.start_process_by_name = AsyncMock(
+            side_effect=ProcessConfigVersionConflictError(config.name)
+        )
+
+        with (
+            patch(
+                "snapper.server.process_routes._resolve_start_launch_parameters",
+                new=AsyncMock(return_value=config.parameters),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await start_process(
+                http_request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(Permission.START_STRATEGIES),
+                repo=MagicMock(),
+                _csrf=None,
+                body=self._start_body(),
+            )
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == (
+            "Process 'strategy_target' configuration changed; refresh and retry"
+        )
 
     @pytest.mark.asyncio
     async def test_strategy_start_rejects_manage_only_without_mutation(self) -> None:
@@ -2069,8 +2346,8 @@ class TestProcessLifecyclePermissionSubsets:
         factory.start_process_by_name.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_start_fallback_rejects_ambiguous_strategy_shape(self) -> None:
-        """A launcher-only strategy shape with no trusted strategy role fails closed."""
+    async def test_start_fallback_trusts_explicit_core_role_with_io_shape(self) -> None:
+        """A valid explicit CORE role is not reclassified from incidental I/O keys."""
         config = self._config(
             "ambiguous_target",
             ProcessRoleEnum.CORE,
@@ -2078,20 +2355,21 @@ class TestProcessLifecyclePermissionSubsets:
         )
         factory = MagicMock()
         factory.get_process_configs = AsyncMock(return_value=[config])
-        factory.start_process_by_name = AsyncMock()
-        with pytest.raises(HTTPException) as exc_info:
-            await start_process(
-                http_request=_make_rest_request(),
-                name=config.name,
-                factory=factory,
-                user=_operator_principal(),
-                repo=MagicMock(),
-                _csrf=None,
-                body=self._start_body(),
-            )
-        assert exc_info.value.status_code == 400
-        assert exc_info.value.detail == "unable to classify persisted strategy process"
-        factory.start_process_by_name.assert_not_awaited()
+        factory.start_process_by_name = AsyncMock(
+            return_value=ProcessStartResult(status="success", message="started")
+        )
+
+        await start_process(
+            http_request=_make_rest_request(),
+            name=config.name,
+            factory=factory,
+            user=_operator_principal(),
+            repo=MagicMock(),
+            _csrf=None,
+            body=self._start_body(),
+        )
+
+        factory.start_process_by_name.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_live_strategy_stop_requires_stop_strategies(self) -> None:
@@ -2099,6 +2377,15 @@ class TestProcessLifecyclePermissionSubsets:
         config = self._config("strategy_target", ProcessRoleEnum.STRATEGY)
         factory = MagicMock()
         factory.process_roles = {"strategy_target": ProcessRoleEnum.STRATEGY}
+        factory.active_runs = {"strategy_target": "run-strategy-target"}
+        factory.get_active_process_run_scope = AsyncMock(
+            return_value=ProcessRunScope(
+                public_id="run-strategy-target",
+                process_name="strategy_target",
+                role=ProcessRoleEnum.STRATEGY,
+                operator_public_id="op-1",
+            )
+        )
         factory.get_process_configs = AsyncMock(return_value=[config])
         factory.stop_process_by_name = AsyncMock(
             return_value=ProcessStopResult(status="success", message="stopped")
@@ -2112,7 +2399,10 @@ class TestProcessLifecyclePermissionSubsets:
             _csrf=None,
         )
         factory.get_process_configs.assert_awaited_once()
-        factory.stop_process_by_name.assert_awaited_once()
+        factory.stop_process_by_name.assert_awaited_once_with(
+            "strategy_target",
+            expected_run_public_id="run-strategy-target",
+        )
 
         factory.stop_process_by_name.reset_mock()
         with pytest.raises(HTTPException) as exc_info:
@@ -2125,6 +2415,83 @@ class TestProcessLifecyclePermissionSubsets:
                 _csrf=None,
             )
         assert exc_info.value.status_code == 403
+        factory.stop_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_persisted_strategy_role_overrides_stale_live_core_on_stop(self) -> None:
+        """A stale live core role cannot bypass persisted strategy ownership.
+
+        Given: A foreign persisted strategy whose live role cache incorrectly says core.
+        When: A caller with both stop and process permissions attempts to stop it.
+        Then: Persisted strategy ownership rejects the mutation before launcher dispatch.
+        """
+        config = self._config(
+            "strategy_desk_b",
+            ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(
+                operator_public_id="desk-b",
+                wallet_public_id="wallet-b",
+            ),
+        )
+        factory = MagicMock()
+        factory.process_roles = {config.name: ProcessRoleEnum.CORE}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="success", message="stopped")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(
+                    Permission.STOP_STRATEGIES,
+                    Permission.MANAGE_PROCESSES,
+                    operator_public_ids=["desk-a"],
+                ),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.stop_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("live_role", "expected_detail"),
+        [
+            (ProcessRoleEnum.TASK, "ambiguous process stop target role"),
+            ("malformed", "invalid process stop target role"),
+        ],
+    )
+    async def test_stop_role_ambiguity_or_malformed_evidence_fails_closed(
+        self,
+        live_role: ProcessRoleEnum | str,
+        expected_detail: str,
+    ) -> None:
+        """A shared-role conflict cannot select a weaker stop capability."""
+        config = self._config("shared_target", ProcessRoleEnum.CORE)
+        factory = MagicMock()
+        factory.process_roles = {config.name: live_role}
+        factory.active_runs = {}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="success", message="stopped")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == expected_detail
         factory.stop_process_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -2214,8 +2581,51 @@ class TestProcessLifecyclePermissionSubsets:
         factory.stop_process_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_live_strategy_stop_resolves_persisted_operator_label_in_scope(self) -> None:
-        """A strategy's persisted operator label remains controllable by that desk member."""
+    @pytest.mark.parametrize(
+        "operator_public_ids",
+        [["desk-a"], []],
+        ids=("desk-member", "zero-memberships"),
+    )
+    async def test_legacy_ownerless_strategy_stop_is_global_only(
+        self,
+        operator_public_ids: list[str],
+    ) -> None:
+        """Desk-scoped callers cannot stop a persisted ownerless strategy."""
+        config = self._config(
+            "strategy_legacy_unscoped",
+            ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(
+                exchange="paper",
+                operator_public_id="",
+                wallet_public_id="",
+            ),
+        )
+        factory = MagicMock()
+        factory.process_roles = {config.name: ProcessRoleEnum.STRATEGY}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="success", message="stopped")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(
+                    Permission.STOP_STRATEGIES,
+                    operator_public_ids=operator_public_ids,
+                ),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.stop_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_live_strategy_stop_uses_immutable_run_operator_scope(self) -> None:
+        """A live strategy remains controllable by the desk pinned on its run."""
         config = self._config(
             "strategy_desk_a",
             ProcessRoleEnum.STRATEGY,
@@ -2226,6 +2636,15 @@ class TestProcessLifecyclePermissionSubsets:
         )
         factory = MagicMock()
         factory.process_roles = {config.name: ProcessRoleEnum.STRATEGY}
+        factory.active_runs = {config.name: "run-desk-a"}
+        factory.get_active_process_run_scope = AsyncMock(
+            return_value=ProcessRunScope(
+                public_id="run-desk-a",
+                process_name=config.name,
+                role=ProcessRoleEnum.STRATEGY,
+                operator_public_id="desk-a",
+            )
+        )
         factory.get_process_configs = AsyncMock(return_value=[config])
         factory.stop_process_by_name = AsyncMock(
             return_value=ProcessStopResult(status="success", message="stopped")
@@ -2247,7 +2666,53 @@ class TestProcessLifecyclePermissionSubsets:
             _csrf=None,
         )
 
-        factory.stop_process_by_name.assert_awaited_once_with(config.name)
+        factory.stop_process_by_name.assert_awaited_once_with(
+            config.name,
+            expected_run_public_id="run-desk-a",
+        )
+        repo.list_active_operators.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_live_strategy_run_replacement_returns_http_409(self) -> None:
+        """A run replacement after stop authorization becomes a public conflict."""
+        config = self._config(
+            "strategy_desk_a",
+            ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(operator_public_id="desk-a"),
+        )
+        factory = MagicMock()
+        factory.process_roles = {config.name: ProcessRoleEnum.STRATEGY}
+        factory.active_runs = {config.name: "run-desk-a"}
+        factory.get_active_process_run_scope = AsyncMock(
+            return_value=ProcessRunScope(
+                public_id="run-desk-a",
+                process_name=config.name,
+                role=ProcessRoleEnum.STRATEGY,
+                operator_public_id="desk-a",
+            )
+        )
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            side_effect=ProcessRunVersionConflictError(config.name)
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(
+                    Permission.STOP_STRATEGIES,
+                    operator_public_ids=["desk-a"],
+                ),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == (
+            "Process 'strategy_desk_a' active run changed; refresh and retry"
+        )
 
     @pytest.mark.asyncio
     async def test_persisted_strategy_stop_accepts_stop_without_manage(self) -> None:
@@ -2339,6 +2804,107 @@ class TestResolveStrategyStartLaunchParameters:
             )
         assert result == persisted_params
 
+    @pytest.mark.asyncio
+    async def test_global_admin_start_uses_unbounded_desk_scope(self) -> None:
+        """An effective global principal need not carry expanded desk claims to start."""
+        persisted_params = _strategy_params(
+            operator_public_id="desk-b",
+            wallet_public_id="wallet-b",
+        )
+        classification = StrategyProcessClassification(
+            treat_as_strategy=True,
+            parameters=persisted_params,
+            row_role=ProcessRoleEnum.STRATEGY,
+            registry_role=None,
+        )
+        scope = StrategyWalletScope(
+            True,
+            persisted_params,
+            "desk-b",
+            "wallet-b",
+            None,
+        )
+        with patch(
+            "snapper.server.process_routes.enforce_classified_strategy_scope_complete",
+            new=AsyncMock(return_value=scope),
+        ) as enforce_scope:
+            await _resolve_strategy_start_launch_parameters(
+                MagicMock(),
+                AuthPrincipal(
+                    username="global-admin",
+                    role=UserRole.ADMIN,
+                    operator_public_ids=[],
+                ),
+                classification,
+                persisted_params,
+            )
+
+        await_args = enforce_scope.await_args
+        assert await_args is not None
+        assert await_args.kwargs["principal_operator_public_ids"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operator_public_ids",
+        [["desk-a"], []],
+        ids=("desk-member", "zero-memberships"),
+    )
+    async def test_legacy_ownerless_start_is_rejected_for_scoped_principal(
+        self,
+        operator_public_ids: list[str],
+    ) -> None:
+        """Only a global principal may start an ownerless legacy paper strategy."""
+        persisted_params = _strategy_params(
+            exchange="paper",
+            operator_public_id="",
+            wallet_public_id="",
+        )
+        classification = StrategyProcessClassification(
+            treat_as_strategy=True,
+            parameters=persisted_params,
+            row_role=ProcessRoleEnum.STRATEGY,
+            registry_role=None,
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _resolve_strategy_start_launch_parameters(
+                MagicMock(),
+                _scoped_operator(
+                    Permission.START_STRATEGIES,
+                    operator_public_ids=operator_public_ids,
+                ),
+                classification,
+                persisted_params,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert "operator_public_id" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_global_admin_may_start_legacy_ownerless_paper_strategy(self) -> None:
+        """The explicit global repair path preserves legacy paper startup."""
+        persisted_params = _strategy_params(
+            exchange="paper",
+            operator_public_id="",
+            wallet_public_id="",
+        )
+        classification = StrategyProcessClassification(
+            treat_as_strategy=True,
+            parameters=persisted_params,
+            row_role=ProcessRoleEnum.STRATEGY,
+            registry_role=None,
+        )
+
+        result = await _resolve_strategy_start_launch_parameters(
+            MagicMock(),
+            AuthPrincipal(username="admin", role=UserRole.ADMIN),
+            classification,
+            persisted_params,
+        )
+
+        assert result["operator_public_id"] == ""
+        assert result["wallet_public_id"] == ""
+
 
 class TestProcessStartRequest:
     """Tests for ProcessStartRequest schema validation."""
@@ -2416,6 +2982,8 @@ class TestCreateProcessConfiguration:
             "name": "default_strategy",
             "inputs": ["BTC-USD:1h"],
             "outputs": ["signals.default_strategy"],
+            "operator_public_id": "op-1",
+            "wallet_public_id": "wallet-1",
         }
         mock_get_registry.return_value = {
             "strategy_macd_btc_1h": ProcessRegistryEntry(
@@ -2467,6 +3035,8 @@ class TestCreateProcessConfiguration:
                 "name": "macd_custom",
                 "inputs": ["BTC-USD:1h"],
                 "outputs": ["signals.default_strategy"],
+                "operator_public_id": "op-1",
+                "wallet_public_id": "wallet-1",
             },
             lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
             role=ProcessRoleEnum.STRATEGY,
@@ -2543,8 +3113,8 @@ class TestCreateProcessConfiguration:
         strategy_class = MagicMock()
         strategy_class.get_default_parameters.return_value = _strategy_params(
             exchange="paper",
-            operator_public_id="",
-            wallet_public_id="",
+            operator_public_id="op-1",
+            wallet_public_id="wallet-1",
         )
         mock_get_registry.return_value = {
             "strategy_macd_btc_1h": ProcessRegistryEntry(
@@ -2851,13 +3421,17 @@ class TestProcessRoutesEdgeCases:
         result = await list_process_runs(
             request=_make_rest_request(),
             factory=mock_factory,
-            _user=MagicMock(),
+            _user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
             limit=50,
             name=None,
         )
         assert result.count == 2
         assert len(result.payload) == 2
-        mock_factory.get_recent_runs.assert_awaited_once_with(limit=50, name=None)
+        mock_factory.get_recent_runs.assert_awaited_once_with(
+            strategy_operator_public_ids=None,
+            limit=50,
+            name=None,
+        )
 
     @pytest.mark.asyncio
     async def test_list_process_runs_filtered(self) -> None:
@@ -2891,12 +3465,114 @@ class TestProcessRoutesEdgeCases:
         result = await list_process_runs(
             request=_make_rest_request(),
             factory=mock_factory,
-            _user=MagicMock(),
+            _user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
             limit=10,
             name="zmq_broker",
         )
         assert result.count == 1
-        mock_factory.get_recent_runs.assert_awaited_once_with(limit=10, name="zmq_broker")
+        mock_factory.get_recent_runs.assert_awaited_once_with(
+            strategy_operator_public_ids=None,
+            limit=10,
+            name="zmq_broker",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("principal", "expected_ids"),
+        [
+            (
+                AuthPrincipal(
+                    username="desk-a-viewer",
+                    role=UserRole.VIEWER,
+                    operator_public_ids=["desk-a"],
+                ),
+                {"run-core", "run-a"},
+            ),
+            (
+                AuthPrincipal(
+                    username="zero-memberships",
+                    role=UserRole.VIEWER,
+                    operator_public_ids=[],
+                ),
+                {"run-core"},
+            ),
+            (
+                AuthPrincipal(
+                    username="global-admin",
+                    role=UserRole.ADMIN,
+                    operator_public_ids=[],
+                ),
+                {"run-core", "run-a", "run-b", "run-legacy"},
+            ),
+        ],
+        ids=("desk-member", "zero-memberships", "global-admin"),
+    )
+    async def test_process_runs_filter_durable_strategy_scope_before_serialization(
+        self,
+        principal: AuthPrincipal,
+        expected_ids: set[str],
+    ) -> None:
+        """Historical foreign strategy provenance and results remain undiscoverable."""
+        factory = MagicMock()
+        factory.get_recent_runs = AsyncMock(
+            return_value=[
+                _process_run_row("run-core", "zmq_broker", ProcessRoleEnum.CORE),
+                _process_run_row(
+                    "run-a",
+                    "strategy_desk_a",
+                    ProcessRoleEnum.STRATEGY,
+                    operator_public_id="desk-a",
+                    captured_operator_public_id="desk-b-decoy",
+                    sentinel="desk-a-result",
+                ),
+                _process_run_row(
+                    "run-b",
+                    "strategy_desk_b_secret",
+                    ProcessRoleEnum.STRATEGY,
+                    operator_public_id="desk-b",
+                    captured_operator_public_id="desk-a",
+                    sentinel="desk-b-result-secret",
+                ),
+                _process_run_row(
+                    "run-legacy",
+                    "strategy_legacy_unscoped",
+                    ProcessRoleEnum.STRATEGY,
+                    sentinel="legacy-unscoped-result-secret",
+                ),
+                _process_run_row(
+                    "run-invalid-role",
+                    "malformed_process_secret",
+                    "unknown",
+                    operator_public_id="desk-a",
+                    sentinel="malformed-role-result-secret",
+                ),
+            ]
+        )
+
+        result = await list_process_runs(
+            request=_make_rest_request(),
+            factory=factory,
+            _user=principal,
+            limit=50,
+            name=None,
+        )
+
+        assert {run.public_id for run in result.payload} == expected_ids
+        assert result.count == len(expected_ids)
+        assert all(
+            "operator_public_id" not in run.model_fields_set
+            and "wallet_public_id" not in run.model_fields_set
+            for run in result.payload
+        )
+        if principal.role is not UserRole.ADMIN:
+            assert "desk-b-result-secret" not in result.model_dump_json()
+            assert "legacy-unscoped-result-secret" not in result.model_dump_json()
+        expected_scope = None if principal.role is UserRole.ADMIN else principal.operator_public_ids
+        factory.get_recent_runs.assert_awaited_once_with(
+            strategy_operator_public_ids=expected_scope,
+            limit=50,
+            name=None,
+        )
 
 
 class TestEnforceStrategyScope:
@@ -2946,17 +3622,61 @@ class TestEnforceStrategyScope:
         repo.list_active_operators.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_paper_empty_defaults_allowed(self) -> None:
-        """Paper strategy with empty operator/wallet keeps legacy behavior."""
-        await _enforce_strategy_scope(
+    async def test_new_paper_strategy_requires_operator_and_wallet_scope(self) -> None:
+        """New paper strategies cannot preserve the legacy ownerless state."""
+        with pytest.raises(HTTPException) as exc_info:
+            await _enforce_strategy_scope(
+                parameters=_strategy_params(
+                    operator_public_id="",
+                    wallet_public_id="",
+                    exchange="paper",
+                ),
+                role=ProcessRoleEnum.STRATEGY,
+                principal=_operator_principal([]),
+                repo=MagicMock(),
+            )
+        assert exc_info.value.status_code == 400
+        assert "operator_public_id" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operator_public_ids",
+        [["desk-a"], []],
+        ids=("desk-member", "zero-memberships"),
+    )
+    async def test_legacy_ownerless_strategy_is_outside_scoped_target_ownership(
+        self,
+        operator_public_ids: list[str],
+    ) -> None:
+        """Only a global principal may act on a strategy with no desk owner."""
+        config = ProcessConfigModel(
+            name="strategy_legacy_unscoped",
+            enabled=True,
+            mode="thread",
+            class_path="snapper.strategies.process_wrapper.X",
+            method="start",
             parameters=_strategy_params(
                 operator_public_id="",
                 wallet_public_id="",
                 exchange="paper",
             ),
             role=ProcessRoleEnum.STRATEGY,
-            principal=MagicMock(operator_public_ids=[]),
-            repo=MagicMock(),
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await _enforce_strategy_target_ownership(
+                config,
+                _scoped_operator(
+                    Permission.STOP_STRATEGIES,
+                    operator_public_ids=operator_public_ids,
+                ),
+                MagicMock(),
+            )
+        assert exc_info.value.status_code == 403
+
+        await _enforce_strategy_target_ownership(
+            config,
+            AuthPrincipal(username="admin", role=UserRole.ADMIN),
+            MagicMock(),
         )
 
     @pytest.mark.asyncio
@@ -3757,7 +4477,7 @@ class TestStartProcessScopeRecheck:
             )
 
         assert exc_info.value.status_code == 400
-        assert exc_info.value.detail == "invalid persisted process role for strategy launch"
+        assert exc_info.value.detail == "invalid persisted process role"
         factory.start_process_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -3811,10 +4531,10 @@ class TestStartProcessScopeRecheck:
         factory.start_process_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_start_process_rejects_core_row_strategy_shape_without_registry(
+    async def test_start_process_trusts_core_row_with_io_shape_without_registry(
         self,
     ) -> None:
-        """Unregistered strategy-shaped params fail closed despite row role core."""
+        """An explicit valid CORE row is not inferred to be a strategy from shape."""
         persisted_params: dict[str, object] = {
             "name": "strategy",
             "inputs": ["candles.BTC-USD"],
@@ -3825,7 +4545,9 @@ class TestStartProcessScopeRecheck:
         }
         repo = MagicMock()
         factory = MagicMock()
-        factory.start_process_by_name = AsyncMock()
+        factory.start_process_by_name = AsyncMock(
+            return_value=ProcessStartResult(status="success", message="started")
+        )
         body = ProcessStartRequest(
             session_id="sid",
             sequence_id=1,
@@ -3848,7 +4570,6 @@ class TestStartProcessScopeRecheck:
                 "snapper.application.process_manager.strategy_scope.resolve_role_for_class_path",
                 return_value=None,
             ),
-            pytest.raises(HTTPException) as exc_info,
         ):
             await start_process(
                 http_request=_make_rest_request(),
@@ -3860,9 +4581,11 @@ class TestStartProcessScopeRecheck:
                 _csrf=None,
             )
 
-        assert exc_info.value.status_code == 400
-        assert exc_info.value.detail == "unable to classify persisted strategy process"
-        factory.start_process_by_name.assert_not_awaited()
+        factory.start_process_by_name.assert_awaited_once_with(
+            name="strategy",
+            mode=None,
+            parameters=None,
+        )
 
     @pytest.mark.asyncio
     async def test_start_process_rejects_live_exchange_with_only_paper_wallet(self) -> None:
@@ -4212,7 +4935,10 @@ class TestResolveRoleForClassPath:
         Then: the classification carries the template's reference params, so a
             renamed instance still gets its nested user label resolved.
         """
-        entry = MagicMock(reference_identity_params={"ai_review_user_public_id": "user"})
+        entry = MagicMock(
+            role=ProcessRoleEnum.STRATEGY,
+            reference_identity_params={"ai_review_user_public_id": "user"},
+        )
         monkeypatch.setattr(
             "snapper.application.process_manager.strategy_scope.get_registered_processes",
             lambda: {"strategy_heartbeat_consult_btc_1h": entry},
@@ -4663,8 +5389,8 @@ class TestSetProcessDesiredState:
             resolved_parameters = (
                 _strategy_params(
                     exchange="paper",
-                    operator_public_id="",
-                    wallet_public_id="",
+                    operator_public_id="op-1",
+                    wallet_public_id="wallet-1",
                 )
                 if role is ProcessRoleEnum.STRATEGY
                 else {}
@@ -4677,6 +5403,7 @@ class TestSetProcessDesiredState:
             method="start",
             parameters=resolved_parameters,
             role=role,
+            setting_version_id=41,
         )
 
     @staticmethod
@@ -5057,6 +5784,57 @@ class TestSetProcessDesiredState:
         factory.update_process_config.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("operator_public_ids", "action", "enabled", "permissions", "restart_nonce"),
+        [
+            (["desk-a"], "enable", False, (Permission.START_STRATEGIES,), None),
+            ([], "disable", True, (Permission.STOP_STRATEGIES,), None),
+            (
+                ["desk-a"],
+                "restart",
+                True,
+                (Permission.START_STRATEGIES, Permission.STOP_STRATEGIES),
+                "nonce-ownerless-deny-01",
+            ),
+        ],
+        ids=("desk-enable", "zero-disable", "desk-restart"),
+    )
+    async def test_legacy_ownerless_strategy_desired_state_is_global_only(
+        self,
+        operator_public_ids: list[str],
+        action: str,
+        enabled: bool,
+        permissions: tuple[Permission, ...],
+        restart_nonce: str | None,
+    ) -> None:
+        """Scoped lifecycle permissions cannot mutate ownerless legacy strategies."""
+        config = self._config(
+            "strategy_legacy_unscoped",
+            enabled=enabled,
+            role=ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(
+                exchange="paper",
+                operator_public_id="",
+                wallet_public_id="",
+            ),
+        )
+        factory = self._factory(config, autostart_includes=True)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await self._patch(
+                config.name,
+                factory,
+                self._body(action, restart_nonce=restart_nonce),
+                principal=_scoped_operator(
+                    *permissions,
+                    operator_public_ids=operator_public_ids,
+                ),
+            )
+
+        assert exc_info.value.status_code == 403
+        factory.update_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_nonstrategy_desired_state_requires_manage_processes(self) -> None:
         """Strategy lifecycle permissions cannot mutate core desired state."""
         config = self._config("core_x", enabled=True, role=ProcessRoleEnum.CORE)
@@ -5100,35 +5878,34 @@ class TestSetProcessDesiredState:
         assert kwargs["enabled"] is None
 
     @pytest.mark.asyncio
-    async def test_retried_restart_with_same_nonce_is_accepted_and_writes_identically(
+    async def test_retried_restart_with_same_nonce_reauthorizes_current_version(
         self,
     ) -> None:
-        """§8 retry-idempotency (route leg): a re-sent restart PATCH is never rejected.
+        """A retried restart re-reads and CAS-authorizes the current version.
 
         Given: an enabled locally-owned process and a client-minted UUID-shaped
             restart nonce, with a STATEFUL factory whose desired-state write is
             visible to the next config read (the first PATCH persists the nonce,
             so the second PATCH reads a config already carrying that same nonce),
         When: the identical restart PATCH is sent twice (a client retry),
-        Then: both requests succeed with action 'restart' and both persist the
-            IDENTICAL kwargs (same nonce, enabled untouched) — the route never
-            rejects a nonce equal to the one already persisted; de-duplication
-            is the reconcile loop's job.
+        Then: both requests succeed with the same nonce while the second write
+            targets the successor version produced by the first request.
         """
         nonce = "01960a7e-2c1a-7c00-8000-000000000000"
         persisted: dict[str, ProcessConfigModel] = {"config": self._config("p", enabled=True)}
         factory = self._factory(persisted["config"], autostart_includes=True)
         factory.get_process_configs = AsyncMock(side_effect=lambda: [persisted["config"]])
 
-        async def _persist_write(
-            *,
-            name: str,
-            enabled: bool | None,
-            restart_nonce: str | None,
-            updated_by: str,
-            is_strategy: bool,
-        ) -> None:
-            persisted["config"] = replace(persisted["config"], restart_nonce=restart_nonce)
+        async def _persist_write(**write: object) -> None:
+            expected_setting_version_id = write["expected_setting_version_id"]
+            restart_nonce = write["restart_nonce"]
+            assert isinstance(expected_setting_version_id, int)
+            assert restart_nonce is None or isinstance(restart_nonce, str)
+            persisted["config"] = replace(
+                persisted["config"],
+                restart_nonce=restart_nonce,
+                setting_version_id=expected_setting_version_id + 1,
+            )
 
         factory.update_process_config = AsyncMock(side_effect=_persist_write)
         first = await self._patch("p", factory, self._body("restart", restart_nonce=nonce))
@@ -5140,9 +5917,12 @@ class TestSetProcessDesiredState:
         first_kwargs, second_kwargs = (
             call.kwargs for call in factory.update_process_config.await_args_list
         )
-        assert first_kwargs == second_kwargs
+        assert first_kwargs["expected_setting_version_id"] == 41
+        assert second_kwargs["expected_setting_version_id"] == 42
         assert first_kwargs["restart_nonce"] == nonce
+        assert second_kwargs["restart_nonce"] == nonce
         assert first_kwargs["enabled"] is None
+        assert second_kwargs["enabled"] is None
 
     @pytest.mark.asyncio
     async def test_restart_disabled_process_conflicts(self) -> None:
@@ -5189,19 +5969,22 @@ class TestSetProcessDesiredState:
         assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_config_deleted_between_check_and_write_is_404(self) -> None:
-        """The TOCTOU window maps to 404, not a 500.
+    async def test_config_changed_between_check_and_write_is_opaque_conflict(self) -> None:
+        """The TOCTOU window maps to an opaque 409, not a 500.
 
         The existence pre-check and the desired-state write are two
-        separate awaits; a Setting closed in between makes the DAL raise
-        KeyError, which must surface as the same 404 the pre-check gives.
+        separate awaits; a Setting replaced in between makes the DAL raise
+        a version conflict without revealing internal row identifiers.
         """
         config = self._config("p", enabled=True)
         factory = self._factory(config)
-        factory.update_process_config = AsyncMock(side_effect=KeyError("gone"))
+        factory.update_process_config = AsyncMock(
+            side_effect=ProcessConfigVersionConflictError("p")
+        )
         with pytest.raises(HTTPException) as exc:
             await self._patch("p", factory, self._body("disable"))
-        assert exc.value.status_code == 404
+        assert exc.value.status_code == 409
+        assert exc.value.detail == "Process 'p' configuration changed; refresh and retry"
 
     def test_restart_nonce_rejects_oversized_and_unsafe_values(self) -> None:
         """The nonce is UUID-shaped and bounded — it lands verbatim in the Setting JSON."""
@@ -5238,9 +6021,14 @@ class TestUpdateProcessScopeConfig:
             mode="thread",
             class_path="x.Y",
             method="start",
-            parameters=parameters if parameters is not None else {},
+            parameters=(
+                parameters
+                if parameters is not None
+                else {"operator_public_id": "op-1", "wallet_public_id": "wallet-1"}
+            ),
             role=role,
             template=template,
+            setting_version_id=41,
         )
 
     @staticmethod
@@ -5352,7 +6140,10 @@ class TestUpdateProcessScopeConfig:
     @pytest.mark.asyncio
     async def test_scope_config_requires_configure_strategies_before_mutation(self) -> None:
         """The strategy editor admits CONFIGURE only and denies START only."""
-        config = self._config("strategy_x", parameters={})
+        config = self._config(
+            "strategy_x",
+            parameters={"operator_public_id": "op-1", "wallet_public_id": "wallet-1"},
+        )
         factory = self._factory(config, persisted={})
         with patch(self._ENFORCE, new_callable=AsyncMock) as mock_enforce:
             await self._invoke(
@@ -5383,7 +6174,10 @@ class TestUpdateProcessScopeConfig:
     @pytest.mark.asyncio
     async def test_scope_enforcement_rejection_propagates_and_skips_write(self) -> None:
         """A 403 from the scope enforcement aborts before persisting."""
-        config = self._config("p7_rsi_eth_1h", parameters={"operator_public_id": "op-mine"})
+        config = self._config(
+            "p7_rsi_eth_1h",
+            parameters={"operator_public_id": "op-mine", "wallet_public_id": "wallet-mine"},
+        )
         factory = self._factory(config)
         rejection = HTTPException(status_code=403, detail="no membership")
         with (
@@ -5424,6 +6218,70 @@ class TestUpdateProcessScopeConfig:
         assert exc_info.value.status_code == 403
         mock_new_scope.assert_not_awaited()
         factory.update_process_config_parameters.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operator_public_ids",
+        [["desk-a"], []],
+        ids=("desk-member", "zero-memberships"),
+    )
+    async def test_retarget_legacy_ownerless_strategy_is_global_only(
+        self,
+        operator_public_ids: list[str],
+    ) -> None:
+        """A scoped caller cannot claim an ownerless legacy strategy by editing it."""
+        config = self._config(
+            "strategy_legacy_unscoped",
+            parameters=_strategy_params(
+                exchange="paper",
+                operator_public_id="",
+                wallet_public_id="",
+            ),
+        )
+        factory = self._factory(config, persisted={})
+
+        with (
+            patch(self._ENFORCE, new_callable=AsyncMock) as mock_new_scope,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await self._invoke(
+                config.name,
+                factory,
+                self._body(operator="desk-a", wallet="wallet-a"),
+                principal=_scoped_operator(
+                    Permission.CONFIGURE_STRATEGIES,
+                    operator_public_ids=operator_public_ids,
+                ),
+            )
+
+        assert exc_info.value.status_code == 403
+        mock_new_scope.assert_not_awaited()
+        factory.update_process_config_parameters.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_global_admin_may_retarget_legacy_ownerless_strategy(self) -> None:
+        """Global repair may assign an explicit desk-wallet tuple to legacy state."""
+        config = self._config(
+            "strategy_legacy_unscoped",
+            parameters=_strategy_params(
+                exchange="paper",
+                operator_public_id="",
+                wallet_public_id="",
+            ),
+        )
+        factory = self._factory(config, persisted={})
+
+        with patch(self._ENFORCE, new_callable=AsyncMock):
+            await self._invoke(
+                config.name,
+                factory,
+                self._body(operator="desk-a", wallet="wallet-a"),
+                principal=AuthPrincipal(username="admin", role=UserRole.ADMIN),
+            )
+
+        persisted = factory.update_process_config_parameters.await_args.kwargs["parameters"]
+        assert persisted["operator_public_id"] == "desk-a"
+        assert persisted["wallet_public_id"] == "wallet-a"
 
     @pytest.mark.asyncio
     async def test_undeclared_reference_param_is_400(self) -> None:
@@ -5472,10 +6330,16 @@ class TestUpdateProcessScopeConfig:
         assert exc.value.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_writer_keyerror_maps_to_404(self) -> None:
-        """A KeyError from the writer (config vanished mid-request) maps to 404."""
-        config = self._config("p7_rsi_eth_1h", parameters={"operator_public_id": "op-mine"})
-        factory = self._factory(config, writer_raises=KeyError("gone"))
+    async def test_writer_version_conflict_maps_to_opaque_409(self) -> None:
+        """A config replaced mid-request maps to an opaque 409."""
+        config = self._config(
+            "p7_rsi_eth_1h",
+            parameters={"operator_public_id": "op-mine", "wallet_public_id": "wallet-mine"},
+        )
+        factory = self._factory(
+            config,
+            writer_raises=ProcessConfigVersionConflictError(config.name),
+        )
         with (
             patch(self._ENFORCE, new_callable=AsyncMock),
             patch(self._REF_LOOKUP, return_value={}),
@@ -5487,7 +6351,10 @@ class TestUpdateProcessScopeConfig:
                 self._body(operator="op-mine"),
                 operator_public_ids=["op-mine"],
             )
-        assert exc.value.status_code == 404
+        assert exc.value.status_code == 409
+        assert exc.value.detail == (
+            "Process 'p7_rsi_eth_1h' configuration changed; refresh and retry"
+        )
 
     @pytest.mark.asyncio
     async def test_partial_update_only_wallet_skips_reference_whitelist(self) -> None:
@@ -5514,9 +6381,43 @@ class TestUpdateProcessScopeConfig:
         mock_ref.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_edit_persists_wallet_resolved_by_scope_enforcement(self) -> None:
+        """An edited strategy cannot remain walletless after validation."""
+        config = self._config(
+            "strategy_walletless_legacy",
+            parameters={"operator_public_id": "op-a", "wallet_public_id": ""},
+        )
+        factory = self._factory(config, persisted={})
+
+        async def _resolve_scope(
+            parameters: dict[str, object],
+            _role: ProcessRoleEnum,
+            _principal: AuthPrincipal,
+            _repo: object,
+            _registry_name: str,
+        ) -> None:
+            parameters["wallet_public_id"] = "wallet-resolved"
+
+        with patch(self._ENFORCE, new=AsyncMock(side_effect=_resolve_scope)):
+            await self._invoke(
+                config.name,
+                factory,
+                self._body(),
+                operator_public_ids=["op-a"],
+            )
+
+        persisted = factory.update_process_config_parameters.await_args.kwargs["parameters"]
+        assert persisted["operator_public_id"] == "op-a"
+        assert persisted["wallet_public_id"] == "wallet-resolved"
+
+    @pytest.mark.asyncio
     async def test_reference_params_seed_new_nested_when_absent(self) -> None:
         """A reference edit seeds a fresh params subtree when the config had none."""
-        config = self._config("p7_rsi_eth_1h", template="strategy_rsi", parameters={})
+        config = self._config(
+            "p7_rsi_eth_1h",
+            template="strategy_rsi",
+            parameters={"operator_public_id": "op-1", "wallet_public_id": "wallet-1"},
+        )
         factory = self._factory(config, persisted={})
         with (
             patch(self._ENFORCE, new_callable=AsyncMock),

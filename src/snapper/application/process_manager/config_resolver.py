@@ -17,6 +17,8 @@ from sqlalchemy import select
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.process_manager.strategy_scope import resolve_effective_process_role
 from snapper.config.settings import AppSettings
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessMode
@@ -183,6 +185,8 @@ def build_process_config_from_dict(
     process_name: str,
     config_dict: dict[str, Any],
     entry: ProcessRegistryEntry | None,
+    *,
+    setting_version_id: int | None = None,
 ) -> ProcessConfigModel:
     """Build ProcessConfigModel from parsed config dict and registry entry.
 
@@ -190,6 +194,7 @@ def build_process_config_from_dict(
         process_name: The process name.
         config_dict: Parsed JSON config dictionary.
         entry: Registry entry, or None if not registered.
+        setting_version_id: Internal active Setting version used for CAS writes.
 
     Returns:
         Fully resolved ProcessConfigModel.
@@ -197,9 +202,14 @@ def build_process_config_from_dict(
     lifecycle_raw = config_dict.get("lifecycle")
     if lifecycle_raw is None:
         lifecycle_raw = entry.lifecycle if entry else ProcessLifecycleEnum.LONG_RUNNING
-    role_raw = config_dict.get("role")
-    if role_raw is None:
-        role_raw = entry.role if entry else ProcessRoleEnum.CORE
+    role, _row_role, _registry_role = resolve_effective_process_role(
+        raw_role=config_dict.get("role"),
+        process_name=process_name,
+        template=config_dict.get("template"),
+        registry_name=None,
+        class_path=config_dict.get("class"),
+        raw_parameters=config_dict.get("parameters"),
+    )
     tags_raw = config_dict.get("tags")
     if tags_raw is None:
         tags_raw = entry.tags if entry else ()
@@ -215,12 +225,13 @@ def build_process_config_from_dict(
         parameters=config_dict.get("parameters", {}),
         note=config_dict.get("note"),
         lifecycle=resolve_lifecycle(lifecycle_raw, process_name),
-        role=resolve_role(role_raw, process_name),
+        role=role,
         restart_policy=resolve_restart_policy(restart_policy_raw, process_name),
         tags=resolve_tags(tags_raw),
         parameters_schema=resolve_parameters_schema(config_dict, entry),
         template=config_dict.get("template"),
         restart_nonce=config_dict.get("restart_nonce"),
+        setting_version_id=setting_version_id,
     )
 
 
@@ -292,8 +303,13 @@ async def get_process_configs(settings: AppSettings) -> list[ProcessConfigModel]
                 config_dict = json.loads(setting.value)
                 process_name = setting.key.replace("process_", "")
                 entry = registry.get(process_name)
-                config = build_process_config_from_dict(process_name, config_dict, entry)
+                config = build_process_config_from_dict(
+                    process_name,
+                    config_dict,
+                    entry,
+                    setting_version_id=setting.id,
+                )
                 configs.append(config)
-            except (json.JSONDecodeError, KeyError) as e:
+            except (json.JSONDecodeError, KeyError, StrategyScopeError) as e:
                 logger.error(f"Failed to parse process config '{setting.key}': {e}")
     return configs

@@ -65,6 +65,7 @@ from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import close_expected_setting_version
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
 from snapper.data.repository import venue_event_fill_identity
@@ -4210,6 +4211,79 @@ async def test_get_candles_latest_mode(tmp_path: Path) -> None:
         order="desc",
     )
     assert len(result) == 3
+
+
+@pytest.mark.asyncio
+async def test_close_expected_setting_version_returns_closed_row() -> None:
+    """The Setting CAS returns the exact row after a successful close.
+
+    Given: An exact active Setting update matching one row and a subsequent
+        lookup returning that row.
+    When: The expected-version close primitive executes.
+    Then: It performs both statements and returns the closed Setting object.
+    """
+    setting = MagicMock(spec=Setting)
+    selected = MagicMock()
+    selected.scalar_one_or_none.return_value = setting
+    session = MagicMock(spec=AsyncSession)
+    session.execute = AsyncMock(side_effect=[MagicMock(rowcount=1), selected])
+
+    result = await close_expected_setting_version(
+        session,
+        41,
+        "process_worker",
+        datetime(2026, 8, 3, tzinfo=UTC),
+    )
+
+    assert result is setting
+    assert session.execute.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_close_expected_setting_version_cas_miss_skips_lookup() -> None:
+    """A stale Setting version loses without reading or inserting a successor.
+
+    Given: An exact active Setting update whose row count is zero.
+    When: The expected-version close primitive executes.
+    Then: It returns None after only the atomic update attempt.
+    """
+    session = MagicMock(spec=AsyncSession)
+    session.execute = AsyncMock(return_value=MagicMock(rowcount=0))
+
+    result = await close_expected_setting_version(
+        session,
+        41,
+        "process_worker",
+        datetime(2026, 8, 3, tzinfo=UTC),
+    )
+
+    assert result is None
+    session.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_expected_setting_version_missing_closed_row_returns_none() -> None:
+    """A missing post-close row fails closed for the caller to roll back.
+
+    Given: A successful exact-version close followed by an impossible missing
+        row lookup.
+    When: The expected-version close primitive completes its verification.
+    Then: It returns None so the caller rolls the transaction back as conflict.
+    """
+    selected = MagicMock()
+    selected.scalar_one_or_none.return_value = None
+    session = MagicMock(spec=AsyncSession)
+    session.execute = AsyncMock(side_effect=[MagicMock(rowcount=1), selected])
+
+    result = await close_expected_setting_version(
+        session,
+        41,
+        "process_worker",
+        datetime(2026, 8, 3, tzinfo=UTC),
+    )
+
+    assert result is None
+    assert session.execute.await_count == 2
 
 
 @pytest.mark.asyncio

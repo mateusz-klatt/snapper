@@ -1023,7 +1023,16 @@ The read-side process catalog routes (`GET /api/processes/available`,
 `READ_PROCESSES`; `GET /api/processes/summary` requires effective
 `READ_SYSTEM_STATUS`. The current `viewer` named set contains both read
 permissions, so a viewer can inspect the same process surface as an operator
-but has none of the lifecycle permissions described below.
+but has none of the lifecycle permissions described below. Available templates
+and schemas describe global process definitions. Configured rows, summary
+counts/status rows, and historical runs keep core infrastructure global but
+filter role-STRATEGY data to the caller's desk memberships. A principal with
+effective `IMPERSONATE_OPERATOR` retains the global administrative view.
+Historical strategy-run filtering uses immutable first-class operator
+provenance in the database before pagination, never captured JSON or the
+current config. Legacy strategy configs and runs with no operator provenance
+are hidden from every scoped caller and remain accessible only through that
+global administrative repair path.
 
 `POST /api/processes/<name>/start` and `/stop` are LOCAL runtime
 operations on the node that receives them, so in the split topology
@@ -1047,11 +1056,19 @@ to be enabled (409 otherwise) and a client-minted `restart_nonce`
 same nonce does not double-bounce). A per-wallet executor instance (404) and a
 bare executor template (422) have no desired-state row; enabling a STRATEGY
 re-runs the operator/wallet/grant scope check fail-closed before the write.
+Local starts bind the authorized physical `Setting` version and recheck it
+inside the per-process restart lock before lifecycle mutation. Local stops bind
+the active run public ID and recheck it under the same lock. A concurrent config
+or run replacement therefore returns 409 instead of acting on a different
+version. Desired-state and scope-config writes likewise close only their exact
+authorized `Setting` row and return 409 on a compare-and-swap miss.
 
 `POST /api/processes` uses the same target-aware model when it creates a
 configuration. A STRATEGY target requires effective `CONFIGURE_STRATEGIES` and,
 when created enabled, effective `START_STRATEGIES`; a non-strategy target
-requires effective `MANAGE_PROCESSES`.
+requires effective `MANAGE_PROCESSES`. Newly created and edited strategies must
+resolve to a concrete operator-wallet tuple. Existing ownerless paper
+strategies are never assigned to the first available desk automatically.
 
 ### Retargeting a strategy's scope (restart required)
 
@@ -1063,7 +1080,8 @@ route fully enforces the caller's authorization at edit time via
 `_enforce_strategy_scope` (operator membership, wallet grant, output coverage
 → 403/400). A non-strategy target → 400, an
 executor instance / unknown name → 404, a bare executor template → 422,
-and an undeclared reference-identity key → 400. `operator_public_id` /
+an undeclared reference-identity key → 400, and a concurrently replaced config
+version → 409. `operator_public_id` /
 `wallet_public_id` may be a concrete public_id or a `label:<name>`
 reference: a label is resolved at edit time scope-qualified to the
 caller's own operator memberships (so it can never resolve outside the

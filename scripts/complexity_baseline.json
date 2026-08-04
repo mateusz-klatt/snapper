@@ -409,9 +409,6 @@
       }
     },
     "src/snapper/application/process_manager/strategy_scope.py": {
-      "_resolve_nested_reference_labels": {
-        "PLR0913": 7
-      },
       "_resolve_no_operator_strategy_scope": {
         "PLR0913": 6
       },

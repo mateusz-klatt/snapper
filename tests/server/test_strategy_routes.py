@@ -28,7 +28,7 @@ class TestListStrategies:
             (
                 UserRole.ADMIN,
                 [],
-                ["strategy_desk_a", "strategy_desk_b"],
+                ["strategy_desk_a", "strategy_desk_b", "strategy_legacy_unscoped"],
             ),
         ],
         ids=("desk-a-member", "no-memberships", "global-admin"),
@@ -59,6 +59,15 @@ class TestListStrategies:
                     class_path="snapper.strategies.process_wrapper.X",
                     method="start",
                     parameters={"operator_public_id": "desk-b"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+                ProcessConfigModel(
+                    name="strategy_legacy_unscoped",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={},
                     role=ProcessRoleEnum.STRATEGY,
                 ),
                 ProcessConfigModel(
@@ -168,7 +177,7 @@ class TestListStrategies:
         result = await list_strategies(
             request=mock_request,
             repo=MagicMock(),
-            user=MagicMock(),
+            user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.count == 0
         assert result.payload == []
@@ -223,7 +232,7 @@ class TestListStrategies:
         result = await list_strategies(
             request=mock_request,
             repo=MagicMock(),
-            user=MagicMock(),
+            user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.count == 1
         assert len(result.payload) == 1
@@ -270,7 +279,7 @@ class TestListStrategies:
         result = await list_strategies(
             request=mock_request,
             repo=MagicMock(),
-            user=MagicMock(),
+            user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         row = result.payload[0]
         assert row.running is True
@@ -310,7 +319,7 @@ class TestListStrategies:
         result = await list_strategies(
             request=mock_request,
             repo=MagicMock(),
-            user=MagicMock(),
+            user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         row = result.payload[0]
         assert row.running is False
@@ -348,7 +357,7 @@ class TestListStrategies:
         result = await list_strategies(
             request=mock_request,
             repo=MagicMock(),
-            user=MagicMock(),
+            user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         row = result.payload[0]
         assert row.running is True
@@ -396,7 +405,7 @@ class TestListStrategies:
         result = await list_strategies(
             request=mock_request,
             repo=MagicMock(),
-            user=MagicMock(),
+            user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.count == 2
         running = next(s for s in result.payload if s.name == "strategy_running")
@@ -456,7 +465,7 @@ class TestListStrategies:
             result = await list_strategies(
                 request=mock_request,
                 repo=MagicMock(),
-                user=MagicMock(),
+                user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
             )
         finally:
             StrategyFactory.STRATEGY_CLASSES.clear()

@@ -630,7 +630,11 @@ def test_polygon_backfill_aggregates_writes_process_run(
 
     async def load_run() -> dict[str, Any]:
         recorder = ProcessRunRecorder(app_module.get_settings())
-        runs = await recorder.get_recent_runs(name="polygon_aggregates_backfill", limit=1)
+        runs = await recorder.get_recent_runs(
+            strategy_operator_public_ids=None,
+            name="polygon_aggregates_backfill",
+            limit=1,
+        )
         return runs[0]
 
     run = asyncio.run(load_run())

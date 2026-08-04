@@ -16,26 +16,30 @@ from uuid import uuid7
 
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
 )
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
+from snapper.application.process_manager.process_conflicts import ProcessConfigVersionConflictError
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessMode
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 from snapper.data.repository import Repository
-from snapper.data.repository import close_and_insert
+from snapper.data.repository import close_expected_setting_version
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SETTINGS_TOPIC = "settings"
+_REGISTRY_SYNC_CAS_ATTEMPTS = 3
 
 
 def _seeded_identity_params_for_registry_name(registry_name: str) -> tuple[str, ...]:
@@ -106,6 +110,76 @@ class ProcessRegistrySyncer:
         """
         self.settings = settings
         self._tracker = SequenceTracker()
+
+    async def _close_expected_process_setting(
+        self,
+        session: AsyncSession,
+        name: str,
+        expected_setting_version_id: int,
+        bus_time: datetime,
+    ) -> Setting:
+        """Atomically close one exact active process Setting version."""
+        config_key = f"process_{name}"
+        existing = await close_expected_setting_version(
+            session,
+            expected_setting_version_id,
+            config_key,
+            bus_time,
+        )
+        if existing is None:
+            await session.rollback()
+            raise ProcessConfigVersionConflictError(name)
+        return existing
+
+    def _add_process_setting_successor(
+        self,
+        session: AsyncSession,
+        existing: Setting,
+        config_dict: dict[str, Any],
+        updated_by: str,
+        bus_time: datetime,
+    ) -> None:
+        """Add the successor of an already CAS-closed process Setting."""
+        session.add(
+            Setting(
+                public_id=existing.public_id,
+                key=existing.key,
+                value=json.dumps(config_dict, indent=4),
+                category=existing.category,
+                description=existing.description,
+                is_encrypted=existing.is_encrypted,
+                updated_by=updated_by,
+                timestamp=bus_time,
+                known_to=KNOWN_TO_MAX,
+                session_id=self._tracker.session_id,
+                sequence_id=self._tracker.next_sequence(_SETTINGS_TOPIC),
+            )
+        )
+
+    async def _replace_expected_process_setting(
+        self,
+        session: AsyncSession,
+        name: str,
+        expected_setting_version_id: int,
+        config_dict: dict[str, Any],
+        updated_by: str,
+    ) -> None:
+        """CAS-close one expected version and commit its successor."""
+        bus_time = datetime.now(UTC)
+        existing = await self._close_expected_process_setting(
+            session,
+            name,
+            expected_setting_version_id,
+            bus_time,
+        )
+        self._add_process_setting_successor(
+            session,
+            existing,
+            config_dict,
+            updated_by,
+            bus_time,
+        )
+        await session.commit()
 
     def _get_defaults_from_entry(self, entry: ProcessRegistryEntry) -> JsonObject:
         """Extract default configuration values from registry entry.
@@ -320,30 +394,43 @@ class ProcessRegistrySyncer:
             return
         if not self._apply_entry_updates(name, config_dict, entry):
             return
-        config_key = f"process_{name}"
         async with repository.session() as update_session:
-            now = datetime.now(UTC)
-            await close_and_insert(
-                session=update_session,
-                model=Setting,
-                match_filters=[Setting.key == config_key],
-                new_values={
-                    "key": config_key,
-                    "value": json.dumps(config_dict, indent=4),
-                    "category": existing.category,
-                    "description": existing.description,
-                    "is_encrypted": existing.is_encrypted,
-                    "updated_by": "sync_registry",
-                    "session_id": self._tracker.session_id,
-                    "sequence_id": self._tracker.next_sequence(_SETTINGS_TOPIC),
-                },
-                bus_time=now,
+            await self._replace_expected_process_setting(
+                update_session,
+                name,
+                existing.id,
+                config_dict,
+                "sync_registry",
             )
-            await update_session.commit()
             logger.info(
                 "Updated process '{}' metadata in database",
                 name,
             )
+
+    async def _sync_registered_process(
+        self,
+        name: str,
+        entry: ProcessRegistryEntry,
+        repository: Repository,
+    ) -> None:
+        """Synchronize one registry entry with bounded CAS refresh retries."""
+        config_key = f"process_{name}"
+        for attempt in range(_REGISTRY_SYNC_CAS_ATTEMPTS):
+            async with repository.session() as session:
+                result = await session.execute(
+                    select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+                )
+                existing = result.scalar_one_or_none()
+            if existing is None:
+                await self._sync_new_process(name, entry)
+                return
+            try:
+                await self._sync_existing_process(name, entry, existing, repository)
+                return
+            except ProcessConfigVersionConflictError:
+                if attempt + 1 == _REGISTRY_SYNC_CAS_ATTEMPTS:
+                    raise
+                logger.info("Registry sync CAS retry for process '{}'", name)
 
     async def sync_registry_to_database(self) -> None:
         """Synchronize process registry with database configurations.
@@ -360,16 +447,7 @@ class ProcessRegistrySyncer:
         repository = get_repository(self.settings.db_url)
         for name, entry in registry.items():
             try:
-                config_key = f"process_{name}"
-                async with repository.session() as session:
-                    result = await session.execute(
-                        select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
-                    )
-                    existing = result.scalar_one_or_none()
-                if existing is None:
-                    await self._sync_new_process(name, entry)
-                else:
-                    await self._sync_existing_process(name, entry, existing, repository)
+                await self._sync_registered_process(name, entry, repository)
             except Exception as exc:
                 logger.exception(
                     f"Failed to sync process '{name}' to database; skipping it so server "
@@ -458,16 +536,15 @@ class ProcessRegistrySyncer:
         self,
         *,
         name: str,
+        expected_setting_version_id: int,
         enabled: bool | None = None,
         restart_nonce: str | None = None,
         updated_by: str,
     ) -> None:
         """Mutate the desired-state fields of an existing process config.
 
-        Loads the active ``process_<name>`` Setting and persists a new
-        bitemporal version via close-and-insert (the SCD-2 UPDATE path —
-        NOT the INSERT-only :meth:`create_process_config`, which 409s on an
-        existing key). Only ``enabled`` and/or ``restart_nonce`` are
+        Closes the exact authorized ``process_<name>`` Setting version and
+        inserts its bitemporal successor. Only ``enabled`` and/or ``restart_nonce`` are
         mutated; the rest of the config JSON round-trips untouched, so
         registry-synced fields and any unknown keys survive. A missing
         scoped-strategy seeded-identity token is additionally back-filled
@@ -479,6 +556,7 @@ class ProcessRegistrySyncer:
 
         Args:
             name: Process name whose desired state to mutate.
+            expected_setting_version_id: Exact active Setting version to replace.
             enabled: New enabled flag, or None to leave it unchanged.
             restart_nonce: New restart generation token (a client-minted
                 uuid), or None to leave it unchanged. A changed nonce makes
@@ -491,14 +569,14 @@ class ProcessRegistrySyncer:
                 layer maps this to 404).
         """
         repository = get_repository(self.settings.db_url)
-        config_key = f"process_{name}"
         async with repository.session() as session:
-            result = await session.execute(
-                select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+            bus_time = datetime.now(UTC)
+            existing = await self._close_expected_process_setting(
+                session,
+                name,
+                expected_setting_version_id,
+                bus_time,
             )
-            existing = result.scalar_one_or_none()
-            if existing is None:
-                raise KeyError(f"Process '{name}' is not configured")
             config_dict = json.loads(existing.value)
             if enabled is not None:
                 config_dict["enabled"] = enabled
@@ -508,21 +586,12 @@ class ProcessRegistrySyncer:
                 config_dict.get("parameters"),
                 _seeded_identity_params_for_registry_name(str(config_dict.get("template") or name)),
             )
-            await close_and_insert(
-                session=session,
-                model=Setting,
-                match_filters=[Setting.key == config_key],
-                new_values={
-                    "key": config_key,
-                    "value": json.dumps(config_dict, indent=4),
-                    "category": existing.category,
-                    "description": existing.description,
-                    "is_encrypted": existing.is_encrypted,
-                    "updated_by": updated_by,
-                    "session_id": self._tracker.session_id,
-                    "sequence_id": self._tracker.next_sequence(_SETTINGS_TOPIC),
-                },
-                bus_time=datetime.now(UTC),
+            self._add_process_setting_successor(
+                session,
+                existing,
+                config_dict,
+                updated_by,
+                bus_time,
             )
             await session.commit()
 
@@ -530,6 +599,7 @@ class ProcessRegistrySyncer:
         self,
         *,
         name: str,
+        expected_setting_version_id: int,
         parameters: dict[str, Any],
         updated_by: str,
     ) -> dict[str, Any]:
@@ -540,13 +610,14 @@ class ProcessRegistrySyncer:
         (``label:<...>`` references preserved VERBATIM — they resolve to UUIDs
         at (re)start, not here), back-fills any missing seeded-identity token
         fill-if-empty, and persists a new bitemporal version via
-        close-and-insert. Every other config key (``class``, ``role``,
+        an exact-version compare-and-swap. Every other config key (``class``, ``role``,
         ``mode``, ``template``, ``enabled``, ``restart_nonce``, ...)
         round-trips untouched, and NO ``restart_nonce`` is minted — the change
         applies only when the process is next (re)started.
 
         Args:
             name: Process name whose parameters to replace.
+            expected_setting_version_id: Exact active Setting version to replace.
             parameters: The new full ``parameters`` dict to persist.
             updated_by: Principal recorded in the temporal audit trail so
                 operator edits are distinguishable from ``sync_registry``.
@@ -560,14 +631,14 @@ class ProcessRegistrySyncer:
                 maps this to 404).
         """
         repository = get_repository(self.settings.db_url)
-        config_key = f"process_{name}"
         async with repository.session() as session:
-            result = await session.execute(
-                select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+            bus_time = datetime.now(UTC)
+            existing = await self._close_expected_process_setting(
+                session,
+                name,
+                expected_setting_version_id,
+                bus_time,
             )
-            existing = result.scalar_one_or_none()
-            if existing is None:
-                raise KeyError(f"Process '{name}' is not configured")
             config_dict = json.loads(existing.value)
             template_name = config_dict.get("template")
             validate_delegate_config_references(
@@ -580,21 +651,12 @@ class ProcessRegistrySyncer:
                 config_dict.get("parameters"),
                 _seeded_identity_params_for_registry_name(str(config_dict.get("template") or name)),
             )
-            await close_and_insert(
-                session=session,
-                model=Setting,
-                match_filters=[Setting.key == config_key],
-                new_values={
-                    "key": config_key,
-                    "value": json.dumps(config_dict, indent=4),
-                    "category": existing.category,
-                    "description": existing.description,
-                    "is_encrypted": existing.is_encrypted,
-                    "updated_by": updated_by,
-                    "session_id": self._tracker.session_id,
-                    "sequence_id": self._tracker.next_sequence(_SETTINGS_TOPIC),
-                },
-                bus_time=datetime.now(UTC),
+            self._add_process_setting_successor(
+                session,
+                existing,
+                config_dict,
+                updated_by,
+                bus_time,
             )
             await session.commit()
             return dict(config_dict["parameters"])

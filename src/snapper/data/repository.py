@@ -2866,6 +2866,50 @@ async def close_and_insert(
     return new_row
 
 
+async def close_expected_setting_version(
+    session: AsyncSession,
+    expected_id: int,
+    key: str,
+    bus_time: datetime,
+) -> Setting | None:
+    """CAS-close one exact physically active Setting version.
+
+    The expected internal row ID and key bind the caller to the version it
+    authorized. The sentinel predicate makes a concurrent successor win by
+    reducing this update's row count to zero. The caller owns rollback and
+    successor insertion so the close and insert remain one transaction.
+
+    Args:
+        session: Active asynchronous transaction.
+        expected_id: Exact Setting row ID authorized by the caller.
+        key: Expected Setting natural key.
+        bus_time: Knowledge time used to close the authorized row.
+
+    Returns:
+        The closed Setting row, or None when the expected version is no longer
+        the physically active row.
+    """
+    close_result = await session.execute(
+        update(Setting)
+        .where(
+            Setting.id == expected_id,
+            Setting.key == key,
+            Setting.known_to == KNOWN_TO_MAX,
+        )
+        .values(known_to=bus_time)
+        .execution_options(synchronize_session=False)
+    )
+    if int(cast(Any, close_result).rowcount or 0) != 1:
+        return None
+    result = await session.execute(
+        select(Setting).where(
+            Setting.id == expected_id,
+            Setting.key == key,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
 def close_and_insert_sync(
     session: SyncSession,
     model: type[Any],
@@ -7081,6 +7125,24 @@ class Repository(ABC):
         Returns:
             The active, non-deactivated user's public id, or None when no
             such user matches the username at ``as_of``.
+        """
+        ...
+
+    @abstractmethod
+    async def get_active_user_public_id(
+        self,
+        public_id: str,
+        as_of: datetime,
+    ) -> str | None:
+        """Return an active non-deactivated user by canonical public id.
+
+        Args:
+            public_id: Canonical user public ID to validate.
+            as_of: Bus time for the temporal query.
+
+        Returns:
+            The matching active user public ID, or None when the identity is
+            absent or deactivated at ``as_of``.
         """
         ...
 
@@ -30114,6 +30176,22 @@ class SQLAlchemyRepository(Repository):
             result = await s.execute(
                 select(User.public_id).where(
                     User.username == username,
+                    User.is_active.is_(True),
+                    *where_active(User, as_of),
+                )
+            )
+            return result.scalars().first()
+
+    async def get_active_user_public_id(
+        self,
+        public_id: str,
+        as_of: datetime,
+    ) -> str | None:
+        """Return an active non-deactivated user by canonical public id."""
+        async with self.session() as s:
+            result = await s.execute(
+                select(User.public_id).where(
+                    User.public_id == public_id,
                     User.is_active.is_(True),
                     *where_active(User, as_of),
                 )

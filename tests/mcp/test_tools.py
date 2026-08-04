@@ -750,10 +750,10 @@ class TestSubmitManualOrderTool:
         repo.insert_trade_command.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_omitted_live_wallet_without_operator_context_returns_unresolved(
+    async def test_omitted_operator_without_desk_context_returns_invalid_argument(
         self,
     ) -> None:
-        """Live MCP autolookup fails closed without operator claims."""
+        """Manual orders require desk attribution even with zero memberships."""
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock()
         repo.insert_trade_command = AsyncMock()
@@ -779,7 +779,8 @@ class TestSubmitManualOrderTool:
         )
         envelope = _decode_envelope(result)
         assert envelope["success"] is False
-        assert envelope["error_code"] == "wallet_unresolved"
+        assert envelope["error_code"] == "invalid_argument"
+        assert envelope["details"]["field"] == "operator_public_id"
         repo.list_accessible_wallets_for_operators.assert_not_called()
         repo.insert_execution_plan.assert_not_awaited()
         repo.insert_trade_command.assert_not_awaited()
@@ -831,6 +832,166 @@ class TestSubmitManualOrderTool:
         assert envelope["error_code"] == "invalid_argument"
         assert envelope["message"] == "wallet_public_id must not be blank."
         assert envelope["details"]["field"] == "wallet_public_id"
+        repo.list_accessible_wallets_for_operators.assert_not_called()
+        repo.insert_execution_plan.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_omitted_operator_requires_primary_for_multi_desk_claims(
+        self,
+    ) -> None:
+        """Ambiguous multi-desk claims cannot create an unattributed order."""
+        repo = AsyncMock()
+        repo.insert_execution_plan = AsyncMock()
+        repo.insert_trade_command = AsyncMock()
+        repo.list_accessible_wallets_for_operators = AsyncMock()
+        claims = _make_claims(operator_public_ids=["desk-a", "desk-b"]).model_copy(
+            update={"primary_operator_public_id": ""}
+        )
+        server = _build_server(
+            repository=repo,
+            caps_enforcer=self._make_enforcer_admit(),
+            claims=claims,
+        )
+        result = await call_raw_tool(
+            server,
+            "submit_manual_order",
+            {
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "instrument_public_id": "inst-1",
+                "side": "buy",
+                "order_type": "market",
+                "quantity": 1.0,
+                "wallet_public_id": "wallet-a",
+                "idempotency_key": "idem-missing-primary-desk",
+            },
+        )
+        envelope = _decode_envelope(result)
+        assert envelope["success"] is False
+        assert envelope["error_code"] == "invalid_argument"
+        assert envelope["message"] == (
+            "operator_public_id is required when the caller has no primary desk."
+        )
+        assert envelope["details"]["field"] == "operator_public_id"
+        repo.list_accessible_wallets_for_operators.assert_not_called()
+        repo.insert_execution_plan.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_global_admin_without_primary_must_select_operator(self) -> None:
+        """Global authority widens desk choice but never waives attribution."""
+        repo = AsyncMock()
+        repo.insert_execution_plan = AsyncMock()
+        repo.insert_trade_command = AsyncMock()
+        repo.list_accessible_wallets_for_operators = AsyncMock()
+        claims = _make_claims(
+            role=UserRole.ADMIN,
+            user_public_id="admin-1",
+            operator_public_ids=[],
+        )
+        server = _build_server(
+            repository=repo,
+            caps_enforcer=self._make_enforcer_admit(),
+            claims=claims,
+        )
+        result = await call_raw_tool(
+            server,
+            "submit_manual_order",
+            {
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "instrument_public_id": "inst-1",
+                "side": "buy",
+                "order_type": "market",
+                "quantity": 1.0,
+                "wallet_public_id": "wallet-a",
+                "idempotency_key": "idem-admin-missing-desk",
+            },
+        )
+        envelope = _decode_envelope(result)
+        assert envelope["success"] is False
+        assert envelope["error_code"] == "invalid_argument"
+        assert envelope["details"]["field"] == "operator_public_id"
+        repo.list_accessible_wallets_for_operators.assert_not_called()
+        repo.insert_execution_plan.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_global_admin_may_select_explicit_operator(self) -> None:
+        """A global admin may choose any concrete desk for the order tuple."""
+        repo = AsyncMock()
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "plan-pid"))
+        repo.insert_trade_command = AsyncMock(return_value=(2, "cmd-pid"))
+        repo.list_accessible_wallets_for_operators = AsyncMock(
+            return_value=[_wallet_row("wallet-a")]
+        )
+        _allow_execution_venue(repo, "wallet-a")
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-1")
+        claims = _make_claims(
+            role=UserRole.ADMIN,
+            user_public_id="admin-1",
+            operator_public_ids=[],
+        )
+        server = _build_server(
+            repository=repo,
+            caps_enforcer=self._make_enforcer_admit(),
+            claims=claims,
+        )
+        result = await call_raw_tool(
+            server,
+            "submit_manual_order",
+            {
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "instrument_public_id": "inst-1",
+                "side": "buy",
+                "order_type": "market",
+                "quantity": 1.0,
+                "operator_public_id": "desk-a",
+                "wallet_public_id": "wallet-a",
+                "idempotency_key": "idem-admin-explicit-desk",
+            },
+        )
+        assert result["command_public_id"] == "cmd-pid"
+        plan_row = repo.insert_execution_plan.await_args.args[0]
+        command_row = repo.insert_trade_command.await_args.args[0]
+        assert plan_row["operator_public_id"] == "desk-a"
+        assert command_row["operator_public_id"] == "desk-a"
+
+    @pytest.mark.asyncio
+    async def test_blank_operator_returns_invalid_argument_before_wallet_lookup(
+        self,
+    ) -> None:
+        """Whitespace cannot silently fall back to the token's primary desk."""
+        repo = AsyncMock()
+        repo.insert_execution_plan = AsyncMock()
+        repo.insert_trade_command = AsyncMock()
+        repo.list_accessible_wallets_for_operators = AsyncMock()
+        server = _build_server(
+            repository=repo,
+            caps_enforcer=self._make_enforcer_admit(),
+        )
+        result = await call_raw_tool(
+            server,
+            "submit_manual_order",
+            {
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "instrument_public_id": "inst-1",
+                "side": "buy",
+                "order_type": "market",
+                "quantity": 1.0,
+                "operator_public_id": "   ",
+                "wallet_public_id": "wallet-a",
+                "idempotency_key": "idem-blank-desk",
+            },
+        )
+        envelope = _decode_envelope(result)
+        assert envelope["success"] is False
+        assert envelope["error_code"] == "invalid_argument"
+        assert envelope["message"] == "operator_public_id must not be blank."
+        assert envelope["details"]["field"] == "operator_public_id"
         repo.list_accessible_wallets_for_operators.assert_not_called()
         repo.insert_execution_plan.assert_not_awaited()
         repo.insert_trade_command.assert_not_awaited()

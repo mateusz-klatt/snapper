@@ -728,6 +728,16 @@ def _manual_order_wallet_blank_result() -> CallToolResult:
     )
 
 
+def _manual_order_operator_invalid_result(message: str) -> CallToolResult:
+    """Return a structured envelope for ambiguous or blank desk attribution."""
+    return to_call_tool_result(
+        success=False,
+        error_code="invalid_argument",
+        message=message,
+        details=sanitize_output({"field": "operator_public_id"}),
+    )
+
+
 async def _prepare_manual_order(
     *,
     repository_getter: Callable[[], Repository | None],
@@ -754,27 +764,23 @@ async def _prepare_manual_order(
     repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
     created_at = datetime.now(UTC)
     manual_order_mode = derive_manual_execution_mode(order.exchange)
+    if order.operator_public_id is not None and not order.operator_public_id.strip():
+        return _manual_order_operator_invalid_result("operator_public_id must not be blank.")
     resolved_operator_public_id = (
         order.operator_public_id or claims.primary_operator_public_id or None
     )
+    if resolved_operator_public_id is None:
+        return _manual_order_operator_invalid_result(
+            "operator_public_id is required when the caller has no primary desk."
+        )
     ensure_operator_in_claims(claims, resolved_operator_public_id)
     if order.wallet_public_id is not None and order.wallet_public_id.strip() == "":
         return _manual_order_wallet_blank_result()
-    if (
-        order.wallet_public_id is None
-        and not claims.operator_public_ids
-        and resolved_operator_public_id is None
-    ):
-        return _manual_order_wallet_unresolved_result()
     try:
         wallet_public_id = await resolve_wallet_or_default(
             repo,
             explicit_wallet_public_id=order.wallet_public_id,
-            operator_public_ids=(
-                [resolved_operator_public_id]
-                if resolved_operator_public_id is not None
-                else list(claims.operator_public_ids)
-            ),
+            operator_public_ids=[resolved_operator_public_id],
             mode=manual_order_mode,
             as_of=created_at,
         )

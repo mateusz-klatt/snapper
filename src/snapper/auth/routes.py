@@ -166,6 +166,8 @@ def _authenticated_session_profile(
     )
     return user.model_copy(
         update={
+            "operator_public_ids": principal.operator_public_ids,
+            "primary_operator_public_id": principal.primary_operator_public_id or None,
             "active_wallet_public_id": principal.active_wallet_public_id,
             "effective_permissions": effective_permissions,
             "delegate_public_id": principal.delegate_public_id,

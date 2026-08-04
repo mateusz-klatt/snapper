@@ -20,6 +20,7 @@ import pytest
 import zmq
 import zmq.asyncio
 from fastapi import WebSocket
+from starlette.websockets import WebSocketState
 
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
@@ -563,6 +564,68 @@ async def test_start_zmq_subscriber_success_creates_task(
     assert len(tasks) == 1
     assert topic in bridge.subscriber_tasks
     assert topic in bridge.zmq_subscribers
+
+
+@pytest.mark.asyncio
+async def test_stop_zmq_subscriber_awaits_handler_before_socket_close(
+    bridge: ZmqWebSocketBridgeService,
+) -> None:
+    """Subscriber teardown lets the receive task exit before closing its socket.
+
+    Given: A subscriber handler blocked in a socket receive operation.
+    When: The bridge stops that subscriber.
+    Then: The cancelled handler exits before the bridge closes its socket.
+    """
+    topic = "market."
+    entered = asyncio.Event()
+    blocker = asyncio.Event()
+    order: list[str] = []
+    socket = MagicMock(spec=zmq.asyncio.Socket)
+
+    async def receive() -> list[bytes]:
+        entered.set()
+        try:
+            await blocker.wait()
+        finally:
+            order.append("handler-exit")
+        return []
+
+    socket.recv_multipart = AsyncMock(side_effect=receive)
+    socket.close.side_effect = lambda: order.append("socket-close")
+    task = asyncio.create_task(
+        bridge._handle_zmq_messages(topic, socket, bridge.available_topics[topic])
+    )
+    bridge.subscriber_tasks[topic] = task
+    bridge.zmq_subscribers[topic] = socket
+    await entered.wait()
+
+    await bridge.stop_zmq_subscriber(topic)
+
+    assert task.cancelled()
+    assert order == ["handler-exit", "socket-close"]
+    assert topic not in bridge.subscriber_tasks
+    assert topic not in bridge.zmq_subscribers
+
+
+@pytest.mark.asyncio
+async def test_disconnect_client_skips_close_after_peer_disconnect(
+    bridge: ZmqWebSocketBridgeService,
+) -> None:
+    """Peer disconnect cleanup does not emit a second WebSocket close frame.
+
+    Given: A WebSocket whose client side is already disconnected.
+    When: Bridge cleanup removes that client.
+    Then: Cleanup records the disconnect without awaiting another close frame.
+    """
+    websocket = MagicMock(spec=WebSocket)
+    websocket.client_state = WebSocketState.DISCONNECTED
+    websocket.application_state = WebSocketState.CONNECTED
+    websocket.close = AsyncMock()
+    bridge._record_bridge_control = AsyncMock()
+
+    await bridge.disconnect_client(websocket)
+
+    websocket.close.assert_not_awaited()
 
 
 @pytest.mark.asyncio

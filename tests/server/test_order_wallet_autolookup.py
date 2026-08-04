@@ -468,6 +468,69 @@ async def test_create_order_rejects_blank_operator_before_persistence() -> None:
 
 
 @pytest.mark.asyncio
+async def test_create_order_requires_explicit_operator_when_primary_is_absent() -> None:
+    """A multi-desk token cannot persist unattributed union-scope provenance.
+
+    Given: A multi-desk principal without a primary or explicit operator.
+    When: The principal submits an otherwise valid order command.
+    Then: Attribution fails before wallet lookup or persistence.
+    """
+    repo = _make_repo()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await order_routes.create_order(
+            request=_make_request(),
+            principal=_make_principal(
+                ["desk-a", "desk-b"],
+                primary_operator_public_id="",
+            ),
+            _csrf=None,
+            command=_make_command(wallet_public_id="wallet-a"),
+            repo=repo,
+            caps_enforcer=_make_enforcer(),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "operator_public_id" in exc_info.value.detail
+    repo.list_accessible_wallets_for_operators.assert_not_awaited()
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_global_admin_without_primary_must_select_operator() -> None:
+    """Global authorization widens desk choice but never waives attribution.
+
+    Given: A global admin without a primary or explicit operator.
+    When: The admin submits an otherwise valid order command.
+    Then: Attribution fails before wallet lookup or persistence.
+    """
+    repo = _make_repo()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await order_routes.create_order(
+            request=_make_request(),
+            principal=AuthPrincipal(
+                username="admin",
+                role=UserRole.ADMIN,
+                user_public_id="admin-1",
+                operator_public_ids=[],
+                primary_operator_public_id="",
+            ),
+            _csrf=None,
+            command=_make_command(wallet_public_id="wallet-a"),
+            repo=repo,
+            caps_enforcer=_make_enforcer(),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "operator_public_id" in exc_info.value.detail
+    repo.list_accessible_wallets_for_operators.assert_not_awaited()
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_create_order_with_ai_review_citation_uses_resolved_wallet() -> None:
     """AI-review citation validation receives the resolved wallet.
 
@@ -636,7 +699,9 @@ async def test_create_order_omitted_live_wallet_rejects_missing_operator_context
         )
 
     assert exc_info.value.status_code == 400
-    assert exc_info.value.detail == "specify wallet_public_id; 0 wallets accessible"
+    assert exc_info.value.detail == (
+        "operator_public_id is required when the caller has no primary desk"
+    )
     repo.list_accessible_wallets_for_operators.assert_not_called()
     repo.insert_execution_plan.assert_not_awaited()
     repo.insert_trade_command.assert_not_awaited()

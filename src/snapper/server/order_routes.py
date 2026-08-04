@@ -256,7 +256,7 @@ async def _resolve_create_order_wallet(
 def _resolve_create_order_operator(
     principal: AuthPrincipal,
     body: CreateOrderBody,
-) -> str | None:
+) -> str:
     """Resolve the desk identity stamped on every manual-order row."""
     if body.operator_public_id is not None:
         if not body.operator_public_id.strip():
@@ -265,7 +265,12 @@ def _resolve_create_order_operator(
                 detail="operator_public_id must not be blank",
             )
         return body.operator_public_id
-    return principal.primary_operator_public_id or None
+    if principal.primary_operator_public_id:
+        return principal.primary_operator_public_id
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="operator_public_id is required when the caller has no primary desk",
+    )
 
 
 async def _resolve_create_order_scope(
@@ -274,7 +279,7 @@ async def _resolve_create_order_scope(
     principal: AuthPrincipal,
     body: CreateOrderBody,
     as_of: datetime,
-) -> tuple[str | None, str]:
+) -> tuple[str, str]:
     """Resolve the selected desk and its same-scope wallet as one tuple."""
     operator_public_id = _resolve_create_order_operator(principal, body)
     wallet_public_id = await _resolve_create_order_wallet(

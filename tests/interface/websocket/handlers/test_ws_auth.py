@@ -3396,6 +3396,7 @@ class StubUserService:
         self.delete_user_success: bool = True
         self.deactivate_user_success: bool = True
         self.update_user_result: UserProfile | None = None
+        self.auth_principal: AuthPrincipal | None = None
 
     async def authenticate_user(self, username: str, password: str) -> UserProfile | None:
         """Authenticate user by credentials."""
@@ -3423,6 +3424,8 @@ class StubUserService:
         ``public_id`` so the login/refresh routes can populate token
         claims without hitting the multi-tenant repository methods.
         """
+        if self.auth_principal is not None:
+            return self.auth_principal
         return AuthPrincipal(
             username=user.username,
             role=user.role,
@@ -3586,6 +3589,52 @@ def test_login_success_sets_cookies(
     assert persisted_pair.refresh_token == "new-refresh"
     assert persisted_user_id == user.public_id
     assert token_manager.rotated_old_jtis == []
+
+
+def test_login_profile_matches_fresh_principal_desk_scope(
+    auth_app: AuthAppFixture,
+) -> None:
+    """Login returns the same desk scope that was minted into the token.
+
+    Given: Authentication builds a principal with fresh operator memberships.
+    When: The user logs in and the response profile is projected.
+    Then: Its operator and primary-operator fields match that principal.
+    """
+    client, user_service, _token_manager, _csrf_manager = auth_app
+    user_service.authenticated_user = UserProfile(
+        session_id="test-sid",
+        sequence_id=1,
+        public_id="user-public-id",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        username="viewer",
+        role=UserRole.VIEWER,
+        created_at=datetime.now(UTC),
+    )
+    user_service.auth_principal = AuthPrincipal(
+        username="viewer",
+        role=UserRole.VIEWER,
+        user_public_id="user-public-id",
+        operator_public_ids=["desk-main"],
+        operator_membership_public_ids={"desk-main": "membership-main"},
+        primary_operator_public_id="desk-main",
+    )
+
+    response = client.post(
+        "/auth/login",
+        json={
+            "type": "login_request",
+            "session_id": "",
+            "sequence_id": 0,
+            "public_id": "test-pid",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "payload": {"username": "viewer", "password": "secret"},
+        },
+    )
+
+    assert response.status_code == 200
+    profile = response.json()["payload"]["user"]
+    assert profile["operator_public_ids"] == ["desk-main"]
+    assert profile["primary_operator_public_id"] == "desk-main"
 
 
 def test_login_forwards_operator_selected_permission_scope(
@@ -4198,7 +4247,7 @@ def test_get_current_user_profile_exposes_operator_fields(
 ) -> None:
     """``/auth/me`` returns populated operator fields on the user payload.
 
-    Given: A stub profile carrying ``operator_public_ids`` and
+    Given: An authenticated principal carrying ``operator_public_ids`` and
         ``primary_operator_public_id``,
     When: ``GET /auth/me`` is called,
     Then: The response payload echoes both multi-tenant fields so the
@@ -4206,6 +4255,12 @@ def test_get_current_user_profile_exposes_operator_fields(
         a second round trip.
     """
     client, user_service, _token_manager, _csrf_manager = auth_app
+    client.app.dependency_overrides[require_authentication] = lambda: AuthPrincipal(
+        username="alice",
+        role=UserRole.ADMIN,
+        operator_public_ids=["op-1", "op-2"],
+        primary_operator_public_id="op-1",
+    )
     user_service.user_by_id = UserProfile(
         session_id="test-sid",
         sequence_id=1,
@@ -4214,8 +4269,6 @@ def test_get_current_user_profile_exposes_operator_fields(
         username="alice",
         role=UserRole.ADMIN,
         created_at=datetime.now(UTC),
-        operator_public_ids=["op-1", "op-2"],
-        primary_operator_public_id="op-1",
     )
     response = client.get("/auth/me")
     assert response.status_code == 200

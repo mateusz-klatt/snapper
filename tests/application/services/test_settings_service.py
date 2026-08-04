@@ -1830,11 +1830,15 @@ class TestProcessRoutesListRuns:
             limit=50,
             name=None,
             factory=mock_factory,
-            _user=MagicMock(),
+            _user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.count == 2
         assert len(result.payload) == 2
-        mock_factory.get_recent_runs.assert_awaited_once_with(limit=50, name=None)
+        mock_factory.get_recent_runs.assert_awaited_once_with(
+            strategy_operator_public_ids=None,
+            limit=50,
+            name=None,
+        )
 
     @pytest.mark.asyncio
     async def test_list_process_runs_with_name_filter(self) -> None:
@@ -1870,7 +1874,11 @@ class TestProcessRoutesListRuns:
             limit=10,
             name="filtered_process",
             factory=mock_factory,
-            _user=MagicMock(),
+            _user=AuthPrincipal(username="admin", role=UserRole.ADMIN),
         )
         assert result.count == 1
-        mock_factory.get_recent_runs.assert_awaited_once_with(limit=10, name="filtered_process")
+        mock_factory.get_recent_runs.assert_awaited_once_with(
+            strategy_operator_public_ids=None,
+            limit=10,
+            name="filtered_process",
+        )

@@ -22,6 +22,7 @@ from uuid import uuid7
 import zmq
 import zmq.asyncio
 from fastapi import WebSocket
+from starlette.websockets import WebSocketState
 
 from snapper.auth.scope_grant_service import get_scope_grant_service
 from snapper.auth.websocket_auth import WebSocketAuthManager
@@ -39,6 +40,10 @@ from snapper.interface.websocket.models import TopicConfigurationModel
 from snapper.interface.websocket.models import TopicMetricsModel
 from snapper.interface.websocket.models import TopicMetricSnapshot
 from snapper.interface.websocket.models import TopicSubscriptionModel
+from snapper.interface.websocket.process_event_scope import DeskScopedProcessEventFrame
+from snapper.interface.websocket.process_event_scope import is_desk_scoped_process_event_topic
+from snapper.interface.websocket.process_event_scope import load_desk_scoped_process_event_frame
+from snapper.interface.websocket.process_event_scope import render_desk_scoped_process_event
 from snapper.interface.websocket.schemas import WSErrorResponse
 from snapper.interface.websocket.scope_filter import AI_REVIEWS_TOPIC_PREFIX
 from snapper.interface.websocket.scope_filter import ALERTS_TOPIC_PREFIX
@@ -87,6 +92,7 @@ class _DispatchFrame:
     orders_events_payload: JsonObject | None
     account_state_payload: AccountStateChangedEventData | None
     alerts_payload: dict[str, Any] | None
+    process_event_frame: DeskScopedProcessEventFrame | None
     wallet_access_cache: WalletAccessCache
     wallet_scope_as_of: datetime | None
 
@@ -548,8 +554,7 @@ class ZmqWebSocketBridgeService:
         client_id = f"{id(websocket)}"
         logger.info(f"Client {client_id} disconnected, cleaning up subscriptions")
         if websocket not in self.client_subscriptions:
-            with contextlib.suppress(Exception):
-                await websocket.close()
+            await self._close_connected_websocket(websocket)
             await self._record_bridge_control(
                 "zmq_disconnect",
                 "ok",
@@ -558,14 +563,24 @@ class ZmqWebSocketBridgeService:
             return
         client_topics = list(self.client_subscriptions[websocket])
         await self.unsubscribe_client(websocket, client_topics)
-        with contextlib.suppress(Exception):
-            await websocket.close()
+        await self._close_connected_websocket(websocket)
         await self._record_bridge_control(
             "zmq_disconnect",
             "ok",
             detail=f"Client {client_id} disconnected, unsubscribed from {len(client_topics)} topics",
         )
         logger.info(f"Client {client_id} cleanup complete")
+
+    @staticmethod
+    async def _close_connected_websocket(websocket: WebSocket) -> None:
+        """Close a live peer without sending another frame after disconnect."""
+        if (
+            getattr(websocket, "client_state", None) is WebSocketState.DISCONNECTED
+            or getattr(websocket, "application_state", None) is WebSocketState.DISCONNECTED
+        ):
+            return
+        with contextlib.suppress(Exception):
+            await websocket.close()
 
     async def _start_zmq_subscription(self, topic: str) -> None:
         """Start ZMQ subscription for a topic.
@@ -868,6 +883,7 @@ class ZmqWebSocketBridgeService:
                     orders_events_payload=None,
                     account_state_payload=payload,
                     alerts_payload=None,
+                    process_event_frame=None,
                     wallet_access_cache={},
                     wallet_scope_as_of=datetime.now(UTC),
                 )
@@ -1037,6 +1053,30 @@ class ZmqWebSocketBridgeService:
             return False
         return True
 
+    async def _load_process_event_frame(
+        self,
+        topic: str,
+        received_topic: str,
+        message_str: str,
+    ) -> tuple[DeskScopedProcessEventFrame | None, bool]:
+        """Validate and enrich a protected process event when applicable."""
+        if not is_desk_scoped_process_event_topic(topic):
+            return None, True
+        frame = await load_desk_scoped_process_event_frame(
+            self.settings,
+            received_topic,
+            message_str,
+        )
+        if frame is not None:
+            return frame, True
+        logger.warning(
+            "Dropping malformed desk-scoped process event for topic=%s",
+            received_topic,
+        )
+        if topic in self.topic_metrics:
+            self.topic_metrics[topic].invalid_messages += 1
+        return None, False
+
     async def _forward_to_clients(self, topic: str, received_topic: str, message_str: str) -> None:
         """Forward a message to all subscribed WebSocket clients.
 
@@ -1077,6 +1117,13 @@ class ZmqWebSocketBridgeService:
         alerts_payload = self._maybe_parse_alerts_payload(topic, message_str)
         if not self._alerts_frame_is_valid(topic, alerts_payload):
             return
+        process_event_frame, process_event_valid = await self._load_process_event_frame(
+            topic,
+            received_topic,
+            message_str,
+        )
+        if not process_event_valid:
+            return
         wallet_access_cache: WalletAccessCache = {}
         wallet_scope_as_of = (
             datetime.now(UTC)
@@ -1095,6 +1142,7 @@ class ZmqWebSocketBridgeService:
             orders_events_payload=orders_events_payload,
             account_state_payload=account_state_payload,
             alerts_payload=alerts_payload,
+            process_event_frame=process_event_frame,
             wallet_access_cache=wallet_access_cache,
             wallet_scope_as_of=wallet_scope_as_of,
         )
@@ -1308,6 +1356,9 @@ class ZmqWebSocketBridgeService:
                 frame=frame,
             ):
                 return
+            message_str = self._scoped_message_for_subscription(subscription, frame)
+            if message_str is None:
+                return
             if not self._is_registered_subscription(subscription, frame.topic):
                 return
             if await self._handle_backpressure(
@@ -1322,7 +1373,7 @@ class ZmqWebSocketBridgeService:
             await self._try_send_message(
                 subscription,
                 frame.topic,
-                frame.message_str,
+                message_str,
                 frame.current_time,
                 frame.received_topic,
             )
@@ -1332,6 +1383,19 @@ class ZmqWebSocketBridgeService:
             logger.warning(f"Failed to send message to client {subscription.client_id}: {e}")
             with contextlib.suppress(Exception):
                 await self.disconnect_client(subscription.websocket)
+
+    def _scoped_message_for_subscription(
+        self,
+        subscription: TopicSubscriptionModel,
+        frame: _DispatchFrame,
+    ) -> str | None:
+        """Return a destination-specific public payload or a drop verdict."""
+        if frame.process_event_frame is None:
+            return frame.message_str
+        principal = WebSocketAuthManager.get_instance().get_authenticated_user(
+            subscription.websocket
+        )
+        return render_desk_scoped_process_event(frame.process_event_frame, principal)
 
     def _maybe_parse_ai_review_payload(self, topic: str, message_str: str) -> dict[str, Any] | None:
         """Parse an ``ai_reviews.*`` frame's JSON payload exactly once.
@@ -1610,13 +1674,16 @@ class ZmqWebSocketBridgeService:
         Args:
             topic: The topic name to unsubscribe from.
         """
-        if topic in self.subscriber_tasks:
-            self.subscriber_tasks[topic].cancel()
-            del self.subscriber_tasks[topic]
-        if topic in self.zmq_subscribers:
-            self.zmq_subscribers[topic].setsockopt(zmq.LINGER, 0)
-            self.zmq_subscribers[topic].close()
-            del self.zmq_subscribers[topic]
+        task = self.subscriber_tasks.pop(topic, None)
+        socket = self.zmq_subscribers.pop(topic, None)
+        if task is not None:
+            task.cancel()
+            if asyncio.current_task() is not task:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if socket is not None:
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.close()
         self._gap_detector.reset_topic(topic)
         logger.info(f"Stopped ZMQ subscriber for topic: {topic}")
         await asyncio.sleep(0)

@@ -35,6 +35,8 @@ from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
+from snapper.application.process_manager.process_conflicts import ProcessConfigVersionConflictError
+from snapper.application.process_manager.process_conflicts import ProcessRunVersionConflictError
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
@@ -44,6 +46,7 @@ from snapper.application.process_manager.registry_syncer import (
 )
 from snapper.application.process_manager.spawner import ProcessSpawnerService
 from snapper.application.process_manager.strategy_scope import StrategyGrantScopeError
+from snapper.application.process_manager.strategy_scope import StrategyIdentityScopeError
 from snapper.application.process_manager.strategy_scope import StrategyLabelAmbiguousError
 from snapper.application.process_manager.strategy_scope import StrategyLabelInvalidError
 from snapper.application.process_manager.strategy_scope import StrategyLabelUnresolvedError
@@ -727,10 +730,10 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
 
     @pytest.mark.asyncio
-    async def test_start_all_processes_resolves_strategy_wallet_from_admin_catalog(
+    async def test_start_all_processes_skips_ownerless_paper_strategy(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Autostart resolves a paper strategy wallet from admin scope."""
+        """Boot never assigns an ownerless paper strategy from a global catalogue."""
         config = _strategy_autostart_config(operator_public_id="", exchange="paper")
         repository = _WalletLookupRepository(
             active_wallets=[
@@ -740,21 +743,23 @@ class TestStartAllProcesses:
         )
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
+        warning_mock = mock.MagicMock()
         monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
         monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repository)
+        monkeypatch.setattr(launcher_module.logger, "warning", warning_mock)
 
         await factory.start_all_processes()
 
-        start_mock.assert_awaited_once()
-        await_args = start_mock.await_args
-        assert await_args is not None
-        started_config = await_args.args[0]
-        assert isinstance(started_config, ProcessConfigModel)
-        assert started_config.parameters["wallet_public_id"] == "wallet-paper"
-        assert repository.active_lookup_count == 1
+        start_mock.assert_not_awaited()
+        assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
+        warning_mock.assert_called_once_with(
+            "strategy {} not started: scope unresolved/ambiguous; set "
+            "operator_public_id and wallet_public_id",
+            "strategy",
+        )
 
     @pytest.mark.asyncio
     async def test_start_all_processes_skips_live_empty_wallet_without_operator(
@@ -778,7 +783,8 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope unresolved/ambiguous; set "
+            "operator_public_id and wallet_public_id",
             "strategy",
         )
 
@@ -804,7 +810,8 @@ class TestStartAllProcesses:
 
         start_mock.assert_not_awaited()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope unresolved/ambiguous; set "
+            "operator_public_id and wallet_public_id",
             "strategy",
         )
 
@@ -830,7 +837,8 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope unresolved/ambiguous; set "
+            "operator_public_id and wallet_public_id",
             "strategy",
         )
 
@@ -856,7 +864,8 @@ class TestStartAllProcesses:
         start_mock.assert_not_awaited()
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope unresolved/ambiguous; set "
+            "operator_public_id and wallet_public_id",
             "strategy",
         )
 
@@ -894,7 +903,8 @@ class TestStartAllProcesses:
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         repository.list_grant_covered_instrument_public_ids.assert_awaited_once()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope unresolved/ambiguous; set "
+            "operator_public_id and wallet_public_id",
             "strategy",
         )
 
@@ -1237,26 +1247,20 @@ class TestStartAllProcesses:
         get_repository_mock.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_start_all_processes_skips_unclassified_strategy_shape(
+    async def test_start_all_processes_keeps_explicit_core_role_with_io_shape(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Autostart fails closed when strategy-shaped params lack trusted role."""
+        """Autostart trusts an explicit valid CORE role over incidental I/O keys."""
         config = _strategy_autostart_config(role=ProcessRoleEnum.CORE)
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
-        warning_mock = mock.MagicMock()
         monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
         monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
-        monkeypatch.setattr(launcher_module.logger, "warning", warning_mock)
 
         await factory.start_all_processes()
 
-        start_mock.assert_not_awaited()
-        warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
-            "strategy",
-        )
+        start_mock.assert_awaited_once_with(config)
 
 
 class TestStopAllProcesses:
@@ -1912,6 +1916,10 @@ class _WalletLookupRepository:
         """Return the fixture user public id for a username, or None."""
         return self.active_users.get(username)
 
+    async def get_active_user_public_id(self, public_id: str, as_of: datetime) -> str | None:
+        """Return a direct fixture user id only while it remains active."""
+        return public_id if public_id in self.active_users.values() else None
+
     async def get_user_operator_memberships(
         self, user_public_id: str, as_of: datetime
     ) -> list[UserOperatorMembershipRow]:
@@ -2460,7 +2468,10 @@ def test_reference_identity_params_for_registry_name_reads_registered_metadata(
     When: looking its reference-identity params up by registry name,
     Then: the declared ``{param: kind}`` mapping is returned.
     """
-    entry = MagicMock(reference_identity_params={"ai_review_user_public_id": "user"})
+    entry = MagicMock(
+        role=ProcessRoleEnum.STRATEGY,
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
     monkeypatch.setattr(
         "snapper.application.process_manager.strategy_scope.get_registered_processes",
         lambda: {"scoped_strat": entry},
@@ -2492,7 +2503,10 @@ def test_classify_strategy_process_attaches_reference_identity_params(
     When: the classifier runs,
     Then: the classification carries the declared reference-identity params.
     """
-    entry = MagicMock(reference_identity_params={"ai_review_user_public_id": "user"})
+    entry = MagicMock(
+        role=ProcessRoleEnum.STRATEGY,
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
     monkeypatch.setattr(
         "snapper.application.process_manager.strategy_scope.get_registered_processes",
         lambda: {"scoped_strat": entry},
@@ -2661,7 +2675,7 @@ async def test_resolve_classified_strategy_scope_nested_user_label_without_opera
         params={"ai_review_user_public_id": "label:alice"},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
-    with pytest.raises(StrategyLabelUnresolvedError) as exc_info:
+    with pytest.raises(StrategyIdentityScopeError) as exc_info:
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
@@ -2699,17 +2713,21 @@ async def test_resolve_classified_strategy_scope_nested_user_label_blank_rejecte
 
 
 @pytest.mark.asyncio
-async def test_resolve_classified_strategy_scope_nested_non_label_value_passes_through() -> None:
-    """A nested non-label identity value is left untouched.
+async def test_resolve_classified_strategy_scope_nested_direct_user_is_validated() -> None:
+    """A nested direct user id is retained only after desk validation.
 
     Given: a nested user param already holding a canonical id (no prefix),
     When: the resolver runs,
-    Then: the value passes through and no user lookup happens.
+    Then: the active member id passes through unchanged.
     """
-    repository = _WalletLookupRepository(active_users={"alice": "user-alice"})
+    user_public_id = "00000000-0000-7000-8000-000000000001"
+    repository = _WalletLookupRepository(
+        active_users={"alice": user_public_id},
+        memberships={user_public_id: ["op-uuid"]},
+    )
     classification = _nested_ref_classification(
         operator_public_id="op-uuid",
-        params={"ai_review_user_public_id": "user-explicit"},
+        params={"ai_review_user_public_id": user_public_id},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
     scope = await resolve_classified_strategy_scope(
@@ -2723,7 +2741,39 @@ async def test_resolve_classified_strategy_scope_nested_non_label_value_passes_t
     assert scope.parameters is not None
     resolved_params = scope.parameters["params"]
     assert isinstance(resolved_params, dict)
-    assert resolved_params["ai_review_user_public_id"] == "user-explicit"
+    assert resolved_params["ai_review_user_public_id"] == user_public_id
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_nested_direct_identity_requires_uuid7() -> None:
+    """A repository-looking direct identity cannot bypass UUID validation.
+
+    Given: A direct nested user reference that a repository double recognizes
+        but that is not a canonical UUID7.
+    When: The classified strategy scope resolves nested identities.
+    Then: Validation fails before repository membership can legitimize it.
+    """
+    repository = _WalletLookupRepository(
+        active_users={"alice": "user-explicit"},
+        memberships={"user-explicit": ["op-uuid"]},
+    )
+    classification = _nested_ref_classification(
+        operator_public_id="op-uuid",
+        params={"ai_review_user_public_id": "user-explicit"},
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
+
+    with pytest.raises(StrategyIdentityScopeError) as exc_info:
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=classification,
+            principal_operator_public_ids=["op-uuid"],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=False,
+        )
+
+    assert "canonical UUID7" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -2801,7 +2851,7 @@ async def test_resolve_classified_strategy_scope_nested_operator_kind_reuses_ope
     """
     repository = _WalletLookupRepository(active_operators=[_operator_row("op-desk", label="desk")])
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id="op-desk",
         params={"delegate_operator_public_id": "label:desk"},
         reference_identity_params={"delegate_operator_public_id": "operator"},
     )
@@ -2872,7 +2922,7 @@ async def test_resolve_classified_strategy_scope_unscoped_paper_user_ref_fails_c
         params={"ai_review_user_public_id": "label:alice"},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
-    with pytest.raises(StrategyLabelUnresolvedError) as exc_info:
+    with pytest.raises(StrategyIdentityScopeError) as exc_info:
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
@@ -2932,7 +2982,7 @@ async def test_resolve_classified_strategy_scope_unscoped_paper_wallet_ref_fails
         params={"maker_wallet_public_id": "label:mm"},
         reference_identity_params={"maker_wallet_public_id": "wallet"},
     )
-    with pytest.raises(StrategyLabelUnresolvedError) as exc_info:
+    with pytest.raises(StrategyIdentityScopeError) as exc_info:
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
@@ -3032,6 +3082,7 @@ class _DummyResult:
 
     def __init__(self, setting: Setting | list[Setting] | None) -> None:
         self.setting = setting
+        self.rowcount = 1
 
     def scalar_one_or_none(self) -> Setting | None:
         if isinstance(self.setting, list):
@@ -3076,6 +3127,9 @@ class _DummySession:
 
     async def commit(self) -> None:
         self.commit_called = True
+
+    async def rollback(self) -> None:
+        """Accept compare-and-swap rollback calls in conflict tests."""
 
     def add(self, _item: Any) -> None:
         self.added.append(_item)
@@ -3410,14 +3464,116 @@ async def test_start_process_by_name_one_shot_message(
 
 
 @pytest.mark.asyncio()
-async def test_start_process_by_name_updates_config_and_persists_overrides(
+async def test_manual_start_rechecks_setting_version_inside_restart_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify overrides update config and persist to database.
+    """A stale authorization loses before any lifecycle state is mutated.
+
+    Given: A manual start authorized against a Setting version that becomes
+        stale before the per-name restart lock is acquired.
+    When: The start rechecks that version while holding the lock.
+    Then: It raises a version conflict without cancelling, starting, or
+        changing desired lifecycle state.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    config = ProcessConfigModel(
+        name="worker",
+        enabled=True,
+        mode="thread",
+        class_path="test.Worker",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        setting_version_id=41,
+    )
+    lock_held = False
+
+    @asynccontextmanager
+    async def _restart_lock(_name: str) -> AsyncIterator[None]:
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield
+        finally:
+            lock_held = False
+
+    async def _reject_stale(_name: str, _version: int | None) -> None:
+        assert lock_held is True
+        raise ProcessConfigVersionConflictError("worker")
+
+    monkeypatch.setattr(factory, "_restart_lock_for", _restart_lock)
+    monkeypatch.setattr(
+        factory,
+        "_assert_process_setting_version_current",
+        AsyncMock(side_effect=_reject_stale),
+    )
+    cancel_mock = AsyncMock()
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "_cancel_restart_tasks_locked", cancel_mock)
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    with pytest.raises(ProcessConfigVersionConflictError):
+        await factory._start_loaded_process_by_name("worker", config, 41)
+
+    cancel_mock.assert_not_awaited()
+    start_mock.assert_not_awaited()
+    assert "worker" not in factory._desired_state
+
+
+@pytest.mark.asyncio()
+async def test_run_bound_stop_rechecks_active_run_inside_restart_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replaced run loses before stop mutates desired or lifecycle state.
+
+    Given: A stop authorized for an old run while a replacement is active.
+    When: The launcher rechecks the run identity under the restart lock.
+    Then: It raises a version conflict without cancelling or stopping anything.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    lock_held = False
+
+    class _LockAwareRuns:
+        """Assert that active-run evidence is only read while serialized."""
+
+        def get(self, key: str, default: str | None = None) -> str | None:
+            assert lock_held is True
+            return {"worker": "run-new"}.get(key, default)
+
+    cast(Any, factory).active_runs = _LockAwareRuns()
+
+    @asynccontextmanager
+    async def _restart_lock(_name: str) -> AsyncIterator[None]:
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield
+        finally:
+            lock_held = False
+
+    monkeypatch.setattr(factory, "_restart_lock_for", _restart_lock)
+    cancel_mock = AsyncMock()
+    stop_mock = AsyncMock()
+    monkeypatch.setattr(factory, "_cancel_pending_restart", cancel_mock)
+    monkeypatch.setattr(factory, "_stop_process_under_restart_lock", stop_mock)
+
+    with pytest.raises(ProcessRunVersionConflictError):
+        await factory.stop_process_by_name("worker", expected_run_public_id="run-old")
+
+    cancel_mock.assert_not_awaited()
+    stop_mock.assert_not_awaited()
+    assert "worker" not in factory._desired_state
+
+
+@pytest.mark.asyncio()
+async def test_start_process_by_name_rejects_invalid_persisted_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify malformed persisted roles fail closed before process start.
 
     Given: Config with invalid lifecycle/role/tags in database.
-    When: start_process_by_name called with overrides and autostart=True.
-    Then: Overrides applied, metadata fixed from registry, db committed.
+    When: start_process_by_name is called with runtime overrides,
+    Then: the invalid row is rejected rather than masked by registry metadata.
     """
     settings = _create_settings()
     factory = ProcessLauncherService(settings)
@@ -3458,16 +3614,13 @@ async def test_start_process_by_name_updates_config_and_persists_overrides(
             )
         },
     )
-    result = await factory.start_process_by_name(
-        "worker",
-        mode="process",
-        parameters={"x": 1},
-    )
-    assert result.status == "success"
-    assert mock_start.called
-    call_config = mock_start.call_args[0][0]
-    assert call_config.mode == "process"
-    assert call_config.parameters == {"x": 1}
+    with pytest.raises(StrategyScopeError, match="invalid persisted process role"):
+        await factory.start_process_by_name(
+            "worker",
+            mode="process",
+            parameters={"x": 1},
+        )
+    mock_start.assert_not_awaited()
 
 
 @pytest.mark.asyncio()
@@ -4810,6 +4963,8 @@ async def test_get_recent_runs_with_filter(monkeypatch: pytest.MonkeyPatch) -> N
             sequence_id=1,
             timestamp=now,
             process_name="demo",
+            operator_public_id=None,
+            wallet_public_id=None,
             status="ok",
             role="core",
             lifecycle="long_running",
@@ -4826,7 +4981,10 @@ async def test_get_recent_runs_with_filter(monkeypatch: pytest.MonkeyPatch) -> N
         "snapper.application.process_manager.run_recorder.get_repository", lambda _url: repo
     )
     factory = ProcessLauncherService(_create_settings())
-    result = await factory.get_recent_runs(name="demo")
+    result = await factory.get_recent_runs(
+        strategy_operator_public_ids=None,
+        name="demo",
+    )
     assert result[0]["process_name"] == "demo"
 
 
@@ -6297,17 +6455,17 @@ class TestProcessFactoryConfigLoading:
 
     @patch("snapper.application.process_manager.config_resolver.get_registered_processes")
     @patch("snapper.application.process_manager.config_resolver.get_repository")
-    async def test_get_process_configs_unknown_role_defaults(
+    async def test_get_process_configs_unknown_role_is_rejected(
         self,
         mock_get_repo: MagicMock,
         mock_get_registry: MagicMock,
         factory: ProcessLauncherService,
     ) -> None:
-        """Test unknown role value defaults to CORE.
+        """Test an unknown persisted role fails closed.
 
         Given: Database config has invalid role value.
         When: get_process_configs is called.
-        Then: ProcessConfig uses CORE as default role.
+        Then: The malformed config is omitted from runnable configs.
         """
         mock_get_registry.return_value = {}
         mock_repo = MagicMock()
@@ -6326,8 +6484,7 @@ class TestProcessFactoryConfigLoading:
         mock_result.scalars.return_value.all.return_value = [mock_setting]
         mock_session.execute.return_value = mock_result
         configs = await factory.get_process_configs()
-        assert len(configs) == 1
-        assert configs[0].role == ProcessRoleEnum.CORE
+        assert configs == []
 
     @patch("snapper.application.process_manager.config_resolver.get_registered_processes")
     @patch("snapper.application.process_manager.config_resolver.get_repository")
@@ -10874,7 +11031,10 @@ class TestStartByNameLock:
         monkeypatch.setattr(factory, "start_process", _capture)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
 
-        setting = SimpleNamespace(value=json.dumps({"class_path": "x", "method": "start"}))
+        setting = SimpleNamespace(
+            id=17,
+            value=json.dumps({"class_path": "x", "method": "start"}),
+        )
 
         @asynccontextmanager
         async def _session() -> AsyncIterator[Any]:
@@ -11597,8 +11757,8 @@ class TestWatchdogConcurrencyRegressions:
         When: the manual start finally acquires the lock,
         Then: the in-lock re-check sees the name now running and returns
             ALREADY_RUNNING without a second start_process call — no
-            double-spawn — and the pending restart task was cancelled first
-            (before the lock was awaited).
+            double-spawn — and the pending restart task is cancelled while
+            the lock excludes a replacement watchdog task.
         """
         factory = ProcessLauncherService(MagicMock())
         config = _watchdog_config(name="zmq_broker", role=ProcessRoleEnum.CORE)
