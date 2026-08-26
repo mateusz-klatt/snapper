@@ -55,6 +55,7 @@ import contextlib
 import json
 import logging
 import os
+from collections import Counter
 from collections import deque
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -91,7 +92,6 @@ from snapper.application.portfolio.pnl_snapshotter_config import FX_SHADOW_PINNI
 from snapper.application.portfolio.pnl_snapshotter_config import INTERVAL_ENV_VAR
 from snapper.application.portfolio.pnl_snapshotter_config import resolve_enabled
 from snapper.application.portfolio.pnl_snapshotter_config import resolve_interval
-from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReason
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MAX_WORK_UNITS
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPolicy
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReplayMetadata
@@ -136,52 +136,66 @@ _POOL_KEY_ESTIMATE: Final[int] = 1
 _FAILURE_MESSAGES: Final[dict[str, str]] = {
     "sample_failed": "PortfolioPnlSnapshotter: wallet %s sample failed; continuing",
     "supersede_cas": "PortfolioPnlSnapshotter: wallet %s supersede CAS lost at %s; retrying next tick",
-    "retract_cas": "PortfolioPnlSnapshotter: wallet %s retract CAS lost at %s; retrying next tick",
     "recompute_insert": (
         "PortfolioPnlSnapshotter: wallet %s recompute-insert conflicts at %s; retrying next tick"
     ),
     "catchup_conflict": (
         "PortfolioPnlSnapshotter: wallet %s catch-up conflicts at %s; not advancing baseline"
     ),
+    "recompute_hole": (
+        "PortfolioPnlSnapshotter: wallet %s recompute cannot cover %s chunk minute(s) "
+        "from %s; aborting fail-closed before any restamp"
+    ),
 }
 """Per-failure-class log-once message templates (B4/C2): the first ``%s`` is the
-wallet, the second (conflict classes only) the offending minute(s)."""
+wallet, the second (conflict classes only) the offending minute(s);
+``recompute_hole`` carries the blocking count and the earliest blocked minute."""
 
 
-_ROW_PRESERVING_WITHHOLD_REASONS: Final[frozenset[PnlIncompletenessReason]] = frozenset(
-    {"attribution_sum_unrepresentable", "instrument_sum_unrepresentable"}
-)
-"""Withhold causes that must NOT cost a already-persisted minute its row.
+def _blocking_recompute_holes(
+    chunk: ChunkWindow,
+    planned_minutes: Sequence[datetime],
+    withheld: Sequence[WithheldMinute],
+) -> list[datetime]:
+    """Return the minutes that forbid mutating one recomputed chunk (fail-closed).
 
-Both mean the buckets and the aggregate agree exactly and no float assignment
-can express that agreement. Nothing about the money is in doubt, so retracting
-a row that was published under an arithmetic which COULD express it would
-destroy history to satisfy a representation limit.
+    The recompute path is the only writer that can revisit a row-less interior
+    minute, so a chunk it cannot fully account for must not be restamped at all:
+    letting later minutes commit would advance the tip past the hole and, once
+    the tip carries the current calc version, kill the ``stale_version``
+    auto-recovery path forever — the 2026-08-26 silent second skip of the
+    713-minute band. A chunk is mutable only when its plan values EVERY minute
+    of the inclusive grid exactly once: ANY withheld minute blocks, a duplicated
+    planned minute blocks, and a minute in neither set blocks.
 
-Every other member of :data:`PnlIncompletenessReason` is excluded deliberately,
-including the ``*_reconciliation_failed`` pair: those mean the two sides
-disagree about how much money there is, which is exactly the stale-row case
-N1 exists to clear.
-"""
-
-
-def _preserves_persisted_row(withheld: WithheldMinute) -> bool:
-    """Return whether a withheld minute may keep an already-persisted row.
-
-    Fails closed toward N1 in both directions: a minute with NO recorded reason
-    is not preserved, because an unexplained withhold is not evidence that the
-    money is sound, and a mixed reason set is not preserved either, because one
-    representable-sum cause does not neutralise a co-occurring basis fault.
+    Blocking on every withheld minute is the deliberate post-incident doctrine
+    (joint reviewer requirement): a transiently untrusted verdict must never
+    autonomously retract persisted money rows (the original 713-retraction
+    band) nor silently skip row-less ones (its second recurrence). The cost is
+    accepted and visible — a DURABLE basis change, or a minute no float can
+    express, now halts the scope with an alarm naming the causes instead of
+    mutating history, and the halt is retryable every tick.
 
     Args:
-        withheld: One minute the planner produced no row for.
+        chunk: The inclusive recompute chunk window.
+        planned_minutes: Every planned sample's minute, duplicates preserved.
+        withheld: Every minute the chunk's plan withheld.
 
     Returns:
-        Whether every recorded cause is a representation limit.
+        The blocking minutes in ascending order; empty when the chunk is safe.
     """
-    return bool(withheld.reason_codes) and all(
-        code in _ROW_PRESERVING_WITHHOLD_REASONS for code in withheld.reason_codes
-    )
+    planned_counts = Counter(planned_minutes)
+    withheld_minutes = {minute.point_time for minute in withheld}
+    blocking = set(withheld_minutes)
+    for planned_minute, count in planned_counts.items():
+        if count > 1:
+            blocking.add(planned_minute)
+    cursor = chunk.start
+    while cursor <= chunk.end:
+        if cursor not in planned_counts and cursor not in withheld_minutes:
+            blocking.add(cursor)
+        cursor += _MINUTE
+    return sorted(blocking)
 
 
 def is_futures_class_exchange(exchange: str) -> bool:
@@ -335,6 +349,8 @@ class PortfolioPnlSnapshotter:
         self._failure_logged: set[tuple[str, str]] = set()
         self._self_heal_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
         self._withheld_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
+        self._recompute_withheld_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
+        self._recompute_withheld: list[WithheldMinute] = []
         self._fx_shadow_pinning_enabled = resolve_enabled(os.environ.get(FX_SHADOW_PINNING_ENV_VAR))
         self._fx_shadow_context: FxShadowPinContext | None = None
 
@@ -507,6 +523,11 @@ class PortfolioPnlSnapshotter:
         self._withheld_logged = {
             wallet: value
             for wallet, value in self._withheld_logged.items()
+            if wallet in current_wallets
+        }
+        self._recompute_withheld_logged = {
+            wallet: value
+            for wallet, value in self._recompute_withheld_logged.items()
             if wallet in current_wallets
         }
         self._baselines = {
@@ -841,6 +862,7 @@ class PortfolioPnlSnapshotter:
                 work_budget=PNL_TIMELINE_MAX_WORK_UNITS,
             )
         )
+        self._recompute_withheld = []
         while pending:
             chunk = pending.popleft()
             try:
@@ -849,7 +871,9 @@ class PortfolioPnlSnapshotter:
                 pending.extendleft(reversed(self._split_chunk(chunk)))
                 continue
             if await self._reconcile_changed(repo, ctx, result, chunk, current):
+                self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
                 return True
+        self._report_recompute_withheld(ctx.wallet_public_id, completed=True)
         return False
 
     async def _reconcile_changed(
@@ -862,27 +886,23 @@ class PortfolioPnlSnapshotter:
     ) -> bool:
         """Reconcile one recomputed chunk against its active rows under CAS.
 
-        A full three-way merge over the recompute window: a planned minute absent
-        from the persisted rows is INSERTED (a formerly-untrusted minute that a
-        late execution restored — catch-up can never revisit it, decision P1); a
-        planned minute that changed is superseded; a persisted minute the recompute
-        no longer produces is RETRACTED so no stale monetary row keeps serving or
-        contaminating the causal peak (N1); an identical recompute is skipped. The
-        FIRST conflict (lost CAS or batch conflict) aborts and returns ``True`` (C1).
+        Before ANY mutation, the chunk must be fully accounted for:
+        :func:`_blocking_recompute_holes` refuses a plan that withheld any
+        minute or whose samples do not cover the inclusive chunk grid exactly
+        once. Such a chunk aborts as a conflict (C1) with zero writes, so the
+        tip can never be restamped past a hole — the failure mode that
+        silently skipped the 713-minute band a second time on 2026-08-26 —
+        and no transiently untrusted verdict can autonomously retract
+        persisted money rows, which was the band's ORIGINAL damage mechanism.
+        Recompute therefore never retracts at all: a durable basis change
+        halts the scope visibly and retryably instead of deleting history.
 
-        N1 has ONE exception, and it exists because retraction here is
-        operationally irreversible: the write is an SCD2 close with no successor,
-        catch-up can never revisit a withheld minute, and self-heal only finds
-        persisted ``incomplete`` rows while a withheld minute persists nothing at
-        all. A minute withheld SOLELY because no float assignment can express an
-        agreement the arithmetic still reaches
-        (:func:`_preserves_persisted_row`) keeps its persisted row. Every other
-        withheld reason, any mixed reason set, and absence from the plan
-        entirely still retract — so a genuine basis change, a scope-order
-        regression or a disagreement about how much money there is all behave
-        exactly as before. The preserved row is left at the version that wrote
-        it; restamping it would claim an arithmetic verified a value it provably
-        cannot reproduce.
+        Past the guard the merge is two-way: a planned minute absent from the
+        persisted rows is INSERTED (a formerly-untrusted minute that a late
+        execution restored — catch-up can never revisit it, decision P1); a
+        planned minute that changed is superseded; an identical recompute is
+        skipped. The FIRST conflict (lost CAS or batch conflict) aborts and
+        returns ``True`` (C1).
 
         Returns:
             Whether a reconcile conflict occurred.
@@ -890,17 +910,22 @@ class PortfolioPnlSnapshotter:
         watermarks_json = _watermarks_json(result.replay_metadata)
         prior_peak = await repo.get_portfolio_pnl_sample_peak(ctx.query, chunk.start)
         plan = await self._plan_chunk(repo, ctx, result, chunk, prior_peak)
+        self._recompute_withheld.extend(plan.withheld)
+        holes = _blocking_recompute_holes(
+            chunk,
+            [sample.point_time for sample in plan.samples],
+            plan.withheld,
+        )
+        if holes:
+            self._log_class(ctx.wallet_public_id, "recompute_hole", len(holes), holes[0])
+            return True
         planned = {sample.point_time: sample for sample in plan.samples}
-        preserved = {
-            minute.point_time for minute in plan.withheld if _preserves_persisted_row(minute)
-        }
         for point_time, existing in sorted(current.items()):
             if not chunk.start <= point_time <= chunk.end:
                 continue
-            sample = planned.get(point_time)
-            if sample is None and point_time in preserved:
-                continue
-            if await self._reconcile_minute(repo, ctx, existing, sample, watermarks_json):
+            if await self._reconcile_minute(
+                repo, ctx, existing, planned[point_time], watermarks_json
+            ):
                 return True
         inserts = [
             self._to_row(sample, ctx, watermarks_json)
@@ -914,21 +939,21 @@ class PortfolioPnlSnapshotter:
         repo: Repository,
         ctx: _ScopeContext,
         existing: PortfolioPnlSampleRow,
-        sample: PlannedSample | None,
+        sample: PlannedSample,
         watermarks_json: str,
     ) -> bool:
-        """Retract, supersede, or keep one persisted minute against its plan.
+        """Supersede or keep one persisted minute against its planned sample.
 
-        The caller has already excluded the one minute that keeps its row (a
-        row-preserving withhold with no planned sample), so ``None`` here
-        means the recompute genuinely no longer produces the minute and the
-        N1 retraction applies.
+        The guard in :meth:`_reconcile_changed` has already refused any chunk
+        whose plan does not value every grid minute, so every persisted minute
+        reaching here has a planned sample: the only outcomes are an identical
+        settle-skip or a CAS supersede. Retraction no longer exists on this
+        path by post-incident doctrine — an untrusted verdict aborts the chunk
+        instead of deleting history.
 
         Returns:
             Whether a reconcile conflict occurred.
         """
-        if sample is None:
-            return await self._retract(repo, ctx, existing["point_time"], existing)
         replacement = self._to_row(sample, ctx, watermarks_json)
         if _sample_is_settled(existing, replacement):
             return False
@@ -966,30 +991,6 @@ class PortfolioPnlSnapshotter:
             return False
         except PortfolioPnlSampleConflictError:
             self._log_class(ctx.wallet_public_id, "supersede_cas", replacement["point_time"])
-            return True
-
-    async def _retract(
-        self,
-        repo: Repository,
-        ctx: _ScopeContext,
-        point_time: datetime,
-        existing: PortfolioPnlSampleRow,
-    ) -> bool:
-        """CAS-retract one now-untrusted minute; report a lost CAS for retry (N1/C1).
-
-        Returns:
-            Whether the optimistic CAS was lost.
-        """
-        try:
-            await repo.retract_portfolio_pnl_sample(
-                ctx.scope,
-                point_time,
-                expected_public_id=existing["public_id"],
-                bus_time=ctx.as_of,
-            )
-            return False
-        except PortfolioPnlSampleConflictError:
-            self._log_class(ctx.wallet_public_id, "retract_cas", point_time)
             return True
 
     async def _insert_catchup(
@@ -1088,6 +1089,48 @@ class PortfolioPnlSnapshotter:
             len(withheld),
             earliest,
             committed,
+            reasons,
+        )
+
+    def _report_recompute_withheld(self, wallet: str, *, completed: bool) -> None:
+        """Alarm on minutes a recompute planned and could not value, once per streak.
+
+        The recompute path is the ONLY writer that can revisit a row-less
+        interior minute (P1), so a minute its plan withholds stays row-less
+        with no durable trace at all — exactly how the 2026-08-26 recovery run
+        silently skipped the 713-minute band a second time: 2098 log lines,
+        zero withheld or untrusted anywhere, because only catch-up carried this
+        alarm. This is the recompute twin of :meth:`_report_withheld` with its
+        own streak state, so the two paths cannot clear each other's incidents.
+        The accumulated minutes are consumed here (the accumulator is
+        per-scope: wallets are processed sequentially and
+        :meth:`_recompute_forward` resets it before its loop). The streak
+        clears only when a recompute pass COMPLETES conflict-free with nothing
+        withheld — never on a conflicted abort, whose hole set may be partial.
+
+        Args:
+            wallet: The scope's wallet public id.
+            completed: Whether the recompute loop finished without a conflict.
+        """
+        withheld = self._recompute_withheld
+        self._recompute_withheld = []
+        if not withheld:
+            if completed:
+                self._recompute_withheld_logged.pop(wallet, None)
+            return
+        earliest = min(minute.point_time for minute in withheld)
+        reasons = tuple(sorted({reason for minute in withheld for reason in minute.reasons}))
+        signature = (earliest, reasons)
+        if self._recompute_withheld_logged.get(wallet) == signature:
+            return
+        self._recompute_withheld_logged[wallet] = signature
+        logger.warning(
+            "PortfolioPnlSnapshotter: wallet %s recompute withheld %s planned minute(s) "
+            "from %s; completed=%s reasons=%s",
+            wallet,
+            len(withheld),
+            earliest,
+            completed,
             reasons,
         )
 
@@ -1309,10 +1352,9 @@ def _sample_is_settled(existing: PortfolioPnlSampleRow, replacement: PortfolioPn
 
     Restamping such a row is honest rather than cosmetic: the current algorithm
     ran over the same evidence and produced the same number, so the new version
-    genuinely verified it. The rows this must NOT touch never arrive here — a
-    minute the arithmetic can no longer reproduce is withheld, lands in the
-    ``sample is None`` branch, and is settled by :func:`_preserves_persisted_row`
-    instead.
+    genuinely verified it. A minute the arithmetic can no longer
+    reproduce never arrives here at all: it is withheld, and the recompute
+    guard aborts the whole chunk before any reconcile.
 
     Args:
         existing: The persisted row.

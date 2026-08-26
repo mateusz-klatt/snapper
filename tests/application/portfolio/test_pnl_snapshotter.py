@@ -14,6 +14,7 @@ from uuid import UUID
 import pytest
 
 from snapper.application.portfolio import pnl_snapshotter
+from snapper.application.portfolio.pnl_anchor_identity import portfolio_pnl_anchor_public_id
 from snapper.application.portfolio.pnl_snapshot_planner import ChunkWindow
 from snapper.application.portfolio.pnl_snapshot_planner import WithheldMinute
 from snapper.application.portfolio.pnl_snapshotter import PortfolioPnlSnapshotter
@@ -26,11 +27,16 @@ from snapper.application.portfolio.pnl_snapshotter import is_futures_class_excha
 from snapper.application.portfolio.pnl_snapshotter import resolve_spot_venues
 from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReasonEntry
 from snapper.application.portfolio.pnl_timeline import PnlTimelinePoint
+from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_CALC_VERSION
+from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MARK_SOURCE
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReplayMetadata
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReplayOptions
 from snapper.application.portfolio.pnl_timeline_service import PnlTimelineWorkBudgetError
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
 from snapper.application.portfolio.pnl_timeline_service import _SeriesReadEvidence
+from snapper.application.portfolio.pnl_timeline_service import (
+    capture_wallet_pnl_series_read_evidence,
+)
 from snapper.application.process_manager.executor_topology import MINT_WALLET_PIN_SETTING_KEY
 from snapper.application.process_manager.executor_topology import ExecutorTopology
 from snapper.application.services.settings import SettingsService
@@ -317,6 +323,7 @@ class _FakeRepo:
         self.order_count_requests: list[tuple[str, ...]] = []
         self.scope_grant_requests: list[str] = []
         self.anchor_requests: list[datetime | None] = []
+        self.bundle_requests: list[tuple[str, str, datetime | None, datetime | None]] = []
 
     async def list_active_wallet_credentials(self, as_of: datetime) -> list[WalletCredentialRow]:
         """Return the canned active credentials."""
@@ -354,6 +361,23 @@ class _FakeRepo:
         if self._anchor is not None and as_of is not None and self._anchor["timestamp"] > as_of:
             return None
         return self._anchor
+
+    async def get_pnl_timeline_execution_prefix_bundle(
+        self,
+        wallet: str,
+        mode: str,
+        request_as_of: datetime | None,
+        activation_as_of: datetime | None,
+    ) -> PnlTimelineExecutionPrefixBundle:
+        """Record the RAW requested cuts and refuse the read.
+
+        The pinned-evidence tests stub the capture factory, so the only caller
+        that can reach this is the REAL factory — which lets the end-to-end
+        capture-failure test prove both the exact ``None``/``None`` horizons it
+        passes and that a repository refusal writes nothing for the scope.
+        """
+        self.bundle_requests.append((wallet, mode, request_as_of, activation_as_of))
+        raise RuntimeError("execution prefix bundle refused")
 
     async def get_latest_portfolio_pnl_sample(
         self, query: PortfolioPnlSampleQuery
@@ -1463,10 +1487,17 @@ class TestCatchupAndCorrections:
         assert sum("scope(s) failed this tick" in r.message for r in caplog.records) == 2
 
     @pytest.mark.asyncio
-    async def test_untrusted_recompute_retracts_the_stale_row(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_an_untrusted_recompute_aborts_instead_of_retracting(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A minute whose recompute falls to untrusted is retracted, not left stale (N1)."""
+        """An untrusted recompute halts the chunk; it never deletes history.
+
+        Post-incident doctrine: the original 713-retraction band WAS a transient
+        untrusted verdict autonomously retracting persisted money rows. The
+        guard therefore turns every withheld minute into a retryable abort with
+        zero mutation — a durable basis change now wedges the scope visibly
+        instead of retracting, and a transient one simply clears next tick.
+        """
         latest = _persisted_sample(_minute(3), status="complete")
         persisted = [_persisted_sample(_minute(2), status="complete"), latest]
         repo = _FakeRepo(
@@ -1486,10 +1517,12 @@ class TestCatchupAndCorrections:
             return _run()
 
         monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
-        await snap._tick_once()
-        retracted = {point_time for point_time, _pid, _bt in repo.retracted}
-        assert _minute(2) in retracted
+        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._tick_once()
+        assert repo.retracted == []
         assert repo.superseded == []
+        assert repo.recorded == []
+        assert any("recompute cannot cover" in r.message for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_unrepresentable_recompute_keeps_the_persisted_row(
@@ -1498,10 +1531,9 @@ class TestCatchupAndCorrections:
         """A sum no float can express must not cost a published minute its row.
 
         The arithmetic still reaches the same answer; only the rendering fails.
-        Retraction here is irreversible — the write is an SCD2 close with no
-        successor, catch-up never revisits a withheld minute, and self-heal only
-        finds persisted ``incomplete`` rows — so a representation limit must not
-        be allowed to delete history.
+        Under the post-incident guard the whole chunk aborts fail-closed, which
+        preserves the row a fortiori: a representation limit halts recovery
+        visibly rather than deleting history or restamping past the minute.
         """
         latest = _persisted_sample(_minute(3), status="complete")
         persisted = [_persisted_sample(_minute(2), status="complete"), latest]
@@ -1524,36 +1556,6 @@ class TestCatchupAndCorrections:
         monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
         await snap._tick_once()
         assert repo.retracted == []
-
-    @pytest.mark.asyncio
-    async def test_retract_cas_conflict_is_logged_and_skipped(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A lost retract CAS logs and leaves the minute for a clean retry (N1)."""
-        latest = _persisted_sample(_minute(3), status="complete")
-        persisted = [_persisted_sample(_minute(2), status="complete"), latest]
-        repo = _FakeRepo(
-            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
-        )
-        repo.conflict_minutes = {_minute(2)}
-        snap = _snapshotter(repo, _minute(6))
-
-        def fake(*args: Any, **kwargs: Any) -> Any:
-            del kwargs
-            from_time, to_time = args[3], args[4]
-
-            async def _run() -> PnlWalletSeriesResult:
-                if from_time == _minute(2):
-                    return _series(from_time, to_time, metadata=_meta(), untrusted=True)
-                return _series(from_time, to_time, metadata=_meta(seq=9, affected=_minute(2)))
-
-            return _run()
-
-        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
-        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
-            await snap._tick_once()
-        assert all(point_time != _minute(2) for point_time, _pid, _bt in repo.retracted)
-        assert any("retract CAS lost" in r.message for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_catchup_stops_at_the_first_chunk_conflict(
@@ -1893,50 +1895,6 @@ class TestVersionRestamping:
         existing = _persisted_sample(_minute(1), status="complete", realized=1.0)
         replacement = _persisted_sample(_minute(1), status="complete", realized=2.0)
         assert not pnl_snapshotter._sample_is_settled(existing, replacement)
-
-
-class TestRowPreservingWithholds:
-    """Which withhold causes may keep an already-persisted minute's row."""
-
-    def test_only_representation_limits_preserve_a_row(self) -> None:
-        """A sum no float can express is the only cause that spares the row."""
-        preserved = pnl_snapshotter._preserves_persisted_row(
-            WithheldMinute(
-                point_time=_minute(1),
-                reasons=("instrument_sum_unrepresentable[global]",),
-                reason_codes=("instrument_sum_unrepresentable",),
-            )
-        )
-        assert preserved
-
-    def test_a_disagreement_about_the_money_still_retracts(self) -> None:
-        """A reconciliation failure means the two sides disagree; N1 must fire."""
-        preserved = pnl_snapshotter._preserves_persisted_row(
-            WithheldMinute(
-                point_time=_minute(1),
-                reasons=("instrument_reconciliation_failed[global]",),
-                reason_codes=("instrument_reconciliation_failed",),
-            )
-        )
-        assert not preserved
-
-    def test_a_mixed_cause_set_still_retracts(self) -> None:
-        """One representable-sum cause does not neutralise a co-occurring fault."""
-        preserved = pnl_snapshotter._preserves_persisted_row(
-            WithheldMinute(
-                point_time=_minute(1),
-                reasons=("fill_evidence_gap[global]", "instrument_sum_unrepresentable[global]"),
-                reason_codes=("fill_evidence_gap", "instrument_sum_unrepresentable"),
-            )
-        )
-        assert not preserved
-
-    def test_an_unexplained_withhold_still_retracts(self) -> None:
-        """No recorded cause is not evidence that the money is sound."""
-        preserved = pnl_snapshotter._preserves_persisted_row(
-            WithheldMinute(point_time=_minute(1), reasons=(), reason_codes=())
-        )
-        assert not preserved
 
 
 class TestWithheldMinuteAlarm:
@@ -2296,3 +2254,379 @@ class TestPinnedPrefixEvidence:
         assert calls[1][0] == parent_from
         assert calls[2][1] == parent_to
         assert all(options.preloaded_evidence is evidence for _from, _to, options in calls)
+
+
+class TestRecomputeWithheldAlarm:
+    """The recompute twin of the withheld alarm.
+
+    Its absence let the 2026-08-26 recovery run silently skip the 713-minute
+    band a second time: recompute is the only writer that can revisit a
+    row-less interior minute, its plan withheld those minutes, and 2098 log
+    lines carried zero withheld or untrusted because only catch-up alarmed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_withheld_recompute_chunk_alarms_end_to_end(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A recompute whose plan withholds minutes says so with the cause."""
+        latest = _persisted_sample(_minute(3))
+        persisted = [_persisted_sample(_minute(2)), latest]
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
+        )
+        snap = _snapshotter(repo, _minute(6))
+        state = {"calls": 0}
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            del kwargs
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            state["calls"] += 1
+            if state["calls"] == 1:
+                return _series(from_time, to_time, metadata=_meta(seq=9, affected=_minute(2)))
+            return _series(from_time, to_time, metadata=_meta(), untrusted=True)
+
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._tick_once()
+        alarms = [r for r in caplog.records if "recompute withheld" in r.message]
+        assert len(alarms) == 1
+        assert "recompute withheld 2 planned minute(s)" in alarms[0].getMessage()
+        assert "fill_evidence_gap[global]" in alarms[0].getMessage()
+        assert "completed=False" in alarms[0].getMessage()
+        assert repo.retracted == []
+        assert repo.superseded == []
+
+    def test_recompute_streak_is_independent_of_the_catchup_streak(self) -> None:
+        """One path's incident can never silence or clear the other path's.
+
+        A shared streak dict would let a catch-up recovery pop the signature a
+        recompute incident just logged, re-arming the wrong alarm — or swallow
+        a recompute incident that happens to share a catch-up signature.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        holes = (
+            WithheldMinute(
+                point_time=_minute(1),
+                reasons=("a[global]",),
+                reason_codes=("instrument_reconciliation_failed",),
+            ),
+        )
+        with mock.patch.object(pnl_snapshotter.logger, "warning") as warn:
+            snap._report_withheld(_WALLET, holes, False)
+            snap._recompute_withheld = list(holes)
+            snap._report_recompute_withheld(_WALLET, completed=True)
+        assert warn.call_count == 2
+        assert _WALLET in snap._withheld_logged
+        assert _WALLET in snap._recompute_withheld_logged
+        with mock.patch.object(pnl_snapshotter.logger, "warning") as warn:
+            snap._report_withheld(_WALLET, (), True)
+            snap._recompute_withheld = list(holes)
+            snap._report_recompute_withheld(_WALLET, completed=True)
+        assert warn.call_count == 0
+        assert _WALLET not in snap._withheld_logged
+        assert _WALLET in snap._recompute_withheld_logged
+
+    def test_a_conflicted_abort_never_clears_the_recompute_streak(self) -> None:
+        """A conflicted pass carries a partial hole set and must not re-arm.
+
+        Clearing on an abort would let the next tick's identical incident log
+        again every tick while the conflict persists — and, worse, a clean
+        empty abort would erase a real standing incident. Only a COMPLETED
+        conflict-free pass with nothing withheld proves the holes are gone.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        holes = (
+            WithheldMinute(
+                point_time=_minute(1),
+                reasons=("a[global]",),
+                reason_codes=("instrument_reconciliation_failed",),
+            ),
+        )
+        with mock.patch.object(pnl_snapshotter.logger, "warning") as warn:
+            snap._recompute_withheld = list(holes)
+            snap._report_recompute_withheld(_WALLET, completed=False)
+            snap._recompute_withheld = []
+            snap._report_recompute_withheld(_WALLET, completed=False)
+            snap._recompute_withheld = list(holes)
+            snap._report_recompute_withheld(_WALLET, completed=False)
+        assert warn.call_count == 1
+        with mock.patch.object(pnl_snapshotter.logger, "warning") as warn:
+            snap._recompute_withheld = []
+            snap._report_recompute_withheld(_WALLET, completed=True)
+            snap._recompute_withheld = list(holes)
+            snap._report_recompute_withheld(_WALLET, completed=False)
+        assert warn.call_count == 1
+
+
+def _canonical_anchor() -> PortfolioPnlAnchorRow:
+    """Build an anchor whose payloads parse under the real evidence factory."""
+    row = _anchor()
+    public_id = portfolio_pnl_anchor_public_id(_WALLET, "live", "USD")
+    row["public_id"] = public_id
+    row["epoch_public_id"] = public_id
+    row["calc_version"] = PNL_TIMELINE_CALC_VERSION
+    row["mark_source"] = PNL_TIMELINE_MARK_SOURCE
+    row["watermarks_json"] = "{}"
+    row["opening_basket_json"] = json.dumps(
+        {"annulments": [], "native_basket": {}, "pools": [], "schema_version": 3},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    row["contributions_json"] = json.dumps(
+        {"pools": [], "schema_version": 3},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return row
+
+
+def _mixed_series(
+    points: list[PnlTimelinePoint], metadata: PnlSeriesReplayMetadata | None = None
+) -> PnlWalletSeriesResult:
+    """Build a series result carrying exactly the given heterogeneous points."""
+    return PnlWalletSeriesResult(
+        points=tuple(points),
+        granularity="1m",
+        valuation_ccy="USD",
+        rate_sources=(),
+        replay_metadata=metadata,
+    )
+
+
+class TestRecomputeHoleGuard:
+    """The fail-closed guard refusing to restamp past an unaccounted minute.
+
+    The 2026-08-26 recovery run skipped the row-less 713-minute band a second
+    time because ``_reconcile_changed`` treated a plan that covered nothing as
+    success: zero inserts, no conflict, and the following minutes were free to
+    restamp forward. Had the tick reached the tip, the tip would have carried
+    the current calc version and ``stale_version`` — the only automatic path
+    back to the band — would have died forever. The guard makes such a chunk
+    abort as a conflict with zero writes.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_row_less_band_chunk_aborts_before_any_restamp(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A stale-version recovery whose plan drops row-less minutes writes NOTHING.
+
+        Mirrors the production incident: the recompute window opens at t0+1m,
+        the band minutes are row-less and come back untrusted, and the minutes
+        above the band would otherwise be restamped to the current version. The
+        guard aborts the chunk before the first supersede, catch-up is skipped
+        under C1, the baseline stays untouched, and a second tick behaves
+        identically — the scope stays retryable instead of burying the band.
+        """
+        stale = [_persisted_sample(_minute(3)), _persisted_sample(_minute(4))]
+        for row in stale:
+            row["calc_version"] = "5A.99"
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor(), persisted=stale)
+        snap = _snapshotter(repo, _minute(6))
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            del kwargs
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            if from_time == _minute(5):
+                return _series(from_time, to_time, metadata=_meta())
+            del to_time
+            return _mixed_series(
+                [
+                    _untrusted_point(_minute(1)),
+                    _untrusted_point(_minute(2)),
+                    _complete_point(_minute(3)),
+                    _complete_point(_minute(4)),
+                ]
+            )
+
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._tick_once()
+            await snap._tick_once()
+        assert repo.superseded == []
+        assert repo.retracted == []
+        assert repo.recorded == []
+        assert snap._baselines == {}
+        guard_alarms = [r for r in caplog.records if "recompute cannot cover" in r.message]
+        assert len(guard_alarms) == 1
+        assert "2 chunk minute(s)" in guard_alarms[0].getMessage()
+        assert "aborting fail-closed" in guard_alarms[0].getMessage()
+        withheld_alarms = [r for r in caplog.records if "recompute withheld" in r.message]
+        assert len(withheld_alarms) == 1
+        assert "completed=False" in withheld_alarms[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_a_grid_minute_missing_from_the_plan_entirely_aborts(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A minute in neither samples nor withheld is an unknown class: abort."""
+        latest = _persisted_sample(_minute(4))
+        persisted = [
+            _persisted_sample(_minute(2)),
+            _persisted_sample(_minute(3)),
+            latest,
+        ]
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
+        )
+        snap = _snapshotter(repo, _minute(6))
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            del kwargs
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            if from_time == _minute(2):
+                return _mixed_series([_complete_point(_minute(2)), _complete_point(_minute(4))])
+            return _series(from_time, to_time, metadata=_meta())
+
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._tick_once()
+        assert repo.superseded == []
+        assert repo.recorded == []
+        guard_alarms = [r for r in caplog.records if "recompute cannot cover" in r.message]
+        assert len(guard_alarms) == 1
+        assert "1 chunk minute(s)" in guard_alarms[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_a_row_preserving_row_less_hole_also_blocks(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Even an arithmetic-refused row-less minute halts the recompute.
+
+        Joint reviewer doctrine after the 2026-08-26 recurrence: NO withheld
+        minute may let recovery pass, representation limits included — the
+        halt is visible and retryable, whereas any exemption is a corridor for
+        the next silent skip. The cost (a permanently unrepresentable minute
+        wedges its scope with an alarm naming the cause) is accepted and
+        recorded here deliberately.
+        """
+        latest = _persisted_sample(_minute(4))
+        persisted = [_persisted_sample(_minute(2)), latest]
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
+        )
+        snap = _snapshotter(repo, _minute(6))
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            del kwargs
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            if from_time == _minute(2):
+                return _mixed_series(
+                    [
+                        _complete_point(_minute(2)),
+                        _unrepresentable_point(_minute(3)),
+                        _complete_point(_minute(4)),
+                    ]
+                )
+            return _series(from_time, to_time, metadata=_meta())
+
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._tick_once()
+        assert repo.superseded == []
+        assert repo.retracted == []
+        guard_alarms = [r for r in caplog.records if "recompute cannot cover" in r.message]
+        assert len(guard_alarms) == 1
+        withheld_alarms = [r for r in caplog.records if "recompute withheld" in r.message]
+        assert len(withheld_alarms) == 1
+        assert "completed=False" in withheld_alarms[0].getMessage()
+
+    def test_the_hole_predicate_blocks_any_withheld_gap_or_duplicate(self) -> None:
+        """A chunk is mutable only when samples alone cover the grid exactly once."""
+        chunk = ChunkWindow(start=_minute(1), end=_minute(2))
+        hole = WithheldMinute(
+            point_time=_minute(2),
+            reasons=("a[global]",),
+            reason_codes=("fill_evidence_gap",),
+        )
+        clean = pnl_snapshotter._blocking_recompute_holes(chunk, [_minute(1), _minute(2)], ())
+        assert clean == []
+        any_withheld = pnl_snapshotter._blocking_recompute_holes(chunk, [_minute(1)], (hole,))
+        assert any_withheld == [_minute(2)]
+        duplicated = pnl_snapshotter._blocking_recompute_holes(
+            chunk, [_minute(1), _minute(1), _minute(2)], ()
+        )
+        assert duplicated == [_minute(1)]
+        missing = pnl_snapshotter._blocking_recompute_holes(chunk, [_minute(1)], ())
+        assert missing == [_minute(2)]
+
+    @pytest.mark.asyncio
+    async def test_the_real_factory_fails_the_scope_closed_on_a_refused_bundle(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """End-to-end through the REAL factory: a bundle refusal writes nothing.
+
+        Restores the genuine capture factory over the module-wide stub, hands it
+        a canonical anchor, and lets the fake repository refuse the bundle read
+        while recording the RAW horizons — proving the factory passes exactly
+        ``None``/``None`` (not a pre-resolved present) and that the refusal is
+        contained by the per-wallet isolation with zero writes.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_canonical_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        monkeypatch.setattr(
+            pnl_snapshotter,
+            "capture_wallet_pnl_series_read_evidence",
+            capture_wallet_pnl_series_read_evidence,
+        )
+        with _patched_series():
+            await snap._tick_once()
+        assert repo.recorded == []
+        assert repo.superseded == []
+        assert repo.retracted == []
+        assert repo.bundle_requests == [(_WALLET, "live", None, None)]
+        assert sum("sample failed" in record.message for record in caplog.records) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_mid_tick_verdict_flip_halts_the_later_chunk(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A verdict flipping between two chunks of one tick halts fail-closed.
+
+        Models the reviewed residual seam: per-chunk evidence such as the
+        fill-gap probe still reads live truth, so a verdict can flip mid-tick
+        even under pinned prefix evidence. The first split child commits its
+        supersedes; the second comes back untrusted and the guard aborts the
+        scope before any of its writes — no catch-up, no baseline advance, and
+        the earlier chunk's committed rows stand under the C1 contract.
+        """
+        latest = _persisted_sample(_minute(4))
+        persisted = [
+            _persisted_sample(_minute(1)),
+            _persisted_sample(_minute(2)),
+            _persisted_sample(_minute(3)),
+            latest,
+        ]
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
+        )
+        snap = _snapshotter(repo, _minute(6))
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            del kwargs
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            if (from_time, to_time) == (_minute(1), _minute(4)):
+                raise PnlTimelineWorkBudgetError("force a split into two children")
+            if from_time == _minute(3):
+                return _series(from_time, to_time, metadata=_meta(), untrusted=True)
+            return _series(from_time, to_time, metadata=_meta())
+
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        with caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._tick_once()
+        assert [row["point_time"] for row, _derived, _pid in repo.superseded] == [
+            _minute(1),
+            _minute(2),
+        ]
+        assert repo.recorded == []
+        assert repo.retracted == []
+        assert snap._baselines == {}
+        assert any("recompute cannot cover" in record.message for record in caplog.records)

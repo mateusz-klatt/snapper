@@ -622,6 +622,9 @@ class FakeRepo:
         self.fill_gap_prefixes: list[PnlTimelineExecutionPrefix] = []
         self.execution_calls: list[tuple[str, str, datetime]] = []
         self.execution_bundle_calls: list[tuple[str, str, datetime, datetime]] = []
+        self.execution_bundle_raw_calls: list[tuple[str, str, datetime | None, datetime | None]] = (
+            []
+        )
         self.execution_prefix_bundles: list[PnlTimelineExecutionPrefixBundle] = []
         self.execution_prefixes: list[PnlTimelineExecutionPrefix] = []
         self.lineage_calls: list[tuple[list[str], datetime]] = []
@@ -766,6 +769,9 @@ class FakeRepo:
         ``None`` for the request cut captures a present, and ``None`` for the
         activation cut is that present's own minute.
         """
+        self.execution_bundle_raw_calls.append(
+            (wallet_public_id, mode, request_as_of, activation_as_of)
+        )
         resolved_request = self._captured_present if request_as_of is None else request_as_of
         resolved_activation = (
             resolved_request.replace(second=0, microsecond=0)
@@ -7491,6 +7497,7 @@ class TestCaptureSeriesReadEvidence:
         options = await capture_wallet_pnl_series_read_evidence(
             repo, _W1, "live", anchor_row, "USD"
         )
+        assert repo.execution_bundle_raw_calls == [(_W1, "live", None, None)]
         assert repo.execution_bundle_calls == [
             (_W1, "live", present, present.replace(second=0, microsecond=0))
         ]
