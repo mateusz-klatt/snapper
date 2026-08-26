@@ -95,19 +95,20 @@ def require_ai_integration_enabled(request: Request) -> None:
             effect without a restart.
 
     Raises:
-        AiIntegrationDisabledError: when the flag is explicitly set
-            to ``false`` in the settings table. The flag defaults to
-            ``true`` — both when the key is absent from the DB and
-            when the settings service has not finished initialising.
-            Translated to a 503 JSONResponse with the MCP-compatible
-            ``{"error_code": "feature_disabled"}`` envelope by the
-            app-level exception handler.
+        AiIntegrationDisabledError: unless the flag is explicitly set
+            to ``true`` in the settings table. The gate fails closed:
+            an absent settings row and a not-yet-initialised settings
+            service both count as disabled, so operators must
+            explicitly enable the flag before the delegate surface
+            serves anything. Translated to a 503 JSONResponse with
+            the MCP-compatible ``{"error_code": "feature_disabled"}``
+            envelope by the app-level exception handler.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
     enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=True)
+        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=False)
         if settings_service is not None
-        else True
+        else False
     )
     if enabled:
         return

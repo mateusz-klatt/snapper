@@ -28,16 +28,18 @@ This doc covers:
 The `/api/mcp` sub-app is always mounted and gated by the
 `ai_integration_enabled` database setting.
 
-1. The flag **defaults to `true`** — a fresh install exposes the MCP
-    endpoint and the AI Integration navigation entry with no manual
-    setup. A caller with `configure:system` can disable the feature through
-    the Settings UI or directly:
+1. The gate **fails closed** — the flag defaults to `false`, and an
+    absent setting row or a not-yet-initialised settings service also
+    counts as disabled. A fresh install keeps the MCP endpoint and the
+    AI Integration navigation entry off until a caller with
+    `configure:system` explicitly enables the feature through the
+    Settings UI or directly:
 
     ```bash
     curl -X POST http://localhost:8000/api/settings/ai_integration_enabled/set \
       -H "Authorization: Bearer <settings-manager-jwt>" \
       -H "Content-Type: application/json" \
-      -d '{"session_id":"cli","sequence_id":1,"public_id":"'$(uuidgen)'","timestamp":"2026-04-20T00:00:00Z","payload":{"value":"false","category":"system"}}'
+      -d '{"session_id":"cli","sequence_id":1,"public_id":"'$(uuidgen)'","timestamp":"2026-04-20T00:00:00Z","payload":{"value":"true","category":"system"}}'
     ```
 
     Note: the REST settings write is cached verbatim as a string in the
@@ -52,8 +54,8 @@ The `/api/mcp` sub-app is always mounted and gated by the
     without gaining a mutation. After authentication, the page reads
     `GET /api/settings/features` and renders the enabled or disabled state.
     The MCP endpoint, `/api/ai-delegates/*`, and `/api/ai-researchers`
-    return `503 feature_disabled` only when the flag is explicitly set to
-    `false`.
+    return `503 feature_disabled` unless the flag is explicitly set to
+    `true`.
 
 3. When the flag is on, the MCP endpoint requires every request to
     carry a valid `Authorization: Bearer <jwt>` header; anonymous

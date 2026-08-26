@@ -3,9 +3,10 @@
 Verifies the three-layer composition from
 :func:`snapper.mcp.server.build_mcp_app`:
 
-1. :class:`FeatureFlagMiddleware` — 503 when ``ai_integration_enabled``
-   is explicitly set to False; pass-through when True (default) or when
-   the settings service hasn't initialized yet.
+1. :class:`FeatureFlagMiddleware` — 503 unless ``ai_integration_enabled``
+   is explicitly True; fail-closed when the flag is False, when the
+   settings row is absent, and when the settings service hasn't
+   initialized yet.
 2. :class:`BearerAuthMiddleware` — 401 on missing / malformed /
    unverifiable Bearer; populates ``request.state.token_claims`` on
    success.
@@ -89,42 +90,64 @@ class TestFeatureFlagMiddleware:
         body = response.json()
         assert body["error_code"] == "feature_disabled"
 
-    def test_settings_service_missing_passes_through_to_auth(self) -> None:
-        """Lifespan-not-ready → default-on, next middleware handles it.
+    def test_settings_service_missing_returns_503_feature_disabled(self) -> None:
+        """Lifespan-not-ready → fail-closed 503 ``feature_disabled``.
 
         Given: MCP sub-app whose getter returns ``None`` (FastAPI
             lifespan hasn't finished initializing settings_service),
         When: a request arrives,
-        Then: the feature-flag middleware treats the absence as
-            default-on and passes through; the downstream bearer
-            middleware rejects the missing Authorization header with
-            401 ``missing_bearer_token``. No unhandled 500.
+        Then: the feature-flag middleware fails closed and returns
+            the same 503 ``feature_disabled`` envelope as an
+            explicitly disabled flag — the surface is unreachable
+            before the settings service initialises. No unhandled
+            500, and no pass-through to the auth layer.
         """
         app = build_mcp_app(settings_service_getter=lambda: None, repository_getter=lambda: Mock())
         client = TestClient(app)
         response = client.post("/mcp", json={})
-        assert response.status_code == 401
-        assert response.json()["error_code"] == "missing_bearer_token"
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
 
-    def test_flag_absent_defaults_to_on(self) -> None:
-        """Key missing from settings → default-on, request passes through.
+    def test_absent_flag_row_keeps_the_surface_closed(self) -> None:
+        """Key missing from settings → default-off, 503 ``feature_disabled``.
+
+        Regression pin for the fail-closed contract: the documented
+        AND-gate (env flag AND db flag) must not silently degrade to
+        env-only when the settings row is missing.
 
         Given: MCP sub-app with a settings service whose
-            ``get_setting`` returns the provided ``default`` (True)
-            because the key is absent from the DB,
+            ``get_setting`` returns the provided ``default`` because
+            the key is absent from the DB,
         When: a request arrives,
-        Then: the feature-flag middleware admits it and the
-            downstream bearer middleware handles the missing
-            Authorization header with 401.
+        Then: the feature-flag middleware rejects it with 503
+            ``feature_disabled`` — the absent row counts as OFF, and
+            the middleware asked for ``default=False``.
         """
         svc = Mock(spec=SettingsService)
         svc.get_setting.side_effect = lambda key, default=None: default
         app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
         client = TestClient(app)
         response = client.post("/mcp", json={})
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
+        svc.get_setting.assert_called_with("ai_integration_enabled", default=False)
+
+    def test_flag_on_passes_through_to_auth(self) -> None:
+        """Flag explicitly on → request reaches the next middleware.
+
+        Given: a settings service whose flag resolves to ``True``,
+        When: a request without an Authorization header arrives,
+        Then: the feature-flag middleware admits it and the
+            downstream bearer middleware rejects the missing header
+            with 401 ``missing_bearer_token`` — proving the gate
+            opens only on an explicit operator enable.
+        """
+        svc = _make_settings_service(enabled=True)
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        client = TestClient(app)
+        response = client.post("/mcp", json={})
         assert response.status_code == 401
         assert response.json()["error_code"] == "missing_bearer_token"
-        svc.get_setting.assert_called_with("ai_integration_enabled", default=True)
 
 
 class TestBearerAuthMiddleware:

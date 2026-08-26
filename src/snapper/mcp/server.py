@@ -2,13 +2,13 @@
 
 Constructs the Starlette sub-app mounted under ``/api/mcp``. The
 sub-app is ALWAYS mounted; the :class:`FeatureFlagMiddleware`
-returns HTTP 503 with ``{"error_code": "feature_disabled"}`` when
-the ``ai_integration_enabled`` DB setting is explicitly ``False``.
-The flag defaults to ``True`` — both when the key is absent and
-before the settings service has finished initialising — so the
-MCP endpoint is reachable on a fresh install without manual setup.
-Operators flip the flag at runtime to disable it without
-restarting the API server.
+returns HTTP 503 with ``{"error_code": "feature_disabled"}`` unless
+the ``ai_integration_enabled`` DB setting is explicitly ``True``.
+The gate FAILS CLOSED: an absent settings row and a
+not-yet-initialised settings service both count as OFF, so the
+AI/MCP surface is unreachable until an operator explicitly enables
+the flag. Operators flip the flag at runtime in either direction
+without restarting the API server.
 The parent app normalizes the exact mount path without a redirect. The
 auth middleware reuses the REST bearer-header extractor and token manager,
 then translates missing or invalid credentials into MCP-compatible JSON
@@ -105,14 +105,41 @@ def get_current_claims() -> TokenClaims:
     return claims
 
 
+def _feature_disabled_response() -> JSONResponse:
+    """Return the canonical 503 ``feature_disabled`` JSONResponse.
+
+    Shared by both fail-closed branches of
+    :meth:`FeatureFlagMiddleware.dispatch` (uninitialised settings
+    service, and flag off or absent) so the wire envelope stays
+    byte-identical regardless of which branch rejected the request.
+
+    Returns:
+        503 :class:`JSONResponse` with the
+        ``{"error_code": "feature_disabled"}`` envelope.
+    """
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error_code": "feature_disabled",
+            "detail": (
+                "AI integration is disabled. Enable the "
+                f"'{_FEATURE_FLAG_KEY}' setting to activate "
+                "the /api/mcp endpoint."
+            ),
+        },
+    )
+
+
 class FeatureFlagMiddleware(BaseHTTPMiddleware):
-    """Reject every request with 503 when the AI integration flag is off.
+    """Reject every request with 503 unless the AI integration flag is on.
 
     Always-mounted endpoint : the sub-app is installed
     at app startup unconditionally; toggling the DB setting flips
-    availability without a restart. A 503 response with
-    ``error_code="feature_disabled"`` lets MCP clients distinguish a
-    deliberately-disabled endpoint from a networking outage.
+    availability without a restart. The gate fails closed: an absent
+    settings row and an uninitialised settings service both count as
+    OFF. A 503 response with ``error_code="feature_disabled"`` lets
+    MCP clients distinguish a disabled endpoint from a networking
+    outage.
     """
 
     def __init__(
@@ -133,16 +160,24 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
             app: Downstream ASGI app this middleware wraps.
             settings_service_getter: Zero-arg callable returning the
                 initialized :class:`SettingsService`, or ``None`` if
-                the service hasn't been initialized yet. The flag
-                defaults to on, so a missing service is treated as
-                pass-through; real misconfiguration surfaces at the
-                downstream handlers which themselves need the service.
+                the service hasn't been initialized yet. The gate
+                fails closed, so a missing service yields the same
+                503 ``feature_disabled`` response as a disabled flag
+                — the surface stays unreachable until the lifespan
+                has wired the service AND an operator has enabled
+                the flag.
         """
         super().__init__(app)
         self._settings_service_getter = settings_service_getter
 
     async def dispatch(self, request: Request, call_next: Any) -> Any:
-        """Short-circuit when the flag is off, pass through when on.
+        """Pass through only when the flag is explicitly on.
+
+        Fails closed: an uninitialised settings service (getter
+        returns ``None``) and an absent settings row (``get_setting``
+        falls back to its ``default=False``) both short-circuit with
+        the same 503 ``feature_disabled`` response as an explicit
+        ``False`` flag.
 
         Args:
             request: Incoming Starlette request.
@@ -154,20 +189,10 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
         """
         settings_service = self._settings_service_getter()
         if settings_service is None:
-            return await call_next(request)
-        enabled = settings_service.get_setting(_FEATURE_FLAG_KEY, default=True)
+            return _feature_disabled_response()
+        enabled = settings_service.get_setting(_FEATURE_FLAG_KEY, default=False)
         if not enabled:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error_code": "feature_disabled",
-                    "detail": (
-                        "AI integration is disabled. Enable the "
-                        f"'{_FEATURE_FLAG_KEY}' setting to activate "
-                        "the /api/mcp endpoint."
-                    ),
-                },
-            )
+            return _feature_disabled_response()
         return await call_next(request)
 
 

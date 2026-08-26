@@ -482,13 +482,15 @@ class TestPublicFeatureFlags:
     """Tests for the public ``GET /settings/features`` endpoint."""
 
     @pytest.mark.asyncio
-    async def test_default_on_when_flag_absent(self) -> None:
-        """Settings service default path → ``ai_integration_enabled=True``.
+    async def test_absent_flag_row_reports_the_surface_closed(self) -> None:
+        """Settings service default path → ``ai_integration_enabled=False``.
 
-        The ``ai_integration_enabled`` flag defaults to on so a fresh
-        install exposes the AI Integration navigation entry without
-        any manual DB flip. Flipping the setting to ``false``
-        remains the way to hide the feature.
+        The ``ai_integration_enabled`` gate fails closed: a fresh
+        install (settings row absent) reports the AI surface as
+        disabled, matching what ``/api/mcp`` and
+        ``/api/ai-delegates`` actually serve. Operators must
+        explicitly flip the setting to ``true`` to expose the AI
+        Integration navigation entry.
         """
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
@@ -496,9 +498,9 @@ class TestPublicFeatureFlags:
         mock_settings_service.get_setting.side_effect = lambda key, default=None: default
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
-        assert response.payload.ai_integration_enabled is True
+        assert response.payload.ai_integration_enabled is False
         mock_settings_service.get_setting.assert_called_once_with(
-            "ai_integration_enabled", default=True
+            "ai_integration_enabled", default=False
         )
 
     @pytest.mark.asyncio
@@ -540,20 +542,20 @@ class TestPublicFeatureFlags:
         assert response.type == "feature_flags_response"
 
     @pytest.mark.asyncio
-    async def test_returns_true_when_settings_service_missing(self) -> None:
-        """Lifespan-not-ready (state.settings_service absent) → True.
+    async def test_returns_false_when_settings_service_missing(self) -> None:
+        """Lifespan-not-ready (state.settings_service absent) → False.
 
         The endpoint must not raise when the FastAPI lifespan hasn't
         finished wiring ``app.state.settings_service``; callers that
-        hit the route during startup see the default-on state so
-        the frontend can render the AI Integration nav entry
-        optimistically.
+        hit the route during startup see the fail-closed default so
+        the frontend never renders the AI Integration nav entry for
+        a surface the gated endpoints refuse to serve.
         """
         mock_request = MagicMock()
         mock_request.app.state = MagicMock(spec=["rest_tracker"])
         mock_request.app.state.rest_tracker = SequenceTracker()
         response = await get_public_feature_flags(request=mock_request)
-        assert response.payload.ai_integration_enabled is True
+        assert response.payload.ai_integration_enabled is False
 
 
 class TestPushBetaUsersRoutes:

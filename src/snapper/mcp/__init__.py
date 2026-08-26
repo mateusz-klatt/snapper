@@ -7,8 +7,10 @@ stacks (SlowAPIMiddleware, ClientProvenanceMiddleware) into
 mounted sub-apps, the sub-app re-applies what it needs inside the
 mount.
 Composed layers inside :func:`build_mcp_app` (outermost first)
-    1. :class:`FeatureFlagMiddleware` — 503 when
-       ``ai_integration_enabled`` is off.
+    1. :class:`FeatureFlagMiddleware` — 503 unless
+       ``ai_integration_enabled`` is explicitly on (fail-closed:
+       an absent row and an uninitialised settings service both
+       count as off).
     2. :class:`BearerAuthMiddleware` — populates
        ``request.state.token_claims`` via the DB-backed
        verify + admin-bus-driven cache eviction.

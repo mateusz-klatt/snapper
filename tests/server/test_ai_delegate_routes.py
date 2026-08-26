@@ -1620,35 +1620,43 @@ class TestAiDelegatesFeatureFlagGate:
         request.app.state.settings_service = settings_service
         ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_settings_service_missing_defaults_to_on(self) -> None:
-        """Pre-lifespan startup (no settings service) → default-on.
+    def test_settings_service_missing_fails_closed(self) -> None:
+        """Pre-lifespan startup (no settings service) → fail-closed.
 
         Given: ``app.state.settings_service`` is absent (lifespan
             has not populated the singleton yet),
         When: the dependency runs,
-        Then: it returns ``None`` because the flag defaults to
-            enabled — matches the MCP middleware's default-on
+        Then: it raises :class:`AiIntegrationDisabledError` because
+            the gate fails closed before the settings service is
+            wired — matching the MCP middleware's fail-closed
             startup behaviour.
         """
         request = _Magic()
         request.app.state = _Magic(spec=["rest_tracker"])
-        ai_delegate_routes.require_ai_integration_enabled(request)
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
+            ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_flag_absent_defaults_to_on(self) -> None:
-        """Settings service returns the ``default`` kwarg → default-on.
+    def test_absent_flag_row_keeps_the_surface_closed(self) -> None:
+        """Settings service returns the ``default`` kwarg → fail-closed.
 
-        Given: ``get_setting`` is called with
-            ``default=True`` and the key is absent from the DB so
-            the default is returned,
+        Regression pin for the fail-closed contract on the delegate
+        dependency path: the row being absent from the DB must not
+        silently open the delegate management surface.
+
+        Given: ``get_setting`` is called with ``default=False`` and
+            the key is absent from the DB so the default is
+            returned,
         When: the dependency runs,
-        Then: it returns ``None`` and the downstream route runs.
+        Then: it raises :class:`AiIntegrationDisabledError` and the
+            downstream route never runs.
         """
         settings_service = _Magic()
         settings_service.get_setting.side_effect = lambda key, default=None: default
         request = _Magic()
         request.app.state.settings_service = settings_service
-        ai_delegate_routes.require_ai_integration_enabled(request)
-        settings_service.get_setting.assert_called_with("ai_integration_enabled", default=True)
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
+            ai_delegate_routes.require_ai_integration_enabled(request)
+        settings_service.get_setting.assert_called_with("ai_integration_enabled", default=False)
 
     def test_handler_returns_mcp_parity_envelope(self) -> None:
         """Envelope must match MCP 503 parity.

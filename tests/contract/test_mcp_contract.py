@@ -154,17 +154,18 @@ class TestMcpFeatureFlagContract:
         body = response.json()
         assert body["error_code"] == "feature_disabled"
 
-    def test_settings_not_ready_passes_through_default_on(self) -> None:
-        """Pre-lifespan settings service → pass-through (default-on).
+    def test_settings_not_ready_returns_503_feature_disabled(self) -> None:
+        """Pre-lifespan settings service → fail-closed 503.
 
         Given: the settings service resolver returns ``None`` (lifespan
             has not initialized the singleton yet),
         When: an MCP request arrives,
-        Then: the feature-flag middleware treats the unresolved state
-            as the default-on flag and passes the request through to
-            the downstream handler. The wire contract surfaces
-            ``feature_disabled`` only when the flag is EXPLICITLY
-            set to ``false``.
+        Then: the feature-flag middleware fails closed and returns
+            the same 503 ``feature_disabled`` envelope as an
+            explicitly disabled flag. The wire contract admits a
+            request only when the flag is EXPLICITLY set to
+            ``true`` by an operator; the downstream handler is never
+            reached.
         """
 
         def _echo(_request: Request) -> JSONResponse:
@@ -180,8 +181,8 @@ class TestMcpFeatureFlagContract:
             json=_JSONRPC_INITIALIZE,
         )
 
-        assert response.status_code == 200
-        assert response.json() == {"ok": True}
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
 
 
 class TestMcpBearerAuthContract:

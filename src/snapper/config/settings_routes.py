@@ -103,13 +103,17 @@ async def get_public_feature_flags(
 
     Returns:
         :class:`FeatureFlagsResponse` with the current
-        ``ai_integration_enabled`` public feature flag state.
+        ``ai_integration_enabled`` public feature flag state. The
+        reported value mirrors the fail-closed gate on the AI
+        surface: an absent settings row and a not-yet-initialised
+        settings service both report ``False``, matching what
+        ``/api/mcp`` and ``/api/ai-delegates`` actually serve.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
     ai_integration_enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=True)
+        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=False)
         if settings_service is not None
-        else True
+        else False
     )
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
