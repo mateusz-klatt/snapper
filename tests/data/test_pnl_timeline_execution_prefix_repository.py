@@ -23,6 +23,7 @@ from uuid import uuid7
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -3240,3 +3241,50 @@ async def test_empty_scope_returns_an_empty_frozen_bundle(
     prefix = await repository.get_pnl_timeline_execution_prefix(_WALLET, "live", _AS_OF)
 
     assert prefix == {"watermarks": {}, "executions": [], "annulments": []}
+
+
+async def test_a_sentinel_order_mutation_drifts_current_rereads(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Superseding the sentinel-current Order drifts a current re-read.
+
+    No new execution or fill evidence lands between the two current-truth
+    bundle loads, yet the outcomes differ: the first read proves the prefix,
+    while the second folds the NEW sentinel-current Order version whose
+    ``client_order_id`` no longer matches the durable fill lineage and REFUSES
+    the same evidence outright. This is the mechanism class behind the
+    2026-08-26 cross-chunk incident — within one tick, chunks that each load
+    their own current prefix can fold different sentinel truth and degrade a
+    band the earlier chunks proved. The fix materializes one bundle per tick;
+    the first bundle here is that pinned evidence and is untouched by the
+    mutation.
+    """
+    async with repository.session() as s:
+        s.add_all(
+            [
+                _instrument(),
+                _order(),
+                _execution("kraken", 1, _EARLIER),
+                _fill_event(_CLIENT_ORDER, _KRAKEN_SHARD),
+            ]
+        )
+        await s.commit()
+
+    first = await repository.get_pnl_timeline_execution_prefix_bundle(_WALLET, "live", None, None)
+
+    async with repository.session() as s:
+        current = (
+            await s.execute(select(Order).where(Order.public_id == _ORDER, Order.sequence_id == 1))
+        ).scalar_one()
+        current.known_to = _LATER
+        replacement = _order(client_order_id="client-kraken-v2")
+        replacement.sequence_id = 2
+        s.add(replacement)
+        await s.commit()
+
+    with pytest.raises(ExecutionChainError, match="missing_execution_shard_lineage"):
+        await repository.get_pnl_timeline_execution_prefix_bundle(_WALLET, "live", None, None)
+
+    assert first["request"]["watermarks"] == {"kraken": 1}
+    assert [row["scope_sequence"] for row in first["request"]["executions"]] == [1]
+    assert [row["client_order_id"] for row in first["request"]["executions"]] == [_CLIENT_ORDER]

@@ -60,6 +60,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -98,6 +99,9 @@ from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReplayOp
 from snapper.application.portfolio.pnl_timeline_service import PnlTimelineWorkBudgetError
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
+from snapper.application.portfolio.pnl_timeline_service import (
+    capture_wallet_pnl_series_read_evidence,
+)
 from snapper.application.portfolio.pnl_timeline_service import load_basket_fiat_evidence
 from snapper.application.process_manager.executor_topology import MINT_WALLET_PIN_SETTING_KEY
 from snapper.application.process_manager.executor_topology import ExecutorCredentialDisposition
@@ -256,7 +260,16 @@ def _mint_excluded_spot_wallets(
 
 @dataclass(frozen=True, slots=True)
 class _ScopeContext:
-    """The immutable per-scope binding one tick threads through its helpers."""
+    """The immutable per-scope binding one tick threads through its helpers.
+
+    ``pinned_replay_options`` carries the scope's single materialized anchor and
+    execution-prefix evidence, captured in ``_build_scope_context`` BEFORE any
+    write. Every chunk's series build reuses the same nested evidence object, so
+    all chunks of one tick fold one prefix instead of each loading its own —
+    the cross-chunk current-prefix seam behind the 2026-08-26 713-retraction
+    incident. The binding lives and dies with this tick's scope: it is never
+    cached across ticks.
+    """
 
     wallet_public_id: str
     scope: PortfolioPnlSampleScope
@@ -267,6 +280,7 @@ class _ScopeContext:
     last_minute: datetime | None
     durable_baseline: dict[str, int]
     stale_version: bool
+    pinned_replay_options: PnlSeriesReplayOptions
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,8 +527,13 @@ class PortfolioPnlSnapshotter:
 
         Returns whether the scope hit a reconcile or catch-up conflict this tick
         (so the tick counts it toward the aggregate and never resets its streak).
+
+        The anchor is read at the tick's own ``as_of``, not the current-truth
+        sentinel: an anchor recorded after this tick's instant belongs to the
+        next tick, and letting it in here would pair a future anchor with this
+        tick's evidence capture.
         """
-        anchor = await repo.get_portfolio_pnl_anchor(wallet, _LIVE_MODE, _USD, None)
+        anchor = await repo.get_portfolio_pnl_anchor(wallet, _LIVE_MODE, _USD, as_of)
         if anchor is None:
             self._log_once(
                 self._no_anchor_logged,
@@ -551,7 +570,22 @@ class PortfolioPnlSnapshotter:
         expected_venues: frozenset[str],
         as_of: datetime,
     ) -> _ScopeContext:
-        """Assemble the immutable per-scope binding, reading durable progress."""
+        """Assemble the immutable per-scope binding, reading durable progress.
+
+        Also materializes the scope's pinned replay evidence exactly once, BEFORE
+        ``_sample_scope`` and therefore before any write this tick can issue. A
+        capture or validation failure raises here and is contained by the tick's
+        per-wallet isolation, so the scope writes nothing at all — there is
+        deliberately no fallback to per-chunk fresh reads, which would silently
+        reopen the cross-chunk current-prefix seam.
+        """
+        pinned_replay_options = await capture_wallet_pnl_series_read_evidence(
+            repo,
+            wallet,
+            _LIVE_MODE,
+            anchor,
+            _USD,
+        )
         epoch = anchor["epoch_public_id"]
         t0 = anchor["point_time"]
         scope = PortfolioPnlSampleScope(
@@ -588,6 +622,7 @@ class PortfolioPnlSnapshotter:
             last_minute=last_minute,
             durable_baseline=durable_baseline,
             stale_version=stale_version,
+            pinned_replay_options=pinned_replay_options,
         )
 
     def _log_once(self, seen: set[str], wallet: str, detail: str, *, reason: str) -> None:
@@ -745,7 +780,14 @@ class PortfolioPnlSnapshotter:
         chunk: ChunkWindow,
         baseline: Mapping[str, int],
     ) -> PnlWalletSeriesResult:
-        """Run the 5A engine over one chunk with the R3 baseline watermark map."""
+        """Run the 5A engine over one chunk with the R3 baseline watermark map.
+
+        The replay options overlay this chunk's baseline onto the scope's pinned
+        evidence via :func:`dataclasses.replace`, which keeps the SAME nested
+        ``preloaded_evidence`` object for every chunk of the tick: one anchor
+        read and one execution-prefix fold shared across all chunks, closing the
+        cross-chunk current-prefix seam.
+        """
         return await build_wallet_pnl_series(
             repo,
             ctx.wallet_public_id,
@@ -759,7 +801,7 @@ class PortfolioPnlSnapshotter:
                 allow_anchor_creation=False,
                 current_truth_horizon=True,
             ),
-            options=PnlSeriesReplayOptions(baseline_watermarks=dict(baseline)),
+            options=replace(ctx.pinned_replay_options, baseline_watermarks=dict(baseline)),
         )
 
     async def _recompute_forward(

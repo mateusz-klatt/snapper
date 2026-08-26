@@ -81,6 +81,9 @@ from snapper.application.portfolio.pnl_timeline_service import build_fx_rates
 from snapper.application.portfolio.pnl_timeline_service import build_marks
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_timeline
+from snapper.application.portfolio.pnl_timeline_service import (
+    capture_wallet_pnl_series_read_evidence,
+)
 from snapper.application.portfolio.pnl_timeline_service import ensure_wallet_pnl_anchor
 from snapper.application.portfolio.pnl_timeline_service import load_basket_fiat_evidence
 from snapper.data.models import KNOWN_TO_MAX
@@ -7441,3 +7444,233 @@ class TestBuildWalletSeriesEquityOverlay:
         assert result.equity_coverage.sampled is False
         assert result.equity_overlay_at(_T0).equity is None
         assert repo.sample_calls == []
+
+
+class TestCaptureSeriesReadEvidence:
+    """The single-materialization factory closing the cross-chunk prefix seam.
+
+    One tick captures its anchor and execution-prefix evidence exactly once and
+    hands the SAME sealed object to every chunk. These tests pin the factory's
+    fail-closed validation order, its single unrequested bundle read, the reuse
+    guarantee across successive chunk builds, and the drift proof: a re-read at
+    the same resolved present can see a backdated fill the first read did not,
+    while the pinned evidence is immune by construction.
+    """
+
+    async def test_a_mis_scoped_anchor_fails_closed_before_any_read(self) -> None:
+        """Scope validation precedes evidence capture: nothing is read on refusal."""
+        repo = FakeRepo()
+        foreign = _empty_anchor("00000000-0000-7000-8000-000000000b99", "live", "USD")
+        with pytest.raises(PnlAnchorEvidenceError, match="crossed the requested scope"):
+            await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", foreign, "USD")
+        assert repo.execution_bundle_calls == []
+        assert repo.anchor_calls == []
+
+    async def test_a_noncanonical_anchor_fails_closed_before_any_read(self) -> None:
+        """A malformed anchor payload refuses capture with zero repository reads."""
+        repo = FakeRepo()
+        row = _empty_anchor(_W1, "live", "USD")
+        row["opening_basket_json"] = f" {row['opening_basket_json']}"
+        with pytest.raises(PnlAnchorEvidenceError, match="not canonical"):
+            await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", row, "USD")
+        assert repo.execution_bundle_calls == []
+        assert repo.anchor_calls == []
+
+    async def test_capture_reads_exactly_one_unrequested_bundle(self) -> None:
+        """The factory issues one bundle read with NO requested horizons.
+
+        The fake resolves an omitted request cut to its captured present and an
+        omitted activation cut to that present's minute floor, so asserting the
+        recorded resolution against a deliberately sub-minute present proves the
+        factory passed ``None`` for both cuts rather than any explicit instant.
+        """
+        repo = FakeRepo()
+        present = _m(7) + timedelta(seconds=23, microseconds=456789)
+        repo._captured_present = present
+        anchor_row = _empty_anchor(_W1, "live", "USD")
+        options = await capture_wallet_pnl_series_read_evidence(
+            repo, _W1, "live", anchor_row, "USD"
+        )
+        assert repo.execution_bundle_calls == [
+            (_W1, "live", present, present.replace(second=0, microsecond=0))
+        ]
+        assert repo.anchor_calls == []
+        evidence = options.preloaded_evidence
+        assert evidence is not None
+        assert evidence.visible_anchor is anchor_row
+        assert evidence.execution_prefix_bundle is repo.execution_prefix_bundles[0]
+        assert options.baseline_watermarks is None
+
+    async def test_successive_chunk_builds_reuse_one_capture_without_boundary_reads(
+        self,
+    ) -> None:
+        """Two chunk builds over one capture issue zero anchor or prefix reads.
+
+        Overlaying per-chunk baselines with :func:`dataclasses.replace` must keep
+        the nested evidence identity, exactly as the snapshotter's budget-split
+        chunks and recompute do.
+        """
+        repo = FakeRepo()
+        anchor_row = _empty_anchor(_W1, "live", "USD")
+        options = await capture_wallet_pnl_series_read_evidence(
+            repo, _W1, "live", anchor_row, "USD"
+        )
+        policy = PnlSeriesReadPolicy(allow_anchor_creation=False, current_truth_horizon=True)
+        first = replace(options, baseline_watermarks={})
+        second = replace(options, baseline_watermarks={"kraken": 3})
+        assert first.preloaded_evidence is options.preloaded_evidence
+        assert second.preloaded_evidence is options.preloaded_evidence
+        first_result = await build_wallet_pnl_series(
+            repo, _W1, "live", _m(1), _m(2), "1m", _m(5), policy=policy, options=first
+        )
+        second_result = await build_wallet_pnl_series(
+            repo, _W1, "live", _m(3), _m(4), "1m", _m(5), policy=policy, options=second
+        )
+        assert len(repo.execution_bundle_calls) == 1
+        assert repo.anchor_calls == []
+        assert [point.point_time for point in first_result.points] == [_m(1), _m(2)]
+        assert [point.point_time for point in second_result.points] == [_m(3), _m(4)]
+
+    async def test_a_same_present_reread_drifts_while_pinned_evidence_is_identical(
+        self,
+    ) -> None:
+        """A backdated fill landing mid-tick drifts re-reads but not the pin.
+
+        The two unpinned builds resolve the SAME present instant, yet the second
+        one's freshly loaded prefix contains the backdated fill the first did
+        not — sharing a timestamp does not pin the evidence, which is exactly why
+        the incident fix materializes the object instead. The pinned build after
+        the mutation reproduces the pre-mutation result bit-for-bit and issues no
+        further bundle reads.
+        """
+        repo = FakeRepo()
+        anchor_row = _empty_anchor(_W1, "live", "USD")
+        policy = PnlSeriesReadPolicy(allow_anchor_creation=False, current_truth_horizon=True)
+        pinned = await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", anchor_row, "USD")
+        pinned_before = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(pinned, baseline_watermarks={}),
+        )
+        unpinned_before = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=PnlSeriesReplayOptions(baseline_watermarks={}),
+        )
+        repo._executions.append(_exec_row(_I1, 1, 0, "buy", 1.0, 100.0, 0.0, "USD"))
+        unpinned_after = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=PnlSeriesReplayOptions(baseline_watermarks={}),
+        )
+        pinned_after = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(pinned, baseline_watermarks={}),
+        )
+        capture_bundle, first_reread, second_reread = repo.execution_prefix_bundles
+        assert first_reread["request_as_of"] == second_reread["request_as_of"]
+        assert first_reread["request"]["executions"] == []
+        assert [row["scope_sequence"] for row in second_reread["request"]["executions"]] == [1]
+        assert unpinned_after.points != unpinned_before.points
+        assert pinned_after.points == pinned_before.points
+        assert capture_bundle is not None
+        assert len(repo.execution_prefix_bundles) == 3
+
+    async def test_a_sentinel_projection_shift_drifts_rereads_but_not_the_pin(self) -> None:
+        """A sentinel-current projection shift drifts re-reads, never the pin.
+
+        Models the incident's most likely mutation class: the SAME execution
+        evidence (one scope sequence, one watermark, no new fill) projects
+        different content after a sentinel-current Order/Instrument version
+        shift — here the row's entry price flips because the re-read folds new
+        sentinel truth. The fake replaces the row OBJECT, exactly as the real
+        repository materializes fresh projections per read (the companion
+        repository test proves a real Order supersession drifts a current
+        re-read). Unpinned builds before and after the shift disagree; the
+        pinned builds are bit-identical because the sealed evidence holds its
+        own materialized rows.
+        """
+        executions = [_exec_row(_I1, 1, 0, "buy", 1.0, 100.0, 0.0, "USD")]
+        refs = [_ref(_I1, "BTC-USD", "USD")]
+        candles = [_candle(_m(n), 100.0) for n in (-1, 0, 1, 2)]
+        repo = FakeRepo(executions=executions, refs=refs, candles=candles)
+        anchor_row = _empty_anchor(_W1, "live", "USD")
+        policy = PnlSeriesReadPolicy(allow_anchor_creation=False, current_truth_horizon=True)
+        pinned = await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", anchor_row, "USD")
+        pinned_before = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(pinned, baseline_watermarks={}),
+        )
+        unpinned_before = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=PnlSeriesReplayOptions(baseline_watermarks={}),
+        )
+        repo._executions[:] = [_exec_row(_I1, 1, 0, "buy", 1.0, 90.0, 0.0, "USD")]
+        unpinned_after = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=PnlSeriesReplayOptions(baseline_watermarks={}),
+        )
+        pinned_after = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(pinned, baseline_watermarks={}),
+        )
+        capture_bundle, first_reread, second_reread = repo.execution_prefix_bundles
+        assert first_reread["request"]["watermarks"] == second_reread["request"]["watermarks"]
+        assert [row["price"] for row in first_reread["request"]["executions"]] == [100.0]
+        assert [row["price"] for row in second_reread["request"]["executions"]] == [90.0]
+        assert [row["price"] for row in capture_bundle["request"]["executions"]] == [100.0]
+        assert unpinned_after.points != unpinned_before.points
+        assert pinned_after.points == pinned_before.points

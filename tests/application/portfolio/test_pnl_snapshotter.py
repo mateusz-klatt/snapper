@@ -27,8 +27,10 @@ from snapper.application.portfolio.pnl_snapshotter import resolve_spot_venues
 from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReasonEntry
 from snapper.application.portfolio.pnl_timeline import PnlTimelinePoint
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReplayMetadata
+from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReplayOptions
 from snapper.application.portfolio.pnl_timeline_service import PnlTimelineWorkBudgetError
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
+from snapper.application.portfolio.pnl_timeline_service import _SeriesReadEvidence
 from snapper.application.process_manager.executor_topology import MINT_WALLET_PIN_SETTING_KEY
 from snapper.application.process_manager.executor_topology import ExecutorTopology
 from snapper.application.services.settings import SettingsService
@@ -38,6 +40,8 @@ from snapper.data.repository import PortfolioPnlSampleQuery
 from snapper.data.repository import PortfolioPnlSampleScope
 from snapper.data.repository import Repository
 from snapper.data.repository_types import PNL_SAMPLE_CALC_VERSION
+from snapper.data.repository_types import PnlTimelineExecutionPrefix
+from snapper.data.repository_types import PnlTimelineExecutionPrefixBundle
 from snapper.data.repository_types import PortfolioPnlAnchorRow
 from snapper.data.repository_types import PortfolioPnlSampleRow
 from snapper.data.repository_types import ScopeGrantRow
@@ -312,6 +316,7 @@ class _FakeRepo:
         self.wallet_catalogue_requests: list[datetime] = []
         self.order_count_requests: list[tuple[str, ...]] = []
         self.scope_grant_requests: list[str] = []
+        self.anchor_requests: list[datetime | None] = []
 
     async def list_active_wallet_credentials(self, as_of: datetime) -> list[WalletCredentialRow]:
         """Return the canned active credentials."""
@@ -343,8 +348,11 @@ class _FakeRepo:
     async def get_portfolio_pnl_anchor(
         self, wallet: str, mode: str, ccy: str, as_of: datetime | None
     ) -> PortfolioPnlAnchorRow | None:
-        """Return the canned anchor for the scope."""
-        del wallet, mode, ccy, as_of
+        """Return the canned anchor when visible at the requested horizon."""
+        del wallet, mode, ccy
+        self.anchor_requests.append(as_of)
+        if self._anchor is not None and as_of is not None and self._anchor["timestamp"] > as_of:
+            return None
         return self._anchor
 
     async def get_latest_portfolio_pnl_sample(
@@ -630,6 +638,31 @@ def _position_version(
         "valid_from": _T0 - timedelta(days=1),
         "valid_to": datetime(2099, 1, 1, tzinfo=UTC),
     }
+
+
+@pytest.fixture(autouse=True)
+def _stubbed_evidence_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for the evidence-capture factory in every snapshotter test.
+
+    ``_build_scope_context`` materializes the scope's pinned replay evidence
+    through :func:`capture_wallet_pnl_series_read_evidence`, whose real contract
+    (validation order, single unrequested bundle read) is pinned by the service
+    tests. Snapshotter tests only need SOME pinned options bound to the scope,
+    so this stub returns empty ones; tests that pin the capture wiring itself
+    override it with their own recording fake.
+    """
+
+    async def canned(
+        repo: Repository,
+        wallet_public_id: str,
+        mode: str,
+        anchor_row: PortfolioPnlAnchorRow,
+        valuation_ccy: str,
+    ) -> PnlSeriesReplayOptions:
+        del repo, wallet_public_id, mode, anchor_row, valuation_ccy
+        return PnlSeriesReplayOptions()
+
+    monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", canned)
 
 
 def _patched_series(seq: int | None = 7) -> Any:
@@ -2097,3 +2130,169 @@ class TestWithheldMinuteAlarm:
             await snap._tick_once()
         assert repo.recorded
         assert snap._baselines != {}
+
+
+class TestPinnedPrefixEvidence:
+    """One materialized evidence object per scope tick (the seam fix).
+
+    The cross-chunk current-prefix seam behind the 2026-08-26 713-retraction
+    incident existed because every chunk's series build loaded its own execution
+    prefix. These tests pin the snapshotter's side of the fix: one capture per
+    scope bound before any write, the SAME evidence object reused by every
+    series call of the tick (recompute and catch-up alike), a capture failure
+    writing nothing, and the anchor read honouring the tick's own horizon.
+    """
+
+    @pytest.mark.asyncio
+    async def test_one_capture_serves_recompute_and_catchup_chunks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every series call of one tick carries the single captured evidence."""
+        latest = _persisted_sample(_minute(3))
+        persisted = [_persisted_sample(_minute(2)), latest]
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
+        )
+        snap = _snapshotter(repo, _minute(6))
+        sentinel_bundle = PnlTimelineExecutionPrefixBundle(
+            request=PnlTimelineExecutionPrefix(watermarks={}, executions=[], annulments=[]),
+            activation=PnlTimelineExecutionPrefix(watermarks={}, executions=[], annulments=[]),
+            request_as_of=_minute(6),
+            activation_as_of=_minute(6),
+        )
+        evidence = _SeriesReadEvidence(
+            visible_anchor=_anchor(), execution_prefix_bundle=sentinel_bundle
+        )
+        capture_calls: list[tuple[str, str, PortfolioPnlAnchorRow, str]] = []
+
+        async def capture(
+            capture_repo: Repository,
+            wallet_public_id: str,
+            mode: str,
+            anchor_row: PortfolioPnlAnchorRow,
+            valuation_ccy: str,
+        ) -> PnlSeriesReplayOptions:
+            del capture_repo
+            capture_calls.append((wallet_public_id, mode, anchor_row, valuation_ccy))
+            return PnlSeriesReplayOptions(preloaded_evidence=evidence)
+
+        captured_options: list[PnlSeriesReplayOptions] = []
+        state = {"first": True}
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            captured_options.append(cast(PnlSeriesReplayOptions, kwargs["options"]))
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            attach = _meta(seq=9, affected=_minute(2)) if state["first"] else _meta()
+            state["first"] = False
+            return _series(from_time, to_time, metadata=attach)
+
+        monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", capture)
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        await snap._tick_once()
+        assert len(capture_calls) == 1
+        assert capture_calls[0][0] == _WALLET
+        assert capture_calls[0][1] == "live"
+        assert capture_calls[0][2] is repo._anchor
+        assert capture_calls[0][3] == "USD"
+        assert len(captured_options) >= 2
+        assert all(options.preloaded_evidence is evidence for options in captured_options)
+        assert all(options.baseline_watermarks is not None for options in captured_options)
+
+    @pytest.mark.asyncio
+    async def test_a_capture_failure_writes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A refused evidence capture fails the scope closed with zero writes."""
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+
+        async def refuse(
+            capture_repo: Repository,
+            wallet_public_id: str,
+            mode: str,
+            anchor_row: PortfolioPnlAnchorRow,
+            valuation_ccy: str,
+        ) -> PnlSeriesReplayOptions:
+            del capture_repo, wallet_public_id, mode, anchor_row, valuation_ccy
+            raise RuntimeError("evidence capture refused")
+
+        monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", refuse)
+        with _patched_series():
+            await snap._tick_once()
+        assert repo.recorded == []
+        assert repo.superseded == []
+        assert repo.retracted == []
+        assert sum("sample failed" in record.message for record in caplog.records) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_anchor_recorded_after_the_tick_is_invisible(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The anchor read names the tick's horizon, hiding a future anchor."""
+        future = _anchor()
+        future["timestamp"] = _minute(9)
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=future)
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series(), caplog.at_level("INFO"):
+            await snap._tick_once()
+        assert repo.anchor_requests == [_minute(5)]
+        assert repo.recorded == []
+        assert repo.superseded == []
+        assert sum("no active USD anchor" in record.message for record in caplog.records) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_work_budget_split_reuses_the_pinned_evidence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both split children reuse the parent chunk's evidence, no recapture.
+
+        The parent catch-up chunk overflows the work budget; ``_compute_catchup``
+        subdivides it and retries the children. Every one of those series calls
+        must carry the SAME materialized evidence the scope captured once — a
+        recapture on split would reopen the seam mid-tick exactly where the
+        713-retraction band started.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(6))
+        sentinel_bundle = PnlTimelineExecutionPrefixBundle(
+            request=PnlTimelineExecutionPrefix(watermarks={}, executions=[], annulments=[]),
+            activation=PnlTimelineExecutionPrefix(watermarks={}, executions=[], annulments=[]),
+            request_as_of=_minute(6),
+            activation_as_of=_minute(6),
+        )
+        evidence = _SeriesReadEvidence(
+            visible_anchor=_anchor(), execution_prefix_bundle=sentinel_bundle
+        )
+        capture_calls: list[tuple[str, str, PortfolioPnlAnchorRow, str]] = []
+
+        async def capture(
+            capture_repo: Repository,
+            wallet_public_id: str,
+            mode: str,
+            anchor_row: PortfolioPnlAnchorRow,
+            valuation_ccy: str,
+        ) -> PnlSeriesReplayOptions:
+            del capture_repo
+            capture_calls.append((wallet_public_id, mode, anchor_row, valuation_ccy))
+            return PnlSeriesReplayOptions(preloaded_evidence=evidence)
+
+        calls: list[tuple[datetime, datetime, PnlSeriesReplayOptions]] = []
+
+        async def fake(*args: object, **kwargs: object) -> PnlWalletSeriesResult:
+            from_time = cast(datetime, args[3])
+            to_time = cast(datetime, args[4])
+            calls.append((from_time, to_time, cast(PnlSeriesReplayOptions, kwargs["options"])))
+            if len(calls) == 1:
+                raise PnlTimelineWorkBudgetError("single chunk overflows the budget")
+            return _series(from_time, to_time, metadata=_meta(seq=7))
+
+        monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", capture)
+        monkeypatch.setattr(pnl_snapshotter, "build_wallet_pnl_series", fake)
+        await snap._tick_once()
+        assert len(capture_calls) == 1
+        assert len(calls) >= 3
+        parent_from, parent_to, _parent_options = calls[0]
+        assert calls[1][0] == parent_from
+        assert calls[2][1] == parent_to
+        assert all(options.preloaded_evidence is evidence for _from, _to, options in calls)

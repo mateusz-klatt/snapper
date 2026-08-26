@@ -4576,6 +4576,85 @@ async def _finalize_wallet_pnl_series(
     )
 
 
+async def capture_wallet_pnl_series_read_evidence(
+    repo: Repository,
+    wallet_public_id: str,
+    mode: str,
+    anchor_row: PortfolioPnlAnchorRow,
+    valuation_ccy: str = "USD",
+) -> PnlSeriesReplayOptions:
+    """Materialize one scope's anchor and current execution prefix exactly once.
+
+    The snapshotter's cross-chunk current-prefix seam (the mechanism class behind
+    the 2026-08-26 713-retraction incident) exists because every chunk's series
+    build otherwise loads its own execution-prefix bundle: each load captures its
+    own present and its own repeatable-read snapshot, so the sentinel-current
+    prefix can shift BETWEEN chunks of one tick even though the tick names a
+    single ``as_of``. Pinning a shared timestamp cannot close that seam — the
+    current-truth manifest narrowing is deliberately exempt from a requested
+    horizon, and each chunk would still read from its own transaction — so the
+    fix is to materialize the evidence once and hand every chunk the SAME
+    object.
+
+    This factory is that single materialization point. It validates the caller's
+    already-visible anchor row against the scope it claims (fail-closed: a
+    malformed or mis-scoped anchor raises before any evidence is captured),
+    loads the two-cut execution-prefix bundle exactly once with NO requested
+    horizons — ``get_pnl_timeline_execution_prefix_bundle(wallet, mode, None,
+    None)``, the same current-truth intent every chunk previously used — and
+    seals both into replay options whose ``preloaded_evidence`` makes
+    :func:`build_wallet_pnl_series` skip its own anchor and prefix reads. It
+    never creates an anchor and deliberately accepts no prefix ``as_of``: a
+    requested horizon would flip the annulment manifest narrowing to the strict
+    historical contract and could withhold legitimate minutes.
+
+    Scope of the guarantee, stated honestly: reusing the returned options across
+    every chunk of one tick closes the proven execution-prefix/anchor seam and
+    nothing more. Fill-gap probes, execution lineage, accruals, symbol refs,
+    candles, FX, and observation reads still run per chunk against live truth —
+    the result is NOT a full point-in-time snapshot of the wallet's inputs.
+    Callers must capture per scope and tick and never cache the result across
+    ticks.
+
+    Args:
+        repo: Repository providing the single execution-prefix bundle read.
+        wallet_public_id: Wallet scope to capture evidence for.
+        mode: Trading mode scope.
+        anchor_row: The anchor row the caller resolved as visible at its own
+            knowledge horizon; validated here, reused verbatim by every chunk.
+        valuation_ccy: Currency scope the anchor must be pinned to.
+
+    Returns:
+        Replay options carrying the sealed anchor and prefix evidence, with no
+        baseline watermarks (callers overlay those per chunk via
+        :func:`dataclasses.replace`, which preserves evidence identity).
+
+    Raises:
+        ValueError: When the anchor row does not parse as a canonical anchor for
+            the claimed scope.
+        Exception: Whatever the repository raises when the bundle cannot be
+            proven; callers must fail the scope closed instead of falling back
+            to per-chunk fresh reads.
+    """
+    wallet_public_id = normalize_portfolio_pnl_wallet_public_id(wallet_public_id)
+    _parse_scoped_anchor(anchor_row, wallet_public_id, mode, valuation_ccy)
+    execution_prefix_bundle = await _load_execution_prefix_bundle(
+        repo,
+        _ExecutionPrefixRequest(
+            wallet_public_id=wallet_public_id,
+            mode=mode,
+            request_as_of=None,
+            activation_as_of=None,
+        ),
+    )
+    return PnlSeriesReplayOptions(
+        preloaded_evidence=_SeriesReadEvidence(
+            visible_anchor=anchor_row,
+            execution_prefix_bundle=execution_prefix_bundle,
+        )
+    )
+
+
 async def build_wallet_pnl_series(
     repo: Repository,
     wallet_public_id: str,
