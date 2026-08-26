@@ -146,6 +146,10 @@ _FAILURE_MESSAGES: Final[dict[str, str]] = {
         "PortfolioPnlSnapshotter: wallet %s recompute cannot cover %s chunk minute(s) "
         "from %s; aborting fail-closed before any restamp"
     ),
+    "recompute_intent_unavailable": (
+        "PortfolioPnlSnapshotter: wallet %s has no settings service for the durable "
+        "recompute intent; refusing to apply fail-closed"
+    ),
 }
 """Per-failure-class log-once message templates (B4/C2): the first ``%s`` is the
 wallet, the second (conflict classes only) the offending minute(s);
@@ -165,8 +169,10 @@ def _blocking_recompute_holes(
     the tip carries the current calc version, kill the ``stale_version``
     auto-recovery path forever — the 2026-08-26 silent second skip of the
     713-minute band. A chunk is mutable only when its plan values EVERY minute
-    of the inclusive grid exactly once: ANY withheld minute blocks, a duplicated
-    planned minute blocks, and a minute in neither set blocks.
+    of the inclusive grid exactly once: ANY withheld minute blocks, a
+    duplicated planned minute blocks, a planned minute OFF the expected minute
+    grid (a sub-minute or out-of-window point) blocks, and a grid minute in
+    neither set blocks.
 
     Blocking on every withheld minute is the deliberate post-incident doctrine
     (joint reviewer requirement): a transiently untrusted verdict must never
@@ -184,17 +190,20 @@ def _blocking_recompute_holes(
     Returns:
         The blocking minutes in ascending order; empty when the chunk is safe.
     """
+    grid: set[datetime] = set()
+    cursor = chunk.start
+    while cursor <= chunk.end:
+        grid.add(cursor)
+        cursor += _MINUTE
     planned_counts = Counter(planned_minutes)
     withheld_minutes = {minute.point_time for minute in withheld}
     blocking = set(withheld_minutes)
     for planned_minute, count in planned_counts.items():
-        if count > 1:
+        if count > 1 or planned_minute not in grid:
             blocking.add(planned_minute)
-    cursor = chunk.start
-    while cursor <= chunk.end:
-        if cursor not in planned_counts and cursor not in withheld_minutes:
-            blocking.add(cursor)
-        cursor += _MINUTE
+    for grid_minute in grid:
+        if grid_minute not in planned_counts and grid_minute not in withheld_minutes:
+            blocking.add(grid_minute)
     return sorted(blocking)
 
 
@@ -295,6 +304,15 @@ class _ScopeContext:
     durable_baseline: dict[str, int]
     stale_version: bool
     pinned_replay_options: PnlSeriesReplayOptions
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedRecomputeChunk:
+    """One preflighted recompute chunk: its window, series result, and plan."""
+
+    chunk: ChunkWindow
+    result: PnlWalletSeriesResult
+    plan: ChunkPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,11 +687,12 @@ class PortfolioPnlSnapshotter:
         memory) drives late-fill detection, so a restart no longer treats every
         post-anchor execution as a late fill (B2). Any correction — a late fill or
         a healed retryable minute — recomputes FORWARD from the earliest affected
-        minute through the tip (A1). If ANY reconcile conflict occurs (a lost
-        supersede/retract CAS or a restored-minute insert conflict) the scope ABORTS
-        BEFORE catch-up (decision C1): no catch-up rows are written and the durable
-        baseline is left untouched, so the whole flow retries from durable state
-        next tick and the late fill is not silently skipped. Catch-up minutes are
+        minute through the tip (A1). If the recompute pass aborts (a blocking
+        chunk in preflight, a lost supersede CAS, or an insert conflict) the
+        scope ABORTS BEFORE catch-up (decision C1): no catch-up rows are
+        written and the durable baseline is left untouched, so the whole flow
+        retries from durable state next tick and the late fill is not silently
+        skipped. Catch-up minutes are
         inserted last so their causal peak reflects the corrections.
 
         Returns:
@@ -733,7 +752,10 @@ class PortfolioPnlSnapshotter:
         )
         late_start = plan_late_fill_recompute(earliest_affected, ctx.last_minute)
         self_heal_start = await self._self_heal_start(repo, ctx)
-        candidates = [start for start in (late_start, self_heal_start) if start is not None]
+        intent_start = await self._read_recompute_intent(ctx)
+        candidates = [
+            start for start in (late_start, self_heal_start, intent_start) if start is not None
+        ]
         if ctx.stale_version:
             candidates.append(ctx.t0 + _MINUTE)
         return min(candidates) if candidates else None
@@ -833,28 +855,135 @@ class PortfolioPnlSnapshotter:
         tip: datetime,
         baseline: Mapping[str, int],
     ) -> bool:
-        """Recompute ``[start .. tip]`` and reconcile the changed minutes under CAS.
+        """Recompute ``[start .. tip]`` as a preflight-then-apply pass under CAS.
 
-        A changed equity at ``start`` shifts the causal peak of every later minute,
-        so the whole suffix through the tip is recomputed. On the FIRST reconcile
-        conflict the recompute STOPS (leaving the tip's watermark untouched) and
-        returns ``True`` so the scope skips catch-up and retries next tick (C1).
+        A changed equity at ``start`` shifts the causal peak of every later
+        minute, so the whole suffix through the tip is recomputed. The pass has
+        two phases (joint reviewer requirement after the 2026-08-26
+        recurrence): PREFLIGHT computes and guards EVERY chunk in memory before
+        the first write, so a blocking chunk aborts with ZERO mutations and the
+        durable trigger that scheduled this pass — a lone ``incomplete`` row, a
+        stale tip version, a late-fill boundary — is still in place next tick.
+        Writing earlier chunks first would consume that trigger and strand the
+        aborted suffix forever. Only a fully staged pass APPLIES, chunk by
+        chunk ascending; the first conflict stops the apply (C1) with the tip —
+        the pass's final operation — still unwritten.
 
         The persisted side is read at ANY version, always. Reconciling only
         against rows stamped with the current version would leave a row written
-        under a previous one invisible: the merge would then treat its minute as
-        absent, take the INSERT path against a row that is still active, and
-        conflict on every tick with no path forward, while a retraction that
-        minute genuinely needed could never fire. ``stale_version`` cannot stand
-        in for this, because it is derived from the LATEST active row alone and
-        goes false again as soon as newer minutes are written above an older row
-        left in the middle of the window.
+        under a previous one invisible: the merge would then treat its minute
+        as absent, take the INSERT path against a row that is still active, and
+        conflict on every tick with no path forward. ``stale_version`` cannot
+        stand in for this, because it is derived from the LATEST active row
+        alone and goes false again as soon as newer minutes are written above
+        an older row left in the middle of the window.
 
         Returns:
-            Whether any chunk hit a reconcile conflict.
+            Whether the pass aborted (a blocking chunk or an apply conflict).
         """
         rows = await repo.get_active_portfolio_pnl_samples_any_version(ctx.scope, start, tip)
         current = {row["point_time"]: row for row in rows}
+        staged = await self._preflight_recompute(repo, ctx, start, tip, baseline)
+        if staged is None:
+            return True
+        if not await self._write_recompute_intent(ctx, start):
+            return True
+        for stage in staged:
+            if await self._apply_recompute_chunk(repo, ctx, stage, current):
+                self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
+                return True
+        await self._clear_recompute_intent(ctx)
+        self._report_recompute_withheld(ctx.wallet_public_id, completed=True)
+        return False
+
+    def _recompute_intent_key(self, ctx: _ScopeContext) -> str:
+        """Return the scope's durable recompute continuation setting key."""
+        return (
+            "pnl_snapshotter.recompute_intent."
+            f"{ctx.wallet_public_id}.{ctx.query.epoch_public_id}"
+        )
+
+    async def _read_recompute_intent(self, ctx: _ScopeContext) -> datetime | None:
+        """Read the scope's durable recompute continuation start, if one stands.
+
+        The intent row is the crash-safe half of the retry contract
+        (reviewer-required): per-minute supersedes commit in their own
+        transactions, so a crash, lost connection, or CAS abort mid-apply can
+        leave the pass's own durable trigger (a lone ``incomplete`` row, a
+        stale tip) already consumed by committed writes. The intent survives
+        every such abort and re-enters :meth:`_recompute_start` as a candidate
+        until one pass completes fully. A value that no longer parses restarts
+        from ``t0 + 1m`` — the maximal safe window — rather than being
+        silently dropped.
+        """
+        if self._settings_service is None:
+            return None
+        value = await self._settings_service.get_setting_fresh(self._recompute_intent_key(ctx))
+        if value is None or value == "":
+            return None
+        try:
+            return datetime.fromisoformat(str(value))
+        except ValueError:
+            return ctx.t0 + _MINUTE
+
+    async def _write_recompute_intent(self, ctx: _ScopeContext, start: datetime) -> bool:
+        """Durably record the pass's start BEFORE its first write; False refuses.
+
+        Ordering is the contract: the intent must be committed before any
+        apply-phase write, so there is no instant at which a committed
+        supersede exists without a durable pointer back to the pass's start.
+        Without a settings service there is nowhere durable to put it, so the
+        pass refuses fail-closed instead of writing crash-unsafely — the
+        production wiring always provides the service.
+        """
+        if self._settings_service is None:
+            self._log_class(ctx.wallet_public_id, "recompute_intent_unavailable")
+            return False
+        await self._settings_service.update_setting(
+            self._recompute_intent_key(ctx),
+            start.isoformat(),
+        )
+        return True
+
+    async def _clear_recompute_intent(self, ctx: _ScopeContext) -> None:
+        """Clear the durable intent ONLY after the whole pass applied cleanly."""
+        if self._settings_service is None:
+            return
+        await self._settings_service.update_setting(self._recompute_intent_key(ctx), None)
+
+    async def _preflight_recompute(
+        self,
+        repo: Repository,
+        ctx: _ScopeContext,
+        start: datetime,
+        tip: datetime,
+        baseline: Mapping[str, int],
+    ) -> list[_StagedRecomputeChunk] | None:
+        """Compute and guard every recompute chunk before any write may happen.
+
+        Each chunk's series and plan are staged in RAM; the plan must pass
+        :func:`_blocking_recompute_holes` — any withheld minute, any duplicate,
+        any minute off the expected grid, or any grid minute in neither set
+        blocks. On a blocking chunk the alarm logs, the pass returns ``None``
+        with nothing written anywhere, and the chunks AFTER the blocking one
+        are deliberately never computed. The causal peak chains in memory:
+        chunk N takes chunk N-1's carried ``plan.peak`` as its prior peak (the
+        contract :class:`ChunkPlan` exposes it for), because no writes exist
+        yet for a durable read to reflect.
+
+        Documented residual, accepted after review: a transient write failure
+        DURING the later apply phase can still strand a suffix when the pass's
+        trigger row was consumed by an earlier applied chunk AND the tip was
+        already current before the pass; the apply order (inserts before
+        supersedes, tip last) confines that to abnormal mid-apply failures
+        under the single-writer advisory lock, and a durable continuation
+        marker is the follow-up slice if one is ever observed.
+
+        Returns:
+            The staged chunks in ascending order, or ``None`` on a blocking
+            chunk.
+        """
+        self._recompute_withheld = []
         pending: deque[ChunkWindow] = deque(
             plan_catchup_chunks(
                 ChunkWindow(start=start, end=tip),
@@ -862,7 +991,8 @@ class PortfolioPnlSnapshotter:
                 work_budget=PNL_TIMELINE_MAX_WORK_UNITS,
             )
         )
-        self._recompute_withheld = []
+        staged: list[_StagedRecomputeChunk] = []
+        prior_peak = await repo.get_portfolio_pnl_sample_peak(ctx.query, start)
         while pending:
             chunk = pending.popleft()
             try:
@@ -870,69 +1000,64 @@ class PortfolioPnlSnapshotter:
             except PnlTimelineWorkBudgetError:
                 pending.extendleft(reversed(self._split_chunk(chunk)))
                 continue
-            if await self._reconcile_changed(repo, ctx, result, chunk, current):
+            plan = await self._plan_chunk(repo, ctx, result, chunk, prior_peak)
+            self._recompute_withheld.extend(plan.withheld)
+            holes = _blocking_recompute_holes(
+                chunk,
+                [sample.point_time for sample in plan.samples],
+                plan.withheld,
+            )
+            if holes:
+                self._log_class(ctx.wallet_public_id, "recompute_hole", len(holes), holes[0])
                 self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
-                return True
-        self._report_recompute_withheld(ctx.wallet_public_id, completed=True)
-        return False
+                return None
+            staged.append(_StagedRecomputeChunk(chunk=chunk, result=result, plan=plan))
+            prior_peak = plan.peak
+        return staged
 
-    async def _reconcile_changed(
+    async def _apply_recompute_chunk(
         self,
         repo: Repository,
         ctx: _ScopeContext,
-        result: PnlWalletSeriesResult,
-        chunk: ChunkWindow,
+        stage: _StagedRecomputeChunk,
         current: Mapping[datetime, PortfolioPnlSampleRow],
     ) -> bool:
-        """Reconcile one recomputed chunk against its active rows under CAS.
+        """Write one preflighted chunk: restored inserts FIRST, then supersedes.
 
-        Before ANY mutation, the chunk must be fully accounted for:
-        :func:`_blocking_recompute_holes` refuses a plan that withheld any
-        minute or whose samples do not cover the inclusive chunk grid exactly
-        once. Such a chunk aborts as a conflict (C1) with zero writes, so the
-        tip can never be restamped past a hole — the failure mode that
-        silently skipped the 713-minute band a second time on 2026-08-26 —
-        and no transiently untrusted verdict can autonomously retract
-        persisted money rows, which was the band's ORIGINAL damage mechanism.
-        Recompute therefore never retracts at all: a durable basis change
-        halts the scope visibly and retryably instead of deleting history.
-
-        Past the guard the merge is two-way: a planned minute absent from the
-        persisted rows is INSERTED (a formerly-untrusted minute that a late
+        The order is load-bearing (reviewer-proven): superseding before
+        inserting lets a transient insert failure strand a permanent row-less
+        hole — the supersedes, including a tip restamp to the current calc
+        version, are already durable, so ``stale_version`` goes false and no
+        trigger ever revisits the missing minute. Committing every restored
+        insert first, then superseding ascending (the tip is the last write of
+        the whole pass), means any failure leaves the tip at its old version
+        and the recovery trigger alive. A planned minute absent from the
+        persisted rows is INSERTED (a formerly-untrusted minute a late
         execution restored — catch-up can never revisit it, decision P1); a
-        planned minute that changed is superseded; an identical recompute is
-        skipped. The FIRST conflict (lost CAS or batch conflict) aborts and
-        returns ``True`` (C1).
+        changed minute is superseded; an identical recompute is settle-skipped.
+        The FIRST conflict aborts (C1). Recompute never retracts — the guard
+        refused any plan that fails to value a minute.
 
         Returns:
-            Whether a reconcile conflict occurred.
+            Whether a write conflict occurred.
         """
-        watermarks_json = _watermarks_json(result.replay_metadata)
-        prior_peak = await repo.get_portfolio_pnl_sample_peak(ctx.query, chunk.start)
-        plan = await self._plan_chunk(repo, ctx, result, chunk, prior_peak)
-        self._recompute_withheld.extend(plan.withheld)
-        holes = _blocking_recompute_holes(
-            chunk,
-            [sample.point_time for sample in plan.samples],
-            plan.withheld,
-        )
-        if holes:
-            self._log_class(ctx.wallet_public_id, "recompute_hole", len(holes), holes[0])
-            return True
-        planned = {sample.point_time: sample for sample in plan.samples}
-        for point_time, existing in sorted(current.items()):
-            if not chunk.start <= point_time <= chunk.end:
-                continue
-            if await self._reconcile_minute(
-                repo, ctx, existing, planned[point_time], watermarks_json
-            ):
-                return True
+        watermarks_json = _watermarks_json(stage.result.replay_metadata)
+        planned = {sample.point_time: sample for sample in stage.plan.samples}
         inserts = [
             self._to_row(sample, ctx, watermarks_json)
             for point_time, sample in sorted(planned.items())
             if point_time not in current
         ]
-        return bool(inserts) and await self._record_recompute_inserts(repo, ctx, inserts)
+        if inserts and await self._record_recompute_inserts(repo, ctx, inserts):
+            return True
+        for point_time, existing in sorted(current.items()):
+            if not stage.chunk.start <= point_time <= stage.chunk.end:
+                continue
+            if await self._reconcile_minute(
+                repo, ctx, existing, planned[point_time], watermarks_json
+            ):
+                return True
+        return False
 
     async def _reconcile_minute(
         self,

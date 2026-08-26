@@ -7681,3 +7681,61 @@ class TestCaptureSeriesReadEvidence:
         assert [row["price"] for row in capture_bundle["request"]["executions"]] == [100.0]
         assert unpinned_after.points != unpinned_before.points
         assert pinned_after.points == pinned_before.points
+
+    async def test_the_fill_gap_verdict_is_pinned_against_a_mid_tick_flip(self) -> None:
+        """One probe per capture; a mid-tick flip cannot reach pinned chunks.
+
+        The probe reads sentinel-current fill events in its own transaction, so
+        without the pin its verdict could differ between two chunks of one tick
+        (the reviewed TOCTOU). The capture probes exactly once — at the
+        repository-resolved instant of the pinned request cut — and every chunk
+        folds that verdict; a flip landing mid-tick changes nothing until the
+        NEXT capture, which probes afresh and folds the flipped verdict
+        fail-closed.
+        """
+        repo = FakeRepo()
+        anchor_row = _empty_anchor(_W1, "live", "USD")
+        policy = PnlSeriesReadPolicy(allow_anchor_creation=False, current_truth_horizon=True)
+        pinned = await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", anchor_row, "USD")
+        assert len(repo.fill_gap_calls) == 1
+        assert repo.fill_gap_calls[0][2] == repo._captured_present
+        repo._has_fill_gap = True
+        first = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(pinned, baseline_watermarks={}),
+        )
+        second = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(3),
+            _m(4),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(pinned, baseline_watermarks={"kraken": 1}),
+        )
+        assert len(repo.fill_gap_calls) == 1
+        assert all(
+            point.valuation_status == "complete" for point in [*first.points, *second.points]
+        )
+        fresh = await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", anchor_row, "USD")
+        flipped = await build_wallet_pnl_series(
+            repo,
+            _W1,
+            "live",
+            _m(1),
+            _m(2),
+            "1m",
+            _m(5),
+            policy=policy,
+            options=replace(fresh, baseline_watermarks={}),
+        )
+        assert all(point.valuation_status == "incomplete" for point in flipped.points)

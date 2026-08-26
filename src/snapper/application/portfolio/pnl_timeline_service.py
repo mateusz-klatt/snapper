@@ -421,11 +421,37 @@ class _AnchorScope:
 
 
 @dataclass(frozen=True, slots=True)
+class _CapturedFillGap:
+    """One sealed fill-gap verdict, distinguishing captured-None from absent."""
+
+    reason: PnlIncompletenessReasonEntry | None
+
+
+@dataclass(frozen=True, slots=True)
 class _SeriesReadEvidence:
-    """One preloaded anchor read and its exact two-cut prefix bundle."""
+    """One preloaded anchor read and its exact two-cut prefix bundle.
+
+    ``captured_fill_gap`` optionally seals the scope's fill-gap verdict at
+    capture time: the probe reads sentinel-current fill events in its own
+    transaction, so leaving it per chunk lets the verdict flip BETWEEN chunks
+    of one tick even under a pinned prefix (reviewed TOCTOU). A capture that
+    pins it makes every chunk fold one verdict; the next tick captures afresh
+    and fails closed if the evidence has since flipped. ``None`` means the
+    verdict was not captured and each build probes live (the marker endpoint's
+    single-build path, where there is no cross-chunk seam to close).
+    """
 
     visible_anchor: PortfolioPnlAnchorRow | None
     execution_prefix_bundle: PnlTimelineExecutionPrefixBundle
+    captured_fill_gap: _CapturedFillGap | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SeriesEvidenceInputs:
+    """The replay loader's optional preloaded bundle and sealed gap verdict."""
+
+    execution_prefix_bundle: PnlTimelineExecutionPrefixBundle | None
+    captured_fill_gap: _CapturedFillGap | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4026,14 +4052,17 @@ async def _load_series_replay_inputs(
     scope: _AnchorScope,
     to_time: datetime,
     anchor: _ResolvedPnlAnchor,
-    execution_prefix_bundle: PnlTimelineExecutionPrefixBundle | None,
+    evidence: _SeriesEvidenceInputs,
 ) -> _SeriesReplayInputs:
     """Load and bound the post-watermark accounting evidence for one series.
 
     Takes the whole :class:`_AnchorScope` rather than its parts so the read
     horizon and the INTENT it was taken with cannot be separated on the way down
     — the manifest narrowing depends on both, and a caller that could pass one
-    without the other would silently inherit the conservative default.
+    without the other would silently inherit the conservative default. A sealed
+    fill-gap verdict in ``evidence`` replaces the live probe, so every chunk of
+    a pinned tick folds the verdict its capture proved rather than whatever the
+    sentinel-current fill events say at this instant.
     """
     wallet_public_id = scope.wallet_public_id
     mode = scope.mode
@@ -4048,16 +4077,20 @@ async def _load_series_replay_inputs(
                 activation_as_of=scope.requested_horizon,
             ),
         )
-        if execution_prefix_bundle is None
-        else execution_prefix_bundle
+        if evidence.execution_prefix_bundle is None
+        else evidence.execution_prefix_bundle
     )
     loaded_prefix = loaded_bundle["request"]
-    fill_gap_reason = await _scope_has_fill_gap(
-        repo,
-        wallet_public_id,
-        mode,
-        as_of,
-        loaded_prefix,
+    fill_gap_reason = (
+        evidence.captured_fill_gap.reason
+        if evidence.captured_fill_gap is not None
+        else await _scope_has_fill_gap(
+            repo,
+            wallet_public_id,
+            mode,
+            as_of,
+            loaded_prefix,
+        )
     )
     for exchange, anchor_watermark in anchor.watermarks.items():
         if loaded_prefix["watermarks"].get(exchange, 0) < anchor_watermark:
@@ -4608,13 +4641,20 @@ async def capture_wallet_pnl_series_read_evidence(
     requested horizon would flip the annulment manifest narrowing to the strict
     historical contract and could withhold legitimate minutes.
 
+    The fill-gap verdict is sealed here too (one probe, at the instant the
+    repository resolved for the request cut, against the pinned prefix): the
+    probe reads sentinel-current fill events in its own transaction, so leaving
+    it per chunk would let the verdict flip BETWEEN chunks of one tick even
+    under a pinned prefix. Every chunk folds this one verdict; the next tick's
+    fresh capture re-probes and fails the scope closed if the evidence flipped.
+
     Scope of the guarantee, stated honestly: reusing the returned options across
     every chunk of one tick closes the proven execution-prefix/anchor seam and
-    nothing more. Fill-gap probes, execution lineage, accruals, symbol refs,
-    candles, FX, and observation reads still run per chunk against live truth —
-    the result is NOT a full point-in-time snapshot of the wallet's inputs.
-    Callers must capture per scope and tick and never cache the result across
-    ticks.
+    pins the fill-gap verdict, and nothing more. Execution lineage, accruals,
+    symbol refs, candles, FX, and observation reads still run per chunk against
+    live truth — the result is NOT a full point-in-time snapshot of the
+    wallet's inputs. Callers must capture per scope and tick and never cache
+    the result across ticks.
 
     Args:
         repo: Repository providing the single execution-prefix bundle read.
@@ -4647,10 +4687,18 @@ async def capture_wallet_pnl_series_read_evidence(
             activation_as_of=None,
         ),
     )
+    fill_gap_reason = await _scope_has_fill_gap(
+        repo,
+        wallet_public_id,
+        mode,
+        execution_prefix_bundle["request_as_of"],
+        execution_prefix_bundle["request"],
+    )
     return PnlSeriesReplayOptions(
         preloaded_evidence=_SeriesReadEvidence(
             visible_anchor=anchor_row,
             execution_prefix_bundle=execution_prefix_bundle,
+            captured_fill_gap=_CapturedFillGap(reason=fill_gap_reason),
         )
     )
 
@@ -4750,7 +4798,14 @@ async def build_wallet_pnl_series(
         anchor_load.scope,
         to_time,
         anchor,
-        anchor_load.execution_prefix_bundle,
+        _SeriesEvidenceInputs(
+            execution_prefix_bundle=anchor_load.execution_prefix_bundle,
+            captured_fill_gap=(
+                options.preloaded_evidence.captured_fill_gap
+                if options.preloaded_evidence is not None
+                else None
+            ),
+        ),
     )
     loaded_execution_rows = replay.loaded_execution_rows
     replayed_execution_rows = replay.replayed_execution_rows
