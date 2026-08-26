@@ -62,6 +62,8 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import fields
+from dataclasses import is_dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -114,6 +116,7 @@ from snapper.application.process_manager.executor_topology import ExecutorTopolo
 from snapper.application.process_manager.executor_topology import resolve_executor_topology
 from snapper.application.services.settings import SettingsService
 from snapper.core.json_types import JsonValue
+from snapper.data.repository import PnlScopePassLock
 from snapper.data.repository import PortfolioPnlSampleConflictError
 from snapper.data.repository import PortfolioPnlSampleQuery
 from snapper.data.repository import PortfolioPnlSampleScope
@@ -136,6 +139,7 @@ _SCOPE_SKIP_NO_ANCHOR: Final[str] = "no_active_usd_anchor"
 _SCOPE_SKIP_NO_SPOT_VENUES: Final[str] = "no_spot_venues"
 _MINUTE: Final[timedelta] = timedelta(minutes=1)
 _POOL_KEY_ESTIMATE: Final[int] = 1
+_RELEASE_ATTEMPTS: Final[int] = 3
 """Chunk-sizing pool estimate; the work-budget split is the true safety net."""
 
 _FAILURE_MESSAGES: Final[dict[str, str]] = {
@@ -166,6 +170,18 @@ _FAILURE_MESSAGES: Final[dict[str, str]] = {
     "catchup_grid": (
         "PortfolioPnlSnapshotter: wallet %s catch-up series output violates the chunk "
         "grid at %s minute(s) from %s; aborting the scope fail-closed"
+    ),
+    "catchup_hole": (
+        "PortfolioPnlSnapshotter: wallet %s catch-up plan cannot cover %s chunk "
+        "minute(s) from %s; writing nothing fail-closed"
+    ),
+    "evidence_revalidation": (
+        "PortfolioPnlSnapshotter: wallet %s valuation evidence changed between "
+        "capture and the end of the pass; keeping the recompute intent standing"
+    ),
+    "topology_revalidation": (
+        "PortfolioPnlSnapshotter: wallet %s venue topology changed during the pass; "
+        "keeping the recompute intent standing"
     ),
 }
 """Per-failure-class log-once message templates (B4/C2): the first ``%s`` is the
@@ -409,6 +425,82 @@ class _Catchup:
     metadata: PnlSeriesReplayMetadata | None
 
 
+@dataclass(frozen=True, slots=True)
+class _FencedScopeInputs:
+    """Every valuation-affecting mutable input, minted AFTER the fence is held.
+
+    The pass horizon and the venue topology are pass inputs, not configuration
+    (reviewer-rejected counterexample: a contender that froze them before the
+    fence could, after acquiring it behind a sibling's corrected pass, CAS the
+    sibling's fresher SCD2 truth back down to its own stale horizon). Minting
+    them under the fence makes every acquired pass read strictly-latest
+    durable truth, and the seal re-derives them to catch a mid-pass change.
+    """
+
+    pass_as_of: datetime
+    expected_venues: frozenset[str]
+    mint_identity_excluded: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _PassEvidenceRecord:
+    """One planned chunk's window and the digest of the evidence it consumed."""
+
+    chunk: ChunkWindow
+    digest: str
+
+
+def _canonical_evidence(value: object) -> object:
+    """Reduce one evidence object to a deterministic JSON-serializable shape.
+
+    Dataclasses become name-keyed mappings, mappings become key-sorted pair
+    lists (keys stringified via ``repr`` so tuple keys stay distinct), and
+    sequences keep their order. Datetimes serialize to ISO strings; anything
+    else that is not a JSON primitive falls back to ``repr``, so an unexpected
+    type changes the digest rather than crashing the seal.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _canonical_evidence(getattr(value, field.name)) for field in fields(value)
+        }
+    if isinstance(value, Mapping):
+        return sorted((repr(key), _canonical_evidence(item)) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return [_canonical_evidence(item) for item in value]
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return repr(value)
+
+
+def _evidence_digest(
+    observations: dict[datetime, dict[str, VenueAccountObservationAttemptRow]],
+    evidence: ValuationEvidence,
+    position_versions: Sequence[PositionVersion],
+) -> str:
+    """Digest one chunk's full valuation-affecting evidence deterministically.
+
+    Covers the per-minute venue account observations, the fiat and crypto
+    valuation planes (versions included), and the temporal position versions —
+    every input :meth:`PortfolioPnlSnapshotter._plan_chunk` values a minute
+    from. The seal recomputes this digest from FRESH reads and refuses to
+    clear the recompute intent on any difference, closing the window where an
+    external writer restates evidence after the pass captured it
+    (reviewer-required; a later wall-clock alone is not a generation seal).
+    """
+    payload = json.dumps(
+        [
+            _canonical_evidence(observations),
+            _canonical_evidence(evidence),
+            _canonical_evidence(list(position_versions)),
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 class PortfolioPnlSnapshotter:
     """Async Phase-5B equity/drawdown sample writer with disabled-mode support."""
 
@@ -456,6 +548,8 @@ class PortfolioPnlSnapshotter:
         self._recompute_withheld_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
         self._recompute_withheld: list[WithheldMinute] = []
         self._recompute_intent_pass: dict[str, str] = {}
+        self._pass_evidence: list[_PassEvidenceRecord] = []
+        self._release_tasks: set[asyncio.Task[None]] = set()
         self._fx_shadow_pinning_enabled = resolve_enabled(os.environ.get(FX_SHADOW_PINNING_ENV_VAR))
         self._fx_shadow_context: FxShadowPinContext | None = None
 
@@ -540,23 +634,24 @@ class PortfolioPnlSnapshotter:
                 await context.flush_bounded(repo)
 
     async def _tick_valuation(self, repo: Repository, as_of: datetime) -> None:
-        """Run one tick's valuation and durable sample work before shadow flushing."""
+        """Enumerate candidate wallets and sample each under failure isolation.
+
+        The tick-level discovery here serves ONLY enumeration and log hygiene.
+        Every valuation-affecting input — the pass horizon, the credentials,
+        the mint pin, the venue topology — is re-minted per wallet AFTER its
+        fence is acquired (reviewer-rejected counterexample: a tick-frozen
+        ``as_of`` forwarded into the SCD2 reads let a delayed contender
+        recompute a sibling's fresher rows back down to its stale horizon).
+        """
         credentials = await repo.list_active_wallet_credentials(as_of)
         raw_pin = await self._read_mint_wallet_pin()
         topology = await resolve_executor_topology(repo, credentials, raw_pin, self._clock)
         venues_by_wallet = resolve_spot_venues(credentials, topology)
-        mint_excluded_wallets = _mint_excluded_spot_wallets(credentials, topology)
         self._prune_absent_scopes(set(venues_by_wallet))
         failures = 0
         for wallet in sorted(venues_by_wallet):
             try:
-                conflicted = await self._process_wallet(
-                    repo,
-                    wallet,
-                    venues_by_wallet[wallet],
-                    as_of,
-                    wallet in mint_excluded_wallets,
-                )
+                conflicted = await self._process_wallet(repo, wallet)
             except Exception:
                 failures += 1
                 self._log_class(wallet, "sample_failed", is_exception=True)
@@ -641,32 +736,29 @@ class PortfolioPnlSnapshotter:
             if key.split("|", 1)[0] in current_wallets
         }
 
-    async def _process_wallet(
-        self,
-        repo: Repository,
-        wallet: str,
-        expected_venues: frozenset[str],
-        as_of: datetime,
-        mint_identity_excluded: bool,
-    ) -> bool:
+    async def _process_wallet(self, repo: Repository, wallet: str) -> bool:
         """Resolve one wallet's anchored USD scope and sample it, or skip honestly.
 
         Returns whether the scope hit a reconcile or catch-up conflict this tick
         (so the tick counts it toward the aggregate and never resets its streak).
 
-        The settings gate and the whole-pass fence come FIRST — before the
-        anchor read, the progress reads, and the evidence capture. Ordering is
-        the point (reviewer-caught CRITICAL): mutual exclusion of writes alone
-        does not order the evidence — an instance that captured its context
-        BEFORE the fence could acquire it after a sibling's corrected pass and
-        CAS its fresh rows back to the stale capture. Fencing the capture
-        itself makes every acquired pass read strictly-latest durable truth.
-        The fence keys on wallet, mode, and currency WITHOUT the epoch, because
+        The settings gate and the whole-pass fence come FIRST — before EVERY
+        pass input, the pass horizon and venue topology included. Ordering is
+        the point (two reviewer-caught CRITICALs): mutual exclusion of writes
+        alone does not order the evidence — an instance that captured its
+        context before the fence could acquire it after a sibling's corrected
+        pass and CAS its fresh rows back to the stale capture; and a
+        tick-frozen ``as_of`` carried across the fence forwards a stale SCD2
+        horizon into every valuation read the same way. Everything mutable is
+        therefore minted by :meth:`_derive_fenced_inputs` UNDER the fence. The
+        fence keys on wallet, mode, and currency WITHOUT the epoch, because
         the epoch comes from the anchor — which is evidence that must already
-        be read under the fence; a wallet-coarse fence is strictly safer. The
-        tick-level venue topology (credentials, expected venues) is captured
-        before any fence by design: it is configuration, not pass-written
-        evidence, so the capture-race class does not apply to it.
+        be read under the fence; a wallet-coarse fence is strictly safer.
+
+        The release runs through :meth:`_release_pass_lock_terminally`, which
+        drives the terminal cleanup to completion even when this coroutine is
+        cancelled mid-pass (reviewer-required: a ``finally`` that merely
+        awaits release once loses the holder on a second cancellation).
         """
         if self._settings_service is None:
             self._log_class(wallet, "recompute_intent_unavailable")
@@ -676,27 +768,105 @@ class PortfolioPnlSnapshotter:
             self._log_class(wallet, "scope_pass_busy")
             return True
         try:
-            return await self._process_wallet_fenced(
-                repo, wallet, expected_venues, as_of, mint_identity_excluded
-            )
+            inputs = await self._derive_fenced_inputs(repo, wallet)
+            if inputs is None:
+                return False
+            return await self._process_wallet_fenced(repo, wallet, inputs)
         finally:
-            await pass_lock.release()
+            await self._release_pass_lock_terminally(pass_lock)
+
+    async def _derive_fenced_inputs(
+        self, repo: Repository, wallet: str
+    ) -> _FencedScopeInputs | None:
+        """Mint the pass horizon and venue topology UNDER the held fence.
+
+        Args:
+            repo: The repository the fenced reads go through.
+            wallet: The wallet whose scope the held fence covers.
+
+        Returns:
+            The freshly minted inputs, or ``None`` when the wallet is absent
+            from the post-fence topology (the scope vanished between the tick
+            enumeration and the fence; skipping writes nothing and is clean).
+        """
+        pass_as_of = self._clock()
+        credentials = await repo.list_active_wallet_credentials(pass_as_of)
+        raw_pin = await self._read_mint_wallet_pin()
+        topology = await resolve_executor_topology(repo, credentials, raw_pin, self._clock)
+        venues_by_wallet = resolve_spot_venues(credentials, topology)
+        if wallet not in venues_by_wallet:
+            return None
+        return _FencedScopeInputs(
+            pass_as_of=pass_as_of,
+            expected_venues=venues_by_wallet[wallet],
+            mint_identity_excluded=wallet in _mint_excluded_spot_wallets(credentials, topology),
+        )
+
+    async def _release_pass_lock_terminally(self, pass_lock: PnlScopePassLock) -> None:
+        """Drive the fence release to terminal completion despite cancellation.
+
+        The retry ladder runs in its OWN task, shielded from this coroutine's
+        cancellation: a ``CancelledError`` delivered here propagates to the
+        caller while the ladder keeps running in the event loop until the
+        backend cleanup reaches a terminal state (reviewer-required — nested
+        ``finally`` blocks alone only attempt each step once, and a repeated
+        cancellation of the awaiting caller would otherwise strand the held
+        lock with nobody left to retry). The task set keeps a strong
+        reference so the ladder cannot be garbage-collected mid-flight.
+
+        Args:
+            pass_lock: The held fence whose release must reach terminal state.
+        """
+        release_task = asyncio.get_running_loop().create_task(
+            self._run_release_with_retry(pass_lock)
+        )
+        self._release_tasks.add(release_task)
+        release_task.add_done_callback(self._release_tasks.discard)
+        await asyncio.shield(release_task)
+
+    async def _run_release_with_retry(self, pass_lock: PnlScopePassLock) -> None:
+        """Retry the fence release to a terminal outcome, bounded and logged.
+
+        :meth:`PnlScopePassLock.release` keeps its cleanup action across a
+        failed attempt, so each retry re-runs the full terminal cleanup. After
+        the ladder is exhausted the failure is logged at critical severity:
+        the PostgreSQL session or the SQLite sidecar handle then holds the
+        fence until the pooled session dies or the process exits, both of
+        which release it server-side — the scope stays fail-closed busy, never
+        double-written.
+
+        Args:
+            pass_lock: The held fence to release.
+        """
+        for attempt in range(_RELEASE_ATTEMPTS):
+            try:
+                await pass_lock.release()
+                return
+            except Exception:
+                if attempt + 1 == _RELEASE_ATTEMPTS:
+                    logger.critical(
+                        "PortfolioPnlSnapshotter: pass-fence release failed terminally "
+                        "after %s attempts; the fence holds until session death",
+                        _RELEASE_ATTEMPTS,
+                        exc_info=True,
+                    )
 
     async def _process_wallet_fenced(
         self,
         repo: Repository,
         wallet: str,
-        expected_venues: frozenset[str],
-        as_of: datetime,
-        mint_identity_excluded: bool,
+        inputs: _FencedScopeInputs,
     ) -> bool:
         """Read, capture, and sample one wallet's scope UNDER the held fence.
 
-        The anchor is read at the tick's own ``as_of``, not the current-truth
-        sentinel: an anchor recorded after this tick's instant belongs to the
-        next tick, and letting it in here would pair a future anchor with this
-        tick's evidence capture.
+        The anchor is read at the PASS's own fenced horizon: an anchor
+        recorded after this pass's instant belongs to the next pass, and
+        letting it in here would pair a future anchor with this pass's
+        evidence capture.
         """
+        expected_venues = inputs.expected_venues
+        as_of = inputs.pass_as_of
+        mint_identity_excluded = inputs.mint_identity_excluded
         anchor = await repo.get_portfolio_pnl_anchor(wallet, _LIVE_MODE, _USD, as_of)
         if anchor is None:
             self._log_once(
@@ -846,6 +1016,7 @@ class PortfolioPnlSnapshotter:
             Whether this scope hit a reconcile or catch-up conflict this tick.
         """
         scope_key = self._scope_key(ctx)
+        self._pass_evidence = []
         baseline = self._baselines.get(scope_key, ctx.durable_baseline)
         early_start = await self._early_recompute_start(repo, ctx)
         if early_start is not None and not await self._write_recompute_intent(ctx, early_start):
@@ -886,6 +1057,14 @@ class PortfolioPnlSnapshotter:
         fails the suffix closed; the intent clears only here, after a fully
         applied and still-valid pass.
 
+        The seal checks THREE independent generations (reviewer-required; the
+        fill-gap pair alone was rejected as insufficient): the fill-gap
+        verdict, the valuation evidence every planned chunk consumed, and the
+        fenced venue topology. Any flip keeps the maximal intent standing —
+        a candle or FX restatement landing mid-pass has no later execution
+        trigger of its own, so refusing the clear here is the only durable
+        marker that makes the next pass fold the newer truth in.
+
         Returns:
             Whether the pass was refused at the seal (the flip case).
         """
@@ -895,8 +1074,60 @@ class PortfolioPnlSnapshotter:
             self._log_class(ctx.wallet_public_id, "recompute_revalidation")
             await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
             return True
+        if not await self._revalidate_pass_evidence(repo, ctx):
+            self._log_class(ctx.wallet_public_id, "evidence_revalidation")
+            await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
+            return True
+        if not await self._revalidate_fenced_topology(repo, ctx):
+            self._log_class(ctx.wallet_public_id, "topology_revalidation")
+            await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
+            return True
         await self._clear_recompute_intent(ctx)
         return False
+
+    async def _revalidate_pass_evidence(self, repo: Repository, ctx: _ScopeContext) -> bool:
+        """Re-read every planned chunk's evidence FRESH and compare digests.
+
+        The fresh reads run at the CURRENT clock, not the pass horizon: the
+        pass's own reads are as-of-stable, so only a later horizon can see an
+        external writer's mid-pass restatement of candles, FX planes, account
+        observations, or position versions. A pass that planned nothing has an
+        empty ledger and revalidates trivially — it mutated nothing either.
+
+        Args:
+            repo: The repository the fresh reads go through.
+            ctx: The scope binding of the sealed pass.
+
+        Returns:
+            ``True`` when every chunk's fresh digest matches its capture.
+        """
+        if not self._pass_evidence:
+            return True
+        fresh_ctx = replace(ctx, as_of=self._clock())
+        for record in self._pass_evidence:
+            observations, evidence = await self._load_chunk_evidence(repo, fresh_ctx, record.chunk)
+            position_versions = await self._load_position_versions(repo, fresh_ctx, record.chunk)
+            if _evidence_digest(observations, evidence, position_versions) != record.digest:
+                return False
+        return True
+
+    async def _revalidate_fenced_topology(self, repo: Repository, ctx: _ScopeContext) -> bool:
+        """Re-derive the fenced topology and compare the scope's venue set.
+
+        A credentials or mint-pin change mid-pass alters which venues the
+        planner expects, which is valuation-affecting the same way evidence
+        is. Comparing the venue set suffices: the mint-exclusion flag only
+        matters on the empty-venues skip path, which never reaches a seal.
+
+        Args:
+            repo: The repository the fresh derivation reads through.
+            ctx: The scope binding of the sealed pass.
+
+        Returns:
+            ``True`` when the wallet still resolves to the same venue set.
+        """
+        fresh = await self._derive_fenced_inputs(repo, ctx.wallet_public_id)
+        return fresh is not None and fresh.expected_venues == ctx.expected_venues
 
     async def _early_recompute_start(self, repo: Repository, ctx: _ScopeContext) -> datetime | None:
         """Return the earliest PERISHABLE recompute candidate, before catch-up.
@@ -1393,59 +1624,132 @@ class PortfolioPnlSnapshotter:
     async def _insert_catchup(
         self, repo: Repository, ctx: _ScopeContext, scope_key: str, catchup: _Catchup
     ) -> bool:
-        """Plan and insert the held catch-up chunks; advance baseline if conflict-free.
+        """Stage every catch-up chunk, then write all-or-abort; advance if clean.
 
-        STOPS at the FIRST batch conflict — no LATER chunk may be written once any
-        chunk conflicts, so durable progress never crosses a gap (a chunk N
-        conflict must not let chunk N+1 commit its advanced watermark). The scope
-        retries next tick and re-plans from the last contiguous committed chunk.
-        The baseline advances only when every chunk committed cleanly (B1/C1).
+        The pass is PLAN-ALL-FIRST (reviewer-caught durable hole): the raw
+        grid guard alone validates the ENGINE's points, but the PLANNER may
+        still withhold an interior minute it cannot value while returning its
+        neighbours — writing those neighbours persists a later row whose
+        watermarks advance the durable baseline past the hole, and a restart
+        then resumes after it with neither a row nor a durable trigger for the
+        withheld minute. Staging every chunk before the first write and
+        refusing the WHOLE pass on any blocking hole (the same
+        :func:`_blocking_recompute_holes` contract as the recompute path)
+        makes the catch-up writer exact-cover: rows commit only when every
+        planned grid minute is covered.
 
-        Every chunk's withheld minutes are collected whether or not it wrote, so
-        the alarm reports the whole tick's holes rather than the last chunk's.
+        Before the first mutation the durable recompute intent is written as
+        the pass's continuation (reviewer-required): chunk batches commit in
+        their own transactions, so a crash between them leaves a contiguous
+        prefix whose tip has ADVANCED — the intent survives the crash and
+        re-verifies the partially-written span under fresh evidence next
+        pass, instead of trusting the interrupted one. The seal clears it
+        only after the whole pass applied and revalidated.
 
-        A tick that leaves ANY planned minute unwritten also leaves the baseline
-        alone. The baseline is a late-fill DETECTOR, and advancing it past the
-        executions that produced an unwritten minute destroys the only trigger
-        that would ever revisit that minute: catch-up resumes after the latest
-        ACTIVE row, so a retracted interior minute is already behind the resume
-        point, and self-heal can only see minutes that persisted an ``incomplete``
-        row — which a withheld minute never does. The result would be a hole that
-        is silent AND permanent.
-
-        The cost is small, which is not obvious and was got wrong once:
-        ``_recompute_forward`` ends at ``ctx.last_minute``, the last PERSISTED
-        minute, and :func:`plan_late_fill_recompute` refuses an affected minute
-        later than that. So an unadvanced baseline re-runs a span bounded by the
-        persisted tip, never the whole dark tail.
+        STOPS at the FIRST batch conflict — no LATER chunk may be written once
+        any chunk conflicts, so durable progress never crosses a gap. The
+        baseline advances only when every chunk committed cleanly (B1/C1);
+        a blocked or conflicted pass leaves it untouched, because the baseline
+        is a late-fill DETECTOR and advancing it past an unwritten minute's
+        executions destroys the only trigger that would ever revisit it.
 
         Returns:
-            Whether a chunk's batch write reported a conflict.
+            Whether the pass was blocked or a chunk's batch write conflicted.
         """
-        withheld: list[WithheldMinute] = []
+        staged, withheld, blocked = await self._stage_catchup(repo, ctx, catchup)
+        if blocked:
+            self._report_withheld(ctx.wallet_public_id, withheld, committed=False)
+            return True
         committed = False
-        conflicted = False
-        for chunk, result in catchup.chunks:
+        intent_written = False
+        for _chunk, result, plan in staged:
             watermarks_json = _watermarks_json(result.replay_metadata)
-            prior_peak = await repo.get_portfolio_pnl_sample_peak(ctx.query, chunk.start)
-            plan = await self._plan_chunk(repo, ctx, result, chunk, prior_peak)
-            withheld.extend(plan.withheld)
             rows = [self._to_row(sample, ctx, watermarks_json) for sample in plan.samples]
-            if not rows:
-                continue
+            if not intent_written:
+                start = self._catchup_continuation_start(ctx, rows[0]["point_time"])
+                if not await self._write_recompute_intent(ctx, start):
+                    return True
+                intent_written = True
             outcome = await repo.record_portfolio_pnl_samples(rows, ctx.scope)
             if outcome["conflicts"]:
                 self._log_class(ctx.wallet_public_id, "catchup_conflict", outcome["conflicts"])
-                conflicted = True
-                break
+                self._report_withheld(ctx.wallet_public_id, withheld, committed)
+                return True
             committed = True
         self._report_withheld(ctx.wallet_public_id, withheld, committed)
-        if conflicted or withheld:
-            return conflicted
         self._baselines[scope_key] = (
             catchup.metadata.max_scope_sequence_by_exchange if catchup.metadata is not None else {}
         )
         return False
+
+    async def _stage_catchup(
+        self, repo: Repository, ctx: _ScopeContext, catchup: _Catchup
+    ) -> tuple[
+        list[tuple[ChunkWindow, PnlWalletSeriesResult, ChunkPlan]],
+        list[WithheldMinute],
+        bool,
+    ]:
+        """Plan every catch-up chunk in memory before any write may happen.
+
+        The causal peak chains through ``plan.peak`` exactly as the recompute
+        preflight does, because no writes exist yet for a durable peak read to
+        reflect; only the FIRST chunk reads the persisted peak. A blocking
+        chunk stops the staging — later chunks are deliberately never planned,
+        mirroring :meth:`_preflight_recompute`.
+
+        Args:
+            repo: The repository the staging reads go through.
+            ctx: The scope binding of the running pass.
+            catchup: The held engine runs to plan.
+
+        Returns:
+            The staged ``(chunk, result, plan)`` triples in ascending order,
+            every withheld minute seen before the stop, and whether a blocking
+            hole refused the pass.
+        """
+        staged: list[tuple[ChunkWindow, PnlWalletSeriesResult, ChunkPlan]] = []
+        withheld: list[WithheldMinute] = []
+        prior_peak: float | None = None
+        first_chunk = True
+        for chunk, result in catchup.chunks:
+            if first_chunk:
+                prior_peak = await repo.get_portfolio_pnl_sample_peak(ctx.query, chunk.start)
+                first_chunk = False
+            plan = await self._plan_chunk(repo, ctx, result, chunk, prior_peak)
+            withheld.extend(plan.withheld)
+            holes = _blocking_recompute_holes(
+                chunk,
+                [sample.point_time for sample in plan.samples],
+                plan.withheld,
+                [point.point_time for point in result.points],
+            )
+            if holes:
+                self._log_class(ctx.wallet_public_id, "catchup_hole", len(holes), holes[0])
+                return staged, withheld, True
+            staged.append((chunk, result, plan))
+            prior_peak = plan.peak
+        return staged, withheld, False
+
+    def _catchup_continuation_start(self, ctx: _ScopeContext, first_minute: datetime) -> datetime:
+        """Return the durable continuation start persisted before catch-up writes.
+
+        The intent parser accepts only ``[t0 + 1m .. tip]``, and the catch-up
+        minutes lie ABOVE the current tip — so the continuation is clamped to
+        the persisted tip when one exists: after a partial catch-up the tip
+        has advanced past it and the next pass re-verifies exactly the
+        interrupted span. A scope with no persisted tip uses the maximal
+        ``t0 + 1m`` floor, which the parser would fall back to anyway.
+
+        Args:
+            ctx: The scope binding of the running pass.
+            first_minute: The first catch-up minute about to be written.
+
+        Returns:
+            The continuation start to fold into the durable intent.
+        """
+        if ctx.last_minute is None:
+            return ctx.t0 + _MINUTE
+        return min(ctx.last_minute, first_minute)
 
     def _report_withheld(
         self, wallet: str, withheld: Sequence[WithheldMinute], committed: bool
@@ -1539,9 +1843,20 @@ class PortfolioPnlSnapshotter:
         chunk: ChunkWindow,
         prior_peak: float | None,
     ) -> ChunkPlan:
-        """Load a chunk's observation, price and position evidence and plan it."""
+        """Load a chunk's observation, price and position evidence and plan it.
+
+        The loaded evidence is digested into the pass ledger so the seal can
+        re-read it fresh and refuse to clear the intent when an external
+        writer restated any of it mid-pass (reviewer-required).
+        """
         observations, evidence = await self._load_chunk_evidence(repo, ctx, chunk)
         position_versions = await self._load_position_versions(repo, ctx, chunk)
+        self._pass_evidence.append(
+            _PassEvidenceRecord(
+                chunk=chunk,
+                digest=_evidence_digest(observations, evidence, position_versions),
+            )
+        )
         minute_inputs = [
             MinuteInputs(
                 point=point,

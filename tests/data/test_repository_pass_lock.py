@@ -251,3 +251,104 @@ async def test_a_symlink_alias_fences_the_same_physical_database(tmp_path: Path)
     finally:
         await first.engine.dispose()
         await second.engine.dispose()
+
+
+async def test_a_failed_release_keeps_the_action_for_a_retry() -> None:
+    """A raising release retains the cleanup capability; a retry re-runs it.
+
+    Consuming the action BEFORE awaiting it was reviewer-rejected: a
+    cancellation inside the first release would strand the held fence with
+    every later release a silent no-op. The action may only be discarded
+    after the cleanup has actually returned.
+    """
+    calls = {"count": 0}
+
+    async def cleanup() -> None:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise asyncio.CancelledError()
+
+    fence = PnlScopePassLock(cleanup)
+    with pytest.raises(asyncio.CancelledError):
+        await fence.release()
+    assert calls["count"] == 1
+    await fence.release()
+    assert calls["count"] == 2
+    await fence.release()
+    assert calls["count"] == 2
+
+
+async def test_a_failing_invalidate_still_closes_the_postgres_session() -> None:
+    """The nested release cleanup reaches close even when invalidate raises."""
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    failed_unlock = MagicMock()
+    failed_unlock.scalar_one.return_value = False
+    connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock])
+    connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    with pytest.raises(RuntimeError, match="invalidate failed"):
+        await held.release()
+    connection.close.assert_awaited()
+
+
+async def test_a_failing_probe_invalidate_still_closes_the_session() -> None:
+    """The nested probe cleanup reaches close even when invalidate raises."""
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=asyncio.CancelledError())
+    connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    with pytest.raises(RuntimeError, match="invalidate failed"):
+        await repo._try_acquire_postgres_pass_lock("scope-key")
+    connection.close.assert_awaited()
+
+
+async def test_a_failing_close_still_disposes_the_sqlite_engine(tmp_path: Path) -> None:
+    """The nested sidecar cleanup reaches dispose even when close raises."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'nested.db'}")
+    try:
+        autocommit = AsyncMock()
+        autocommit.exec_driver_sql = AsyncMock(return_value=None)
+        connection = AsyncMock()
+        connection.execution_options = AsyncMock(return_value=autocommit)
+        connection.close = AsyncMock(side_effect=RuntimeError("close failed"))
+        lock_engine = MagicMock()
+        lock_engine.connect = AsyncMock(return_value=connection)
+        lock_engine.dispose = AsyncMock()
+        with patch("snapper.data.repository.create_async_engine", return_value=lock_engine):
+            held = await repo._try_acquire_sqlite_pass_lock("scope-key")
+        assert held is not None
+        with pytest.raises(RuntimeError, match="close failed"):
+            await held.release()
+        lock_engine.dispose.assert_awaited()
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_a_failing_probe_close_still_disposes_the_sqlite_engine(tmp_path: Path) -> None:
+    """A refused probe whose close raises still disposes the sidecar engine."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'refuse.db'}")
+    try:
+        autocommit = AsyncMock()
+        autocommit.exec_driver_sql = AsyncMock(side_effect=asyncio.CancelledError())
+        connection = AsyncMock()
+        connection.execution_options = AsyncMock(return_value=autocommit)
+        connection.close = AsyncMock(side_effect=RuntimeError("close failed"))
+        lock_engine = MagicMock()
+        lock_engine.connect = AsyncMock(return_value=connection)
+        lock_engine.dispose = AsyncMock()
+        with (
+            patch("snapper.data.repository.create_async_engine", return_value=lock_engine),
+            pytest.raises(RuntimeError, match="close failed"),
+        ):
+            await repo._try_acquire_sqlite_pass_lock("scope-key")
+        lock_engine.dispose.assert_awaited()
+    finally:
+        await repo.engine.dispose()

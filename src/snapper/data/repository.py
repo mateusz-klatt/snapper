@@ -9247,9 +9247,13 @@ class PnlScopePassLock:
     database is process-private by construction, so its fence is trivially
     exclusive and carries no release action.
 
-    ``release`` is idempotent and must run in the holder's ``finally``: the
-    first call runs the stored action (unlock plus connection close), later
-    calls do nothing.
+    ``release`` must run in the holder's ``finally``. It is idempotent after
+    SUCCESS: the action is discarded only once it has returned, so a release
+    that raises or is cancelled keeps the action and a retry runs the terminal
+    cleanup again instead of silently no-opping. Consuming the action BEFORE
+    the await was reviewer-rejected: a cancellation landing inside the first
+    release would strand the advisory lock or the sidecar ``EXCLUSIVE``
+    transaction with the sole cleanup capability already spent.
     """
 
     def __init__(self, release_action: Callable[[], Awaitable[None]] | None) -> None:
@@ -9257,11 +9261,12 @@ class PnlScopePassLock:
         self._release_action = release_action
 
     async def release(self) -> None:
-        """Run the release action exactly once; later calls are no-ops."""
+        """Run the release action to completion once; retries survive failure."""
         release_action = self._release_action
+        if release_action is None:
+            return
+        await release_action()
         self._release_action = None
-        if release_action is not None:
-            await release_action()
 
 
 class SQLAlchemyRepository(Repository):
@@ -10004,13 +10009,22 @@ class SQLAlchemyRepository(Repository):
             refused = not acquired
         finally:
             if not acquired:
-                if not refused:
-                    await connection.invalidate()
-                await connection.close()
+                try:
+                    if not refused:
+                        await connection.invalidate()
+                finally:
+                    await connection.close()
         if refused:
             return None
 
         async def _release() -> None:
+            """Unlock, then invalidate-if-uncertain, then ALWAYS close.
+
+            The cleanup steps nest in ``finally`` blocks (reviewer-required):
+            a cancellation or driver error inside ``invalidate`` must still
+            reach ``close``, or the pooled connection — and with it the
+            session advisory lock — outlives the holder.
+            """
             unlocked = False
             try:
                 unlocked = bool(
@@ -10025,9 +10039,11 @@ class SQLAlchemyRepository(Repository):
                     ).scalar_one()
                 )
             finally:
-                if not unlocked:
-                    await connection.invalidate()
-                await connection.close()
+                try:
+                    if not unlocked:
+                        await connection.invalidate()
+                finally:
+                    await connection.close()
 
         return PnlScopePassLock(_release)
 
@@ -10070,17 +10086,28 @@ class SQLAlchemyRepository(Repository):
                 refused = True
         finally:
             if not locked:
-                await connection.close()
-                await lock_engine.dispose()
+                try:
+                    await connection.close()
+                finally:
+                    await lock_engine.dispose()
         if refused:
             return None
 
         async def _release() -> None:
+            """Roll back, then close, then ALWAYS dispose the sidecar engine.
+
+            Nested ``finally`` blocks (reviewer-required): a failure or
+            cancellation inside ``close`` must still reach ``dispose``, or the
+            sidecar engine keeps the file handle — and SQLite the ``EXCLUSIVE``
+            OS lock — alive past the holder.
+            """
             try:
                 await autocommit.exec_driver_sql("ROLLBACK")
             finally:
-                await connection.close()
-                await lock_engine.dispose()
+                try:
+                    await connection.close()
+                finally:
+                    await lock_engine.dispose()
 
         return PnlScopePassLock(_release)
 
