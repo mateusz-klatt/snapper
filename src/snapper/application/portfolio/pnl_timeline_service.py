@@ -4703,6 +4703,74 @@ async def capture_wallet_pnl_series_read_evidence(
     )
 
 
+def captured_fill_gap_reason(
+    options: PnlSeriesReplayOptions,
+) -> PnlIncompletenessReasonEntry | None:
+    """Return the sealed fill-gap verdict carried by preloaded evidence, if any.
+
+    Exposed so the writer can treat a CAPTURED gap as its own recompute
+    trigger (reviewer-required): a fresh capture that seals a gap must force
+    the full-window recompute even when no late fill, self-heal row, stale
+    version, or standing intent survives — otherwise rows written under an
+    earlier clean verdict would rest undisputed while the live evidence says
+    otherwise. Options with nothing sealed report no verdict.
+
+    Args:
+        options: Replay options possibly carrying sealed capture evidence.
+
+    Returns:
+        The sealed verdict's reason entry, or ``None`` when the verdict was
+        clean or nothing was sealed.
+    """
+    evidence = options.preloaded_evidence
+    if evidence is None or evidence.captured_fill_gap is None:
+        return None
+    return evidence.captured_fill_gap.reason
+
+
+async def revalidate_wallet_pnl_series_read_evidence(
+    repo: Repository,
+    wallet_public_id: str,
+    mode: str,
+    options: PnlSeriesReplayOptions,
+) -> bool:
+    """Return whether the sealed fill-gap verdict still matches live fills.
+
+    The capture pins ONE verdict for the whole tick, which closes the
+    between-chunks flip — but a flip between the capture and the caller's
+    LAST write is still invisible to the pinned builds, and a writer that
+    trusted a clean verdict may then have persisted rows the fresh evidence
+    disputes with no durable trigger left to revisit them (reviewer-caught).
+    Calling this AFTER the writes and gating the cleanup on it turns the pin
+    into a durable revalidation loop: on a flip the caller keeps its
+    continuation marker standing, so the next pass re-captures, folds the
+    flipped verdict, and fails closed over the same suffix. The fresh probe
+    runs at CURRENT truth against the SAME pinned prefix, so the only thing
+    compared is the fill evidence itself. Options with nothing sealed
+    revalidate trivially true.
+
+    Args:
+        repo: Repository providing the live fill-gap probe.
+        wallet_public_id: Wallet scope the evidence was captured for.
+        mode: Trading mode scope.
+        options: Replay options carrying the sealed capture evidence.
+
+    Returns:
+        Whether the sealed verdict equals a fresh probe of the live fills.
+    """
+    evidence = options.preloaded_evidence
+    if evidence is None or evidence.captured_fill_gap is None:
+        return True
+    fresh = await _scope_has_fill_gap(
+        repo,
+        wallet_public_id,
+        mode,
+        None,
+        evidence.execution_prefix_bundle["request"],
+    )
+    return fresh == evidence.captured_fill_gap.reason
+
+
 async def build_wallet_pnl_series(
     repo: Repository,
     wallet_public_id: str,

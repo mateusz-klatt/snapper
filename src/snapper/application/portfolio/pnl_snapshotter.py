@@ -52,6 +52,7 @@ explicit operator flip). Read directly from ``os.environ.get(...)``.
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -102,7 +103,11 @@ from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_
 from snapper.application.portfolio.pnl_timeline_service import (
     capture_wallet_pnl_series_read_evidence,
 )
+from snapper.application.portfolio.pnl_timeline_service import captured_fill_gap_reason
 from snapper.application.portfolio.pnl_timeline_service import load_basket_fiat_evidence
+from snapper.application.portfolio.pnl_timeline_service import (
+    revalidate_wallet_pnl_series_read_evidence,
+)
 from snapper.application.process_manager.executor_topology import MINT_WALLET_PIN_SETTING_KEY
 from snapper.application.process_manager.executor_topology import ExecutorCredentialDisposition
 from snapper.application.process_manager.executor_topology import ExecutorTopology
@@ -150,6 +155,14 @@ _FAILURE_MESSAGES: Final[dict[str, str]] = {
         "PortfolioPnlSnapshotter: wallet %s has no settings service for the durable "
         "recompute intent; refusing to apply fail-closed"
     ),
+    "recompute_revalidation": (
+        "PortfolioPnlSnapshotter: wallet %s fill-gap verdict flipped between capture "
+        "and apply; keeping the recompute intent standing"
+    ),
+    "scope_pass_busy": (
+        "PortfolioPnlSnapshotter: wallet %s whole-pass fence is held elsewhere; "
+        "skipping the scope fail-closed"
+    ),
 }
 """Per-failure-class log-once message templates (B4/C2): the first ``%s`` is the
 wallet, the second (conflict classes only) the offending minute(s);
@@ -160,6 +173,7 @@ def _blocking_recompute_holes(
     chunk: ChunkWindow,
     planned_minutes: Sequence[datetime],
     withheld: Sequence[WithheldMinute],
+    raw_minutes: Sequence[datetime],
 ) -> list[datetime]:
     """Return the minutes that forbid mutating one recomputed chunk (fail-closed).
 
@@ -182,10 +196,20 @@ def _blocking_recompute_holes(
     express, now halts the scope with an alarm naming the causes instead of
     mutating history, and the halt is retryable every tick.
 
+    ``raw_minutes`` are the series result's OWN point times, checked before
+    the planner's range filter can silently discard an out-of-window point
+    (reviewer-caught): an engine emitting a point outside the window is
+    anomalous output, and dropping it on the floor would let the rest of the
+    chunk write as if nothing were wrong. The raw sequence must also be
+    STRICTLY ascending — the planner chains the causal peak in input order,
+    so a reordered or duplicated raw point corrupts every later minute's
+    drawdown even when the set of minutes is right.
+
     Args:
         chunk: The inclusive recompute chunk window.
         planned_minutes: Every planned sample's minute, duplicates preserved.
         withheld: Every minute the chunk's plan withheld.
+        raw_minutes: Every point time the series result itself carries.
 
     Returns:
         The blocking minutes in ascending order; empty when the chunk is safe.
@@ -198,6 +222,13 @@ def _blocking_recompute_holes(
     planned_counts = Counter(planned_minutes)
     withheld_minutes = {minute.point_time for minute in withheld}
     blocking = set(withheld_minutes)
+    previous_raw: datetime | None = None
+    for raw_minute in raw_minutes:
+        if raw_minute not in grid:
+            blocking.add(raw_minute)
+        if previous_raw is not None and raw_minute <= previous_raw:
+            blocking.add(raw_minute)
+        previous_raw = raw_minute
     for planned_minute, count in planned_counts.items():
         if count > 1 or planned_minute not in grid:
             blocking.add(planned_minute)
@@ -369,6 +400,7 @@ class PortfolioPnlSnapshotter:
         self._withheld_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
         self._recompute_withheld_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
         self._recompute_withheld: list[WithheldMinute] = []
+        self._recompute_intent_pass: dict[str, str] = {}
         self._fx_shadow_pinning_enabled = resolve_enabled(os.environ.get(FX_SHADOW_PINNING_ENV_VAR))
         self._fx_shadow_context: FxShadowPinContext | None = None
 
@@ -695,6 +727,37 @@ class PortfolioPnlSnapshotter:
         skipped. Catch-up minutes are
         inserted last so their causal peak reflects the corrections.
 
+        Without a settings service the WHOLE scope blocks — catch-up included —
+        because a restart may carry a stranded suffix whose only remaining
+        trigger is the durable intent this service would hold; letting
+        catch-up advance past it would bury the suffix behind newer minutes
+        (reviewer-required).
+
+        Returns:
+            Whether this scope hit a reconcile or catch-up conflict this tick.
+        """
+        if self._settings_service is None:
+            self._log_class(ctx.wallet_public_id, "recompute_intent_unavailable")
+            return True
+        pass_lock = await repo.try_acquire_pnl_scope_pass_lock(ctx.scope)
+        if pass_lock is None:
+            self._log_class(ctx.wallet_public_id, "scope_pass_busy")
+            return True
+        try:
+            return await self._sample_scope_locked(repo, ctx)
+        finally:
+            await pass_lock.release()
+
+    async def _sample_scope_locked(self, repo: Repository, ctx: _ScopeContext) -> bool:
+        """Run one scope's pass under the held whole-pass exclusivity fence.
+
+        The fence (a session advisory lock on PostgreSQL, a held sidecar
+        ``EXCLUSIVE`` transaction on file-backed SQLite) makes single-writer a
+        PROOF instead of a deployment convention: two instance-0 processes can
+        never interleave one logical pass, which is what lets the durable
+        intent's last-writer-wins settings row stay safe (reviewer-required).
+        The caller releases the fence in ``finally`` on every path.
+
         Returns:
             Whether this scope hit a reconcile or catch-up conflict this tick.
         """
@@ -757,6 +820,8 @@ class PortfolioPnlSnapshotter:
             start for start in (late_start, self_heal_start, intent_start) if start is not None
         ]
         if ctx.stale_version:
+            candidates.append(ctx.t0 + _MINUTE)
+        if captured_fill_gap_reason(ctx.pinned_replay_options) is not None:
             candidates.append(ctx.t0 + _MINUTE)
         return min(candidates) if candidates else None
 
@@ -881,27 +946,42 @@ class PortfolioPnlSnapshotter:
         Returns:
             Whether the pass aborted (a blocking chunk or an apply conflict).
         """
+        if not await self._write_recompute_intent(ctx, start):
+            return True
         rows = await repo.get_active_portfolio_pnl_samples_any_version(ctx.scope, start, tip)
         current = {row["point_time"]: row for row in rows}
         staged = await self._preflight_recompute(repo, ctx, start, tip, baseline)
         if staged is None:
             return True
-        if not await self._write_recompute_intent(ctx, start):
-            return True
         for stage in staged:
             if await self._apply_recompute_chunk(repo, ctx, stage, current):
                 self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
                 return True
+        if not await revalidate_wallet_pnl_series_read_evidence(
+            repo, ctx.wallet_public_id, _LIVE_MODE, ctx.pinned_replay_options
+        ):
+            self._log_class(ctx.wallet_public_id, "recompute_revalidation")
+            self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
+            return True
         await self._clear_recompute_intent(ctx)
         self._report_recompute_withheld(ctx.wallet_public_id, completed=True)
         return False
 
     def _recompute_intent_key(self, ctx: _ScopeContext) -> str:
-        """Return the scope's durable recompute continuation setting key."""
-        return (
-            "pnl_snapshotter.recompute_intent."
-            f"{ctx.wallet_public_id}.{ctx.query.epoch_public_id}"
-        )
+        """Return the scope's durable recompute continuation setting key.
+
+        The scope identity (wallet and epoch, two UUIDs) is folded into a
+        SHA-256 digest because ``Setting.key`` is ``String(64)`` and the
+        verbatim pair does not fit — PostgreSQL would reject the intent write
+        BEFORE the apply phase and permanently fail every recompute closed
+        (reviewer-caught; SQLite silently truncates nothing and masked it).
+        The digest is deterministic per scope, which is all the contract
+        needs: the same scope always reads the intent it wrote.
+        """
+        scope_digest = hashlib.sha256(
+            f"{ctx.wallet_public_id}|{ctx.query.epoch_public_id}".encode()
+        ).hexdigest()[:32]
+        return f"pnl.recompute_intent.{scope_digest}"
 
     async def _read_recompute_intent(self, ctx: _ScopeContext) -> datetime | None:
         """Read the scope's durable recompute continuation start, if one stands.
@@ -912,44 +992,90 @@ class PortfolioPnlSnapshotter:
         leave the pass's own durable trigger (a lone ``incomplete`` row, a
         stale tip) already consumed by committed writes. The intent survives
         every such abort and re-enters :meth:`_recompute_start` as a candidate
-        until one pass completes fully. A value that no longer parses restarts
-        from ``t0 + 1m`` — the maximal safe window — rather than being
-        silently dropped.
+        until one pass completes fully.
+
+        The parser fails closed toward the MAXIMAL window: a value that does
+        not parse, is naive or non-UTC, is not minute-aligned, or lies outside
+        ``[t0 + 1m .. ctx.as_of]`` restarts from ``t0 + 1m`` rather than being
+        trusted or silently dropped — a parseable-but-wrong start could skip
+        the very suffix the intent exists to protect (reviewer-required).
         """
         if self._settings_service is None:
             return None
         value = await self._settings_service.get_setting_fresh(self._recompute_intent_key(ctx))
         if value is None or value == "":
             return None
+        floor = ctx.t0 + _MINUTE
+        ceiling = ctx.last_minute if ctx.last_minute is not None else ctx.as_of
+        start_raw = value.get("start") if isinstance(value, dict) else value
         try:
-            return datetime.fromisoformat(str(value))
+            parsed = datetime.fromisoformat(str(start_raw))
         except ValueError:
-            return ctx.t0 + _MINUTE
+            return floor
+        if (
+            parsed.tzinfo is None
+            or parsed.utcoffset() != timedelta(0)
+            or parsed != parsed.replace(second=0, microsecond=0)
+            or parsed < floor
+            or parsed > ceiling
+        ):
+            return floor
+        return parsed
 
     async def _write_recompute_intent(self, ctx: _ScopeContext, start: datetime) -> bool:
-        """Durably record the pass's start BEFORE its first write; False refuses.
+        """Durably record the pass's start BEFORE preflight; ``False`` refuses.
 
-        Ordering is the contract: the intent must be committed before any
-        apply-phase write, so there is no instant at which a committed
-        supersede exists without a durable pointer back to the pass's start.
-        Without a settings service there is nowhere durable to put it, so the
-        pass refuses fail-closed instead of writing crash-unsafely — the
-        production wiring always provides the service.
+        Ordering is the contract, twice over (both reviewer-caught): the
+        intent must be committed before the apply phase, so no committed
+        supersede can exist without a durable pointer back to the pass's
+        start — and it must ALSO precede preflight, because a preflight abort
+        writes nothing while the trigger that scheduled the pass can be
+        perishable (a self-heal row exactly on the lookback cutoff ages out
+        one tick later; a crash or cancellation mid-preflight behaves the
+        same). Without a settings service there is nowhere durable to put it,
+        so the pass refuses fail-closed instead of running crash-unsafely —
+        the production wiring always provides the service.
         """
         if self._settings_service is None:
             self._log_class(ctx.wallet_public_id, "recompute_intent_unavailable")
             return False
+        key = self._recompute_intent_key(ctx)
+        standing = await self._read_recompute_intent(ctx)
+        earliest = start if standing is None else min(standing, start)
+        generation = str(uuid7())
         await self._settings_service.update_setting(
-            self._recompute_intent_key(ctx),
-            start.isoformat(),
+            key,
+            {"start": earliest.isoformat(), "pass": generation},
         )
+        self._recompute_intent_pass[key] = generation
         return True
 
     async def _clear_recompute_intent(self, ctx: _ScopeContext) -> None:
-        """Clear the durable intent ONLY after the whole pass applied cleanly."""
+        """Clear the durable intent ONLY after the whole pass applied cleanly.
+
+        The cleared representation is the EMPTY STRING, never ``None``: the
+        real settings service stringifies ``None`` into the literal ``"None"``,
+        which a later read would treat as a corrupt timestamp and fall back to
+        a full-epoch recompute on every tick forever (reviewer-caught). The
+        empty string round-trips through the service's serializer unchanged
+        and is exactly what :meth:`_read_recompute_intent` treats as absent.
+
+        The clear is GENERATION-GUARDED: the settings row is last-writer-wins,
+        so a pass may only clear the intent it stamped itself — if the stored
+        pass id is not this instance's own, another writer holds the marker
+        and it is left standing (reviewer-required earliest-write plus guarded
+        clear; the instance-0 lifespan gate makes dual writers a deployment
+        anomaly, and the remaining read-verify-write window is disclosed in
+        the review record as the residual a settings-level CAS would close).
+        """
         if self._settings_service is None:
             return
-        await self._settings_service.update_setting(self._recompute_intent_key(ctx), None)
+        key = self._recompute_intent_key(ctx)
+        stored = await self._settings_service.get_setting_fresh(key)
+        stored_pass = stored.get("pass") if isinstance(stored, dict) else None
+        if stored_pass != self._recompute_intent_pass.get(key):
+            return
+        await self._settings_service.update_setting(key, "")
 
     async def _preflight_recompute(
         self,
@@ -971,13 +1097,11 @@ class PortfolioPnlSnapshotter:
         contract :class:`ChunkPlan` exposes it for), because no writes exist
         yet for a durable read to reflect.
 
-        Documented residual, accepted after review: a transient write failure
-        DURING the later apply phase can still strand a suffix when the pass's
-        trigger row was consumed by an earlier applied chunk AND the tip was
-        already current before the pass; the apply order (inserts before
-        supersedes, tip last) confines that to abnormal mid-apply failures
-        under the single-writer advisory lock, and a durable continuation
-        marker is the follow-up slice if one is ever observed.
+        The durable intent was already committed before this preflight runs,
+        so an abort here — a blocking chunk, an exception, a cancellation —
+        leaves the pass restartable even when its original trigger is
+        perishable. The remaining residual is the window of the settings
+        write's own transaction, disclosed in the review record.
 
         Returns:
             The staged chunks in ascending order, or ``None`` on a blocking
@@ -1006,6 +1130,7 @@ class PortfolioPnlSnapshotter:
                 chunk,
                 [sample.point_time for sample in plan.samples],
                 plan.withheld,
+                [point.point_time for point in result.points],
             )
             if holes:
                 self._log_class(ctx.wallet_public_id, "recompute_hole", len(holes), holes[0])

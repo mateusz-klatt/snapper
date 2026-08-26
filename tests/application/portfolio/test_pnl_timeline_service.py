@@ -84,8 +84,12 @@ from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_
 from snapper.application.portfolio.pnl_timeline_service import (
     capture_wallet_pnl_series_read_evidence,
 )
+from snapper.application.portfolio.pnl_timeline_service import captured_fill_gap_reason
 from snapper.application.portfolio.pnl_timeline_service import ensure_wallet_pnl_anchor
 from snapper.application.portfolio.pnl_timeline_service import load_basket_fiat_evidence
+from snapper.application.portfolio.pnl_timeline_service import (
+    revalidate_wallet_pnl_series_read_evidence,
+)
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
@@ -7739,3 +7743,30 @@ class TestCaptureSeriesReadEvidence:
             options=replace(fresh, baseline_watermarks={}),
         )
         assert all(point.valuation_status == "incomplete" for point in flipped.points)
+
+    async def test_revalidation_detects_a_post_capture_flip(self) -> None:
+        """The sealed verdict revalidates true until live fills flip it.
+
+        Covers the writer's end-of-pass gate: options with nothing sealed
+        revalidate trivially, a sealed clean verdict holds while the evidence
+        holds, flips to false the instant the live probe disagrees, and a
+        FRESH capture that seals the flipped verdict revalidates true again.
+        """
+        repo = FakeRepo()
+        anchor_row = _empty_anchor(_W1, "live", "USD")
+        assert (
+            await revalidate_wallet_pnl_series_read_evidence(
+                repo, _W1, "live", PnlSeriesReplayOptions()
+            )
+            is True
+        )
+        pinned = await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", anchor_row, "USD")
+        assert captured_fill_gap_reason(pinned) is None
+        assert await revalidate_wallet_pnl_series_read_evidence(repo, _W1, "live", pinned) is True
+        repo._has_fill_gap = True
+        assert await revalidate_wallet_pnl_series_read_evidence(repo, _W1, "live", pinned) is False
+        flipped = await capture_wallet_pnl_series_read_evidence(
+            repo, _W1, "live", anchor_row, "USD"
+        )
+        assert captured_fill_gap_reason(flipped) is not None
+        assert await revalidate_wallet_pnl_series_read_evidence(repo, _W1, "live", flipped) is True

@@ -63,6 +63,7 @@ Example:
 """
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -3311,6 +3312,20 @@ class Repository(ABC):
     @abstractmethod
     def dialect_name(self) -> str:
         """Return the database dialect name (sqlite, postgresql)."""
+        ...
+
+    @abstractmethod
+    async def try_acquire_pnl_scope_pass_lock(
+        self,
+        scope: PortfolioPnlSampleScope,
+    ) -> PnlScopePassLock | None:
+        """Try to take the whole-pass exclusivity fence for one sample scope.
+
+        Returns the held fence, or ``None`` when another process holds it —
+        the caller must then skip the scope fail-closed. The fence must remain
+        held from acquisition until ``release`` and the caller must release in
+        ``finally``.
+        """
         ...
 
     @abstractmethod
@@ -9214,6 +9229,36 @@ def _register_sqlite_fk_pragma(engine: Any) -> None:
             _live_aiosqlite_connections.pop(id(driver_connection), None)
 
 
+class PnlScopePassLock:
+    """One held whole-pass exclusivity fence for a snapshotter sample scope.
+
+    The snapshotter's recompute pass spans many per-minute transactions, so
+    transaction-scoped locks cannot prove that two processes never interleave
+    one LOGICAL pass (reviewer-required). The fence is therefore held OUTSIDE
+    any data transaction: on PostgreSQL a session-level advisory lock on a
+    dedicated connection, on file-backed SQLite an ``EXCLUSIVE`` transaction
+    held open on a per-scope sidecar database — which SQLite enforces with a
+    real OS-level file lock visible across processes. An in-memory SQLite
+    database is process-private by construction, so its fence is trivially
+    exclusive and carries no release action.
+
+    ``release`` is idempotent and must run in the holder's ``finally``: the
+    first call runs the stored action (unlock plus connection close), later
+    calls do nothing.
+    """
+
+    def __init__(self, release_action: Callable[[], Awaitable[None]] | None) -> None:
+        """Store the release action; ``None`` marks the trivial in-memory fence."""
+        self._release_action = release_action
+
+    async def release(self) -> None:
+        """Run the release action exactly once; later calls are no-ops."""
+        release_action = self._release_action
+        self._release_action = None
+        if release_action is not None:
+            await release_action()
+
+
 class SQLAlchemyRepository(Repository):
     """Async SQLAlchemy repository for SQLite and PostgreSQL.
 
@@ -9894,6 +9939,98 @@ class SQLAlchemyRepository(Repository):
     def dialect_name(self) -> str:
         """Return the database dialect name."""
         return self.engine.url.get_dialect().name
+
+    async def try_acquire_pnl_scope_pass_lock(
+        self,
+        scope: PortfolioPnlSampleScope,
+    ) -> PnlScopePassLock | None:
+        """Try to take the whole-pass exclusivity fence for one sample scope.
+
+        See :class:`PnlScopePassLock` for the mechanism per backend. The scope
+        identity covers wallet, mode, valuation currency, and epoch, so two
+        writers can never interleave one logical pass over the same scope
+        while distinct scopes stay independent.
+        """
+        scope_key = "|".join(
+            (scope.wallet_public_id, scope.mode, scope.valuation_ccy, scope.epoch_public_id)
+        )
+        if self.dialect_name == "postgresql":
+            return await self._try_acquire_postgres_pass_lock(scope_key)
+        return await self._try_acquire_sqlite_pass_lock(scope_key)
+
+    async def _try_acquire_postgres_pass_lock(self, scope_key: str) -> PnlScopePassLock | None:
+        """Hold ``pg_try_advisory_lock`` on a dedicated connection until release.
+
+        The lock is SESSION-level, so it survives every data transaction of the
+        pass and dies with this connection — a crashed holder frees it when
+        PostgreSQL reaps the session. The connection is closed on every path:
+        acquisition failure, refusal, and release.
+        """
+        connection = await self.engine.connect()
+        try:
+            acquired = (
+                await connection.execute(
+                    text(
+                        "SELECT pg_try_advisory_lock("
+                        "hashtext('pnl_scope_pass'), hashtext(:scope))"
+                    ),
+                    {"scope": scope_key},
+                )
+            ).scalar_one()
+        except Exception:
+            await connection.close()
+            raise
+        if not acquired:
+            await connection.close()
+            return None
+
+        async def _release() -> None:
+            try:
+                await connection.execute(
+                    text("SELECT pg_advisory_unlock(hashtext('pnl_scope_pass'), hashtext(:scope))"),
+                    {"scope": scope_key},
+                )
+            finally:
+                await connection.close()
+
+        return PnlScopePassLock(_release)
+
+    async def _try_acquire_sqlite_pass_lock(self, scope_key: str) -> PnlScopePassLock | None:
+        """Hold ``BEGIN EXCLUSIVE`` on a per-scope sidecar database file.
+
+        SQLite backs an exclusive transaction with an OS-level file lock, so
+        holding one open on a sidecar file next to the data database is an
+        enforced cross-process fence for the whole pass — the data database
+        itself stays untouched and fully writable. A near-zero busy timeout
+        turns contention into an immediate refusal instead of a block. An
+        in-memory database is invisible to any other process, so the fence is
+        trivially exclusive (reviewer-accepted representation).
+        """
+        database = self.engine.url.database
+        if database is None or database == ":memory:":
+            return PnlScopePassLock(None)
+        scope_digest = hashlib.sha256(scope_key.encode()).hexdigest()[:16]
+        lock_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{database}.pass-{scope_digest}.lock",
+            connect_args={"timeout": 0.05},
+        )
+        connection = await lock_engine.connect()
+        autocommit = await connection.execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            await autocommit.exec_driver_sql("BEGIN EXCLUSIVE")
+        except OperationalError:
+            await connection.close()
+            await lock_engine.dispose()
+            return None
+
+        async def _release() -> None:
+            try:
+                await autocommit.exec_driver_sql("ROLLBACK")
+            finally:
+                await connection.close()
+                await lock_engine.dispose()
+
+        return PnlScopePassLock(_release)
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

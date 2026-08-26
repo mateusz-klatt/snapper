@@ -640,6 +640,39 @@ class TestSettingsService:
             assert service.get_setting("test_key") == "test_value"
 
     @pytest.mark.asyncio
+    async def test_recompute_intent_contract_roundtrip(self, init_db: None) -> None:
+        """The snapshotter's durable-intent contract survives the real service.
+
+        Write puts the ISO stamp back out of a fresh read; clearing with the
+        EMPTY STRING reads back as the empty string the intent reader treats
+        as absent; and ``None`` is proven to stringify into the literal
+        ``"None"`` — the reviewer-caught trap that forbids ``None`` as the
+        cleared representation, pinned here against the real serializer and
+        the real SCD2 write path rather than a fake.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        key = "pnl.recompute_intent." + "ab" * 16
+        assert len(key) <= 64
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            stamp = "2026-07-20T12:01:00+00:00"
+            await service.update_setting(key, stamp)
+            assert await service.get_setting_fresh(key) == stamp
+            await service.update_setting(key, "")
+            assert await service.get_setting_fresh(key) == ""
+            await service.update_setting(key, None)
+            assert await service.get_setting_fresh(key) == "None"
+
+    @pytest.mark.asyncio
     async def test_update_setting_closes_old_row_and_inserts_new(self, init_db: None) -> None:
         """Verify SCD Type 2 close-old + insert-new on setting update.
 
