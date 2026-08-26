@@ -518,9 +518,12 @@ class CandleUpdate:
     venue was live, the subscription was confirmed, and nobody traded. **All
     three conjuncts are required, and the ``source`` one is what makes the rule
     sound corpus-wide.** Walutomat emits every REAL 1m bar with ``volume=0.0``
-    and ``trades=0`` — it reports a genuine tick-mean price and no size at all —
-    so a reader testing only the volume and trade count would read the entire
-    walutomat corpus as flat no-trade bars.
+    and ``trades=0`` — its quote-built bars carry a genuine tick-mean price and
+    no size, because the candle path consumes only quotes; the venue itself
+    does publish executed volume (the ``marketBrief`` ``lastExchanges`` /
+    ``dayExchanges`` fields) that no candle path consumes yet — so a reader
+    testing only the volume and trade count would read the entire walutomat
+    corpus as flat no-trade bars.
     """
 
     symbol: str

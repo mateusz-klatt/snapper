@@ -1283,7 +1283,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             self._trade_writer_task = asyncio.create_task(self._trade_writer_loop())
             tasks.append(self._trade_writer_task)
         else:
-            logger.info(f"{process_name}: Trade loop disabled (exchange has no public trade feed)")
+            logger.info(f"{process_name}: Trade loop disabled (no public trade stream is wired)")
 
     def _symbols_for_trade_loop(self, symbols: list[str]) -> list[str]:
         """Return symbols that should be subscribed by the trade loop.
@@ -1757,13 +1757,17 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             self.context.term()
 
     def _supports_public_trades(self) -> bool:
-        """Return whether this exchange provides a public trade feed.
+        """Return whether this publisher runs a public trade stream.
 
-        Override to False for exchanges that do not expose trade tape
-        (e.g. Walutomat). When False, the trade loop is not started.
+        Override to False for exchanges whose client emits no public trade
+        stream. When False, the trade loop is not started. False does NOT
+        assert the venue publishes no trade data: Walutomat overrides this
+        to False while its polled ``marketBrief`` payload does carry a
+        public ``lastExchanges`` execution ring — that signal simply has no
+        emission wired yet.
 
         Returns:
-            True if the exchange supports public trade subscriptions.
+            True if the exchange client emits public trade subscriptions.
         """
         return True
 

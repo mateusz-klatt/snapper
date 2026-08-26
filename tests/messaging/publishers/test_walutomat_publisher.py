@@ -153,7 +153,10 @@ class TestWalutomatPublisher:
 
     @patch("snapper.config.settings.get_settings")
     def test_supports_public_trades_false(self, mock_get_settings: MagicMock) -> None:
-        """Verify Walutomat reports no public trade feed.
+        """Verify the Walutomat publisher runs no public trade stream yet.
+
+        The venue does publish a public execution ring (``marketBrief``
+        ``lastExchanges``); False here means only that no emission is wired.
 
         Given a WalutomatMarketDataPublisher instance,
         When _supports_public_trades is called,

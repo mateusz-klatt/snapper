@@ -2111,7 +2111,18 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 continue
 
     def subscribe_trades(self, symbols: list[str]) -> AsyncIterator[TradeUpdate]:
-        """Not implemented - Walutomat does not provide public trade feed.
+        """Not implemented - no Walutomat trade emission is wired yet.
+
+        A public trade signal DOES exist: the polled ``marketBrief`` payload
+        carries ``lastExchanges``, a ten-deep newest-first ring of executed
+        trades as ``(ts, price, volume)`` per pair, plus a ``dayExchanges``
+        daily volume summary. The pure consumer in
+        :mod:`snapper.infrastructure.exchanges.adapters.walutomat` parses,
+        identifies and deduplicates that ring without emitting anything;
+        whether its output becomes ``TradeUpdate`` emissions (the ring
+        carries no side, which forces a convention decision) or a candle
+        volume aggregate is an open operator decision, so this subscription
+        stays unimplemented until that call is made.
 
         Args:
             symbols: List of symbols (unused).
@@ -2124,7 +2135,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
         """
         _ = symbols
         return _RaisingAsyncIterator[TradeUpdate](
-            NotImplementedError("Walutomat does not provide public trade feed")
+            NotImplementedError(
+                "Walutomat trade emission is not implemented - the public "
+                "lastExchanges ring is parsed by the pure adapter but not yet "
+                "emitted"
+            )
         )
 
     def subscribe_executions(self) -> AsyncIterator[ExecutionUpdate]:

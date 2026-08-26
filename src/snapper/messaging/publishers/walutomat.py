@@ -56,6 +56,18 @@ class WalutomatMarketDataPublisher(MarketDataPublisherService[WalutomatExchangeC
         }
 
     def _supports_public_trades(self) -> bool:
+        """No trade emission is wired, though a public trade signal exists.
+
+        Walutomat's polled ``marketBrief`` payload carries ``lastExchanges``
+        — a ten-deep public execution ring per pair — and a ``dayExchanges``
+        daily volume summary, consumed purely (no emission) by
+        :mod:`snapper.infrastructure.exchanges.adapters.walutomat`. Until
+        the operator decides between emitting ``TradeUpdate``s and
+        aggregating volume onto candles, no trade loop runs here.
+
+        Returns:
+            False — the client emits no public trade stream yet.
+        """
         return False
 
     def _create_exchange_client(self) -> WalutomatExchangeClient:
@@ -92,10 +104,12 @@ class WalutomatMarketDataPublisher(MarketDataPublisherService[WalutomatExchangeC
             timeframe: The candle timeframe label.
 
         Returns:
-            ``quote_mid`` — the venue delivers a two-sided book and no usable
-            trade print, so ``(bid + ask) / 2`` is the best available estimate
-            of the executable price. Higher-TF rollups of these bars inherit
-            the same basis, which is correct.
+            ``quote_mid`` — the bars are built from the venue's two-sided
+            book, so ``(bid + ask) / 2`` is the price they are marked on.
+            The venue does publish public trade prints (the ``marketBrief``
+            ``lastExchanges`` ring), but no candle path consumes them yet,
+            so the mark basis stays the quote mid. Higher-TF rollups of
+            these bars inherit the same basis, which is correct.
         """
         return "quote_mid"
 
