@@ -57,7 +57,7 @@ class WalutomatLastExchange(ExchangeResponse):
 
     @field_validator("ts", mode="before")
     @classmethod
-    def parse_ts(cls, v: str | datetime) -> datetime:
+    def parse_ts(cls, v: object) -> datetime:
         """Parse timestamp string to datetime.
 
         Args:
@@ -65,9 +65,17 @@ class WalutomatLastExchange(ExchangeResponse):
 
         Returns:
             Parsed datetime object.
+
+        Raises:
+            ValueError: If the value is neither a datetime nor a string —
+                rejected here so a wrong-typed payload surfaces as a
+                ``ValidationError`` instead of an ``AttributeError``.
         """
         if isinstance(v, datetime):
             return v
+        if not isinstance(v, str):
+            msg = "ts must be an ISO timestamp string or datetime"
+            raise ValueError(msg)
         return datetime.fromisoformat(v.replace("Z", "+00:00"))
 
 
@@ -79,7 +87,7 @@ class WalutomatDayExchange(ExchangeResponse):
 
     @field_validator("day", mode="before")
     @classmethod
-    def parse_day(cls, v: str | datetime) -> datetime:
+    def parse_day(cls, v: object) -> datetime:
         """Parse day string to datetime.
 
         Args:
@@ -87,9 +95,17 @@ class WalutomatDayExchange(ExchangeResponse):
 
         Returns:
             Parsed datetime object.
+
+        Raises:
+            ValueError: If the value is neither a datetime nor a string —
+                rejected here so a wrong-typed payload surfaces as a
+                ``ValidationError`` instead of an ``AttributeError``.
         """
         if isinstance(v, datetime):
             return v
+        if not isinstance(v, str):
+            msg = "day must be an ISO date string or datetime"
+            raise ValueError(msg)
         return datetime.fromisoformat(v.replace("Z", "+00:00"))
 
 

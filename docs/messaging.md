@@ -1079,7 +1079,8 @@ Key properties:
     price and no size, because the candle path consumes only quotes — the
     venue itself does publish executed volume via `marketBrief`
     `lastExchanges` / `dayExchanges`, which no candle path consumes yet), so
-    the shorter test reads that venue's whole corpus as flat no-trade bars. The `source` clause is what makes the rule
+    the shorter test reads that venue's whole corpus as flat no-trade bars.
+    The `source` clause is what makes the rule
     sound corpus-wide, and `timeframe` is what separates these from the
     higher-TF rollups, which are also `synthesized`.
     Emission is gated on live evidence and every gate is fail-safe
