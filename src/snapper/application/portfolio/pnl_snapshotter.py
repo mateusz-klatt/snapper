@@ -163,10 +163,75 @@ _FAILURE_MESSAGES: Final[dict[str, str]] = {
         "PortfolioPnlSnapshotter: wallet %s whole-pass fence is held elsewhere; "
         "skipping the scope fail-closed"
     ),
+    "catchup_grid": (
+        "PortfolioPnlSnapshotter: wallet %s catch-up series output violates the chunk "
+        "grid at %s minute(s) from %s; aborting the scope fail-closed"
+    ),
 }
 """Per-failure-class log-once message templates (B4/C2): the first ``%s`` is the
 wallet, the second (conflict classes only) the offending minute(s);
 ``recompute_hole`` carries the blocking count and the earliest blocked minute."""
+
+
+class _RawGridViolationError(Exception):
+    """A series result whose raw point sequence breaks the chunk grid contract.
+
+    Raised at COMPUTE time on the catch-up path, before anything is held for
+    writing: the planner range-filters points, so an out-of-window extra or a
+    reordered sequence would otherwise vanish silently while the surviving
+    rows commit — and the planner chains the causal peak in input order, so a
+    reordered grid would persist wrong drawdowns (reviewer-caught; the
+    recompute path blocks the same shapes through its preflight guard).
+    """
+
+    def __init__(self, violations: Sequence[datetime]) -> None:
+        """Carry the offending minutes for the caller's log-once alarm."""
+        super().__init__("catch-up series output violates the chunk grid")
+        self.violations = list(violations)
+
+
+def _chunk_grid(chunk: ChunkWindow) -> set[datetime]:
+    """Return the inclusive minute grid one chunk is expected to cover."""
+    grid: set[datetime] = set()
+    cursor = chunk.start
+    while cursor <= chunk.end:
+        grid.add(cursor)
+        cursor += _MINUTE
+    return grid
+
+
+def _raw_sequence_violations(
+    chunk: ChunkWindow,
+    raw_minutes: Sequence[datetime],
+) -> list[datetime]:
+    """Return raw series point times that break the chunk's grid contract.
+
+    A point is a violation when it lies off the chunk's inclusive minute grid
+    (out-of-window or sub-minute), breaks the strictly ascending order the
+    planner's causal-peak chaining depends on, or is MISSING from the raw
+    sequence entirely: the planner only sees the points it is handed, so a
+    sparse raw sequence (m1, m3 without m2) would plan and write around the
+    absent minute and advance the baseline past a permanent row-less hole
+    (reviewer-reproduced on the catch-up path, where no post-plan
+    neither-set check exists). Shared by BOTH writer paths: the recompute
+    preflight folds these into its blocking set before planning, and the
+    catch-up compute refuses the whole scope on any hit.
+    """
+    grid = _chunk_grid(chunk)
+    violations: set[datetime] = set()
+    seen: set[datetime] = set()
+    previous: datetime | None = None
+    for raw_minute in raw_minutes:
+        if raw_minute not in grid:
+            violations.add(raw_minute)
+        if previous is not None and raw_minute <= previous:
+            violations.add(raw_minute)
+        seen.add(raw_minute)
+        previous = raw_minute
+    for grid_minute in grid:
+        if grid_minute not in seen:
+            violations.add(grid_minute)
+    return sorted(violations)
 
 
 def _blocking_recompute_holes(
@@ -214,21 +279,11 @@ def _blocking_recompute_holes(
     Returns:
         The blocking minutes in ascending order; empty when the chunk is safe.
     """
-    grid: set[datetime] = set()
-    cursor = chunk.start
-    while cursor <= chunk.end:
-        grid.add(cursor)
-        cursor += _MINUTE
+    grid = _chunk_grid(chunk)
     planned_counts = Counter(planned_minutes)
     withheld_minutes = {minute.point_time for minute in withheld}
     blocking = set(withheld_minutes)
-    previous_raw: datetime | None = None
-    for raw_minute in raw_minutes:
-        if raw_minute not in grid:
-            blocking.add(raw_minute)
-        if previous_raw is not None and raw_minute <= previous_raw:
-            blocking.add(raw_minute)
-        previous_raw = raw_minute
+    blocking.update(_raw_sequence_violations(chunk, raw_minutes))
     for planned_minute, count in planned_counts.items():
         if count > 1 or planned_minute not in grid:
             blocking.add(planned_minute)
@@ -599,6 +654,44 @@ class PortfolioPnlSnapshotter:
         Returns whether the scope hit a reconcile or catch-up conflict this tick
         (so the tick counts it toward the aggregate and never resets its streak).
 
+        The settings gate and the whole-pass fence come FIRST — before the
+        anchor read, the progress reads, and the evidence capture. Ordering is
+        the point (reviewer-caught CRITICAL): mutual exclusion of writes alone
+        does not order the evidence — an instance that captured its context
+        BEFORE the fence could acquire it after a sibling's corrected pass and
+        CAS its fresh rows back to the stale capture. Fencing the capture
+        itself makes every acquired pass read strictly-latest durable truth.
+        The fence keys on wallet, mode, and currency WITHOUT the epoch, because
+        the epoch comes from the anchor — which is evidence that must already
+        be read under the fence; a wallet-coarse fence is strictly safer. The
+        tick-level venue topology (credentials, expected venues) is captured
+        before any fence by design: it is configuration, not pass-written
+        evidence, so the capture-race class does not apply to it.
+        """
+        if self._settings_service is None:
+            self._log_class(wallet, "recompute_intent_unavailable")
+            return True
+        pass_lock = await repo.try_acquire_pnl_scope_pass_lock(wallet, _LIVE_MODE, _USD)
+        if pass_lock is None:
+            self._log_class(wallet, "scope_pass_busy")
+            return True
+        try:
+            return await self._process_wallet_fenced(
+                repo, wallet, expected_venues, as_of, mint_identity_excluded
+            )
+        finally:
+            await pass_lock.release()
+
+    async def _process_wallet_fenced(
+        self,
+        repo: Repository,
+        wallet: str,
+        expected_venues: frozenset[str],
+        as_of: datetime,
+        mint_identity_excluded: bool,
+    ) -> bool:
+        """Read, capture, and sample one wallet's scope UNDER the held fence.
+
         The anchor is read at the tick's own ``as_of``, not the current-truth
         sentinel: an anchor recorded after this tick's instant belongs to the
         next tick, and letting it in here would pair a future anchor with this
@@ -727,53 +820,119 @@ class PortfolioPnlSnapshotter:
         skipped. Catch-up minutes are
         inserted last so their causal peak reflects the corrections.
 
-        Without a settings service the WHOLE scope blocks — catch-up included —
-        because a restart may carry a stranded suffix whose only remaining
-        trigger is the durable intent this service would hold; letting
-        catch-up advance past it would bury the suffix behind newer minutes
-        (reviewer-required).
-
-        Returns:
-            Whether this scope hit a reconcile or catch-up conflict this tick.
-        """
-        if self._settings_service is None:
-            self._log_class(ctx.wallet_public_id, "recompute_intent_unavailable")
-            return True
-        pass_lock = await repo.try_acquire_pnl_scope_pass_lock(ctx.scope)
-        if pass_lock is None:
-            self._log_class(ctx.wallet_public_id, "scope_pass_busy")
-            return True
-        try:
-            return await self._sample_scope_locked(repo, ctx)
-        finally:
-            await pass_lock.release()
-
-    async def _sample_scope_locked(self, repo: Repository, ctx: _ScopeContext) -> bool:
-        """Run one scope's pass under the held whole-pass exclusivity fence.
-
-        The fence (a session advisory lock on PostgreSQL, a held sidecar
+        The whole-pass fence and the settings gate are already held by
+        :meth:`_process_wallet` — they precede even the anchor read, because
+        the capture itself must be fenced (reviewer-caught CRITICAL). The
+        fence (a session advisory lock on PostgreSQL, a held sidecar
         ``EXCLUSIVE`` transaction on file-backed SQLite) makes single-writer a
-        PROOF instead of a deployment convention: two instance-0 processes can
-        never interleave one logical pass, which is what lets the durable
-        intent's last-writer-wins settings row stay safe (reviewer-required).
-        The caller releases the fence in ``finally`` on every path.
+        PROOF instead of a deployment convention, and the caller releases it
+        in ``finally`` on every path.
+
+        Ordering carries three reviewer-proven contracts. FIRST the perishable
+        recompute candidates (self-heal, standing intent, stale version,
+        captured gap) are discovered and — when any exists — persisted as the
+        durable intent, BEFORE the failure-prone catch-up compute: an
+        exception or cancellation inside catch-up on tick N must not age a
+        cutoff-boundary self-heal row out of the lookback by tick N+1 with no
+        marker (the late-fill candidate needs no early marker — it derives
+        from the durable baseline and survives until a clean full write
+        advances it). SECOND, the sealed fill-gap verdict is revalidated after
+        the LAST mutation of the WHOLE pass — catch-up included — and the
+        intent is cleared only when the fully-applied pass still matches live
+        fills; a flip keeps the intent standing and alarms. THIRD, an aborted
+        recompute still skips catch-up (C1).
 
         Returns:
             Whether this scope hit a reconcile or catch-up conflict this tick.
         """
         scope_key = self._scope_key(ctx)
         baseline = self._baselines.get(scope_key, ctx.durable_baseline)
+        early_start = await self._early_recompute_start(repo, ctx)
+        if early_start is not None and not await self._write_recompute_intent(ctx, early_start):
+            return True
         window = plan_catchup_window(ctx.as_of, ctx.last_minute, ctx.t0)
-        catchup = (
-            await self._compute_catchup(repo, ctx, window, baseline) if window is not None else None
-        )
-        recompute_from = await self._recompute_start(repo, ctx, catchup)
+        try:
+            catchup = (
+                await self._compute_catchup(repo, ctx, window, baseline)
+                if window is not None
+                else None
+            )
+        except _RawGridViolationError as violation:
+            self._log_class(
+                ctx.wallet_public_id,
+                "catchup_grid",
+                len(violation.violations),
+                violation.violations[0],
+            )
+            return True
+        recompute_from = self._folded_recompute_start(ctx, early_start, catchup)
         if recompute_from is not None and ctx.last_minute is not None:
             if await self._recompute_forward(repo, ctx, recompute_from, ctx.last_minute, baseline):
                 return True
         if catchup is not None:
-            return await self._insert_catchup(repo, ctx, scope_key, catchup)
+            if await self._insert_catchup(repo, ctx, scope_key, catchup):
+                return True
+        return await self._seal_scope_pass(repo, ctx)
+
+    async def _seal_scope_pass(self, repo: Repository, ctx: _ScopeContext) -> bool:
+        """Revalidate the sealed verdict after the pass's LAST mutation, then clear.
+
+        Catch-up-only passes mutate durable rows too, so the fill-gap
+        revalidation must run after EVERY write of the pass, not only after a
+        recompute (reviewer-proven: a gap flipping during a catch-up insert
+        previously ended a clean pass with zero post-write probes). On a flip
+        the durable intent is written or kept standing — folded to the maximal
+        window — so the next tick's capture folds the flipped verdict and
+        fails the suffix closed; the intent clears only here, after a fully
+        applied and still-valid pass.
+
+        Returns:
+            Whether the pass was refused at the seal (the flip case).
+        """
+        if not await revalidate_wallet_pnl_series_read_evidence(
+            repo, ctx.wallet_public_id, _LIVE_MODE, ctx.pinned_replay_options
+        ):
+            self._log_class(ctx.wallet_public_id, "recompute_revalidation")
+            await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
+            return True
+        await self._clear_recompute_intent(ctx)
         return False
+
+    async def _early_recompute_start(self, repo: Repository, ctx: _ScopeContext) -> datetime | None:
+        """Return the earliest PERISHABLE recompute candidate, before catch-up.
+
+        Self-heal rows age out of the lookback, a standing intent must fold
+        monotonically, a stale tip version and a captured gap both demand the
+        maximal window — all of these must be discovered (and persisted by the
+        caller) BEFORE the failure-prone catch-up compute. The late-fill
+        candidate is deliberately absent here: it derives from the durable
+        baseline, which only advances after a clean full write, so it cannot
+        perish across a failed tick.
+        """
+        self_heal_start = await self._self_heal_start(repo, ctx)
+        intent_start = await self._read_recompute_intent(ctx)
+        candidates = [start for start in (self_heal_start, intent_start) if start is not None]
+        if ctx.stale_version:
+            candidates.append(ctx.t0 + _MINUTE)
+        if captured_fill_gap_reason(ctx.pinned_replay_options) is not None:
+            candidates.append(ctx.t0 + _MINUTE)
+        return min(candidates) if candidates else None
+
+    def _folded_recompute_start(
+        self,
+        ctx: _ScopeContext,
+        early_start: datetime | None,
+        catchup: _Catchup | None,
+    ) -> datetime | None:
+        """Fold the catch-up-derived late-fill boundary into the early start."""
+        earliest_affected = (
+            catchup.metadata.earliest_affected_minute
+            if catchup is not None and catchup.metadata is not None
+            else None
+        )
+        late_start = plan_late_fill_recompute(earliest_affected, ctx.last_minute)
+        candidates = [start for start in (early_start, late_start) if start is not None]
+        return min(candidates) if candidates else None
 
     async def _compute_catchup(
         self,
@@ -799,31 +958,15 @@ class PortfolioPnlSnapshotter:
             except PnlTimelineWorkBudgetError:
                 pending.extendleft(reversed(self._split_chunk(chunk)))
                 continue
+            violations = _raw_sequence_violations(
+                chunk, [point.point_time for point in result.points]
+            )
+            if violations:
+                raise _RawGridViolationError(violations)
             chunks.append((chunk, result))
             if result.replay_metadata is not None:
                 metadata = result.replay_metadata
         return _Catchup(chunks=chunks, metadata=metadata)
-
-    async def _recompute_start(
-        self, repo: Repository, ctx: _ScopeContext, catchup: _Catchup | None
-    ) -> datetime | None:
-        """Return the earliest minute a late fill or self-heal must recompute from."""
-        earliest_affected = (
-            catchup.metadata.earliest_affected_minute
-            if catchup is not None and catchup.metadata is not None
-            else None
-        )
-        late_start = plan_late_fill_recompute(earliest_affected, ctx.last_minute)
-        self_heal_start = await self._self_heal_start(repo, ctx)
-        intent_start = await self._read_recompute_intent(ctx)
-        candidates = [
-            start for start in (late_start, self_heal_start, intent_start) if start is not None
-        ]
-        if ctx.stale_version:
-            candidates.append(ctx.t0 + _MINUTE)
-        if captured_fill_gap_reason(ctx.pinned_replay_options) is not None:
-            candidates.append(ctx.t0 + _MINUTE)
-        return min(candidates) if candidates else None
 
     async def _self_heal_start(self, repo: Repository, ctx: _ScopeContext) -> datetime | None:
         """Return the earliest retryable incomplete minute in the lookback (D10)."""
@@ -957,13 +1100,6 @@ class PortfolioPnlSnapshotter:
             if await self._apply_recompute_chunk(repo, ctx, stage, current):
                 self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
                 return True
-        if not await revalidate_wallet_pnl_series_read_evidence(
-            repo, ctx.wallet_public_id, _LIVE_MODE, ctx.pinned_replay_options
-        ):
-            self._log_class(ctx.wallet_public_id, "recompute_revalidation")
-            self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
-            return True
-        await self._clear_recompute_intent(ctx)
         self._report_recompute_withheld(ctx.wallet_public_id, completed=True)
         return False
 
@@ -1072,6 +1208,8 @@ class PortfolioPnlSnapshotter:
             return
         key = self._recompute_intent_key(ctx)
         stored = await self._settings_service.get_setting_fresh(key)
+        if stored is None or stored == "":
+            return
         stored_pass = stored.get("pass") if isinstance(stored, dict) else None
         if stored_pass != self._recompute_intent_pass.get(key):
             return
@@ -1124,6 +1262,15 @@ class PortfolioPnlSnapshotter:
             except PnlTimelineWorkBudgetError:
                 pending.extendleft(reversed(self._split_chunk(chunk)))
                 continue
+            raw_violations = _raw_sequence_violations(
+                chunk, [point.point_time for point in result.points]
+            )
+            if raw_violations:
+                self._log_class(
+                    ctx.wallet_public_id, "recompute_hole", len(raw_violations), raw_violations[0]
+                )
+                self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
+                return None
             plan = await self._plan_chunk(repo, ctx, result, chunk, prior_peak)
             self._recompute_withheld.extend(plan.withheld)
             holes = _blocking_recompute_holes(

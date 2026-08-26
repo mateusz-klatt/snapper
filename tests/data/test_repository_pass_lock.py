@@ -9,33 +9,20 @@ in-memory database is process-private and trivially exclusive, and PostgreSQL
 holds a session advisory lock on a dedicated connection.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
 from snapper.data.repository import PnlScopePassLock
-from snapper.data.repository import PortfolioPnlSampleScope
 from snapper.data.repository import SQLAlchemyRepository
-from tests.data.test_pnl_timeline_execution_prefix_repository import _AS_OF
 
-_SCOPE = PortfolioPnlSampleScope(
-    wallet_public_id="0000face-0000-7000-8000-0000000000a1",
-    mode="live",
-    valuation_ccy="USD",
-    epoch_public_id="00000000-0000-7000-8000-000000000102",
-    anchor_point_time=_AS_OF,
-)
-
-_OTHER_SCOPE = PortfolioPnlSampleScope(
-    wallet_public_id="0000face-0000-7000-8000-0000000000a1",
-    mode="live",
-    valuation_ccy="USD",
-    epoch_public_id="00000000-0000-7000-8000-000000000103",
-    anchor_point_time=_AS_OF,
-)
+_WALLET = "0000face-0000-7000-8000-0000000000a1"
+_OTHER_WALLET = "0000face-0000-7000-8000-0000000000b7"
 
 
 @pytest.fixture
@@ -58,11 +45,11 @@ async def test_a_held_file_fence_refuses_a_second_holder(
 ) -> None:
     """Exclusivity across engines is real: held blocks, released frees."""
     first, second = file_repositories
-    held = await first.try_acquire_pnl_scope_pass_lock(_SCOPE)
+    held = await first.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
     assert held is not None
-    assert await second.try_acquire_pnl_scope_pass_lock(_SCOPE) is None
+    assert await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD") is None
     await held.release()
-    reacquired = await second.try_acquire_pnl_scope_pass_lock(_SCOPE)
+    reacquired = await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
     assert reacquired is not None
     await reacquired.release()
 
@@ -70,11 +57,11 @@ async def test_a_held_file_fence_refuses_a_second_holder(
 async def test_distinct_scopes_hold_independent_fences(
     file_repositories: tuple[SQLAlchemyRepository, SQLAlchemyRepository],
 ) -> None:
-    """One scope's held fence never blocks a different scope's pass."""
+    """One wallet's held fence never blocks a different wallet's pass."""
     first, second = file_repositories
-    held = await first.try_acquire_pnl_scope_pass_lock(_SCOPE)
+    held = await first.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
     assert held is not None
-    other = await second.try_acquire_pnl_scope_pass_lock(_OTHER_SCOPE)
+    other = await second.try_acquire_pnl_scope_pass_lock(_OTHER_WALLET, "live", "USD")
     assert other is not None
     await other.release()
     await held.release()
@@ -85,11 +72,11 @@ async def test_release_is_idempotent(
 ) -> None:
     """A double release runs the unlock action exactly once."""
     first, second = file_repositories
-    held = await first.try_acquire_pnl_scope_pass_lock(_SCOPE)
+    held = await first.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
     assert held is not None
     await held.release()
     await held.release()
-    reacquired = await second.try_acquire_pnl_scope_pass_lock(_SCOPE)
+    reacquired = await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
     assert reacquired is not None
     await reacquired.release()
 
@@ -98,7 +85,7 @@ async def test_an_in_memory_database_is_trivially_exclusive() -> None:
     """A process-private database needs no cross-process fence at all."""
     repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
     try:
-        held = await repo.try_acquire_pnl_scope_pass_lock(_SCOPE)
+        held = await repo.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
         assert held is not None
         await held.release()
         await held.release()
@@ -118,6 +105,7 @@ async def test_the_postgres_fence_uses_a_session_advisory_lock() -> None:
         repo.engine.connect = AsyncMock(return_value=connection)
         held = await repo._try_acquire_postgres_pass_lock("scope-key")
         assert held is not None
+        connection.execution_options.assert_awaited_with(isolation_level="AUTOCOMMIT")
         first_sql = str(connection.execute.await_args_list[0].args[0])
         assert "pg_try_advisory_lock" in first_sql
         await held.release()
@@ -150,6 +138,7 @@ async def test_the_postgres_fence_closes_the_connection_on_a_probe_error() -> No
     repo.engine.connect = AsyncMock(return_value=connection)
     with pytest.raises(RuntimeError, match="probe failed"):
         await repo._try_acquire_postgres_pass_lock("scope-key")
+    connection.invalidate.assert_awaited()
     connection.close.assert_awaited()
 
 
@@ -165,7 +154,7 @@ async def test_the_dialect_router_picks_the_postgres_branch() -> None:
         engine.connect = AsyncMock(return_value=connection)
         engine.url.get_dialect.return_value.name = "postgresql"
         repo.engine = engine
-        assert await repo.try_acquire_pnl_scope_pass_lock(_SCOPE) is None
+        assert await repo.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD") is None
     finally:
         pass
 
@@ -175,3 +164,90 @@ async def test_the_bare_lock_holder_tolerates_a_missing_action() -> None:
     fence = PnlScopePassLock(None)
     await fence.release()
     await fence.release()
+
+
+async def test_a_cancelled_postgres_probe_invalidates_the_pooled_session() -> None:
+    """An uncertain probe outcome must terminate the session, not pool it.
+
+    The connection is pooled and session advisory locks are reentrant, so
+    returning a maybe-locked session to the pool would orphan the lock behind
+    future checkouts; only invalidation provably drops it server-side.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=asyncio.CancelledError())
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    with pytest.raises(asyncio.CancelledError):
+        await repo._try_acquire_postgres_pass_lock("scope-key")
+    connection.invalidate.assert_awaited()
+    connection.close.assert_awaited()
+
+
+async def test_an_unconfirmed_postgres_unlock_invalidates_the_session() -> None:
+    """A release whose unlock does not return true must kill the session."""
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    failed_unlock = MagicMock()
+    failed_unlock.scalar_one.return_value = False
+    connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock])
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    await held.release()
+    connection.invalidate.assert_awaited()
+    connection.close.assert_awaited()
+
+
+async def test_a_cancelled_sqlite_probe_leaks_neither_connection_nor_engine(
+    tmp_path: Path,
+) -> None:
+    """Cancellation landing in BEGIN EXCLUSIVE releases the sidecar resources."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'cancel.db'}")
+    try:
+        autocommit = AsyncMock()
+        autocommit.exec_driver_sql = AsyncMock(side_effect=asyncio.CancelledError())
+        connection = AsyncMock()
+        connection.execution_options = AsyncMock(return_value=autocommit)
+        lock_engine = MagicMock()
+        lock_engine.connect = AsyncMock(return_value=connection)
+        lock_engine.dispose = AsyncMock()
+        with (
+            patch("snapper.data.repository.create_async_engine", return_value=lock_engine),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await repo._try_acquire_sqlite_pass_lock("scope-key")
+        connection.close.assert_awaited()
+        lock_engine.dispose.assert_awaited()
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_a_symlink_alias_fences_the_same_physical_database(tmp_path: Path) -> None:
+    """Two spellings of one physical database must contend for ONE fence.
+
+    The sidecar derives from the realpath of the data file: a repository
+    opened through a symlink alias previously derived a different sidecar and
+    both holders acquired the same-scope fence simultaneously
+    (reviewer-reproduced bypass).
+    """
+    real = tmp_path / "real.db"
+    real.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(real)
+    first = SQLAlchemyRepository(f"sqlite+aiosqlite:///{real}")
+    second = SQLAlchemyRepository(f"sqlite+aiosqlite:///{alias}")
+    try:
+        held = await first.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
+        assert held is not None
+        assert await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD") is None
+        await held.release()
+        reacquired = await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
+        assert reacquired is not None
+        await reacquired.release()
+    finally:
+        await first.engine.dispose()
+        await second.engine.dispose()

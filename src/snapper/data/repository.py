@@ -3317,14 +3317,19 @@ class Repository(ABC):
     @abstractmethod
     async def try_acquire_pnl_scope_pass_lock(
         self,
-        scope: PortfolioPnlSampleScope,
+        wallet_public_id: str,
+        mode: str,
+        valuation_ccy: str,
     ) -> PnlScopePassLock | None:
-        """Try to take the whole-pass exclusivity fence for one sample scope.
+        """Try to take the whole-pass exclusivity fence for one wallet scope.
 
         Returns the held fence, or ``None`` when another process holds it —
         the caller must then skip the scope fail-closed. The fence must remain
         held from acquisition until ``release`` and the caller must release in
-        ``finally``.
+        ``finally``. The key deliberately EXCLUDES the epoch: the epoch comes
+        from the anchor, which is evidence that must itself be read under the
+        fence, and a wallet-coarse fence is strictly safer than an epoch-fine
+        one.
         """
         ...
 
@@ -9942,18 +9947,19 @@ class SQLAlchemyRepository(Repository):
 
     async def try_acquire_pnl_scope_pass_lock(
         self,
-        scope: PortfolioPnlSampleScope,
+        wallet_public_id: str,
+        mode: str,
+        valuation_ccy: str,
     ) -> PnlScopePassLock | None:
-        """Try to take the whole-pass exclusivity fence for one sample scope.
+        """Try to take the whole-pass exclusivity fence for one wallet scope.
 
-        See :class:`PnlScopePassLock` for the mechanism per backend. The scope
-        identity covers wallet, mode, valuation currency, and epoch, so two
-        writers can never interleave one logical pass over the same scope
-        while distinct scopes stay independent.
+        See :class:`PnlScopePassLock` for the mechanism per backend. The key
+        covers wallet, mode, and valuation currency — NOT the epoch, which is
+        only knowable from the anchor the fenced pass has yet to read — so two
+        writers can never interleave one logical pass over the same wallet
+        scope while distinct wallet scopes stay independent.
         """
-        scope_key = "|".join(
-            (scope.wallet_public_id, scope.mode, scope.valuation_ccy, scope.epoch_public_id)
-        )
+        scope_key = "|".join((wallet_public_id, mode, valuation_ccy))
         if self.dialect_name == "postgresql":
             return await self._try_acquire_postgres_pass_lock(scope_key)
         return await self._try_acquire_sqlite_pass_lock(scope_key)
@@ -9962,35 +9968,65 @@ class SQLAlchemyRepository(Repository):
         """Hold ``pg_try_advisory_lock`` on a dedicated connection until release.
 
         The lock is SESSION-level, so it survives every data transaction of the
-        pass and dies with this connection — a crashed holder frees it when
-        PostgreSQL reaps the session. The connection is closed on every path:
-        acquisition failure, refusal, and release.
+        pass and dies with the underlying database session. The connection is
+        POOLED, which makes an uncertain outcome dangerous (reviewer-caught):
+        returning a session that might still hold the lock to the pool would
+        orphan the lock behind future checkouts — advisory locks are reentrant
+        per session, so a reused session could even satisfy a second "acquire"
+        it should refuse. Every uncertain path therefore INVALIDATES the
+        connection (physically terminating the session, which drops its locks
+        server-side) instead of merely closing it: a probe that raised or was
+        cancelled, and a release whose ``pg_advisory_unlock`` did not return
+        true. Only the two certain paths — a clean refusal and a confirmed
+        unlock — return the session to the pool. The dedicated connection runs
+        in AUTOCOMMIT: a plain execute would autobegin and leave the session
+        idle-in-transaction for the whole pass, and PostgreSQL's
+        ``idle_in_transaction_session_timeout`` would then kill the session and
+        silently drop the advisory lock while the holder keeps writing
+        (reviewer-caught).
         """
         connection = await self.engine.connect()
+        acquired = False
+        refused = False
         try:
-            acquired = (
-                await connection.execute(
-                    text(
-                        "SELECT pg_try_advisory_lock("
-                        "hashtext('pnl_scope_pass'), hashtext(:scope))"
-                    ),
-                    {"scope": scope_key},
-                )
-            ).scalar_one()
-        except Exception:
-            await connection.close()
-            raise
-        if not acquired:
-            await connection.close()
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            acquired = bool(
+                (
+                    await connection.execute(
+                        text(
+                            "SELECT pg_try_advisory_lock("
+                            "hashtext('pnl_scope_pass'), hashtext(:scope))"
+                        ),
+                        {"scope": scope_key},
+                    )
+                ).scalar_one()
+            )
+            refused = not acquired
+        finally:
+            if not acquired:
+                if not refused:
+                    await connection.invalidate()
+                await connection.close()
+        if refused:
             return None
 
         async def _release() -> None:
+            unlocked = False
             try:
-                await connection.execute(
-                    text("SELECT pg_advisory_unlock(hashtext('pnl_scope_pass'), hashtext(:scope))"),
-                    {"scope": scope_key},
+                unlocked = bool(
+                    (
+                        await connection.execute(
+                            text(
+                                "SELECT pg_advisory_unlock("
+                                "hashtext('pnl_scope_pass'), hashtext(:scope))"
+                            ),
+                            {"scope": scope_key},
+                        )
+                    ).scalar_one()
                 )
             finally:
+                if not unlocked:
+                    await connection.invalidate()
                 await connection.close()
 
         return PnlScopePassLock(_release)
@@ -10004,23 +10040,39 @@ class SQLAlchemyRepository(Repository):
         itself stays untouched and fully writable. A near-zero busy timeout
         turns contention into an immediate refusal instead of a block. An
         in-memory database is invisible to any other process, so the fence is
-        trivially exclusive (reviewer-accepted representation).
+        trivially exclusive (reviewer-accepted representation). The sidecar
+        derives from the REALPATH of the data file, so two spellings of one
+        physical database — a symlink alias, a relative path — fence the same
+        file (reviewer-reproduced bypass); the scope digest is the full
+        SHA-256 to keep distinct scopes from false contention. Cleanup is
+        ``finally``-based so a CANCELLATION landing inside the probe cannot
+        leak the dedicated connection or a just-taken lock (reviewer-caught);
+        the same shape guards the PostgreSQL probe.
         """
         database = self.engine.url.database
         if database is None or database == ":memory:":
             return PnlScopePassLock(None)
-        scope_digest = hashlib.sha256(scope_key.encode()).hexdigest()[:16]
+        canonical_database = os.path.realpath(database)
+        scope_digest = hashlib.sha256(scope_key.encode()).hexdigest()
         lock_engine = create_async_engine(
-            f"sqlite+aiosqlite:///{database}.pass-{scope_digest}.lock",
+            f"sqlite+aiosqlite:///{canonical_database}.pass-{scope_digest}.lock",
             connect_args={"timeout": 0.05},
         )
         connection = await lock_engine.connect()
-        autocommit = await connection.execution_options(isolation_level="AUTOCOMMIT")
+        locked = False
+        refused = False
         try:
-            await autocommit.exec_driver_sql("BEGIN EXCLUSIVE")
-        except OperationalError:
-            await connection.close()
-            await lock_engine.dispose()
+            try:
+                autocommit = await connection.execution_options(isolation_level="AUTOCOMMIT")
+                await autocommit.exec_driver_sql("BEGIN EXCLUSIVE")
+                locked = True
+            except OperationalError:
+                refused = True
+        finally:
+            if not locked:
+                await connection.close()
+                await lock_engine.dispose()
+        if refused:
             return None
 
         async def _release() -> None:

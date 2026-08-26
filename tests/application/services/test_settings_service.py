@@ -669,6 +669,9 @@ class TestSettingsService:
             assert await service.get_setting_fresh(key) == stamp
             await service.update_setting(key, "")
             assert await service.get_setting_fresh(key) == ""
+            payload = {"start": stamp, "pass": "0" * 32}
+            await service.update_setting(key, payload)
+            assert await service.get_setting_fresh(key) == payload
             await service.update_setting(key, None)
             assert await service.get_setting_fresh(key) == "None"
 

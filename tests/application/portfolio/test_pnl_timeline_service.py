@@ -7763,8 +7763,12 @@ class TestCaptureSeriesReadEvidence:
         pinned = await capture_wallet_pnl_series_read_evidence(repo, _W1, "live", anchor_row, "USD")
         assert captured_fill_gap_reason(pinned) is None
         assert await revalidate_wallet_pnl_series_read_evidence(repo, _W1, "live", pinned) is True
+        raw_before = len(repo.execution_bundle_raw_calls)
         repo._has_fill_gap = True
         assert await revalidate_wallet_pnl_series_read_evidence(repo, _W1, "live", pinned) is False
+        assert repo.execution_bundle_raw_calls[raw_before:] == [(_W1, "live", None, None)]
+        assert repo.fill_gap_prefixes[-1] is repo.execution_prefix_bundles[-1]["request"]
+        assert repo.fill_gap_calls[-1][2] == repo._captured_present
         flipped = await capture_wallet_pnl_series_read_evidence(
             repo, _W1, "live", anchor_row, "USD"
         )

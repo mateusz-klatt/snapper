@@ -4744,29 +4744,46 @@ async def revalidate_wallet_pnl_series_read_evidence(
     Calling this AFTER the writes and gating the cleanup on it turns the pin
     into a durable revalidation loop: on a flip the caller keeps its
     continuation marker standing, so the next pass re-captures, folds the
-    flipped verdict, and fails closed over the same suffix. The fresh probe
-    runs at CURRENT truth against the SAME pinned prefix, so the only thing
-    compared is the fill evidence itself. Options with nothing sealed
+    flipped verdict, and fails closed over the same suffix.
+
+    The fresh verdict is computed against a FRESH prefix bundle, not the
+    pinned one (reviewer-caught): probing live fills against the OLD prefix
+    reports every fill that legitimately arrived DURING the pass as a flip
+    (recorded exceeds consumed), which would churn full-window recomputes
+    through ordinary trading — and, in the inverse direction, could miss a
+    drift the old prefix happens to mask. Compared fresh-pair to sealed
+    verdict, an ordinary mid-pass fill is CLEAN here and is instead picked up
+    by the late-fill baseline detector on the next tick, while a genuine
+    verdict drift keeps the marker standing. Options with nothing sealed
     revalidate trivially true.
 
     Args:
-        repo: Repository providing the live fill-gap probe.
+        repo: Repository providing the fresh prefix bundle and fill probe.
         wallet_public_id: Wallet scope the evidence was captured for.
         mode: Trading mode scope.
         options: Replay options carrying the sealed capture evidence.
 
     Returns:
-        Whether the sealed verdict equals a fresh probe of the live fills.
+        Whether a freshly captured verdict equals the sealed one.
     """
     evidence = options.preloaded_evidence
     if evidence is None or evidence.captured_fill_gap is None:
         return True
+    fresh_bundle = await _load_execution_prefix_bundle(
+        repo,
+        _ExecutionPrefixRequest(
+            wallet_public_id=wallet_public_id,
+            mode=mode,
+            request_as_of=None,
+            activation_as_of=None,
+        ),
+    )
     fresh = await _scope_has_fill_gap(
         repo,
         wallet_public_id,
         mode,
-        None,
-        evidence.execution_prefix_bundle["request"],
+        fresh_bundle["request_as_of"],
+        fresh_bundle["request"],
     )
     return fresh == evidence.captured_fill_gap.reason
 
