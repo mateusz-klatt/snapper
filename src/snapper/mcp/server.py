@@ -2,8 +2,17 @@
 
 Constructs the Starlette sub-app mounted under ``/api/mcp``. The
 sub-app is ALWAYS mounted; the :class:`FeatureFlagMiddleware`
-returns HTTP 503 with ``{"error_code": "feature_disabled"}`` unless
-the ``ai_integration_enabled`` DB setting is explicitly ``True``.
+answers POST (JSON-RPC) and DELETE requests with HTTP 503 and
+``{"error_code": "feature_disabled"}`` unless the
+``ai_integration_enabled`` DB setting passes the strict
+:func:`~snapper.application.services.ai_integration_flag.ai_integration_flag_enabled`
+predicate (boolean ``True`` or the verbatim REST string ``"true"``;
+anything else — including the raw strings ``'false'`` and ``'0'`` a
+REST write leaves in the settings cache — counts as OFF).
+A bare GET on the MCP root never reaches the feature gate: the
+outermost :class:`StandaloneSseGetRejectionMiddleware` rejects it
+with 405 at the transport layer regardless of the flag, because
+this deployment offers no standalone SSE stream.
 The gate FAILS CLOSED: an absent settings row and a
 not-yet-initialised settings service both count as OFF, so the
 AI/MCP surface is unreachable until an operator explicitly enables
@@ -31,6 +40,8 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 from starlette.types import Scope
 
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import ai_integration_flag_enabled
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.auth.dependencies import _extract_bearer_token
@@ -47,7 +58,6 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 _MCP_SERVER_NAME = "snapper"
 _MCP_SERVER_VERSION = "0.1.0"
 _MCP_MOUNT_PATH = "/api/mcp"
-_FEATURE_FLAG_KEY = "ai_integration_enabled"
 _MISSING_BEARER_CHALLENGE = "Bearer"
 _INVALID_BEARER_CHALLENGE = 'Bearer error="invalid_token"'
 
@@ -123,7 +133,7 @@ def _feature_disabled_response() -> JSONResponse:
             "error_code": "feature_disabled",
             "detail": (
                 "AI integration is disabled. Enable the "
-                f"'{_FEATURE_FLAG_KEY}' setting to activate "
+                f"'{AI_INTEGRATION_FLAG_KEY}' setting to activate "
                 "the /api/mcp endpoint."
             ),
         },
@@ -131,15 +141,19 @@ def _feature_disabled_response() -> JSONResponse:
 
 
 class FeatureFlagMiddleware(BaseHTTPMiddleware):
-    """Reject every request with 503 unless the AI integration flag is on.
+    """Reject every request it sees with 503 unless the flag is on.
 
     Always-mounted endpoint : the sub-app is installed
     at app startup unconditionally; toggling the DB setting flips
     availability without a restart. The gate fails closed: an absent
-    settings row and an uninitialised settings service both count as
-    OFF. A 503 response with ``error_code="feature_disabled"`` lets
-    MCP clients distinguish a disabled endpoint from a networking
-    outage.
+    settings row, a malformed stored value (the strict
+    :func:`ai_integration_flag_enabled` predicate accepts only
+    ``True`` / ``"true"``), and an uninitialised settings service all
+    count as OFF. A 503 response with ``error_code="feature_disabled"``
+    lets MCP clients distinguish a disabled endpoint from a networking
+    outage. A bare GET on the MCP root never reaches this middleware:
+    :class:`StandaloneSseGetRejectionMiddleware` sits outside it and
+    rejects the standalone SSE stream with 405 regardless of the flag.
     """
 
     def __init__(
@@ -174,10 +188,15 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
         """Pass through only when the flag is explicitly on.
 
         Fails closed: an uninitialised settings service (getter
-        returns ``None``) and an absent settings row (``get_setting``
-        falls back to its ``default=False``) both short-circuit with
-        the same 503 ``feature_disabled`` response as an explicit
-        ``False`` flag.
+        returns ``None``), an absent settings row (``get_setting``
+        falls back to its ``default=False``), and a malformed stored
+        value all short-circuit with the same 503
+        ``feature_disabled`` response as an explicit ``False`` flag.
+        The cached value is judged by the strict
+        :func:`ai_integration_flag_enabled` predicate because a REST
+        settings write leaves the request body string in the cache
+        verbatim — ``bool()`` would treat the raw strings ``'false'``
+        and ``'0'`` as enabled.
 
         Args:
             request: Incoming Starlette request.
@@ -190,7 +209,9 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
         settings_service = self._settings_service_getter()
         if settings_service is None:
             return _feature_disabled_response()
-        enabled = settings_service.get_setting(_FEATURE_FLAG_KEY, default=False)
+        enabled = ai_integration_flag_enabled(
+            settings_service.get_setting(AI_INTEGRATION_FLAG_KEY, default=False)
+        )
         if not enabled:
             return _feature_disabled_response()
         return await call_next(request)

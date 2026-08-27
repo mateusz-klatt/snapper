@@ -40,6 +40,8 @@ from snapper.application.ai_delegates.service import DelegateOperatorBindingErro
 from snapper.application.ai_delegates.service import DelegateProliferationError
 from snapper.application.ai_delegates.service import DelegateService
 from snapper.application.ai_delegates.service import InvalidOwnerPrincipalError
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import ai_integration_flag_enabled
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
@@ -63,7 +65,6 @@ _INVALID_PRINCIPAL = (
     "AI delegate management requires an authenticated principal with a "
     "populated user_public_id. Re-login to obtain a current token."
 )
-_AI_INTEGRATION_FLAG_KEY = "ai_integration_enabled"
 
 
 class AiIntegrationDisabledError(Exception):
@@ -96,17 +97,24 @@ def require_ai_integration_enabled(request: Request) -> None:
 
     Raises:
         AiIntegrationDisabledError: unless the flag is explicitly set
-            to ``true`` in the settings table. The gate fails closed:
-            an absent settings row and a not-yet-initialised settings
-            service both count as disabled, so operators must
-            explicitly enable the flag before the delegate surface
-            serves anything. Translated to a 503 JSONResponse with
-            the MCP-compatible ``{"error_code": "feature_disabled"}``
+            to ``true`` in the settings table. The cached value is
+            judged by the strict
+            :func:`ai_integration_flag_enabled` predicate — only the
+            parsed boolean ``True`` or the verbatim REST string
+            ``"true"`` opens the gate, because a REST settings write
+            leaves the raw request string in the cache and ``bool()``
+            would treat ``'false'`` / ``'0'`` / junk as enabled. The
+            gate fails closed: an absent settings row, a malformed
+            stored value, and a not-yet-initialised settings service
+            all count as disabled, so operators must explicitly
+            enable the flag before the delegate surface serves
+            anything. Translated to a 503 JSONResponse with the
+            MCP-compatible ``{"error_code": "feature_disabled"}``
             envelope by the app-level exception handler.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=False)
+    enabled = ai_integration_flag_enabled(
+        settings_service.get_setting(AI_INTEGRATION_FLAG_KEY, default=False)
         if settings_service is not None
         else False
     )
@@ -114,7 +122,7 @@ def require_ai_integration_enabled(request: Request) -> None:
         return
     raise AiIntegrationDisabledError(
         "AI integration is disabled. Enable the "
-        f"'{_AI_INTEGRATION_FLAG_KEY}' setting to activate the delegate surface."
+        f"'{AI_INTEGRATION_FLAG_KEY}' setting to activate the delegate surface."
     )
 
 

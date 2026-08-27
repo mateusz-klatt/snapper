@@ -6,6 +6,7 @@ from datetime import UTC
 from datetime import datetime
 from typing import Any
 from typing import cast
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from sqlalchemy import select
 from snapper.api.schemas.process import ProcessCreateBody
 from snapper.api.schemas.process import ProcessCreateRequest
 from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.settings import CREDENTIAL_KEY_PATTERNS
 from snapper.application.services.settings import SettingsService
 from snapper.application.services.settings import get_settings_service
@@ -39,6 +41,8 @@ from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.schemas.data import SettingChangedData
+from snapper.server.ai_delegate_routes import AiIntegrationDisabledError
+from snapper.server.ai_delegate_routes import require_ai_integration_enabled
 from snapper.server.process_routes import create_process_configuration
 from snapper.server.process_routes import list_process_runs
 from snapper.strategies.base import BaseStrategy
@@ -678,6 +682,182 @@ class TestSettingsService:
             assert closed[0].value == "original"
             assert active[0].value == "updated"
             assert closed[0].public_id == active[0].public_id
+
+    @pytest.mark.asyncio
+    async def test_update_setting_caches_rest_string_verbatim(self, init_db: None) -> None:
+        """update_setting caches the caller's string verbatim (no re-parse).
+
+        Contract pin for the raw-cache path the strict AI-flag
+        predicate must handle: the REST settings route passes the
+        string request body straight through, and ``update_setting``
+        assigns it to the cache without running ``_parse_value``. The
+        reader therefore sees ``'false'`` (a truthy string), not the
+        boolean ``False``, until the next startup load.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            await service.update_setting(AI_INTEGRATION_FLAG_KEY, "false")
+            assert service.get_setting(AI_INTEGRATION_FLAG_KEY) == "false"
+
+    @pytest.mark.asyncio
+    async def test_startup_load_parses_flag_strings_to_booleans(self, init_db: None) -> None:
+        """Stored ``'true'`` / ``'false'`` rows load as real booleans.
+
+        Contract pin for the startup path: ``_load_all_settings`` runs
+        every stored string through ``_parse_value``, so after a
+        restart the readers see parsed booleans — not the raw strings
+        the REST write left in the cache of the previous process.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        async with repo.session() as session:
+            for key, value in (("flag_on_key", "true"), ("flag_off_key", "false")):
+                session.add(
+                    Setting(
+                        key=key,
+                        value=value,
+                        category="test",
+                        is_encrypted=False,
+                        timestamp=datetime.now(UTC),
+                        session_id="test-session",
+                        sequence_id=1,
+                    )
+                )
+            await session.commit()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+        assert service.get_setting("flag_on_key") is True
+        assert service.get_setting("flag_off_key") is False
+
+    @pytest.mark.asyncio
+    async def test_delete_setting_closes_row_evicts_cache_and_broadcasts(
+        self, init_db: None
+    ) -> None:
+        """delete_setting mirrors update_setting's invalidation contract.
+
+        Given: an active setting row whose value is cached,
+        When: ``delete_setting`` runs,
+        Then: it returns True, the active row is bitemporally closed,
+            the cache entry is evicted (readers fall back to their
+            default immediately — no restart), and the change is
+            broadcast through the same ``_broadcast_change`` path an
+            update uses, with an empty-string value (the wire schema
+            has no delete marker).
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock) as broadcast,
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            await service.update_setting("doomed_key", "some_value", category="test")
+            assert service.get_setting("doomed_key") == "some_value"
+            deleted = await service.delete_setting("doomed_key", updated_by="admin")
+            assert deleted is True
+            assert service.get_setting("doomed_key", default="absent") == "absent"
+            broadcast.assert_awaited_with("doomed_key", "", "test", "admin", now=ANY)
+        async with repo.session() as session:
+            rows = (
+                (await session.execute(select(Setting).where(Setting.key == "doomed_key")))
+                .scalars()
+                .all()
+            )
+            assert rows
+            assert all(row.known_to != KNOWN_TO_MAX for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_delete_setting_missing_key_returns_false_and_evicts_cache(
+        self, init_db: None
+    ) -> None:
+        """No active row → False, defensive cache eviction, no broadcast.
+
+        Given: a cache entry with no backing active DB row (simulated
+            desync — a legitimate cache entry always has one),
+        When: ``delete_setting`` runs for that key,
+        Then: it returns False so the route can 404, the stray cache
+            entry is still evicted defensively, and nothing is
+            broadcast because nothing changed in the database.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock) as broadcast,
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            service._cache["ghost_key"] = "true"
+            deleted = await service.delete_setting("ghost_key")
+            assert deleted is False
+            assert service.get_setting("ghost_key", default="absent") == "absent"
+            broadcast.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_delete_setting_closes_the_ai_gate_without_restart(self, init_db: None) -> None:
+        """Enable flag → gate open; delete the row → reader sees OFF.
+
+        End-to-end regression pin for the fail-stale-cache blocker:
+        the REST delete route used to close the DB row directly
+        without touching the settings cache, so a previously enabled
+        flag stayed effectively ON until restart.
+
+        Given: the AI-integration flag enabled through the same
+            service call the REST set route uses (string body
+            ``'true'``, cached verbatim) and a real reader
+            (``require_ai_integration_enabled``) observing the gate
+            open,
+        When: the flag row is deleted through
+            ``SettingsService.delete_setting`` — the service call the
+            REST delete route uses,
+        Then: the same reader immediately raises
+            :class:`AiIntegrationDisabledError` — no restart needed.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            await service.update_setting(AI_INTEGRATION_FLAG_KEY, "true", category="system")
+            request = MagicMock()
+            request.app.state.settings_service = service
+            require_ai_integration_enabled(request)
+            await service.delete_setting(AI_INTEGRATION_FLAG_KEY)
+            with pytest.raises(AiIntegrationDisabledError):
+                require_ai_integration_enabled(request)
 
     @pytest.mark.asyncio
     async def test_get_all_settings_after_updates(self, init_db: None) -> None:

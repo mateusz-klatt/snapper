@@ -407,22 +407,21 @@ class TestSettingsRoutes:
 
     @pytest.mark.asyncio
     async def test_remove_setting_found(self) -> None:
-        """Verify remove_setting temporally closes existing setting.
+        """Verify remove_setting delegates to SettingsService.delete_setting.
 
         Given: An existing setting in database,
         When: remove_setting is called with that key,
-        Then: Setting is closed via update (known_to=now) and success message is returned.
+        Then: The route calls ``SettingsService.delete_setting`` (which
+              closes the row, evicts the in-process cache, and
+              broadcasts — the same invalidation mechanism as an
+              update) and returns the success message.
         """
         mock_user = self._make_user(UserRole.ADMIN)
         mock_settings = MagicMock()
         mock_settings.db_url = "sqlite:///:memory:"
-        mock_repository = MockRepository()
-        mock_session = MockSession()
-        mock_setting = MagicMock()
-        mock_setting.key = "delete_key"
-        mock_setting.id = 42
-        mock_session.execute.return_value = MockResult([mock_setting])
-        mock_repository.session.return_value = mock_session
+        mock_settings.zmq_broker_xsub = "tcp://localhost:5555"
+        mock_settings_service = AsyncMock()
+        mock_settings_service.delete_setting.return_value = True
         body = RemoveSettingRequest(
             session_id="test-sid",
             sequence_id=0,
@@ -432,32 +431,36 @@ class TestSettingsRoutes:
         )
         with (
             patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
-            patch("snapper.config.settings_routes.get_repository", return_value=mock_repository),
+            patch(
+                "snapper.config.settings_routes.get_settings_service",
+                return_value=mock_settings_service,
+            ),
         ):
             mock_request = MagicMock()
             mock_request.app.state.rest_tracker = SequenceTracker()
             result = await remove_setting(
                 request=mock_request, key="delete_key", _body=body, user=mock_user, _csrf=None
             )
-        assert mock_session.execute.await_count == 2
-        mock_session.commit.assert_called_once()
+        mock_settings_service.delete_setting.assert_awaited_once_with(
+            key="delete_key", updated_by="test_user"
+        )
         assert result.payload == "Setting 'delete_key' deleted successfully"
 
     @pytest.mark.asyncio
     async def test_remove_setting_not_found(self) -> None:
         """Verify remove_setting raises 404 for non-existent setting.
 
-        Given: No setting with the specified key exists,
+        Given: No setting with the specified key exists (the service's
+            ``delete_setting`` reports no active row was closed),
         When: remove_setting is called with that key,
         Then: HTTPException with 404 status is raised.
         """
         mock_user = self._make_user(UserRole.ADMIN)
         mock_settings = MagicMock()
         mock_settings.db_url = "sqlite:///:memory:"
-        mock_repository = MockRepository()
-        mock_session = MockSession()
-        mock_session.execute.return_value = MockResult([])
-        mock_repository.session.return_value = mock_session
+        mock_settings.zmq_broker_xsub = "tcp://localhost:5555"
+        mock_settings_service = AsyncMock()
+        mock_settings_service.delete_setting.return_value = False
         body = RemoveSettingRequest(
             session_id="test-sid",
             sequence_id=0,
@@ -469,13 +472,19 @@ class TestSettingsRoutes:
         mock_request.app.state.rest_tracker = SequenceTracker()
         with (
             patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
-            patch("snapper.config.settings_routes.get_repository", return_value=mock_repository),
+            patch(
+                "snapper.config.settings_routes.get_settings_service",
+                return_value=mock_settings_service,
+            ),
             pytest.raises(HTTPException) as exc_info,
         ):
             await remove_setting(
                 request=mock_request, key="nonexistent_key", _body=body, user=mock_user, _csrf=None
             )
         assert exc_info.value.status_code == 404
+        mock_settings_service.delete_setting.assert_awaited_once_with(
+            key="nonexistent_key", updated_by="test_user"
+        )
 
 
 class TestPublicFeatureFlags:
@@ -524,6 +533,61 @@ class TestPublicFeatureFlags:
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is True
+
+    @pytest.mark.asyncio
+    async def test_raw_cached_string_false_reports_the_surface_closed(self) -> None:
+        """Verbatim REST write of ``'false'`` → endpoint surfaces False.
+
+        ``POST /api/settings/{key}/set`` accepts a string body and
+        ``SettingsService.update_setting`` caches it verbatim, so the
+        raw string ``'false'`` (truthy under ``bool()``) is exactly
+        what the reader sees after a disable written over REST. The
+        strict predicate must report the surface closed.
+        """
+        mock_request = MagicMock()
+        mock_request.app.state.rest_tracker = SequenceTracker()
+        mock_settings_service = MagicMock()
+        mock_settings_service.get_setting.return_value = "false"
+        mock_request.app.state.settings_service = mock_settings_service
+        response = await get_public_feature_flags(request=mock_request)
+        assert response.payload.ai_integration_enabled is False
+
+    @pytest.mark.asyncio
+    async def test_raw_cached_string_true_reports_the_surface_open(self) -> None:
+        """Verbatim REST write of ``'true'`` → endpoint surfaces True.
+
+        The documented enable flow writes ``{"value": "true"}`` through
+        the string-typed REST body; until restart the cache holds that
+        raw string. The strict predicate accepts exactly this
+        representation (it parses to boolean ``True`` on the next
+        startup load), so the endpoint reports the surface open
+        immediately — no restart required.
+        """
+        mock_request = MagicMock()
+        mock_request.app.state.rest_tracker = SequenceTracker()
+        mock_settings_service = MagicMock()
+        mock_settings_service.get_setting.return_value = "true"
+        mock_request.app.state.settings_service = mock_settings_service
+        response = await get_public_feature_flags(request=mock_request)
+        assert response.payload.ai_integration_enabled is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cached", ["False", "0", "yes", "junk", 1])
+    async def test_malformed_cached_values_report_the_surface_closed(self, cached: object) -> None:
+        """Any malformed cached value → endpoint surfaces False.
+
+        The gate fails closed on everything that is not an explicit
+        enable: truthy-but-malformed strings and non-boolean scalars
+        must all report the AI surface as disabled, matching what the
+        gated endpoints actually serve.
+        """
+        mock_request = MagicMock()
+        mock_request.app.state.rest_tracker = SequenceTracker()
+        mock_settings_service = MagicMock()
+        mock_settings_service.get_setting.return_value = cached
+        mock_request.app.state.settings_service = mock_settings_service
+        response = await get_public_feature_flags(request=mock_request)
+        assert response.payload.ai_integration_enabled is False
 
     @pytest.mark.asyncio
     async def test_response_envelope_has_provenance(self) -> None:

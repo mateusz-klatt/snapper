@@ -131,9 +131,12 @@ class FeatureFlagsPayload(StrictBody):
 
     Attributes:
         ai_integration_enabled: Whether the MCP sub-app is
-            activated. Defaults to ``True`` — operators must flip
-            the setting to ``False`` to disable the feature. When
-            disabled, the frontend hides the AI Integration
+            activated. The gate FAILS CLOSED: the feature is on only
+            when the ``ai_integration_enabled`` setting is explicitly
+            true — an absent settings row, a malformed stored value,
+            and a not-yet-initialised settings service all report
+            ``False``, so operators must explicitly enable the flag.
+            When disabled, the frontend hides the AI Integration
             navigation entry and the ``/api/mcp`` endpoint returns
             ``503 feature_disabled`` — always-mounted-but-gated
             semantics.

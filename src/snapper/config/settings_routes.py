@@ -44,7 +44,6 @@ from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Request
 from sqlalchemy import select
-from sqlalchemy import update
 
 from snapper.api.schemas.base import MessageResponse
 from snapper.api.schemas.health import SettingCategoriesResponse
@@ -62,6 +61,8 @@ from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
 from snapper.application.notify.push_beta import serialize_push_beta_config
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import ai_integration_flag_enabled
 from snapper.application.services.settings import get_settings_service
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
@@ -78,9 +79,6 @@ from snapper.server.json_body import openapi_schema
 router = APIRouter(prefix="/settings", tags=["settings"])
 
 _REST_STREAM = "rest.control"
-
-_AI_INTEGRATION_FLAG_KEY = "ai_integration_enabled"
-"""Key consulted by the MCP sub-app AND the public feature-flag endpoint."""
 
 
 @router.get("/features")
@@ -105,13 +103,16 @@ async def get_public_feature_flags(
         :class:`FeatureFlagsResponse` with the current
         ``ai_integration_enabled`` public feature flag state. The
         reported value mirrors the fail-closed gate on the AI
-        surface: an absent settings row and a not-yet-initialised
-        settings service both report ``False``, matching what
-        ``/api/mcp`` and ``/api/ai-delegates`` actually serve.
+        surface: the cached value is judged by the same strict
+        :func:`ai_integration_flag_enabled` predicate the gates use,
+        so an absent settings row, a malformed stored value, and a
+        not-yet-initialised settings service all report ``False``,
+        matching what ``/api/mcp`` and ``/api/ai-delegates``
+        actually serve.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    ai_integration_enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=False)
+    ai_integration_enabled = ai_integration_flag_enabled(
+        settings_service.get_setting(AI_INTEGRATION_FLAG_KEY, default=False)
         if settings_service is not None
         else False
     )
@@ -428,6 +429,13 @@ async def remove_setting(
 ) -> MessageResponse:
     """Remove a setting by key (soft-delete via bitemporal close).
 
+    Delegates to :meth:`SettingsService.delete_setting` instead of
+    closing the row directly so the delete propagates through the
+    same invalidation mechanism as an update: the in-process
+    settings cache is evicted (previously the deleted value —
+    e.g. an enabled feature flag — stayed served from cache until
+    restart) and the change is broadcast on ``system.settings``.
+
     Args:
         request: FastAPI request (provides REST tracker for provenance).
         key: The setting key to remove.
@@ -441,22 +449,18 @@ async def remove_setting(
         HTTPException: If setting not found.
     """
     settings = get_settings()
-    repository = get_repository(settings.db_url)
-    async with repository.session() as session:
-        result = await session.execute(
-            select(Setting).where(Setting.key == key, *where_active_now(Setting))
-        )
-        setting = result.scalar_one_or_none()
-        if not setting:
-            raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
-        now = datetime.now(UTC)
-        await session.execute(update(Setting).where(Setting.id == setting.id).values(known_to=now))
-        await session.commit()
+    settings_service = await get_settings_service(
+        settings.db_url,
+        settings.zmq_broker_xsub,
+    )
+    deleted = await settings_service.delete_setting(key=key, updated_by=user.username)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
     tracker: SequenceTracker = request.app.state.rest_tracker
     return MessageResponse(
         payload=f"Setting '{key}' deleted successfully",
         session_id=tracker.session_id,
         sequence_id=tracker.next_sequence(_REST_STREAM),
         public_id=str(uuid7()),
-        timestamp=now,
+        timestamp=datetime.now(UTC),
     )

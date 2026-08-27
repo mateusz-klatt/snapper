@@ -43,9 +43,18 @@ The `/api/mcp` sub-app is always mounted and gated by the
     ```
 
     Note: the REST settings write is cached verbatim as a string in the
-    serving process; the flag change takes effect only after the API
-    server restarts (setting values are parsed to booleans when settings
-    are loaded at startup).
+    serving process, and setting values are parsed to booleans only when
+    settings are loaded at startup. The gate therefore judges the cached
+    value with a strict predicate
+    (`ai_integration_flag_enabled` in
+    `src/snapper/application/services/ai_integration_flag.py`): exactly
+    the boolean `true` or the string `"true"` (case-insensitive) opens
+    the gate, so the REST write above takes effect immediately, without
+    a restart. Every other representation — the strings `"false"`, `"0"`,
+    or any malformed value — counts as disabled. Deleting the setting row
+    via `POST /api/settings/ai_integration_enabled/remove` also takes
+    effect immediately: the delete evicts the serving process's settings
+    cache through the same invalidation path an update uses.
 
 2. The feature endpoint itself is public, but the frontend route and
     navigation entry require `read:ai_integration`. The page derives all
@@ -60,8 +69,13 @@ The `/api/mcp` sub-app is always mounted and gated by the
 3. When the flag is on, the MCP endpoint requires every request to
     carry a valid `Authorization: Bearer <jwt>` header; anonymous
     requests receive `401 missing_bearer_token`. When the flag is off,
-    all requests — anonymous or authenticated — short-circuit to
-    `503 feature_disabled` before any token verification runs.
+    POST (JSON-RPC) and DELETE requests — anonymous or authenticated —
+    short-circuit to `503 feature_disabled` before any token
+    verification runs. One exception by design: a bare `GET` on the MCP
+    root is rejected `405 method_not_allowed` by the transport layer
+    (`StandaloneSseGetRejectionMiddleware`, which refuses the standalone
+    SSE stream) before the feature gate, so that request shape returns
+    405 whether the flag is on or off.
 
 Authorization uses each token's effective grant from Snapper's 34-permission
 catalogue, not a role hierarchy. Roles are named permission sets. The current
@@ -845,7 +859,8 @@ migrated.
 
 | Status | `error_code`               | When it fires                                    | Client action                                         |
 | ------ | -------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
-| 503    | `feature_disabled`         | Flag explicitly set to false                     | Show "AI Integration disabled" banner                 |
+| 405    | `method_not_allowed`       | Bare `GET` on the MCP root — the transport layer rejects the standalone SSE stream before the feature gate, flag on or off | Use JSON-RPC over `POST`; do not open the SSE stream  |
+| 503    | `feature_disabled`         | Fail-closed gate on `POST`/`DELETE`: flag not explicitly true (explicit false, absent row, malformed value, or settings service not yet initialised) | Show "AI Integration disabled" banner                 |
 | 429    | `rate_limit_exceeded`      | Per-principal MCP middleware quota exhausted     | Back off and retry after `Retry-After` seconds        |
 | 503    | `mcp_unavailable`          | Repository dep unavailable (lifespan not ready)  | Retry with backoff                                    |
 | 401    | `missing_bearer_token`     | No `Authorization: Bearer …` header              | Prompt user to authenticate                           |

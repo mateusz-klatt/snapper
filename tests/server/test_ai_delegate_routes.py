@@ -1620,6 +1620,63 @@ class TestAiDelegatesFeatureFlagGate:
         request.app.state.settings_service = settings_service
         ai_delegate_routes.require_ai_integration_enabled(request)
 
+    def test_raw_cached_string_false_fails_closed(self) -> None:
+        """Cached raw string ``'false'`` → the gate stays closed.
+
+        Regression pin for the strict-truthiness contract: a REST
+        settings write is cached VERBATIM by
+        ``SettingsService.update_setting``, so a disable written over
+        REST leaves the raw string ``'false'`` — truthy under
+        ``bool()`` — in the cache until restart. The strict predicate
+        must reject it.
+
+        Given: ``get_setting`` returns the raw string ``'false'``,
+        When: the dependency runs,
+        Then: it raises :class:`AiIntegrationDisabledError`.
+        """
+        settings_service = _Magic()
+        settings_service.get_setting.return_value = "false"
+        request = _Magic()
+        request.app.state.settings_service = settings_service
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
+            ai_delegate_routes.require_ai_integration_enabled(request)
+
+    def test_raw_cached_string_true_opens_the_gate(self) -> None:
+        """Cached raw string ``'true'`` → the dependency passes.
+
+        The documented enable flow writes ``{"value": "true"}``
+        through the string-typed REST body and the cache holds that
+        string verbatim until restart (startup load parses it to
+        boolean ``True``). The strict predicate accepts exactly this
+        representation so a REST enable takes effect immediately.
+
+        Given: ``get_setting`` returns the raw string ``'true'``,
+        When: the dependency runs,
+        Then: it returns ``None`` so the downstream route body runs.
+        """
+        settings_service = _Magic()
+        settings_service.get_setting.return_value = "true"
+        request = _Magic()
+        request.app.state.settings_service = settings_service
+        ai_delegate_routes.require_ai_integration_enabled(request)
+
+    @pytest.mark.parametrize("cached", ["False", "0", "yes", "junk", 1])
+    def test_malformed_cached_values_fail_closed(self, cached: object) -> None:
+        """Truthy-but-malformed cached values → the gate stays closed.
+
+        Given: ``get_setting`` returns a truthy-but-malformed value
+            (``'False'``, ``'0'``, ``'yes'``, junk, or the int ``1``),
+        When: the dependency runs,
+        Then: it raises :class:`AiIntegrationDisabledError` — only
+            ``True`` / ``'true'`` open the delegate surface.
+        """
+        settings_service = _Magic()
+        settings_service.get_setting.return_value = cached
+        request = _Magic()
+        request.app.state.settings_service = settings_service
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
+            ai_delegate_routes.require_ai_integration_enabled(request)
+
     def test_settings_service_missing_fails_closed(self) -> None:
         """Pre-lifespan startup (no settings service) → fail-closed.
 

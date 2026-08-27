@@ -21,6 +21,7 @@ import zmq
 import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.core.json_types import JsonValue
 from snapper.data.models import Setting
@@ -368,6 +369,66 @@ class SettingsService:
             f"Setting {key} updated to: {encrypted_value}"
             + (" (encrypted)" if is_encrypted else "")
         )
+
+    async def delete_setting(
+        self,
+        key: str,
+        updated_by: str | None = None,
+    ) -> bool:
+        """Soft-delete a setting and propagate through the update mechanism.
+
+        Mirrors :meth:`update_setting`'s three-step invalidation
+        contract so a delete can never leave a fail-stale cache:
+        (1) bitemporally close the active DB row, (2) evict the key
+        from the in-process cache so same-process readers observe the
+        deletion immediately (before this method existed, the REST
+        delete route closed the row directly and the previously
+        cached value — e.g. an enabled feature flag — stayed served
+        until restart), (3) broadcast the change on
+        ``system.settings`` exactly like an update does.
+
+        Broadcast semantics: the wire schema
+        (:class:`~snapper.messaging.schemas.data.SettingChangedData`)
+        has no delete marker, so the broadcast carries an
+        empty-string value. Listeners that re-read from the DB on any
+        settings frame (MarketStatsWorker, MarketPersistPolicy)
+        converge exactly; subscribers that assign the re-parsed value
+        into their process-local ``SettingsService`` cache hold ``""``
+        — falsy, and strictly safer than serving the stale pre-delete
+        value — until their next restart reloads from the DB and
+        drops the key. A true cross-process eviction would require a
+        wire-schema change.
+
+        Args:
+            key: Setting key to delete.
+            updated_by: Optional user identifier stamped on the
+                broadcast envelope for audit parity with updates.
+
+        Returns:
+            True when an active row existed and was closed. False when
+            no active row matched ``key`` — nothing is broadcast, but
+            the cache entry (which cannot legitimately exist without
+            an active row) is still evicted defensively.
+        """
+        repository = get_repository(self.db_url)
+        now = datetime.now(UTC)
+        async with repository.session() as session:
+            result = await session.execute(
+                select(Setting).where(Setting.key == key, *where_active_now(Setting))
+            )
+            setting = result.scalar_one_or_none()
+            if setting is None:
+                self._cache.pop(key, None)
+                return False
+            category = setting.category
+            await session.execute(
+                update(Setting).where(Setting.id == setting.id).values(known_to=now)
+            )
+            await session.commit()
+        self._cache.pop(key, None)
+        await self._broadcast_change(key, "", category, updated_by, now=now)
+        logger.info(f"Setting {key} deleted (row closed, cache evicted, change broadcast)")
+        return True
 
     async def _broadcast_change(
         self,

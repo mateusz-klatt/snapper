@@ -149,6 +149,73 @@ class TestFeatureFlagMiddleware:
         assert response.status_code == 401
         assert response.json()["error_code"] == "missing_bearer_token"
 
+    def test_raw_cached_string_false_keeps_the_gate_closed(self) -> None:
+        """Cached raw string ``'false'`` → 503 ``feature_disabled``.
+
+        Regression pin for the strict-truthiness contract: a REST
+        settings write is cached VERBATIM by
+        ``SettingsService.update_setting``, so an operator disabling
+        the feature over REST leaves the raw string ``'false'`` in
+        the cache until restart. That string is truthy under
+        ``bool()`` — the previous reader implementation would have
+        OPENED the gate on a disable.
+
+        Given: a settings service whose cached flag value is the raw
+            string ``'false'``,
+        When: a POST reaches the mount point,
+        Then: the strict predicate rejects it and the middleware
+            returns 503 ``feature_disabled``.
+        """
+        svc = Mock(spec=SettingsService)
+        svc.get_setting.return_value = "false"
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        client = TestClient(app)
+        response = client.post("/mcp", json={})
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
+
+    def test_raw_cached_string_true_opens_the_gate(self) -> None:
+        """Cached raw string ``'true'`` → gate opens (401 downstream).
+
+        The documented enable flow writes ``{"value": "true"}``
+        through the string-typed REST body and the cache holds that
+        string verbatim until restart (startup load would parse it to
+        boolean ``True``). The strict predicate accepts exactly this
+        representation so a REST enable takes effect immediately.
+
+        Given: a settings service whose cached flag value is the raw
+            string ``'true'``,
+        When: a POST without an Authorization header arrives,
+        Then: the feature gate admits it and the downstream bearer
+            middleware answers 401 ``missing_bearer_token``.
+        """
+        svc = Mock(spec=SettingsService)
+        svc.get_setting.return_value = "true"
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        client = TestClient(app)
+        response = client.post("/mcp", json={})
+        assert response.status_code == 401
+        assert response.json()["error_code"] == "missing_bearer_token"
+
+    @pytest.mark.parametrize("cached", ["False", "0", "yes", "junk", 1])
+    def test_malformed_cached_values_keep_the_gate_closed(self, cached: object) -> None:
+        """Truthy-but-malformed cached values → 503 ``feature_disabled``.
+
+        Given: a settings service whose cached flag value is a
+            truthy-but-malformed representation (``'False'``, ``'0'``,
+            ``'yes'``, junk, or the int ``1``),
+        When: a POST reaches the mount point,
+        Then: the gate fails closed with 503 ``feature_disabled`` —
+            only ``True`` / ``'true'`` open the surface.
+        """
+        svc = Mock(spec=SettingsService)
+        svc.get_setting.return_value = cached
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        client = TestClient(app)
+        response = client.post("/mcp", json={})
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
+
 
 class TestBearerAuthMiddleware:
     """Bearer-header requirements when the flag is on."""
