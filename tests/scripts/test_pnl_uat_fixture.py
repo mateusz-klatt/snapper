@@ -2007,3 +2007,29 @@ async def test_fixture_produces_exact_economics_markers_and_incompleteness(
         )
     assert engine_urls == [oss_seeded_db_url, oss_seeded_db_url]
     assert engine_urls[1] is oss_seeded_db_url
+
+
+@pytest.mark.asyncio
+async def test_foreign_journal_entries_mark_a_used_database(
+    oss_seeded_db_url: URL,
+) -> None:
+    """A journal entry from any non-seed source refuses the baseline.
+
+    Given: A fresh OSS baseline plus one journal entry sourced from candles,
+    When: The internal fixture seed runs its baseline verification,
+    Then: The provenance check refuses the database as previously used.
+    """
+    engine = create_async_engine(oss_seeded_db_url)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO pnl_evidence_journal (epoch, source, wallet_scope, "
+                "dependency_key, data_time) VALUES (1, 'candles', NULL, 'i1', NULL)"
+            )
+        )
+    await engine.dispose()
+    with pytest.raises(
+        pnl_uat_fixture.PnlUatFixtureError,
+        match="not a fresh migrated",
+    ):
+        await pnl_uat_fixture._seed_fixture_database_unchecked(oss_seeded_db_url, _ANCHOR)

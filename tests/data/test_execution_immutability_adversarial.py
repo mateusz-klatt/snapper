@@ -225,7 +225,11 @@ async def test_triggers_are_present_on_both_build_paths(
     for repository in (create_all_repository, migration_repository):
         async with repository.session() as s:
             names = [str(row[0]) for row in (await s.execute(text(_SQLITE_TRIGGER_QUERY)))]
-        assert names == ["executions_reject_delete", "executions_reject_update"]
+        assert names == [
+            "executions_pnl_journal_insert",
+            "executions_reject_delete",
+            "executions_reject_update",
+        ]
 
 
 def _replace_vectors(row_id: int) -> dict[str, Executable]:

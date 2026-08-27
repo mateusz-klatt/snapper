@@ -11,14 +11,19 @@ holds a session advisory lock on a dedicated connection.
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from snapper.data.repository import PnlScopePassLock
+from snapper.data.repository import PnlScopeSealRequest
 from snapper.data.repository import SQLAlchemyRepository
 
 _WALLET = "0000face-0000-7000-8000-0000000000a1"
@@ -288,6 +293,7 @@ async def test_a_failing_invalidate_still_closes_the_postgres_session() -> None:
     failed_unlock.scalar_one.return_value = False
     connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock])
     connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    connection.sync_connection = MagicMock()
     repo.engine = MagicMock()
     repo.engine.connect = AsyncMock(return_value=connection)
     held = await repo._try_acquire_postgres_pass_lock("scope-key")
@@ -303,6 +309,7 @@ async def test_a_failing_probe_invalidate_still_closes_the_session() -> None:
     connection = AsyncMock()
     connection.execute = AsyncMock(side_effect=asyncio.CancelledError())
     connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    connection.sync_connection = MagicMock()
     repo.engine = MagicMock()
     repo.engine.connect = AsyncMock(return_value=connection)
     with pytest.raises(RuntimeError, match="invalidate failed"):
@@ -352,3 +359,242 @@ async def test_a_failing_probe_close_still_disposes_the_sqlite_engine(tmp_path: 
         lock_engine.dispose.assert_awaited()
     finally:
         await repo.engine.dispose()
+
+
+async def test_a_failed_invalidate_terminates_at_the_driver_level() -> None:
+    """A release whose invalidate fails must tear the socket down synchronously.
+
+    A plain close after a failed invalidate would RETURN the still-locked
+    session to the pool behind a closed facade (reviewer-caught); asyncpg's
+    synchronous ``terminate`` is the only step no cancellation can interrupt.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    failed_unlock = MagicMock()
+    failed_unlock.scalar_one.return_value = False
+    connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock])
+    connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    connection.sync_connection = MagicMock()
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    with pytest.raises(RuntimeError, match="invalidate failed"):
+        await held.release()
+    connection.sync_connection.connection.dbapi_connection.terminate.assert_called_once_with()
+    connection.close.assert_awaited()
+
+
+async def test_a_failed_probe_invalidate_terminates_at_the_driver_level() -> None:
+    """The probe's uncertain path gets the same driver-level teardown."""
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=asyncio.CancelledError())
+    connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    connection.sync_connection = MagicMock()
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    with pytest.raises(RuntimeError, match="invalidate failed"):
+        await repo._try_acquire_postgres_pass_lock("scope-key")
+    connection.sync_connection.connection.dbapi_connection.terminate.assert_called_once_with()
+    connection.close.assert_awaited()
+
+
+async def test_the_driver_terminate_helper_logs_when_unreachable() -> None:
+    """A terminate-less or unreachable driver logs critically, never raises."""
+    from snapper.data.repository import _terminate_pass_lock_connection
+
+    bare = MagicMock()
+    bare.sync_connection = None
+    _terminate_pass_lock_connection(bare)
+    no_terminate = MagicMock()
+    del no_terminate.sync_connection.connection.dbapi_connection.terminate
+    _terminate_pass_lock_connection(no_terminate)
+
+
+async def test_a_cancelled_rollback_is_retryable_on_real_engines(tmp_path: Path) -> None:
+    """REAL two-engine proof: a cancelled release retries to a clean handover.
+
+    Cancellation lands inside ROLLBACK on the first release, so the EXCLUSIVE
+    lock is still held; the retained action re-runs the terminal cleanup and
+    a SECOND engine over the same file must then acquire — the mock suites
+    cannot prove this handover (reviewer-caught).
+    """
+    url = f"sqlite+aiosqlite:///{tmp_path / 'retry.db'}"
+    first = SQLAlchemyRepository(url)
+    second = SQLAlchemyRepository(url)
+    try:
+        held = await first.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
+        assert held is not None
+        assert await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD") is None
+        original = AsyncConnection.exec_driver_sql
+        calls = {"count": 0}
+
+        async def cancelling_once(
+            self: AsyncConnection, statement: str, *args: object, **kwargs: object
+        ) -> object:
+            if statement == "ROLLBACK":
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise asyncio.CancelledError()
+            return await original(self, statement, *args, **kwargs)
+
+        with patch.object(AsyncConnection, "exec_driver_sql", cancelling_once):
+            with pytest.raises(asyncio.CancelledError):
+                await held.release()
+            await held.release()
+        reacquired = await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
+        assert reacquired is not None
+        await reacquired.release()
+    finally:
+        await first.engine.dispose()
+        await second.engine.dispose()
+
+
+async def test_a_failing_close_still_frees_the_file_lock_on_real_engines(
+    tmp_path: Path,
+) -> None:
+    """REAL two-engine proof: the invalidate fallback frees the sidecar lock.
+
+    ``dispose`` cannot end a checked-out connection (reviewer-caught pool
+    contract), so a failing ``close`` falls back to ``invalidate``, which
+    hard-closes the DBAPI connection — proven here by the second engine
+    actually acquiring afterwards.
+    """
+    url = f"sqlite+aiosqlite:///{tmp_path / 'closefail.db'}"
+    first = SQLAlchemyRepository(url)
+    second = SQLAlchemyRepository(url)
+    try:
+        held = await first.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
+        assert held is not None
+        original_close = AsyncConnection.close
+        calls = {"count": 0}
+
+        async def failing_once(self: AsyncConnection, *args: object, **kwargs: object) -> None:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("close failed")
+            await original_close(self, *args, **kwargs)
+
+        with (
+            patch.object(AsyncConnection, "close", failing_once),
+            pytest.raises(RuntimeError, match="close failed"),
+        ):
+            await held.release()
+        reacquired = await second.try_acquire_pnl_scope_pass_lock(_WALLET, "live", "USD")
+        assert reacquired is not None
+        await reacquired.release()
+    finally:
+        await first.engine.dispose()
+        await second.engine.dispose()
+
+
+async def test_a_released_postgres_fence_retries_as_a_no_op() -> None:
+    """A retry after a confirmed unlock is a clean no-op inside the closure.
+
+    The first release confirms the unlock (the lock is PROVABLY gone) but
+    raises on the trailing close, so the holder retains the action; the
+    retry must return cleanly without another unlock round-trip instead of
+    erroring against the dead connection.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    confirmed_unlock = MagicMock()
+    confirmed_unlock.scalar_one.return_value = True
+    connection.execute = AsyncMock(side_effect=[acquired_result, confirmed_unlock])
+    connection.close = AsyncMock(side_effect=[RuntimeError("close failed"), None])
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    with pytest.raises(RuntimeError, match="close failed"):
+        await held.release()
+    await held.release()
+    assert connection.execute.await_count == 2
+
+
+async def test_an_unterminatable_connection_keeps_the_release_retryable() -> None:
+    """When even the driver terminate is unreachable, nothing marks released.
+
+    The helper returns ``False`` for an unreachable driver connection, so
+    the closure keeps its non-released state and the retained action stays
+    retryable — the outcome the terminal-state contract requires when no
+    step could PROVE the server-side lock gone.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    failed_unlock = MagicMock()
+    failed_unlock.scalar_one.return_value = False
+    connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock])
+    connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    connection.sync_connection = None
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    with pytest.raises(RuntimeError, match="invalidate failed"):
+        await held.release()
+    connection.close.assert_awaited()
+
+
+async def test_the_postgres_seal_branch_locks_the_epoch_row() -> None:
+    """The PostgreSQL seal path takes FOR UPDATE on the epoch row.
+
+    The dialect branch cannot run against SQLite, so the session is doubled
+    just enough to walk the transaction: the epoch select must carry the
+    row lock, and the clean outcome advances the cursor.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    repo.engine = MagicMock()
+    repo.engine.url.get_dialect.return_value.name = "postgresql"
+    statements: list[str] = []
+    epoch_result = MagicMock()
+    epoch_result.scalar_one.return_value = 5
+    hits_result = MagicMock()
+    hits_result.one.return_value = (0, None, None, 0)
+    seal_row_result = MagicMock()
+    seal_row_result.scalar_one_or_none.return_value = None
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=[epoch_result, hits_result, seal_row_result])
+    session.add = MagicMock()
+
+    def record_statement(statement: object) -> None:
+        statements.append(" ".join(str(statement).split()))
+
+    original_execute = session.execute
+
+    async def recording_execute(statement: object, *args: object, **kwargs: object) -> object:
+        record_statement(statement)
+        return await original_execute(statement, *args, **kwargs)
+
+    session.execute = recording_execute
+
+    @asynccontextmanager
+    async def fake_session() -> AsyncIterator[AsyncMock]:
+        yield session
+
+    repo.session = fake_session
+    outcome = await repo.seal_pnl_scope_pass(
+        PnlScopeSealRequest(
+            scope_key="pg-scope",
+            wallet_public_id="w1",
+            intent_key="pnl.recompute_intent.pg",
+            expected_pass=None,
+            journal_floor_epoch=0,
+            sealed_through=datetime(2026, 7, 20, 12, 2, tzinfo=UTC),
+            bus_time=datetime.now(UTC),
+            session_id="s",
+            sequence_id=1,
+        )
+    )
+    assert outcome.sealed is True
+    assert outcome.journal_epoch == 5
+    assert "FOR UPDATE" in statements[0]
+    session.add.assert_called_once()
+    session.commit.assert_awaited()

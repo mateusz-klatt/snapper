@@ -131,6 +131,7 @@ from sqlalchemy.engine import Engine as SyncEngine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -234,6 +235,9 @@ from snapper.data.models import Order
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
+from snapper.data.models import PnlEvidenceEpoch
+from snapper.data.models import PnlEvidenceJournal
+from snapper.data.models import PnlScopeSeal
 from snapper.data.models import PortfolioDriftEpisode
 from snapper.data.models import PortfolioPnlPoint
 from snapper.data.models import PortfolioReconciliationMethodConfig
@@ -3330,6 +3334,70 @@ class Repository(ABC):
         from the anchor, which is evidence that must itself be read under the
         fence, and a wallet-coarse fence is strictly safer than an epoch-fine
         one.
+        """
+        ...
+
+    @abstractmethod
+    async def read_pnl_evidence_epoch(self) -> int:
+        """Read the current transactional evidence epoch without locking.
+
+        Returns:
+            The epoch value every evidence writer bumps under the singleton
+            row lock; the seal records this BEFORE its verification compute
+            as the floor of the journal window it must inspect.
+        """
+        ...
+
+    @abstractmethod
+    async def read_pnl_scope_seal(self, scope_key: str) -> PnlScopeSealState | None:
+        """Read one scope's persisted seal cursor, or ``None`` before any seal."""
+        ...
+
+    @abstractmethod
+    async def find_pnl_evidence_invalidation(
+        self,
+        wallet_public_id: str,
+        floor_epoch: int,
+        through: datetime,
+    ) -> PnlEvidenceInvalidation | None:
+        """Find journaled evidence mutations intersecting one scope's window.
+
+        A plain read (no lock): the per-tick re-arm check that makes a
+        historical restatement committing AFTER a clear detectable on the
+        very next tick, with or without a standing intent.
+
+        Args:
+            wallet_public_id: The scope's wallet; ``NULL``-scoped journal
+                entries always intersect.
+            floor_epoch: Exclusive lower epoch bound (the persisted
+                ``sealed_epoch``).
+            through: Inclusive upper data-time bound (the current closing
+                horizon); ``NULL`` data-time entries always intersect.
+
+        Returns:
+            The intersecting summary, or ``None`` when nothing intersects.
+        """
+        ...
+
+    @abstractmethod
+    async def seal_pnl_scope_pass(self, request: PnlScopeSealRequest) -> PnlScopeSealOutcome:
+        """Atomically verify the journal window, clear the intent, advance the seal.
+
+        ONE transaction (reviewer-required linearizable seal): lock the
+        singleton epoch row — every evidence writer's trigger locks the same
+        row first inside its own transaction, so a writer either committed
+        before this lock (its journal rows are visible below the epoch read
+        here) or blocks until the seal commits — then refuse when any
+        journal entry in ``(floor, now]`` intersects the scope's sealed
+        window, else clear the durable intent (generation-guarded SCD2
+        supersede to the empty-string sentinel, in this same transaction)
+        and advance the scope's ``{sealed_epoch, sealed_through}`` cursor.
+
+        Args:
+            request: The scope, window, generation, and clock binding.
+
+        Returns:
+            The outcome: sealed, or refused with the intersecting evidence.
         """
         ...
 
@@ -9234,6 +9302,108 @@ def _register_sqlite_fk_pragma(engine: Any) -> None:
             _live_aiosqlite_connections.pop(id(driver_connection), None)
 
 
+@dataclass(frozen=True, slots=True)
+class PnlScopeSealState:
+    """One scope's persisted seal cursor: the epoch and horizon last sealed."""
+
+    sealed_epoch: int
+    sealed_through: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PnlEvidenceInvalidation:
+    """Journaled evidence mutations intersecting one scope's sealed window.
+
+    ``earliest_data_time`` is ``None`` when at least one intersecting entry
+    carries no data-time at all (an author-time-only or ``NULL``-scoped
+    mutation) — the caller must then fall back to the maximal window.
+    """
+
+    entry_count: int
+    max_epoch: int
+    earliest_data_time: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class PnlScopeSealRequest:
+    """The binding one linearizable seal transaction operates on.
+
+    ``expected_pass`` is the intent generation this instance stamped;
+    ``None`` means the pass wrote no intent and only the cursor advances.
+    ``journal_floor_epoch`` is the epoch read BEFORE the pass's
+    verification compute, so the seal inspects exactly the window a
+    concurrent writer could have slipped into.
+    """
+
+    scope_key: str
+    wallet_public_id: str
+    intent_key: str
+    expected_pass: str | None
+    journal_floor_epoch: int
+    sealed_through: datetime
+    bus_time: datetime
+    session_id: str
+    sequence_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class PnlScopeSealOutcome:
+    """The seal transaction's terminal verdict.
+
+    ``reason`` is ``None`` on success, ``"journal_hit"`` when intersecting
+    evidence mutations refused the seal, and ``"intent_generation"`` when
+    another writer's generation held the intent.
+    """
+
+    sealed: bool
+    reason: str | None
+    journal_epoch: int
+    invalidation: PnlEvidenceInvalidation | None
+
+
+def _terminate_pass_lock_connection(connection: AsyncConnection) -> bool:
+    """Terminate the fence connection at the DRIVER level, synchronously.
+
+    The last resort of the PostgreSQL release chain (reviewer-caught): when
+    ``invalidate`` itself fails or is cancelled, a plain ``close`` would
+    RETURN the still-advisory-locked session to the pool behind a closed
+    facade, unreachable for any retry. asyncpg's ``terminate`` is a
+    synchronous socket teardown — no await, so no cancellation can land
+    inside it — and PostgreSQL drops a terminated session's advisory locks
+    server-side. An unreachable or terminate-less driver connection is
+    logged critically instead of raising: this helper runs inside cleanup,
+    where a secondary failure must not mask the primary one.
+
+    Args:
+        connection: The dedicated fence connection to tear down.
+
+    Returns:
+        Whether the socket was definitively terminated (and with it the
+        server-side advisory lock provably dropped).
+    """
+    try:
+        sync_connection = connection.sync_connection
+        if sync_connection is None:
+            raise RuntimeError("fence connection carries no sync connection")
+        dbapi_connection = sync_connection.connection.dbapi_connection
+    except BaseException:
+        logger.critical(
+            "PnlScopePassLock: fence connection unreachable for driver-level "
+            "terminate; the advisory lock holds until server-side session death",
+            exc_info=True,
+        )
+        return False
+    terminate = getattr(dbapi_connection, "terminate", None)
+    if terminate is None:
+        logger.critical(
+            "PnlScopePassLock: fence driver connection exposes no terminate; "
+            "the advisory lock holds until server-side session death"
+        )
+        return False
+    terminate()
+    return True
+
+
 class PnlScopePassLock:
     """One held whole-pass exclusivity fence for a snapshotter sample scope.
 
@@ -10011,7 +10181,11 @@ class SQLAlchemyRepository(Repository):
             if not acquired:
                 try:
                     if not refused:
-                        await connection.invalidate()
+                        try:
+                            await connection.invalidate()
+                        except BaseException:
+                            _terminate_pass_lock_connection(connection)
+                            raise
                 finally:
                     await connection.close()
         if refused:
@@ -10023,8 +10197,23 @@ class SQLAlchemyRepository(Repository):
             The cleanup steps nest in ``finally`` blocks (reviewer-required):
             a cancellation or driver error inside ``invalidate`` must still
             reach ``close``, or the pooled connection — and with it the
-            session advisory lock — outlives the holder.
+            session advisory lock — outlives the holder. When ``invalidate``
+            itself fails, the DRIVER-level terminate runs before ``close``
+            (reviewer-caught): a plain close would RETURN the still-locked
+            session to the pool, while asyncpg's ``terminate`` is a
+            synchronous socket teardown — no await, so no cancellation can
+            land inside it — and a terminated session provably drops its
+            advisory locks server-side.
+
+            The closure tracks its own terminal state (reviewer-caught): a
+            confirmed unlock, a completed invalidate, and a definitive
+            driver terminate each PROVE the server-side lock is gone, so a
+            retry after such an attempt — even one that raised on a later
+            cleanup step — is a clean no-op instead of an error against an
+            already-dead connection.
             """
+            if release_state["released"]:
+                return
             unlocked = False
             try:
                 unlocked = bool(
@@ -10040,11 +10229,20 @@ class SQLAlchemyRepository(Repository):
                 )
             finally:
                 try:
-                    if not unlocked:
-                        await connection.invalidate()
+                    if unlocked:
+                        release_state["released"] = True
+                    else:
+                        try:
+                            await connection.invalidate()
+                            release_state["released"] = True
+                        except BaseException:
+                            if _terminate_pass_lock_connection(connection):
+                                release_state["released"] = True
+                            raise
                 finally:
                     await connection.close()
 
+        release_state = {"released": False}
         return PnlScopePassLock(_release)
 
     async def _try_acquire_sqlite_pass_lock(self, scope_key: str) -> PnlScopePassLock | None:
@@ -10099,17 +10297,254 @@ class SQLAlchemyRepository(Repository):
             Nested ``finally`` blocks (reviewer-required): a failure or
             cancellation inside ``close`` must still reach ``dispose``, or the
             sidecar engine keeps the file handle — and SQLite the ``EXCLUSIVE``
-            OS lock — alive past the holder.
+            OS lock — alive past the holder. ``dispose`` alone cannot end a
+            CHECKED-OUT connection (reviewer-caught, SQLAlchemy pool
+            contract), so a failed ``close`` falls back to ``invalidate``,
+            which hard-closes the underlying DBAPI connection through the
+            pool record and with it releases the sidecar file lock.
+
+            The closure tracks its own terminal state (reviewer-caught): a
+            completed ``close`` or ``invalidate`` PROVES the file lock is
+            gone — SQLite releases it with the connection regardless of the
+            interrupted ROLLBACK — so a retry after such an attempt is a
+            clean no-op instead of an error against a closed connection.
             """
+            if release_state["released"]:
+                return
             try:
                 await autocommit.exec_driver_sql("ROLLBACK")
             finally:
                 try:
-                    await connection.close()
+                    try:
+                        await connection.close()
+                        release_state["released"] = True
+                    except BaseException:
+                        await connection.invalidate()
+                        release_state["released"] = True
+                        raise
                 finally:
                     await lock_engine.dispose()
 
+        release_state = {"released": False}
         return PnlScopePassLock(_release)
+
+    async def read_pnl_evidence_epoch(self) -> int:
+        """Read the current transactional evidence epoch without locking."""
+        async with self.session() as session:
+            return (
+                await session.execute(
+                    select(PnlEvidenceEpoch.epoch).where(PnlEvidenceEpoch.id == 1)
+                )
+            ).scalar_one()
+
+    async def read_pnl_scope_seal(self, scope_key: str) -> PnlScopeSealState | None:
+        """Read one scope's persisted seal cursor, or ``None`` before any seal."""
+        async with self.session() as session:
+            row = (
+                await session.execute(
+                    select(PnlScopeSeal).where(PnlScopeSeal.scope_key == scope_key)
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            return PnlScopeSealState(
+                sealed_epoch=row.sealed_epoch, sealed_through=row.sealed_through
+            )
+
+    def _pnl_evidence_intersection_filters(
+        self, wallet_public_id: str, floor_epoch: int, through: datetime
+    ) -> list[ColumnElement[bool]]:
+        """Build the journal window/scope intersection predicate.
+
+        ``NULL`` wallet-scope entries (global tables) and ``NULL``
+        data-time entries (author-time-only mutations) ALWAYS intersect —
+        the conservative reading the trigger registry documents.
+        """
+        return [
+            PnlEvidenceJournal.epoch > floor_epoch,
+            or_(
+                PnlEvidenceJournal.wallet_scope.is_(None),
+                PnlEvidenceJournal.wallet_scope == wallet_public_id,
+            ),
+            or_(
+                PnlEvidenceJournal.data_time.is_(None),
+                PnlEvidenceJournal.data_time <= through,
+            ),
+        ]
+
+    async def find_pnl_evidence_invalidation(
+        self,
+        wallet_public_id: str,
+        floor_epoch: int,
+        through: datetime,
+    ) -> PnlEvidenceInvalidation | None:
+        """Find journaled evidence mutations intersecting one scope's window."""
+        async with self.session() as session:
+            count, max_epoch, earliest, null_times = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        func.max(PnlEvidenceJournal.epoch),
+                        func.min(PnlEvidenceJournal.data_time),
+                        func.count() - func.count(PnlEvidenceJournal.data_time),
+                    ).where(
+                        *self._pnl_evidence_intersection_filters(
+                            wallet_public_id, floor_epoch, through
+                        )
+                    )
+                )
+            ).one()
+            if not count:
+                return None
+            return PnlEvidenceInvalidation(
+                entry_count=count,
+                max_epoch=max_epoch,
+                earliest_data_time=None if null_times else earliest,
+            )
+
+    async def seal_pnl_scope_pass(self, request: PnlScopeSealRequest) -> PnlScopeSealOutcome:
+        """Atomically verify the journal window, clear the intent, advance the seal.
+
+        The epoch-row lock is the linearization point (reviewer-required):
+        every evidence writer's trigger locks the same row FIRST inside its
+        own transaction, so a writer either committed before this lock (its
+        journal rows are then visible below the epoch read here) or blocks
+        until this transaction commits. On SQLite the equivalent write lock
+        is taken by a self-assignment ``UPDATE`` of the epoch row. The
+        intent clear is the generation-guarded SCD2 supersede to the
+        empty-string sentinel executed IN THIS SAME transaction — the
+        snapshotter reads the intent through ``get_setting_fresh``, which
+        bypasses the settings cache, so no cache eviction or broadcast is
+        owed here.
+        """
+        async with self.session() as session:
+            if self.engine.url.get_dialect().name == "postgresql":
+                j_now = (
+                    await session.execute(
+                        select(PnlEvidenceEpoch.epoch)
+                        .where(PnlEvidenceEpoch.id == 1)
+                        .with_for_update()
+                    )
+                ).scalar_one()
+            else:
+                await session.execute(
+                    update(PnlEvidenceEpoch)
+                    .where(PnlEvidenceEpoch.id == 1)
+                    .values(epoch=PnlEvidenceEpoch.epoch)
+                )
+                j_now = (
+                    await session.execute(
+                        select(PnlEvidenceEpoch.epoch).where(PnlEvidenceEpoch.id == 1)
+                    )
+                ).scalar_one()
+            count, max_epoch, earliest, null_times = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        func.max(PnlEvidenceJournal.epoch),
+                        func.min(PnlEvidenceJournal.data_time),
+                        func.count() - func.count(PnlEvidenceJournal.data_time),
+                    ).where(
+                        PnlEvidenceJournal.epoch <= j_now,
+                        *self._pnl_evidence_intersection_filters(
+                            request.wallet_public_id,
+                            request.journal_floor_epoch,
+                            request.sealed_through,
+                        ),
+                    )
+                )
+            ).one()
+            if count:
+                await session.rollback()
+                return PnlScopeSealOutcome(
+                    sealed=False,
+                    reason="journal_hit",
+                    journal_epoch=j_now,
+                    invalidation=PnlEvidenceInvalidation(
+                        entry_count=count,
+                        max_epoch=max_epoch,
+                        earliest_data_time=None if null_times else earliest,
+                    ),
+                )
+            if request.expected_pass is not None and not await self._clear_intent_in_seal(
+                session, request
+            ):
+                await session.rollback()
+                return PnlScopeSealOutcome(
+                    sealed=False,
+                    reason="intent_generation",
+                    journal_epoch=j_now,
+                    invalidation=None,
+                )
+            seal_row = (
+                await session.execute(
+                    select(PnlScopeSeal)
+                    .where(PnlScopeSeal.scope_key == request.scope_key)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if seal_row is None:
+                session.add(
+                    PnlScopeSeal(
+                        scope_key=request.scope_key,
+                        sealed_epoch=j_now,
+                        sealed_through=request.sealed_through,
+                    )
+                )
+            else:
+                seal_row.sealed_epoch = j_now
+                seal_row.sealed_through = request.sealed_through
+            await session.commit()
+            return PnlScopeSealOutcome(
+                sealed=True, reason=None, journal_epoch=j_now, invalidation=None
+            )
+
+    async def _clear_intent_in_seal(
+        self, session: AsyncSession, request: PnlScopeSealRequest
+    ) -> bool:
+        """Clear the durable intent inside the seal transaction, CAS-guarded.
+
+        The stored payload is the settings-service serialization of
+        ``{"start": ..., "pass": ...}``; only the generation this instance
+        stamped may be cleared (reviewer-required CAS — the prior
+        read-check-write shape raced). An absent or already-cleared row
+        clears trivially; an unparseable payload refuses fail-closed.
+
+        Returns:
+            Whether the intent is cleared (or was already clear).
+        """
+        stored = (
+            await session.execute(
+                select(Setting)
+                .where(Setting.key == request.intent_key, Setting.known_to == KNOWN_TO_MAX)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if stored is None or stored.value == "":
+            return True
+        try:
+            payload = json.loads(stored.value)
+        except ValueError:
+            return False
+        if not isinstance(payload, dict) or payload.get("pass") != request.expected_pass:
+            return False
+        await close_and_insert(
+            session=session,
+            model=Setting,
+            match_filters=[Setting.key == request.intent_key],
+            new_values={
+                "key": request.intent_key,
+                "value": "",
+                "category": "system",
+                "description": None,
+                "is_encrypted": False,
+                "updated_by": None,
+                "session_id": request.session_id,
+                "sequence_id": request.sequence_id,
+            },
+            bus_time=request.bus_time,
+        )
+        return True
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

@@ -65,6 +65,7 @@ from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import Operator
 from snapper.data.models import Order
+from snapper.data.models import PnlEvidenceJournal
 from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
@@ -130,6 +131,7 @@ _OSS_BASELINE_REFUSAL: Final[str] = (
 )
 _OSS_BASELINE_TABLE_COUNTS: Final[dict[str, int]] = {
     "operators": 1,
+    "pnl_evidence_epoch": 1,
     "settings": 13,
     "symbol_aliases": 36,
     "symbol_exchange_capabilities": 20,
@@ -859,12 +861,50 @@ async def _require_canonical_symbol_seed_baseline(session: AsyncSession) -> None
         raise PnlUatFixtureError(_OSS_BASELINE_REFUSAL)
 
 
+async def _require_untouched_table_counts(session: AsyncSession) -> None:
+    """Require every mapped table to match the fresh-baseline row inventory.
+
+    The evidence journal is build-path dependent (a migrated database
+    journals the seed's symbol inserts through the 0053 triggers; a patched
+    ``create_all`` test build carries no triggers), so its check is
+    provenance-based instead of a count: any entry from a source other than
+    ``symbols`` marks a previously used database.
+
+    Args:
+        session: Transactional session used for baseline reads.
+
+    Raises:
+        PnlUatFixtureError: If any table differs from the fresh baseline.
+    """
+    for table in Base.metadata.sorted_tables:
+        if table.name == "pnl_evidence_journal":
+            continue
+        expected_count = _OSS_BASELINE_TABLE_COUNTS.get(table.name, 0)
+        count = (await session.execute(select(func.count()).select_from(table))).scalar_one()
+        if int(count) != expected_count:
+            raise PnlUatFixtureError(_OSS_BASELINE_REFUSAL)
+    foreign_journal = (
+        await session.execute(
+            select(func.count())
+            .select_from(PnlEvidenceJournal)
+            .where(PnlEvidenceJournal.source != "symbols")
+        )
+    ).scalar_one()
+    if int(foreign_journal) != 0:
+        raise PnlUatFixtureError(_OSS_BASELINE_REFUSAL)
+
+
 async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     """Require the exact migrated and bundled-OSS-seeded database baseline.
 
     Every mapped table that the OSS seed does not populate must be empty. The
     nine populated tables must retain their exact row counts, while the users,
-    settings, symbols, wallet, and credential are checked semantically. This
+    settings, symbols, wallet, and credential are checked semantically. The
+    evidence journal is build-path dependent (a migrated database journals
+    the seed's symbol inserts through the 0053 triggers; a patched
+    ``create_all`` test build carries no triggers), so its check is
+    provenance-based instead of a count: any entry from a source other than
+    ``symbols`` marks a previously used database. This
     prevents a merely prefix-named but previously used database from being
     mistaken for a disposable UAT target.
 
@@ -874,11 +914,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     Raises:
         PnlUatFixtureError: If any row differs from the expected fresh baseline.
     """
-    for table in Base.metadata.sorted_tables:
-        expected_count = _OSS_BASELINE_TABLE_COUNTS.get(table.name, 0)
-        count = (await session.execute(select(func.count()).select_from(table))).scalar_one()
-        if int(count) != expected_count:
-            raise PnlUatFixtureError(_OSS_BASELINE_REFUSAL)
+    await _require_untouched_table_counts(session)
     user_rows = (await session.execute(select(User).order_by(User.id))).scalars().all()
     users = {
         user.username: (

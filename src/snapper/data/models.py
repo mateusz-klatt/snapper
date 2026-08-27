@@ -44,6 +44,7 @@ from snapper.data.ledger_triggers import (
     install_execution_annulment_visibility_immutability_triggers,
 )
 from snapper.data.ledger_triggers import install_execution_immutability_triggers
+from snapper.data.pnl_evidence_journal_triggers import install_pnl_evidence_journal_triggers
 
 KNOWN_TO_MAX = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
 
@@ -5855,3 +5856,98 @@ class InstrumentFeedHealth(Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     snapshot_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+
+
+class PnlEvidenceEpoch(Base):
+    """Single-row transactional epoch every evidence writer locks and bumps.
+
+    The journal triggers ``UPDATE`` this row FIRST inside each writer's
+    transaction (reviewer-required): the row lock serializes every evidence
+    writer against the seal's clear transaction, and the returned epoch —
+    not a serial id — orders journal entries by COMMIT visibility, closing
+    the sequence-allocation/commit-reorder hole. Seeded with ``id=1,
+    epoch=0`` by the migration and the ``create_all`` hook alike.
+    """
+
+    __tablename__ = "pnl_evidence_epoch"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class PnlEvidenceJournal(Base):
+    """Append-only record of every mutation of every P&L evidence table.
+
+    Rows are written exclusively by the database triggers installed from
+    :mod:`snapper.data.pnl_evidence_journal_triggers`, inside the mutating
+    transaction and stamped with the epoch that transaction took under the
+    :class:`PnlEvidenceEpoch` row lock. ``wallet_scope IS NULL`` means the
+    mutation may affect EVERY dependent scope; ``data_time IS NULL`` means
+    the row carries only author-time and always intersects a sealed window.
+    Retention note: entries at or below the minimum persisted sealed epoch
+    across all scopes are the only ones ever safe to prune; nothing prunes
+    them yet, and any future pruner must enforce that floor.
+    """
+
+    __tablename__ = "pnl_evidence_journal"
+    __table_args__ = (
+        Index("ix_pnl_evidence_journal_epoch", "epoch"),
+        Index("ix_pnl_evidence_journal_scope_time", "wallet_scope", "data_time"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    wallet_scope: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    dependency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    data_time: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+
+
+class PnlScopeSeal(Base):
+    """One scope's durable seal cursor: {sealed_epoch, sealed_through}.
+
+    Advanced ATOMICALLY inside the seal transaction, only after the pass's
+    writes applied and every generation check held (reviewer-required). The
+    per-tick re-arm check compares the journal against ``sealed_epoch``:
+    hits at or below ``sealed_through`` re-arm history, hits in the newly
+    closing band force a recompute of that band BEFORE the cursor may
+    advance.
+    """
+
+    __tablename__ = "pnl_scope_seals"
+
+    scope_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    sealed_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sealed_through: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+
+
+@event.listens_for(PnlEvidenceEpoch.__table__, "after_create")
+def _seed_pnl_evidence_epoch(target: object, connection: Connection, **kw: object) -> None:
+    """Seed the singleton epoch row when the table is freshly created.
+
+    Mirrors the migration's seed so every ``create_all``-built database —
+    the test and in-memory fixtures Alembic never touches — carries the row
+    the journal triggers lock.
+    """
+    connection.execute(text("INSERT INTO pnl_evidence_epoch (id, epoch) VALUES (1, 0)"))
+
+
+@event.listens_for(Base.metadata, "after_create")
+def _install_pnl_evidence_journal_triggers_hook(
+    target: object, connection: Connection, **kw: object
+) -> None:
+    """Install the evidence-journal triggers after a full ``create_all``.
+
+    The triggers reference fourteen source tables plus the journal and
+    epoch tables, so a per-table hook cannot order them; the metadata-level
+    hook fires once after the whole ``create_all`` pass. Guarded on the
+    journal table actually existing (a partial ``create_all`` over a subset
+    of tables must not install triggers against absent sources) and
+    idempotent on both dialects.
+    """
+    created = kw.get("tables")
+    if isinstance(created, (list, tuple, set)) and PnlEvidenceJournal.__table__ not in created:
+        return
+    install_pnl_evidence_journal_triggers(connection)

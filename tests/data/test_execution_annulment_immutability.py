@@ -281,6 +281,7 @@ async def test_manifest_triggers_are_present_on_both_build_paths(
         async with repository.session() as s:
             names = [str(row[0]) for row in (await s.execute(text(_SQLITE_TRIGGER_QUERY)))]
         assert names == [
+            "execution_annulments_pnl_journal_insert",
             "execution_annulments_reject_delete",
             "execution_annulments_reject_update",
         ]

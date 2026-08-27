@@ -117,6 +117,7 @@ from snapper.application.process_manager.executor_topology import resolve_execut
 from snapper.application.services.settings import SettingsService
 from snapper.core.json_types import JsonValue
 from snapper.data.repository import PnlScopePassLock
+from snapper.data.repository import PnlScopeSealRequest
 from snapper.data.repository import PortfolioPnlSampleConflictError
 from snapper.data.repository import PortfolioPnlSampleQuery
 from snapper.data.repository import PortfolioPnlSampleScope
@@ -140,6 +141,24 @@ _SCOPE_SKIP_NO_SPOT_VENUES: Final[str] = "no_spot_venues"
 _MINUTE: Final[timedelta] = timedelta(minutes=1)
 _POOL_KEY_ESTIMATE: Final[int] = 1
 _RELEASE_ATTEMPTS: Final[int] = 3
+_RELEASE_ATTEMPT_TIMEOUT_S: Final[float] = 30.0
+_LATENESS_WINDOW: Final[timedelta] = timedelta(minutes=10)
+"""Freshness bound of the sealed horizon ``H = floor(pass_as_of) - window``.
+
+Every planned write, the seal's verification recompute, and the durable
+cursor advance cover ONLY minutes at or below ``H`` (reviewer-required):
+minutes above ``H`` are never declared recovered, so the constant stream of
+ordinary tail ingest cannot collide with the seal's journal window, and a
+restatement landing in the tail is guaranteed to be inspected when the
+closing band ``(sealed_through, H']`` of a later pass reaches it. The
+constant is a FRESHNESS bound, never a correctness heuristic — the journal
+below ``H`` has no age filter of any kind. The pinned invariant
+``FINALIZATION_LAG < _LATENESS_WINDOW <= SELF_HEAL_LOOKBACK`` keeps sealed
+minutes finalized on entry and still inside the self-heal window on exit.
+Durable samples therefore trail live time by up to ten minutes; the P&L
+timeline the operator watches is served by the LIVE read path and is
+unaffected.
+"""
 """Chunk-sizing pool estimate; the work-budget split is the true safety net."""
 
 _FAILURE_MESSAGES: Final[dict[str, str]] = {
@@ -175,9 +194,17 @@ _FAILURE_MESSAGES: Final[dict[str, str]] = {
         "PortfolioPnlSnapshotter: wallet %s catch-up plan cannot cover %s chunk "
         "minute(s) from %s; writing nothing fail-closed"
     ),
-    "evidence_revalidation": (
-        "PortfolioPnlSnapshotter: wallet %s valuation evidence changed between "
-        "capture and the end of the pass; keeping the recompute intent standing"
+    "output_revalidation": (
+        "PortfolioPnlSnapshotter: wallet %s staged engine output diverged on the "
+        "fresh verification run from %s; keeping the recompute intent standing"
+    ),
+    "evidence_journal": (
+        "PortfolioPnlSnapshotter: wallet %s evidence journal recorded mutations "
+        "inside the sealed window; intent folded to %s"
+    ),
+    "intent_generation": (
+        "PortfolioPnlSnapshotter: wallet %s durable intent carries another "
+        "writer's generation; leaving it standing and refusing the seal"
     ),
     "topology_revalidation": (
         "PortfolioPnlSnapshotter: wallet %s venue topology changed during the pass; "
@@ -406,6 +433,7 @@ class _ScopeContext:
     durable_baseline: dict[str, int]
     stale_version: bool
     pinned_replay_options: PnlSeriesReplayOptions
+    sealed_horizon: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,31 +470,23 @@ class _FencedScopeInputs:
     mint_identity_excluded: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _PassEvidenceRecord:
-    """One planned chunk's window and the digest of the evidence it consumed."""
-
-    chunk: ChunkWindow
-    digest: str
-
-
-def _canonical_evidence(value: object) -> object:
-    """Reduce one evidence object to a deterministic JSON-serializable shape.
+def _canonical_points(value: object) -> object:
+    """Reduce one engine output object to a deterministic JSON-serializable shape.
 
     Dataclasses become name-keyed mappings, mappings become key-sorted pair
     lists (keys stringified via ``repr`` so tuple keys stay distinct), and
     sequences keep their order. Datetimes serialize to ISO strings; anything
-    else that is not a JSON primitive falls back to ``repr``, so an unexpected
-    type changes the digest rather than crashing the seal.
+    else that is not a JSON primitive falls back to ``repr``, so an
+    unexpected type changes the digest rather than crashing the seal.
     """
     if is_dataclass(value) and not isinstance(value, type):
         return {
-            field.name: _canonical_evidence(getattr(value, field.name)) for field in fields(value)
+            field.name: _canonical_points(getattr(value, field.name)) for field in fields(value)
         }
     if isinstance(value, Mapping):
-        return sorted((repr(key), _canonical_evidence(item)) for key, item in value.items())
+        return sorted((repr(key), _canonical_points(item)) for key, item in value.items())
     if isinstance(value, (list, tuple)):
-        return [_canonical_evidence(item) for item in value]
+        return [_canonical_points(item) for item in value]
     if isinstance(value, datetime):
         return value.isoformat()
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -474,27 +494,21 @@ def _canonical_evidence(value: object) -> object:
     return repr(value)
 
 
-def _evidence_digest(
-    observations: dict[datetime, dict[str, VenueAccountObservationAttemptRow]],
-    evidence: ValuationEvidence,
-    position_versions: Sequence[PositionVersion],
-) -> str:
-    """Digest one chunk's full valuation-affecting evidence deterministically.
+def _points_digest(result: PnlWalletSeriesResult) -> str:
+    """Digest one staged chunk's full engine output deterministically.
 
-    Covers the per-minute venue account observations, the fiat and crypto
-    valuation planes (versions included), and the temporal position versions —
-    every input :meth:`PortfolioPnlSnapshotter._plan_chunk` values a minute
-    from. The seal recomputes this digest from FRESH reads and refuses to
-    clear the recompute intent on any difference, closing the window where an
-    external writer restates evidence after the pass captured it
-    (reviewer-required; a later wall-clock alone is not a generation seal).
+    The canonical SHA-256 over ``result.points`` is the pass's OUTPUT
+    generation (reviewer-approved D1): the seal re-runs the engine over the
+    same window at a fresh monotonic horizon and refuses the clear on any
+    difference, which folds every upstream engine input - lineage,
+    accruals, refs, mark candles, timeline FX - into the proof without
+    instrumenting the engine. Point order is preserved (the raw-grid guard
+    already pins it strictly ascending), numbers serialize through JSON
+    repr, and a semantically equivalent input change that leaves the
+    output identical passes BY DESIGN.
     """
     payload = json.dumps(
-        [
-            _canonical_evidence(observations),
-            _canonical_evidence(evidence),
-            _canonical_evidence(list(position_versions)),
-        ],
+        _canonical_points(list(result.points)),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -548,7 +562,8 @@ class PortfolioPnlSnapshotter:
         self._recompute_withheld_logged: dict[str, tuple[datetime, tuple[str, ...]]] = {}
         self._recompute_withheld: list[WithheldMinute] = []
         self._recompute_intent_pass: dict[str, str] = {}
-        self._pass_evidence: list[_PassEvidenceRecord] = []
+        self._pass_staged: list[tuple[ChunkWindow, str]] = []
+        self._pass_baseline: dict[str, int] = {}
         self._release_tasks: set[asyncio.Task[None]] = set()
         self._fx_shadow_pinning_enabled = resolve_enabled(os.environ.get(FX_SHADOW_PINNING_ENV_VAR))
         self._fx_shadow_context: FxShadowPinContext | None = None
@@ -584,7 +599,15 @@ class PortfolioPnlSnapshotter:
         await asyncio.sleep(0)
 
     async def stop(self) -> None:
-        """Signal the loop to exit, cancel + await its task."""
+        """Signal the loop to exit, cancel + await its task, drain releases.
+
+        The fence-release ladders run in their own shielded tasks, so a
+        stopping loop must WAIT for them (reviewer-caught): tearing the loop
+        down while a ladder is mid-cleanup would strand the held lock with
+        nobody left to retry. The drain is bounded by the same per-attempt
+        timeout the ladder uses; a ladder that cannot finish inside it is
+        logged critically and abandoned to session-death release.
+        """
         self._stopping.set()
         task = self._loop_task
         if task is not None and not task.done():
@@ -592,6 +615,18 @@ class PortfolioPnlSnapshotter:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._loop_task = None
+        pending = [release for release in self._release_tasks if not release.done()]
+        if pending:
+            done, still_pending = await asyncio.wait(
+                pending, timeout=_RELEASE_ATTEMPT_TIMEOUT_S * _RELEASE_ATTEMPTS
+            )
+            del done
+            if still_pending:
+                logger.critical(
+                    "PortfolioPnlSnapshotter: %s fence release(s) did not finish "
+                    "before stop; the fences hold until session death",
+                    len(still_pending),
+                )
 
     async def _loop(self) -> None:
         """Sleep then tick; repeat until cancelled.
@@ -828,28 +863,52 @@ class PortfolioPnlSnapshotter:
         """Retry the fence release to a terminal outcome, bounded and logged.
 
         :meth:`PnlScopePassLock.release` keeps its cleanup action across a
-        failed attempt, so each retry re-runs the full terminal cleanup. After
-        the ladder is exhausted the failure is logged at critical severity:
-        the PostgreSQL session or the SQLite sidecar handle then holds the
-        fence until the pooled session dies or the process exits, both of
-        which release it server-side — the scope stays fail-closed busy, never
-        double-written.
+        failed attempt, so each retry re-runs the full terminal cleanup. Each
+        attempt is BOUNDED by a timeout (reviewer-caught): a hung driver call
+        would otherwise pin the ladder forever with no retry and no critical
+        log. Cancellation carries an explicit two-sided policy
+        (reviewer-required): a real cancellation OF THIS TASK — the ladder
+        itself being torn down — propagates immediately without another
+        attempt, while a ``CancelledError`` raised from INSIDE the release
+        action (a cancelled driver await) counts as a failed attempt and is
+        retried, because swallowing it as terminal would strand the held
+        lock. After the ladder is exhausted the failure is logged at critical
+        severity: the PostgreSQL session or the SQLite sidecar handle then
+        holds the fence until the session dies or the process exits, both of
+        which release it server-side — the scope stays fail-closed busy,
+        never double-written.
 
         Args:
             pass_lock: The held fence to release.
         """
         for attempt in range(_RELEASE_ATTEMPTS):
             try:
-                await pass_lock.release()
+                await asyncio.wait_for(pass_lock.release(), timeout=_RELEASE_ATTEMPT_TIMEOUT_S)
                 return
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+                self._log_release_attempt_failure(attempt)
             except Exception:
-                if attempt + 1 == _RELEASE_ATTEMPTS:
-                    logger.critical(
-                        "PortfolioPnlSnapshotter: pass-fence release failed terminally "
-                        "after %s attempts; the fence holds until session death",
-                        _RELEASE_ATTEMPTS,
-                        exc_info=True,
-                    )
+                self._log_release_attempt_failure(attempt)
+
+    def _log_release_attempt_failure(self, attempt: int) -> None:
+        """Log a failed release attempt; the LAST one escalates to critical.
+
+        Runs inside the ladder's exception handler so ``exc_info`` still
+        carries the attempt's actual failure.
+
+        Args:
+            attempt: The zero-based index of the attempt that just failed.
+        """
+        if attempt + 1 == _RELEASE_ATTEMPTS:
+            logger.critical(
+                "PortfolioPnlSnapshotter: pass-fence release failed terminally "
+                "after %s attempts; the fence holds until session death",
+                _RELEASE_ATTEMPTS,
+                exc_info=True,
+            )
 
     async def _process_wallet_fenced(
         self,
@@ -957,6 +1016,7 @@ class PortfolioPnlSnapshotter:
             durable_baseline=durable_baseline,
             stale_version=stale_version,
             pinned_replay_options=pinned_replay_options,
+            sealed_horizon=as_of.replace(second=0, microsecond=0) - _LATENESS_WINDOW,
         )
 
     def _log_once(self, seen: set[str], wallet: str, detail: str, *, reason: str) -> None:
@@ -1016,12 +1076,16 @@ class PortfolioPnlSnapshotter:
             Whether this scope hit a reconcile or catch-up conflict this tick.
         """
         scope_key = self._scope_key(ctx)
-        self._pass_evidence = []
+        self._pass_staged = []
+        self._pass_baseline = {}
         baseline = self._baselines.get(scope_key, ctx.durable_baseline)
+        self._pass_baseline = dict(baseline)
         early_start = await self._early_recompute_start(repo, ctx)
         if early_start is not None and not await self._write_recompute_intent(ctx, early_start):
             return True
-        window = plan_catchup_window(ctx.as_of, ctx.last_minute, ctx.t0)
+        window = plan_catchup_window(
+            ctx.as_of, ctx.last_minute, ctx.t0, finalization_lag=_LATENESS_WINDOW
+        )
         try:
             catchup = (
                 await self._compute_catchup(repo, ctx, window, baseline)
@@ -1037,8 +1101,13 @@ class PortfolioPnlSnapshotter:
             )
             return True
         recompute_from = self._folded_recompute_start(ctx, early_start, catchup)
-        if recompute_from is not None and ctx.last_minute is not None:
-            if await self._recompute_forward(repo, ctx, recompute_from, ctx.last_minute, baseline):
+        recompute_tip = (
+            min(ctx.last_minute, ctx.sealed_horizon) if ctx.last_minute is not None else None
+        )
+        if recompute_from is not None and recompute_tip is not None:
+            if recompute_from <= recompute_tip and await self._recompute_forward(
+                repo, ctx, recompute_from, recompute_tip, baseline
+            ):
                 return True
         if catchup is not None:
             if await self._insert_catchup(repo, ctx, scope_key, catchup):
@@ -1046,70 +1115,122 @@ class PortfolioPnlSnapshotter:
         return await self._seal_scope_pass(repo, ctx)
 
     async def _seal_scope_pass(self, repo: Repository, ctx: _ScopeContext) -> bool:
-        """Revalidate the sealed verdict after the pass's LAST mutation, then clear.
+        """Verify every generation after the pass's LAST mutation, then seal.
 
-        Catch-up-only passes mutate durable rows too, so the fill-gap
-        revalidation must run after EVERY write of the pass, not only after a
-        recompute (reviewer-proven: a gap flipping during a catch-up insert
-        previously ended a clean pass with zero post-write probes). On a flip
-        the durable intent is written or kept standing — folded to the maximal
-        window — so the next tick's capture folds the flipped verdict and
-        fails the suffix closed; the intent clears only here, after a fully
-        applied and still-valid pass.
+        The seal opens by recording the journal floor ``J_pre`` (the
+        transactional evidence epoch BEFORE any verification read), then
+        checks three verification generations, and finally hands the
+        linearizable step to :meth:`Repository.seal_pnl_scope_pass`: ONE
+        transaction that locks the epoch row every evidence writer's
+        trigger locks first, refuses on any journal entry in
+        ``(J_pre, J_now]`` intersecting the sealed window at or below the
+        horizon, and otherwise clears the durable intent (CAS on this
+        instance's generation) and advances the scope's ``{sealed_epoch,
+        sealed_through}`` cursor atomically (reviewer-required; the prior
+        sequential probe-then-clear shape was a proven TOCTOU).
 
-        The seal checks THREE independent generations (reviewer-required; the
-        fill-gap pair alone was rejected as insufficient): the fill-gap
-        verdict, the valuation evidence every planned chunk consumed, and the
-        fenced venue topology. Any flip keeps the maximal intent standing —
-        a candle or FX restatement landing mid-pass has no later execution
-        trigger of its own, so refusing the clear here is the only durable
-        marker that makes the next pass fold the newer truth in.
+        The verification generations: the fill-gap fresh pair; the OUTPUT
+        stability of every staged chunk (the 5A engine re-runs at a fresh
+        monotonic clock over the same windows, baseline and pinned options,
+        and the canonical points digest must match, which folds every
+        upstream engine input - lineage, accruals, refs, mark candles,
+        timeline FX - into the proof without instrumenting the engine; a
+        semantically equivalent input change that leaves the output
+        identical passes BY DESIGN); and the fenced venue topology, which
+        a frozen context cannot re-derive on its own. Any flip keeps the
+        maximal intent standing and alarms.
 
         Returns:
             Whether the pass was refused at the seal (the flip case).
         """
+        journal_floor = await repo.read_pnl_evidence_epoch()
         if not await revalidate_wallet_pnl_series_read_evidence(
             repo, ctx.wallet_public_id, _LIVE_MODE, ctx.pinned_replay_options
         ):
             self._log_class(ctx.wallet_public_id, "recompute_revalidation")
             await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
             return True
-        if not await self._revalidate_pass_evidence(repo, ctx):
-            self._log_class(ctx.wallet_public_id, "evidence_revalidation")
-            await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
+        output_start = await self._verify_staged_outputs(repo, ctx)
+        if output_start is not None:
+            self._log_class(ctx.wallet_public_id, "output_revalidation", output_start)
+            await self._write_recompute_intent(ctx, max(ctx.t0 + _MINUTE, output_start))
             return True
         if not await self._revalidate_fenced_topology(repo, ctx):
             self._log_class(ctx.wallet_public_id, "topology_revalidation")
             await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
             return True
-        await self._clear_recompute_intent(ctx)
-        return False
+        return await self._seal_atomically(repo, ctx, journal_floor)
 
-    async def _revalidate_pass_evidence(self, repo: Repository, ctx: _ScopeContext) -> bool:
-        """Re-read every planned chunk's evidence FRESH and compare digests.
+    async def _seal_atomically(
+        self, repo: Repository, ctx: _ScopeContext, journal_floor: int
+    ) -> bool:
+        """Run the repository's linearizable seal and translate the outcome.
 
-        The fresh reads run at the CURRENT clock, not the pass horizon: the
-        pass's own reads are as-of-stable, so only a later horizon can see an
-        external writer's mid-pass restatement of candles, FX planes, account
-        observations, or position versions. A pass that planned nothing has an
-        empty ledger and revalidates trivially — it mutated nothing either.
+        A journal hit keeps the intent standing at the earliest journaled
+        data-time (maximal when any intersecting entry carries none) and
+        alarms; a foreign intent generation leaves the other writer's
+        marker untouched and refuses the pass.
+
+        Returns:
+            Whether the seal refused the pass.
+        """
+        self._sequence += 1
+        key = self._recompute_intent_key(ctx)
+        outcome = await repo.seal_pnl_scope_pass(
+            PnlScopeSealRequest(
+                scope_key=self._scope_key(ctx),
+                wallet_public_id=ctx.wallet_public_id,
+                intent_key=key,
+                expected_pass=self._recompute_intent_pass.get(key),
+                journal_floor_epoch=journal_floor,
+                sealed_through=ctx.sealed_horizon,
+                bus_time=self._clock(),
+                session_id=self._session_id,
+                sequence_id=self._sequence,
+            )
+        )
+        if outcome.sealed:
+            return False
+        if outcome.reason == "journal_hit":
+            invalidation = outcome.invalidation
+            earliest = invalidation.earliest_data_time if invalidation is not None else None
+            start = (
+                max(ctx.t0 + _MINUTE, earliest.replace(second=0, microsecond=0))
+                if earliest is not None
+                else ctx.t0 + _MINUTE
+            )
+            self._log_class(ctx.wallet_public_id, "evidence_journal", start)
+            await self._write_recompute_intent(ctx, start)
+            return True
+        self._log_class(ctx.wallet_public_id, "intent_generation")
+        return True
+
+    async def _verify_staged_outputs(self, repo: Repository, ctx: _ScopeContext) -> datetime | None:
+        """Re-run the 5A engine over every staged chunk and compare outputs.
+
+        The fresh runs use the CURRENT clock as their horizon (the pass's
+        own reads are as-of-stable, so only a later monotonic horizon can
+        observe an external restatement of the engine's upstream inputs)
+        with the same chunk windows, the same baseline, and the same pinned
+        replay options as the staged originals. A pass that staged nothing
+        verifies trivially: it mutated nothing either.
 
         Args:
-            repo: The repository the fresh reads go through.
+            repo: The repository the fresh engine runs read through.
             ctx: The scope binding of the sealed pass.
 
         Returns:
-            ``True`` when every chunk's fresh digest matches its capture.
+            ``None`` when every staged chunk's canonical points digest
+            matches, else the start minute of the first diverging chunk.
         """
-        if not self._pass_evidence:
-            return True
+        if not self._pass_staged:
+            return None
         fresh_ctx = replace(ctx, as_of=self._clock())
-        for record in self._pass_evidence:
-            observations, evidence = await self._load_chunk_evidence(repo, fresh_ctx, record.chunk)
-            position_versions = await self._load_position_versions(repo, fresh_ctx, record.chunk)
-            if _evidence_digest(observations, evidence, position_versions) != record.digest:
-                return False
-        return True
+        for chunk, digest in self._pass_staged:
+            fresh = await self._series(repo, fresh_ctx, chunk, self._pass_baseline)
+            if _points_digest(fresh) != digest:
+                return chunk.start
+        return None
 
     async def _revalidate_fenced_topology(self, repo: Repository, ctx: _ScopeContext) -> bool:
         """Re-derive the fenced topology and compare the scope's venue set.
@@ -1142,12 +1263,41 @@ class PortfolioPnlSnapshotter:
         """
         self_heal_start = await self._self_heal_start(repo, ctx)
         intent_start = await self._read_recompute_intent(ctx)
-        candidates = [start for start in (self_heal_start, intent_start) if start is not None]
+        rearm_start = await self._journal_rearm_start(repo, ctx)
+        candidates = [
+            start for start in (self_heal_start, intent_start, rearm_start) if start is not None
+        ]
         if ctx.stale_version:
             candidates.append(ctx.t0 + _MINUTE)
         if captured_fill_gap_reason(ctx.pinned_replay_options) is not None:
             candidates.append(ctx.t0 + _MINUTE)
         return min(candidates) if candidates else None
+
+    async def _journal_rearm_start(self, repo: Repository, ctx: _ScopeContext) -> datetime | None:
+        """Return the journal-derived recompute candidate; runs EVERY tick.
+
+        This is the always-active trigger the sealed-cursor design requires
+        (reviewer-required): a historical restatement committing AFTER a
+        clear is journaled above the persisted ``sealed_epoch`` and detected
+        here on the very next tick, intent or no intent. Hits at or below
+        ``sealed_through`` re-arm sealed history; hits in the newly closing
+        band force the recompute of that band before any later seal may
+        advance the cursor. Both fold in as the same earliest-minute
+        candidate, clamped to the maximal floor; an intersecting entry with
+        no data-time demands the maximal window outright. A scope never
+        sealed inspects the journal from epoch zero.
+        """
+        seal_state = await repo.read_pnl_scope_seal(self._scope_key(ctx))
+        floor_epoch = seal_state.sealed_epoch if seal_state is not None else 0
+        invalidation = await repo.find_pnl_evidence_invalidation(
+            ctx.wallet_public_id, floor_epoch, ctx.sealed_horizon
+        )
+        if invalidation is None:
+            return None
+        earliest = invalidation.earliest_data_time
+        if earliest is None:
+            return ctx.t0 + _MINUTE
+        return max(ctx.t0 + _MINUTE, earliest.replace(second=0, microsecond=0))
 
     def _folded_recompute_start(
         self,
@@ -1417,35 +1567,6 @@ class PortfolioPnlSnapshotter:
         self._recompute_intent_pass[key] = generation
         return True
 
-    async def _clear_recompute_intent(self, ctx: _ScopeContext) -> None:
-        """Clear the durable intent ONLY after the whole pass applied cleanly.
-
-        The cleared representation is the EMPTY STRING, never ``None``: the
-        real settings service stringifies ``None`` into the literal ``"None"``,
-        which a later read would treat as a corrupt timestamp and fall back to
-        a full-epoch recompute on every tick forever (reviewer-caught). The
-        empty string round-trips through the service's serializer unchanged
-        and is exactly what :meth:`_read_recompute_intent` treats as absent.
-
-        The clear is GENERATION-GUARDED: the settings row is last-writer-wins,
-        so a pass may only clear the intent it stamped itself — if the stored
-        pass id is not this instance's own, another writer holds the marker
-        and it is left standing (reviewer-required earliest-write plus guarded
-        clear; the instance-0 lifespan gate makes dual writers a deployment
-        anomaly, and the remaining read-verify-write window is disclosed in
-        the review record as the residual a settings-level CAS would close).
-        """
-        if self._settings_service is None:
-            return
-        key = self._recompute_intent_key(ctx)
-        stored = await self._settings_service.get_setting_fresh(key)
-        if stored is None or stored == "":
-            return
-        stored_pass = stored.get("pass") if isinstance(stored, dict) else None
-        if stored_pass != self._recompute_intent_pass.get(key):
-            return
-        await self._settings_service.update_setting(key, "")
-
     async def _preflight_recompute(
         self,
         repo: Repository,
@@ -1515,6 +1636,7 @@ class PortfolioPnlSnapshotter:
                 self._report_recompute_withheld(ctx.wallet_public_id, completed=False)
                 return None
             staged.append(_StagedRecomputeChunk(chunk=chunk, result=result, plan=plan))
+            self._pass_staged.append((chunk, _points_digest(result)))
             prior_peak = plan.peak
         return staged
 
@@ -1727,6 +1849,7 @@ class PortfolioPnlSnapshotter:
                 self._log_class(ctx.wallet_public_id, "catchup_hole", len(holes), holes[0])
                 return staged, withheld, True
             staged.append((chunk, result, plan))
+            self._pass_staged.append((chunk, _points_digest(result)))
             prior_peak = plan.peak
         return staged, withheld, False
 
@@ -1851,12 +1974,6 @@ class PortfolioPnlSnapshotter:
         """
         observations, evidence = await self._load_chunk_evidence(repo, ctx, chunk)
         position_versions = await self._load_position_versions(repo, ctx, chunk)
-        self._pass_evidence.append(
-            _PassEvidenceRecord(
-                chunk=chunk,
-                digest=_evidence_digest(observations, evidence, position_versions),
-            )
-        )
         minute_inputs = [
             MinuteInputs(
                 point=point,
