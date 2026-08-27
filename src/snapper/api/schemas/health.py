@@ -4,8 +4,9 @@ This module defines response schemas for various health endpoints that provide
 insight into system status, ZMQ bridge health, and WebSocket statistics.
 
 Structural sub-schemas (nested fields) inherit StrictBody (strict validation,
-no provenance fields).  Top-level response schemas use the
-PayloadResponse[T, Data] envelope so every REST reply has a consistent shape.
+no provenance fields).  Runtime health responses use the
+PayloadResponse[T, Data] envelope; the dependency-free liveness probe is a
+deliberately minimal StrictBody response.
 """
 
 from typing import Literal
@@ -21,6 +22,16 @@ from snapper.core.types import HealthStatus
 from snapper.infrastructure.network.egress_models import EgressRouteStatusSnapshot
 
 _CONN_STATS_DESC = "Connection statistics"
+
+
+class LivenessResponse(StrictBody):
+    """Dependency-free process liveness response.
+
+    Attributes:
+        status: Constant marker proving the API process can serve HTTP.
+    """
+
+    status: Literal["ok"] = "ok"
 
 
 class ConnectionStats(StrictBody):

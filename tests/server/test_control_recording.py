@@ -51,6 +51,7 @@ def _create_test_app(
         Route("/error", _error_handler, methods=["POST"]),
         Route("/exception", _exception_handler, methods=["POST"]),
         Route("/read", _echo_handler, methods=["GET"]),
+        Route("/api/livez", _echo_handler, methods=["GET"]),
     ]
     app = Starlette(routes=routes)
     app.add_middleware(
@@ -393,6 +394,23 @@ class TestTelemetryRecordingEnabled:
         assert row.message_type == "GET /read"
         assert row.payload is None
         mock_session.commit.assert_awaited_once()
+
+    def test_liveness_get_skips_telemetry_database(self) -> None:
+        """The liveness probe stays database-free when telemetry is enabled.
+
+        Given: GET telemetry recording is enabled with a database URL,
+        When: The liveness endpoint is requested,
+        Then: The request succeeds without resolving a repository.
+        """
+        with patch(
+            "snapper.server.provenance_middleware.get_repository",
+        ) as mock_get_repo:
+            app = _create_test_app(db_url=TEST_DB_URL, telemetry_enabled=True)
+            client = TestClient(app)
+            response = client.get("/api/livez")
+
+        assert response.status_code == 200
+        mock_get_repo.assert_not_called()
 
 
 class TestTelemetryRecordingDisabled:

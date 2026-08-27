@@ -644,7 +644,8 @@ OpenAPI route list; its tool contract is documented in
   is enabled (disabled by default), the server records the request in the
   `telemetry` table for observability; otherwise no provenance is recorded
   for reads. Either way, it does not stamp provenance onto the response items
-  beyond what was stored at write time.
+  beyond what was stored at write time. `GET /api/livez` is always excluded
+  from telemetry so the process probe remains database-free.
 
 - **Mutations (POST/PATCH/DELETE)** — Most mutation bodies use
   command-style `PayloadRequest` envelopes carrying provenance
@@ -690,9 +691,29 @@ All data endpoints support bitemporal querying via the optional `as_of`
 parameter (UTC datetime). When provided, the query returns data as it was
 known at that point in time. When omitted, the current time is used.
 
+### GET /api/livez
+
+Public, dependency-free process liveness endpoint. No authentication is
+required. It does not consult PostgreSQL, process state, WebSocket state,
+or telemetry storage. The production Docker image uses this route for its
+healthcheck; database and recovery readiness must not be wired into that
+probe.
+
+**Response (200):**
+
+```json
+{
+    "status": "ok"
+}
+```
+
 ### GET /api/health
 
 Public health check endpoint. No authentication required.
+
+This is a richer runtime status endpoint, not the Docker liveness target.
+It may consult process state backed by PostgreSQL and can therefore fail or
+wait during a database outage.
 
 `status` reflects the health of enabled long-running CORE processes:
 `"healthy"` when all are running, `"error"` if any are missing. In

@@ -93,6 +93,7 @@ from snapper.api.schemas.health import GapStats
 from snapper.api.schemas.health import HealthCheckData
 from snapper.api.schemas.health import HealthCheckResponse
 from snapper.api.schemas.health import HealthTopics
+from snapper.api.schemas.health import LivenessResponse
 from snapper.api.schemas.health import RestRateData
 from snapper.api.schemas.health import RestRateExchangeStats
 from snapper.api.schemas.health import RestRateResponse
@@ -3897,6 +3898,22 @@ def _create_capabilities_router() -> APIRouter:
     return router
 
 
+def _create_liveness_router() -> APIRouter:
+    """Create the dependency-free process liveness router.
+
+    Returns:
+        Router exposing a constant response once the event loop serves HTTP.
+    """
+    router = APIRouter()
+
+    @router.get("/livez")
+    async def liveness_check() -> LivenessResponse:
+        """Return process liveness without consulting runtime dependencies."""
+        return LivenessResponse()
+
+    return router
+
+
 def create_api_router(
     manager: WebSocketConnectionManager,
 ) -> APIRouter:
@@ -3912,6 +3929,7 @@ def create_api_router(
         positions, WebSocket stats, and ZMQ health endpoints.
     """
     router = APIRouter()
+    router.include_router(_create_liveness_router())
     router.include_router(_create_candles_signals_router())
     router.include_router(_create_exchange_router())
     router.include_router(_create_underlying_router())

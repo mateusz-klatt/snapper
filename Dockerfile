@@ -92,7 +92,7 @@ RUN mkdir -p /app/data/log/delegate/model \
 # probe still flips the container healthy immediately, so fast boots are
 # unaffected; only failure detection during startup is delayed.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=180s --retries=3 \
-    CMD curl -f http://localhost:8000/api/health || exit 1
+    CMD curl -f http://localhost:8000/api/livez || exit 1
 
 USER snapper
 

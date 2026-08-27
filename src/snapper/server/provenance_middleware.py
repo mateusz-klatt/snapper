@@ -22,6 +22,7 @@ import json
 from datetime import UTC
 from datetime import datetime
 from typing import Any
+from typing import Final
 from uuid import UUID
 
 from loguru import logger
@@ -40,6 +41,7 @@ from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _MUTATION_METHODS = {b"POST", b"PUT", b"DELETE", b"PATCH"}
+_TELEMETRY_BYPASS_PATHS: Final[frozenset[str]] = frozenset({"/api/livez"})
 
 
 def _uuid_text_or_none(value: object) -> str | None:
@@ -157,9 +159,14 @@ class ClientProvenanceMiddleware:
             send: ASGI send callable.
             method_bytes: HTTP method as bytes.
         """
-        if method_bytes == b"GET" and self.telemetry_enabled and self.db_url:
+        path: str = scope.get("path", "")
+        if (
+            method_bytes == b"GET"
+            and path not in _TELEMETRY_BYPASS_PATHS
+            and self.telemetry_enabled
+            and self.db_url
+        ):
             await self.app(scope, receive, send)
-            path: str = scope.get("path", "")
             await self._record_telemetry(path=path)
         else:
             await self.app(scope, receive, send)

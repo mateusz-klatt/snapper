@@ -116,10 +116,20 @@ factory and only affect PostgreSQL engines.
 | -------- | ------- | ----------- |
 | `DB_POOL_SIZE` | SQLAlchemy default | Per-process pool size. |
 | `DB_MAX_OVERFLOW` | SQLAlchemy default | Per-process overflow connections. |
+| `DB_CONNECT_TIMEOUT_S` | asyncpg default (`60`) | Optional positive finite connection-establishment limit for PostgreSQL engines. The production Compose API service pins `10`; unset values are not forwarded. |
+| `DB_COMMAND_TIMEOUT_S` | asyncpg default (unbounded) | Optional positive finite per-operation limit for PostgreSQL engines. The production Compose API service pins `120`; do not set it globally until each writer's ambiguous-timeout policy is audited. |
 
-Set them on the dedicated feed container when publisher subprocesses
-would otherwise multiply the default pool toward PostgreSQL
-`max_connections`.
+Set the pool-clamp variables on the dedicated feed container when
+publisher subprocesses would otherwise multiply the default pool toward
+PostgreSQL `max_connections`.
+
+The timeout variables are intentionally absent from the shared `.env`
+defaults. `docker-compose.yml` sets them only on the API container so a
+severed asyncpg operation cannot occupy its shared pool indefinitely.
+Feed, strategy, and notification processes inherit the shared env file;
+globally setting `DB_COMMAND_TIMEOUT_S` would change how their long-running
+writes handle an ambiguous timeout and therefore requires a separate
+idempotency review.
 
 ### Coordinator Sharding
 

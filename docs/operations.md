@@ -91,6 +91,34 @@ cross-instance row claims cannot serialize — use PostgreSQL for
 multi-instance deployments. A single-instance SQLite coordinator
 starts but logs a writer-concurrency warning.
 
+## API PostgreSQL outage bounds and liveness
+
+The production Compose API service sets `DB_CONNECT_TIMEOUT_S=10`
+and `DB_COMMAND_TIMEOUT_S=120`. These asyncpg limits bound connection
+establishment and each PostgreSQL operation so a severed in-flight
+request cannot occupy the API's shared pool indefinitely after a
+database restart. SQLAlchemy invalidates a timed-out driver connection;
+the next checkout can establish a fresh one when PostgreSQL returns.
+Snapper never generically replays a timed-out write because its commit
+outcome may be unknown.
+
+The command limit is intentionally scoped to the `snapper` API service.
+Do not move it into the shared `.env` until the feed and other writer
+processes have an explicit idempotency policy for ambiguous timeouts.
+The startup `wait_until_ready()` active budget remains 120 seconds and
+covers pool checkout, the probe query, and retry sleeps. Once that
+deadline expires, cancellation cleanup is still awaited so connections
+cannot leak; SQLAlchemy's asyncpg termination path may add up to about
+two seconds while a graceful close falls back to forced termination.
+
+Docker probes `GET /api/livez`. That endpoint is a constant process
+liveness response and bypasses telemetry recording, so it never needs a
+database connection. `GET /api/health` remains the richer runtime/core
+status endpoint and may consult PostgreSQL; it is not the Docker
+liveness target. A future readiness endpoint must expose structured
+in-memory recovery state and must not replace `/api/livez` in Docker or
+Compose dependency gates.
+
 ## Scale up N=1 → N=2 (systemd)
 
 ```bash

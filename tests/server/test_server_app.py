@@ -3505,6 +3505,26 @@ class TestAppCoverageImprovement:
         assert data["payload"]["status"] == "healthy"
         assert "timestamp" in data
 
+    def test_liveness_endpoint_avoids_runtime_dependencies(self) -> None:
+        """Verify liveness stays available without runtime dependency reads.
+
+        Given: Runtime health and WebSocket statistics providers that would fail,
+        When: GET /livez is called,
+        Then: Response is 200 and neither provider is consulted.
+        """
+        factory = _build_mock_process_factory({})
+        factory.get_core_health = AsyncMock(side_effect=AssertionError("core health read"))
+        manager = self.app.state.manager
+        manager.get_stats = MagicMock(side_effect=AssertionError("manager stats read"))
+        self.app.state.process_factory = factory
+
+        response = self.client.get("/api/livez")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        factory.get_core_health.assert_not_awaited()
+        manager.get_stats.assert_not_called()
+
     def test_health_endpoint_reflects_core_error(self) -> None:
         """Verify health endpoint propagates error status from get_core_health.
 

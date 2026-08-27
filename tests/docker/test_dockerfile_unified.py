@@ -105,6 +105,18 @@ def test_runtime_stage_installs_monolith_deps() -> None:
     assert "unixodbc" in blob
 
 
+def test_runtime_healthcheck_uses_database_free_liveness() -> None:
+    """Spec — Docker probes the dependency-free liveness endpoint.
+
+    Given: The unified Dockerfile runtime stage,
+    When: The image healthcheck is inspected,
+    Then: It targets ``/api/livez`` and never the legacy runtime health route.
+    """
+    runtime = "\n".join(_runtime_stage_lines())
+    assert "CMD curl -f http://localhost:8000/api/livez || exit 1" in runtime
+    assert "CMD curl -f http://localhost:8000/api/health || exit 1" not in runtime
+
+
 def test_runtime_stage_sets_server_host_zero_zero_zero_zero() -> None:
     """Spec — `SERVER_HOST=0.0.0.0` is in the runtime ENV block.
 

@@ -130,6 +130,7 @@ from sqlalchemy.engine import Engine as SyncEngine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -481,7 +482,16 @@ __all__ = [
 
 _DB_POOL_SIZE_ENV: Final[str] = "DB_POOL_SIZE"
 _DB_MAX_OVERFLOW_ENV: Final[str] = "DB_MAX_OVERFLOW"
-ENV_VARS: Final[frozenset[str]] = frozenset({_DB_POOL_SIZE_ENV, _DB_MAX_OVERFLOW_ENV})
+_DB_CONNECT_TIMEOUT_ENV: Final[str] = "DB_CONNECT_TIMEOUT_S"
+_DB_COMMAND_TIMEOUT_ENV: Final[str] = "DB_COMMAND_TIMEOUT_S"
+ENV_VARS: Final[frozenset[str]] = frozenset(
+    {
+        _DB_POOL_SIZE_ENV,
+        _DB_MAX_OVERFLOW_ENV,
+        _DB_CONNECT_TIMEOUT_ENV,
+        _DB_COMMAND_TIMEOUT_ENV,
+    }
+)
 _AI_REVIEW_DECISION_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
     sorted(
         role.value
@@ -498,6 +508,30 @@ _HUMAN_DESK_MEMBER_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
         }
     )
 )
+
+
+def _optional_positive_env_seconds(name: str) -> float | None:
+    """Parse an optional positive finite duration from the environment.
+
+    Args:
+        name: Environment variable containing a duration in seconds.
+
+    Returns:
+        Parsed duration, or ``None`` when the variable is unset.
+
+    Raises:
+        ValueError: If the configured value is not a positive finite number.
+    """
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return None
+    try:
+        value = float(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive finite number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number of seconds")
+    return value
 
 
 def _is_human_viewer_role(role: str) -> bool:
@@ -3191,7 +3225,8 @@ class Repository(ABC):
 
         Only a transient connection/startup failure is retried (see
         :meth:`_is_transient_db_connection_error`): any ``OSError`` (asyncpg
-        ``ConnectionRefusedError`` and other network-layer failures) and a
+        ``ConnectionRefusedError`` and other network-layer failures), a raw
+        driver timeout, a SQLAlchemy pool checkout timeout, and a
         ``DBAPIError`` whose PostgreSQL SQLSTATE is absent, in the
         connection-exception class ``08*``, or ``57P03`` (server starting up).
         A permanent ``DBAPIError`` — bad credentials (``28P01``), wrong
@@ -3205,9 +3240,11 @@ class Repository(ABC):
         database.
 
         Args:
-            timeout_s: Maximum seconds to wait before raising. Default 120s
-                covers Postgres coming up during a slow host reboot without
-                churning container restarts.
+            timeout_s: Active deadline for pool checkout, the probe query,
+                and retry sleeps. Default 120s covers Postgres coming up
+                during a slow host reboot without churning container
+                restarts. Cancellation cleanup is awaited after the deadline
+                and may add the driver's bounded connection-termination grace.
             interval_s: Seconds slept between connection attempts.
 
         Returns:
@@ -3217,31 +3254,38 @@ class Repository(ABC):
             RuntimeError: If the database is still unreachable after
                 ``timeout_s``.
         """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_s
         warned = False
         waited = False
-        while True:
-            try:
-                async with self.session() as session:
-                    await session.execute(text("SELECT 1"))
-            except (OSError, DBAPIError) as exc:
-                if not self._is_transient_db_connection_error(exc):
-                    raise
-                if loop.time() >= deadline:
-                    raise RuntimeError(f"database not ready after {timeout_s}s") from exc
-                if not warned:
-                    logger.warning("database not ready, waiting up to {}s: {}", timeout_s, exc)
-                    warned = True
-                waited = True
-                await asyncio.sleep(interval_s)
-                continue
-            if waited:
-                logger.info("database ready")
-            return
+        last_transient: Exception | None = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                while True:
+                    try:
+                        async with self.session() as session:
+                            await session.execute(text("SELECT 1"))
+                    except (OSError, DBAPIError, SQLAlchemyTimeoutError) as exc:
+                        if not self._is_transient_db_connection_error(exc):
+                            raise
+                        last_transient = exc
+                        if not warned:
+                            logger.warning(
+                                "database not ready, waiting up to {}s: {}", timeout_s, exc
+                            )
+                            warned = True
+                        waited = True
+                        await asyncio.sleep(interval_s)
+                        continue
+                    if waited:
+                        logger.info("database ready")
+                    return
+        except TimeoutError as exc:
+            cause = last_transient if last_transient is not None else exc
+            raise RuntimeError(f"database not ready after {timeout_s}s") from cause
 
     @staticmethod
-    def _is_transient_db_connection_error(exc: OSError | DBAPIError) -> bool:
+    def _is_transient_db_connection_error(
+        exc: OSError | DBAPIError | SQLAlchemyTimeoutError,
+    ) -> bool:
         """Return True if a readiness-probe failure is retryable.
 
         Distinguishes "database not up yet" from a permanent misconfiguration
@@ -3259,13 +3303,13 @@ class Repository(ABC):
         permanent fault and is not retried.
 
         Args:
-            exc: The probe exception, already narrowed to ``OSError`` or
-                ``DBAPIError`` by the caller's ``except`` clause.
+            exc: Probe exception narrowed to a driver/network error,
+                ``DBAPIError``, or SQLAlchemy pool timeout by the caller.
 
         Returns:
             True to retry the probe, False to re-raise the exception.
         """
-        if isinstance(exc, OSError):
+        if isinstance(exc, (OSError, SQLAlchemyTimeoutError)):
             return True
         sqlstate: str | None = getattr(getattr(exc, "orig", None), "sqlstate", None)
         return sqlstate is None or sqlstate.startswith("08") or sqlstate == "57P03"
@@ -9261,6 +9305,13 @@ class SQLAlchemyRepository(Repository):
         hour is well below typical conntrack timeouts but long enough
         that the recycle is not load-bearing on a hot system.
 
+        PostgreSQL connect and per-operation limits are optional. Positive,
+        finite ``DB_CONNECT_TIMEOUT_S`` and ``DB_COMMAND_TIMEOUT_S`` values
+        are forwarded directly to asyncpg. Unset values preserve asyncpg's
+        defaults. Deployment configuration scopes the command limit to the
+        API process because market-data writers require a separate audit of
+        ambiguous timeout handling.
+
         ``StaticPool`` is **not** appropriate for file-backed SQLite
         in this codebase because every test worker spawns multiple
         repositories against the same file and they must each open
@@ -9286,6 +9337,12 @@ class SQLAlchemyRepository(Repository):
                 engine_kwargs["poolclass"] = StaticPool
         elif "postgresql" in db_url:
             connect_args["server_settings"] = {"timezone": "UTC"}
+            connect_timeout = _optional_positive_env_seconds(_DB_CONNECT_TIMEOUT_ENV)
+            if connect_timeout is not None:
+                connect_args["timeout"] = connect_timeout
+            command_timeout = _optional_positive_env_seconds(_DB_COMMAND_TIMEOUT_ENV)
+            if command_timeout is not None:
+                connect_args["command_timeout"] = command_timeout
             pool_size = os.getenv(_DB_POOL_SIZE_ENV)
             if pool_size is not None:
                 engine_kwargs["pool_size"] = int(pool_size)

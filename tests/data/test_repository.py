@@ -32,6 +32,7 @@ from sqlalchemy import update as sqlalchemy_update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -80,6 +81,7 @@ from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceRow
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceUpsertRow
 from snapper.data.repository_types import TickRow
+from snapper.data.repository_types import TickUpsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeRow
 from snapper.data.repository_types import TradeUpsertRow
@@ -4581,6 +4583,51 @@ async def test_upsert_ticks_with_caller_session_skips_internal_commit() -> None:
     assert result == 1
     assert len(executed) == 1
     assert session.commit_called is False
+
+
+@pytest.mark.asyncio
+async def test_upsert_ticks_does_not_replay_ambiguous_commit_timeout() -> None:
+    """A timed-out commit is propagated without replaying the write.
+
+    Given: A tick insert whose commit raises a raw driver TimeoutError,
+    When: The repository owns the transaction,
+    Then: Execute and commit each run once and the timeout propagates.
+    """
+    session = _DummyAsyncSession()
+    execute_calls = 0
+    commit_calls = 0
+
+    async def capture_execute(stmt: object, params: object | None = None) -> object:
+        nonlocal execute_calls
+        del stmt, params
+        execute_calls += 1
+        return SimpleNamespace(rowcount=1)
+
+    async def fail_commit() -> None:
+        nonlocal commit_calls
+        commit_calls += 1
+        raise TimeoutError("commit outcome unknown")
+
+    session.execute = capture_execute
+    session.commit = fail_commit
+    repo = _make_repo(lambda: _session_factory(session))
+    row: TickUpsertRow = {
+        "instrument_public_id": "inst-pub-1",
+        "timestamp": datetime(2024, 6, 1, tzinfo=UTC),
+        "bid": 100.0,
+        "ask": 101.0,
+        "last": 100.5,
+        "volume": 5.0,
+        "session_id": "s1",
+        "sequence_id": 1,
+        "public_id": "tick-pub-1",
+    }
+
+    with pytest.raises(TimeoutError, match="commit outcome unknown"):
+        await repo.upsert_ticks([row])
+
+    assert execute_calls == 1
+    assert commit_calls == 1
 
 
 @pytest.mark.asyncio
@@ -10769,6 +10816,97 @@ class TestPostgresPoolClamp:
         assert "max_overflow" not in kwargs
 
 
+class TestPostgresConnectionTimeouts:
+    """Optional asyncpg transport limits stay scoped to PostgreSQL engines."""
+
+    def test_timeout_env_is_forwarded_to_asyncpg(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Configured connect and command limits reach asyncpg connect args.
+
+        Given: Positive finite PostgreSQL timeout environment values,
+        When: A PostgreSQL repository engine is created,
+        Then: Both limits are forwarded alongside the timezone setting.
+        """
+        monkeypatch.setenv("DB_CONNECT_TIMEOUT_S", "10")
+        monkeypatch.setenv("DB_COMMAND_TIMEOUT_S", "120")
+
+        with patch("snapper.data.repository.create_async_engine") as mock_engine:
+            mock_engine.return_value = Mock()
+            SQLAlchemyRepository("postgresql+asyncpg://u:p@h/db")
+
+        assert mock_engine.call_args.kwargs["connect_args"] == {
+            "server_settings": {"timezone": "UTC"},
+            "timeout": 10.0,
+            "command_timeout": 120.0,
+        }
+
+    def test_absent_timeout_env_preserves_asyncpg_defaults(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unset limits do not override asyncpg connection defaults.
+
+        Given: Neither PostgreSQL timeout environment variable is set,
+        When: A PostgreSQL repository engine is created,
+        Then: No connect or command timeout override is forwarded.
+        """
+        monkeypatch.delenv("DB_CONNECT_TIMEOUT_S", raising=False)
+        monkeypatch.delenv("DB_COMMAND_TIMEOUT_S", raising=False)
+
+        with patch("snapper.data.repository.create_async_engine") as mock_engine:
+            mock_engine.return_value = Mock()
+            SQLAlchemyRepository("postgresql+asyncpg://u:p@h/db")
+
+        assert mock_engine.call_args.kwargs["connect_args"] == {
+            "server_settings": {"timezone": "UTC"}
+        }
+
+    def test_postgres_timeout_env_does_not_change_sqlite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PostgreSQL timeout settings leave SQLite connect args unchanged.
+
+        Given: Both PostgreSQL timeout variables are configured,
+        When: A file-backed SQLite repository engine is created,
+        Then: SQLite retains only its existing driver arguments.
+        """
+        monkeypatch.setenv("DB_CONNECT_TIMEOUT_S", "10")
+        monkeypatch.setenv("DB_COMMAND_TIMEOUT_S", "120")
+
+        with patch("snapper.data.repository.create_async_engine") as mock_engine:
+            mock_engine.return_value = Mock()
+            SQLAlchemyRepository("sqlite+aiosqlite:///./data/test.db")
+
+        assert mock_engine.call_args.kwargs["connect_args"] == {
+            "timeout": 30,
+            "check_same_thread": False,
+        }
+
+    @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid"])
+    @pytest.mark.parametrize("name", ["DB_CONNECT_TIMEOUT_S", "DB_COMMAND_TIMEOUT_S"])
+    def test_invalid_timeout_env_fails_fast(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        value: str,
+    ) -> None:
+        """Invalid timeout values are rejected before engine creation.
+
+        Given: A timeout value that is not positive and finite,
+        When: A PostgreSQL repository is initialized,
+        Then: Initialization fails with the exact environment variable name.
+        """
+        monkeypatch.delenv("DB_CONNECT_TIMEOUT_S", raising=False)
+        monkeypatch.delenv("DB_COMMAND_TIMEOUT_S", raising=False)
+        monkeypatch.setenv(name, value)
+
+        with (
+            patch("snapper.data.repository.create_async_engine") as mock_engine,
+            pytest.raises(ValueError, match=name),
+        ):
+            SQLAlchemyRepository("postgresql+asyncpg://u:p@h/db")
+
+        mock_engine.assert_not_called()
+
+
 class _ReadinessProbeSession:
     """Async session for wait_until_ready tests.
 
@@ -10794,11 +10932,36 @@ class _ReadinessProbeSession:
         self.rollback_called = True
 
 
+class _HangingReadinessProbeSession(_ReadinessProbeSession):
+    """Async session whose readiness query never completes on its own."""
+
+    async def execute(self, stmt: Any, params: Any | None = None) -> Any:
+        """Wait forever so the repository deadline must cancel the query."""
+        del stmt, params
+        self.execute_calls += 1
+        await asyncio.Event().wait()
+        return SimpleNamespace(rowcount=1)
+
+
 @asynccontextmanager
 async def _readiness_factory(
     session: _ReadinessProbeSession,
 ) -> AsyncIterator[_ReadinessProbeSession]:
     yield session
+
+
+@asynccontextmanager
+async def _readiness_factory_with_blocked_cleanup(
+    session: _ReadinessProbeSession,
+    cleanup_started: asyncio.Event,
+    cleanup_release: asyncio.Event,
+) -> AsyncIterator[_ReadinessProbeSession]:
+    """Expose and block cancellation cleanup until the test releases it."""
+    try:
+        yield session
+    finally:
+        cleanup_started.set()
+        await cleanup_release.wait()
 
 
 class _FakePgError(Exception):
@@ -10886,6 +11049,36 @@ class TestRepositoryWaitUntilReady:
         assert sess.execute_calls == 2
 
     @pytest.mark.asyncio
+    async def test_raw_command_timeout_is_retried(self) -> None:
+        """A raw driver command timeout retries the idempotent probe.
+
+        Given: The first SELECT raises the driver's raw TimeoutError,
+        When: wait_until_ready is awaited,
+        Then: A second probe succeeds within the total readiness budget.
+        """
+        sess = _ReadinessProbeSession([TimeoutError("command timed out")])
+        repo = _make_repo(lambda: _readiness_factory(sess))
+
+        await repo.wait_until_ready(timeout_s=1.0, interval_s=0.001)
+
+        assert sess.execute_calls == 2
+
+    @pytest.mark.asyncio
+    async def test_pool_timeout_is_retried(self) -> None:
+        """A SQLAlchemy pool checkout timeout retries the idempotent probe.
+
+        Given: The first readiness attempt exhausts the connection pool,
+        When: wait_until_ready is awaited,
+        Then: A second probe succeeds within the total readiness budget.
+        """
+        sess = _ReadinessProbeSession([SQLAlchemyTimeoutError("pool exhausted")])
+        repo = _make_repo(lambda: _readiness_factory(sess))
+
+        await repo.wait_until_ready(timeout_s=1.0, interval_s=0.001)
+
+        assert sess.execute_calls == 2
+
+    @pytest.mark.asyncio
     async def test_auth_error_propagates_without_retry(self) -> None:
         """A permanent DBAPIError (bad credentials) is re-raised immediately.
 
@@ -10913,6 +11106,55 @@ class TestRepositoryWaitUntilReady:
         repo = _make_repo(lambda: _readiness_factory(sess))
         with pytest.raises(RuntimeError, match="database not ready"):
             await repo.wait_until_ready(timeout_s=0.02, interval_s=0.001)
+
+    @pytest.mark.asyncio
+    async def test_hanging_probe_deadline_awaits_session_cleanup(self) -> None:
+        """A cancelled query still completes session cleanup before returning.
+
+        Given: A readiness SELECT that never completes and blocked cleanup,
+        When: wait_until_ready receives a short internal timeout,
+        Then: The deadline cancels the query but awaits cleanup before raising.
+        """
+        sess = _HangingReadinessProbeSession([])
+        cleanup_started = asyncio.Event()
+        cleanup_release = asyncio.Event()
+        repo = _make_repo(
+            lambda: _readiness_factory_with_blocked_cleanup(
+                sess,
+                cleanup_started,
+                cleanup_release,
+            )
+        )
+        readiness_task = asyncio.create_task(
+            repo.wait_until_ready(timeout_s=0.02, interval_s=0.001)
+        )
+
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+        assert not readiness_task.done()
+        cleanup_release.set()
+        with pytest.raises(RuntimeError, match="database not ready"):
+            await asyncio.wait_for(readiness_task, timeout=1.0)
+
+        assert sess.execute_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_sleep_cannot_outlive_total_deadline(self) -> None:
+        """A long retry interval cannot extend the total readiness budget.
+
+        Given: A transient failure and an interval longer than the total budget,
+        When: wait_until_ready retries,
+        Then: Its own RuntimeError arrives before an outer safety bound.
+        """
+        sess = _ReadinessProbeSession([ConnectionRefusedError()])
+        repo = _make_repo(lambda: _readiness_factory(sess))
+
+        with pytest.raises(RuntimeError, match="database not ready"):
+            await asyncio.wait_for(
+                repo.wait_until_ready(timeout_s=0.02, interval_s=10.0),
+                timeout=0.1,
+            )
+
+        assert sess.execute_calls == 1
 
     @pytest.mark.asyncio
     async def test_non_connection_error_propagates_immediately(self) -> None:

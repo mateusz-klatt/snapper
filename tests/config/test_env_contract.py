@@ -117,11 +117,13 @@ class TestKnownEnvKeys:
         assert DB_STATS_ENV_VARS.issubset(KNOWN_ENV_KEYS)
         assert "DB_METRICS_DISABLED" in KNOWN_ENV_KEYS
 
-    def test_includes_db_engine_pool_keys(self) -> None:
-        """The repository contributes its per-process pool-clamp keys."""
+    def test_includes_db_engine_keys(self) -> None:
+        """The repository contributes pool and connection limit keys."""
         assert DB_ENGINE_ENV_VARS.issubset(KNOWN_ENV_KEYS)
         assert "DB_POOL_SIZE" in KNOWN_ENV_KEYS
         assert "DB_MAX_OVERFLOW" in KNOWN_ENV_KEYS
+        assert "DB_CONNECT_TIMEOUT_S" in KNOWN_ENV_KEYS
+        assert "DB_COMMAND_TIMEOUT_S" in KNOWN_ENV_KEYS
 
 
 class TestParseEnvFile:
