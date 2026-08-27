@@ -5415,6 +5415,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _handle_settings_update(self, payload: bytes, exchange: str) -> None:
         """Handle settings update message and refresh cached settings.
 
+        A frame carrying ``deleted=True`` REMOVES the key from the
+        cache instead of assigning the placeholder value — assigning
+        would replace a typed setting with the string ``""`` until
+        restart (readers then fall back to their defaults).
+
         Args:
             payload: Raw bytes containing the settings change data.
             exchange: Exchange name for logging context.
@@ -5423,6 +5428,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             envelope = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
+                if envelope.deleted:
+                    settings_service._cache.pop(envelope.key, None)
+                    logger.info(
+                        f"{exchange}_feed_publisher: Setting {envelope.key} removed "
+                        "via ZMQ delete event"
+                    )
+                    return
                 parsed_value = settings_service._parse_value(envelope.value)
                 settings_service._cache[envelope.key] = parsed_value
                 logger.info(

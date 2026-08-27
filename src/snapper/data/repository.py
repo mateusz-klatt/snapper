@@ -5472,6 +5472,31 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def close_active_setting_row(self, key: str, bus_time: datetime) -> str | None:
+        """Bitemporally close the OPEN version of a setting, race-safely.
+
+        Locks the active SCD2 row, then closes it with an UPDATE
+        conditioned on the row still being OPEN, so a concurrent
+        ``close_and_insert`` superseding the locked row between the
+        SELECT and the close makes the conditioned UPDATE affect zero
+        rows instead of silently re-closing a superseded version. One
+        retry re-reads the superseding active row; a second lost race
+        raises rather than reporting a delete that did not happen.
+
+        Args:
+            key: Setting key whose open version to close.
+            bus_time: Bitemporal close instant.
+
+        Returns:
+            The closed row's category, or ``None`` when no open
+            version exists.
+
+        Raises:
+            RuntimeError: When the close race is lost twice in a row.
+        """
+        ...
+
+    @abstractmethod
     async def get_active_setting_value(self, key: str) -> tuple[str, bool] | None:
         """Return ``(value, is_encrypted)`` for the OPEN version of a setting.
 
@@ -20837,6 +20862,52 @@ class SQLAlchemyRepository(Repository):
                 "updated_by": setting.updated_by,
             }
             return row
+
+    async def _lock_active_setting_row(self, session: AsyncSession, key: str) -> Setting | None:
+        """Select the OPEN SCD2 row for ``key`` with a row lock.
+
+        The same ``SELECT ... FOR UPDATE`` shape :func:`close_and_insert`
+        takes, so a delete and a concurrent update contend on the same
+        lock; the row lock is a PostgreSQL runtime property and SQLite
+        falls back to writer serialization plus the caller's conditioned
+        close.
+
+        Args:
+            session: Active async session (caller manages transaction).
+            key: Setting key whose open version to lock.
+
+        Returns:
+            The locked active row, or ``None`` when no open version exists.
+        """
+        result = await session.execute(
+            select(Setting)
+            .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+            .with_for_update()
+        )
+        return result.scalars().first()
+
+    async def close_active_setting_row(self, key: str, bus_time: datetime) -> str | None:
+        """Bitemporally close the OPEN version of a setting, race-safely."""
+        async with self.session() as session:
+            for _ in range(2):
+                setting = await self._lock_active_setting_row(session, key)
+                if setting is None:
+                    return None
+                category = str(setting.category)
+                closed = await self._execute_statement_count(
+                    session,
+                    update(Setting)
+                    .where(Setting.id == setting.id, Setting.known_to == KNOWN_TO_MAX)
+                    .values(known_to=bus_time),
+                )
+                if closed == 1:
+                    await session.commit()
+                    return category
+            raise RuntimeError(
+                f"close_active_setting_row('{key}') lost the close race twice: a "
+                "concurrent update superseded the active row between lock and close "
+                "on both attempts; the setting still exists and was not closed"
+            )
 
     async def get_active_setting_value(self, key: str) -> tuple[str, bool] | None:
         """Return ``(value, is_encrypted)`` for the OPEN version of a setting."""

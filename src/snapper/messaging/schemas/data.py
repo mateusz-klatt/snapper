@@ -818,9 +818,18 @@ class SettingChangedData(StrictDataSchema[Literal["setting_changed"]]):
 
     Attributes:
         key: Setting key that changed.
-        value: New setting value.
+        value: New setting value. Empty string on a delete frame —
+            consumers must never parse it when ``deleted`` is True.
         category: Setting category for grouping.
         updated_by: User who made the change (optional).
+        deleted: Explicit delete marker. ``SettingsService.delete_setting``
+            broadcasts with ``deleted=True`` so subscribers REMOVE the key
+            from their process-local cache (``cache.pop``) instead of
+            assigning the placeholder ``value`` — assigning would replace
+            a typed setting (e.g. a float leverage limit) with the string
+            ``""`` until restart. The update path never sets it. Defaults
+            to False so frames from producers predating the marker parse
+            unchanged and behave exactly as before (backward compatible).
     """
 
     type: Literal["setting_changed"] = "setting_changed"
@@ -828,6 +837,7 @@ class SettingChangedData(StrictDataSchema[Literal["setting_changed"]]):
     value: str
     category: str
     updated_by: str | None = None
+    deleted: bool = False
 
 
 class UserDeactivatedData(StrictDataSchema[Literal["user_deactivated"]]):

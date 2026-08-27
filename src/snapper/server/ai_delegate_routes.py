@@ -81,7 +81,7 @@ class AiIntegrationDisabledError(Exception):
     """
 
 
-def require_ai_integration_enabled(request: Request) -> None:
+async def require_ai_integration_enabled(request: Request) -> None:
     """Reject the request when the AI integration feature flag is off.
 
      Requires
@@ -90,31 +90,36 @@ def require_ai_integration_enabled(request: Request) -> None:
     delegates + tokens while the feature is disabled, leaking a
     management surface that the rest of refuses to serve.
 
+    Async FastAPI dependency: the flag is read per-request through
+    ``SettingsService.get_setting_fresh`` — one indexed settings
+    SELECT, decrypted and parsed through ``_parse_value`` — so every
+    Uvicorn worker sees the committed DB truth immediately (the
+    per-worker cache is never consulted; a mutation handled by another
+    worker cannot leave this one serving a stale enable), and every
+    stored representation collapses to a real boolean before the
+    predicate. The per-request SELECT is deliberate for a security
+    interlock. Toggling the DB setting takes effect without a restart.
+
     Args:
         request: Active FastAPI request; settings service is pulled
-            from ``app.state`` so toggling the DB setting takes
-            effect without a restart.
+            from ``app.state``.
 
     Raises:
-        AiIntegrationDisabledError: unless the flag is explicitly set
-            to ``true`` in the settings table. The cached value is
-            judged by the strict
-            :func:`ai_integration_flag_enabled` predicate — only the
-            parsed boolean ``True`` or the verbatim REST string
-            ``"true"`` opens the gate, because a REST settings write
-            leaves the raw request string in the cache and ``bool()``
-            would treat ``'false'`` / ``'0'`` / junk as enabled. The
-            gate fails closed: an absent settings row, a malformed
-            stored value, and a not-yet-initialised settings service
-            all count as disabled, so operators must explicitly
-            enable the flag before the delegate surface serves
-            anything. Translated to a 503 JSONResponse with the
+        AiIntegrationDisabledError: unless the fresh-read, parsed flag
+            value is the boolean ``True`` under the strict
+            :func:`ai_integration_flag_enabled` predicate. The gate
+            fails closed: an absent settings row (fresh read returns
+            ``None``), a malformed or JSON-quoted stored value (parses
+            to a non-boolean), and a not-yet-initialised settings
+            service all count as disabled, so operators must
+            explicitly enable the flag before the delegate surface
+            serves anything. Translated to a 503 JSONResponse with the
             MCP-compatible ``{"error_code": "feature_disabled"}``
             envelope by the app-level exception handler.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
     enabled = ai_integration_flag_enabled(
-        settings_service.get_setting(AI_INTEGRATION_FLAG_KEY, default=False)
+        await settings_service.get_setting_fresh(AI_INTEGRATION_FLAG_KEY)
         if settings_service is not None
         else False
     )

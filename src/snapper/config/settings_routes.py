@@ -103,16 +103,20 @@ async def get_public_feature_flags(
         :class:`FeatureFlagsResponse` with the current
         ``ai_integration_enabled`` public feature flag state. The
         reported value mirrors the fail-closed gate on the AI
-        surface: the cached value is judged by the same strict
-        :func:`ai_integration_flag_enabled` predicate the gates use,
-        so an absent settings row, a malformed stored value, and a
-        not-yet-initialised settings service all report ``False``,
-        matching what ``/api/mcp`` and ``/api/ai-delegates``
-        actually serve.
+        surface exactly: the flag is fresh-read from the database
+        through ``SettingsService.get_setting_fresh`` (one indexed
+        SELECT per request, parsed through ``_parse_value`` — the
+        same read the gates perform, so every Uvicorn worker reports
+        the committed truth) and judged by the same strict
+        boolean-only :func:`ai_integration_flag_enabled` predicate,
+        so an absent settings row, a malformed or JSON-quoted stored
+        value, and a not-yet-initialised settings service all report
+        ``False``, matching what ``/api/mcp`` and
+        ``/api/ai-delegates`` actually serve.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
     ai_integration_enabled = ai_integration_flag_enabled(
-        settings_service.get_setting(AI_INTEGRATION_FLAG_KEY, default=False)
+        await settings_service.get_setting_fresh(AI_INTEGRATION_FLAG_KEY)
         if settings_service is not None
         else False
     )

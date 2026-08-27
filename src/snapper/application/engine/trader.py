@@ -4284,7 +4284,10 @@ class TraderCoordinator(RegisterableProcess):
         """Handle settings change event from ZMQ.
 
         Updates local settings cache when a setting is changed elsewhere
-        in the system.
+        in the system. A frame carrying ``deleted=True`` REMOVES the key
+        from the cache instead of assigning the placeholder value —
+        assigning would replace a typed setting with the string ``""``
+        until restart (readers then fall back to their defaults).
 
         Args:
             payload: JSON-encoded settings change data.
@@ -4293,6 +4296,10 @@ class TraderCoordinator(RegisterableProcess):
             message = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
+                if message.deleted:
+                    settings_service._cache.pop(message.key, None)
+                    logger.info(f"ZMQTrader: Setting {message.key} removed via ZMQ delete event")
+                    return
                 parsed_value = settings_service._parse_value(message.value)
                 settings_service._cache[message.key] = parsed_value
                 logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")

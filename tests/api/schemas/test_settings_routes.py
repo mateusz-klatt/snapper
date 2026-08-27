@@ -492,25 +492,23 @@ class TestPublicFeatureFlags:
 
     @pytest.mark.asyncio
     async def test_absent_flag_row_reports_the_surface_closed(self) -> None:
-        """Settings service default path → ``ai_integration_enabled=False``.
+        """Fresh read of an absent row → ``ai_integration_enabled=False``.
 
         The ``ai_integration_enabled`` gate fails closed: a fresh
-        install (settings row absent) reports the AI surface as
-        disabled, matching what ``/api/mcp`` and
-        ``/api/ai-delegates`` actually serve. Operators must
-        explicitly flip the setting to ``true`` to expose the AI
-        Integration navigation entry.
+        install (settings row absent, ``get_setting_fresh`` returns
+        ``None``) reports the AI surface as disabled, matching what
+        ``/api/mcp`` and ``/api/ai-delegates`` actually serve.
+        Operators must explicitly flip the setting to ``true`` to
+        expose the AI Integration navigation entry.
         """
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.side_effect = lambda key, default=None: default
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value=None)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is False
-        mock_settings_service.get_setting.assert_called_once_with(
-            "ai_integration_enabled", default=False
-        )
+        mock_settings_service.get_setting_fresh.assert_awaited_once_with("ai_integration_enabled")
 
     @pytest.mark.asyncio
     async def test_returns_false_when_flag_explicitly_disabled(self) -> None:
@@ -518,73 +516,77 @@ class TestPublicFeatureFlags:
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = False
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value=False)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is False
 
     @pytest.mark.asyncio
     async def test_returns_true_when_flag_enabled(self) -> None:
-        """Settings service returns True → response reflects it."""
+        """Fresh read parses a stored raw ``true`` to boolean → True.
+
+        The endpoint reports the surface open on the parsed boolean
+        ``True`` — the representation every legitimate enable yields
+        through ``get_setting_fresh`` — in every worker, immediately
+        after the write commits.
+        """
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = True
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value=True)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is True
 
     @pytest.mark.asyncio
-    async def test_raw_cached_string_false_reports_the_surface_closed(self) -> None:
-        """Verbatim REST write of ``'false'`` → endpoint surfaces False.
+    async def test_parsed_string_false_reports_the_surface_closed(self) -> None:
+        """Fresh-parsed string ``'false'`` → endpoint surfaces False.
 
-        ``POST /api/settings/{key}/set`` accepts a string body and
-        ``SettingsService.update_setting`` caches it verbatim, so the
-        raw string ``'false'`` (truthy under ``bool()``) is exactly
-        what the reader sees after a disable written over REST. The
-        strict predicate must report the surface closed.
+        A stored JSON-quoted ``'"false"'`` fresh-reads as the string
+        ``'false'`` — truthy under ``bool()``. The boolean-only
+        predicate must report the surface closed.
         """
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = "false"
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value="false")
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is False
 
     @pytest.mark.asyncio
-    async def test_raw_cached_string_true_reports_the_surface_open(self) -> None:
-        """Verbatim REST write of ``'true'`` → endpoint surfaces True.
+    async def test_parsed_string_true_reports_the_surface_closed(self) -> None:
+        """Fresh-parsed string ``'true'`` → endpoint surfaces False.
 
-        The documented enable flow writes ``{"value": "true"}`` through
-        the string-typed REST body; until restart the cache holds that
-        raw string. The strict predicate accepts exactly this
-        representation (it parses to boolean ``True`` on the next
-        startup load), so the endpoint reports the surface open
-        immediately — no restart required.
+        Representation-flip regression pin: a stored JSON-quoted
+        ``'"true"'`` fresh-reads (via ``_parse_value``'s JSON-first
+        parse) as the *string* ``'true'``, not the boolean a
+        legitimate raw ``true`` row yields. The boolean-only predicate
+        reports the surface closed — matching what the gated
+        endpoints actually serve for that stored value.
         """
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = "true"
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value="true")
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
-        assert response.payload.ai_integration_enabled is True
+        assert response.payload.ai_integration_enabled is False
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("cached", ["False", "0", "yes", "junk", 1])
-    async def test_malformed_cached_values_report_the_surface_closed(self, cached: object) -> None:
-        """Any malformed cached value → endpoint surfaces False.
+    @pytest.mark.parametrize("fresh", ["False", "0", "yes", "junk", 0, 1])
+    async def test_malformed_fresh_values_report_the_surface_closed(self, fresh: object) -> None:
+        """Any non-boolean fresh-read value → endpoint surfaces False.
 
-        The gate fails closed on everything that is not an explicit
-        enable: truthy-but-malformed strings and non-boolean scalars
-        must all report the AI surface as disabled, matching what the
-        gated endpoints actually serve.
+        The gate fails closed on everything that is not the parsed
+        boolean ``True``: strings, ints, and junk from quoted or
+        malformed rows must all report the AI surface as disabled,
+        matching what the gated endpoints actually serve.
         """
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = cached
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value=fresh)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is False
@@ -596,7 +598,7 @@ class TestPublicFeatureFlags:
         tracker = SequenceTracker()
         mock_request.app.state.rest_tracker = tracker
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = True
+        mock_settings_service.get_setting_fresh = AsyncMock(return_value=True)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.session_id == tracker.session_id

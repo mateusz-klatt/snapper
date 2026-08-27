@@ -27,6 +27,7 @@ from snapper.messaging.schemas.data import ProcessConfiguredEventData
 from snapper.messaging.schemas.data import ProcessRunEventData
 from snapper.messaging.schemas.data import ProcessSummaryEventData
 from snapper.messaging.schemas.data import ProcessSummaryItem
+from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.schemas.data import SignalData
 from snapper.messaging.schemas.data import StrategyListEventData
 from snapper.messaging.schemas.data import TickData
@@ -1249,6 +1250,63 @@ class TestProcessAndStrategyEventSchemas:
         assert parsed.status == "applied"
         assert parsed.detail is None
         assert parsed.signature == "cafef00d"
+
+    def test_setting_changed_deleted_flag_defaults_false_for_legacy_frames(self) -> None:
+        """A frame without ``deleted`` parses with ``deleted=False``.
+
+        Given: a wire frame produced before the delete marker existed
+            (no ``deleted`` key in the JSON),
+        When: it is parsed,
+        Then: ``deleted`` defaults to False so legacy frames behave
+            exactly as before the field was added — the
+            backward-compatibility contract of the wire-schema change.
+        """
+        legacy_frame = json.dumps(
+            {
+                "type": "setting_changed",
+                "session_id": "s1",
+                "sequence_id": 7,
+                "public_id": "019dbb34-f439-77bd-afa8-ee5321d60316",
+                "timestamp": "2026-08-01T12:00:00Z",
+                "key": "risk_max_leverage",
+                "value": "2.5",
+                "category": "risk",
+            }
+        )
+
+        parsed = parse_message(legacy_frame)
+
+        assert isinstance(parsed, SettingChangedData)
+        assert parsed.deleted is False
+        assert parsed.value == "2.5"
+
+    def test_setting_changed_deleted_flag_roundtrip(self) -> None:
+        """``deleted=True`` survives the to_json/from_json roundtrip.
+
+        Given: a delete frame built the way
+            ``SettingsService.delete_setting`` broadcasts it
+            (empty-string value, ``deleted=True``),
+        When: it is serialized and parsed back,
+        Then: the marker arrives intact so subscribers can pop the key
+            instead of assigning the placeholder value.
+        """
+        frame = SettingChangedData(
+            session_id="s1",
+            sequence_id=8,
+            public_id="019dbb34-f439-77bd-afa8-ee5321d60317",
+            timestamp=datetime(2026, 8, 1, 12, tzinfo=UTC),
+            key="risk_max_leverage",
+            value="",
+            category="risk",
+            updated_by="admin",
+            deleted=True,
+        )
+
+        parsed = SettingChangedData.from_json(frame.to_json())
+
+        assert parsed.deleted is True
+        assert parsed.value == ""
+        assert parsed.key == "risk_max_leverage"
 
     def test_strategy_list_event_roundtrip(self) -> None:
         """``StrategyListEventData`` carries the strategy class path roster."""

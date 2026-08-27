@@ -2,11 +2,14 @@
 
 Pins the exact value-space contract of
 :func:`snapper.application.services.ai_integration_flag.ai_integration_flag_enabled`:
-only the parsed boolean ``True`` and the verbatim REST string form of
-an enable (case-insensitive ``'true'``, surrounding whitespace
-tolerated) open the AI-integration gate. Every other representation —
-including the truthy raw strings ``'false'`` / ``'0'`` a REST write
-leaves in the settings cache — fails closed.
+only the parsed boolean ``True`` opens the AI-integration gate. All
+three readers obtain the value through
+``SettingsService.get_setting_fresh``, which parses every stored
+representation through ``_parse_value`` before the predicate sees it —
+a stored raw ``true`` arrives as boolean ``True``, a JSON-quoted stored
+``'"true"'`` arrives as the string ``'true'`` and stays CLOSED, and the
+absent-row case arrives as ``None``. Every non-boolean representation
+fails closed at the predicate level.
 """
 
 import pytest
@@ -28,23 +31,25 @@ class TestAiIntegrationFlagEnabled:
         """
         assert AI_INTEGRATION_FLAG_KEY == "ai_integration_enabled"
 
-    @pytest.mark.parametrize("value", [True, "true", "TRUE", "True", " true "])
-    def test_explicit_enable_representations_open_the_gate(self, value: object) -> None:
-        """Boolean ``True`` and the string ``'true'`` open the gate.
+    def test_only_the_parsed_boolean_true_opens_the_gate(self) -> None:
+        """Boolean ``True`` — and nothing else — opens the gate.
 
-        The boolean arrives via the startup parse path (or a caller
-        passing a real bool); the string is the verbatim REST body an
-        enable writes into the cache. Case-insensitivity and
-        whitespace-stripping mirror what ``_parse_value`` would accept
-        on the next restart, keeping pre- and post-restart behaviour
-        identical.
+        The fresh read path (``get_setting_fresh`` → ``_parse_value``)
+        turns every legitimate stored enable (the raw string ``true``)
+        into a real boolean before the predicate runs, so boolean-only
+        acceptance loses no valid enable representation.
         """
-        assert ai_integration_flag_enabled(value) is True
+        assert ai_integration_flag_enabled(True) is True
 
     @pytest.mark.parametrize(
         "value",
         [
             False,
+            "true",
+            "TRUE",
+            "True",
+            " true ",
+            '"true"',
             "false",
             "False",
             "FALSE",
@@ -69,11 +74,14 @@ class TestAiIntegrationFlagEnabled:
         ],
     )
     def test_everything_else_fails_closed(self, value: object) -> None:
-        """Every non-enable representation counts as OFF.
+        """Every non-boolean-True representation counts as OFF.
 
-        Includes the security-critical truthy strings (``'false'``,
-        ``'False'``, ``'0'``, junk) that ``bool()`` would have treated
-        as enabled, plus ints, floats, bytes, containers, and ``None``
-        — the gate must fail closed on all of them.
+        Includes the strings ``'true'`` / ``'TRUE'`` / ``' true '`` —
+        what a JSON-quoted or whitespace-mangled stored value parses to
+        — which the previous string-accepting predicate would have
+        opened on. With parsed fresh reads a string can only mean the
+        stored value was NOT a well-formed enable, so the gate must
+        fail closed on it, along with ``False``, ``None`` (absent
+        row), ints, floats, bytes, containers, and junk.
         """
         assert ai_integration_flag_enabled(value) is False

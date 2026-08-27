@@ -3616,6 +3616,43 @@ class TestListenLoopSystemMessages:
             mock_instance._parse_value.assert_called_once_with("test_value")
             assert mock_instance._cache["test_key"] == "test_value"
 
+    def test_handle_settings_update_deleted_frame_pops_key(self) -> None:
+        """Verify a delete frame evicts the key instead of assigning.
+
+        Given: A cached typed setting and an envelope carrying
+            ``deleted=True`` with the empty-string placeholder value,
+        When: _handle_settings_update called,
+        Then: The key is POPPED from the cache (readers fall back to
+            their defaults — the round-2 bug assigned the string
+            ``''`` over the typed value until restart) and the
+            placeholder is never parsed.
+        """
+        config = StrategyConfig(
+            name="test",
+            strategy_class="SimpleTestStrategy",
+            inputs=["market.kraken.BTC-USD.candles"],
+            outputs=["BTC-USD"],
+        )
+        strategy = SimpleTestStrategy(config)
+        envelope = SettingChangedData(
+            session_id="",
+            sequence_id=0,
+            key="risk_max_leverage",
+            value="",
+            category="risk",
+            public_id="test-public-id",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            deleted=True,
+        )
+        with patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service:
+            mock_instance = MagicMock()
+            mock_instance._cache = {"risk_max_leverage": 1.0}
+            mock_service.return_value = mock_instance
+            strategy._handle_settings_update(envelope)
+            mock_instance._parse_value.assert_not_called()
+            assert "risk_max_leverage" not in mock_instance._cache
+            assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
+
     def test_handle_settings_update_no_instance(self) -> None:
         """Verify settings update handles no service instance.
 

@@ -21,7 +21,6 @@ import zmq
 import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy import update
 
 from snapper.core.json_types import JsonValue
 from snapper.data.models import Setting
@@ -385,19 +384,20 @@ class SettingsService:
         delete route closed the row directly and the previously
         cached value — e.g. an enabled feature flag — stayed served
         until restart), (3) broadcast the change on
-        ``system.settings`` exactly like an update does.
+        ``system.settings`` with ``deleted=True`` so cross-process
+        subscribers POP the key from their caches (see
+        :class:`~snapper.messaging.schemas.data.SettingChangedData`)
+        instead of assigning the placeholder empty-string value.
 
-        Broadcast semantics: the wire schema
-        (:class:`~snapper.messaging.schemas.data.SettingChangedData`)
-        has no delete marker, so the broadcast carries an
-        empty-string value. Listeners that re-read from the DB on any
-        settings frame (MarketStatsWorker, MarketPersistPolicy)
-        converge exactly; subscribers that assign the re-parsed value
-        into their process-local ``SettingsService`` cache hold ``""``
-        — falsy, and strictly safer than serving the stale pre-delete
-        value — until their next restart reloads from the DB and
-        drops the key. A true cross-process eviction would require a
-        wire-schema change.
+        The transactional close itself lives in
+        :meth:`Repository.close_active_setting_row` (the temporal
+        sentinel query belongs to the repository layer): a
+        ``SELECT ... FOR UPDATE`` on the active row, a close
+        conditioned on the sentinel so a lost race updates zero rows,
+        one retry against the superseding row, and a loud failure when
+        contention wins twice — keeping the route's 404 contract
+        truthful (True means an active version was really closed,
+        False means none existed).
 
         Args:
             key: Setting key to delete.
@@ -409,31 +409,29 @@ class SettingsService:
             no active row matched ``key`` — nothing is broadcast, but
             the cache entry (which cannot legitimately exist without
             an active row) is still evicted defensively.
+
+        Raises:
+            RuntimeError: If the conditioned close lost the race twice
+                in a row. The active row still exists, so neither True
+                (nothing was closed) nor False (the route would 404 a
+                key that exists) would be honest; the caller sees a
+                genuine contention failure and may retry.
         """
         repository = get_repository(self.db_url)
         now = datetime.now(UTC)
-        async with repository.session() as session:
-            result = await session.execute(
-                select(Setting).where(Setting.key == key, *where_active_now(Setting))
-            )
-            setting = result.scalar_one_or_none()
-            if setting is None:
-                self._cache.pop(key, None)
-                return False
-            category = setting.category
-            await session.execute(
-                update(Setting).where(Setting.id == setting.id).values(known_to=now)
-            )
-            await session.commit()
+        category = await repository.close_active_setting_row(key, now)
+        if category is None:
+            self._cache.pop(key, None)
+            return False
         self._cache.pop(key, None)
-        await self._broadcast_change(key, "", category, updated_by, now=now)
+        await self._broadcast_change(key, None, category, updated_by, now=now)
         logger.info(f"Setting {key} deleted (row closed, cache evicted, change broadcast)")
         return True
 
     async def _broadcast_change(
         self,
         key: str,
-        value: str,
+        value: str | None,
         category: str,
         updated_by: str | None = None,
         *,
@@ -443,7 +441,12 @@ class SettingsService:
 
         Args:
             key: Changed setting key.
-            value: New value (encrypted if applicable).
+            value: New value (encrypted if applicable), or ``None`` for
+                a delete — only :meth:`delete_setting` passes ``None``,
+                which goes on the wire as the empty-string placeholder
+                plus the explicit ``deleted=True`` marker so
+                subscribers pop the key from their caches instead of
+                assigning. The update path always passes a ``str``.
             category: Setting category.
             updated_by: Optional user identifier.
             now: Shared timestamp for the entire operation.
@@ -463,9 +466,10 @@ class SettingsService:
             session_id=self._msg_publisher.tracker.session_id,
             sequence_id=self._msg_publisher.tracker.next_sequence(topic),
             key=key,
-            value=value,
+            value=value if value is not None else "",
             category=category,
             updated_by=updated_by,
+            deleted=value is None,
         )
         try:
             await self._msg_publisher.send(topic, envelope)

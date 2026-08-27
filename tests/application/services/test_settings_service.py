@@ -32,6 +32,8 @@ from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import close_and_insert
 from snapper.data.repository import get_repository
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
 from snapper.infrastructure.security.encryption import clear_encryption
@@ -758,8 +760,9 @@ class TestSettingsService:
             the cache entry is evicted (readers fall back to their
             default immediately — no restart), and the change is
             broadcast through the same ``_broadcast_change`` path an
-            update uses, with an empty-string value (the wire schema
-            has no delete marker).
+            update uses, with an empty-string placeholder value and
+            the explicit ``deleted=True`` wire marker so subscribers
+            pop the key instead of assigning ``""``.
         """
         service = SettingsService(
             db_url="sqlite+aiosqlite:///:memory:",
@@ -778,7 +781,7 @@ class TestSettingsService:
             deleted = await service.delete_setting("doomed_key", updated_by="admin")
             assert deleted is True
             assert service.get_setting("doomed_key", default="absent") == "absent"
-            broadcast.assert_awaited_with("doomed_key", "", "test", "admin", now=ANY)
+            broadcast.assert_awaited_with("doomed_key", None, "test", "admin", now=ANY)
         async with repo.session() as session:
             rows = (
                 (await session.execute(select(Setting).where(Setting.key == "doomed_key")))
@@ -820,24 +823,206 @@ class TestSettingsService:
             broadcast.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_delete_setting_wire_envelope_carries_delete_marker(self, init_db: None) -> None:
+        """The published delete frame sets ``deleted=True``; updates never do.
+
+        Given: a service with a stub publisher recording envelopes,
+        When: a setting is updated and then deleted,
+        Then: the update's ``SettingChangedData`` frame carries
+            ``deleted=False`` (the update path never sets the marker)
+            and the delete's frame carries ``deleted=True`` with the
+            empty-string placeholder value — the wire contract
+            subscribers rely on to pop instead of assign.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        publisher = self._StubMsgPublisher()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            cast(Any, service)._msg_publisher = publisher
+            await service.update_setting("risk_max_leverage", "2.5", category="risk")
+            deleted = await service.delete_setting("risk_max_leverage", updated_by="admin")
+        assert deleted is True
+        assert len(publisher.published) == 2
+        update_frame, delete_frame = publisher.published
+        assert update_frame.deleted is False
+        assert update_frame.value == "2.5"
+        assert delete_frame.deleted is True
+        assert delete_frame.value == ""
+        assert delete_frame.key == "risk_max_leverage"
+        assert delete_frame.updated_by == "admin"
+
+    @pytest.mark.asyncio
+    async def test_delete_setting_race_lost_once_retries_and_closes_superseding_row(
+        self, init_db: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A close race lost once is retried and the superseding row closed.
+
+        SQLite serializes writers, so the PostgreSQL interleave (a
+        concurrent ``update_setting`` committing between the delete's
+        SELECT and its close) is demonstrated by its CONDITION: after
+        the locking SELECT returns, a ``close_and_insert`` supersedes
+        the selected row, so the delete's UPDATE — conditioned on
+        ``known_to == KNOWN_TO_MAX`` — affects zero rows.
+
+        Given: the delete's post-SELECT hook superseding the selected
+            row exactly once (simulating one lost race),
+        When: ``delete_setting`` runs,
+        Then: the conditioned close of the stale row affects zero rows,
+            the retry re-reads and closes the SUPERSEDING active row,
+            the method returns True, no active row survives (the
+            round-2 bug left the concurrent update's new row alive
+            while reporting success), and the delete is broadcast.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        original = SQLAlchemyRepository._lock_active_setting_row
+        interleaves = iter([True, False])
+
+        async def lock_then_supersede_once(repo_self: Any, session: Any, key: str) -> Any:
+            """Run the real locking SELECT, then supersede the row once."""
+            row = await original(repo_self, session, key)
+            if row is not None and next(interleaves, False):
+                await close_and_insert(
+                    session=session,
+                    model=Setting,
+                    match_filters=[Setting.key == key],
+                    new_values={
+                        "key": key,
+                        "value": "concurrent_value",
+                        "category": "test",
+                        "description": None,
+                        "is_encrypted": False,
+                        "updated_by": "racer",
+                        "session_id": "race-session",
+                        "sequence_id": 1,
+                    },
+                    bus_time=datetime.now(UTC),
+                )
+            return row
+
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock) as broadcast,
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            await service.update_setting("contended_key", "original_value", category="test")
+            monkeypatch.setattr(
+                SQLAlchemyRepository, "_lock_active_setting_row", lock_then_supersede_once
+            )
+            deleted = await service.delete_setting("contended_key", updated_by="admin")
+        assert deleted is True
+        broadcast.assert_awaited_with("contended_key", None, "test", "admin", now=ANY)
+        async with repo.session() as session:
+            open_rows = (
+                (
+                    await session.execute(
+                        select(Setting).where(
+                            Setting.key == "contended_key",
+                            Setting.known_to == KNOWN_TO_MAX,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert open_rows == []
+
+    @pytest.mark.asyncio
+    async def test_delete_setting_race_lost_twice_raises_instead_of_lying(
+        self, init_db: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two straight lost close races raise instead of a false verdict.
+
+        Given: the delete's post-SELECT hook superseding the selected
+            row on EVERY attempt (both the first close and the retry
+            lose the race — the conditioned UPDATE affects zero rows
+            twice),
+        When: ``delete_setting`` runs,
+        Then: it raises ``RuntimeError`` rather than returning True
+            (nothing was closed) or False (the route would 404 a key
+            whose active row still exists), and nothing is broadcast.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        original = SQLAlchemyRepository._lock_active_setting_row
+        sequence = iter(range(1, 10))
+
+        async def lock_then_always_supersede(repo_self: Any, session: Any, key: str) -> Any:
+            """Run the real locking SELECT, then supersede the row every time."""
+            row = await original(repo_self, session, key)
+            if row is not None:
+                await close_and_insert(
+                    session=session,
+                    model=Setting,
+                    match_filters=[Setting.key == key],
+                    new_values={
+                        "key": key,
+                        "value": "concurrent_value",
+                        "category": "test",
+                        "description": None,
+                        "is_encrypted": False,
+                        "updated_by": "racer",
+                        "session_id": "race-session",
+                        "sequence_id": next(sequence),
+                    },
+                    bus_time=datetime.now(UTC),
+                )
+            return row
+
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock) as broadcast,
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            await service.update_setting("contended_key", "original_value", category="test")
+            broadcast.reset_mock()
+            monkeypatch.setattr(
+                SQLAlchemyRepository, "_lock_active_setting_row", lock_then_always_supersede
+            )
+            with pytest.raises(RuntimeError, match="lost the close race twice"):
+                await service.delete_setting("contended_key")
+            broadcast.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_delete_setting_closes_the_ai_gate_without_restart(self, init_db: None) -> None:
         """Enable flag → gate open; delete the row → reader sees OFF.
 
-        End-to-end regression pin for the fail-stale-cache blocker:
-        the REST delete route used to close the DB row directly
-        without touching the settings cache, so a previously enabled
-        flag stayed effectively ON until restart.
+        End-to-end regression pin for the fail-stale blockers: the
+        REST delete route used to close the DB row directly without
+        touching the settings cache, so a previously enabled flag
+        stayed effectively ON until restart.
 
         Given: the AI-integration flag enabled through the same
             service call the REST set route uses (string body
-            ``'true'``, cached verbatim) and a real reader
-            (``require_ai_integration_enabled``) observing the gate
-            open,
+            ``'true'``, stored raw) and a real reader
+            (``require_ai_integration_enabled``) fresh-reading the DB
+            and observing the gate open — the stored raw ``'true'``
+            row parses through ``_parse_value`` to boolean ``True``
+            end-to-end,
         When: the flag row is deleted through
             ``SettingsService.delete_setting`` — the service call the
             REST delete route uses,
         Then: the same reader immediately raises
-            :class:`AiIntegrationDisabledError` — no restart needed.
+            :class:`AiIntegrationDisabledError` — no restart needed,
+            in any worker, because the fresh read sees the closed row.
         """
         service = SettingsService(
             db_url="sqlite+aiosqlite:///:memory:",
@@ -854,10 +1039,99 @@ class TestSettingsService:
             await service.update_setting(AI_INTEGRATION_FLAG_KEY, "true", category="system")
             request = MagicMock()
             request.app.state.settings_service = service
-            require_ai_integration_enabled(request)
+            await require_ai_integration_enabled(request)
             await service.delete_setting(AI_INTEGRATION_FLAG_KEY)
             with pytest.raises(AiIntegrationDisabledError):
-                require_ai_integration_enabled(request)
+                await require_ai_integration_enabled(request)
+
+    @pytest.mark.asyncio
+    async def test_gate_ignores_stale_cached_enable_and_reads_db_truth(self, init_db: None) -> None:
+        """A stale per-worker cached ``True`` cannot hold the gate open.
+
+        Multi-worker regression pin: each Uvicorn worker holds its own
+        ``SettingsService`` cache and the API process has no
+        ``system.settings`` subscriber, so a disable handled by one
+        worker used to leave every other worker's cached ``True``
+        active until restart.
+
+        Given: a service whose cache says the flag is ``True`` while
+            the database has NO active flag row (the state a sibling
+            worker's delete leaves behind),
+        When: the real reader (``require_ai_integration_enabled``)
+            runs,
+        Then: it raises :class:`AiIntegrationDisabledError` — the gate
+            fresh-reads the committed DB truth and never consults the
+            worker-local cache.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            service._cache[AI_INTEGRATION_FLAG_KEY] = True
+            request = MagicMock()
+            request.app.state.settings_service = service
+            with pytest.raises(AiIntegrationDisabledError):
+                await require_ai_integration_enabled(request)
+
+    @pytest.mark.asyncio
+    async def test_json_quoted_true_stays_closed_live_and_after_restart(
+        self, init_db: None
+    ) -> None:
+        """A stored ``'"true"'`` never opens the gate — live or restarted.
+
+        Representation-flip regression pin: the old cached read path
+        judged the verbatim REST string while startup re-parsed it, so
+        a stored JSON-quoted ``'"true"'`` flipped from OFF (live) to ON
+        (after restart, where ``json.loads`` yields the string
+        ``'true'`` and the old predicate's string branch accepted it).
+
+        Given: the flag written as the JSON-quoted string ``'"true"'``
+            through the same service call the REST set route uses,
+        When: the real reader runs against the live service AND
+            against a second service instance freshly initialised from
+            the same database (a simulated restart),
+        Then: both raise :class:`AiIntegrationDisabledError` — the
+            fresh read parses the stored value to the *string*
+            ``'true'`` on both paths (identical by construction) and
+            the boolean-only predicate keeps the gate closed.
+        """
+        service = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        repo = get_repository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        with (
+            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_broadcast_change", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            await service.update_setting(AI_INTEGRATION_FLAG_KEY, '"true"', category="system")
+            request = MagicMock()
+            request.app.state.settings_service = service
+            with pytest.raises(AiIntegrationDisabledError):
+                await require_ai_integration_enabled(request)
+        restarted = SettingsService(
+            db_url="sqlite+aiosqlite:///:memory:?restart=1",
+            zmq_broker_xsub="tcp://127.0.0.1:7500",
+        )
+        with (
+            patch.object(restarted, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await restarted.initialize()
+            request = MagicMock()
+            request.app.state.settings_service = restarted
+            with pytest.raises(AiIntegrationDisabledError):
+                await require_ai_integration_enabled(request)
 
     @pytest.mark.asyncio
     async def test_get_all_settings_after_updates(self, init_db: None) -> None:

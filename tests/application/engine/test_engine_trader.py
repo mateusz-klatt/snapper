@@ -1871,6 +1871,84 @@ async def test_handle_settings_update_skips_when_no_instance(
 
 
 @pytest.mark.asyncio
+async def test_handle_settings_update_plain_frame_assigns_parsed_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a plain update frame still assigns the parsed value.
+
+    Given a TraderCoordinator and a settings frame WITHOUT the delete
+    marker (``deleted`` defaults to False, matching legacy frames),
+    When _handle_settings_update is called,
+    Then the parsed value is assigned into the cache exactly as before
+    the delete marker existed.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    mock_instance = MagicMock()
+    mock_instance._cache = {}
+    mock_instance._parse_value.return_value = 2.5
+    monkeypatch.setattr(
+        "snapper.application.engine.trader.SettingsService.get_instance",
+        lambda: mock_instance,
+    )
+    payload = json.dumps(
+        {
+            "type": "setting_changed",
+            "public_id": "test-pid",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "session_id": "",
+            "sequence_id": 0,
+            "key": "risk_max_leverage",
+            "value": "2.5",
+            "category": "risk",
+        }
+    )
+    coord._handle_settings_update(payload.encode("utf-8"))
+    mock_instance._parse_value.assert_called_once_with("2.5")
+    assert mock_instance._cache["risk_max_leverage"] == 2.5
+
+
+@pytest.mark.asyncio
+async def test_handle_settings_update_deleted_frame_pops_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a delete frame evicts the key instead of assigning.
+
+    Given a TraderCoordinator, a cached typed setting, and a frame
+    carrying ``deleted=True`` with the empty-string placeholder value,
+    When _handle_settings_update is called,
+    Then the key is POPPED from the cache (readers fall back to their
+    defaults — the round-2 bug assigned the string ``''`` over the
+    typed value until restart) and the placeholder is never parsed.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    mock_instance = MagicMock()
+    mock_instance._cache = {"risk_max_leverage": 1.0}
+    monkeypatch.setattr(
+        "snapper.application.engine.trader.SettingsService.get_instance",
+        lambda: mock_instance,
+    )
+    payload = json.dumps(
+        {
+            "type": "setting_changed",
+            "public_id": "test-pid",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "session_id": "",
+            "sequence_id": 0,
+            "key": "risk_max_leverage",
+            "value": "",
+            "category": "risk",
+            "deleted": True,
+        }
+    )
+    coord._handle_settings_update(payload.encode("utf-8"))
+    mock_instance._parse_value.assert_not_called()
+    assert "risk_max_leverage" not in mock_instance._cache
+    assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
+
+
+@pytest.mark.asyncio
 async def test_handle_execution_fill_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify execution fill handler processes valid fill message.
 

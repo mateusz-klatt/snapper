@@ -39,12 +39,24 @@ class SystemMessageRouter:
     def handle_settings_update(self, envelope: SettingChangedData) -> None:
         """Handle dynamic settings update from ZMQ.
 
+        A frame carrying ``deleted=True`` REMOVES the key from the
+        cache instead of assigning the placeholder value — assigning
+        would replace a typed setting with the string ``""`` until
+        restart (readers then fall back to their defaults).
+
         Args:
             envelope: Settings change data with key and value.
         """
         try:
             settings_service = SettingsService.get_instance()
             if settings_service:
+                if envelope.deleted:
+                    settings_service._cache.pop(envelope.key, None)
+                    logger.info(
+                        f"Strategy {self.strategy.name}: Setting {envelope.key} removed "
+                        "via ZMQ delete event"
+                    )
+                    return
                 parsed_value = settings_service._parse_value(envelope.value)
                 settings_service._cache[envelope.key] = parsed_value
                 logger.info(

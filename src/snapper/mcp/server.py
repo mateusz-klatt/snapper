@@ -6,9 +6,10 @@ answers POST (JSON-RPC) and DELETE requests with HTTP 503 and
 ``{"error_code": "feature_disabled"}`` unless the
 ``ai_integration_enabled`` DB setting passes the strict
 :func:`~snapper.application.services.ai_integration_flag.ai_integration_flag_enabled`
-predicate (boolean ``True`` or the verbatim REST string ``"true"``;
-anything else — including the raw strings ``'false'`` and ``'0'`` a
-REST write leaves in the settings cache — counts as OFF).
+predicate. The flag is fresh-read from the database on every request
+and parsed to a real type first, so only the boolean ``True`` opens
+the gate; anything else — an absent row, a JSON-quoted stored
+``'"true"'``, ``'false'``, ``'0'``, junk — counts as OFF.
 A bare GET on the MCP root never reaches the feature gate: the
 outermost :class:`StandaloneSseGetRejectionMiddleware` rejects it
 with 405 at the transport layer regardless of the flag, because
@@ -145,11 +146,13 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
 
     Always-mounted endpoint : the sub-app is installed
     at app startup unconditionally; toggling the DB setting flips
-    availability without a restart. The gate fails closed: an absent
-    settings row, a malformed stored value (the strict
-    :func:`ai_integration_flag_enabled` predicate accepts only
-    ``True`` / ``"true"``), and an uninitialised settings service all
-    count as OFF. A 503 response with ``error_code="feature_disabled"``
+    availability without a restart — and, because the flag is
+    fresh-read from the database per request, in every Uvicorn worker
+    at once. The gate fails closed: an absent settings row, a
+    malformed stored value (the strict
+    :func:`ai_integration_flag_enabled` predicate accepts only the
+    parsed boolean ``True``), and an uninitialised settings service
+    all count as OFF. A 503 response with ``error_code="feature_disabled"``
     lets MCP clients distinguish a disabled endpoint from a networking
     outage. A bare GET on the MCP root never reaches this middleware:
     :class:`StandaloneSseGetRejectionMiddleware` sits outside it and
@@ -187,16 +190,24 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Any) -> Any:
         """Pass through only when the flag is explicitly on.
 
+        Reads the flag per-request through
+        ``SettingsService.get_setting_fresh`` — one indexed settings
+        SELECT, decrypted and parsed through ``_parse_value`` — so
+        every Uvicorn worker sees the committed DB truth immediately
+        (the per-worker cache is never consulted; the API process has
+        no ``system.settings`` subscriber, so a cached read could stay
+        stale until restart in every worker but the one that handled
+        the mutation) and every stored representation collapses to a
+        real boolean before the predicate. The per-request SELECT is
+        deliberate for a security interlock.
+
         Fails closed: an uninitialised settings service (getter
-        returns ``None``), an absent settings row (``get_setting``
-        falls back to its ``default=False``), and a malformed stored
-        value all short-circuit with the same 503
-        ``feature_disabled`` response as an explicit ``False`` flag.
-        The cached value is judged by the strict
-        :func:`ai_integration_flag_enabled` predicate because a REST
-        settings write leaves the request body string in the cache
-        verbatim — ``bool()`` would treat the raw strings ``'false'``
-        and ``'0'`` as enabled.
+        returns ``None``), an absent settings row (fresh read returns
+        ``None``), and a malformed or JSON-quoted stored value (parses
+        to a non-boolean) all short-circuit with the same 503
+        ``feature_disabled`` response as an explicit ``False`` flag —
+        the strict :func:`ai_integration_flag_enabled` predicate
+        accepts only the parsed boolean ``True``.
 
         Args:
             request: Incoming Starlette request.
@@ -210,7 +221,7 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
         if settings_service is None:
             return _feature_disabled_response()
         enabled = ai_integration_flag_enabled(
-            settings_service.get_setting(AI_INTEGRATION_FLAG_KEY, default=False)
+            await settings_service.get_setting_fresh(AI_INTEGRATION_FLAG_KEY)
         )
         if not enabled:
             return _feature_disabled_response()

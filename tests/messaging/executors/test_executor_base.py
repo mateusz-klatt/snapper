@@ -2009,6 +2009,45 @@ class TestSettingsUpdate:
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
+    async def test_handle_settings_update_deleted_frame_pops_key(
+        self, mock_get_settings: MagicMock
+    ) -> None:
+        """Verify a delete frame evicts the key instead of assigning.
+
+        Given: A cached typed setting and a frame with ``deleted=True``
+            and the empty-string placeholder value,
+        When: Update is handled,
+        Then: The key is POPPED from the cache (readers fall back to
+            their defaults — the round-2 bug assigned the string
+            ``''`` over the typed value until restart) and the
+            placeholder is never parsed.
+        """
+        mock_settings = self._create_mock_settings()
+        mock_get_settings.return_value = mock_settings
+        service = KrakenOrderExecutor()
+        service_any = cast(Any, service)
+        envelope = SettingChangedData(
+            session_id="",
+            sequence_id=0,
+            public_id="test-public-id",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            key="risk_max_leverage",
+            value="",
+            category="risk",
+            deleted=True,
+        )
+        payload = envelope.to_json()
+        with patch("snapper.messaging.executors.base.SettingsService.get_instance") as mock_service:
+            mock_instance = MagicMock()
+            mock_instance._cache = {"risk_max_leverage": 1.0}
+            mock_service.return_value = mock_instance
+            service_any._handle_settings_update(payload)
+            mock_instance._parse_value.assert_not_called()
+            assert "risk_max_leverage" not in mock_instance._cache
+            assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
+
+    @pytest.mark.asyncio
+    @patch("snapper.config.settings.get_settings")
     async def test_handle_settings_update_no_instance(self, mock_get_settings: MagicMock) -> None:
         """Verify settings update handles missing service instance.
 

@@ -3747,6 +3747,45 @@ async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.asyncio
+async def test_handle_settings_update_deleted_frame_pops_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a delete frame evicts the key instead of assigning.
+
+    Given a cached typed setting and a frame carrying ``deleted=True``
+    with the empty-string placeholder value,
+    When _handle_settings_update is called,
+    Then the key is POPPED from the cache (readers fall back to their
+    defaults — the round-2 bug assigned the string ``''`` over the
+    typed value until restart) and the placeholder is never parsed.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    envelope = SettingChangedData(
+        session_id="",
+        sequence_id=0,
+        key="risk_max_leverage",
+        value="",
+        category="risk",
+        public_id="test-public-id",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        deleted=True,
+    )
+    payload = envelope.to_json().encode()
+
+    def _fail_parse(value: str) -> str:
+        raise AssertionError("delete frames must never be parsed")
+
+    mock_instance = SimpleNamespace(_cache={"risk_max_leverage": 1.0}, _parse_value=_fail_parse)
+    monkeypatch.setattr(
+        "snapper.messaging.publishers.base.SettingsService.get_instance",
+        lambda: mock_instance,
+    )
+    pub._handle_settings_update(payload, "kraken")
+    assert "risk_max_leverage" not in mock_instance._cache
+    assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
+
+
+@pytest.mark.asyncio
 async def test_handle_settings_update_invalid_json() -> None:
     """Verify invalid JSON is handled without error.
 

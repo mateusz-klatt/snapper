@@ -11,6 +11,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta as _td
 from typing import Any
+from unittest.mock import AsyncMock as _AsyncMock
 from unittest.mock import MagicMock as _Magic
 from unittest.mock import patch as _patch
 
@@ -1589,100 +1590,107 @@ class TestAiDelegatesFeatureFlagGate:
     rest of the AI surface is disabled.
     """
 
-    def test_flag_off_raises_custom_error(self) -> None:
+    @pytest.mark.asyncio
+    async def test_flag_off_raises_custom_error(self) -> None:
         """Flag off → :class:`AiIntegrationDisabledError` raised.
 
-        Given: a settings service whose ``get_setting`` returns
+        Given: a settings service whose ``get_setting_fresh`` returns
             ``False`` for ``ai_integration_enabled``,
-        When: the dependency runs,
+        When: the async dependency runs,
         Then: it raises :class:`AiIntegrationDisabledError` so the
             app-level handler can translate it to the structured
             503 envelope that mirrors the MCP sub-app.
         """
         settings_service = _Magic()
-        settings_service.get_setting.return_value = False
+        settings_service.get_setting_fresh = _AsyncMock(return_value=False)
         request = _Magic()
         request.app.state.settings_service = settings_service
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError) as exc:
-            ai_delegate_routes.require_ai_integration_enabled(request)
+            await ai_delegate_routes.require_ai_integration_enabled(request)
         assert "AI integration is disabled" in str(exc.value)
 
-    def test_flag_on_returns_none(self) -> None:
+    @pytest.mark.asyncio
+    async def test_flag_on_returns_none(self) -> None:
         """Flag on → the dependency passes through silently.
 
-        Given: the setting resolves to ``True``,
-        When: the dependency runs,
+        Given: the fresh-read setting resolves to the parsed boolean
+            ``True`` (what a stored raw ``true`` row yields),
+        When: the async dependency runs,
         Then: it returns ``None`` so the downstream route body runs.
         """
         settings_service = _Magic()
-        settings_service.get_setting.return_value = True
+        settings_service.get_setting_fresh = _AsyncMock(return_value=True)
         request = _Magic()
         request.app.state.settings_service = settings_service
-        ai_delegate_routes.require_ai_integration_enabled(request)
+        await ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_raw_cached_string_false_fails_closed(self) -> None:
-        """Cached raw string ``'false'`` → the gate stays closed.
+    @pytest.mark.asyncio
+    async def test_parsed_string_false_fails_closed(self) -> None:
+        """Fresh-parsed string ``'false'`` → the gate stays closed.
 
-        Regression pin for the strict-truthiness contract: a REST
-        settings write is cached VERBATIM by
-        ``SettingsService.update_setting``, so a disable written over
-        REST leaves the raw string ``'false'`` — truthy under
-        ``bool()`` — in the cache until restart. The strict predicate
-        must reject it.
+        A stored JSON-quoted ``'"false"'`` fresh-reads as the string
+        ``'false'`` — truthy under ``bool()``. The boolean-only
+        predicate must reject it.
 
-        Given: ``get_setting`` returns the raw string ``'false'``,
-        When: the dependency runs,
+        Given: ``get_setting_fresh`` returns the string ``'false'``,
+        When: the async dependency runs,
         Then: it raises :class:`AiIntegrationDisabledError`.
         """
         settings_service = _Magic()
-        settings_service.get_setting.return_value = "false"
+        settings_service.get_setting_fresh = _AsyncMock(return_value="false")
         request = _Magic()
         request.app.state.settings_service = settings_service
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            ai_delegate_routes.require_ai_integration_enabled(request)
+            await ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_raw_cached_string_true_opens_the_gate(self) -> None:
-        """Cached raw string ``'true'`` → the dependency passes.
+    @pytest.mark.asyncio
+    async def test_parsed_string_true_fails_closed(self) -> None:
+        """Fresh-parsed string ``'true'`` → the gate stays closed.
 
-        The documented enable flow writes ``{"value": "true"}``
-        through the string-typed REST body and the cache holds that
-        string verbatim until restart (startup load parses it to
-        boolean ``True``). The strict predicate accepts exactly this
-        representation so a REST enable takes effect immediately.
+        Representation-flip regression pin: a stored JSON-quoted
+        ``'"true"'`` fresh-reads (via ``_parse_value``'s JSON-first
+        parse) as the *string* ``'true'``, not the boolean a
+        legitimate raw ``true`` row yields. The previous
+        string-accepting predicate opened here; the boolean-only
+        predicate must not.
 
-        Given: ``get_setting`` returns the raw string ``'true'``,
-        When: the dependency runs,
-        Then: it returns ``None`` so the downstream route body runs.
+        Given: ``get_setting_fresh`` returns the string ``'true'``,
+        When: the async dependency runs,
+        Then: it raises :class:`AiIntegrationDisabledError`.
         """
         settings_service = _Magic()
-        settings_service.get_setting.return_value = "true"
-        request = _Magic()
-        request.app.state.settings_service = settings_service
-        ai_delegate_routes.require_ai_integration_enabled(request)
-
-    @pytest.mark.parametrize("cached", ["False", "0", "yes", "junk", 1])
-    def test_malformed_cached_values_fail_closed(self, cached: object) -> None:
-        """Truthy-but-malformed cached values → the gate stays closed.
-
-        Given: ``get_setting`` returns a truthy-but-malformed value
-            (``'False'``, ``'0'``, ``'yes'``, junk, or the int ``1``),
-        When: the dependency runs,
-        Then: it raises :class:`AiIntegrationDisabledError` — only
-            ``True`` / ``'true'`` open the delegate surface.
-        """
-        settings_service = _Magic()
-        settings_service.get_setting.return_value = cached
+        settings_service.get_setting_fresh = _AsyncMock(return_value="true")
         request = _Magic()
         request.app.state.settings_service = settings_service
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            ai_delegate_routes.require_ai_integration_enabled(request)
+            await ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_settings_service_missing_fails_closed(self) -> None:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fresh", ["False", "0", "yes", "junk", 0, 1])
+    async def test_malformed_fresh_values_fail_closed(self, fresh: object) -> None:
+        """Non-boolean fresh-read values → the gate stays closed.
+
+        Given: ``get_setting_fresh`` returns a non-boolean parsed
+            value (``'False'``, ``'0'``, ``'yes'``, junk, or the ints
+            ``0`` / ``1``),
+        When: the async dependency runs,
+        Then: it raises :class:`AiIntegrationDisabledError` — only the
+            parsed boolean ``True`` opens the delegate surface.
+        """
+        settings_service = _Magic()
+        settings_service.get_setting_fresh = _AsyncMock(return_value=fresh)
+        request = _Magic()
+        request.app.state.settings_service = settings_service
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
+            await ai_delegate_routes.require_ai_integration_enabled(request)
+
+    @pytest.mark.asyncio
+    async def test_settings_service_missing_fails_closed(self) -> None:
         """Pre-lifespan startup (no settings service) → fail-closed.
 
         Given: ``app.state.settings_service`` is absent (lifespan
             has not populated the singleton yet),
-        When: the dependency runs,
+        When: the async dependency runs,
         Then: it raises :class:`AiIntegrationDisabledError` because
             the gate fails closed before the settings service is
             wired — matching the MCP middleware's fail-closed
@@ -1691,29 +1699,30 @@ class TestAiDelegatesFeatureFlagGate:
         request = _Magic()
         request.app.state = _Magic(spec=["rest_tracker"])
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            ai_delegate_routes.require_ai_integration_enabled(request)
+            await ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_absent_flag_row_keeps_the_surface_closed(self) -> None:
-        """Settings service returns the ``default`` kwarg → fail-closed.
+    @pytest.mark.asyncio
+    async def test_absent_flag_row_keeps_the_surface_closed(self) -> None:
+        """Fresh read of an absent row returns ``None`` → fail-closed.
 
         Regression pin for the fail-closed contract on the delegate
         dependency path: the row being absent from the DB must not
         silently open the delegate management surface.
 
-        Given: ``get_setting`` is called with ``default=False`` and
-            the key is absent from the DB so the default is
-            returned,
-        When: the dependency runs,
-        Then: it raises :class:`AiIntegrationDisabledError` and the
-            downstream route never runs.
+        Given: ``get_setting_fresh`` returns ``None`` because no
+            active row exists for the key,
+        When: the async dependency runs,
+        Then: it raises :class:`AiIntegrationDisabledError`, the
+            downstream route never runs, and the dependency
+            fresh-read exactly the flag key.
         """
         settings_service = _Magic()
-        settings_service.get_setting.side_effect = lambda key, default=None: default
+        settings_service.get_setting_fresh = _AsyncMock(return_value=None)
         request = _Magic()
         request.app.state.settings_service = settings_service
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            ai_delegate_routes.require_ai_integration_enabled(request)
-        settings_service.get_setting.assert_called_with("ai_integration_enabled", default=False)
+            await ai_delegate_routes.require_ai_integration_enabled(request)
+        settings_service.get_setting_fresh.assert_awaited_with("ai_integration_enabled")
 
     def test_handler_returns_mcp_parity_envelope(self) -> None:
         """Envelope must match MCP 503 parity.
