@@ -2,8 +2,10 @@
 
 import pytest
 
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import fill_booking_amounts_are_valid
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 
@@ -171,3 +173,74 @@ def test_quantity_unit_resolution_gates_derivative_venue() -> None:
     """
     assert resolve_position_quantity_unit("kraken_futures") == "contract_count"
     assert resolve_position_quantity_unit("walutomat") == "base_asset"
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("fee", [-1.01, 1.01])
+def test_cash_fee_magnitude_cannot_exceed_fill_notional(side: str, fee: float) -> None:
+    """Neither a fee nor a rebate may dominate the cash leg in either direction.
+
+    Given: a one-unit fill with a larger-magnitude cash fee or rebate,
+    When: booking inputs are validated for either trade side,
+    Then: the economically unsafe fill is rejected.
+    """
+    assert (
+        fill_booking_amounts_are_valid(
+            FillBookingInput(
+                side=side,
+                fill_size=1.0,
+                fill_price=1.0,
+                fee=fee,
+                fee_asset="USD",
+                base_asset="BTC",
+                quantity_unit="base_asset",
+            )
+        )
+        is False
+    )
+
+
+def test_base_fee_cannot_consume_the_entire_fill_quantity() -> None:
+    """A base-denominated fee cannot erase or reverse the filled inventory.
+
+    Given: A one-unit BUY charged a one-unit base-asset fee,
+    When: booking inputs are validated,
+    Then: the economically empty position leg is rejected.
+    """
+    assert (
+        fill_booking_amounts_are_valid(
+            FillBookingInput(
+                side="buy",
+                fill_size=1.0,
+                fill_price=1.0,
+                fee=1.0,
+                fee_asset="BTC",
+                base_asset="BTC",
+                quantity_unit="base_asset",
+            )
+        )
+        is False
+    )
+
+
+def test_overflowing_fill_notional_is_rejected() -> None:
+    """A finite size and price cannot be accepted when their notional overflows.
+
+    Given: Individually finite fill inputs whose product is infinite,
+    When: booking inputs are validated,
+    Then: the unsafe cash transition is rejected.
+    """
+    assert (
+        fill_booking_amounts_are_valid(
+            FillBookingInput(
+                side="buy",
+                fill_size=1e308,
+                fill_price=1e308,
+                fee=0.0,
+                fee_asset="USD",
+                base_asset="BTC",
+                quantity_unit="base_asset",
+            )
+        )
+        is False
+    )

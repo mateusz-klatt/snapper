@@ -74,6 +74,7 @@ from snapper.data.repository_types import AccrualLedgerInsertRow
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import CandleWindowQuery
+from snapper.data.repository_types import CheckpointUpsertRow
 from snapper.data.repository_types import ExecutionInsertRow
 from snapper.data.repository_types import FundingRateInsertRow
 from snapper.data.repository_types import MarketSnapshotRow
@@ -87,6 +88,9 @@ from snapper.data.repository_types import TradeRow
 from snapper.data.repository_types import TradeUpsertRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
+
+_REQUIRED_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_OTHER_REQUIRED_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
 
 
 class _DummyAsyncSession:
@@ -3658,6 +3662,31 @@ async def test_insert_execution_rejects_row_and_kwargs_combination(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("size", [0.0, -1.0, float("nan"), float("inf")])
+async def test_insert_execution_rejects_nonpositive_or_nonfinite_size(
+    tmp_path: Path,
+    size: float,
+) -> None:
+    """The repository refuses lifecycle/poison rows before opening a transaction."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'guard_execution_size.db'}")
+    now = datetime.now(UTC)
+    with pytest.raises(ValueError, match="execution size must be a finite positive number"):
+        await repo.insert_execution(
+            order_public_id="order-guard",
+            wallet_public_id="00000000-0000-7000-8000-000000000001",
+            timestamp=now,
+            side="buy",
+            status="filled",
+            price=50000.0,
+            size=size,
+            fee=0.0,
+            fee_asset="USD",
+            session_id="s1",
+            sequence_id=100,
+        )
+
+
+@pytest.mark.asyncio
 async def test_update_order_carries_forward_leverage_and_reduce_only(tmp_path: Path) -> None:
     """Verify update_order SCD2 cycle preserves leverage and reduce_only.
 
@@ -5347,6 +5376,7 @@ async def test_insert_trade_command(tmp_path: Path) -> None:
         {
             "command_type": "submit",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID.upper(),
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -5367,6 +5397,64 @@ async def test_insert_trade_command(tmp_path: Path) -> None:
     )
     assert cmd_id > 0
     assert len(cmd_pid) == 36
+    active = await r.get_active_commands_for_shard(
+        "kraken.BTC-USD.live", now + timedelta(seconds=1)
+    )
+    assert active[0]["wallet_public_id"] == _REQUIRED_WALLET_PUBLIC_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "insert_trade_command",
+        "insert_paired_compensation_command",
+        "claim_leg_and_insert_flatten_command",
+        "insert_venue_event",
+        "upsert_checkpoint",
+    ],
+)
+@pytest.mark.parametrize(
+    "invalid_wallet",
+    [None, "", " ", "not-a-wallet", "00000000-0000-4000-8000-000000000001", 7],
+)
+async def test_durable_wallet_writes_reject_invalid_identity_before_session(
+    operation: str,
+    invalid_wallet: object,
+) -> None:
+    """All five durable write boundaries reject invalid wallets before DB work."""
+    r = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    session = MagicMock(side_effect=AssertionError("session must not open"))
+    r.session = session
+    row: dict[str, object] = {"idempotency_key": "wallet-guard-test"}
+    if invalid_wallet is not None:
+        row["wallet_public_id"] = invalid_wallet
+    now = datetime.now(UTC)
+
+    with pytest.raises(
+        ValueError,
+        match=rf"{operation} requires a valid UUID7 wallet_public_id",
+    ):
+        if operation == "insert_trade_command":
+            await r.insert_trade_command(cast(TradeCommandInsertRow, row))
+        elif operation == "insert_paired_compensation_command":
+            await r.insert_paired_compensation_command(cast(TradeCommandInsertRow, row))
+        elif operation == "claim_leg_and_insert_flatten_command":
+            await r.claim_leg_and_insert_flatten_command(
+                leg_public_id="leg-wallet-guard",
+                expected_status="filled",
+                new_compensation_seq=1,
+                command_row=cast(TradeCommandInsertRow, row),
+                bus_time=now,
+                session_id="wallet-guard-session",
+                sequence_id=1,
+            )
+        elif operation == "insert_venue_event":
+            await r.insert_venue_event(cast(VenueEventInsertRow, row))
+        else:
+            await r.upsert_checkpoint(cast(CheckpointUpsertRow, row))
+
+    session.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5385,6 +5473,7 @@ async def test_get_plan_public_id_for_client_order_id_found(tmp_path: Path) -> N
         {
             "command_type": "create",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -5402,7 +5491,6 @@ async def test_get_plan_public_id_for_client_order_id_found(tmp_path: Path) -> N
             "sequence_id": 1,
             "timestamp": now,
             "plan_public_id": "plan-42",
-            "wallet_public_id": "wallet-1",
         }
     )
     found = await r.get_plan_public_id_for_client_order_id("cid-7", as_of=now)
@@ -5428,6 +5516,7 @@ async def test_get_plan_public_id_for_client_order_id_future_as_of(
         {
             "command_type": "create",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -5445,7 +5534,6 @@ async def test_get_plan_public_id_for_client_order_id_future_as_of(
             "sequence_id": 1,
             "timestamp": future_time,
             "plan_public_id": "plan-future-42",
-            "wallet_public_id": "wallet-1",
         }
     )
     found = await r.get_plan_public_id_for_client_order_id(
@@ -5510,7 +5598,7 @@ async def test_get_plan_public_ids_for_client_order_ids_batched(tmp_path: Path) 
                 "sequence_id": seq,
                 "timestamp": now,
                 "plan_public_id": plan_pid,
-                "wallet_public_id": "wallet-1",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             }
         )
     result = await r.get_plan_public_ids_for_client_order_ids(
@@ -5578,7 +5666,7 @@ async def test_get_plan_public_ids_for_client_order_ids_picks_latest_on_duplicat
                 "sequence_id": seq,
                 "timestamp": ts,
                 "plan_public_id": plan_pid,
-                "wallet_public_id": "wallet-1",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             }
         )
     result = await r.get_plan_public_ids_for_client_order_ids(
@@ -5671,7 +5759,7 @@ async def test_has_pending_cancel_command_true_for_pending(tmp_path: Path) -> No
             "session_id": "s1",
             "sequence_id": 1,
             "timestamp": now,
-            "wallet_public_id": "wallet-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
         }
     )
     result = await r.has_pending_cancel_command("cid-pend-1", as_of=now)
@@ -5704,7 +5792,7 @@ async def test_has_pending_cancel_command_ignores_create_commands(tmp_path: Path
             "session_id": "s1",
             "sequence_id": 1,
             "timestamp": now,
-            "wallet_public_id": "wallet-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
         }
     )
     result = await r.has_pending_cancel_command("cid-pend-2", as_of=now)
@@ -5740,7 +5828,7 @@ async def test_get_plan_public_id_for_client_order_id_skips_null_plan(
             "session_id": "s1",
             "sequence_id": 1,
             "timestamp": now,
-            "wallet_public_id": "wallet-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
         }
     )
     found = await r.get_plan_public_id_for_client_order_id("cid-8", as_of=now)
@@ -5768,6 +5856,7 @@ async def test_get_undispatched_commands(tmp_path: Path) -> None:
             "mode": "live",
             "strategy_id": "engine-buy",
             "client_order_id": "cid-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-1",
             "side": "buy",
             "order_type": "market",
@@ -5817,6 +5906,7 @@ async def test_trade_command_query_projections_carry_leverage_and_reduce_only(
             "mode": "live",
             "strategy_id": "engine-sell",
             "client_order_id": "cid-lev",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-lev",
             "side": "sell",
             "order_type": "limit",
@@ -5867,6 +5957,7 @@ async def test_update_trade_command_status_scd2(tmp_path: Path) -> None:
             "mode": "live",
             "strategy_id": "engine-buy",
             "client_order_id": "cid-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-1",
             "side": "buy",
             "order_type": "market",
@@ -5928,6 +6019,7 @@ async def test_update_trade_command_status_carries_forward_leverage_and_reduce_o
             "mode": "live",
             "strategy_id": "engine-sell",
             "client_order_id": "cid-scd2-lev",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-scd2-lev",
             "side": "sell",
             "order_type": "limit",
@@ -5996,6 +6088,7 @@ async def test_bulk_dispatch_trade_commands_transitions_all_to_dispatched(
                 "mode": "live",
                 "strategy_id": "engine-bulk",
                 "client_order_id": f"cid-bulk-{idx}",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
                 "venue_client_id": f"vcid-bulk-{idx}",
                 "side": "buy",
                 "order_type": "market",
@@ -6078,6 +6171,7 @@ async def test_bulk_dispatch_trade_commands_skips_missing_public_id(tmp_path: Pa
             "mode": "live",
             "strategy_id": "engine-skip",
             "client_order_id": "cid-skip-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-skip-1",
             "side": "buy",
             "order_type": "market",
@@ -6149,6 +6243,7 @@ async def test_bulk_dispatch_trade_commands_clamps_stale_clock_spec(
                 "mode": "live",
                 "strategy_id": "engine-per-row",
                 "client_order_id": f"cid-per-row-{idx}",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
                 "venue_client_id": f"vcid-per-row-{idx}",
                 "side": "buy",
                 "order_type": "market",
@@ -6367,6 +6462,7 @@ async def test_update_trade_command_status_clears_last_error_on_success(
             "mode": "live",
             "strategy_id": "engine-buy",
             "client_order_id": "cid-err",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-err",
             "side": "buy",
             "order_type": "limit",
@@ -6426,6 +6522,7 @@ async def test_insert_venue_event(tmp_path: Path) -> None:
         {
             "event_type": "order_accepted",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -6441,6 +6538,7 @@ async def test_insert_venue_event(tmp_path: Path) -> None:
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -6471,6 +6569,7 @@ async def test_get_venue_events_after(tmp_path: Path) -> None:
         {
             "event_type": "order_accepted",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -6484,6 +6583,7 @@ async def test_get_venue_events_after(tmp_path: Path) -> None:
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -6519,6 +6619,7 @@ async def test_insert_venue_event_persists_paired_group_id(tmp_path: Path) -> No
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.ETH-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "ETH-USD",
             "mode": "live",
@@ -6533,6 +6634,7 @@ async def test_insert_venue_event_persists_paired_group_id(tmp_path: Path) -> No
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.ETH-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "ETH-USD",
             "mode": "live",
@@ -6962,6 +7064,7 @@ async def test_get_fill_exec_ids_for_shard(tmp_path: Path) -> None:
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -6977,6 +7080,7 @@ async def test_get_fill_exec_ids_for_shard(tmp_path: Path) -> None:
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -6991,6 +7095,7 @@ async def test_get_fill_exec_ids_for_shard(tmp_path: Path) -> None:
         {
             "event_type": "fill_observed",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -7004,6 +7109,7 @@ async def test_get_fill_exec_ids_for_shard(tmp_path: Path) -> None:
         {
             "event_type": "order_accepted",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -7043,6 +7149,7 @@ async def test_get_consumed_fill_venue_event_id(tmp_path: Path) -> None:
         row: VenueEventInsertRow = {
             "event_type": "fill_observed",
             "shard_key": shard,
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -7098,6 +7205,7 @@ async def test_get_latest_venue_event_id(tmp_path: Path) -> None:
     base: VenueEventInsertRow = {
         "event_type": "fill_observed",
         "shard_key": "kraken.BTC-USD.live",
+        "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
         "exchange": "kraken",
         "instrument": "BTC-USD",
         "mode": "live",
@@ -7136,6 +7244,7 @@ async def test_get_active_commands_for_exchange(tmp_path: Path) -> None:
             "mode": "live",
             "strategy_id": "test",
             "client_order_id": "cid-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-1",
             "side": "buy",
             "order_type": "market",
@@ -7158,6 +7267,7 @@ async def test_get_active_commands_for_exchange(tmp_path: Path) -> None:
             "mode": "live",
             "strategy_id": "test",
             "client_order_id": "cid-2",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "vcid-2",
             "side": "sell",
             "order_type": "market",
@@ -10077,6 +10187,7 @@ async def test_insert_trade_command_raises_on_foreign_shard(tmp_path: Path) -> N
                 "mode": "live",
                 "strategy_id": "engine-buy",
                 "client_order_id": "cid-g1",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
                 "venue_client_id": "vcid-g1",
                 "side": "buy",
                 "order_type": "market",
@@ -10109,6 +10220,7 @@ async def test_insert_trade_command_passes_with_owned_shard(tmp_path: Path) -> N
         {
             "command_type": "submit",
             "shard_key": shard,
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -10145,6 +10257,7 @@ async def test_insert_trade_command_ownership_none_skips_ownership_guard(
         {
             "command_type": "submit",
             "shard_key": "any.shard.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -10193,6 +10306,7 @@ async def test_get_undispatched_commands_stable_across_same_created_at(
                 "mode": "live",
                 "strategy_id": "engine-buy",
                 "client_order_id": f"cid-t{i}",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
                 "venue_client_id": f"vcid-t{i}",
                 "side": "buy",
                 "order_type": "market",
@@ -10232,6 +10346,7 @@ async def test_get_undispatched_commands_offset_skips_rows(tmp_path: Path) -> No
                 "mode": "live",
                 "strategy_id": "engine-buy",
                 "client_order_id": f"cid-o{i}",
+                "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
                 "venue_client_id": f"vcid-o{i}",
                 "side": "buy",
                 "order_type": "market",
@@ -10651,6 +10766,7 @@ async def test_get_order_by_command_public_id_returns_none_when_not_acked(tmp_pa
             "mode": "live",
             "strategy_id": "engine-buy",
             "client_order_id": "cid-pending",
+            "wallet_public_id": _TEST_WALLET_A,
             "venue_client_id": "vcid-pending",
             "side": "buy",
             "order_type": "market",
@@ -10970,6 +11086,7 @@ async def test_bulk_dispatch_skips_concurrently_expired_command(tmp_path: Path) 
             "mode": "live",
             "strategy_id": "engine-race",
             "client_order_id": "cid-race-1",
+            "wallet_public_id": _TEST_WALLET_A,
             "venue_client_id": "vcid-race-1",
             "side": "buy",
             "order_type": "market",
@@ -11037,6 +11154,7 @@ async def test_advance_trade_command_lifecycle_carries_ack_fields(tmp_path: Path
             "mode": "live",
             "strategy_id": "engine-fold",
             "client_order_id": "cid-fold-1",
+            "wallet_public_id": _TEST_WALLET_A,
             "venue_client_id": "cid-fold-1",
             "side": "buy",
             "order_type": "limit",
@@ -11104,6 +11222,7 @@ async def test_has_venue_event_probes_exact_type(tmp_path: Path) -> None:
         {
             "event_type": "order_accepted",
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -11137,6 +11256,7 @@ async def test_get_order_lifecycle_events_filters_and_orders(tmp_path: Path) -> 
         return {
             "event_type": event_type,
             "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
@@ -11163,7 +11283,7 @@ def _phase_e_command(
     *,
     status: str = "dispatched",
     command_type: str = "create",
-    wallet: str = "wallet-1",
+    wallet: str = _REQUIRED_WALLET_PUBLIC_ID,
     created_at: datetime | None = None,
 ) -> TradeCommandInsertRow:
     """Build a trade-command insert row for Phase E sweep tests."""
@@ -11200,6 +11320,7 @@ def _phase_e_event(cid: str, event_type: str, sequence_id: int) -> VenueEventIns
     return {
         "event_type": event_type,
         "shard_key": "kraken.BTC-USD.live",
+        "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
         "exchange": "kraken",
         "instrument": "BTC-USD",
         "mode": "live",
@@ -11269,10 +11390,12 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path)
     )
     await r.insert_trade_command(_phase_e_command("cmd-fresh", "cid-fresh"))
     await r.insert_trade_command(
-        _phase_e_command("cmd-other", "cid-other", wallet="wallet-2", created_at=old)
+        _phase_e_command(
+            "cmd-other", "cid-other", wallet=_OTHER_REQUIRED_WALLET_PUBLIC_ID, created_at=old
+        )
     )
     cutoff = datetime.now(UTC) - timedelta(seconds=120)
-    rows = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    rows = await r.get_unresolved_dispatched_commands("kraken", _REQUIRED_WALLET_PUBLIC_ID, cutoff)
     assert [row["client_order_id"] for row in rows] == ["cid-bare", "cid-unknown"]
 
 
@@ -11443,6 +11566,7 @@ async def test_stop_command_round_trip_preserves_trigger_through_pipeline(
             "mode": "live",
             "strategy_id": "manual",
             "client_order_id": "cid-stop-1",
+            "wallet_public_id": _REQUIRED_WALLET_PUBLIC_ID,
             "venue_client_id": "cid-stop-1",
             "side": "sell",
             "order_type": "stop_limit",

@@ -29,6 +29,7 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.engine.trader import _compute_pending_boundaries
 from snapper.application.engine.trader import run_zmq_trader
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import FillApplicationResult
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.risk.models import RiskConfigModel
@@ -36,19 +37,67 @@ from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.trade_service import PositionProjection
+from snapper.application.trade.trade_service import TradeService
 from snapper.config.app import AppSettings
+from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import FundingRateRow
 from snapper.data.repository_types import InstrumentSpecRow
+from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.infrastructure.validated_socket import MalformedMultipartFrameError
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderEventData
 from snapper.messaging.schemas.data import SignalData
+from snapper.messaging.schemas.data import SymbolAliasUpdateData
 
 TEST_DB_URL = "sqlite:///:memory:"
+_TEST_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_TEST_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-cccccccccccc"
+_OTHER_TEST_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-dddddddddddd"
+_TEST_WALLET_ENGINE_KEY = "BTC-USD@kraken-live-waaaaaaaaaaaa"
+_TEST_WALLET_SHARD = "kraken.BTC-USD.live.waaaaaaaaaaaa"
+
+
+def _signal_frame(
+    *,
+    topic: str = "signals.kraken.BTC-USD.live",
+    payload_overrides: dict[str, object] | None = None,
+) -> tuple[str, bytes]:
+    """Build one valid signal-bus frame for listener tests."""
+    payload = {
+        "type": "signal",
+        "public_id": "test-pid",
+        "timestamp": "2024-01-01T00:00:00Z",
+        "session_id": "test-session",
+        "sequence_id": 0,
+        "instrument": "BTC-USD",
+        "side": "buy",
+        "price": 10.0,
+        "strength": 0.5,
+        "exchange": "kraken",
+        "reason": "test",
+        "fired_at": "2024-01-01T00:00:00Z",
+        "wallet_public_id": _TEST_WALLET_PUBLIC_ID,
+        "operator_public_id": _TEST_OPERATOR_PUBLIC_ID,
+    }
+    if payload_overrides is not None:
+        payload.update(payload_overrides)
+    return (topic, json.dumps(payload).encode("utf-8"))
+
+
+def _symbol_alias_frame() -> tuple[str, bytes]:
+    """Build one valid symbol-alias invalidation frame."""
+    message = SymbolAliasUpdateData(
+        public_id="alias-update",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        session_id="alias-session",
+        sequence_id=1,
+    )
+    return "system.symbol_aliases", message.to_json().encode("utf-8")
 
 
 class TestTraderCoverage:
@@ -300,7 +349,9 @@ class TestTraderCoverage:
         trader.execution_publisher = MagicMock()
         mock_engine = MagicMock()
         mock_engine.execute_desired_units = AsyncMock()
-        trader.engines["BTC-USD@kraken-live"] = mock_engine
+        mock_engine.wallet_public_id = _TEST_WALLET_PUBLIC_ID
+        mock_engine.operator_public_id = _TEST_OPERATOR_PUBLIC_ID
+        trader.engines[_TEST_WALLET_ENGINE_KEY] = mock_engine
         signal_msg = SignalData(
             session_id="",
             sequence_id=0,
@@ -314,6 +365,8 @@ class TestTraderCoverage:
             price=50000.0,
             exchange="kraken",
             reason="test",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
         )
         trader._current_topic = "signals.kraken.BTC-USD.live"
         with patch("snapper.application.engine.trader.time.time", return_value=1234567890.0):
@@ -324,7 +377,7 @@ class TestTraderCoverage:
         assert forwarded["origin"] == "live"
         assert forwarded["replay_window_start"] is None
         assert forwarded["replay_window_end"] is None
-        assert trader.last_signal_time["BTC-USD@kraken-live"] == pytest.approx(1234567890.0)
+        assert trader.last_signal_time[_TEST_WALLET_ENGINE_KEY] == pytest.approx(1234567890.0)
 
     @pytest.mark.asyncio
     @patch("snapper.application.engine.trader.get_repository")
@@ -360,7 +413,9 @@ class TestTraderCoverage:
         trader.execution_publisher = MagicMock()
         mock_engine = MagicMock()
         mock_engine.execute_desired_units = AsyncMock()
-        trader.engines["BTC-USD@kraken-live"] = mock_engine
+        mock_engine.wallet_public_id = _TEST_WALLET_PUBLIC_ID
+        mock_engine.operator_public_id = _TEST_OPERATOR_PUBLIC_ID
+        trader.engines[_TEST_WALLET_ENGINE_KEY] = mock_engine
         signal_msg = SignalData(
             session_id="",
             sequence_id=0,
@@ -374,6 +429,8 @@ class TestTraderCoverage:
             price=50000.0,
             exchange="kraken",
             reason="test",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
         )
         trader._current_topic = "signals.kraken.BTC-USD.live"
         await trader._on_signal(signal_msg)
@@ -491,8 +548,10 @@ class TestTraderCoverage:
         trader.execution_publisher = MagicMock()
         mock_engine = MagicMock()
         mock_engine.execute_desired_units = AsyncMock()
-        trader.engines["BTC-USD@kraken-live"] = mock_engine
-        trader.last_signal_time["BTC-USD@kraken-live"] = 0.0
+        mock_engine.wallet_public_id = _TEST_WALLET_PUBLIC_ID
+        mock_engine.operator_public_id = _TEST_OPERATOR_PUBLIC_ID
+        trader.engines[_TEST_WALLET_ENGINE_KEY] = mock_engine
+        trader.last_signal_time[_TEST_WALLET_ENGINE_KEY] = 0.0
         signal_msg = SignalData(
             session_id="",
             sequence_id=0,
@@ -506,11 +565,13 @@ class TestTraderCoverage:
             price=50000.0,
             exchange="kraken",
             reason="test",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
         )
         trader._current_topic = "signals.kraken.BTC-USD.live"
         with patch("snapper.application.engine.trader.time.time", return_value=1234567890.0):
             await trader._on_signal(signal_msg)
-        assert trader.last_signal_time["BTC-USD@kraken-live"] == pytest.approx(1234567890.0)
+        assert trader.last_signal_time[_TEST_WALLET_ENGINE_KEY] == pytest.approx(1234567890.0)
 
     @pytest.mark.asyncio
     @patch("snapper.application.engine.trader.get_repository")
@@ -550,6 +611,8 @@ class TestTraderCoverage:
             price=50000.0,
             exchange="kraken",
             reason="test",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
         )
         await trader._on_signal(signal_msg)
         assert "BTC-USD@binance-live" not in trader.engines
@@ -629,6 +692,8 @@ class TestTraderCoverage:
             price=50000.0,
             exchange="kraken",
             reason="test",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
         )
         with pytest.raises(AssertionError, match="execution_publisher not initialized"):
             await trader._on_signal(signal_msg)
@@ -1398,6 +1463,16 @@ def test_executor_heartbeat_ignores_invalid_frames(monkeypatch: pytest.MonkeyPat
         "system.heartbeats.executor.kraken",
         b"not-json",
     )
+    mismatched = neutral.model_copy(
+        update={
+            "component": "executor.binance",
+            "meta": {"venue_health_halt_recommended": True},
+        }
+    )
+    coord._handle_executor_heartbeat(
+        "system.heartbeats.executor.kraken",
+        mismatched.to_json().encode("utf-8"),
+    )
     coord._handle_executor_heartbeat(
         "system.heartbeats.executor.kraken",
         neutral.to_json().encode("utf-8"),
@@ -1486,9 +1561,11 @@ async def test_on_signal_validates_topic_and_payload(monkeypatch: pytest.MonkeyP
         strategy_name="momentum",
         exchange="kraken",
         reason="test",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coord_any._on_signal(signal_valid)
-    engine_key = "BTC-USD@kraken-live"
+    engine_key = _TEST_WALLET_ENGINE_KEY
     assert engine_key in coord.engines
     engine = cast(_EngineStub, coord.engines[engine_key])
     assert repository.calls[0]["symbol_public_id"] == "stub-spid"
@@ -1505,6 +1582,8 @@ async def test_on_signal_validates_topic_and_payload(monkeypatch: pytest.MonkeyP
         price=10.0,
         exchange="kraken",
         reason="test",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coord_any._on_signal(signal_sell)
     assert engine.execute_calls[1]["desired_units"] == pytest.approx(-1.0)
@@ -1556,9 +1635,11 @@ async def test_on_signal_threads_ai_review_attribution_to_engine(
         reason="test-attr",
         ai_review_public_id="rev-uuid-trader",
         ai_review_dispatch_version=7,
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coord_any._on_signal(signal_attributed)
-    engine = cast(_EngineStub, coord.engines["BTC-USD@kraken-live"])
+    engine = cast(_EngineStub, coord.engines[_TEST_WALLET_ENGINE_KEY])
     call_kwargs = engine.execute_calls[0]
     assert call_kwargs["ai_review_public_id"] == "rev-uuid-trader"
     assert call_kwargs["ai_review_dispatch_version"] == 7
@@ -1575,6 +1656,8 @@ async def test_on_signal_threads_ai_review_attribution_to_engine(
         strategy_name="momentum",
         exchange="kraken",
         reason="test-unattr",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coord_any._on_signal(signal_unattributed)
     second_call = engine.execute_calls[1]
@@ -1671,21 +1754,7 @@ async def test_listen_signals_processes_single_message(monkeypatch: pytest.Monke
     coord = TraderCoordinator()
     subscriber_socket = _SocketStub()
     subscriber = _SubscriberStub(subscriber_socket)
-    message: dict[str, Any] = {
-        "type": "signal",
-        "public_id": "test-pid",
-        "timestamp": "2024-01-01T00:00:00Z",
-        "session_id": "",
-        "sequence_id": 0,
-        "instrument": "BTC-USD",
-        "side": "buy",
-        "price": 10.0,
-        "strength": 0.5,
-        "exchange": "kraken",
-        "reason": "test",
-        "fired_at": "2024-01-01T00:00:00Z",
-    }
-    subscriber.messages.append(("signals.kraken.BTC-USD.live", json.dumps(message).encode("utf-8")))
+    subscriber.messages.append(_signal_frame())
     coord.signal_subscriber = cast(Any, subscriber)
     merchant = AsyncMock()
     coord_any = cast(Any, coord)
@@ -1696,14 +1765,511 @@ async def test_listen_signals_processes_single_message(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+async def test_listen_signals_continues_after_malformed_signal_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed payload cannot prevent the next valid signal from dispatching.
+
+    Given: one malformed signal payload followed by a valid signal frame,
+    When: the listener consumes both deliveries,
+    Then: only the valid signal reaches the typed handler.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.extend(
+        [
+            ("signals.kraken.BTC-USD.live", b"not-json"),
+            _signal_frame(payload_overrides={"sequence_id": 1}),
+        ]
+    )
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(asyncio.CancelledError):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("topic", "payload"),
+    [
+        ("signals.kraken.BTC-USD.live", b"\xff"),
+        ("system.settings", b"\xff"),
+        ("orders.events.kraken.BTC-USD.executed", b"\xff"),
+        ("orders.events.kraken.BTC-USD.executed", b"[]"),
+        ("system.heartbeats.executor.kraken", b"\xff"),
+    ],
+)
+async def test_listen_signals_isolates_each_poison_payload_type(
+    monkeypatch: pytest.MonkeyPatch,
+    topic: str,
+    payload: bytes,
+) -> None:
+    """Each decode-poisoned event type leaves the next signal reachable.
+
+    Given: a poisoned payload for one supported frame class and a valid signal,
+    When: the listener dispatches the two frames,
+    Then: the poisoned frame is isolated and the valid signal is handled.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.extend(
+        [(topic, payload), _signal_frame(payload_overrides={"sequence_id": 1})]
+    )
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(asyncio.CancelledError):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_listen_signals_drops_invalid_wallet_before_gap_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid wallet neither reaches the handler nor advances gap state.
+
+    Given: an unscoped signal followed by a later valid wallet-scoped signal,
+    When: the listener validates both routing identities,
+    Then: only the scoped signal dispatches and no artificial gap is recorded.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.extend(
+        [
+            _signal_frame(
+                payload_overrides={
+                    "public_id": "invalid-wallet",
+                    "sequence_id": 1,
+                    "wallet_public_id": "",
+                }
+            ),
+            _signal_frame(payload_overrides={"public_id": "valid-wallet", "sequence_id": 3}),
+        ]
+    )
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(asyncio.CancelledError):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+    assert coord._gap_detector.stats.gaps_detected == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_frame",
+    [
+        _signal_frame(
+            payload_overrides={
+                "public_id": "exchange-mismatch",
+                "sequence_id": 1,
+                "exchange": "walutomat",
+            }
+        ),
+        _signal_frame(
+            payload_overrides={
+                "public_id": "instrument-mismatch",
+                "sequence_id": 1,
+                "instrument": "ETH-USD",
+            }
+        ),
+        _signal_frame(
+            topic="signals.kraken.BTC-USD.paper-strategy",
+            payload_overrides={"public_id": "mode-mismatch", "sequence_id": 1},
+        ),
+        _signal_frame(
+            topic="signals.paper.BTC-USD.strategy-a",
+            payload_overrides={
+                "public_id": "paper-strategy-mismatch",
+                "sequence_id": 1,
+                "exchange": "paper",
+                "strategy_name": "strategy-b",
+            },
+        ),
+    ],
+)
+async def test_listen_signals_drops_topic_payload_mismatch_before_gap_state(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_frame: tuple[str, bytes],
+) -> None:
+    """A mismatched routing identity cannot advance gaps or reach execution.
+
+    Given: a topic/payload routing mismatch followed by a valid signal,
+    When: the listener validates each frame before gap tracking,
+    Then: only the valid signal dispatches and gap state stays unchanged.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.extend([invalid_frame, _signal_frame(payload_overrides={"sequence_id": 3})])
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(asyncio.CancelledError):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+    assert coord._gap_detector.stats.gaps_detected == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wallet_public_id",
+    ["", " ", "not-a-wallet", "00000000-0000-4000-8000-000000000001"],
+)
+async def test_on_signal_rejects_invalid_wallet_before_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    wallet_public_id: str,
+) -> None:
+    """Direct callers cannot bypass the fail-closed wallet boundary.
+
+    Given: a signal carrying a missing, malformed, or non-UUID7 wallet,
+    When: a direct caller invokes the signal handler,
+    Then: no trading engine is created for the invalid identity.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    coord.execution_publisher = MagicMock()
+    coord._current_topic = "signals.kraken.BTC-USD.live"
+    create_engine = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._get_or_create_signal_engine = create_engine
+    signal = SignalData(
+        session_id="test-session",
+        sequence_id=1,
+        public_id="invalid-wallet-signal",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        fired_at=datetime.now(UTC),
+        instrument="BTC-USD",
+        side="buy",
+        strength=0.5,
+        price=10.0,
+        exchange="kraken",
+        reason="test",
+        wallet_public_id=wallet_public_id,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
+    )
+
+    await coord_any._on_signal(signal)
+
+    create_engine.assert_not_awaited()
+
+
+def test_signal_wallet_is_canonicalized_for_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uppercase UUID7 spelling becomes one canonical routing identity.
+
+    Given: a valid UUID7 wallet written with uppercase hexadecimal digits,
+    When: the coordinator builds the signal routing context,
+    Then: the context carries the canonical lowercase UUID spelling.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    coord._current_topic = "signals.kraken.BTC-USD.live"
+    signal = SignalData(
+        session_id="test-session",
+        sequence_id=1,
+        public_id="canonical-wallet-signal",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        fired_at=datetime.now(UTC),
+        instrument="BTC-USD",
+        side="buy",
+        strength=0.5,
+        price=10.0,
+        exchange="kraken",
+        reason="test",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID.upper(),
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
+    )
+
+    context = coord._build_signal_routing_context(signal)
+
+    assert context is not None
+    assert context.wallet_public_id == _TEST_WALLET_PUBLIC_ID
+    assert context.operator_public_id == _TEST_OPERATOR_PUBLIC_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operator_public_id",
+    [None, "", "not-a-uuid", "00000000-0000-4000-8000-000000000001"],
+)
+async def test_signal_missing_or_invalid_operator_is_dropped_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    operator_public_id: str | None,
+) -> None:
+    """Execution intake requires one canonical UUID7 operator identity.
+
+    Given: a signal with a missing or malformed operator identity,
+    When: the coordinator handles the signal,
+    Then: no execution engine is created for it.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    coord.execution_publisher = MagicMock()
+    coord._current_topic = "signals.kraken.BTC-USD.live"
+    create_engine = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._get_or_create_signal_engine = create_engine
+    signal = SignalData(
+        session_id="test-session",
+        sequence_id=1,
+        public_id="invalid-operator-signal",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        fired_at=datetime.now(UTC),
+        instrument="BTC-USD",
+        side="buy",
+        strength=0.5,
+        price=10.0,
+        exchange="kraken",
+        reason="test",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=operator_public_id,
+    )
+
+    await coord_any._on_signal(signal)
+
+    create_engine.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_signal_engine_reuse_rejects_full_wallet_suffix_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared short suffix cannot route a second wallet into an incumbent engine.
+
+    Given: an incumbent engine whose wallet shares the incoming wallet's suffix,
+    When: engine reuse compares their complete identities,
+    Then: the collision raises instead of reusing the incumbent engine.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    coord._current_topic = "signals.kraken.BTC-USD.live"
+    suffix_twin = "01975a8b-3c7d-7000-8001-aaaaaaaaaaaa"
+    signal = SignalData(
+        session_id="test-session",
+        sequence_id=1,
+        public_id="suffix-twin-signal",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        fired_at=datetime.now(UTC),
+        instrument="BTC-USD",
+        side="buy",
+        strength=0.5,
+        price=10.0,
+        exchange="kraken",
+        reason="test",
+        wallet_public_id=suffix_twin,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
+    )
+    context = coord._build_signal_routing_context(signal)
+    assert context is not None
+    coord.engines[context.engine_key] = cast(
+        Any,
+        SimpleNamespace(
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
+        ),
+    )
+
+    with pytest.raises(ValueError, match="collides across full wallet/operator identities"):
+        await coord._get_or_create_signal_engine(signal, context)
+
+
+@pytest.mark.asyncio
+async def test_signal_engine_reuse_rejects_operator_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One engine key cannot be reused by a second full operator identity.
+
+    Given: an incumbent engine owned by another operator under the same key,
+    When: an incoming signal requests that engine,
+    Then: the operator collision raises instead of crossing scope.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    coord._current_topic = "signals.kraken.BTC-USD.live"
+    signal = SignalData(
+        session_id="test-session",
+        sequence_id=1,
+        public_id="operator-collision-signal",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        fired_at=datetime.now(UTC),
+        instrument="BTC-USD",
+        side="buy",
+        strength=0.5,
+        price=10.0,
+        exchange="kraken",
+        reason="test",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
+    )
+    context = coord._build_signal_routing_context(signal)
+    assert context is not None
+    coord.engines[context.engine_key] = cast(
+        Any,
+        SimpleNamespace(
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            operator_public_id=_OTHER_TEST_OPERATOR_PUBLIC_ID,
+        ),
+    )
+
+    with pytest.raises(ValueError, match="collides across full wallet/operator identities"):
+        await coord._get_or_create_signal_engine(signal, context)
+
+
+@pytest.mark.asyncio
+async def test_invalid_operator_frame_is_dropped_before_gap_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed present operator cannot advance provenance gap state.
+
+    Given: a signal frame carrying a non-UUID operator identity,
+    When: the coordinator dispatches the frame,
+    Then: neither gap tracking nor the signal handler consumes it.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+    topic, payload = _signal_frame(payload_overrides={"operator_public_id": "not-a-uuid"})
+
+    await coord_any._dispatch_signal_frame(topic, payload)
+
+    on_signal.assert_not_awaited()
+    assert coord._gap_detector.stats.gaps_detected == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price", [float("nan"), float("inf"), float("-inf")])
+async def test_non_finite_signal_price_is_dropped_before_gap_and_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    price: float,
+) -> None:
+    """NaN and infinities cannot advance gap state or reach the signal handler.
+
+    Given: a signal frame with a non-finite price,
+    When: the coordinator dispatches the frame,
+    Then: neither gap tracking nor the signal handler consumes it.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+    topic, payload = _signal_frame(payload_overrides={"price": price})
+
+    await coord_any._dispatch_signal_frame(topic, payload)
+
+    on_signal.assert_not_awaited()
+    assert coord._gap_detector.stats.gaps_detected == 0
+
+
+@pytest.mark.asyncio
+async def test_listen_signals_propagates_signal_handler_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post-validation money-path failure reaches the process watchdog.
+
+    Given: a valid signal whose typed handler raises a runtime failure,
+    When: the listener dispatches that signal,
+    Then: the failure propagates and no later frame is consumed.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.extend(
+        [
+            _signal_frame(payload_overrides={"public_id": "signal-1", "sequence_id": 1}),
+            _signal_frame(payload_overrides={"public_id": "signal-2", "sequence_id": 2}),
+        ]
+    )
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock(side_effect=[RuntimeError("wallet intake failed"), None])
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(RuntimeError, match="wallet intake failed"):
+        await coord_any._listen_signals()
+
+    assert on_signal.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_listen_signals_propagates_signal_handler_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation from a frame handler still unwinds the listener.
+
+    Given: a valid signal whose typed handler is cancelled,
+    When: the listener awaits the handler,
+    Then: CancelledError propagates out of the listener unchanged.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.append(_signal_frame())
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock(side_effect=asyncio.CancelledError())
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(asyncio.CancelledError):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_listen_signals_propagates_signal_handler_system_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SystemExit from a post-validation handler is never classified as poison.
+
+    Given: a valid signal whose typed handler raises SystemExit,
+    When: the listener dispatches the signal,
+    Then: SystemExit propagates instead of being isolated as frame poison.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.append(_signal_frame())
+    coord.signal_subscriber = cast(Any, subscriber)
+    on_signal = AsyncMock(side_effect=SystemExit("fatal runtime exit"))
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(SystemExit, match="fatal runtime exit"):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_listen_signals_handles_symbol_aliases_invalidation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify symbol aliases update triggers cache invalidation.
+    """Isolate malformed alias data before invalidating, then handle the next frame.
 
-    Given a TraderCoordinator with a subscriber containing symbol aliases message,
-    When _listen_signals processes the message,
-    Then SymbolMapperService cache invalidation is triggered.
+    Given: A malformed alias message followed by a valid typed update,
+    When: The signal listener drains both frames,
+    Then: Only the valid frame triggers cache invalidation.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -1715,6 +2281,7 @@ async def test_listen_signals_handles_symbol_aliases_invalidation(
             json.dumps({"event": "symbol_aliases_updated"}).encode("utf-8"),
         )
     )
+    subscriber.messages.append(_symbol_alias_frame())
     coord.signal_subscriber = cast(Any, subscriber)
     invalidation_calls: list[dict[str, Any]] = []
 
@@ -1731,7 +2298,7 @@ async def test_listen_signals_handles_symbol_aliases_invalidation(
     with pytest.raises(asyncio.CancelledError):
         await coord_any._listen_signals()
     assert len(invalidation_calls) == 1
-    assert invalidation_calls[0]["fail_fast"] is False
+    assert invalidation_calls[0]["fail_fast"] is True
 
 
 @pytest.mark.asyncio
@@ -2007,6 +2574,82 @@ async def test_handle_execution_fill_malformed_topic(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
+async def test_execution_payload_requires_executed_topic_before_fill_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An execution payload on another lifecycle suffix is dropped in isolation.
+
+    Given: one valid fill payload delivered on accepted and executed topics,
+    When: the coordinator handles both deliveries,
+    Then: only the executed topic reaches the engine and applies the fill.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    fill = ExecutionData(
+        session_id="",
+        sequence_id=0,
+        public_id="test-public-id",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        trade_id="trade-456",
+        exchange_order_id="exec-456",
+        client_order_id="order-123",
+        instrument="BTC-USD",
+        exchange="kraken",
+        side="buy",
+        size=0.5,
+        price=50000.0,
+        last_size=0.5,
+        last_price=50000.0,
+        fee=0.5,
+        fee_asset="USD",
+        status="filled",
+        executed_at=datetime.now(UTC),
+    )
+    engine = SimpleNamespace(apply_fill=MagicMock(return_value=False))
+    find_engine = MagicMock(return_value=engine)
+    coord._find_engine_for_fill = cast(Any, find_engine)
+
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.accepted", fill)
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
+
+    find_engine.assert_called_once_with(fill)
+    engine.apply_fill.assert_called_once_with(fill)
+
+
+@pytest.mark.asyncio
+async def test_invalid_execution_model_is_dropped_before_engine_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A validation-bypassed poison fill has no side effect; the next fill runs.
+
+    Given: an overflowing execution model followed by a valid fill,
+    When: both are delivered on the executed topic,
+    Then: only the valid fill reaches the engine and is applied.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    valid = _make_fill(trade_id="valid-after-poison")
+    poison = valid.model_copy(
+        update={
+            "trade_id": "overflow-poison",
+            "size": 1e308,
+            "price": 1e308,
+            "last_size": 1e308,
+            "last_price": 1e308,
+        }
+    )
+    engine = SimpleNamespace(apply_fill=MagicMock(return_value=False))
+    find_engine = MagicMock(return_value=engine)
+    coord._find_engine_for_fill = cast(Any, find_engine)
+
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", poison)
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", valid)
+
+    find_engine.assert_called_once_with(valid)
+    engine.apply_fill.assert_called_once_with(valid)
+
+
+@pytest.mark.asyncio
 async def test_dispatch_order_event_invalid_json(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify dispatch handles invalid JSON gracefully.
 
@@ -2105,6 +2748,31 @@ async def test_listen_signals_routes_order_status(monkeypatch: pytest.MonkeyPatc
     coord_any = cast(Any, coord)
     with pytest.raises(asyncio.CancelledError):
         await coord_any._listen_signals()
+
+
+@pytest.mark.asyncio
+async def test_listen_signals_propagates_typed_order_handler_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post-parse order money-path failure reaches watchdog recovery.
+
+    Given: a syntactically valid order frame whose typed handler fails,
+    When: the listener dispatches the parsed order event,
+    Then: the handler failure propagates for process-level recovery.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    subscriber = _SubscriberStub(_SocketStub())
+    subscriber.messages.append(("orders.events.kraken.BTC-USD.accepted", b"{}"))
+    coord.signal_subscriber = cast(Any, subscriber)
+    dispatch = AsyncMock(side_effect=RuntimeError("order projection failed"))
+    coord_any = cast(Any, coord)
+    coord_any._dispatch_order_event = dispatch
+
+    with pytest.raises(RuntimeError, match="order projection failed"):
+        await coord_any._listen_signals()
+
+    dispatch.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2536,12 +3204,12 @@ async def test_handle_order_status_topic_payload_mismatch(
 
 
 @pytest.mark.asyncio
-async def test_listen_signals_handles_general_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify listen_signals handles and logs unexpected exceptions.
+async def test_listen_signals_drops_poison_receive_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an already-consumed malformed multipart does not stop intake.
 
-    Given a TraderCoordinator with subscriber that raises RuntimeError,
+    Given a subscriber that reports one malformed frame then a valid frame,
     When _listen_signals is called,
-    Then the exception is caught and logged without propagating.
+    Then the listener drops the poison frame and dispatches the later signal.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -2549,15 +3217,53 @@ async def test_listen_signals_handles_general_exception(monkeypatch: pytest.Monk
     class _FailingSubscriber:
         def __init__(self) -> None:
             self._socket = _SocketStub()
+            self.outcomes: list[tuple[str, bytes] | BaseException] = [
+                MalformedMultipartFrameError("Expected 2-part message, got 1 parts"),
+                _signal_frame(),
+                asyncio.CancelledError(),
+            ]
 
         def close(self) -> None:
             self._socket.close()
 
         async def recv_multipart(self) -> tuple[str, bytes]:
-            raise RuntimeError("boom")
+            outcome = self.outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
 
     coord.signal_subscriber = cast(Any, _FailingSubscriber())
-    await cast(Any, coord)._listen_signals()
+    on_signal = AsyncMock()
+    coord_any = cast(Any, coord)
+    coord_any._on_signal = on_signal
+
+    with pytest.raises(asyncio.CancelledError):
+        await coord_any._listen_signals()
+
+    on_signal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_listen_signals_propagates_subscriber_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transport failure terminates the listener for watchdog recovery.
+
+    Given: a subscriber whose receive operation raises a transport failure,
+    When: the listener awaits the next frame,
+    Then: the failure propagates for process-level recovery.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+
+    class _BrokenSubscriber:
+        async def recv_multipart(self) -> tuple[str, bytes]:
+            raise RuntimeError("subscriber transport failed")
+
+    coord.signal_subscriber = cast(Any, _BrokenSubscriber())
+
+    with pytest.raises(RuntimeError, match="subscriber transport failed"):
+        await cast(Any, coord)._listen_signals()
 
 
 @pytest.mark.asyncio
@@ -2822,11 +3528,13 @@ async def test_on_signal_converts_iso_timestamp(monkeypatch: pytest.MonkeyPatch)
         price=10_000.0,
         strategy_name="demo",
         fired_at=datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC),
-        exchange="kraken",
+        exchange="paper",
         reason="test",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coordinator._on_signal(signal)
-    engine = cast(StubEngine, coordinator.engines["BTC-USD@paper-demo"])
+    engine = cast(StubEngine, coordinator.engines["BTC-USD@paper-demo-waaaaaaaaaaaa"])
     assert engine.calls
     assert isinstance(engine.calls[0][1], float)
 
@@ -2854,7 +3562,7 @@ async def test_on_signal_drops_when_shard_halted(monkeypatch: pytest.MonkeyPatch
     coord._current_topic = "signals.kraken.BTC-USD.live"
     coord.execution_publisher = MagicMock()
     coord.msg_publisher = MagicMock()
-    coord.trade_service.halt_shard("kraken.BTC-USD.live", "test halt")
+    coord.trade_service.halt_shard(_TEST_WALLET_SHARD, "test halt")
     signal = SignalData(
         type="signal",
         public_id="test-id",
@@ -2868,6 +3576,8 @@ async def test_on_signal_drops_when_shard_halted(monkeypatch: pytest.MonkeyPatch
         reason="test",
         price=50000.0,
         fired_at=datetime.now(UTC),
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coord._on_signal(signal)
     assert len(coord.engines) == 0
@@ -2887,7 +3597,7 @@ async def test_on_signal_drops_when_executor_scope_unhealthy(
     monkeypatch.setattr(trader_module, "is_tradeable", lambda _i, _e: True)
     coord = TraderCoordinator()
     coord._current_topic = "signals.kraken.BTC-USD.live"
-    coord._unhealthy_executor_scopes.add("kraken:legacy")
+    coord._unhealthy_executor_scopes.add("kraken:aaaaaaaaaaaa")
     signal = SignalData(
         type="signal",
         public_id="test-id",
@@ -2901,10 +3611,12 @@ async def test_on_signal_drops_when_executor_scope_unhealthy(
         reason="test",
         price=50000.0,
         fired_at=datetime.now(UTC),
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+        operator_public_id=_TEST_OPERATOR_PUBLIC_ID,
     )
     await coord._on_signal(signal)
     assert len(coord.engines) == 0
-    assert coord.trade_service.is_halted("kraken.BTC-USD.live") is True
+    assert coord.trade_service.is_halted(_TEST_WALLET_SHARD) is True
 
 
 def test_gap_detector_initialized_on_coordinator() -> None:
@@ -2982,7 +3694,7 @@ def _make_engine_with_inflight(
     engine.position_qty = position_qty
     engine.entry_price = entry_price
     engine.wallet_public_id = ""
-    engine.apply_fill = MagicMock(return_value=True)
+    engine.apply_fill = MagicMock(return_value=FillApplicationResult.APPLIED)
     engine.clear_pending_intent = MagicMock(return_value=True)
     coord.engines[f"{instrument}@{exchange}-live"] = engine
     return coord, engine
@@ -3055,10 +3767,67 @@ class TestFillApplication:
         Then: No error, duplicate is logged.
         """
         coord, engine = _make_engine_with_inflight(monkeypatch)
-        engine.apply_fill.return_value = False
+        engine.apply_fill.return_value = FillApplicationResult.DUPLICATE
         fill = _make_fill()
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
         engine.apply_fill.assert_called_once()
+
+    async def test_zero_delta_lifecycle_syncs_only_completed_cumulative_fill(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a cumulative terminal zero-delta frame reaches durable lifecycle state.
+
+        Given: An engine classifying partial and terminal zero-delta frames as lifecycle,
+        When: both frames arrive in order,
+        Then: only the completed cumulative frame projects a terminal and checkpoint.
+        """
+        coord, engine = _make_engine_with_inflight(monkeypatch)
+        engine.apply_fill.return_value = FillApplicationResult.LIFECYCLE
+        engine._shard_key = "kraken.BTC-USD.live"
+        engine.mode = "live"
+        coord.trade_service.apply_venue_event = MagicMock()
+        project_terminal = AsyncMock()
+        persist_checkpoint = AsyncMock()
+        monkeypatch.setattr(
+            coord,
+            "_project_paired_execution_leg_terminal",
+            project_terminal,
+        )
+        monkeypatch.setattr(coord, "_persist_checkpoint", persist_checkpoint)
+        partial = _make_fill(
+            client_order_id="order-123",
+            last_size=0.0,
+            last_price=0.0,
+            fee=0.0,
+            status="partial",
+            trade_id=None,
+        )
+        terminal = partial.model_copy(update={"status": "filled"})
+
+        await coord._handle_execution_fill(
+            "orders.events.kraken.BTC-USD.executed",
+            partial,
+        )
+        coord.trade_service.apply_venue_event.assert_not_called()
+        project_terminal.assert_not_awaited()
+        persist_checkpoint.assert_not_awaited()
+
+        await coord._handle_execution_fill(
+            "orders.events.kraken.BTC-USD.executed",
+            terminal,
+        )
+
+        coord.trade_service.apply_venue_event.assert_called_once()
+        event = coord.trade_service.apply_venue_event.call_args.args[0]
+        assert event["event_type"] == "order_terminal"
+        assert event["fill_size"] is None
+        assert event["cum_fill_size"] == terminal.size
+        project_terminal.assert_awaited_once_with(
+            "order-123",
+            PairedExecutionLegStatusEnum.FILLED.value,
+            terminal.exchange_order_id,
+        )
+        persist_checkpoint.assert_awaited_once_with(engine._shard_key)
 
 
 class TestRejectClearsIntent:
@@ -3196,7 +3965,7 @@ class TestEngineApplyFill:
         engine = self._make_engine()
         fill = _make_fill(side="buy", last_size=0.5, last_price=50000.0, status="filled")
         result = engine.apply_fill(fill)
-        assert result is True
+        assert result == FillApplicationResult.APPLIED
         assert engine.position_qty == pytest.approx(0.5)
         assert engine.entry_price == pytest.approx(50000.0)
         assert engine.order_in_flight is False
@@ -3211,9 +3980,15 @@ class TestEngineApplyFill:
         engine = self._make_engine(position_qty=1.0, entry_price=45000.0)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-123"
-        fill = _make_fill(side="sell", last_size=1.0, last_price=50000.0, status="filled")
+        fill = _make_fill(
+            side="sell",
+            size=1.0,
+            last_size=1.0,
+            last_price=50000.0,
+            status="filled",
+        )
         result = engine.apply_fill(fill)
-        assert result is True
+        assert result == FillApplicationResult.APPLIED
         assert engine.position_qty == pytest.approx(0.0)
         assert engine.entry_price is None
         assert engine.order_in_flight is False
@@ -3238,7 +4013,7 @@ class TestEngineApplyFill:
             trade_id="trade-1",
         )
         result = engine.apply_fill(fill)
-        assert result is True
+        assert result == FillApplicationResult.APPLIED
         assert engine.position_qty == pytest.approx(0.3)
         assert engine.order_in_flight is True
 
@@ -3263,7 +4038,7 @@ class TestEngineApplyFill:
             trade_id="trade-2",
         )
         result = engine.apply_fill(fill)
-        assert result is True
+        assert result == FillApplicationResult.APPLIED
         assert engine.position_qty == pytest.approx(0.5)
         assert engine.order_in_flight is False
 
@@ -3283,7 +4058,7 @@ class TestEngineApplyFill:
             trade_id="trade-partial-sell",
         )
         result = engine.apply_fill(fill)
-        assert result is True
+        assert result == FillApplicationResult.APPLIED
         assert engine.position_qty == pytest.approx(0.7)
         assert engine.entry_price == pytest.approx(45000.0)
 
@@ -3298,8 +4073,158 @@ class TestEngineApplyFill:
         engine.seen_exec_ids["trade-456"] = None
         fill = _make_fill(trade_id="trade-456", side="buy", last_size=0.5, last_price=50000.0)
         result = engine.apply_fill(fill)
-        assert result is False
+        assert result == FillApplicationResult.DUPLICATE
         assert engine.position_qty == pytest.approx(0.5)
+
+    def test_zero_delta_fee_is_rejected_without_state_mutation(self) -> None:
+        """A lifecycle-only frame cannot smuggle an economic fee.
+
+        Given: An engine with an order in flight and a zero-delta frame with a fee,
+        When: the frame is applied,
+        Then: it is unsafe and neither lifecycle nor economic state changes.
+        """
+        engine = self._make_engine()
+        engine.order_in_flight = True
+        engine.pending_client_order_id = "order-123"
+        fill = _make_fill(last_size=0.0, last_price=0.0, fee=0.1)
+
+        assert engine.apply_fill(fill) == FillApplicationResult.UNSAFE
+        assert engine.order_in_flight is True
+        assert engine.pending_client_order_id == "order-123"
+        assert engine.position_qty == 0.0
+        assert engine.portfolio.cash == 10000.0
+        assert not engine.seen_exec_ids
+
+    def test_partial_zero_delta_frame_preserves_inflight_guard(self) -> None:
+        """A non-terminal zero-delta frame changes no lifecycle or economics.
+
+        Given: An engine with an order in flight and a partial status-only frame,
+        When: the frame is applied,
+        Then: it is classified as lifecycle-only and the guard remains held.
+        """
+        engine = self._make_engine()
+        engine.order_in_flight = True
+        engine.pending_client_order_id = "order-123"
+        fill = _make_fill(last_size=0.0, last_price=0.0, fee=0.0, status="partial")
+
+        assert engine.apply_fill(fill) == FillApplicationResult.LIFECYCLE
+        assert engine.order_in_flight is True
+        assert engine.pending_client_order_id == "order-123"
+        assert engine.position_qty == 0.0
+        assert not engine.seen_exec_ids
+
+    def test_terminal_zero_delta_frame_releases_matching_inflight_guard(self) -> None:
+        """A matching terminal status-only frame closes the pending lifecycle.
+
+        Given: An engine with a matching order in flight and cumulative execution,
+        When: a filled zero-delta terminal frame arrives,
+        Then: the frame is lifecycle-only and the pending guard is cleared.
+        """
+        engine = self._make_engine()
+        engine.order_in_flight = True
+        engine.pending_client_order_id = "order-123"
+        engine._in_flight_since = 1.0
+        engine._pending_unknown = True
+        fill = _make_fill(last_size=0.0, last_price=0.0, fee=0.0, status="filled")
+
+        assert engine.apply_fill(fill) == FillApplicationResult.LIFECYCLE
+        assert engine.order_in_flight is False
+        assert engine.pending_client_order_id is None
+        assert engine._in_flight_since is None
+        assert engine._pending_unknown is False
+        assert engine.position_qty == 0.0
+        assert not engine.seen_exec_ids
+
+    @pytest.mark.parametrize(
+        "fill",
+        [
+            _make_fill().model_copy(update={"last_size": 1.0}),
+            _make_fill(
+                size=1.0,
+                price=1.0,
+                last_size=1.0,
+                last_price=1.0,
+                fee=1.01,
+                trade_id="oversized-fee",
+            ),
+        ],
+        ids=["incoherent-cumulative-size", "fee-exceeds-notional"],
+    )
+    def test_apply_fill_rejects_invalid_inputs_atomically(self, fill: ExecutionData) -> None:
+        """Invalid execution economics cannot partially mutate engine state.
+
+        Given: An incoherent execution or a fee larger than its cash notional,
+        When: the fill is applied,
+        Then: it is unsafe and all economic and dedup state stays unchanged.
+        """
+        engine = self._make_engine()
+        before = (
+            engine.position_qty,
+            engine.entry_price,
+            engine.portfolio.cash,
+            engine.portfolio.turnover,
+            tuple(engine.seen_exec_ids),
+        )
+
+        assert engine.apply_fill(fill) == FillApplicationResult.UNSAFE
+        assert (
+            engine.position_qty,
+            engine.entry_price,
+            engine.portfolio.cash,
+            engine.portfolio.turnover,
+            tuple(engine.seen_exec_ids),
+        ) == before
+
+    def test_overflowing_accumulation_is_rejected_without_consuming_fill_id(self) -> None:
+        """A finite fill cannot overflow existing aggregates or poison dedup state."""
+        engine = self._make_engine()
+        first = _make_fill(
+            trade_id="huge-1",
+            side="sell",
+            size=1e308,
+            price=1.0,
+            last_size=1e308,
+            last_price=1.0,
+            fee=0.0,
+        )
+        second = first.model_copy(update={"trade_id": "huge-2"})
+
+        assert engine.apply_fill(first) == FillApplicationResult.APPLIED
+        before = (
+            engine.position_qty,
+            engine.entry_price,
+            engine.portfolio.cash,
+            engine.portfolio.turnover,
+            engine.portfolio.positions["BTC-USD"].quantity,
+            engine.portfolio.positions["BTC-USD"].average_price,
+            engine.portfolio.positions["BTC-USD"].realized_pnl,
+            tuple(engine.seen_exec_ids),
+        )
+
+        assert engine.apply_fill(second) == FillApplicationResult.UNSAFE
+        assert "huge-2" not in engine.seen_exec_ids
+        assert (
+            engine.position_qty,
+            engine.entry_price,
+            engine.portfolio.cash,
+            engine.portfolio.turnover,
+            engine.portfolio.positions["BTC-USD"].quantity,
+            engine.portfolio.positions["BTC-USD"].average_price,
+            engine.portfolio.positions["BTC-USD"].realized_pnl,
+            tuple(engine.seen_exec_ids),
+        ) == before
+
+        ordinary = _make_fill(
+            trade_id="ordinary-after-overflow",
+            side="buy",
+            size=0.5,
+            price=1.0,
+            last_size=0.5,
+            last_price=1.0,
+            fee=0.0,
+        )
+        assert engine.apply_fill(ordinary) == FillApplicationResult.APPLIED
+        assert "ordinary-after-overflow" in engine.seen_exec_ids
 
     def test_late_fill_from_old_order_does_not_clear_new_inflight(self) -> None:
         """Verify late fill from previous order books position but keeps new guard.
@@ -3319,7 +4244,7 @@ class TestEngineApplyFill:
             status="filled",
         )
         result = engine.apply_fill(fill)
-        assert result is True
+        assert result == FillApplicationResult.APPLIED
         assert engine.position_qty == pytest.approx(0.5)
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "order-456"
@@ -3340,6 +4265,56 @@ class TestEngineApplyFill:
         assert "id-new" in engine.seen_exec_ids
         assert "id-0" not in engine.seen_exec_ids
         assert len(engine.seen_exec_ids) == 10_000
+
+    def test_restore_uses_same_fingerprint_as_live_redelivery(self) -> None:
+        """A durable fill restores as DUPLICATE, while payload reuse stays UNSAFE."""
+        engine = self._make_engine()
+        fill = _make_fill(
+            client_order_id="restore-cid",
+            trade_id="restore-exec",
+            fee=0.5,
+        )
+        now = datetime.now(UTC)
+        event = cast(
+            VenueEventRow,
+            {
+                "id": 1,
+                "public_id": "restore-event",
+                "timestamp": now,
+                "session_id": "restore-session",
+                "sequence_id": 1,
+                "event_type": "fill_observed",
+                "shard_key": engine._shard_key,
+                "wallet_public_id": fill.wallet_public_id,
+                "command_public_id": None,
+                "exchange": fill.exchange,
+                "instrument": fill.instrument,
+                "mode": "live",
+                "exchange_order_id": fill.exchange_order_id,
+                "client_order_id": fill.client_order_id,
+                "venue_client_id": None,
+                "side": fill.side,
+                "status": fill.status,
+                "fill_price": fill.last_price,
+                "fill_size": fill.last_size,
+                "cum_fill_size": fill.size,
+                "fee": fill.fee,
+                "fee_asset": fill.fee_asset,
+                "exec_id": fill.trade_id,
+                "trade_id": None,
+                "error": None,
+                "venue_timestamp": fill.executed_at,
+                "received_at": now,
+            },
+        )
+        coord = TraderCoordinator.__new__(TraderCoordinator)
+        coord.trade_service = TradeService()
+        assert coord.trade_service.apply_venue_event(event) == FillApplicationResult.APPLIED
+        coord._restore_engine_from_shard(engine, engine._shard_key, engine.instrument)
+
+        assert engine.apply_fill(fill) == FillApplicationResult.DUPLICATE
+        conflicting = fill.model_copy(update={"fee": 0.25})
+        assert engine.apply_fill(conflicting) == FillApplicationResult.UNSAFE
 
 
 class TestMaybeStopInFlight:
@@ -5680,7 +6655,7 @@ class TestUnknownSubmitGuard:
         engine = self._make_engine_inflight()
         engine.mark_pending_unknown("order-123")
         fill = _make_fill(client_order_id="order-123", status="filled")
-        assert engine.apply_fill(fill) is True
+        assert engine.apply_fill(fill) == FillApplicationResult.APPLIED
         assert engine.order_in_flight is False
         assert engine._pending_unknown is False
 
@@ -6159,12 +7134,12 @@ class TestAdoptedRearmDoubleExposure:
             executed_at=datetime(2024, 1, 1, tzinfo=UTC),
             trade_id="t-1",
         )
-        assert engine.apply_fill(partial) is True
+        assert engine.apply_fill(partial) == FillApplicationResult.APPLIED
         assert engine.order_in_flight is True
         full = partial.model_copy(
             update={"public_id": "fill-2", "trade_id": "t-2", "last_size": 0.6, "status": "filled"}
         )
-        assert engine.apply_fill(full) is True
+        assert engine.apply_fill(full) == FillApplicationResult.APPLIED
         assert engine.order_in_flight is False
         assert engine.pending_client_order_id is None
 

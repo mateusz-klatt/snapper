@@ -148,25 +148,31 @@ async def test_venue_event_shard_key_matches_coordinator() -> None:
 
 
 @pytest.mark.asyncio
-async def test_venue_event_shard_key_backwards_compatible() -> None:
-    """Executor without wallet produces legacy 3-segment shard_key.
+async def test_venue_event_empty_wallet_fails_closed() -> None:
+    """Executor without a wallet cannot persist a durable venue event.
 
-    Given: an executor with empty wallet_public_id (legacy),
-    When: _record_venue_event is called,
-    Then: shard_key is the original 3-segment format.
+    Given: an executor with an empty wallet_public_id,
+    When: _record_venue_event reaches the real repository,
+    Then: the write is rejected before a database session is opened.
     """
     ex: Any = ShardKeyExecutor(wallet_public_id="")
-    repo = _mock_repo()
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    await repo.create_all()
     ex.repository = repo
-    await ex._record_venue_event(
-        {
-            "event_type": "fill_observed",
-            "exchange_name": "kraken",
-            "instrument": "BTC-USD",
-        }
-    )
-    call_dict = repo.insert_venue_event.call_args.args[0]
-    assert call_dict["shard_key"] == "kraken.BTC-USD.live"
+    try:
+        with pytest.raises(
+            ValueError,
+            match="insert_venue_event requires a valid UUID7 wallet_public_id",
+        ):
+            await ex._record_venue_event(
+                {
+                    "event_type": "fill_observed",
+                    "exchange_name": "kraken",
+                    "instrument": "BTC-USD",
+                }
+            )
+    finally:
+        await repo.engine.dispose()
 
 
 @pytest.mark.asyncio

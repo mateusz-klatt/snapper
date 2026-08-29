@@ -474,6 +474,9 @@ See [docs/cli.md](docs/cli.md) for full options and examples.
 
 Creating your own strategy:
 
+Replace the example operator and wallet UUID7 values below with an active
+pair covered by the caller's scope grants before creating the process.
+
 ```python
 from snapper.strategies.base import BaseStrategy, StrategySignal, StrategyConfig
 from snapper.strategies.decorators import register_strategy, create_strategy_process
@@ -487,6 +490,8 @@ from snapper.messaging.schemas.data import CandleData
         "inputs": ["market.kraken.BTC-USD.candles.1h"],
         "outputs": ["BTC-USD"],
         "exchange": "paper",
+        "operator_public_id": "01975a8b-3c7d-7000-8000-000000000001",
+        "wallet_public_id": "01975a8b-3c7d-7000-8000-000000000002",
         "params": {"threshold": 0.5},
     },
 )

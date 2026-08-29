@@ -65,6 +65,7 @@ __all__ = [
     "HWM_BROKER",
     "HWM_MARKET_DATA",
     "HWM_ORDER_FLOW",
+    "MalformedMultipartFrameError",
     "ValidatedPublisher",
     "ValidatedSubscriber",
     "apply_hwm",
@@ -77,6 +78,10 @@ HWM_BROKER = 50_000
 HWM_MARKET_DATA = 20_000
 
 HWM_AUDIT = 10_000
+
+
+class MalformedMultipartFrameError(ValueError):
+    """Raised after a malformed multipart delivery has been consumed."""
 
 
 def apply_hwm(
@@ -267,12 +272,16 @@ class ValidatedSubscriber:
             Tuple of (topic string, payload bytes).
 
         Raises:
-            ValueError: If message doesn't have exactly 2 parts.
+            MalformedMultipartFrameError: If the consumed delivery has an
+                invalid part count or undecodable topic.
         """
         parts = await self._socket.recv_multipart(flags=flags)
         if len(parts) != 2:
-            raise ValueError(f"Expected 2-part message, got {len(parts)} parts")
-        topic = parts[0].decode("utf-8")
+            raise MalformedMultipartFrameError(f"Expected 2-part message, got {len(parts)} parts")
+        try:
+            topic = parts[0].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MalformedMultipartFrameError("Topic frame is not valid UTF-8") from exc
         payload = parts[1]
         logger.debug(f"ZMQ SUB: Received {topic} ({len(payload)} bytes)")
         return topic, payload

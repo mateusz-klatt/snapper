@@ -29,6 +29,7 @@ from snapper.data.models import Operator
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import UnderlyingAsset
+from snapper.data.models import User
 from snapper.data.models import UserOperatorMembership
 from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
@@ -903,16 +904,29 @@ class TestGetUserOperatorMemberships:
         membership_ts = datetime.now(UTC) - timedelta(minutes=1)
         as_of = membership_ts + timedelta(seconds=1)
         async with repo.session() as s:
-
-            s.add(
-                UserOperatorMembership(
-                    user_public_id=user_pid,
-                    operator_public_id=ids["alice"],
-                    is_primary=True,
-                    session_id="test-session",
-                    sequence_id=500,
-                    timestamp=membership_ts,
-                )
+            s.add_all(
+                [
+                    User(
+                        public_id=user_pid,
+                        username="membership-user",
+                        email=None,
+                        password_hash="x",
+                        role="viewer",
+                        is_active=True,
+                        created_at=membership_ts,
+                        session_id="test-session",
+                        sequence_id=499,
+                        timestamp=membership_ts,
+                    ),
+                    UserOperatorMembership(
+                        user_public_id=user_pid,
+                        operator_public_id=ids["alice"],
+                        is_primary=True,
+                        session_id="test-session",
+                        sequence_id=500,
+                        timestamp=membership_ts,
+                    ),
+                ]
             )
             await s.commit()
 
@@ -920,6 +934,48 @@ class TestGetUserOperatorMemberships:
         assert len(memberships) == 1
         assert memberships[0]["operator_public_id"] == ids["alice"]
         assert memberships[0]["is_primary"] is True
+
+    @pytest.mark.asyncio
+    async def test_deactivated_user_returns_empty(self, repo: SQLAlchemyRepository) -> None:
+        """A membership cannot keep a soft-deactivated user in strategy scope.
+
+        Given: An active membership row whose user row is soft-deactivated,
+        When: Memberships are queried at that temporal anchor,
+        Then: The repository returns no memberships for the inactive user.
+        """
+        ids = await _seed_world(repo)
+        user_pid = "00000000-0000-7000-8000-000000000011"
+        membership_ts = datetime.now(UTC) - timedelta(minutes=1)
+        async with repo.session() as s:
+            s.add_all(
+                [
+                    User(
+                        public_id=user_pid,
+                        username="deactivated-membership-user",
+                        email=None,
+                        password_hash="x",
+                        role="viewer",
+                        is_active=False,
+                        created_at=membership_ts,
+                        session_id="test-session",
+                        sequence_id=501,
+                        timestamp=membership_ts,
+                    ),
+                    UserOperatorMembership(
+                        user_public_id=user_pid,
+                        operator_public_id=ids["alice"],
+                        is_primary=True,
+                        session_id="test-session",
+                        sequence_id=502,
+                        timestamp=membership_ts,
+                    ),
+                ]
+            )
+            await s.commit()
+
+        memberships = await repo.get_user_operator_memberships(user_pid, datetime.now(UTC))
+
+        assert memberships == []
 
     @pytest.mark.asyncio
     async def test_unknown_user_returns_empty(self, repo: SQLAlchemyRepository) -> None:

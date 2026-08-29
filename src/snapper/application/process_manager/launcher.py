@@ -54,6 +54,7 @@ from snapper.application.process_manager.executor_topology import ExecutorCreden
 from snapper.application.process_manager.executor_topology import ExecutorTopology
 from snapper.application.process_manager.executor_topology import resolve_executor_topology
 from snapper.application.process_manager.models import ProcessConfigModel
+from snapper.application.process_manager.models import ProcessDesiredStateUpdate
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import ProcessStartResult
@@ -88,7 +89,7 @@ from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.models import Setting
 from snapper.data.repository import get_repository
-from snapper.data.repository import where_active_now
+from snapper.data.repository import where_canonical_current
 from snapper.data.repository_types import WalletCredentialRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.schemas.data import HeartbeatData
@@ -338,6 +339,7 @@ def _copy_process_config_with_mode(
         parameters_schema=config.parameters_schema,
         template=config.template,
         restart_nonce=config.restart_nonce,
+        revision_id=config.revision_id,
     )
 
 
@@ -368,6 +370,7 @@ def _copy_process_config_with_parameters(
         parameters_schema=config.parameters_schema,
         template=config.template,
         restart_nonce=config.restart_nonce,
+        revision_id=config.revision_id,
     )
 
 
@@ -660,8 +663,8 @@ class ProcessLauncherService:
     async def _emit_configured_snapshot(self) -> None:
         """Publish ``processes.events.configured.{instance_id}`` snapshot.
 
-        Fired when the persisted configuration set mutates
-        (``create_process_config``) or when runtime per-wallet executor
+        Fired when persisted config is created, desired state or strategy
+        scope parameters change, and when runtime per-wallet executor
         instances appear after :meth:`spawn_per_wallet_executors`.
         """
         publisher = self._msg_publisher
@@ -1511,23 +1514,23 @@ class ProcessLauncherService:
     async def _resolve_autostart_strategy_scope(
         self, config: ProcessConfigModel
     ) -> ProcessConfigModel:
-        """Return ``config`` with boot-time strategy wallet scope resolved.
+        """Return ``config`` with its complete current strategy scope resolved.
 
-        Non-strategy configs return unchanged. Strategy configs use their
-        persisted operator when present; otherwise boot resolves against
-        the admin active-wallet catalogue. Explicit persisted wallet IDs
-        pass through unchanged.
+        Non-strategy configs return unchanged. Every strategy must carry a
+        resolved operator. Every owned start path canonicalizes and revalidates
+        final operator membership, wallet activity/access/mode, declared nested
+        identities, grant existence, and live-output coverage before spawning.
 
         Args:
-            config: Enabled process configuration selected for autostart.
+            config: Enabled process configuration selected for an owned start.
 
         Returns:
             Original or copied config with resolved strategy wallet params.
 
         Raises:
             StrategyScopeError: Strategy classification or validation failed.
-            WalletUnresolvedError: No wallet matched the boot lookup scope.
-            WalletAmbiguousError: More than one wallet matched the boot lookup scope.
+            WalletUnresolvedError: No wallet matched the current lookup scope.
+            WalletAmbiguousError: More than one wallet matched the current lookup scope.
         """
         classification = classify_strategy_process(
             raw_role=config.role,
@@ -1542,7 +1545,7 @@ class ProcessLauncherService:
             repository,
             classification=classification,
             principal_operator_public_ids=None,
-            allow_admin_lookup_without_operator=True,
+            allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=True,
         )
@@ -1589,10 +1592,11 @@ class ProcessLauncherService:
                 await self.start_process(process_config)
                 self._record_applied_nonce(process_config)
                 started_count += 1
-            except StrategyScopeError, WalletAmbiguousError, WalletUnresolvedError:
+            except (StrategyScopeError, WalletAmbiguousError, WalletUnresolvedError) as e:
                 logger.warning(
-                    "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+                    "strategy {} not started: scope validation failed: {}",
                     config.name,
+                    getattr(e, "detail", str(e)),
                 )
                 failed_count += 1
             except Exception as e:
@@ -1700,9 +1704,9 @@ class ProcessLauncherService:
     ) -> ProcessConfigModel:
         """Apply the boot-equivalent scope + mode transforms before a start.
 
-        Mirrors the boot start paths so a reconcile start is identical to
-        autostart: strategy configs go through
-        :meth:`_resolve_autostart_strategy_scope` (operator/wallet/grant,
+        Mirrors every owned start path so boot, reconcile, and watchdog
+        respawns use the same current scope: strategy configs go through
+        :meth:`_resolve_autostart_strategy_scope` (complete scope validation,
         fail-closed), and market-data publishers are forced to ``PROCESS``
         mode (they default to thread) exactly as
         :meth:`start_feed_publishers` does. Any other config is unchanged.
@@ -2021,7 +2025,10 @@ class ProcessLauncherService:
         config_key = f"process_{template_name}"
         async with repository.session() as session:
             result = await session.execute(
-                select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+                select(Setting).where(
+                    Setting.key == config_key,
+                    *where_canonical_current(Setting),
+                )
             )
             setting = result.scalar_one_or_none()
         if setting is None:
@@ -3309,6 +3316,44 @@ class ProcessLauncherService:
         delay = _compute_backoff_delay(name, attempts)
         self._restart_tasks[name] = asyncio.create_task(self._delayed_restart(name, delay))
 
+    async def _reload_watchdog_config(
+        self,
+        name: str,
+        cached: ProcessConfigModel,
+    ) -> ProcessConfigModel | None:
+        """Load the current owned config immediately before a watchdog spawn.
+
+        Ordinary processes must still have an active ``process_<name>`` row;
+        its latest version replaces the last-start snapshot so a scope edit
+        made while the old instance was alive takes effect after a crash.
+        Ownership is rechecked against the raw current row to prevent a config
+        edit from moving a process to another coordinator while this watchdog
+        is sleeping. Per-wallet executor instances are the sole fallback: they
+        intentionally have no own Setting row and retain their synthesized
+        instance config.
+
+        Args:
+            name: Logical process name being respawned.
+            cached: Last successfully started config, used only for a
+                non-persisted per-wallet instance fallback.
+
+        Returns:
+            Current locally-owned config, or ``None`` when the row disappeared
+            or ownership moved away.
+        """
+        if is_executor_instance(name):
+            return self.instance_configs.get(name, cached)
+        loaded = await self._load_config_for_start_by_name(name, None, None)
+        if isinstance(loaded, ProcessStartResult):
+            logger.warning("Respawn of '{}' abandoned: {}", name, loaded.message)
+            return None
+        config_dict, config = loaded
+        external_result = self._reject_external_process_start(name, config, config_dict)
+        if external_result is not None:
+            logger.warning("Respawn of '{}' abandoned: {}", name, external_result.message)
+            return None
+        return config
+
     async def _delayed_restart(self, name: str, delay: float) -> None:
         """Respawn a process after a backoff, honouring a concurrent stop.
 
@@ -3336,6 +3381,14 @@ class ProcessLauncherService:
         survive a failed respawn, so the next ``_delayed_restart`` does
         not exit at its desired/config guard.
 
+        Immediately before each respawn, the CURRENT persisted config is
+        loaded by :meth:`_reload_watchdog_config`, then passed through
+        :meth:`_prepare_owned_config_for_start`. A scope edit therefore takes
+        effect on the next crash; a grant/access revocation, mode mismatch, or
+        inactive declared identity blocks the spawn and enters the bounded
+        retry path. Only synthesized per-wallet executors may fall back to the
+        cached instance config because they intentionally have no own Setting.
+
         Args:
             name: Process name to respawn.
             delay: Backoff delay in seconds.
@@ -3356,11 +3409,18 @@ class ProcessLauncherService:
                     )
                     return
                 config = self._restart_configs.get(name)
-                if config is None or not config.enabled:
+                if config is None:
                     self._clear_watchdog_state(name)
                     return
                 try:
-                    await self.start_process(config)
+                    current = await self._reload_watchdog_config(name, config)
+                    if current is None or not current.enabled:
+                        self._clear_watchdog_state(name)
+                        return
+                    config = current
+                    self._restart_configs[name] = config
+                    prepared = await self._prepare_owned_config_for_start(config)
+                    await self.start_process(prepared)
                 except Exception as exc:
                     logger.error(f"Respawn of '{name}' failed: {exc}")
                     if self._desired_state.get(name) is not _DesiredState.RUNNING:
@@ -3755,6 +3815,8 @@ class ProcessLauncherService:
         name: str,
         config_dict: dict[str, Any],
         autostart_enabled: bool,
+        *,
+        revision_id: int | None = None,
     ) -> ProcessConfigModel:
         """Build ProcessConfigModel for start_process_by_name.
 
@@ -3766,6 +3828,7 @@ class ProcessLauncherService:
             name: Process name.
             config_dict: Parsed and overridden config dictionary.
             autostart_enabled: Resolved autostart value.
+            revision_id: Physical ID of the active temporal Setting version.
 
         Returns:
             Fully resolved ProcessConfigModel.
@@ -3805,6 +3868,7 @@ class ProcessLauncherService:
             parameters_schema=parameters_schema,
             template=config_dict.get("template"),
             restart_nonce=config_dict.get("restart_nonce"),
+            revision_id=revision_id,
         )
 
     async def _load_config_for_start_by_name(
@@ -3818,7 +3882,10 @@ class ProcessLauncherService:
         config_key = f"process_{name}"
         async with repository.session() as session:
             result = await session.execute(
-                select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+                select(Setting).where(
+                    Setting.key == config_key,
+                    *where_canonical_current(Setting),
+                )
             )
             setting = result.scalar_one_or_none()
             if not setting:
@@ -3828,7 +3895,12 @@ class ProcessLauncherService:
                 )
             config_dict = cast(dict[str, Any], json.loads(setting.value))
             autostart_enabled = self._apply_overrides_to_config_dict(config_dict, mode, parameters)
-            config = self._build_config_for_start_by_name(name, config_dict, autostart_enabled)
+            config = self._build_config_for_start_by_name(
+                name,
+                config_dict,
+                autostart_enabled,
+                revision_id=setting.id,
+            )
         return config_dict, config
 
     def _reject_external_process_start(
@@ -4523,10 +4595,9 @@ class ProcessLauncherService:
     ) -> None:
         """Create a new process configuration in the database.
 
-        Emits a ``processes.events.configured`` snapshot after the
-        insert commits — and a ``strategies.events.list`` snapshot
-        when the new config carries the STRATEGY role — so subscribers
-        refresh without polling.
+        Emits configured and summary snapshots after the insert commits —
+        plus a strategy-list snapshot when the new config carries the
+        STRATEGY role — so subscribers refresh without polling.
 
         Args:
             name: Process name.
@@ -4566,15 +4637,15 @@ class ProcessLauncherService:
         self,
         *,
         name: str,
-        enabled: bool | None = None,
-        restart_nonce: str | None = None,
+        desired_state: ProcessDesiredStateUpdate,
         updated_by: str,
+        expected_revision_id: int,
         is_strategy: bool = False,
     ) -> None:
         """Mutate a process's DB desired-state (enabled / restart nonce).
 
-        Delegates to the registry syncer's bitemporal update, then emits a
-        ``processes.events.configured`` snapshot (and a
+        Delegates to the registry syncer's bitemporal update, then emits
+        configured and summary snapshots (and a
         ``strategies.events.list`` snapshot when ``is_strategy``) so
         subscribers refresh without polling. This persists DESIRED state
         only; the owning coordinator's reconcile loop converges the
@@ -4584,10 +4655,10 @@ class ProcessLauncherService:
 
         Args:
             name: Process name whose desired state to mutate.
-            enabled: New enabled flag, or None to leave it unchanged.
-            restart_nonce: New restart generation token, or None to leave
-                it unchanged.
+            desired_state: New enabled flag and/or restart generation token.
             updated_by: Principal recorded in the temporal audit trail.
+            expected_revision_id: Physical Setting row ID authorized by the
+                caller's preflight. A concurrent config edit causes a conflict.
             is_strategy: Whether the target carries the STRATEGY role, so
                 the strategy-list snapshot is refreshed too.
 
@@ -4597,9 +4668,10 @@ class ProcessLauncherService:
         """
         await self._registry_syncer.update_process_config(
             name=name,
-            enabled=enabled,
-            restart_nonce=restart_nonce,
+            enabled=desired_state.enabled,
+            restart_nonce=desired_state.restart_nonce,
             updated_by=updated_by,
+            expected_revision_id=expected_revision_id,
         )
         await self._emit_configured_snapshot()
         await self._emit_summary_snapshot()
@@ -4612,20 +4684,22 @@ class ProcessLauncherService:
         name: str,
         parameters: dict[str, Any],
         updated_by: str,
+        expected_revision_id: int,
     ) -> dict[str, Any]:
         """Replace a strategy config's ``parameters`` subtree (scope editor).
 
         Delegates to the registry syncer's bitemporal parameters-writer, then
-        emits ``processes.events.configured`` + ``strategies.events.list``
-        snapshots so subscribers refresh without polling. Persists DESIRED
-        config only; NO restart is triggered — the change applies on the next
-        (re)start, so this is safe to call on the API node for a remotely-owned
-        strategy.
+        emits configured, summary, and strategy-list snapshots so subscribers
+        refresh without polling. Persists DESIRED config only; NO restart is
+        triggered — the change applies on the next (re)start, so this is safe
+        to call on the API node for a remotely-owned strategy.
 
         Args:
             name: Process name whose parameters to replace.
             parameters: The new full ``parameters`` dict to persist.
             updated_by: Principal recorded in the temporal audit trail.
+            expected_revision_id: Physical Setting row ID authorized by the
+                caller's scope preflight. A concurrent config edit conflicts.
 
         Returns:
             The persisted ``parameters`` dict (after the seeded-identity
@@ -4634,11 +4708,14 @@ class ProcessLauncherService:
         Raises:
             KeyError: If no active config exists for ``name`` (mapped to 404
                 by the REST layer).
+            ProcessConfigRevisionConflictError: If the authorized config was
+                superseded before the writer acquired its row lock.
         """
         persisted = await self._registry_syncer.update_process_config_parameters(
             name=name,
             parameters=parameters,
             updated_by=updated_by,
+            expected_revision_id=expected_revision_id,
         )
         await self._emit_configured_snapshot()
         await self._emit_summary_snapshot()

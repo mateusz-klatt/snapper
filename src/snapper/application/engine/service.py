@@ -6,10 +6,12 @@ stop-loss logic, fee calculation, and order publication to ZMQ.
 """
 
 import datetime as dt
+import math
 import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import Decimal
 from typing import TypedDict
 from uuid import uuid7
@@ -18,8 +20,13 @@ import zmq
 from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
+from snapper.application.portfolio.fill_booking import FillApplicationResult
+from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillEconomicFingerprintInput
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import fill_booking_amounts_are_valid
+from snapper.application.portfolio.fill_booking import fill_economic_fingerprint
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.application.portfolio.models import PortfolioTracker
@@ -46,6 +53,7 @@ from snapper.interface.websocket.schemas import TradeSide
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderRequestData
+from snapper.messaging.schemas.data import execution_amounts_are_valid
 from snapper.messaging.topics.builders import order_command_topic
 
 
@@ -202,6 +210,7 @@ class TradingEngineService:
     instrument_specs: dict[str, InstrumentSpec]
     order_in_flight: bool
     seen_exec_ids: OrderedDict[str, None]
+    _seen_exec_fingerprints: dict[str, tuple[object, ...]]
 
     def __init__(
         self,
@@ -235,9 +244,9 @@ class TradingEngineService:
                 Paper engines with different tags get isolated shard_keys.
                 Ignored for live mode (one consolidated position per instrument).
             wallet_public_id: Wallet that owns positions and credentials for
-                this engine instance. The ``""`` default exists for test
-                fixtures; the trade-command wallet columns are NOT NULL,
-                and production call sites always pass a real wallet id.
+                this engine instance. The ``""`` construction default remains
+                for repository-free unit fixtures; any durable trade-command
+                write rejects it and requires a canonical UUID7.
             operator_public_id: Trading-identity operator that initiated the
                 strategy this engine serves. Stored on the engine for audit
                 propagation onto every TradeCommand and OrderRequestData
@@ -273,6 +282,7 @@ class TradingEngineService:
         self._in_flight_since: float | None = None
         self._pending_unknown = False
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
+        self._seen_exec_fingerprints = {}
         self._repository = repository
         self._outbox = outbox
         self._strategy_tag = strategy_tag
@@ -478,39 +488,66 @@ class TradingEngineService:
         self._pending_unknown = False
         return True
 
-    def apply_fill(self, fill: ExecutionData) -> bool:
-        """Apply a confirmed execution fill to engine state.
+    def _zero_delta_fill_result(
+        self,
+        fill: ExecutionData,
+        guard_key: str,
+    ) -> FillApplicationResult | None:
+        """Handle lifecycle-only fills before economic dedup and booking."""
+        if fill.last_size != 0.0:
+            return None
+        if fill.fee != 0.0:
+            logger.warning(
+                "Zero-delta execution {} carried a fee and was rejected for {}",
+                guard_key,
+                self.instrument,
+            )
+            return FillApplicationResult.UNSAFE
+        if (
+            fill.client_order_id == self.pending_client_order_id
+            and fill.status == FillStatusEnum.FILLED
+            and fill.size > 0.0
+        ):
+            self.order_in_flight = False
+            self.pending_client_order_id = None
+            self._in_flight_since = None
+            self._pending_unknown = False
+        return FillApplicationResult.LIFECYCLE
 
-        Uses delta fields (last_size/last_price) for booking. Duplicate
-        fills are detected by exec_id/trade_id and silently dropped.
-        Clears order_in_flight only when the fill matches the current
-        pending order and status is 'filled' (complete).
+    def _duplicate_fill_result(
+        self,
+        guard_key: str,
+        fingerprint: tuple[object, ...],
+    ) -> FillApplicationResult | None:
+        """Classify an identical replay or conflicting dedup-key reuse."""
+        if guard_key not in self.seen_exec_ids:
+            return None
+        incumbent = self._seen_exec_fingerprints.get(guard_key)
+        if incumbent is not None and incumbent != fingerprint:
+            logger.warning(
+                "Conflicting duplicate execution {} rejected for {}",
+                guard_key,
+                self.instrument,
+            )
+            return FillApplicationResult.UNSAFE
+        logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
+        return FillApplicationResult.DUPLICATE
 
-        Args:
-            fill: Execution event with delta fill data.
-
-        Returns:
-            True if fill was applied, False if duplicate.
-        """
-        guard_key = (
-            fill.trade_id or f"fallback-{fill.client_order_id}-{fill.last_size}-{fill.last_price}"
-        )
-        if guard_key in self.seen_exec_ids:
-            logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
-            return False
+    def _apply_booked_fill(
+        self,
+        fill: ExecutionData,
+        *,
+        guard_key: str,
+        fingerprint: tuple[object, ...],
+        position_delta: float,
+        resolved_cash_fee: float,
+    ) -> None:
+        """Commit one preflighted economic fill to dedup and position state."""
         self.seen_exec_ids[guard_key] = None
+        self._seen_exec_fingerprints[guard_key] = fingerprint
         if len(self.seen_exec_ids) > 10_000:
-            self.seen_exec_ids.popitem(last=False)
-        base_asset = native_base_asset(self.instrument)
-        quantity_unit = resolve_position_quantity_unit(self.exchange)
-        position_delta = booked_signed_quantity(
-            fill.side,
-            fill.last_size,
-            fill.fee,
-            fill.fee_asset,
-            base_asset,
-            quantity_unit,
-        )
+            evicted_key, _ = self.seen_exec_ids.popitem(last=False)
+            self._seen_exec_fingerprints.pop(evicted_key, None)
         position_size = abs(position_delta)
         self.portfolio.update_fill(
             self.instrument,
@@ -519,7 +556,7 @@ class TradingEngineService:
             fill.last_price,
             fill.fee,
             position_delta=position_delta,
-            cash_fee=cash_fee(fill.last_size, fill.fee, fill.fee_asset, base_asset, quantity_unit),
+            cash_fee=resolved_cash_fee,
         )
         old_qty = self.position_qty
         self.position_qty += position_delta
@@ -542,7 +579,160 @@ class TradingEngineService:
             self.pending_client_order_id = None
             self._in_flight_since = None
             self._pending_unknown = False
-        return True
+
+    def apply_fill(self, fill: ExecutionData) -> FillApplicationResult:
+        """Apply a confirmed execution fill to engine state.
+
+        Uses delta fields (last_size/last_price) for booking. Duplicate
+        fills are detected by exec_id/trade_id and silently dropped.
+        Clears order_in_flight only when the fill matches the current
+        pending order and status is 'filled' (complete).
+
+        Args:
+            fill: Execution event with delta fill data.
+
+        Returns:
+            A distinguished applied, duplicate, lifecycle-only, or unsafe result.
+        """
+        guard_key = (
+            fill.trade_id
+            or f"fallback-{fill.client_order_id}-{fill.size}-{fill.last_size}-{fill.last_price}"
+        )
+        if not execution_amounts_are_valid(
+            size=fill.size,
+            price=fill.price,
+            last_size=fill.last_size,
+            last_price=fill.last_price,
+            fee=fill.fee,
+        ):
+            logger.warning(
+                "Unsafe execution {} rejected before state mutation for {}",
+                guard_key,
+                self.instrument,
+            )
+            return FillApplicationResult.UNSAFE
+        zero_delta_result = self._zero_delta_fill_result(fill, guard_key)
+        if zero_delta_result is not None:
+            return zero_delta_result
+        fingerprint = fill_economic_fingerprint(
+            FillEconomicFingerprintInput(
+                client_order_id=fill.client_order_id,
+                exchange_order_id=fill.exchange_order_id,
+                side=fill.side,
+                fill_size=fill.last_size,
+                fill_price=fill.last_price,
+                fee=fill.fee,
+                fee_asset=fill.fee_asset,
+            )
+        )
+        duplicate_result = self._duplicate_fill_result(guard_key, fingerprint)
+        if duplicate_result is not None:
+            return duplicate_result
+        base_asset = native_base_asset(self.instrument)
+        quantity_unit = resolve_position_quantity_unit(self.exchange)
+        if not fill_booking_amounts_are_valid(
+            FillBookingInput(
+                side=fill.side,
+                fill_size=fill.last_size,
+                fill_price=fill.last_price,
+                fee=fill.fee,
+                fee_asset=fill.fee_asset,
+                base_asset=base_asset,
+                quantity_unit=quantity_unit,
+            )
+        ):
+            logger.warning(
+                "Unsafe execution {} has invalid quantity/fee booking for {}",
+                guard_key,
+                self.instrument,
+            )
+            return FillApplicationResult.UNSAFE
+        position_delta = booked_signed_quantity(
+            fill.side,
+            fill.last_size,
+            fill.fee,
+            fill.fee_asset,
+            base_asset,
+            quantity_unit,
+        )
+        resolved_cash_fee = cash_fee(
+            fill.last_size,
+            fill.fee,
+            fill.fee_asset,
+            base_asset,
+            quantity_unit,
+        )
+        if not self._fill_transition_is_finite(fill, position_delta, resolved_cash_fee):
+            logger.warning(
+                "Unsafe execution {} rejected before state mutation for {}",
+                guard_key,
+                self.instrument,
+            )
+            return FillApplicationResult.UNSAFE
+        self._apply_booked_fill(
+            fill,
+            guard_key=guard_key,
+            fingerprint=fingerprint,
+            position_delta=position_delta,
+            resolved_cash_fee=resolved_cash_fee,
+        )
+        return FillApplicationResult.APPLIED
+
+    def _fill_transition_is_finite(
+        self,
+        fill: ExecutionData,
+        position_delta: float,
+        resolved_cash_fee: float,
+    ) -> bool:
+        """Preflight the exact fill transition on isolated candidate state."""
+        candidate_portfolio = PortfolioTracker(cash=self.portfolio.cash)
+        candidate_portfolio.turnover = self.portfolio.turnover
+        current_position = self.portfolio.positions.get(self.instrument)
+        if current_position is not None:
+            candidate_portfolio.positions[self.instrument] = replace(current_position)
+        candidate_portfolio.update_fill(
+            self.instrument,
+            fill.side,
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+            position_delta=position_delta,
+            cash_fee=resolved_cash_fee,
+        )
+        candidate_position = candidate_portfolio.positions[self.instrument]
+        candidate_engine_qty = self.position_qty + position_delta
+        candidate_engine_entry = self.entry_price
+        if abs(candidate_engine_qty) < 1e-12:
+            candidate_engine_qty = 0.0
+            candidate_engine_entry = None
+        elif (
+            self.position_qty <= 0 < candidate_engine_qty
+            or self.position_qty >= 0 > candidate_engine_qty
+        ):
+            candidate_engine_entry = fill.last_price
+        elif candidate_engine_entry is not None and abs(candidate_engine_qty) > abs(
+            self.position_qty
+        ):
+            numerator = (
+                abs(self.position_qty) * candidate_engine_entry
+                + abs(position_delta) * fill.last_price
+            )
+            if not math.isfinite(numerator):
+                return False
+            candidate_engine_entry = numerator / abs(candidate_engine_qty)
+        values: tuple[float, ...] = (
+            candidate_portfolio.cash,
+            candidate_portfolio.turnover,
+            candidate_position.quantity,
+            candidate_position.average_price,
+            candidate_position.realized_pnl,
+            candidate_engine_qty,
+            position_delta,
+            resolved_cash_fee,
+        )
+        if candidate_engine_entry is not None:
+            values += (candidate_engine_entry,)
+        return all(math.isfinite(value) for value in values)
 
     def clear_pending_intent(self, client_order_id: str) -> bool:
         """Clear in-flight state for a rejected or cancelled order.

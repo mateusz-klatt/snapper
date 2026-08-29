@@ -173,6 +173,7 @@ from snapper.application.trade.command_request import parse_shard_key
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
+from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.paired_execution import compute_paired_group_key
@@ -182,6 +183,8 @@ from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import AllExchange
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderCommandEnum
+from snapper.core.types import OrderTypeEnum
 from snapper.core.types import PairedExecutionGroupStatusEnum
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedFillProjection
@@ -477,6 +480,7 @@ __all__ = [
     "dispose_repositories",
     "where_active",
     "where_active_now",
+    "where_canonical_current",
     "ENV_VARS",
 ]
 
@@ -1460,6 +1464,330 @@ def _canonicalize_reconciliation_wallet_public_id(wallet_public_id: str) -> str:
         return str(UUID(wallet_public_id))
     except ValueError as exc:
         raise ValueError("reconciliation wallet identity is invalid") from exc
+
+
+def _require_wallet_public_id(row: Mapping[str, object], operation: str) -> str:
+    """Return the canonical UUID7 wallet required by a durable write."""
+    wallet_public_id = row.get("wallet_public_id")
+    if not isinstance(wallet_public_id, str) or not is_uuid7(wallet_public_id):
+        raise ValueError(f"{operation} requires a valid UUID7 wallet_public_id")
+    return str(UUID(wallet_public_id))
+
+
+def _require_uuid7_identity(value: object, field: str, operation: str) -> str:
+    """Return one canonical UUID7 identity required by a durable write."""
+    if not isinstance(value, str) or not is_uuid7(value):
+        raise ValueError(f"{operation} requires a valid UUID7 {field}")
+    return str(UUID(value))
+
+
+def _require_paired_execution_group_size(value: object, operation: str) -> int:
+    """Return a genuine paired group size, rejecting singleton/bool descriptors."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 2:
+        raise ValueError(f"{operation} requires expected_leg_count >= 2")
+    return value
+
+
+def _canonical_optional_uuid7_identity(
+    value: object,
+    field: str,
+    operation: str,
+) -> str | None:
+    """Canonicalize an optional UUID7 identity or reject a malformed value."""
+    if value is None:
+        return None
+    return _require_uuid7_identity(value, field, operation)
+
+
+async def _require_current_trade_command(
+    session: AsyncSession,
+    original_public_id: object,
+    operation: str,
+) -> TradeCommand:
+    """Return a current original command targeted by compensation."""
+    if not isinstance(original_public_id, str) or not original_public_id:
+        raise ValueError(f"{operation} requires a supersedes_command_id")
+    result = await session.execute(
+        select(TradeCommand)
+        .where(
+            TradeCommand.public_id == original_public_id,
+            TradeCommand.known_to == KNOWN_TO_MAX,
+        )
+        .with_for_update()
+    )
+    original = result.scalar_one_or_none()
+    if original is None:
+        raise ValueError(f"{operation} requires a current superseded command")
+    _require_wallet_public_id(
+        {"wallet_public_id": original.wallet_public_id},
+        f"{operation} superseded command",
+    )
+    return original
+
+
+def _compensation_targets_same_lineage(
+    original: TradeCommand,
+    row: TradeCommand | Mapping[str, object],
+    wallet_public_id: str,
+) -> bool:
+    """Return whether compensation targets an original in the same wallet shard."""
+    return (
+        original.supersedes_command_id is None
+        and original.wallet_public_id == wallet_public_id
+        and original.operator_public_id == _command_value(row, "operator_public_id")
+        and original.correlation_id == _command_value(row, "correlation_id")
+        and original.shard_key == _command_value(row, "shard_key")
+        and original.exchange == _command_value(row, "exchange")
+        and original.instrument == _command_value(row, "instrument")
+        and original.mode == _command_value(row, "mode")
+    )
+
+
+def _command_value(command: TradeCommand | Mapping[str, object], field: str) -> object:
+    """Read one command field from either an ORM row or an insert mapping."""
+    if isinstance(command, Mapping):
+        return command.get(field)
+    return getattr(command, field)
+
+
+_PAIRED_QTY_EPSILON = 1e-12
+
+
+def _trade_command_numeric_payload_is_safe(
+    command: TradeCommand | Mapping[str, object],
+) -> bool:
+    """Prove finite positive order amounts before a command can dispatch."""
+    quantity = _command_value(command, "quantity")
+    if (
+        isinstance(quantity, bool)
+        or not isinstance(quantity, int | float)
+        or not math.isfinite(quantity)
+        or quantity <= 0.0
+    ):
+        return False
+    for field in ("price", "stop_price"):
+        value = _command_value(command, field)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value <= 0.0
+        ):
+            return False
+    leverage = _command_value(command, "leverage")
+    return leverage is None or (
+        isinstance(leverage, int) and not isinstance(leverage, bool) and leverage > 0
+    )
+
+
+def _paired_cancel_semantics_match(
+    original: TradeCommand,
+    command: TradeCommand | Mapping[str, object],
+) -> bool:
+    """Prove a compensation cancel targets exactly its original venue order."""
+    return (
+        _command_value(command, "command_type") == OrderCommandEnum.CANCEL.value
+        and _command_value(command, "status") == TradeCommandStatusEnum.CREATED.value
+        and _command_value(command, "client_order_id") == original.client_order_id
+        and _command_value(command, "venue_client_id") == original.venue_client_id
+        and _command_value(command, "exchange_order_id") == original.exchange_order_id
+        and _command_value(command, "side") == original.side
+        and _command_value(command, "quantity") == original.quantity
+        and _command_value(command, "order_type") == OrderTypeEnum.MARKET.value
+        and _command_value(command, "price") is None
+        and _command_value(command, "stop_price") is None
+        and not bool(_command_value(command, "reduce_only"))
+        and not bool(_command_value(command, "post_only"))
+    )
+
+
+def _paired_flatten_semantics_match(
+    original: TradeCommand,
+    leg: PairedExecutionLeg,
+    command: TradeCommand | Mapping[str, object],
+    compensation_seq: int,
+) -> bool:
+    """Prove a fresh reduce-only market order can only shrink this leg residual."""
+    quantity = _command_value(command, "quantity")
+    residual = leg.filled_signed_qty - leg.compensated_signed_qty
+    expected_side = (
+        TradeSideEnum.SELL.value if residual > _PAIRED_QTY_EPSILON else TradeSideEnum.BUY.value
+    )
+    client_order_id = _command_value(command, "client_order_id")
+    return (
+        abs(residual) >= _PAIRED_QTY_EPSILON
+        and _trade_command_numeric_payload_is_safe(command)
+        and isinstance(quantity, int | float)
+        and not isinstance(quantity, bool)
+        and quantity <= abs(residual) + _PAIRED_QTY_EPSILON
+        and _command_value(command, "command_type") == OrderCommandEnum.SUBMIT.value
+        and _command_value(command, "status") == TradeCommandStatusEnum.CREATED.value
+        and _command_value(command, "side") == expected_side
+        and _command_value(command, "order_type") == OrderTypeEnum.MARKET.value
+        and _command_value(command, "price") is None
+        and _command_value(command, "stop_price") is None
+        and bool(_command_value(command, "reduce_only"))
+        and not bool(_command_value(command, "post_only"))
+        and isinstance(client_order_id, str)
+        and bool(client_order_id)
+        and client_order_id not in (original.client_order_id, original.venue_client_id)
+        and _command_value(command, "venue_client_id") == client_order_id
+        and _command_value(command, "exchange_order_id") is None
+        and _command_value(command, "idempotency_key")
+        == (f"paired:{leg.group_public_id}:{leg.public_id}:flatten:{compensation_seq}")
+    )
+
+
+def _compensation_command_identity_matches(
+    existing: TradeCommand,
+    row: Mapping[str, object],
+    wallet_public_id: str,
+) -> bool:
+    """Return whether an idempotency collision names the same command intent."""
+    actual = (
+        existing.wallet_public_id,
+        existing.operator_public_id,
+        existing.user_public_id,
+        existing.command_type,
+        existing.shard_key,
+        existing.exchange,
+        existing.instrument,
+        existing.mode,
+        existing.strategy_id,
+        existing.client_order_id,
+        existing.venue_client_id,
+        existing.side,
+        existing.order_type,
+        existing.quantity,
+        existing.price,
+        existing.stop_price,
+        existing.leverage,
+        existing.reduce_only,
+        existing.post_only,
+        existing.correlation_id,
+        existing.supersedes_command_id,
+        existing.exchange_order_id,
+        existing.source_surface,
+        existing.origin,
+        existing.replay_window_start,
+        existing.replay_window_end,
+    )
+    expected = (
+        wallet_public_id,
+        row.get("operator_public_id"),
+        row.get("user_public_id"),
+        row.get("command_type"),
+        row.get("shard_key"),
+        row.get("exchange"),
+        row.get("instrument"),
+        row.get("mode"),
+        row.get("strategy_id"),
+        row.get("client_order_id"),
+        row.get("venue_client_id"),
+        row.get("side"),
+        row.get("order_type"),
+        row.get("quantity"),
+        row.get("price"),
+        row.get("stop_price"),
+        row.get("leverage"),
+        bool(row.get("reduce_only", False)),
+        bool(row.get("post_only", False)),
+        row.get("correlation_id"),
+        row.get("supersedes_command_id"),
+        row.get("exchange_order_id"),
+        row.get("source_surface", "rest"),
+        row.get("origin", "live"),
+        row.get("replay_window_start"),
+        row.get("replay_window_end"),
+    )
+    return actual == expected
+
+
+@dataclass(frozen=True, slots=True)
+class _FlattenClaimValidation:
+    """Inputs required to validate one locked flatten-command claim."""
+
+    leg_public_id: str
+    expected_status: str
+    new_compensation_seq: int
+    command_row: TradeCommandInsertRow
+    wallet_public_id: str
+
+
+async def _lock_and_validate_flatten_claim(
+    session: AsyncSession,
+    request: _FlattenClaimValidation,
+) -> PairedExecutionLeg | None:
+    """Lock the current leg and validate the requested flatten claim."""
+    leg = (
+        (
+            await session.execute(
+                select(PairedExecutionLeg)
+                .where(
+                    PairedExecutionLeg.public_id == request.leg_public_id,
+                    PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                )
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if leg is None or leg.status != request.expected_status:
+        return None
+    leg_wallet_public_id = _require_wallet_public_id(
+        {"wallet_public_id": leg.wallet_public_id},
+        "claim_leg_and_insert_flatten_command leg",
+    )
+    if request.wallet_public_id != leg_wallet_public_id:
+        raise ValueError(
+            "claim_leg_and_insert_flatten_command wallet_public_id "
+            "does not match the claimed leg"
+        )
+    if request.command_row.get("supersedes_command_id") != leg.command_public_id:
+        raise ValueError(
+            "claim_leg_and_insert_flatten_command supersedes_command_id "
+            "does not match the claimed leg"
+        )
+    original = await _require_current_trade_command(
+        session,
+        leg.command_public_id,
+        "claim_leg_and_insert_flatten_command",
+    )
+    if not _compensation_targets_same_lineage(
+        original,
+        request.command_row,
+        leg_wallet_public_id,
+    ):
+        raise ValueError(
+            "claim_leg_and_insert_flatten_command claimed leg does not match "
+            "its original command lineage"
+        )
+    if request.new_compensation_seq != leg.compensation_seq + 1:
+        raise ValueError(
+            "claim_leg_and_insert_flatten_command compensation_seq must advance by one"
+        )
+    if not _paired_flatten_semantics_match(
+        original,
+        leg,
+        request.command_row,
+        request.new_compensation_seq,
+    ):
+        raise ValueError(
+            "claim_leg_and_insert_flatten_command requires an exact fresh "
+            "reduce-only market flatten for the claimed residual"
+        )
+    return leg
+
+
+@dataclass(frozen=True, slots=True)
+class _PairedDispatchEvidence:
+    """Durable paired rows and derived validity for one outbox page preflight."""
+
+    compensation_originals: Mapping[str, TradeCommand]
+    groups: Mapping[str, PairedExecutionGroup]
+    legs_by_group: Mapping[str, Sequence[PairedExecutionLeg]]
+    valid_group_ids: frozenset[str]
 
 
 _CANDLE_ID_CACHE_LOOKBACK: Final[timedelta] = timedelta(days=2)
@@ -2478,6 +2806,25 @@ def where_active_now(model: type[Any]) -> tuple[Any, Any]:
         Tuple of two filter clauses: (timestamp <= now, known_to > now).
     """
     return where_active(model, datetime.now(UTC))
+
+
+def where_canonical_current(model: type[Any]) -> tuple[Any]:
+    """Return the open-ended physical-current predicate for revisioned CAS.
+
+    Normal domain reads must use :func:`where_active` with an explicit
+    knowledge horizon. This narrower helper is reserved for configuration
+    revision protocols whose optimistic token is the physical row ID and whose
+    partial unique index defines exactly one canonical row by
+    ``known_to = KNOWN_TO_MAX``. It intentionally ignores wall-clock time so a
+    clock rollback cannot resurrect the prior row during authorization.
+
+    Args:
+        model: SQLAlchemy model class with a ``known_to`` column.
+
+    Returns:
+        A one-element tuple containing the canonical-row predicate.
+    """
+    return (model.known_to == KNOWN_TO_MAX,)
 
 
 def _canonical_uuid_text_sql(value: ColumnElement[str]) -> ColumnElement[str]:
@@ -6384,6 +6731,7 @@ class Repository(ABC):
         Raises:
             ShardOwnershipError: If ``ownership`` is not None and
                 ``row["shard_key"]`` is not owned by it.
+            ValueError: If ``wallet_public_id`` is missing or is not UUID7.
         """
         ...
 
@@ -7509,7 +7857,7 @@ class Repository(ABC):
         user_public_id: str,
         as_of: datetime,
     ) -> list[UserOperatorMembershipRow]:
-        """Return active operator memberships for a user.
+        """Return active operator memberships while the user is active.
 
         Used by the login flow to compute ``operator_public_ids`` and
         ``primary_operator_public_id`` on ``AuthPrincipal``.
@@ -7519,7 +7867,8 @@ class Repository(ABC):
             as_of: Bus time for the temporal query.
 
         Returns:
-            Membership rows ordered by ``timestamp`` ascending. The
+            Membership rows ordered by ``timestamp`` ascending, or an empty
+            list when the user is inactive at ``as_of``. The
             primary membership (``is_primary=True``) is included; the
             ``user_operator_memberships`` partial unique index guarantees
             at most one primary per user, so callers may safely pick the
@@ -11711,6 +12060,14 @@ class SQLAlchemyRepository(Repository):
         if row is not None and kwargs:
             raise ValueError("insert_execution accepts either row or keyword fields, not both")
         execution_row = row if row is not None else kwargs
+        execution_size = execution_row["size"]
+        if (
+            isinstance(execution_size, bool)
+            or not isinstance(execution_size, int | float)
+            or not math.isfinite(execution_size)
+            or execution_size <= 0.0
+        ):
+            raise ValueError("execution size must be a finite positive number")
         try:
             wallet_public_id = str(UUID(execution_row["wallet_public_id"]))
         except ValueError as exc:
@@ -20980,14 +21337,10 @@ class SQLAlchemyRepository(Repository):
     ) -> tuple[int, str]:
         """Insert a new trade command row and return (id, public_id).
 
-        ``wallet_public_id`` is NOT NULL at the schema
-        level. Callers that have not yet migrated to providing an
-        explicit wallet default to the empty-string legacy sentinel
-        (the same default that :class:`ExchangeExecutorService` uses
-        for single-wallet template instantiations).
-        When ``ownership``
-        is non-None, the row's ``shard_key`` MUST be owned by it or
-        class:`ShardOwnershipError` is raised before the DB write.
+        ``wallet_public_id`` must be an explicit UUID7 and is canonicalized
+        before opening a session. When ``ownership`` is non-None, the row's
+        ``shard_key`` MUST be owned by it or :class:`ShardOwnershipError` is
+        raised before the DB write.
         """
         if ownership is not None and not ownership.owns(row["shard_key"]):
             raise ShardOwnershipError(
@@ -20995,9 +21348,10 @@ class SQLAlchemyRepository(Repository):
                 instance_id=ownership.instance_id,
                 instance_count=ownership.instance_count,
             )
+        wallet_public_id = _require_wallet_public_id(row, "insert_trade_command")
         async with self.session() as s:
-            row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
-            cmd = TradeCommand(**row_with_defaults)
+            row_with_wallet: dict[str, Any] = {**row, "wallet_public_id": wallet_public_id}
+            cmd = TradeCommand(**row_with_wallet)
             s.add(cmd)
             await s.commit()
             await s.refresh(cmd)
@@ -21028,22 +21382,45 @@ class SQLAlchemyRepository(Repository):
             raise ValueError(
                 "insert_paired_compensation_command requires a non-empty idempotency_key"
             )
+        wallet_public_id = _require_wallet_public_id(row, "insert_paired_compensation_command")
         async with self.session() as s:
-            cmd = TradeCommand(**{"wallet_public_id": "", **row})
+            original = await _require_current_trade_command(
+                s,
+                row.get("supersedes_command_id"),
+                "insert_paired_compensation_command",
+            )
+            if not _compensation_targets_same_lineage(original, row, wallet_public_id):
+                raise ValueError(
+                    "insert_paired_compensation_command does not match the "
+                    "superseded original command lineage"
+                )
+            if not _trade_command_numeric_payload_is_safe(
+                row
+            ) or not _paired_cancel_semantics_match(original, row):
+                raise ValueError(
+                    "insert_paired_compensation_command requires an exact cancel "
+                    "of the superseded original order"
+                )
+            cmd = TradeCommand(**{**row, "wallet_public_id": wallet_public_id})
             s.add(cmd)
             try:
                 await s.commit()
-            except IntegrityError:
+            except IntegrityError as exc:
                 await s.rollback()
                 existing_result = await s.execute(
-                    select(TradeCommand.id).where(
+                    select(TradeCommand).where(
                         TradeCommand.idempotency_key == idempotency_key,
                         TradeCommand.known_to == KNOWN_TO_MAX,
                     )
                 )
-                existing = existing_result.first()
+                existing = existing_result.scalars().first()
                 if existing is None:
                     raise
+                if not _compensation_command_identity_matches(existing, row, wallet_public_id):
+                    raise ValueError(
+                        "paired compensation idempotency_key collision names "
+                        "a different command intent"
+                    ) from exc
                 return None
             await s.refresh(cmd)
             return cmd.public_id
@@ -21083,22 +21460,29 @@ class SQLAlchemyRepository(Repository):
             raise ValueError(
                 "claim_leg_and_insert_flatten_command requires a non-empty idempotency_key"
             )
-        async with self.session() as s:
-            leg = (
-                (
-                    await s.execute(
-                        select(PairedExecutionLeg)
-                        .where(
-                            PairedExecutionLeg.public_id == leg_public_id,
-                            PairedExecutionLeg.known_to == KNOWN_TO_MAX,
-                        )
-                        .with_for_update()
-                    )
-                )
-                .scalars()
-                .first()
+        if (
+            isinstance(new_compensation_seq, bool)
+            or not isinstance(new_compensation_seq, int)
+            or new_compensation_seq <= 0
+        ):
+            raise ValueError(
+                "claim_leg_and_insert_flatten_command requires a positive compensation_seq"
             )
-            if leg is None or leg.status != expected_status:
+        wallet_public_id = _require_wallet_public_id(
+            command_row, "claim_leg_and_insert_flatten_command"
+        )
+        async with self.session() as s:
+            leg = await _lock_and_validate_flatten_claim(
+                s,
+                _FlattenClaimValidation(
+                    leg_public_id=leg_public_id,
+                    expected_status=expected_status,
+                    new_compensation_seq=new_compensation_seq,
+                    command_row=command_row,
+                    wallet_public_id=wallet_public_id,
+                ),
+            )
+            if leg is None:
                 return None
             effective_bus_time = max(bus_time, leg.timestamp)
             await s.execute(
@@ -21119,21 +21503,28 @@ class SQLAlchemyRepository(Repository):
                     compensation_seq=new_compensation_seq,
                 )
             )
-            cmd = TradeCommand(**{"wallet_public_id": "", **command_row})
+            cmd = TradeCommand(**{**command_row, "wallet_public_id": wallet_public_id})
             s.add(cmd)
             try:
                 await s.commit()
-            except IntegrityError:
+            except IntegrityError as exc:
                 await s.rollback()
                 existing_result = await s.execute(
-                    select(TradeCommand.id).where(
+                    select(TradeCommand).where(
                         TradeCommand.idempotency_key == idempotency_key,
                         TradeCommand.known_to == KNOWN_TO_MAX,
                     )
                 )
-                existing = existing_result.first()
+                existing = existing_result.scalars().first()
                 if existing is None:
                     raise
+                if not _compensation_command_identity_matches(
+                    existing, command_row, wallet_public_id
+                ):
+                    raise ValueError(
+                        "paired flatten idempotency_key collision names "
+                        "a different command intent"
+                    ) from exc
                 return None
             await s.refresh(cmd)
             return cmd.public_id
@@ -21882,6 +22273,150 @@ class SQLAlchemyRepository(Repository):
             await s.commit()
         return applied
 
+    async def _load_paired_dispatch_evidence(
+        self,
+        session: AsyncSession,
+        commands: Sequence[TradeCommand],
+        as_of: datetime,
+    ) -> _PairedDispatchEvidence:
+        """Load the paired-execution evidence for one selected outbox page."""
+        correlations = {
+            command.correlation_id for command in commands if command.correlation_id is not None
+        }
+        superseded_public_ids = {
+            command.supersedes_command_id
+            for command in commands
+            if command.supersedes_command_id is not None
+        }
+        compensation_originals: dict[str, TradeCommand] = {}
+        if superseded_public_ids:
+            compensation_originals = {
+                original.public_id: original
+                for original in (
+                    (
+                        await session.execute(
+                            select(TradeCommand).where(
+                                TradeCommand.public_id.in_(superseded_public_ids),
+                                *where_active(TradeCommand, as_of),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            }
+        paired_groups: dict[str, PairedExecutionGroup] = {}
+        if correlations:
+            paired_groups = {
+                group.public_id: group
+                for group in (
+                    (
+                        await session.execute(
+                            select(PairedExecutionGroup).where(
+                                PairedExecutionGroup.public_id.in_(correlations),
+                                *where_active(PairedExecutionGroup, as_of),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            }
+        legs_by_group: dict[str, list[PairedExecutionLeg]] = {
+            group_public_id: [] for group_public_id in paired_groups
+        }
+        if paired_groups:
+            active_legs = (
+                (
+                    await session.execute(
+                        select(PairedExecutionLeg).where(
+                            PairedExecutionLeg.group_public_id.in_(paired_groups),
+                            *where_active(PairedExecutionLeg, as_of),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for leg in active_legs:
+                legs_by_group[leg.group_public_id].append(leg)
+        valid_group_ids = frozenset(
+            group_public_id
+            for group_public_id, group in paired_groups.items()
+            if is_uuid7(group.public_id)
+            and is_uuid7(group.wallet_public_id)
+            and is_uuid7(group.operator_public_id or "")
+            and group.expected_leg_count >= 2
+            and self._paired_execution_leg_set_is_complete(legs_by_group[group_public_id], group)
+        )
+        return _PairedDispatchEvidence(
+            compensation_originals=compensation_originals,
+            groups=paired_groups,
+            legs_by_group=legs_by_group,
+            valid_group_ids=valid_group_ids,
+        )
+
+    @staticmethod
+    def _malformed_paired_dispatch_ids(
+        commands: Sequence[TradeCommand],
+        evidence: _PairedDispatchEvidence,
+    ) -> list[str]:
+        """Return every selected command whose durable pair binding is malformed."""
+        malformed_paired: list[str] = []
+        for command in commands:
+            group = evidence.groups.get(command.correlation_id or "")
+            is_compensation = command.supersedes_command_id is not None
+            if is_compensation:
+                original = evidence.compensation_originals.get(command.supersedes_command_id or "")
+                bound_legs = [
+                    leg
+                    for leg in evidence.legs_by_group.get(command.correlation_id or "", [])
+                    if leg.command_public_id == command.supersedes_command_id
+                ]
+                leg = bound_legs[0] if len(bound_legs) == 1 else None
+                common_valid = (
+                    original is not None
+                    and group is not None
+                    and leg is not None
+                    and is_uuid7(command.operator_public_id or "")
+                    and command.wallet_public_id == group.wallet_public_id
+                    and command.wallet_public_id == leg.wallet_public_id
+                    and command.operator_public_id == group.operator_public_id
+                    and command.operator_public_id == leg.operator_public_id
+                    and command.shard_key == leg.shard_key
+                    and command.exchange == leg.exchange
+                    and command.instrument == leg.instrument
+                    and command.mode == leg.mode
+                    and _compensation_targets_same_lineage(
+                        original,
+                        command,
+                        command.wallet_public_id,
+                    )
+                )
+                semantic_valid = False
+                if common_valid and original is not None and leg is not None:
+                    if command.command_type == OrderCommandEnum.CANCEL.value:
+                        semantic_valid = _paired_cancel_semantics_match(original, command)
+                    elif (
+                        command.command_type == OrderCommandEnum.SUBMIT.value
+                        and leg.status == PairedExecutionLegStatusEnum.COMPENSATING.value
+                    ):
+                        semantic_valid = _paired_flatten_semantics_match(
+                            original,
+                            leg,
+                            command,
+                            leg.compensation_seq,
+                        )
+                if not common_valid or not semantic_valid:
+                    malformed_paired.append(command.public_id)
+                continue
+            if group is not None and (
+                group.public_id not in evidence.valid_group_ids
+                or not is_uuid7(command.operator_public_id or "")
+            ):
+                malformed_paired.append(command.public_id)
+        return malformed_paired
+
     async def get_undispatched_commands(
         self,
         as_of: datetime,
@@ -21902,28 +22437,146 @@ class SQLAlchemyRepository(Repository):
         ``OFFSET`` pagination could skip or duplicate rows across pages
         → double-dispatch.
         """
-        dispatchable_paired_gate = or_(
+        original_command = aliased(TradeCommand)
+        armed_group = aliased(PairedExecutionGroup)
+        bound_leg = aliased(PairedExecutionLeg)
+        sibling_leg = aliased(PairedExecutionLeg)
+        sibling_command = aliased(TradeCommand)
+        valid_compensation_gate = and_(
             TradeCommand.supersedes_command_id.isnot(None),
-            ~exists(
-                select(PairedExecutionGroup.id).where(
-                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
-                    *where_active(PairedExecutionGroup, as_of),
-                )
-            ),
+            TradeCommand.operator_public_id.isnot(None),
             exists(
-                select(PairedExecutionLeg.id)
-                .join(
-                    PairedExecutionGroup,
-                    PairedExecutionLeg.group_public_id == PairedExecutionGroup.public_id,
-                )
-                .where(
-                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
-                    PairedExecutionGroup.status == PairedExecutionGroupStatusEnum.ARMED,
-                    PairedExecutionLeg.command_public_id == TradeCommand.public_id,
-                    *where_active(PairedExecutionGroup, as_of),
-                    *where_active(PairedExecutionLeg, as_of),
+                select(original_command.id).where(
+                    original_command.public_id == TradeCommand.supersedes_command_id,
+                    original_command.wallet_public_id == TradeCommand.wallet_public_id,
+                    original_command.operator_public_id.is_not_distinct_from(
+                        TradeCommand.operator_public_id
+                    ),
+                    original_command.operator_public_id.isnot(None),
+                    original_command.supersedes_command_id.is_(None),
+                    original_command.correlation_id == TradeCommand.correlation_id,
+                    original_command.shard_key == TradeCommand.shard_key,
+                    original_command.exchange == TradeCommand.exchange,
+                    original_command.instrument == TradeCommand.instrument,
+                    original_command.mode == TradeCommand.mode,
+                    or_(
+                        and_(
+                            TradeCommand.command_type == OrderCommandEnum.CANCEL.value,
+                            TradeCommand.client_order_id == original_command.client_order_id,
+                            TradeCommand.venue_client_id == original_command.venue_client_id,
+                            TradeCommand.exchange_order_id.is_not_distinct_from(
+                                original_command.exchange_order_id
+                            ),
+                            TradeCommand.side == original_command.side,
+                            TradeCommand.quantity == original_command.quantity,
+                            TradeCommand.order_type == OrderTypeEnum.MARKET.value,
+                            TradeCommand.price.is_(None),
+                            TradeCommand.stop_price.is_(None),
+                            TradeCommand.reduce_only.is_(False),
+                            TradeCommand.post_only.is_(False),
+                        ),
+                        and_(
+                            TradeCommand.command_type == OrderCommandEnum.SUBMIT.value,
+                            TradeCommand.client_order_id != original_command.client_order_id,
+                            TradeCommand.venue_client_id == TradeCommand.client_order_id,
+                            TradeCommand.exchange_order_id.is_(None),
+                            TradeCommand.order_type == OrderTypeEnum.MARKET.value,
+                            TradeCommand.price.is_(None),
+                            TradeCommand.stop_price.is_(None),
+                            TradeCommand.reduce_only.is_(True),
+                            TradeCommand.post_only.is_(False),
+                        ),
+                    ),
+                    *where_active(original_command, as_of),
                 )
             ),
+        )
+        sibling_count = (
+            select(func.count(sibling_leg.id))
+            .where(
+                sibling_leg.group_public_id == armed_group.public_id,
+                *where_active(sibling_leg, as_of),
+            )
+            .scalar_subquery()
+        )
+        invalid_sibling_exists = exists(
+            select(sibling_leg.id).where(
+                sibling_leg.group_public_id == armed_group.public_id,
+                *where_active(sibling_leg, as_of),
+                or_(
+                    sibling_leg.wallet_public_id != armed_group.wallet_public_id,
+                    sibling_leg.command_public_id.is_(None),
+                    ~exists(
+                        select(sibling_command.id).where(
+                            sibling_command.public_id == sibling_leg.command_public_id,
+                            sibling_command.correlation_id == armed_group.public_id,
+                            sibling_command.wallet_public_id == sibling_leg.wallet_public_id,
+                            sibling_command.operator_public_id.is_not_distinct_from(
+                                sibling_leg.operator_public_id
+                            ),
+                            sibling_leg.operator_public_id.is_not_distinct_from(
+                                armed_group.operator_public_id
+                            ),
+                            sibling_command.supersedes_command_id.is_(None),
+                            sibling_command.command_type == OrderCommandEnum.SUBMIT.value,
+                            sibling_command.client_order_id == sibling_leg.client_order_id,
+                            sibling_command.signal_public_id == sibling_leg.signal_public_id,
+                            sibling_command.side == sibling_leg.side,
+                            sibling_command.quantity == sibling_leg.target_qty,
+                            sibling_command.exchange == sibling_leg.exchange,
+                            sibling_command.instrument == sibling_leg.instrument,
+                            sibling_command.mode == sibling_leg.mode,
+                            sibling_command.shard_key == sibling_leg.shard_key,
+                            *where_active(sibling_command, as_of),
+                        )
+                    ),
+                ),
+            )
+        )
+        valid_armed_group_gate = exists(
+            select(bound_leg.id)
+            .join(
+                armed_group,
+                bound_leg.group_public_id == armed_group.public_id,
+            )
+            .where(
+                TradeCommand.supersedes_command_id.is_(None),
+                armed_group.public_id == TradeCommand.correlation_id,
+                armed_group.status == PairedExecutionGroupStatusEnum.ARMED.value,
+                armed_group.operator_public_id.isnot(None),
+                TradeCommand.command_type == OrderCommandEnum.SUBMIT.value,
+                bound_leg.command_public_id == TradeCommand.public_id,
+                bound_leg.client_order_id == TradeCommand.client_order_id,
+                bound_leg.signal_public_id == TradeCommand.signal_public_id,
+                bound_leg.side == TradeCommand.side,
+                bound_leg.target_qty == TradeCommand.quantity,
+                bound_leg.wallet_public_id == TradeCommand.wallet_public_id,
+                armed_group.wallet_public_id == bound_leg.wallet_public_id,
+                bound_leg.operator_public_id.is_not_distinct_from(TradeCommand.operator_public_id),
+                armed_group.operator_public_id.is_not_distinct_from(bound_leg.operator_public_id),
+                TradeCommand.exchange == bound_leg.exchange,
+                TradeCommand.instrument == bound_leg.instrument,
+                TradeCommand.mode == bound_leg.mode,
+                TradeCommand.shard_key == bound_leg.shard_key,
+                armed_group.expected_leg_count >= 2,
+                sibling_count == armed_group.expected_leg_count,
+                ~invalid_sibling_exists,
+                *where_active(armed_group, as_of),
+                *where_active(bound_leg, as_of),
+            )
+        )
+        dispatchable_paired_gate = or_(
+            valid_compensation_gate,
+            and_(
+                TradeCommand.supersedes_command_id.is_(None),
+                ~exists(
+                    select(PairedExecutionGroup.id).where(
+                        PairedExecutionGroup.public_id == TradeCommand.correlation_id,
+                        PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                    )
+                ),
+            ),
+            valid_armed_group_gate,
         )
         async with self.session() as s:
             result = await s.execute(
@@ -21937,7 +22590,33 @@ class SQLAlchemyRepository(Repository):
                 .offset(offset)
                 .limit(limit)
             )
-            return [self._trade_command_to_row(cmd) for cmd in result.scalars().all()]
+            commands = list(result.scalars().all())
+            invalid_numeric_payloads = [
+                command.public_id
+                for command in commands
+                if not _trade_command_numeric_payload_is_safe(command)
+            ]
+            if invalid_numeric_payloads:
+                raise ValueError(
+                    "outbox refuses CREATED commands with unsafe numeric payload: "
+                    f"{invalid_numeric_payloads}"
+                )
+            invalid_wallets = [
+                command.public_id for command in commands if not is_uuid7(command.wallet_public_id)
+            ]
+            if invalid_wallets:
+                raise ValueError(
+                    "outbox refuses CREATED commands without valid UUID7 wallet identity: "
+                    f"{invalid_wallets}"
+                )
+            evidence = await self._load_paired_dispatch_evidence(s, commands, as_of)
+            malformed_paired = self._malformed_paired_dispatch_ids(commands, evidence)
+            if malformed_paired:
+                raise ValueError(
+                    "outbox refuses paired CREATED commands with malformed durable group: "
+                    f"{malformed_paired}"
+                )
+            return [self._trade_command_to_row(cmd) for cmd in commands]
 
     async def get_active_commands_for_shard(
         self, shard_key: str, as_of: datetime
@@ -22283,15 +22962,13 @@ class SQLAlchemyRepository(Repository):
     async def insert_venue_event(self, row: VenueEventInsertRow) -> int:
         """Insert a venue event and return its local_seq.
 
-        Callers without a populated ``wallet_public_id`` get the
-        empty-string legacy sentinel to satisfy the NOT NULL
-        constraint. Production executor paths always populate the
-        wallet explicitly; the default only covers test fixtures
-        that have not migrated to providing one.
+        ``wallet_public_id`` must be an explicit UUID7 and is canonicalized
+        before opening a session.
         """
+        wallet_public_id = _require_wallet_public_id(row, "insert_venue_event")
         async with self.session() as s:
-            row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
-            ve = VenueEvent(**row_with_defaults)
+            row_with_wallet: dict[str, Any] = {**row, "wallet_public_id": wallet_public_id}
+            ve = VenueEvent(**row_with_wallet)
             s.add(ve)
             await s.commit()
             await s.refresh(ve)
@@ -22437,27 +23114,100 @@ class SQLAlchemyRepository(Repository):
         )
 
     async def insert_paired_execution_group(self, row: PairedExecutionGroupInsertRow) -> str:
-        """Insert a paired-execution group and return its public_id."""
+        """Insert a canonically scoped paired-execution group."""
+        operation = "insert_paired_execution_group"
+        public_id = _require_uuid7_identity(row.get("public_id"), "public_id", operation)
+        wallet_public_id = _require_wallet_public_id(row, operation)
+        operator_public_id = _require_uuid7_identity(
+            row.get("operator_public_id"), "operator_public_id", operation
+        )
+        expected_leg_count = _require_paired_execution_group_size(
+            row.get("expected_leg_count"), operation
+        )
         async with self.session() as s:
-            group = PairedExecutionGroup(**row)
+            group = PairedExecutionGroup(
+                **{
+                    **row,
+                    "public_id": public_id,
+                    "wallet_public_id": wallet_public_id,
+                    "operator_public_id": operator_public_id,
+                    "expected_leg_count": expected_leg_count,
+                }
+            )
             s.add(group)
             await s.commit()
             await s.refresh(group)
             return group.public_id
 
     async def insert_paired_execution_leg(self, row: PairedExecutionLegInsertRow) -> str:
-        """Insert a paired-execution leg and return its public_id."""
+        """Insert a leg only into its matching assembling group scope."""
+        operation = "insert_paired_execution_leg"
+        group_public_id = _require_uuid7_identity(
+            row.get("group_public_id"), "group_public_id", operation
+        )
+        wallet_public_id = _require_wallet_public_id(row, operation)
+        operator_public_id = _require_uuid7_identity(
+            row.get("operator_public_id"), "operator_public_id", operation
+        )
         async with self.session() as s:
-            leg = PairedExecutionLeg(**row)
+            group = (
+                (
+                    await s.execute(
+                        select(PairedExecutionGroup)
+                        .where(
+                            PairedExecutionGroup.public_id == group_public_id,
+                            PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                        )
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if group is None:
+                raise ValueError("insert_paired_execution_leg requires a current group")
+            if group.status != PairedExecutionGroupStatusEnum.ASSEMBLING.value:
+                raise ValueError("insert_paired_execution_leg requires an assembling current group")
+            if group.wallet_public_id != wallet_public_id:
+                raise ValueError(
+                    "insert_paired_execution_leg wallet_public_id does not match its group"
+                )
+            if group.operator_public_id != operator_public_id:
+                raise ValueError(
+                    "insert_paired_execution_leg operator_public_id does not match its group"
+                )
+            leg = PairedExecutionLeg(
+                **{
+                    **row,
+                    "group_public_id": group_public_id,
+                    "wallet_public_id": wallet_public_id,
+                    "operator_public_id": operator_public_id,
+                }
+            )
             s.add(leg)
             await s.commit()
             await s.refresh(leg)
             return leg.public_id
 
     async def insert_paired_execution_halt(self, row: PairedExecutionHaltInsertRow) -> str:
-        """Insert a paired-execution halt and return its public_id."""
+        """Insert a paired-execution halt with canonical durable identities."""
+        operation = "insert_paired_execution_halt"
+        wallet_public_id = _require_wallet_public_id(row, operation)
+        group_public_id = _require_uuid7_identity(
+            row.get("group_public_id"), "group_public_id", operation
+        )
+        operator_public_id = _canonical_optional_uuid7_identity(
+            row.get("operator_public_id"), "operator_public_id", operation
+        )
         async with self.session() as s:
-            halt = PairedExecutionHalt(**row)
+            halt = PairedExecutionHalt(
+                **{
+                    **row,
+                    "wallet_public_id": wallet_public_id,
+                    "operator_public_id": operator_public_id,
+                    "group_public_id": group_public_id,
+                }
+            )
             s.add(halt)
             await s.commit()
             await s.refresh(halt)
@@ -22478,15 +23228,29 @@ class SQLAlchemyRepository(Repository):
         :meth:`ensure_paired_execution_group`. Returns ``True`` iff this call
         created the halt.
         """
+        operation = "ensure_paired_execution_halt"
+        wallet_public_id = _require_wallet_public_id(row, operation)
+        group_public_id = _require_uuid7_identity(
+            row.get("group_public_id"), "group_public_id", operation
+        )
+        operator_public_id = _canonical_optional_uuid7_identity(
+            row.get("operator_public_id"), "operator_public_id", operation
+        )
+        row_with_identities = {
+            **row,
+            "wallet_public_id": wallet_public_id,
+            "operator_public_id": operator_public_id,
+            "group_public_id": group_public_id,
+        }
         async with self.session() as s:
-            s.add(PairedExecutionHalt(**row))
+            s.add(PairedExecutionHalt(**row_with_identities))
             try:
                 await s.commit()
             except IntegrityError:
                 await s.rollback()
                 active_result = await s.execute(
                     select(PairedExecutionHalt.id).where(
-                        PairedExecutionHalt.wallet_public_id == row.get("wallet_public_id"),
+                        PairedExecutionHalt.wallet_public_id == wallet_public_id,
                         PairedExecutionHalt.strategy_id == row.get("strategy_id"),
                         PairedExecutionHalt.group_key == row.get("group_key"),
                         PairedExecutionHalt.known_to == KNOWN_TO_MAX,
@@ -23511,30 +24275,98 @@ class SQLAlchemyRepository(Repository):
         )
 
     @staticmethod
-    def _paired_execution_leg_set_is_complete(
+    def _paired_execution_leg_set_has_complete_shape(
         legs: list[PairedExecutionLeg],
         group: PairedExecutionGroup,
     ) -> bool:
-        """Return whether a group's active legs form its complete leg set.
+        """Return whether active legs exactly cover and belong to their group.
 
         Complete means exactly ``expected_leg_count`` active legs with
-        indices ``0 .. n-1``, each carrying a ``command_public_id``, whose
-        canonical sorted ``{exchange}:{instrument}:{mode}`` key equals the
-        group's ``group_key``. The index, command and key checks together
-        reject a partial set, a duplicate-index set (e.g. two legs of the
-        same instrument), and a wrong-instrument set, so a mismatched group
-        can never arm and dispatch one leg naked.
+        indices ``0 .. n-1`` whose scope matches the group and whose canonical
+        sorted ``{exchange}:{instrument}:{mode}`` key equals ``group_key``.
+        ``command_public_id`` is deliberately not part of this shape proof: a
+        BROKEN never-dispatched leg records ``None`` and can still be proven
+        settled once the complete leg set exists.
         """
         if len(legs) != group.expected_leg_count:
             return False
+        if group.expected_leg_count < 2:
+            return False
         if sorted(leg.leg_index for leg in legs) != list(range(group.expected_leg_count)):
             return False
-        if any(leg.command_public_id is None for leg in legs):
+        if any(leg.wallet_public_id != group.wallet_public_id for leg in legs):
+            return False
+        if any(leg.operator_public_id != group.operator_public_id for leg in legs):
             return False
         reconstructed = compute_paired_group_key(
             [(leg.exchange, leg.instrument, leg.mode) for leg in legs]
         )
         return reconstructed == group.group_key
+
+    @classmethod
+    def _paired_execution_leg_set_is_complete(
+        cls,
+        legs: list[PairedExecutionLeg],
+        group: PairedExecutionGroup,
+    ) -> bool:
+        """Return whether the full group shape also carries every original command.
+
+        This is the arming/dispatch proof: besides the exact set and identity
+        checks in :meth:`_paired_execution_leg_set_has_complete_shape`, every
+        leg must carry a ``command_public_id``. The command check prevents an
+        armed group from releasing only a subset of its originals.
+        """
+        return cls._paired_execution_leg_set_has_complete_shape(legs, group) and not any(
+            leg.command_public_id is None for leg in legs
+        )
+
+    @staticmethod
+    async def _paired_execution_commands_match_group(
+        session: AsyncSession,
+        legs: Sequence[PairedExecutionLeg],
+        group: PairedExecutionGroup,
+    ) -> bool:
+        """Require every leg's current created command to share group identity."""
+        if not is_uuid7(group.wallet_public_id) or not is_uuid7(group.operator_public_id or ""):
+            return False
+        command_ids = [leg.command_public_id for leg in legs]
+        if any(command_id is None for command_id in command_ids):
+            return False
+        commands = (
+            (
+                await session.execute(
+                    select(TradeCommand)
+                    .where(
+                        TradeCommand.public_id.in_(command_ids),
+                        TradeCommand.known_to == KNOWN_TO_MAX,
+                    )
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_public_id = {command.public_id: command for command in commands}
+        if len(by_public_id) != len(legs):
+            return False
+        return all(
+            (command := by_public_id.get(leg.command_public_id or "")) is not None
+            and command.status == TradeCommandStatusEnum.CREATED.value
+            and command.supersedes_command_id is None
+            and command.command_type == OrderCommandEnum.SUBMIT.value
+            and command.correlation_id == group.public_id
+            and command.wallet_public_id == leg.wallet_public_id == group.wallet_public_id
+            and command.operator_public_id == leg.operator_public_id == group.operator_public_id
+            and command.exchange == leg.exchange
+            and command.instrument == leg.instrument
+            and command.mode == leg.mode
+            and command.shard_key == leg.shard_key
+            and command.client_order_id == leg.client_order_id
+            and command.signal_public_id == leg.signal_public_id
+            and command.side == leg.side
+            and command.quantity == leg.target_qty
+            for leg in legs
+        )
 
     async def ensure_paired_execution_group(self, row: PairedExecutionGroupInsertRow) -> bool:
         """Insert a paired-execution group unless an active one already exists.
@@ -23550,21 +24382,53 @@ class SQLAlchemyRepository(Repository):
         would later pass the outbox gate as ungrouped and dispatch naked.
         Returns ``True`` iff this call created the group.
         """
+        operation = "ensure_paired_execution_group"
+        public_id = _require_uuid7_identity(row.get("public_id"), "public_id", operation)
+        wallet_public_id = _require_wallet_public_id(row, operation)
+        operator_public_id = _require_uuid7_identity(
+            row.get("operator_public_id"), "operator_public_id", operation
+        )
+        expected_leg_count = _require_paired_execution_group_size(
+            row.get("expected_leg_count"), operation
+        )
+        row_with_wallet = {
+            **row,
+            "public_id": public_id,
+            "wallet_public_id": wallet_public_id,
+            "operator_public_id": operator_public_id,
+            "expected_leg_count": expected_leg_count,
+        }
         async with self.session() as s:
-            s.add(PairedExecutionGroup(**row))
+            s.add(PairedExecutionGroup(**row_with_wallet))
             try:
                 await s.commit()
-            except IntegrityError:
+            except IntegrityError as exc:
                 await s.rollback()
                 active_result = await s.execute(
-                    select(PairedExecutionGroup.id).where(
-                        PairedExecutionGroup.public_id == row.get("public_id"),
+                    select(PairedExecutionGroup).where(
+                        PairedExecutionGroup.public_id == public_id,
                         PairedExecutionGroup.known_to == KNOWN_TO_MAX,
                     )
                 )
-                active = active_result.first()
+                active = active_result.scalars().first()
                 if active is None:
                     raise
+                descriptor_matches = (
+                    active.wallet_public_id == wallet_public_id
+                    and active.operator_public_id == operator_public_id
+                    and active.strategy_id == row.get("strategy_id")
+                    and active.policy == row.get("policy")
+                    and active.expected_leg_count == row.get("expected_leg_count")
+                    and active.group_key == row.get("group_key")
+                )
+                if (
+                    active.status != PairedExecutionGroupStatusEnum.ASSEMBLING.value
+                    or not descriptor_matches
+                ):
+                    raise ValueError(
+                        "paired-execution group public_id collision does not identify "
+                        "the same assembling group"
+                    ) from exc
                 return False
             return True
 
@@ -23622,6 +24486,8 @@ class SQLAlchemyRepository(Repository):
                 .all()
             )
             if not self._paired_execution_leg_set_is_complete(list(legs), group):
+                return False
+            if not await self._paired_execution_commands_match_group(s, legs, group):
                 return False
             await s.execute(
                 update(PairedExecutionGroup)
@@ -23993,14 +24859,17 @@ class SQLAlchemyRepository(Repository):
 
         The per-status completion gate of
         :meth:`complete_paired_execution_group_if_settled`, evaluated on legs
-        already locked ``FOR UPDATE``: for ``armed`` the legs must form the
-        COMPLETE validated leg set (:meth:`_paired_execution_leg_set_is_complete`
-        — never a vacuous or partial set) and every leg must be fully
-        ``filled``; for ``broken`` / ``compensating`` every leg must be
-        settled-flat (:meth:`_paired_execution_leg_is_settled_flat`). Callers
-        guarantee ``legs`` is non-empty, so the all-legs checks are never
-        vacuously true.
+        already locked ``FOR UPDATE``. In every completable state the legs must
+        first form the exact complete group shape
+        (:meth:`_paired_execution_leg_set_has_complete_shape` — never a
+        vacuous or partial set). For ``armed`` the stronger command-bearing
+        arming proof must also hold and every leg must be fully ``filled``;
+        for ``broken`` / ``compensating`` every leg must be settled-flat
+        (:meth:`_paired_execution_leg_is_settled_flat`). A visible subset is
+        never proof that the missing leg has no live order or exposure.
         """
+        if not self._paired_execution_leg_set_has_complete_shape(list(legs), group):
+            return False
         if expected_status == PairedExecutionGroupStatusEnum.ARMED.value:
             if not self._paired_execution_leg_set_is_complete(list(legs), group):
                 return False
@@ -24102,12 +24971,18 @@ class SQLAlchemyRepository(Repository):
         expected_status``, locks the CURRENT active legs, and verifies the
         status-specific settled predicate:
 
-        - ``armed`` (the happy path): the legs form the COMPLETE validated leg
-          set (:meth:`_paired_execution_leg_set_is_complete` — never a vacuous
-          or partial set) and every leg is fully ``filled``. The exposure is
+        In EVERY completable state the legs must form the exact complete group
+        shape (:meth:`_paired_execution_leg_set_has_complete_shape` — never a
+        vacuous or partial set); a visible subset cannot prove a missing leg
+        has no live order or exposure. After that shared gate:
+
+        - ``armed`` (the happy path): every leg additionally carries its
+          original command (the stronger
+          :meth:`_paired_execution_leg_set_is_complete` arming proof) and is
+          fully ``filled``. The exposure is
           INTENDED (the strategy holds the pair), so completion involves no
           halt or flatten logic.
-        - ``broken`` / ``compensating``: at least one leg exists and EVERY leg
+        - ``broken`` / ``compensating``: EVERY leg
           is settled — a terminal status (``flattened`` / ``cancelled`` /
           ``expired`` / ``rejected`` / ``filled``) with zero open exposure
           (``|filled_signed_qty − compensated_signed_qty| <`` epsilon).
@@ -24848,13 +25723,13 @@ class SQLAlchemyRepository(Repository):
     async def upsert_checkpoint(self, row: CheckpointUpsertRow) -> int:
         """SCD2 upsert for trade projection checkpoint.
 
-        Returns the new row id. Legacy-default: missing
-        ``wallet_public_id`` collapses to empty string for
-        NOT-NULL-compliant inserts on legacy fixtures.
+        Returns the new row id. ``wallet_public_id`` must be an explicit
+        UUID7 and is canonicalized before opening a session.
         """
+        wallet_public_id = _require_wallet_public_id(row, "upsert_checkpoint")
         async with self.session() as s:
             new_values: dict[str, Any] = {k: v for k, v in row.items() if k != "bus_time"}
-            new_values.setdefault("wallet_public_id", "")
+            new_values["wallet_public_id"] = wallet_public_id
             obj = await close_and_insert(
                 s,
                 TradeProjectionCheckpoint,
@@ -31576,13 +32451,16 @@ class SQLAlchemyRepository(Repository):
         user_public_id: str,
         as_of: datetime,
     ) -> list[UserOperatorMembershipRow]:
-        """Return active operator memberships for a user."""
+        """Return active memberships only while the user is active."""
         async with self.session() as s:
             result = await s.execute(
                 select(UserOperatorMembership)
+                .join(User, User.public_id == UserOperatorMembership.user_public_id)
                 .where(
                     UserOperatorMembership.user_public_id == user_public_id,
                     *where_active(UserOperatorMembership, as_of),
+                    User.is_active.is_(True),
+                    *where_active(User, as_of),
                 )
                 .order_by(UserOperatorMembership.timestamp.asc())
             )

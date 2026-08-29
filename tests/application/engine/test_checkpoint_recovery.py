@@ -474,6 +474,100 @@ class TestCheckpointRecovery:
         )
         assert coord._consumed_venue_event_watermarks[shard] == 10
 
+    def test_checkpoint_delta_overflow_resets_restored_shard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Checkpoint-relative preflight rejects an overflowing restored aggregate.
+
+        Given: A huge restored position and a finite delta that overflows their sum,
+        When: checkpoint plus delta state is restored,
+        Then: recovery fails and replaces the shard with clean state.
+        """
+        coord = _make_coord(monkeypatch)
+        shard = "kraken.BTC-USD.live"
+        checkpoint = _make_checkpoint(position_qty=1e308, entry_price=1.0)
+        delta = _make_venue_event(fill_size=1e308, fill_price=1.0)
+
+        assert coord._restore_trade_service_from_checkpoint(checkpoint, shard, [delta]) is False
+        restored = coord.trade_service._shards[shard]
+        assert restored.position.position_qty == 0.0
+        assert restored.position.entry_price is None
+        assert restored.last_venue_event_id == 0
+
+    def test_checkpoint_restore_resets_when_apply_disagrees_with_preflight(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Recovery fails closed if real application contradicts its preflight.
+
+        Given: A forced-safe preflight followed by a zero-size unsafe fill,
+        When: checkpoint delta application runs,
+        Then: the contradiction resets the shard and reports failure.
+        """
+        coord = _make_coord(monkeypatch)
+        shard = "kraken.BTC-USD.live"
+        coord.trade_service.fill_transitions_are_safe = Mock(return_value=True)
+        unsafe = _make_venue_event(fill_size=0.0, fill_price=1.0)
+
+        assert (
+            coord._restore_trade_service_from_checkpoint(
+                _make_checkpoint(),
+                shard,
+                [unsafe],
+            )
+            is False
+        )
+        restored = coord.trade_service._shards[shard]
+        assert restored.position.position_qty == 0.0
+        assert restored.last_venue_event_id == 0
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_restore_failure_quarantines_identity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed checkpoint restore is recorded before full-replay fallback.
+
+        Given: A valid checkpoint context whose restore step fails,
+        When: one checkpoint row is recovered,
+        Then: its durable wallet identity is quarantined and the row falls back.
+        """
+        coord = _make_coord(monkeypatch)
+        checkpoint = _make_checkpoint()
+        checkpoint["wallet_public_id"] = "wallet-1"
+        context = trader_module.CheckpointRecoveryContext(
+            shard_key=checkpoint["shard_key"],
+            exchange="kraken",
+            instrument="BTC-USD",
+            mode="live",
+            strategy_tag=None,
+            wallet_public_id="wallet-1",
+        )
+        recorder = AsyncMock()
+        monkeypatch.setattr(
+            coord,
+            "_checkpoint_recovery_context",
+            AsyncMock(return_value=context),
+        )
+        monkeypatch.setattr(
+            coord,
+            "_checkpoint_version_allows_restore",
+            AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(coord, "_load_checkpoint_delta_events", AsyncMock(return_value=[]))
+        monkeypatch.setattr(coord, "_validate_checkpoint_delta", AsyncMock(return_value=True))
+        monkeypatch.setattr(
+            coord, "_restore_trade_service_from_checkpoint", Mock(return_value=False)
+        )
+        monkeypatch.setattr(coord, "_record_recovery_shard_failure", recorder)
+
+        recovered = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+
+        assert recovered is None
+        recorder.assert_awaited_once_with(
+            checkpoint["shard_key"],
+            durable_wallet_public_id="wallet-1",
+            anchor=checkpoint["checkpoint_at"],
+        )
+
     @pytest.mark.asyncio
     async def test_checkpoint_recovery_restores_seen_exec_ids(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3837,6 +3931,7 @@ class TestFillDigestBranches:
                 "cash": cash,
                 "turnover": turnover,
                 "seen_exec_ids": OrderedDict(),
+                "seen_exec_fingerprints": {},
                 "last_venue_event_id": 0,
             }
 
@@ -4072,7 +4167,57 @@ class TestRoundThreeFailClosed:
         await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
         assert coord._recovery_certification_failed is True
 
-    def test_fill_events_sound_branches(self) -> None:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "full_history",
+        [
+            pytest.param(RuntimeError("history unavailable"), id="unavailable"),
+            pytest.param("malformed", id="malformed-fill"),
+        ],
+    )
+    async def test_checkpoint_delta_requires_available_sound_full_history(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        full_history: object,
+    ) -> None:
+        """A sound delta cannot certify against unavailable or malformed history.
+
+        Given: A valid checkpoint delta but an unreadable or unsafe full fill stream,
+        When: checkpoint delta validation closes over full history,
+        Then: validation fails and attributable malformed history is quarantined.
+        """
+        sound = self._fill()
+        coord = self._coord_with_events(monkeypatch, [sound])
+        repository = cast(AsyncMock, coord.repository)
+        if isinstance(full_history, BaseException):
+            repository.get_venue_events_after = AsyncMock(side_effect=full_history)
+        else:
+            repository.get_venue_events_after = AsyncMock(return_value=[self._fill(fill_size=0.0)])
+        recorder = AsyncMock()
+        monkeypatch.setattr(coord, "_record_recovery_shard_failure", recorder)
+        context = trader_module.CheckpointRecoveryContext(
+            shard_key=self._SHARD,
+            exchange="paper",
+            instrument="BTC-USD",
+            mode="paper",
+            strategy_tag="heartbeat",
+            wallet_public_id=self._WALLET,
+        )
+
+        assert (
+            await coord._validate_checkpoint_delta(
+                context,
+                _make_checkpoint(shard_key=self._SHARD),
+                [sound],
+            )
+            is False
+        )
+        if full_history == "malformed":
+            recorder.assert_awaited_once()
+        else:
+            recorder.assert_not_awaited()
+
+    def test_fill_events_sound_branches(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Payload soundness rejects each malformed shape.
 
         Given: fills with missing, non-finite, zero, and negative
@@ -4081,27 +4226,32 @@ class TestRoundThreeFailClosed:
         When: _fill_events_sound validates each set,
         Then: only sound, agreeing payloads pass.
         """
+        coord = _make_coord(monkeypatch)
         sound = self._fill()
-        assert TraderCoordinator._fill_events_sound([sound]) is True
-        assert TraderCoordinator._fill_events_sound([sound, sound]) is True
+        assert coord._fill_events_sound([sound]) is True
+        assert coord._fill_events_sound([sound, sound]) is True
         missing = cast(VenueEventRow, dict(sound) | {"fill_size": None})
-        assert TraderCoordinator._fill_events_sound([missing]) is False
+        assert coord._fill_events_sound([missing]) is False
         nan_price = cast(VenueEventRow, dict(sound) | {"fill_price": float("nan")})
-        assert TraderCoordinator._fill_events_sound([nan_price]) is False
+        assert coord._fill_events_sound([nan_price]) is False
         zero_size = cast(VenueEventRow, dict(sound) | {"fill_size": 0.0})
-        assert TraderCoordinator._fill_events_sound([zero_size]) is False
+        assert coord._fill_events_sound([zero_size]) is False
         negative_price = cast(VenueEventRow, dict(sound) | {"fill_price": -1.0})
-        assert TraderCoordinator._fill_events_sound([negative_price]) is False
+        assert coord._fill_events_sound([negative_price]) is False
         conflicting = cast(VenueEventRow, dict(sound) | {"fill_price": 51000.0})
-        assert TraderCoordinator._fill_events_sound([sound, conflicting]) is False
+        assert coord._fill_events_sound([sound, conflicting]) is False
         keyless = cast(VenueEventRow, dict(sound) | {"exec_id": None, "trade_id": None})
-        assert TraderCoordinator._fill_events_sound([keyless, keyless]) is True
+        assert coord._fill_events_sound([keyless, keyless]) is True
         null_side = cast(VenueEventRow, dict(sound) | {"side": None})
-        assert TraderCoordinator._fill_events_sound([null_side]) is False
+        assert coord._fill_events_sound([null_side]) is False
         unknown_side = cast(VenueEventRow, dict(sound) | {"side": "long"})
-        assert TraderCoordinator._fill_events_sound([unknown_side]) is False
+        assert coord._fill_events_sound([unknown_side]) is False
         upper_side = cast(VenueEventRow, dict(sound) | {"side": "BUY"})
-        assert TraderCoordinator._fill_events_sound([upper_side]) is True
+        assert coord._fill_events_sound([upper_side]) is True
+        coord.trade_service.fill_transitions_are_safe = Mock(
+            side_effect=ValueError("projection overflow")
+        )
+        assert coord._fill_events_sound([sound]) is False
 
     def test_digest_exactness_branches(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The digest is exact and complete.
@@ -4129,6 +4279,7 @@ class TestRoundThreeFailClosed:
                 "cash": 10000.0,
                 "turnover": 0.0,
                 "seen_exec_ids": seen if seen is not None else OrderedDict(),
+                "seen_exec_fingerprints": {},
                 "last_venue_event_id": watermark,
             }
 

@@ -53,6 +53,9 @@ coverage.
 
 ### Basic Structure
 
+Replace the example operator and wallet UUID7 values with an active pair
+covered by the caller's scope grants before creating the process.
+
 ```python
 from snapper.strategies.base import BaseStrategy, StrategySignal, StrategyConfig
 from snapper.strategies.decorators import register_strategy, create_strategy_process
@@ -67,6 +70,8 @@ from snapper.messaging.schemas.data import CandleData
         "inputs": ["market.kraken.BTC-USD.candles.1h"],
         "outputs": ["BTC-USD"],
         "exchange": "paper",
+        "operator_public_id": "01975a8b-3c7d-7000-8000-000000000001",
+        "wallet_public_id": "01975a8b-3c7d-7000-8000-000000000002",
         "params": {
             "threshold": 0.5,
             "period": 14,
@@ -148,6 +153,8 @@ Creates process wrapper for strategy and registers in process manager.
         "inputs": ["market.kraken.ETH-USD.candles.1h"],
         "outputs": ["ETH-USD"],
         "exchange": "paper",
+        "operator_public_id": "01975a8b-3c7d-7000-8000-000000000001",
+        "wallet_public_id": "01975a8b-3c7d-7000-8000-000000000002",
         "params": {"period": 14, "upper": 70.0, "lower": 30.0, "cooldown": 2},
     },
 )
@@ -167,24 +174,28 @@ class RSIReversion(BaseStrategy):
 | `outputs` | list[str] | List of instruments for signals |
 | `exchange` | string | Target exchange (`paper`, `kraken`, `kraken_futures`, `walutomat`) |
 | `params` | dict | Strategy-specific parameters |
-| `wallet_public_id` | string | Wallet that will execute orders for this strategy. Still defaults to empty and is NOT validated by `StrategyConfig` itself (the dataclass keeps an empty default pending the NOT NULL tightening migration). Process routes validate active operator/wallet grant coverage when both this field and `operator_public_id` are populated; a wallet without an operator is rejected. The non-empty requirement applies at runtime via the caps guard for any strategy that uses `create_ai_review_and_await()` — see "AI delegate consultation" below. |
-| `operator_public_id` | string | Trading-identity operator that owns this strategy instance. Empty default; validated against the launching principal's `operator_public_ids` when populated, and used with `wallet_public_id` for active grant and live-output coverage checks. |
+| `wallet_public_id` | string | Wallet that will execute orders for this strategy. `StrategyConfig` retains an empty construction default for non-executing definitions, but execution-bound process create/start routes require an operator plus a canonical UUID7 wallet, and trader intake independently rejects missing or invalid values before gap tracking and durable writes. Process routes require the wallet to be active, accessible to the final operator, mode-matched, and grant-covered; a wallet without an operator is rejected. |
+| `operator_public_id` | string | Trading-identity operator that owns this strategy instance. Empty construction default for non-executing definitions; execution-bound routes require a canonical UUID7 belonging to the launching principal's `operator_public_ids`, and use it with `wallet_public_id` for active wallet, grant, nested-identity, and live-output coverage checks. |
 
 ### Scoped-strategy reference identities
 
 `operator_public_id` and `wallet_public_id` accept either a concrete
-public id or a `label:<name>` reference; the launch-time scope resolver
-(`snapper.application.process_manager.strategy_scope`) rewrites each
-`label:` value to a canonical UUID against the active operator / wallet
-catalogue (fail-closed on a blank, unknown, or ambiguous label).
+public id or a `label:<name>` reference. The shared scope resolver
+(`snapper.application.process_manager.strategy_scope`) resolves labels,
+then validates and canonicalizes both final values as UUID7 against the
+active operator / wallet catalogue and paper/live mode (fail-closed on a
+blank, malformed, unknown, inactive, inaccessible, or ambiguous identity).
+Create and edit validate before persistence; every owned start, reconcile,
+and watchdog respawn revalidates the current scope immediately before spawn.
 
 A strategy can also declare identity references nested inside `params`:
 
 - `REFERENCE_IDENTITY_PARAMS: ClassVar[Mapping[str, str]]` maps a nested
     `params` key to its reference kind (`"operator"`, `"wallet"`, or
-    `"user"`). A `label:<name>` value under that key is resolved the same
-    way at launch (a nested reference of any kind fails closed when the
-    launch has no resolved operator to scope it).
+    `"user"`). A concrete UUID7 or legacy `label:<name>` value under that key
+    is validated in the same final operator scope; user references must name
+    an active user with active membership. A nested reference of any kind
+    fails closed when there is no resolved operator to scope it.
 - `SEEDED_IDENTITY_PARAMS: ClassVar[tuple[str, ...]]` names nested keys
     that carry a generate-once UUID7 correlation token; they are minted
     fill-if-empty by the persistence layer, never label-resolved, and
@@ -237,14 +248,14 @@ pre-arming gate: it aligns legs by `open_at`, not list position.
 
 ### AI delegate consultation
 
-Strategies that consult an AI delegate via
+Every strategy that emits execution-bound signals MUST resolve
+`StrategyConfig.wallet_public_id` to a canonical UUID7. Strategies that consult an AI delegate via
 `create_ai_review_and_await()` and then forward the approved
-outcome to `emit_signal(outcome=...)` MUST set
-`StrategyConfig.wallet_public_id` to a non-empty value. The
+outcome to `emit_signal(outcome=...)` have an additional attribution-aware caps
+check. The
 trader-coordinator's caps gate
 (`TradingCapsEnforcer.guard_with_ai_review_attribution`)
-fail-closes early when the engine submission's
-`wallet_public_id` is empty:
+fail-closes if the engine submission loses that wallet identity:
 
 ```text
 CapsViolationError: missing_wallet_for_ai_review_attribution
@@ -257,10 +268,10 @@ The error is loud and operator-actionable: it identifies the
 exact missing config field. Without `wallet_public_id`, the
 engine cannot map the AI delegate's approved trade to a wallet
 for cap evaluation (per-user notional / open-orders / quantity
-caps key on wallet+user). Pure non-AI strategies that never
-invoke `create_ai_review_and_await()` continue to run without a
-wallet; they bypass caps via `guard_service_principal()` per the
-existing audit-bypass contract.
+caps key on wallet+user). Non-AI strategies bypass the additional
+AI-attribution caps check via `guard_service_principal()`, but they
+still require the same canonical UUID7 wallet on every execution-bound
+signal.
 
 The `ai_review_public_id` carried on the published `SignalData`
 is transport-only end-to-end through the ZMQ wire. The
@@ -448,6 +459,9 @@ crypto daily warm-up fallback and sets `buffer_size=100`, so a
 fresh default process can prefill the 60-bar spread window from the
 persisted 1d history (falling back to the local Polygon crypto cache
 only when the DB plane is short for a leg).
+Registry presets remain tenant-neutral templates; the dashboard or REST
+create flow must bind an authorized operator and canonical UUID7 wallet
+before persisting an executable process configuration.
 
 ### HeartbeatConsult
 
@@ -503,7 +517,7 @@ affected section and never prevents the consult.
 
 | Parameter | Default | Description |
 | --------- | ------- | ----------- |
-| `ai_review_user_public_id` | `""` | UUID7 of the strategy owner stamped on review rows; accepts a `label:<username>` reference (declared reference-identity param). |
+| `ai_review_user_public_id` | `""` | UUID7 of the active strategy owner stamped on review rows. The UI persists the selected user's public ID; legacy `label:<username>` input remains accepted and is resolved before persistence. |
 | `ai_review_strategy_public_id` | `""` | Stable UUID7 identifying this strategy instance; seeded-once (minted fill-if-empty), never label-resolved. |
 | `ai_review_deadline_seconds` | `25` | Per-round decision deadline, bounded `[5, 300]`. |
 | `heartbeat_signal_strength` | `0.0` | Approved-round emit strength, bounded `[0.0, 1.0]`; `0.0` = target-flat. |
@@ -622,6 +636,8 @@ from snapper.strategies.multi_leg import MultiLegSpreadMixin, resolve_legs
             "market.paper.kraken.SOL-USD.candles.1h",
         ],
         outputs=["BTC-USD", "ETH-USD", "SOL-USD"],
+        operator_public_id="01975a8b-3c7d-7000-8000-000000000001",
+        wallet_public_id="01975a8b-3c7d-7000-8000-000000000002",
         ...
     )
     legs = resolve_legs(config, expected_count=3)
@@ -684,6 +700,8 @@ from snapper.strategies.multi_leg import MultiLegSpreadMixin
         ],
         "outputs": ["BTC-USD", "ETH-USD", "SOL-USD"],
         "exchange": "paper",
+        "operator_public_id": "01975a8b-3c7d-7000-8000-000000000001",
+        "wallet_public_id": "01975a8b-3c7d-7000-8000-000000000002",
         "params": {"lookback_window": 50, "z_entry": 2.0, "z_exit": 0.5},
     },
 )
@@ -932,6 +950,8 @@ config = StrategyConfig(
     inputs=["market.kraken.BTC-USD.candles.1h"],
     outputs=["BTC-USD"],
     exchange="paper",
+    operator_public_id="01975a8b-3c7d-7000-8000-000000000001",
+    wallet_public_id="01975a8b-3c7d-7000-8000-000000000002",
     params={"period": 14, "upper": 70, "lower": 30},
 )
 
@@ -1103,16 +1123,17 @@ public delayed feed. Ticks carry ``TickData.is_delayed`` accordingly.
   implicitly; document the lag in the live runbook.
 - Output-coverage enforcement at startup: whenever ``operator_public_id``
   is populated on the process config, the launch path resolves the wallet
-  (an explicit ``wallet_public_id`` passes through; an empty one is
-  auto-resolved to the operator's single accessible wallet, failing the
-  launch if zero or several match) and then
+  (an explicit ``wallet_public_id`` is UUID7-validated and canonicalized;
+  an empty one is auto-resolved to the operator's single accessible wallet,
+  failing the launch if zero or several match) and then
   ``enforce_strategy_outputs_covered`` checks that every instrument in
   ``StrategyConfig.outputs`` falls within the operator's active scope
   grants — a config with only `operator_public_id` populated does not skip the
   check. Coverage applies to live outputs only (paper-exchange configs return
-  early), and the fully-unscoped paper path (neither field set) is still
-  permitted for backwards compatibility on the REST start route; live
-  launches without an operator are rejected.
+  early), but both paper and live execution-bound launches require a resolved
+  operator and wallet. Fully unscoped paper definitions may still exist as
+  non-executing configuration objects; REST create/start rejects them before
+  a zombie process can emit signals that trader intake must discard.
 
 ### Reference implementation
 

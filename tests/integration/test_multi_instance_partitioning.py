@@ -31,28 +31,36 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 import zmq
 import zmq.asyncio
 
+from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.config.app import AppSettings
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings
 from snapper.core.partitioning import ShardOwnership
 from snapper.data.repository import get_repository
 from snapper.messaging.schemas.data import SignalData
+from tests.integration.conftest import _E2E_WALLET_PUBLIC_ID
 from tests.integration.conftest import TwoCoordinatorStack
 from tests.integration.conftest import _per_coordinator_settings
 from tests.integration.conftest import _stop_background_process
 
 pytestmark = pytest.mark.integration
 
+_TEST_WALLET_PUBLIC_ID = _E2E_WALLET_PUBLIC_ID
+_TEST_WALLET_SHORT = "aaaaaaaaaaaa"
+_PAPER_STRATEGY = "phase4-integration"
+
 
 def _make_signal_topic(instrument: str) -> str:
-    """Build the ``signals.paper.{instrument}.live`` topic."""
-    return f"signals.paper.{instrument}.live"
+    """Build the wallet-scoped paper strategy's signal topic."""
+    return f"signals.paper.{instrument}.{_PAPER_STRATEGY}"
 
 
 def _make_signal(instrument: str, price: float = 100.0) -> SignalData:
@@ -70,7 +78,8 @@ def _make_signal(instrument: str, price: float = 100.0) -> SignalData:
         strength=0.5,
         reason="phase4-integration",
         price=price,
-        strategy_name="phase4-integration",
+        strategy_name=_PAPER_STRATEGY,
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
         fired_at=now,
     )
 
@@ -89,22 +98,28 @@ def _pick_instruments_per_instance() -> tuple[list[str], list[str]]:
 
     Uses only instruments present in the root conftest's
     ``_TEST_SYMBOL_MAPPINGS`` so paper-mode ``is_tradeable`` passes.
-    The shard_key for a paper signal is
-    ``paper.{instrument}.paper.{signal_type}`` because:
+    The shard_key for a paper signal is wallet-aware and strategy-tagged
+    because:
 
         - ``TradingEngineService.mode`` returns ``PAPER`` for paper
           exchange, so the base is ``paper.{instrument}.paper``.
         - ``_on_signal`` sets ``strategy_tag = parsed.signal_type`` for
           paper exchange, and ``compute_shard_key`` appends the tag.
 
-    Tests publish on ``signals.paper.{instrument}.live``, so
-    ``signal_type = "live"``. Hence the canonical shard_key is
-    ``paper.{instrument}.paper.live``.
+    Tests publish on ``signals.paper.{instrument}.phase4-integration`` and
+    carry a UUID7 wallet, so ownership is computed from the exact canonical
+    key built by the product helper.
     """
     for_0: list[str] = []
     for_1: list[str] = []
     for instrument in _TEST_INSTRUMENTS:
-        shard_key = f"paper.{instrument}.paper.live"
+        shard_key = compute_shard_key(
+            instrument=instrument,
+            exchange="paper",
+            mode="paper",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            strategy_tag=_PAPER_STRATEGY,
+        )
         bucket = ShardOwnership._hash(shard_key) % 2
         if bucket == 0:
             for_0.append(instrument)
@@ -145,6 +160,7 @@ def _make_live_signal(instrument: str, price: float = 100.0) -> SignalData:
         reason="phase4-integration-live",
         price=price,
         strategy_name="phase4-integration",
+        wallet_public_id=_TEST_WALLET_PUBLIC_ID,
         fired_at=now,
     )
 
@@ -152,9 +168,8 @@ def _make_live_signal(instrument: str, price: float = 100.0) -> SignalData:
 def _pick_live_instruments_per_instance() -> tuple[list[str], list[str]]:
     """Partition the live test instruments across the two coordinator instances.
 
-    Live (non-paper) signals with an empty wallet shard on the plain
-    ``kraken.{instrument}.live`` key (no strategy tag, no wallet
-    segment), so the split is computed over exactly that key shape.
+    Live signals carry the same UUID7 used by the payload, so the split is
+    computed over the exact wallet-aware product shard key.
 
     Returns:
         Two instrument lists: those owned by instance 0 and instance 1.
@@ -162,7 +177,13 @@ def _pick_live_instruments_per_instance() -> tuple[list[str], list[str]]:
     for_0: list[str] = []
     for_1: list[str] = []
     for instrument in _LIVE_TEST_INSTRUMENTS:
-        shard_key = f"kraken.{instrument}.live"
+        shard_key = compute_shard_key(
+            instrument=instrument,
+            exchange="kraken",
+            mode="live",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            strategy_tag=None,
+        )
         bucket = ShardOwnership._hash(shard_key) % 2
         if bucket == 0:
             for_0.append(instrument)
@@ -245,7 +266,7 @@ class TestTwoCoordinatorsSplitSignals:
                 two_coordinator_stack.xsub_endpoint,
                 _make_signal(inst),
             )
-        any_key = {f"{all_instruments[0]}@paper-live"}
+        any_key = {f"{all_instruments[0]}@paper-{_PAPER_STRATEGY}-w{_TEST_WALLET_SHORT}"}
         await _wait_for_engines(trader_0, any_key, timeout=3.0)
         engines_0 = set(trader_0.engines.keys())
         engines_1 = set(trader_1.engines.keys())
@@ -263,8 +284,8 @@ class TestTwoCoordinatorsSplitSignals:
         Then: each coordinator builds engines for exactly its owned
             shards (subset present, no foreign keys). This is the
             POSITIVE broker-path dispatch coverage complementing the
-            paper-refusal test above: live signals shard on the plain
-            ``kraken.{instrument}.live`` key and are NOT subject to the
+            paper-refusal test above: live signals shard on a wallet-aware
+            ``kraken.{instrument}.live.w…`` key and are NOT subject to the
             paper N>1 exclusion. No live executor runs in this stack —
             engine creation on the coordinator is the assertion target,
             not order execution.
@@ -279,8 +300,8 @@ class TestTwoCoordinatorsSplitSignals:
                 two_coordinator_stack.xsub_endpoint,
                 _make_live_signal(inst),
             )
-        expected_0 = {f"{inst}@kraken-live" for inst in instruments_0}
-        expected_1 = {f"{inst}@kraken-live" for inst in instruments_1}
+        expected_0 = {f"{inst}@kraken-live-w{_TEST_WALLET_SHORT}" for inst in instruments_0}
+        expected_1 = {f"{inst}@kraken-live-w{_TEST_WALLET_SHORT}" for inst in instruments_1}
         await _wait_for_engines(trader_0, expected_0, timeout=10.0)
         await _wait_for_engines(trader_1, expected_1, timeout=10.0)
         engines_0 = set(trader_0.engines.keys())
@@ -349,7 +370,7 @@ def test_coordinator_ownership_from_bootstrap_env(
 async def _force_checkpoint(
     stack: TwoCoordinatorStack,
     shard_key: str,
-    wallet_public_id: str = "",
+    wallet_public_id: str = _TEST_WALLET_PUBLIC_ID,
 ) -> None:
     """Force a checkpoint for ``shard_key`` via direct repository write.
 
@@ -363,6 +384,7 @@ async def _force_checkpoint(
     await repo.upsert_checkpoint(
         {
             "shard_key": shard_key,
+            "projection_calc_version": PROJECTION_CALC_VERSION,
             "position_qty": 0.0,
             "entry_price": None,
             "position_opened_at": None,
@@ -370,8 +392,8 @@ async def _force_checkpoint(
             "peak_equity": 1_000_000.0,
             "realized_pnl": 0.0,
             "turnover": 0.0,
-            "last_venue_event_id": 1,
-            "last_venue_event_at": now,
+            "last_venue_event_id": 0,
+            "last_venue_event_at": None,
             "open_command_ids": None,
             "seen_exec_ids": "[]",
             "checkpoint_at": now,
@@ -381,6 +403,18 @@ async def _force_checkpoint(
             "wallet_public_id": wallet_public_id,
         }
     )
+
+
+def _isolate_checkpoint_recovery(coordinator: TraderCoordinator) -> None:
+    """Keep restart scenarios on the SQLite-safe checkpoint recovery slice."""
+    coordinator_any = cast(Any, coordinator)
+    coordinator_any._recover_from_executions = AsyncMock()
+    coordinator_any._recover_venue_event_gaps = AsyncMock()
+    coordinator_any._recover_active_orders = AsyncMock()
+    coordinator_any._reconcile_position_cycles = AsyncMock()
+    coordinator_any._rebuild_position_projections = AsyncMock()
+    coordinator_any._recover_paired_execution_leg_fills = AsyncMock()
+    coordinator_any._recover_paired_execution_guard_state = AsyncMock()
 
 
 class TestCoordinatorRestartOnlyRecoversOwned:
@@ -406,7 +440,13 @@ class TestCoordinatorRestartOnlyRecoversOwned:
         _, instruments_1 = _pick_instruments_per_instance()
         assert instruments_1, "test requires at least one shard owned by instance 1"
         target_instrument = instruments_1[0]
-        target_shard = f"paper.{target_instrument}.paper.live"
+        target_shard = compute_shard_key(
+            instrument=target_instrument,
+            exchange="paper",
+            mode="paper",
+            wallet_public_id=_TEST_WALLET_PUBLIC_ID,
+            strategy_tag=_PAPER_STRATEGY,
+        )
 
         await _force_checkpoint(two_coordinator_stack, target_shard)
 
@@ -423,9 +463,10 @@ class TestCoordinatorRestartOnlyRecoversOwned:
                 _per_coordinator_settings(two_coordinator_stack.base_mock, 1),
             ),
         )
+        _isolate_checkpoint_recovery(trader_1_new)
         trader_1_new_task = asyncio.create_task(trader_1_new.start())
         try:
-            expected_key = f"{target_instrument}@paper-live"
+            expected_key = f"{target_instrument}@paper-{_PAPER_STRATEGY}-w{_TEST_WALLET_SHORT}"
             await _wait_for_engines(trader_1_new, {expected_key}, timeout=10.0)
             restored = set(trader_1_new.engines.keys())
             assert expected_key in restored, (
@@ -478,8 +519,12 @@ class TestCoordinatorRestartOnlyRecoversOwned:
                 two_coordinator_stack.xsub_endpoint,
                 _make_signal(inst),
             )
-        expected_0 = {f"{inst}@paper-live" for inst in instruments_0}
-        expected_1 = {f"{inst}@paper-live" for inst in instruments_1}
+        expected_0 = {
+            f"{inst}@paper-{_PAPER_STRATEGY}-w{_TEST_WALLET_SHORT}" for inst in instruments_0
+        }
+        expected_1 = {
+            f"{inst}@paper-{_PAPER_STRATEGY}-w{_TEST_WALLET_SHORT}" for inst in instruments_1
+        }
         await _wait_for_engines(trader_1, expected_1, timeout=10.0)
         trader_0_keys_before = set(trader_0.engines.keys())
 
@@ -494,6 +539,7 @@ class TestCoordinatorRestartOnlyRecoversOwned:
                 _per_coordinator_settings(two_coordinator_stack.base_mock, 1),
             ),
         )
+        _isolate_checkpoint_recovery(trader_1_new)
         trader_1_new_task = asyncio.create_task(trader_1_new.start())
         try:
             await asyncio.sleep(1.0)

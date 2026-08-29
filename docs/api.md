@@ -2176,9 +2176,10 @@ Lightweight process category counts for the overview dashboard. Requires
 ### POST /api/processes
 
 Create a new process configuration from a registered template. A non-strategy
-template requires `manage:processes`. A strategy template requires
-`configure:strategies`; creating it enabled also requires `start:strategies`.
-Returns 201 on success.
+template requires `manage:processes`. Every strategy template, including a
+disabled one, requires `configure:strategies` and a valid canonical
+operator/wallet/grant scope; creating it enabled additionally requires
+`start:strategies`. Returns 201 on success.
 
 **Request:**
 
@@ -2392,8 +2393,9 @@ X-CSRF-Token: <csrf_token>
 `action` is `enable`, `disable`, or `restart`. `restart_nonce` is a
 client-minted idempotency token (pattern `^[A-Za-z0-9_-]+$`, length 8-64),
 **required** for `restart` and ignored otherwise; re-sending the same nonce
-does not double-bounce the process. Enabling a strategy re-runs the
-operator/wallet/grant scope check (fail-closed) before the write.
+does not double-bounce the process. Enabling or restarting a strategy re-runs
+the complete operator/wallet/grant scope check (fail-closed) on a copy before
+the desired-state write, without replacing persisted parameters.
 
 **Response (200):**
 
@@ -2451,31 +2453,36 @@ X-CSRF-Token: <csrf_token>
     "sequence_id": 1,
     "timestamp": "2026-01-18T12:00:00Z",
     "payload": {
-        "operator_public_id": "019d6ca4-...",
-        "wallet_public_id": "019d7e9a-...",
+        "operator_public_id": "01975a8b-3c7d-7000-8000-000000000001",
+        "wallet_public_id": "01975a8b-3c7d-7000-8000-000000000002",
         "reference_identity_params": {
-            "ai_review_user_public_id": "label:reviewer"
+            "ai_review_user_public_id": "01975a8b-3c7d-7000-8000-000000000003"
         }
     }
 }
 ```
 
-All payload fields are optional; an omitted field is left unchanged, and an
-empty-string `operator_public_id` clears it. `operator_public_id` /
-`wallet_public_id` accept either a concrete public_id or a `label:<name>`
-reference. The scope is authorized at edit time against the caller's principal: a
+All payload fields are optional and an omitted field is left unchanged before
+the complete resulting scope is revalidated. `operator_public_id` and
+`wallet_public_id` accept either a concrete UUID7 or a `label:<name>` reference.
+An empty final operator is rejected; an empty wallet is resolved only when the
+operator has exactly one accessible wallet in the strategy's paper/live mode.
+The scope is authorized at edit time against the caller's principal: a
 `label:` reference is resolved scope-qualified to the caller's own operator
 memberships (and, for a wallet, the resolved operator's accessible wallets of the
 strategy's paper/live mode), so it can never resolve outside the caller's
 authority. A label that resolves to exactly one in-scope entity is accepted; a
 blank, unresolved, or ambiguous label is rejected with 400, and a concrete
-operator the caller has no membership on is rejected with 403. Values are
-persisted **verbatim** — a `label:` reference is stored as-is and resolved to a
-concrete UUID only at the next (re)start (the authorization check runs on a
-throwaway resolved copy). `reference_identity_params` values may likewise be
+operator the caller has no membership on is rejected with 403. The final
+top-level operator and wallet are UUID7-validated, canonicalized, checked for
+current operator access and paper/live mode, and persisted as concrete IDs.
+`reference_identity_params` values may likewise be concrete UUID7s or legacy
 `label:<name>` references (e.g. `label:<username>` for the AI reviewer); their
 keys must be reference-identity params the strategy **declares** (whitelisted
-against the registry; an undeclared key returns 400).
+against the registry; an undeclared key returns 400), and every declared value
+is resolved or validated in the final operator scope before persistence. User
+references require an active user and active membership. The complete scope is
+revalidated at every later start, reconcile start, and watchdog respawn.
 
 **Response (200):**
 
@@ -2497,9 +2504,11 @@ against the registry; an undeclared key returns 400).
         "status": "success",
         "name": "strategy_rsi_btc_1h",
         "parameters": {
-            "operator_public_id": "019d6ca4-...",
-            "wallet_public_id": "019d7e9a-...",
-            "params": { "ai_review_user_public_id": "label:reviewer" }
+            "operator_public_id": "01975a8b-3c7d-7000-8000-000000000001",
+            "wallet_public_id": "01975a8b-3c7d-7000-8000-000000000002",
+            "params": {
+                "ai_review_user_public_id": "01975a8b-3c7d-7000-8000-000000000003"
+            }
         },
         "restart_required": true
     }

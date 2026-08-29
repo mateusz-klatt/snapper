@@ -200,6 +200,10 @@ class ProcessConfigModel:
             nonce it last applied, so an operator restart survives retries
             and coordinator restarts idempotently. None for a config that
             has never been restarted through the control plane.
+        revision_id: Physical ID of the active temporal Setting row from
+            which this model was built. Desired-state writers compare it
+            under lock so authorization against one scope cannot mutate a
+            concurrently superseded scope. ``None`` for synthesized configs.
     """
 
     name: str
@@ -215,6 +219,15 @@ class ProcessConfigModel:
     tags: tuple[str, ...] = ()
     parameters_schema: JsonObject | None = None
     template: str | None = None
+    restart_nonce: str | None = None
+    revision_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessDesiredStateUpdate:
+    """Desired-state fields changed by one revision-guarded config write."""
+
+    enabled: bool | None = None
     restart_nonce: str | None = None
 
 

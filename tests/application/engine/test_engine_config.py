@@ -26,6 +26,7 @@ from snapper.application.engine.service import _OrderDispatch
 from snapper.application.engine.service import _StrategyOrderProvenance
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import FillApplicationResult
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
@@ -41,6 +42,9 @@ from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SignalData
+
+_DURABLE_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_DURABLE_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
 
 
 class FakeSocket:
@@ -746,7 +750,9 @@ class TestTraderSignalHandling:
         trader._setup_trading_components()
         mock_engine = MagicMock()
         mock_engine.execute_desired_units = AsyncMock()
-        trader.engines["BTC-USD@paper-test_strategy"] = mock_engine
+        mock_engine.wallet_public_id = _DURABLE_WALLET_PUBLIC_ID
+        mock_engine.operator_public_id = _DURABLE_OPERATOR_PUBLIC_ID
+        trader.engines["BTC-USD@paper-test_strategy-waaaaaaaaaaaa"] = mock_engine
         signal = SignalData(
             session_id="",
             sequence_id=0,
@@ -759,7 +765,9 @@ class TestTraderSignalHandling:
             price=50000.0,
             reason="Test buy signal",
             strategy_name="test_strategy",
-            exchange="kraken",
+            exchange="paper",
+            wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
+            operator_public_id=_DURABLE_OPERATOR_PUBLIC_ID,
         )
         trader._current_topic = "signals.paper.BTC-USD.test_strategy"
         await trader._on_signal(signal)
@@ -813,7 +821,9 @@ class TestTraderSignalHandling:
         trader._setup_trading_components()
         mock_engine = MagicMock()
         mock_engine.execute_desired_units = AsyncMock()
-        trader.engines["BTC-USD@paper-test_strategy"] = mock_engine
+        mock_engine.wallet_public_id = _DURABLE_WALLET_PUBLIC_ID
+        mock_engine.operator_public_id = _DURABLE_OPERATOR_PUBLIC_ID
+        trader.engines["BTC-USD@paper-test_strategy-waaaaaaaaaaaa"] = mock_engine
         signal = SignalData(
             session_id="",
             sequence_id=0,
@@ -826,7 +836,9 @@ class TestTraderSignalHandling:
             price=52000.0,
             reason="Test sell signal",
             strategy_name="test_strategy",
-            exchange="kraken",
+            exchange="paper",
+            wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
+            operator_public_id=_DURABLE_OPERATOR_PUBLIC_ID,
         )
         trader._current_topic = "signals.paper.BTC-USD.test_strategy"
         await trader._on_signal(signal)
@@ -935,6 +947,8 @@ class TestTraderSignalHandling:
         wallet_engine.execute_desired_units = AsyncMock()
         wallet_engine.pending_client_order_id = None
         wallet_engine._shard_key = "kraken.BTC-USD.live.waaaaaaaaaaaa"
+        wallet_engine.wallet_public_id = _DURABLE_WALLET_PUBLIC_ID
+        wallet_engine.operator_public_id = _DURABLE_OPERATOR_PUBLIC_ID
         trader.engines["BTC-USD@kraken-live-waaaaaaaaaaaa"] = wallet_engine
         wallet_signal = SignalData(
             session_id="",
@@ -949,6 +963,7 @@ class TestTraderSignalHandling:
             exchange="kraken",
             reason="wallet-routing",
             wallet_public_id="01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
+            operator_public_id=_DURABLE_OPERATOR_PUBLIC_ID,
         )
         trader._current_topic = "signals.kraken.BTC-USD.live"
         await trader._on_signal(wallet_signal)
@@ -1378,6 +1393,7 @@ async def test_send_order_writes_trade_command_to_db() -> None:
         cfg=EngineConfigModel(initial_cash=1_000.0, fee_bps=10.0),
         exchange="paper",
         repository=repo_mock,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
         outbox=outbox_mock,
     )
     dispatch = await engine._send_order(side="buy", size=1.0, price=10.0, reason="unit-test")
@@ -1390,6 +1406,7 @@ async def test_send_order_writes_trade_command_to_db() -> None:
     assert call_row["command_type"] == "submit"
     assert call_row["side"] == "buy"
     assert call_row["status"] == "created"
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
     outbox_mock.notify.assert_called_once()
     assert not socket.sent
 
@@ -1414,6 +1431,7 @@ async def test_send_order_grouped_stamps_group_correlation_id() -> None:
         cfg=EngineConfigModel(initial_cash=1_000.0, fee_bps=10.0),
         exchange="paper",
         repository=repo_mock,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
         outbox=MagicMock(),
     )
     dispatch = await engine._send_order(
@@ -1442,6 +1460,7 @@ async def test_send_order_writes_trade_command_without_outbox() -> None:
         cfg=EngineConfigModel(initial_cash=1_000.0, fee_bps=10.0),
         exchange="paper",
         repository=repo_mock,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
     )
     await engine._send_order(side="sell", size=0.5, price=20.0, reason="test")
     repo_mock.insert_trade_command.assert_called_once()
@@ -1536,6 +1555,7 @@ def _engine_with_caps_capture() -> tuple[TradingEngineService, list[Any]]:
         cfg=EngineConfigModel(initial_cash=1_000.0, fee_bps=10.0),
         exchange="paper",
         repository=repo_mock,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
         caps_enforcer=cast(Any, _CapsCapture()),
     )
     return engine, captured
@@ -1765,6 +1785,7 @@ async def test_send_order_live_strips_reference_price() -> None:
         cfg=EngineConfigModel(initial_cash=1_000.0, fee_bps=10.0),
         exchange="kraken",
         repository=repo_mock,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
     )
     await engine._send_order(side="buy", size=1.0, price=55.0, reason="test")
     insert_row = repo_mock.insert_trade_command.call_args.args[0]
@@ -1810,12 +1831,64 @@ async def test_sync_fill_to_trade_service() -> None:
         trade_id="t-1",
         executed_at=datetime.now(UTC),
     )
-    assert engine.apply_fill(fill) is True
+    assert engine.apply_fill(fill) == FillApplicationResult.APPLIED
     await coord._sync_fill_to_trade_service(fill, engine)
     pos = coord.trade_service.get_position(engine._shard_key)
     assert engine.position_qty == pytest.approx(20.0)
     assert engine.portfolio.position_qty("EUR-PLN") == pytest.approx(20.0)
     assert pos.position_qty == pytest.approx(engine.position_qty)
+
+
+@pytest.mark.asyncio
+async def test_sync_fill_to_trade_service_halts_on_projection_divergence() -> None:
+    """The live engine cannot checkpoint a fill rejected by its shadow projection.
+
+    Given: An engine-accepted fill that TradeService classifies as unsafe,
+    When: the coordinator attempts to shadow-write it,
+    Then: the shard is halted and no downstream projection or checkpoint runs.
+    """
+    coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.trade_service = TradeService()
+    coord.repository = MagicMock()
+    coord._tracker = MagicMock(session_id="s-test")
+    coord.trade_service.apply_venue_event = MagicMock(return_value=FillApplicationResult.UNSAFE)
+    coord.trade_service.halt_shard = MagicMock()
+    coord._project_paired_execution_leg_fill = AsyncMock()
+    coord._sync_position_cycle_on_fill = AsyncMock()
+    coord._persist_checkpoint = AsyncMock()
+    engine, _ = _make_engine(instrument="BTC-USD", exchange="kraken")
+    fill = ExecutionData(
+        type="execution",
+        public_id="fill-divergence",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=1,
+        exchange="kraken",
+        instrument="BTC-USD",
+        side="buy",
+        size=1.0,
+        price=100.0,
+        last_size=1.0,
+        last_price=100.0,
+        fee=0.0,
+        fee_asset="USD",
+        status="filled",
+        client_order_id="cid-divergence",
+        exchange_order_id="ex-divergence",
+        trade_id="trade-divergence",
+        executed_at=datetime.now(UTC),
+    )
+
+    await coord._sync_fill_to_trade_service(fill, engine)
+
+    coord.trade_service.halt_shard.assert_called_once_with(
+        engine._shard_key,
+        "fill-transition-unsafe",
+    )
+    assert coord._recovery_certification_failed is True
+    coord._project_paired_execution_leg_fill.assert_not_awaited()
+    coord._sync_position_cycle_on_fill.assert_not_awaited()
+    coord._persist_checkpoint.assert_not_awaited()
 
 
 def test_engine_futures_base_fee_keeps_contract_quantity() -> None:
@@ -1847,7 +1920,7 @@ def test_engine_futures_base_fee_keeps_contract_quantity() -> None:
         trade_id="trade-futures-base-fee",
         executed_at=datetime.now(UTC),
     )
-    assert engine.apply_fill(fill) is True
+    assert engine.apply_fill(fill) == FillApplicationResult.APPLIED
     assert engine.position_qty == pytest.approx(5.0)
     assert engine.portfolio.position_qty("ETH-USD-PERP") == pytest.approx(5.0)
 
@@ -2454,6 +2527,15 @@ async def test_run_trading_loop_includes_guard_scanner_task() -> None:
     await coord.repository.engine.dispose()
 
 
+def _checkpoint_engine(shard_key: str, *, operator_public_id: str = "") -> MagicMock:
+    """Build a matching engine that supplies durable checkpoint identity."""
+    engine = MagicMock()
+    engine._shard_key = shard_key
+    engine.wallet_public_id = _DURABLE_WALLET_PUBLIC_ID
+    engine.operator_public_id = operator_public_id
+    return engine
+
+
 @pytest.mark.asyncio
 async def test_persist_checkpoint_writes_to_db() -> None:
     """Persist checkpoint writes shard state to SQLAlchemyRepository.
@@ -2471,7 +2553,10 @@ async def test_persist_checkpoint_writes_to_db() -> None:
     coord._tracker.next_sequence = MagicMock(return_value=1)
     unrelated_engine = MagicMock()
     unrelated_engine._shard_key = "kraken.ETH-USD.live"
-    coord.engines = {"ETH-USD@kraken-live": unrelated_engine}
+    coord.engines = {
+        "ETH-USD@kraken-live": unrelated_engine,
+        "BTC-USD@kraken-live": _checkpoint_engine("kraken.BTC-USD.live"),
+    }
     coord._wallet_short_to_id = {}
     coord._consumed_venue_event_watermarks = {}
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
@@ -2514,6 +2599,7 @@ async def test_persist_checkpoint_writes_to_db() -> None:
     call_row = mock_repo.upsert_checkpoint.call_args.args[0]
     assert call_row["shard_key"] == "kraken.BTC-USD.live"
     assert call_row["projection_calc_version"] == PROJECTION_CALC_VERSION
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
     assert call_row["position_qty"] == 0.5
     assert call_row["position_opened_at"] == venue_ts
 
@@ -2533,7 +2619,7 @@ async def test_persist_checkpoint_writes_none_when_position_flat() -> None:
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
     coord._tracker.next_sequence = MagicMock(return_value=1)
-    coord.engines = {}
+    coord.engines = {"BTC-USD@kraken-live": _checkpoint_engine("kraken.BTC-USD.live")}
     coord._wallet_short_to_id = {}
     coord._consumed_venue_event_watermarks = {}
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
@@ -2545,6 +2631,7 @@ async def test_persist_checkpoint_writes_none_when_position_flat() -> None:
     call_row = mock_repo.upsert_checkpoint.call_args.args[0]
     assert call_row["position_opened_at"] is None
     assert call_row["last_venue_event_id"] == 0
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -2565,9 +2652,10 @@ async def test_persist_checkpoint_carries_operator_from_matching_engine() -> Non
     coord._tracker.session_id = "s-test"
     coord._tracker.next_sequence = MagicMock(return_value=1)
     coord._wallet_short_to_id = {}
-    mock_engine = MagicMock()
-    mock_engine._shard_key = "kraken.BTC-USD.live"
-    mock_engine.operator_public_id = "01975a8b-3c7d-7000-8000-000000000aa1"
+    mock_engine = _checkpoint_engine(
+        "kraken.BTC-USD.live",
+        operator_public_id="01975a8b-3c7d-7000-8000-000000000aa1",
+    )
     coord.engines = {"BTC-USD@kraken-live": mock_engine}
     coord._consumed_venue_event_watermarks = {}
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
@@ -2578,6 +2666,7 @@ async def test_persist_checkpoint_carries_operator_from_matching_engine() -> Non
     mock_repo.upsert_checkpoint.assert_called_once()
     call_row = mock_repo.upsert_checkpoint.call_args.args[0]
     assert call_row["operator_public_id"] == "01975a8b-3c7d-7000-8000-000000000aa1"
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -2607,13 +2696,15 @@ async def test_persist_checkpoint_handles_db_error() -> None:
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
     coord._tracker.next_sequence = MagicMock(return_value=1)
-    coord.engines = {}
+    coord.engines = {"checkpoint-test": _checkpoint_engine("any.shard")}
     coord._wallet_short_to_id = {}
     coord._consumed_venue_event_watermarks = {}
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.upsert_checkpoint = AsyncMock(side_effect=RuntimeError("DB down"))
     coord.repository = mock_repo
     await coord._persist_checkpoint("any.shard")
+    call_row = mock_repo.upsert_checkpoint.call_args.args[0]
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 def _consumed_fill_for_watermark() -> ExecutionData:
@@ -2657,7 +2748,7 @@ async def test_persist_checkpoint_watermark_from_consumed_fill() -> None:
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
     coord._tracker.next_sequence = MagicMock(return_value=1)
-    coord.engines = {}
+    coord.engines = {"BTC-USD@kraken-live": _checkpoint_engine(shard)}
     coord._wallet_short_to_id = {}
     coord._consumed_venue_event_watermarks = {}
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
@@ -2675,6 +2766,7 @@ async def test_persist_checkpoint_watermark_from_consumed_fill() -> None:
     )
     call_row = mock_repo.upsert_checkpoint.call_args.args[0]
     assert call_row["last_venue_event_id"] == 5
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
     assert coord._consumed_venue_event_watermarks[shard] == 5
     await coord._persist_checkpoint(shard, consumed_fill=fill)
     assert coord._consumed_venue_event_watermarks[shard] == 5
@@ -2696,7 +2788,7 @@ async def test_persist_checkpoint_unresolved_consumed_fill_keeps_watermark() -> 
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
     coord._tracker.next_sequence = MagicMock(return_value=1)
-    coord.engines = {}
+    coord.engines = {"BTC-USD@kraken-live": _checkpoint_engine(shard)}
     coord._wallet_short_to_id = {}
     coord._consumed_venue_event_watermarks = {shard: 3}
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
@@ -2708,6 +2800,7 @@ async def test_persist_checkpoint_unresolved_consumed_fill_keeps_watermark() -> 
     assert coord._consumed_venue_event_watermarks[shard] == 3
     call_row = mock_repo.upsert_checkpoint.call_args.args[0]
     assert call_row["last_venue_event_id"] == 3
+    assert call_row["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio

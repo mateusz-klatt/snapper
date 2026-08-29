@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from types import SimpleNamespace
@@ -51,6 +52,9 @@ from snapper.application.process_manager.strategy_scope import StrategyProcessCl
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import classify_strategy_process
 from snapper.application.process_manager.strategy_scope import (
+    enforce_strategy_process_scope_complete,
+)
+from snapper.application.process_manager.strategy_scope import (
     reference_identity_params_for_registry_name,
 )
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
@@ -74,6 +78,25 @@ from snapper.data.repository_types import OperatorRow
 from snapper.data.repository_types import UserOperatorMembershipRow
 from snapper.data.repository_types import WalletCredentialRow
 from snapper.data.repository_types import WalletRow
+
+_TEST_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000001"
+_TEST_LIVE_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000002"
+_TEST_PAPER_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000003"
+_TEST_WALLET_A_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000004"
+_TEST_WALLET_B_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000005"
+_TEST_PINNED_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000006"
+_TEST_EXPLICIT_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000007"
+_TEST_LABEL_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000008"
+_TEST_DECOY_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000009"
+_TEST_LABEL_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-00000000000a"
+_TEST_OTHER_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-00000000000b"
+_TEST_OPERATOR_A_PUBLIC_ID = "01975a8b-3c7d-7000-8000-00000000000c"
+_TEST_OPERATOR_B_PUBLIC_ID = "01975a8b-3c7d-7000-8000-00000000000d"
+_TEST_ANY_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-00000000000e"
+_TEST_DELEGATE_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-00000000000f"
+_TEST_MAKER_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000010"
+_TEST_USER_PUBLIC_ID = "01975a8b-3c7d-7000-8000-000000000011"
+_TEST_SHORT_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-0123456789ab"
 
 
 class TestProcessConfig:
@@ -705,7 +728,9 @@ class TestStartAllProcesses:
     ) -> None:
         """Autostart resolves an empty strategy wallet in operator scope."""
         config = _strategy_autostart_config()
-        repository = _WalletLookupRepository(operator_wallets=[_wallet_row("wallet-live")])
+        repository = _WalletLookupRepository(
+            operator_wallets=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
+        )
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
         monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
@@ -720,22 +745,22 @@ class TestStartAllProcesses:
         assert await_args is not None
         started_config = await_args.args[0]
         assert isinstance(started_config, ProcessConfigModel)
-        assert started_config.parameters["wallet_public_id"] == "wallet-live"
+        assert started_config.parameters["wallet_public_id"] == _TEST_LIVE_WALLET_PUBLIC_ID
         assert config.parameters["wallet_public_id"] == ""
-        assert repository.operator_public_ids == ["op-1"]
+        assert repository.operator_public_ids == [_TEST_OPERATOR_PUBLIC_ID]
         assert repository.operator_lookup_count == 1
         assert repository.active_lookup_count == 0
 
     @pytest.mark.asyncio
-    async def test_start_all_processes_resolves_strategy_wallet_from_admin_catalog(
+    async def test_start_all_processes_rejects_operatorless_paper_strategy(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Autostart resolves a paper strategy wallet from admin scope."""
+        """Autostart never substitutes the global wallet catalogue for an operator."""
         config = _strategy_autostart_config(operator_public_id="", exchange="paper")
         repository = _WalletLookupRepository(
             active_wallets=[
-                _wallet_row("wallet-paper", is_paper=True),
-                _wallet_row("wallet-live"),
+                _wallet_row(_TEST_PAPER_WALLET_PUBLIC_ID, is_paper=True),
+                _wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID),
             ]
         )
         factory = ProcessLauncherService(_create_settings())
@@ -747,13 +772,8 @@ class TestStartAllProcesses:
 
         await factory.start_all_processes()
 
-        start_mock.assert_awaited_once()
-        await_args = start_mock.await_args
-        assert await_args is not None
-        started_config = await_args.args[0]
-        assert isinstance(started_config, ProcessConfigModel)
-        assert started_config.parameters["wallet_public_id"] == "wallet-paper"
-        assert repository.active_lookup_count == 1
+        start_mock.assert_not_awaited()
+        assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
 
     @pytest.mark.asyncio
@@ -762,7 +782,9 @@ class TestStartAllProcesses:
     ) -> None:
         """Autostart skips a live strategy with no accountable operator."""
         config = _strategy_autostart_config(operator_public_id="")
-        repository = _WalletLookupRepository(active_wallets=[_wallet_row("wallet-live")])
+        repository = _WalletLookupRepository(
+            active_wallets=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
+        )
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
         warning_mock = mock.MagicMock()
@@ -778,8 +800,9 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope validation failed: {}",
             "strategy",
+            "operator_public_id required for execution-bound strategy wallet resolution",
         )
 
     @pytest.mark.asyncio
@@ -789,7 +812,10 @@ class TestStartAllProcesses:
         """Autostart skips one strategy and warns when wallet lookup is ambiguous."""
         config = _strategy_autostart_config()
         repository = _WalletLookupRepository(
-            operator_wallets=[_wallet_row("wallet-a"), _wallet_row("wallet-b")]
+            operator_wallets=[
+                _wallet_row(_TEST_WALLET_A_PUBLIC_ID),
+                _wallet_row(_TEST_WALLET_B_PUBLIC_ID),
+            ]
         )
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
@@ -804,8 +830,9 @@ class TestStartAllProcesses:
 
         start_mock.assert_not_awaited()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope validation failed: {}",
             "strategy",
+            "Multiple wallets matched; specify wallet_public_id",
         )
 
     @pytest.mark.asyncio
@@ -813,7 +840,9 @@ class TestStartAllProcesses:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Autostart skips an explicit live wallet without an operator."""
-        config = _strategy_autostart_config(operator_public_id="", wallet_public_id="wallet-pinned")
+        config = _strategy_autostart_config(
+            operator_public_id="", wallet_public_id=_TEST_PINNED_WALLET_PUBLIC_ID
+        )
         repository = _WalletLookupRepository()
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
@@ -830,8 +859,9 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope validation failed: {}",
             "strategy",
+            "wallet_public_id supplied without operator_public_id",
         )
 
     @pytest.mark.asyncio
@@ -839,8 +869,11 @@ class TestStartAllProcesses:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Autostart skips an explicit strategy wallet without an active grant."""
-        config = _strategy_autostart_config(wallet_public_id="wallet-pinned")
+        config = _strategy_autostart_config(wallet_public_id=_TEST_PINNED_WALLET_PUBLIC_ID)
         repository = MagicMock(spec=SQLAlchemyRepository)
+        repository.list_accessible_wallets_for_operators = AsyncMock(
+            return_value=[_wallet_row(_TEST_PINNED_WALLET_PUBLIC_ID)]
+        )
         repository.list_active_scope_grants_for_wallet = AsyncMock(return_value=[])
         factory = ProcessLauncherService(_create_settings())
         start_mock = mock.AsyncMock()
@@ -856,8 +889,10 @@ class TestStartAllProcesses:
         start_mock.assert_not_awaited()
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope validation failed: {}",
             "strategy",
+            f"Operator '{_TEST_OPERATOR_PUBLIC_ID}' has no active scope grant on "
+            f"wallet '{_TEST_PINNED_WALLET_PUBLIC_ID}'",
         )
 
     @pytest.mark.asyncio
@@ -868,10 +903,10 @@ class TestStartAllProcesses:
         config = _strategy_autostart_config()
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(
-            return_value=[{"operator_public_id": "op-1"}]
+            return_value=[{"operator_public_id": _TEST_OPERATOR_PUBLIC_ID}]
         )
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
             return_value={"instrument-other"}
@@ -894,8 +929,10 @@ class TestStartAllProcesses:
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         repository.list_grant_covered_instrument_public_ids.assert_awaited_once()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope validation failed: {}",
             "strategy",
+            f"Operator '{_TEST_OPERATOR_PUBLIC_ID}' has no active grant covering instruments "
+            f"['orders.BTC-USD'] on wallet '{_TEST_LIVE_WALLET_PUBLIC_ID}'",
         )
 
     @pytest.mark.asyncio
@@ -906,10 +943,10 @@ class TestStartAllProcesses:
         config = _strategy_autostart_config()
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(
-            return_value=[{"operator_public_id": "op-1"}]
+            return_value=[{"operator_public_id": _TEST_OPERATOR_PUBLIC_ID}]
         )
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
             return_value={"instrument-btc"}
@@ -931,7 +968,7 @@ class TestStartAllProcesses:
         assert await_args is not None
         started_config = await_args.args[0]
         assert isinstance(started_config, ProcessConfigModel)
-        assert started_config.parameters["wallet_public_id"] == "wallet-live"
+        assert started_config.parameters["wallet_public_id"] == _TEST_LIVE_WALLET_PUBLIC_ID
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         repository.list_grant_covered_instrument_public_ids.assert_awaited_once()
 
@@ -952,10 +989,10 @@ class TestStartAllProcesses:
         config = _strategy_autostart_config()
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(
-            return_value=[{"operator_public_id": "op-1"}]
+            return_value=[{"operator_public_id": _TEST_OPERATOR_PUBLIC_ID}]
         )
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
             return_value={"instrument-btc"}
@@ -1000,7 +1037,7 @@ class TestStartAllProcesses:
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(return_value=[])
         repository.list_active_scope_grants_for_wallet = AsyncMock(
-            return_value=[{"operator_public_id": "op-1"}]
+            return_value=[{"operator_public_id": _TEST_OPERATOR_PUBLIC_ID}]
         )
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
             return_value={"instrument-btc"}
@@ -1038,7 +1075,7 @@ class TestStartAllProcesses:
         config = _strategy_autostart_config()
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(return_value=[])
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
@@ -1088,7 +1125,7 @@ class TestStartAllProcesses:
         )
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(return_value=[])
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
@@ -1136,7 +1173,7 @@ class TestStartAllProcesses:
         config = _strategy_autostart_config()
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(return_value=[])
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
@@ -1172,7 +1209,9 @@ class TestStartAllProcesses:
     ) -> None:
         """Autostart treats registry strategy classification as authoritative."""
         config = _strategy_autostart_config(role=ProcessRoleEnum.CORE)
-        repository = _WalletLookupRepository(operator_wallets=[_wallet_row("wallet-live")])
+        repository = _WalletLookupRepository(
+            operator_wallets=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
+        )
         registry = {
             "strategy": ProcessRegistryEntry(
                 class_ref=MagicMock(),
@@ -1207,7 +1246,7 @@ class TestStartAllProcesses:
         assert await_args is not None
         started_config = await_args.args[0]
         assert isinstance(started_config, ProcessConfigModel)
-        assert started_config.parameters["wallet_public_id"] == "wallet-live"
+        assert started_config.parameters["wallet_public_id"] == _TEST_LIVE_WALLET_PUBLIC_ID
 
     @pytest.mark.asyncio
     async def test_start_all_processes_leaves_non_strategy_unchanged(
@@ -1254,8 +1293,9 @@ class TestStartAllProcesses:
 
         start_mock.assert_not_awaited()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "strategy {} not started: scope validation failed: {}",
             "strategy",
+            "unable to classify persisted strategy process",
         )
 
 
@@ -1932,7 +1972,7 @@ class _WalletLookupRepository:
 
 def _strategy_autostart_config(
     *,
-    operator_public_id: str = "op-1",
+    operator_public_id: str = _TEST_OPERATOR_PUBLIC_ID,
     wallet_public_id: str = "",
     exchange: str | None = "kraken",
     role: ProcessRoleEnum = ProcessRoleEnum.STRATEGY,
@@ -1988,7 +2028,7 @@ async def test_resolve_classified_strategy_scope_skips_non_strategy() -> None:
     When: The shared wallet-scope resolver runs,
     Then: It returns an empty scope without touching wallet lookups.
     """
-    repository = _WalletLookupRepository(active_wallets=[_wallet_row("wallet-live")])
+    repository = _WalletLookupRepository(active_wallets=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)])
     classification = StrategyProcessClassification(
         treat_as_strategy=False,
         parameters=None,
@@ -2018,7 +2058,7 @@ async def test_resolve_classified_strategy_scope_rejects_live_admin_lookup_witho
     When: The shared resolver is called with admin lookup allowed,
     Then: It fails closed before querying the wallet catalogue.
     """
-    repository = _WalletLookupRepository(active_wallets=[_wallet_row("wallet-live")])
+    repository = _WalletLookupRepository(active_wallets=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)])
     classification = StrategyProcessClassification(
         treat_as_strategy=True,
         parameters=dict(_strategy_autostart_config(operator_public_id="").parameters),
@@ -2035,7 +2075,8 @@ async def test_resolve_classified_strategy_scope_rejects_live_admin_lookup_witho
             require_operator_for_explicit_wallet=False,
         )
     assert (
-        exc_info.value.detail == "operator_public_id required for live strategy wallet resolution"
+        exc_info.value.detail
+        == "operator_public_id required for execution-bound strategy wallet resolution"
     )
     assert repository.active_lookup_count == 0
 
@@ -2056,7 +2097,7 @@ async def test_resolve_classified_strategy_scope_rejects_live_explicit_wallet_wi
         parameters=dict(
             _strategy_autostart_config(
                 operator_public_id="",
-                wallet_public_id="wallet-pinned",
+                wallet_public_id=_TEST_PINNED_WALLET_PUBLIC_ID,
             ).parameters
         ),
         row_role=ProcessRoleEnum.STRATEGY,
@@ -2086,7 +2127,7 @@ async def test_resolve_classified_strategy_scope_rejects_paper_without_operator_
     Then: It rejects the launch before querying wallets.
     """
     repository = _WalletLookupRepository(
-        active_wallets=[_wallet_row("wallet-paper", is_paper=True)]
+        active_wallets=[_wallet_row(_TEST_PAPER_WALLET_PUBLIC_ID, is_paper=True)]
     )
     classification = StrategyProcessClassification(
         treat_as_strategy=True,
@@ -2109,7 +2150,8 @@ async def test_resolve_classified_strategy_scope_rejects_paper_without_operator_
             require_operator_for_explicit_wallet=False,
         )
     assert (
-        exc_info.value.detail == "operator_public_id required for live strategy wallet resolution"
+        exc_info.value.detail
+        == "operator_public_id required for execution-bound strategy wallet resolution"
     )
     assert repository.active_lookup_count == 0
 
@@ -2118,19 +2160,21 @@ async def test_resolve_classified_strategy_scope_rejects_paper_without_operator_
 async def test_resolve_classified_strategy_scope_allows_paper_explicit_wallet_without_operator() -> (
     None
 ):
-    """Paper explicit wallet launches can bypass operator binding when allowed.
+    """Paper explicit wallets use the active admin catalogue when allowed.
 
     Given: Paper strategy parameters with a wallet and no operator,
     When: Explicit wallets without operators are allowed,
-    Then: The resolver returns the pinned wallet without catalog lookup.
+    Then: The resolver returns the pinned active paper wallet after a catalogue check.
     """
-    repository = _WalletLookupRepository()
+    repository = _WalletLookupRepository(
+        active_wallets=[_wallet_row(_TEST_PAPER_WALLET_PUBLIC_ID, is_paper=True)]
+    )
     classification = StrategyProcessClassification(
         treat_as_strategy=True,
         parameters=dict(
             _strategy_autostart_config(
                 operator_public_id="",
-                wallet_public_id="wallet-paper",
+                wallet_public_id=_TEST_PAPER_WALLET_PUBLIC_ID,
                 exchange="paper",
             ).parameters
         ),
@@ -2147,15 +2191,15 @@ async def test_resolve_classified_strategy_scope_allows_paper_explicit_wallet_wi
     )
     assert scope.treat_as_strategy is True
     assert scope.operator_public_id == ""
-    assert scope.wallet_public_id == "wallet-paper"
-    assert repository.active_lookup_count == 0
+    assert scope.wallet_public_id == _TEST_PAPER_WALLET_PUBLIC_ID
+    assert repository.active_lookup_count == 1
     assert repository.operator_lookup_count == 0
 
 
 def _label_classification(
     *,
     operator_public_id: str,
-    wallet_public_id: str = "wallet-explicit",
+    wallet_public_id: str = _TEST_EXPLICIT_WALLET_PUBLIC_ID,
     exchange: str = "paper",
 ) -> StrategyProcessClassification:
     """Build a strategy classification for label-resolution tests."""
@@ -2185,12 +2229,12 @@ async def test_resolve_classified_strategy_scope_resolves_operator_and_wallet_la
     """
     repository = _WalletLookupRepository(
         operator_wallets=[
-            _wallet_row("wallet-uuid", is_paper=True, label="paper"),
-            _wallet_row("wallet-decoy", is_paper=True, label="other"),
+            _wallet_row(_TEST_LABEL_WALLET_PUBLIC_ID, is_paper=True, label="paper"),
+            _wallet_row(_TEST_DECOY_WALLET_PUBLIC_ID, is_paper=True, label="other"),
         ],
         active_operators=[
-            _operator_row("op-uuid", label="desk"),
-            _operator_row("op-other", label="other"),
+            _operator_row(_TEST_LABEL_OPERATOR_PUBLIC_ID, label="desk"),
+            _operator_row(_TEST_OTHER_OPERATOR_PUBLIC_ID, label="other"),
         ],
     )
     scope = await resolve_classified_strategy_scope(
@@ -2199,38 +2243,41 @@ async def test_resolve_classified_strategy_scope_resolves_operator_and_wallet_la
             operator_public_id="label:desk",
             wallet_public_id="label:paper",
         ),
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
     )
-    assert scope.operator_public_id == "op-uuid"
-    assert scope.wallet_public_id == "wallet-uuid"
-    assert repository.operator_public_ids == ["op-uuid"]
+    assert scope.operator_public_id == _TEST_LABEL_OPERATOR_PUBLIC_ID
+    assert scope.wallet_public_id == _TEST_LABEL_WALLET_PUBLIC_ID
+    assert repository.operator_public_ids == [_TEST_LABEL_OPERATOR_PUBLIC_ID]
 
 
 @pytest.mark.asyncio
 async def test_resolve_classified_strategy_scope_operator_label_with_explicit_wallet() -> None:
-    """An operator label resolves while a non-label wallet passes through.
+    """An operator label resolves before its explicit wallet is checked.
 
     Given: An operator pinned by label alongside an explicit wallet ID,
     When: The resolver runs,
-    Then: The operator resolves and the explicit wallet is used unchanged.
+    Then: The operator resolves and the wallet is validated in its accessible set.
     """
-    repository = _WalletLookupRepository(active_operators=[_operator_row("op-uuid", label="desk")])
+    repository = _WalletLookupRepository(
+        active_operators=[_operator_row(_TEST_LABEL_OPERATOR_PUBLIC_ID, label="desk")],
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+    )
     scope = await resolve_classified_strategy_scope(
         repository,
         classification=_label_classification(
             operator_public_id="label:desk",
-            wallet_public_id="wallet-explicit",
+            wallet_public_id=_TEST_EXPLICIT_WALLET_PUBLIC_ID,
         ),
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
     )
-    assert scope.operator_public_id == "op-uuid"
-    assert scope.wallet_public_id == "wallet-explicit"
+    assert scope.operator_public_id == _TEST_LABEL_OPERATOR_PUBLIC_ID
+    assert scope.wallet_public_id == _TEST_EXPLICIT_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -2241,7 +2288,9 @@ async def test_resolve_classified_strategy_scope_operator_label_unresolved() -> 
     When: The resolver runs,
     Then: It raises rather than launching unscoped.
     """
-    repository = _WalletLookupRepository(active_operators=[_operator_row("op-uuid", label="desk")])
+    repository = _WalletLookupRepository(
+        active_operators=[_operator_row(_TEST_LABEL_OPERATOR_PUBLIC_ID, label="desk")]
+    )
     unmatched_operator_classification = _label_classification(operator_public_id="label:missing")
     with pytest.raises(StrategyLabelUnresolvedError):
         await resolve_classified_strategy_scope(
@@ -2264,8 +2313,8 @@ async def test_resolve_classified_strategy_scope_operator_label_ambiguous() -> N
     """
     repository = _WalletLookupRepository(
         active_operators=[
-            _operator_row("op-a", label="desk"),
-            _operator_row("op-b", label="desk"),
+            _operator_row(_TEST_OPERATOR_A_PUBLIC_ID, label="desk"),
+            _operator_row(_TEST_OPERATOR_B_PUBLIC_ID, label="desk"),
         ]
     )
     ambiguous_operator_classification = _label_classification(operator_public_id="label:desk")
@@ -2311,7 +2360,9 @@ async def test_resolve_classified_strategy_scope_operator_label_out_of_principal
     When: The resolver runs with a principal scope,
     Then: It fails closed rather than resolving across scope.
     """
-    repository = _WalletLookupRepository(active_operators=[_operator_row("op-uuid", label="desk")])
+    repository = _WalletLookupRepository(
+        active_operators=[_operator_row(_TEST_LABEL_OPERATOR_PUBLIC_ID, label="desk")]
+    )
     out_of_scope_operator_classification = _label_classification(operator_public_id="label:desk")
     with pytest.raises(StrategyLabelUnresolvedError):
         await resolve_classified_strategy_scope(
@@ -2333,8 +2384,8 @@ async def test_resolve_classified_strategy_scope_wallet_label_mode_filtered() ->
     Then: It fails closed rather than binding the wrong-mode wallet.
     """
     repository = _WalletLookupRepository(
-        operator_wallets=[_wallet_row("wallet-live", is_paper=False, label="shared")],
-        active_operators=[_operator_row("op-uuid", label="desk")],
+        operator_wallets=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID, is_paper=False, label="shared")],
+        active_operators=[_operator_row(_TEST_LABEL_OPERATOR_PUBLIC_ID, label="desk")],
     )
     wrong_mode_wallet_classification = _label_classification(
         operator_public_id="label:desk",
@@ -2344,7 +2395,7 @@ async def test_resolve_classified_strategy_scope_wallet_label_mode_filtered() ->
         await resolve_classified_strategy_scope(
             repository,
             classification=wrong_mode_wallet_classification,
-            principal_operator_public_ids=["op-uuid"],
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
             allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=False,
@@ -2360,7 +2411,7 @@ async def test_resolve_classified_strategy_scope_wallet_label_admin_catalogue() 
     Then: It resolves the label against the active wallet catalogue.
     """
     repository = _WalletLookupRepository(
-        active_wallets=[_wallet_row("wallet-uuid", is_paper=True, label="paper")]
+        active_wallets=[_wallet_row(_TEST_LABEL_WALLET_PUBLIC_ID, is_paper=True, label="paper")]
     )
     scope = await resolve_classified_strategy_scope(
         repository,
@@ -2373,7 +2424,7 @@ async def test_resolve_classified_strategy_scope_wallet_label_admin_catalogue() 
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
     )
-    assert scope.wallet_public_id == "wallet-uuid"
+    assert scope.wallet_public_id == _TEST_LABEL_WALLET_PUBLIC_ID
     assert repository.active_lookup_count == 1
     assert repository.operator_lookup_count == 0
 
@@ -2388,8 +2439,8 @@ async def test_resolve_classified_strategy_scope_wallet_label_ambiguous() -> Non
     """
     repository = _WalletLookupRepository(
         active_wallets=[
-            _wallet_row("wallet-a", is_paper=True, label="paper"),
-            _wallet_row("wallet-b", is_paper=True, label="paper"),
+            _wallet_row(_TEST_WALLET_A_PUBLIC_ID, is_paper=True, label="paper"),
+            _wallet_row(_TEST_WALLET_B_PUBLIC_ID, is_paper=True, label="paper"),
         ]
     )
     ambiguous_wallet_classification = _label_classification(
@@ -2434,28 +2485,186 @@ async def test_resolve_classified_strategy_scope_wallet_label_blank_rejected() -
 
 @pytest.mark.asyncio
 async def test_resolve_classified_strategy_scope_non_label_values_pass_through() -> None:
-    """Non-label scope values bypass resolution entirely.
+    """Non-label scope values bypass label lookup but not access validation.
 
     Given: Explicit non-label operator and wallet IDs,
     When: The resolver runs,
-    Then: Both pass through unchanged and no catalogue lookup happens.
+    Then: Both remain unchanged after the wallet is checked in operator scope.
     """
-    repository = _WalletLookupRepository()
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)]
+    )
     scope = await resolve_classified_strategy_scope(
         repository,
         classification=_label_classification(
-            operator_public_id="op-uuid",
-            wallet_public_id="wallet-explicit",
+            operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+            wallet_public_id=_TEST_EXPLICIT_WALLET_PUBLIC_ID,
         ),
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
     )
-    assert scope.operator_public_id == "op-uuid"
-    assert scope.wallet_public_id == "wallet-explicit"
+    assert scope.operator_public_id == _TEST_LABEL_OPERATOR_PUBLIC_ID
+    assert scope.wallet_public_id == _TEST_EXPLICIT_WALLET_PUBLIC_ID
     assert repository.operator_catalogue_lookup_count == 0
     assert repository.active_lookup_count == 0
+    assert repository.operator_lookup_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operator_wallets",
+    [
+        [],
+        [_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=False)],
+    ],
+    ids=["inaccessible", "wrong-mode"],
+)
+async def test_resolve_classified_strategy_scope_rejects_invalid_explicit_wallet_scope(
+    operator_wallets: list[WalletRow],
+) -> None:
+    """An explicit wallet cannot bypass operator access or mode checks.
+
+    Given: A paper strategy pins an absent or live-only explicit wallet,
+    When: Its execution scope is resolved for the operator,
+    Then: Resolution fails closed before the process can start.
+    """
+    repository = _WalletLookupRepository(operator_wallets=operator_wallets)
+
+    with pytest.raises(StrategyLabelUnresolvedError):
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=_label_classification(
+                operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+                wallet_public_id=_TEST_EXPLICIT_WALLET_PUBLIC_ID,
+            ),
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=False,
+        )
+
+    assert repository.operator_lookup_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_operator", ["not-an-operator", "550e8400-e29b-41d4-a716-446655440000"]
+)
+async def test_resolve_strategy_scope_rejects_non_uuid7_operator(
+    invalid_operator: str,
+) -> None:
+    """Reject malformed and non-v7 explicit operators before wallet lookup.
+
+    Given: A strategy scope with an explicit operator that is not UUID7,
+    When: The execution scope is resolved,
+    Then: Resolution fails before any wallet lookup.
+    """
+    repository = _WalletLookupRepository()
+
+    with pytest.raises(StrategyScopeError) as exc_info:
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=_label_classification(
+                operator_public_id=invalid_operator,
+                wallet_public_id=_TEST_EXPLICIT_WALLET_PUBLIC_ID,
+            ),
+            principal_operator_public_ids=[invalid_operator],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=True,
+        )
+
+    assert exc_info.value.detail == "operator_public_id must be a valid UUID7"
+    assert repository.operator_lookup_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_wallet", ["not-a-wallet", "550e8400-e29b-41d4-a716-446655440000"])
+async def test_resolve_strategy_scope_rejects_non_uuid7_wallet(invalid_wallet: str) -> None:
+    """Reject malformed and non-v7 explicit wallets before grant reads.
+
+    Given: A valid operator and an explicit wallet that is not UUID7,
+    When: The execution scope is resolved,
+    Then: Resolution fails before any grant lookup.
+    """
+    repository = _WalletLookupRepository()
+
+    with pytest.raises(StrategyScopeError) as exc_info:
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=_label_classification(
+                operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+                wallet_public_id=invalid_wallet,
+            ),
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=True,
+        )
+
+    assert exc_info.value.detail == "wallet_public_id must be a valid UUID7"
+    assert repository.operator_lookup_count == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_strategy_scope_canonicalizes_uppercase_uuid7() -> None:
+    """Normalize valid uppercase execution identities before membership checks.
+
+    Given: Uppercase UUID7 operator and wallet identities,
+    When: The execution scope is resolved,
+    Then: The returned and persisted parameter values are canonical lowercase UUID7.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)]
+    )
+    scope = await resolve_classified_strategy_scope(
+        repository,
+        classification=_label_classification(
+            operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID.upper(),
+            wallet_public_id=_TEST_EXPLICIT_WALLET_PUBLIC_ID.upper(),
+        ),
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+        allow_admin_lookup_without_operator=False,
+        allow_unscoped_paper=False,
+        require_operator_for_explicit_wallet=True,
+    )
+
+    assert scope.operator_public_id == _TEST_LABEL_OPERATOR_PUBLIC_ID
+    assert scope.wallet_public_id == _TEST_EXPLICIT_WALLET_PUBLIC_ID
+    assert scope.parameters is not None
+    assert scope.parameters["operator_public_id"] == _TEST_LABEL_OPERATOR_PUBLIC_ID
+    assert scope.parameters["wallet_public_id"] == _TEST_EXPLICIT_WALLET_PUBLIC_ID
+
+
+@pytest.mark.asyncio
+async def test_resolve_strategy_scope_rejects_corrupt_autolookup_wallet() -> None:
+    """Validate the repository's autolookup result before returning scope.
+
+    Given: Wallet autolookup returns a corrupt non-UUID7 identity,
+    When: The execution scope is resolved,
+    Then: Resolution fails instead of returning the corrupt wallet.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row("corrupt-wallet", is_paper=True)]
+    )
+
+    with pytest.raises(StrategyScopeError) as exc_info:
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=_label_classification(
+                operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+                wallet_public_id="",
+            ),
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=True,
+        )
+
+    assert exc_info.value.detail == "wallet_public_id must be a valid UUID7"
+    assert repository.operator_lookup_count == 1
 
 
 def test_reference_identity_params_for_registry_name_reads_registered_metadata(
@@ -2533,7 +2742,7 @@ def _nested_ref_classification(
     operator_public_id: str,
     params: JsonObject,
     reference_identity_params: dict[str, str],
-    wallet_public_id: str = "wallet-explicit",
+    wallet_public_id: str = _TEST_EXPLICIT_WALLET_PUBLIC_ID,
     exchange: str = "paper",
 ) -> StrategyProcessClassification:
     """Build a strategy classification carrying nested reference params."""
@@ -2565,18 +2774,19 @@ async def test_resolve_classified_strategy_scope_resolves_nested_user_label() ->
         the original classification's params are left untouched.
     """
     repository = _WalletLookupRepository(
-        active_users={"alice": "user-alice"},
-        memberships={"user-alice": ["op-uuid"]},
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        active_users={"alice": _TEST_USER_PUBLIC_ID},
+        memberships={_TEST_USER_PUBLIC_ID: [_TEST_LABEL_OPERATOR_PUBLIC_ID]},
     )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"ai_review_user_public_id": "label:alice"},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
     scope = await resolve_classified_strategy_scope(
         repository,
         classification=classification,
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
@@ -2584,7 +2794,7 @@ async def test_resolve_classified_strategy_scope_resolves_nested_user_label() ->
     assert scope.parameters is not None
     resolved_params = scope.parameters["params"]
     assert isinstance(resolved_params, dict)
-    assert resolved_params["ai_review_user_public_id"] == "user-alice"
+    assert resolved_params["ai_review_user_public_id"] == _TEST_USER_PUBLIC_ID
     assert classification.parameters is not None
     original_params = classification.parameters["params"]
     assert isinstance(original_params, dict)
@@ -2599,9 +2809,13 @@ async def test_resolve_classified_strategy_scope_nested_user_label_unknown_fails
     When: the resolver runs,
     Then: it raises rather than launching with an unresolved reference.
     """
-    repository = _WalletLookupRepository(active_users={}, memberships={})
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        active_users={},
+        memberships={},
+    )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"ai_review_user_public_id": "label:ghost"},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
@@ -2609,7 +2823,7 @@ async def test_resolve_classified_strategy_scope_nested_user_label_unknown_fails
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
-            principal_operator_public_ids=["op-uuid"],
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
             allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=False,
@@ -2627,11 +2841,12 @@ async def test_resolve_classified_strategy_scope_nested_user_label_non_member_fa
     Then: it raises so a strategy can never bind an out-of-operator user.
     """
     repository = _WalletLookupRepository(
-        active_users={"alice": "user-alice"},
-        memberships={"user-alice": ["op-other"]},
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        active_users={"alice": _TEST_USER_PUBLIC_ID},
+        memberships={_TEST_USER_PUBLIC_ID: [_TEST_OTHER_OPERATOR_PUBLIC_ID]},
     )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"ai_review_user_public_id": "label:alice"},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
@@ -2639,7 +2854,7 @@ async def test_resolve_classified_strategy_scope_nested_user_label_non_member_fa
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
-            principal_operator_public_ids=["op-uuid"],
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
             allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=False,
@@ -2658,9 +2873,9 @@ async def test_resolve_classified_strategy_scope_nested_user_label_without_opera
     Then: it refuses to resolve the user without an operator to scope it.
     """
     repository = _WalletLookupRepository(
-        active_wallets=[_wallet_row("wallet-paper", is_paper=True)],
-        active_users={"alice": "user-alice"},
-        memberships={"user-alice": ["op-uuid"]},
+        active_wallets=[_wallet_row(_TEST_PAPER_WALLET_PUBLIC_ID, is_paper=True)],
+        active_users={"alice": _TEST_USER_PUBLIC_ID},
+        memberships={_TEST_USER_PUBLIC_ID: [_TEST_LABEL_OPERATOR_PUBLIC_ID]},
     )
     classification = _nested_ref_classification(
         operator_public_id="",
@@ -2688,9 +2903,12 @@ async def test_resolve_classified_strategy_scope_nested_user_label_blank_rejecte
     When: the resolver runs,
     Then: it raises the invalid-label error without querying the catalogue.
     """
-    repository = _WalletLookupRepository(active_users={"alice": "user-alice"})
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        active_users={"alice": _TEST_USER_PUBLIC_ID},
+    )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"ai_review_user_public_id": "label:   "},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
@@ -2698,7 +2916,7 @@ async def test_resolve_classified_strategy_scope_nested_user_label_blank_rejecte
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
-            principal_operator_public_ids=["op-uuid"],
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
             allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=False,
@@ -2706,23 +2924,26 @@ async def test_resolve_classified_strategy_scope_nested_user_label_blank_rejecte
 
 
 @pytest.mark.asyncio
-async def test_resolve_classified_strategy_scope_nested_non_label_value_passes_through() -> None:
-    """A nested non-label identity value is left untouched.
+async def test_resolve_classified_strategy_scope_nested_explicit_user_is_scope_checked() -> None:
+    """A nested explicit user is canonicalized and membership-checked.
 
-    Given: a nested user param already holding a canonical id (no prefix),
+    Given: a nested user UUID7 whose user belongs to the resolved operator,
     When: the resolver runs,
-    Then: the value passes through and no user lookup happens.
+    Then: the canonical value is retained after an active membership lookup.
     """
-    repository = _WalletLookupRepository(active_users={"alice": "user-alice"})
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        memberships={_TEST_USER_PUBLIC_ID: [_TEST_LABEL_OPERATOR_PUBLIC_ID]},
+    )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
-        params={"ai_review_user_public_id": "user-explicit"},
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={"ai_review_user_public_id": _TEST_USER_PUBLIC_ID.upper()},
         reference_identity_params={"ai_review_user_public_id": "user"},
     )
     scope = await resolve_classified_strategy_scope(
         repository,
         classification=classification,
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
@@ -2730,7 +2951,208 @@ async def test_resolve_classified_strategy_scope_nested_non_label_value_passes_t
     assert scope.parameters is not None
     resolved_params = scope.parameters["params"]
     assert isinstance(resolved_params, dict)
-    assert resolved_params["ai_review_user_public_id"] == "user-explicit"
+    assert resolved_params["ai_review_user_public_id"] == _TEST_USER_PUBLIC_ID
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_nested_explicit_user_non_member_fails() -> None:
+    """A nested explicit user outside the operator scope fails closed.
+
+    Given: A valid user UUID7 with membership only on another operator,
+    When: The nested reference is resolved,
+    Then: Resolution rejects it before the strategy can start.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        memberships={_TEST_USER_PUBLIC_ID: [_TEST_OTHER_OPERATOR_PUBLIC_ID]},
+    )
+    classification = _nested_ref_classification(
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={"ai_review_user_public_id": _TEST_USER_PUBLIC_ID},
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
+
+    with pytest.raises(StrategyLabelUnresolvedError):
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=classification,
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_nested_explicit_user_requires_uuid7() -> None:
+    """A malformed nested explicit user fails before membership lookup.
+
+    Given: A nested user reference that is not UUID7,
+    When: The nested reference is resolved,
+    Then: Resolution raises the canonical identity error.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)]
+    )
+    classification = _nested_ref_classification(
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={"ai_review_user_public_id": "user-explicit"},
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
+
+    with pytest.raises(StrategyScopeError, match="nested user reference must be a valid UUID7"):
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=classification,
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_canonicalizes_explicit_nested_scope() -> None:
+    """Explicit nested operator and wallet IDs are canonicalized and authorized.
+
+    Given: Uppercase UUID7 nested references within an accessible paper strategy,
+    When: the classified scope is resolved,
+    Then: both copies are canonical while the frozen classification stays unchanged.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[
+            _wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True),
+            _wallet_row(_TEST_MAKER_WALLET_PUBLIC_ID, is_paper=True),
+        ]
+    )
+    classification = _nested_ref_classification(
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={
+            "delegate_operator_public_id": _TEST_DELEGATE_OPERATOR_PUBLIC_ID.upper(),
+            "maker_wallet_public_id": _TEST_MAKER_WALLET_PUBLIC_ID.upper(),
+        },
+        reference_identity_params={
+            "delegate_operator_public_id": "operator",
+            "maker_wallet_public_id": "wallet",
+        },
+    )
+
+    scope = await resolve_classified_strategy_scope(
+        repository,
+        classification=classification,
+        principal_operator_public_ids=[
+            _TEST_LABEL_OPERATOR_PUBLIC_ID,
+            _TEST_DELEGATE_OPERATOR_PUBLIC_ID,
+        ],
+        allow_admin_lookup_without_operator=False,
+        allow_unscoped_paper=False,
+        require_operator_for_explicit_wallet=False,
+    )
+
+    assert scope.parameters is not None
+    resolved = scope.parameters["params"]
+    assert isinstance(resolved, dict)
+    assert resolved == {
+        "delegate_operator_public_id": _TEST_DELEGATE_OPERATOR_PUBLIC_ID,
+        "maker_wallet_public_id": _TEST_MAKER_WALLET_PUBLIC_ID,
+    }
+    assert classification.parameters is not None
+    original = classification.parameters["params"]
+    assert isinstance(original, dict)
+    assert original["delegate_operator_public_id"] == _TEST_DELEGATE_OPERATOR_PUBLIC_ID.upper()
+    assert original["maker_wallet_public_id"] == _TEST_MAKER_WALLET_PUBLIC_ID.upper()
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_rejects_inaccessible_explicit_nested_wallet() -> (
+    None
+):
+    """An explicit nested wallet must match both operator and execution mode.
+
+    Given: A paper strategy whose nested maker wallet is accessible only as live,
+    When: the nested scope is resolved,
+    Then: resolution fails at the nested wallet authorization boundary.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[
+            _wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True),
+            _wallet_row(_TEST_MAKER_WALLET_PUBLIC_ID, is_paper=False),
+        ]
+    )
+    classification = _nested_ref_classification(
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={"maker_wallet_public_id": _TEST_MAKER_WALLET_PUBLIC_ID},
+        reference_identity_params={"maker_wallet_public_id": "wallet"},
+    )
+
+    with pytest.raises(StrategyLabelUnresolvedError, match="in paper mode"):
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=classification,
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_skips_absent_declared_nested_param() -> None:
+    """A declaration does not invent a nested value absent from parameters.
+
+    Given: A strategy declaring a wallet reference but carrying another param only,
+    When: its scope is resolved,
+    Then: nested params remain unchanged and no extra wallet lookup occurs.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)]
+    )
+    classification = _nested_ref_classification(
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={"unrelated": "value"},
+        reference_identity_params={"maker_wallet_public_id": "wallet"},
+    )
+
+    scope = await resolve_classified_strategy_scope(
+        repository,
+        classification=classification,
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+        allow_admin_lookup_without_operator=False,
+        allow_unscoped_paper=False,
+        require_operator_for_explicit_wallet=False,
+    )
+
+    assert scope.parameters is not None
+    assert scope.parameters["params"] == {"unrelated": "value"}
+    assert repository.operator_lookup_count == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_classified_strategy_scope_rejects_non_string_nested_reference() -> None:
+    """Declared nested identities must arrive as strings.
+
+    Given: A declared wallet reference whose value is numeric,
+    When: its scope is resolved,
+    Then: resolution rejects the value before a nested identity lookup.
+    """
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)]
+    )
+    classification = _nested_ref_classification(
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+        params={"maker_wallet_public_id": 7},
+        reference_identity_params={"maker_wallet_public_id": "wallet"},
+    )
+
+    with pytest.raises(StrategyScopeError, match="nested wallet reference must be a string"):
+        await resolve_classified_strategy_scope(
+            repository,
+            classification=classification,
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
+            allow_admin_lookup_without_operator=False,
+            allow_unscoped_paper=False,
+            require_operator_for_explicit_wallet=False,
+        )
 
 
 @pytest.mark.asyncio
@@ -2742,11 +3164,14 @@ async def test_resolve_classified_strategy_scope_nested_params_missing_is_noop()
     When: the resolver runs,
     Then: it returns the resolved scope without raising or mutating params.
     """
-    repository = _WalletLookupRepository(active_users={"alice": "user-alice"})
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        active_users={"alice": _TEST_USER_PUBLIC_ID},
+    )
     parameters = dict(
         _strategy_autostart_config(
-            operator_public_id="op-uuid",
-            wallet_public_id="wallet-explicit",
+            operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
+            wallet_public_id=_TEST_EXPLICIT_WALLET_PUBLIC_ID,
             exchange="paper",
         ).parameters
     )
@@ -2760,12 +3185,12 @@ async def test_resolve_classified_strategy_scope_nested_params_missing_is_noop()
     scope = await resolve_classified_strategy_scope(
         repository,
         classification=classification,
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
     )
-    assert scope.operator_public_id == "op-uuid"
+    assert scope.operator_public_id == _TEST_LABEL_OPERATOR_PUBLIC_ID
     assert scope.parameters is not None
     assert "params" not in scope.parameters
 
@@ -2779,9 +3204,11 @@ async def test_resolve_classified_strategy_scope_nested_unknown_kind_rejected() 
     When: the resolver reaches the nested step with a label value,
     Then: it raises the invalid-label error rather than skipping the ref.
     """
-    repository = _WalletLookupRepository()
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)]
+    )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"mystery_public_id": "label:whatever"},
         reference_identity_params={"mystery_public_id": "bogus"},
     )
@@ -2789,7 +3216,7 @@ async def test_resolve_classified_strategy_scope_nested_unknown_kind_rejected() 
         await resolve_classified_strategy_scope(
             repository,
             classification=classification,
-            principal_operator_public_ids=["op-uuid"],
+            principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
             allow_admin_lookup_without_operator=False,
             allow_unscoped_paper=False,
             require_operator_for_explicit_wallet=False,
@@ -2806,9 +3233,12 @@ async def test_resolve_classified_strategy_scope_nested_operator_kind_reuses_ope
     When: the resolver runs against a matching operator catalogue,
     Then: the nested value resolves to the operator public id.
     """
-    repository = _WalletLookupRepository(active_operators=[_operator_row("op-desk", label="desk")])
+    repository = _WalletLookupRepository(
+        operator_wallets=[_wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True)],
+        active_operators=[_operator_row(_TEST_DELEGATE_OPERATOR_PUBLIC_ID, label="desk")],
+    )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"delegate_operator_public_id": "label:desk"},
         reference_identity_params={"delegate_operator_public_id": "operator"},
     )
@@ -2823,7 +3253,7 @@ async def test_resolve_classified_strategy_scope_nested_operator_kind_reuses_ope
     assert scope.parameters is not None
     resolved_params = scope.parameters["params"]
     assert isinstance(resolved_params, dict)
-    assert resolved_params["delegate_operator_public_id"] == "op-desk"
+    assert resolved_params["delegate_operator_public_id"] == _TEST_DELEGATE_OPERATOR_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -2837,17 +3267,20 @@ async def test_resolve_classified_strategy_scope_nested_wallet_kind_reuses_walle
     Then: the nested value resolves to the mode-matched wallet public id.
     """
     repository = _WalletLookupRepository(
-        operator_wallets=[_wallet_row("wallet-mm", is_paper=True, label="mm")]
+        operator_wallets=[
+            _wallet_row(_TEST_EXPLICIT_WALLET_PUBLIC_ID, is_paper=True),
+            _wallet_row(_TEST_MAKER_WALLET_PUBLIC_ID, is_paper=True, label="mm"),
+        ]
     )
     classification = _nested_ref_classification(
-        operator_public_id="op-uuid",
+        operator_public_id=_TEST_LABEL_OPERATOR_PUBLIC_ID,
         params={"maker_wallet_public_id": "label:mm"},
         reference_identity_params={"maker_wallet_public_id": "wallet"},
     )
     scope = await resolve_classified_strategy_scope(
         repository,
         classification=classification,
-        principal_operator_public_ids=["op-uuid"],
+        principal_operator_public_ids=[_TEST_LABEL_OPERATOR_PUBLIC_ID],
         allow_admin_lookup_without_operator=False,
         allow_unscoped_paper=False,
         require_operator_for_explicit_wallet=False,
@@ -2855,7 +3288,7 @@ async def test_resolve_classified_strategy_scope_nested_wallet_kind_reuses_walle
     assert scope.parameters is not None
     resolved_params = scope.parameters["params"]
     assert isinstance(resolved_params, dict)
-    assert resolved_params["maker_wallet_public_id"] == "wallet-mm"
+    assert resolved_params["maker_wallet_public_id"] == _TEST_MAKER_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -2870,8 +3303,8 @@ async def test_resolve_classified_strategy_scope_unscoped_paper_user_ref_fails_c
         deferring an unresolved label to the strategy constructor.
     """
     repository = _WalletLookupRepository(
-        active_users={"alice": "user-alice"},
-        memberships={"user-alice": ["op-uuid"]},
+        active_users={"alice": _TEST_USER_PUBLIC_ID},
+        memberships={_TEST_USER_PUBLIC_ID: [_TEST_LABEL_OPERATOR_PUBLIC_ID]},
     )
     classification = _nested_ref_classification(
         operator_public_id="",
@@ -2931,7 +3364,7 @@ async def test_resolve_classified_strategy_scope_unscoped_paper_wallet_ref_fails
         binding an arbitrary active paper wallet through params.
     """
     repository = _WalletLookupRepository(
-        active_wallets=[_wallet_row("wallet-any", is_paper=True, label="mm")]
+        active_wallets=[_wallet_row(_TEST_ANY_WALLET_PUBLIC_ID, is_paper=True, label="mm")]
     )
     classification = _nested_ref_classification(
         operator_public_id="",
@@ -2974,6 +3407,32 @@ async def test_resolve_strategy_process_scope_classifies_non_strategy() -> None:
     assert scope.operator_public_id == ""
     assert scope.wallet_public_id == ""
     assert scope.mode is None
+
+
+@pytest.mark.asyncio
+async def test_enforce_strategy_process_scope_complete_classifies_non_strategy() -> None:
+    """The complete classify-and-enforce wrapper preserves non-strategy scope.
+
+    Given: A CORE process with no strategy classification signals,
+    When: the complete scope helper is called,
+    Then: it returns an empty scope without repository lookups.
+    """
+    repository = _WalletLookupRepository()
+
+    scope = await enforce_strategy_process_scope_complete(
+        repository,
+        raw_role=ProcessRoleEnum.CORE,
+        class_path="",
+        raw_parameters={"exchange": "kraken"},
+        principal_operator_public_ids=None,
+        allow_admin_lookup_without_operator=False,
+        allow_unscoped_paper=False,
+        require_operator_for_explicit_wallet=True,
+    )
+
+    assert scope.treat_as_strategy is False
+    assert scope.parameters is None
+    assert repository.active_lookup_count == 0
 
 
 def _stub_run_tracking(factory: ProcessLauncherService) -> None:
@@ -9705,10 +10164,10 @@ class TestReconcileProfileFilter:
         broker = _non_publisher_config()
         repository = MagicMock(spec=SQLAlchemyRepository)
         repository.list_accessible_wallets_for_operators = AsyncMock(
-            return_value=[_wallet_row("wallet-live")]
+            return_value=[_wallet_row(_TEST_LIVE_WALLET_PUBLIC_ID)]
         )
         repository.list_active_scope_grants_for_wallet = AsyncMock(
-            return_value=[{"operator_public_id": "op-1"}]
+            return_value=[{"operator_public_id": _TEST_OPERATOR_PUBLIC_ID}]
         )
         repository.list_grant_covered_instrument_public_ids = AsyncMock(
             return_value={"instrument-btc"}
@@ -9830,6 +10289,7 @@ def _arm_watchdog(
     factory._desired_state[config.name] = _DesiredState.RUNNING
     factory._restart_configs[config.name] = config
     factory._restart_uptime_start[config.name] = uptime_start
+    cast(Any, factory)._reload_watchdog_config = mock.AsyncMock(return_value=config)
 
 
 @pytest.fixture(autouse=False)
@@ -10422,6 +10882,99 @@ class TestRestartEscalation:
         assert config.name not in factory._desired_state
 
 
+class TestReloadWatchdogConfig:
+    """The watchdog reloads persisted ownership immediately before a respawn."""
+
+    @pytest.mark.asyncio
+    async def test_executor_instance_uses_runtime_config_without_persisted_lookup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A synthesized executor instance has no independent Setting row.
+
+        Given: A per-wallet executor with a current runtime config,
+        When: its watchdog config is reloaded,
+        Then: the runtime config wins without querying persisted settings.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        name = "executor_kraken_w0000000000a1"
+        cached = _watchdog_config(name=name)
+        current = replace(cached, parameters={"wallet_public_id": "current"})
+        factory.instance_configs[name] = current
+        loader = mock.AsyncMock()
+        monkeypatch.setattr(factory, "_load_config_for_start_by_name", loader)
+
+        assert await factory._reload_watchdog_config(name, cached) is current
+        loader.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_missing_persisted_config_abandons_respawn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A deleted ordinary process cannot be resurrected from a stale snapshot.
+
+        Given: An ordinary watchdog config whose persisted row disappeared,
+        When: the config is reloaded,
+        Then: the respawn is abandoned before ownership checks.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        cached = _watchdog_config()
+        loader = mock.AsyncMock(
+            return_value=ProcessStartResult(status="error", message="missing setting")
+        )
+        reject = MagicMock()
+        monkeypatch.setattr(factory, "_load_config_for_start_by_name", loader)
+        monkeypatch.setattr(factory, "_reject_external_process_start", reject)
+
+        assert await factory._reload_watchdog_config(cached.name, cached) is None
+        reject.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_externally_owned_current_config_abandons_respawn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A process reassigned to another coordinator cannot respawn locally.
+
+        Given: A current persisted config whose ownership is external,
+        When: the watchdog reloads it,
+        Then: the stale local respawn is abandoned.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        cached = _watchdog_config()
+        current = replace(cached, parameters={"scope": "current"})
+        raw = {"name": current.name, "owner": "remote"}
+        loader = mock.AsyncMock(return_value=(raw, current))
+        reject = MagicMock(
+            return_value=ProcessStartResult(status="error", message="owned externally")
+        )
+        monkeypatch.setattr(factory, "_load_config_for_start_by_name", loader)
+        monkeypatch.setattr(factory, "_reject_external_process_start", reject)
+
+        assert await factory._reload_watchdog_config(cached.name, cached) is None
+        reject.assert_called_once_with(cached.name, current, raw)
+
+    @pytest.mark.asyncio
+    async def test_locally_owned_current_config_replaces_cached_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A locally owned respawn uses the newest persisted scope.
+
+        Given: Cached and current configs with different parameters,
+        When: the watchdog reloads a still-local process,
+        Then: it returns the current config by identity.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        cached = _watchdog_config()
+        current = replace(cached, parameters={"scope": "current"})
+        raw = {"name": current.name}
+        loader = mock.AsyncMock(return_value=(raw, current))
+        reject = MagicMock(return_value=None)
+        monkeypatch.setattr(factory, "_load_config_for_start_by_name", loader)
+        monkeypatch.setattr(factory, "_reject_external_process_start", reject)
+
+        assert await factory._reload_watchdog_config(cached.name, cached) is current
+        reject.assert_called_once_with(cached.name, current, raw)
+
+
 class TestDelayedRestart:
     """The locked respawn task: stop-during-start, failed-respawn, teardown."""
 
@@ -10429,19 +10982,82 @@ class TestDelayedRestart:
     async def test_respawn_calls_start_process(
         self, monkeypatch: pytest.MonkeyPatch, _no_real_sleep: None
     ) -> None:
-        """A delayed restart respawns via start_process while desired=RUNNING.
+        """A delayed restart re-prepares scope before ``start_process``.
 
         Given: a RUNNING process with a recorded enabled config,
         When: _delayed_restart fires (sleep patched instant),
-        Then: start_process is awaited with the recorded config.
+        Then: Current scope is prepared and that result is passed to start_process.
         """
         factory = ProcessLauncherService(MagicMock())
         config = _watchdog_config(restart_policy=ProcessRestartPolicyEnum.ALWAYS)
         _arm_watchdog(factory, config)
+        prepared = replace(config, mode="thread")
+        prepare_mock = mock.AsyncMock(return_value=prepared)
         start_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
         monkeypatch.setattr(factory, "start_process", start_mock)
         await factory._delayed_restart(config.name, 1.0)
-        start_mock.assert_awaited_once_with(config)
+        prepare_mock.assert_awaited_once_with(config)
+        start_mock.assert_awaited_once_with(prepared)
+
+    @pytest.mark.asyncio
+    async def test_respawn_reloads_scope_edited_while_prior_instance_was_alive(
+        self, monkeypatch: pytest.MonkeyPatch, _no_real_sleep: None
+    ) -> None:
+        """A crash after scope A→B respawns only the latest persisted B scope.
+
+        Given: the watchdog cached the last successful start with scope A, then
+            the persisted config was edited to scope B while that instance ran,
+        When: the old instance crashes and delayed restart fires,
+        Then: B is loaded under the restart lock, revalidated, cached, and
+            spawned; A is never passed to either validation or start.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        cached = _watchdog_config(role=ProcessRoleEnum.STRATEGY)
+        cached = replace(cached, parameters={"scope": "A"})
+        current = replace(cached, parameters={"scope": "B"})
+        _arm_watchdog(factory, cached)
+        reload_mock = mock.AsyncMock(return_value=current)
+        prepare_mock = mock.AsyncMock(return_value=current)
+        start_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "_reload_watchdog_config", reload_mock)
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(cached.name, 1.0)
+
+        reload_mock.assert_awaited_once_with(cached.name, cached)
+        prepare_mock.assert_awaited_once_with(current)
+        start_mock.assert_awaited_once_with(current)
+        assert factory._restart_configs[cached.name] is current
+
+    @pytest.mark.asyncio
+    async def test_revoked_scope_blocks_watchdog_respawn(
+        self, monkeypatch: pytest.MonkeyPatch, _no_real_sleep: None
+    ) -> None:
+        """A revoked strategy scope is rechecked before watchdog respawn.
+
+        Given: A cached RUNNING config whose current scope validation now fails,
+        When: The delayed watchdog restart fires,
+        Then: No process starts and the normal bounded retry path remains armed.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        config = _watchdog_config(restart_policy=ProcessRestartPolicyEnum.ALWAYS)
+        _arm_watchdog(factory, config)
+        prepare_mock = mock.AsyncMock(side_effect=StrategyScopeError("scope revoked"))
+        start_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(config.name, 1.0)
+
+        prepare_mock.assert_awaited_once_with(config)
+        start_mock.assert_not_awaited()
+        assert factory._restart_attempts[config.name] == 1
+        retry = factory._restart_tasks[config.name]
+        retry.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await retry
 
     @pytest.mark.asyncio
     async def test_cancelled_during_backoff_cancels_task(self) -> None:
@@ -10886,7 +11502,10 @@ class TestStartByNameLock:
         monkeypatch.setattr(factory, "start_process", _capture)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
 
-        setting = SimpleNamespace(value=json.dumps({"class_path": "x", "method": "start"}))
+        setting = SimpleNamespace(
+            id=101,
+            value=json.dumps({"class_path": "x", "method": "start"}),
+        )
 
         @asynccontextmanager
         async def _session() -> AsyncIterator[Any]:
@@ -11690,7 +12309,7 @@ class TestWatchdogConcurrencyRegressions:
         monkeypatch.setattr(
             launcher_module, "get_registered_processes", lambda: {"executor_kraken": entry}
         )
-        credential = {"exchange": "kraken", "wallet_public_id": "wallet-0123456789ab"}
+        credential = {"exchange": "kraken", "wallet_public_id": _TEST_SHORT_WALLET_PUBLIC_ID}
         repo = MagicMock()
         repo.list_active_wallet_credentials = AsyncMock(return_value=[credential])
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
@@ -11750,7 +12369,7 @@ class TestWatchdogConcurrencyRegressions:
         monkeypatch.setattr(
             launcher_module, "get_registered_processes", lambda: {"executor_kraken": entry}
         )
-        credential = {"exchange": "kraken", "wallet_public_id": "wallet-0123456789ab"}
+        credential = {"exchange": "kraken", "wallet_public_id": _TEST_SHORT_WALLET_PUBLIC_ID}
         repo = MagicMock()
         repo.list_active_wallet_credentials = AsyncMock(return_value=[credential])
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
@@ -11921,7 +12540,11 @@ class TestWatchdogConcurrencyRegressions:
         await restart_task
         start_spy.assert_awaited_once()
         assert start_spy.await_args is not None
-        assert start_spy.await_args.args[0] is config
+        restarted = start_spy.await_args.args[0]
+        assert isinstance(restarted, ProcessConfigModel)
+        assert restarted.name == config.name
+        assert restarted.parameters == config.parameters
+        assert restarted.mode == ProcessModeEnum.PROCESS
 
     @pytest.mark.asyncio
     async def test_fix6_cancelled_deliberate_stop_never_restarts(self) -> None:
@@ -12263,7 +12886,7 @@ class TestWatchdogConcurrencyRegressions:
         monkeypatch.setattr(
             launcher_module, "get_registered_processes", lambda: {"executor_kraken": entry}
         )
-        credential = {"exchange": "kraken", "wallet_public_id": "wallet-0123456789ab"}
+        credential = {"exchange": "kraken", "wallet_public_id": _TEST_SHORT_WALLET_PUBLIC_ID}
         repo = MagicMock()
         repo.list_active_wallet_credentials = AsyncMock(return_value=[credential])
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
@@ -12640,7 +13263,7 @@ class TestWatchdogConcurrencyRegressions:
         monkeypatch.setattr(
             launcher_module, "get_registered_processes", lambda: {"executor_kraken": entry}
         )
-        credential = {"exchange": "kraken", "wallet_public_id": "wallet-0123456789ab"}
+        credential = {"exchange": "kraken", "wallet_public_id": _TEST_SHORT_WALLET_PUBLIC_ID}
         repo = MagicMock()
         repo.list_active_wallet_credentials = AsyncMock(return_value=[credential])
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)

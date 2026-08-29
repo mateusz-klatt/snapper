@@ -23,6 +23,8 @@ from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import SQLAlchemyRepository
 
+_DURABLE_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+
 
 def test_trader_coordinator_build_caps_enforcer_none_for_non_sqlalchemy_repo() -> None:
     """Non-SQLAlchemy repository causes ``_build_caps_enforcer`` to return ``None``.
@@ -67,7 +69,7 @@ def _stub_plan_guard() -> Guard:
         submission=TradeCommandSubmission(
             user_public_id=None,
             operator_public_id=None,
-            wallet_public_id="w1",
+            wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
             instrument_public_id="inst-1",
             command_type="submit",
             side="buy",
@@ -103,7 +105,7 @@ async def test_trading_engine_send_order_with_enforcer_exercises_guard_branch() 
                 submission=TradeCommandSubmission(
                     user_public_id=None,
                     operator_public_id=None,
-                    wallet_public_id=None,
+                    wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
                     instrument_public_id=None,
                     command_type="submit",
                     side="buy",
@@ -137,6 +139,7 @@ async def test_trading_engine_send_order_with_enforcer_exercises_guard_branch() 
         repository=stub_repo,
         outbox=None,
         caps_enforcer=stub_enforcer,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
     )
     await engine._send_order(
         side="buy",
@@ -149,6 +152,8 @@ async def test_trading_engine_send_order_with_enforcer_exercises_guard_branch() 
     )
     assert guard_calls["n"] == 1
     stub_repo.insert_trade_command.assert_awaited_once()
+    inserted = stub_repo.insert_trade_command.await_args.args[0]
+    assert inserted["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -219,13 +224,16 @@ async def test_plan_executor_emit_trade_command_service_principal_path() -> None
     plan_row: dict[str, Any] = {
         "public_id": "plan-1",
         "created_by_user_id": None,
-        "wallet_public_id": "w1",
+        "wallet_public_id": _DURABLE_WALLET_PUBLIC_ID,
         "operator_public_id": None,
         "instrument_public_id": "inst-1",
         "side": "buy",
     }
     await service._emit_trade_command(
-        row={"shard_key": "kraken.BTC-USD.live"},
+        row={
+            "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _DURABLE_WALLET_PUBLIC_ID,
+        },
         plan=plan_row,
         command_type="submit",
         side="buy",
@@ -235,6 +243,7 @@ async def test_plan_executor_emit_trade_command_service_principal_path() -> None
     assert bypass_calls["n"] == 1
     inserted = service.repository.insert_trade_command.await_args.args[0]
     assert inserted["submitted_notional_usd"] == 55.5
+    assert inserted["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -252,9 +261,16 @@ async def test_plan_executor_emit_trade_command_direct_path_when_no_enforcer() -
     service.repository = MagicMock()
     service.repository.insert_trade_command = AsyncMock(return_value=(1, "pid"))
 
-    plan_row: dict[str, Any] = {"public_id": "plan-1", "created_by_user_id": None}
+    plan_row: dict[str, Any] = {
+        "public_id": "plan-1",
+        "created_by_user_id": None,
+        "wallet_public_id": _DURABLE_WALLET_PUBLIC_ID,
+    }
     await service._emit_trade_command(
-        row={"shard_key": "kraken.BTC-USD.live"},
+        row={
+            "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _DURABLE_WALLET_PUBLIC_ID,
+        },
         plan=plan_row,
         command_type="submit",
         side="buy",
@@ -262,6 +278,8 @@ async def test_plan_executor_emit_trade_command_direct_path_when_no_enforcer() -
         quantity=1.0,
     )
     service.repository.insert_trade_command.assert_awaited_once()
+    inserted = service.repository.insert_trade_command.await_args.args[0]
+    assert inserted["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -295,13 +313,16 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
     plan_row: dict[str, Any] = {
         "public_id": "plan-1",
         "created_by_user_id": "user-1",
-        "wallet_public_id": "w1",
+        "wallet_public_id": _DURABLE_WALLET_PUBLIC_ID,
         "operator_public_id": "op-1",
         "instrument_public_id": "inst-1",
         "side": "buy",
     }
     await service._emit_trade_command(
-        row={"shard_key": "kraken.BTC-USD.live"},
+        row={
+            "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _DURABLE_WALLET_PUBLIC_ID,
+        },
         plan=plan_row,
         command_type="submit",
         side="buy",
@@ -311,6 +332,7 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
     assert guard_calls["n"] == 1
     inserted = service.repository.insert_trade_command.await_args.args[0]
     assert inserted["submitted_notional_usd"] == 55.5
+    assert inserted["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 def _usd_converter_unused_marker() -> USDConverter | None:

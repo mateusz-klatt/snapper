@@ -18,6 +18,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import functools
+import math
 import time
 from abc import ABC
 from abc import abstractmethod
@@ -1451,6 +1452,17 @@ class ExchangeClientBase(ABC):
         resolved_fee = _resolved_execution_number(fee, execution.fee_usd_equiv, None)
         resolved_fee_asset = fee_asset if fee_asset is not None else "USD"
         resolved_status = status if status is not None else to_fill_status(execution)
+        if (
+            isinstance(resolved_size, bool)
+            or not isinstance(resolved_size, int | float)
+            or not math.isfinite(resolved_size)
+            or resolved_size <= 0.0
+        ):
+            logger.error(
+                "Refused to persist non-positive or non-finite execution size "
+                f"for order {order_public_id}: {resolved_size!r}"
+            )
+            return
         liq_map = {"m": "maker", "t": "taker"}
         resolved_liquidity = liq_map.get(getattr(execution, "liquidity_ind", None) or "", "unknown")
         price_decimal = _execution_price_decimal(execution, resolved_price)

@@ -46,6 +46,7 @@ from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
+from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
@@ -327,17 +328,29 @@ class PairedExecutionGuardScanner:
         A leg in a terminal-without-fill state (rejected / cancelled / expired)
         breaks the group at once. Otherwise the group breaks only once its
         ``fill_deadline`` has passed while at least one leg is not fully
-        ``filled``. A complete set of fully filled legs (the success path) and a
-        not-yet-expired group with all legs still working both stay armed. An
-        empty leg set (corruption) carries no exposure and is left for the
-        assembling-stage validation rather than broken here.
+        ``filled``. Missing or duplicate leg indices count as an unfinished
+        set once the deadline passes: a visible subset cannot prove that the
+        absent leg has no live order or exposure. A complete set of fully
+        filled legs (the success path) and a not-yet-expired group both stay
+        armed.
         """
-        if not legs:
-            return None
         if any(leg["status"] in _LEG_TERMINAL_NO_FILL_STATUSES for leg in legs):
             return _ARMED_LEG_TERMINAL_REASON
-        if now > group["fill_deadline"] and not all(
-            leg["status"] == PairedExecutionLegStatusEnum.FILLED.value for leg in legs
+        expected_leg_count = group["expected_leg_count"]
+        leg_set_complete = (
+            expected_leg_count >= 2
+            and len(legs) == expected_leg_count
+            and sorted(leg["leg_index"] for leg in legs) == list(range(expected_leg_count))
+            and all(leg["wallet_public_id"] == group["wallet_public_id"] for leg in legs)
+            and all(leg["operator_public_id"] == group["operator_public_id"] for leg in legs)
+            and compute_paired_group_key(
+                [(leg["exchange"], leg["instrument"], leg["mode"]) for leg in legs]
+            )
+            == group["group_key"]
+        )
+        if now > group["fill_deadline"] and (
+            not leg_set_complete
+            or not all(leg["status"] == PairedExecutionLegStatusEnum.FILLED.value for leg in legs)
         ):
             return _ARMED_FILL_TIMEOUT_REASON
         return None

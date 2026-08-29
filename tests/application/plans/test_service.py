@@ -3510,7 +3510,7 @@ class TestExecutionHelpers:
         plan = _cast(ExecutionPlanRow, _make_plan_row(filled_quantity=0.25))
         service._register_plan(plan, ManualOnceEvaluator())
 
-        target = service._resolve_execution_target(_make_execution(size=0.5))
+        target = service._resolve_execution_target(_make_execution(size=0.5, last_size=0.5))
 
         assert target is not None
         plan_public_id, resolved_plan, incoming_cumulative = target

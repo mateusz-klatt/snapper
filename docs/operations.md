@@ -204,10 +204,9 @@ outbox publish, the coordinator registers
 `client_order_id -> shard_key`, so the N>1 CID guard accepts the
 venue ACK/fill/cancel events only on the owning coordinator.
 
-Use `wallet_public_id=""` only for backward-compatible or explicitly
-single-wallet workflows where the wallet segment should be omitted.
-Signal-driven paper orders may still add a `strategy_tag`; REST
-manual orders intentionally do not.
+Do not submit `wallet_public_id=""`: command and signal intake require a
+canonical wallet UUID7 before ownership or gap tracking. Signal-driven paper
+orders may still add a `strategy_tag`; REST manual orders intentionally do not.
 
 ## Non-systemd deployments (contract)
 
@@ -1039,7 +1038,11 @@ operations on the node that receives them, so in the split topology
 under their coordinator) they cannot control a process owned by a
 different container. For STRATEGY targets, local start requires effective
 `START_STRATEGIES` and local stop requires effective `STOP_STRATEGIES`; both
-operations require effective `MANAGE_PROCESSES` for non-strategy targets. The
+operations require effective `MANAGE_PROCESSES` for non-strategy targets. A
+local STRATEGY start accepts no parameter overrides and revalidates the complete
+persisted scope immediately before spawning: final operator membership, an
+active mode-matched wallet accessible to that operator, every declared nested
+identity, an active wallet grant, and live-output coverage. The
 persistent, cross-container-safe control is
 `PATCH /api/processes/<name>/desired-state`. Non-strategy targets require
 effective `MANAGE_PROCESSES`; a STRATEGY `enable` requires effective
@@ -1053,13 +1056,15 @@ reconcile loop converges the running state. A `restart` requires the process
 to be enabled (409 otherwise) and a client-minted `restart_nonce`
 (`^[A-Za-z0-9_-]+$`, 8-64 chars, 422 if missing; idempotent — resending the
 same nonce does not double-bounce). A per-wallet executor instance (404) and a
-bare executor template (422) have no desired-state row; enabling a STRATEGY
-re-runs the operator/wallet/grant scope check fail-closed before the write.
+bare executor template (422) have no desired-state row; enabling or restarting a
+STRATEGY re-runs that complete scope check fail-closed on a copy before the
+desired-state write, without replacing its persisted parameters.
 
 `POST /api/processes` uses the same target-aware model when it creates a
-configuration. A STRATEGY target requires effective `CONFIGURE_STRATEGIES` and,
-when created enabled, effective `START_STRATEGIES`; a non-strategy target
-requires effective `MANAGE_PROCESSES`.
+configuration. Every STRATEGY target, including a disabled one, requires
+effective `CONFIGURE_STRATEGIES` plus a valid canonical operator/wallet/grant
+scope; creating it enabled additionally requires effective `START_STRATEGIES`.
+A non-strategy target requires effective `MANAGE_PROCESSES`.
 
 ### Retargeting a strategy's scope (restart required)
 
@@ -1068,18 +1073,21 @@ config's scope (operator / wallet / AI-reviewer reference-identity
 params) without hand-editing the config JSON. It requires effective
 `CONFIGURE_STRATEGIES`; cookie-authenticated requests also require CSRF. The
 route fully enforces the caller's authorization at edit time via
-`_enforce_strategy_scope` (operator membership, wallet grant, output coverage
-→ 403/400). A non-strategy target → 400, an
+`_enforce_strategy_scope`: final operator membership, an active mode-matched
+wallet accessible to that operator, active declared nested identities, an
+active wallet grant, and live-output coverage (→ 403/400). A non-strategy target → 400, an
 executor instance / unknown name → 404, a bare executor template → 422,
 and an undeclared reference-identity key → 400. `operator_public_id` /
-`wallet_public_id` may be a concrete public_id or a `label:<name>`
+`wallet_public_id` may be a concrete UUID7 or a `label:<name>`
 reference: a label is resolved at edit time scope-qualified to the
 caller's own operator memberships (so it can never resolve outside the
 caller's authority), and an in-scope unambiguous label is accepted while
 a blank/unresolved/ambiguous label → 400 and a concrete foreign operator
-→ 403. The value is persisted verbatim — a `label:` reference is stored
-as-is and resolved to a concrete UUID only at the next (re)start (the
-authorization check runs on a throwaway resolved copy). The edit does NOT
+→ 403. The final operator and wallet are UUID7-validated, canonicalized, and
+persisted as concrete IDs; declared nested label or UUID7 references are likewise
+resolved or validated in the final operator scope and persisted canonically. The
+same complete validation runs again at every start, including watchdog respawn.
+The edit does NOT
 restart the process: the
 response carries `restart_required: true` (surfaced in the UI as a
 "restart required" banner) and the new scope takes effect only on the

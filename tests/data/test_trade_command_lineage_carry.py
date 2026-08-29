@@ -22,6 +22,8 @@ import pytest
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 
+_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+
 
 def _lineage_row(
     now: datetime,
@@ -68,7 +70,7 @@ def _lineage_row(
         "session_id": "s1",
         "sequence_id": sequence_id,
         "timestamp": now,
-        "wallet_public_id": "wal-1",
+        "wallet_public_id": _WALLET_PUBLIC_ID,
         "user_public_id": "user-1",
         "source_surface": "strategy",
         "signal_public_id": "sig-abc",

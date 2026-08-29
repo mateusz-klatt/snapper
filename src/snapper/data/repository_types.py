@@ -2103,7 +2103,7 @@ class TradeCommandInsertRow(TypedDict, total=False):
     timestamp: datetime
     idempotency_key: str | None
     supersedes_command_id: str | None
-    wallet_public_id: str
+    wallet_public_id: Required[str]
     operator_public_id: str | None
     user_public_id: str | None
     plan_public_id: str | None
@@ -2149,7 +2149,7 @@ class VenueEventInsertRow(TypedDict, total=False):
     error: str | None
     venue_timestamp: datetime | None
     payload_json: str | None
-    wallet_public_id: str
+    wallet_public_id: Required[str]
     liquidity_role: str
     paired_group_id: str | None
 
@@ -2157,9 +2157,9 @@ class VenueEventInsertRow(TypedDict, total=False):
 class PairedExecutionGroupInsertRow(TypedDict, total=False):
     """Insert params for insert_paired_execution_group."""
 
-    public_id: str
-    wallet_public_id: str
-    operator_public_id: str | None
+    public_id: Required[str]
+    wallet_public_id: Required[str]
+    operator_public_id: Required[str]
     strategy_id: str
     policy: str
     expected_leg_count: int
@@ -2202,7 +2202,7 @@ class PairedExecutionLegInsertRow(TypedDict, total=False):
     """Insert params for insert_paired_execution_leg."""
 
     public_id: str
-    group_public_id: str
+    group_public_id: Required[str]
     leg_index: int
     exchange: str
     mode: str
@@ -2219,8 +2219,8 @@ class PairedExecutionLegInsertRow(TypedDict, total=False):
     compensated_signed_qty: float
     compensation_seq: int
     last_venue_event_id: int | None
-    wallet_public_id: str
-    operator_public_id: str | None
+    wallet_public_id: Required[str]
+    operator_public_id: Required[str]
     created_at: datetime
     session_id: str
     sequence_id: int
@@ -2262,12 +2262,12 @@ class PairedExecutionHaltInsertRow(TypedDict, total=False):
     """Insert params for insert_paired_execution_halt."""
 
     public_id: str
-    wallet_public_id: str
+    wallet_public_id: Required[str]
     operator_public_id: str | None
     strategy_id: str
     mode: str
     group_key: str
-    group_public_id: str
+    group_public_id: Required[str]
     reason: str
     created_at: datetime
     session_id: str

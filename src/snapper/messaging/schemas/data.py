@@ -33,9 +33,11 @@ System message classes:
     ReplayEndData: Historical data replay end marker.
 """
 
+import math
 from datetime import datetime
 from typing import Literal
 from typing import Self
+from uuid import UUID
 
 from pydantic import Field
 from pydantic import model_validator
@@ -43,6 +45,7 @@ from pydantic import model_validator
 from snapper.api.schemas.base import StrictBody
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.api.schemas.portfolio import PortfolioReconciliationView
+from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -58,6 +61,54 @@ from snapper.interface.websocket.schemas import FillStatus
 from snapper.interface.websocket.schemas import HealthStatus
 from snapper.interface.websocket.schemas import OrderType
 from snapper.interface.websocket.schemas import TradeSide
+
+
+def execution_amounts_are_valid(
+    *,
+    size: float,
+    price: float,
+    last_size: float,
+    last_price: float,
+    fee: float,
+) -> bool:
+    """Return whether cumulative and delta execution amounts are coherent.
+
+    Args:
+        size: Cumulative executed quantity.
+        price: Cumulative average execution price.
+        last_size: Incremental executed quantity in this frame.
+        last_price: Incremental execution price in this frame.
+        fee: Signed fee or rebate amount.
+
+    Returns:
+        True when all amounts and derived arithmetic are finite and coherent.
+    """
+    if not all(math.isfinite(value) for value in (size, price, last_size, last_price, fee)):
+        return False
+    if size < 0 or price < 0 or last_size < 0 or last_price < 0:
+        return False
+    if last_size > 0 and (price <= 0 or last_price <= 0):
+        return False
+    if last_size > size:
+        return False
+    cumulative_notional = size * price
+    incremental_notional = last_size * last_price
+    maximum_booked_quantity = last_size + abs(fee)
+    return all(
+        math.isfinite(value)
+        for value in (
+            cumulative_notional,
+            incremental_notional,
+            cumulative_notional + fee,
+            cumulative_notional - fee,
+            incremental_notional + fee,
+            incremental_notional - fee,
+            last_size + fee,
+            last_size - fee,
+            maximum_booked_quantity,
+            maximum_booked_quantity * last_price,
+        )
+    )
 
 
 class TickData(StrictDataSchema[Literal["tick"]]):
@@ -279,8 +330,9 @@ class SignalData(StrictDataSchema[Literal["signal"]]):
                 "a paired group requires paired_group_size, paired_group_index, "
                 "paired_group_policy and paired_group_key alongside paired_group_id"
             )
-        if not self.paired_group_id.strip():
-            raise ValueError("paired_group_id must be a non-empty group identifier")
+        if not is_uuid7(self.paired_group_id):
+            raise ValueError("paired_group_id must be a valid UUID7 group identifier")
+        self.paired_group_id = str(UUID(self.paired_group_id))
         if not self.paired_group_key.strip():
             raise ValueError("paired_group_key must be a non-empty group key")
         if size < 2:
@@ -338,6 +390,19 @@ class ExecutionData(StrictDataSchema[Literal["execution"]]):
     paired_group_size: int | None = None
     paired_group_index: int | None = None
     paired_group_policy: PairedExecutionPolicy | None = None
+
+    @model_validator(mode="after")
+    def _execution_amounts_are_finite_and_coherent(self) -> Self:
+        """Reject non-finite, negative, or internally inconsistent fill amounts."""
+        if not execution_amounts_are_valid(
+            size=self.size,
+            price=self.price,
+            last_size=self.last_size,
+            last_price=self.last_price,
+            fee=self.fee,
+        ):
+            raise ValueError("execution quantities and prices must be finite and coherent")
+        return self
 
 
 class OrderData(StrictDataSchema[Literal["order"]]):

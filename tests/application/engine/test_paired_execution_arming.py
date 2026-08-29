@@ -12,6 +12,9 @@ from datetime import datetime
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+from typing import NotRequired
+from typing import TypedDict
+from typing import Unpack
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -25,6 +28,7 @@ from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventRow
@@ -37,6 +41,24 @@ from snapper.messaging.schemas.data import SignalData
 _GROUP_KEY = "kraken:BTC-USD:live|kraken:ETH-USD:live"
 _BTC_SHARD = "kraken.BTC-USD.live"
 _ETH_SHARD = "kraken.ETH-USD.live"
+_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-cccccccccccc"
+_GROUP_ID = "01975a8b-3c7d-7000-8001-000000000001"
+_GROUP_A = "01975a8b-3c7d-7000-8001-000000000002"
+_GROUP_B = "01975a8b-3c7d-7000-8001-000000000003"
+_GROUP_BAD = "01975a8b-3c7d-7000-8001-000000000004"
+_GROUP_C = "01975a8b-3c7d-7000-8001-000000000005"
+_GROUP_CW = "01975a8b-3c7d-7000-8001-000000000006"
+_GROUP_F = "01975a8b-3c7d-7000-8001-000000000007"
+_GROUP_GOOD = "01975a8b-3c7d-7000-8001-000000000008"
+_GROUP_LA = "01975a8b-3c7d-7000-8001-000000000009"
+_GROUP_M = "01975a8b-3c7d-7000-8001-00000000000a"
+_GROUP_MIRROR = "01975a8b-3c7d-7000-8001-00000000000b"
+_GROUP_OLD = "01975a8b-3c7d-7000-8001-00000000000c"
+_GROUP_PRIOR = "01975a8b-3c7d-7000-8001-00000000000d"
+_GROUP_R = "01975a8b-3c7d-7000-8001-00000000000e"
+_GROUP_T = "01975a8b-3c7d-7000-8001-00000000000f"
+_GROUP_TB = "01975a8b-3c7d-7000-8001-000000000010"
 
 
 @pytest.fixture
@@ -83,6 +105,8 @@ def _standalone_signal(instrument: str = "BTC-USD", strength: float = 0.0) -> Si
         reason="test",
         price=50000.0,
         strategy_name="pairs-alpha",
+        wallet_public_id=_WALLET_PUBLIC_ID,
+        operator_public_id=_OPERATOR_PUBLIC_ID,
         fired_at=datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
     )
 
@@ -91,7 +115,7 @@ def _grouped_signal(
     *,
     instrument: str,
     index: int,
-    group_id: str = "grp-1",
+    group_id: str = _GROUP_ID,
     size: int = 2,
     group_key: str = _GROUP_KEY,
 ) -> SignalData:
@@ -109,6 +133,8 @@ def _grouped_signal(
         reason="test",
         price=50000.0,
         strategy_name="pairs-alpha",
+        wallet_public_id=_WALLET_PUBLIC_ID,
+        operator_public_id=_OPERATOR_PUBLIC_ID,
         fired_at=datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
         paired_group_id=group_id,
         paired_group_size=size,
@@ -120,7 +146,66 @@ def _grouped_signal(
 
 def _engine_stub(instrument: str) -> Any:
     """Return a minimal engine exposing the attrs the leg row reads."""
-    return SimpleNamespace(exchange="kraken", mode="live", _shard_key=f"kraken.{instrument}.live")
+    return SimpleNamespace(
+        exchange="kraken",
+        mode="live",
+        _shard_key=f"kraken.{instrument}.live",
+        wallet_public_id=_WALLET_PUBLIC_ID,
+        operator_public_id=_OPERATOR_PUBLIC_ID,
+    )
+
+
+class _GroupCommandDetails(TypedDict):
+    """Required and optional trailing fields for a grouped command."""
+
+    signal_public_id: str
+    shard_key: NotRequired[str | None]
+    side: NotRequired[str]
+    quantity: NotRequired[float]
+    supersedes_command_id: NotRequired[str | None]
+
+
+async def _insert_group_command(
+    coord: TraderCoordinator,
+    *,
+    public_id: str,
+    group_public_id: str,
+    instrument: str,
+    client_order_id: str,
+    **details: Unpack[_GroupCommandDetails],
+) -> None:
+    """Insert the current original command bound to one grouped leg."""
+    resolved_shard_key = details.get("shard_key") or f"kraken.{instrument}.live"
+    stamp = datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
+    async with _sql_repo(coord).session() as session:
+        session.add(
+            TradeCommand(
+                public_id=public_id,
+                command_type="submit",
+                shard_key=resolved_shard_key,
+                exchange="kraken",
+                instrument=instrument,
+                mode="live",
+                strategy_id="engine",
+                signal_public_id=details["signal_public_id"],
+                client_order_id=client_order_id,
+                venue_client_id=client_order_id,
+                side=details.get("side", "buy"),
+                order_type="market",
+                quantity=details.get("quantity", 1.0),
+                price=None,
+                status=TradeCommandStatusEnum.CREATED.value,
+                created_at=stamp,
+                correlation_id=group_public_id,
+                supersedes_command_id=details.get("supersedes_command_id"),
+                wallet_public_id=_WALLET_PUBLIC_ID,
+                operator_public_id=_OPERATOR_PUBLIC_ID,
+                session_id="00000000-0000-0000-0000-000000000003",
+                sequence_id=1,
+                timestamp=stamp,
+            )
+        )
+        await session.commit()
 
 
 def _outbox_mock(coord: TraderCoordinator) -> MagicMock:
@@ -143,7 +228,12 @@ async def test_ensure_group_returns_none_for_standalone_signal(
     When: the coordinator ensures the paired-execution group,
     Then: no group is created and no correlation id is returned.
     """
-    assert await _coord._ensure_paired_execution_group(_standalone_signal()) is None
+    assert (
+        await _coord._ensure_paired_execution_group(
+            _standalone_signal(), _WALLET_PUBLIC_ID, _OPERATOR_PUBLIC_ID
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -158,7 +248,10 @@ async def test_ensure_group_returns_none_for_non_sql_repository(
     """
     _coord.repository = AsyncMock()
     signal = _grouped_signal(instrument="BTC-USD", index=0)
-    assert await _coord._ensure_paired_execution_group(signal) is None
+    assert (
+        await _coord._ensure_paired_execution_group(signal, _WALLET_PUBLIC_ID, _OPERATOR_PUBLIC_ID)
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -187,13 +280,16 @@ async def test_ensure_group_returns_none_for_inconsistent_descriptor(
         price=50000.0,
         strategy_name="pairs-alpha",
         fired_at=datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
-        paired_group_id="grp-1",
+        paired_group_id=_GROUP_ID,
         paired_group_size=None,
         paired_group_index=0,
         paired_group_policy=None,
         paired_group_key=None,
     )
-    assert await _coord._ensure_paired_execution_group(signal) is None
+    assert (
+        await _coord._ensure_paired_execution_group(signal, _WALLET_PUBLIC_ID, _OPERATOR_PUBLIC_ID)
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -206,9 +302,11 @@ async def test_ensure_group_creates_assembling_group(_coord: TraderCoordinator) 
         expected leg count and canonical group key.
     """
     signal = _grouped_signal(instrument="BTC-USD", index=0)
-    result = await _coord._ensure_paired_execution_group(signal)
-    assert result == "grp-1"
-    group = await _sql_repo(_coord).get_paired_execution_group("grp-1", datetime.now(UTC))
+    result = await _coord._ensure_paired_execution_group(
+        signal, _WALLET_PUBLIC_ID, _OPERATOR_PUBLIC_ID
+    )
+    assert result == _GROUP_ID
+    group = await _sql_repo(_coord).get_paired_execution_group(_GROUP_ID, datetime.now(UTC))
     assert group is not None
     assert group["status"] == "assembling"
     assert group["expected_leg_count"] == 2
@@ -229,7 +327,7 @@ async def test_register_and_arm_noop_for_non_sql_repository(
     await _coord._register_and_arm_paired_leg(
         _grouped_signal(instrument="BTC-USD", index=0),
         _engine_stub("BTC-USD"),
-        group_public_id="grp-1",
+        group_public_id=_GROUP_ID,
         command_public_id="cmd-0",
         client_order_id="oid-0",
     )
@@ -260,7 +358,7 @@ async def test_register_and_arm_noop_when_leg_index_missing(
         price=50000.0,
         strategy_name="pairs-alpha",
         fired_at=datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
-        paired_group_id="grp-1",
+        paired_group_id=_GROUP_ID,
         paired_group_size=2,
         paired_group_index=None,
         paired_group_policy="simultaneous",
@@ -269,12 +367,12 @@ async def test_register_and_arm_noop_when_leg_index_missing(
     await _coord._register_and_arm_paired_leg(
         signal,
         _engine_stub("BTC-USD"),
-        group_public_id="grp-1",
+        group_public_id=_GROUP_ID,
         command_public_id="cmd-0",
         client_order_id="oid-0",
     )
     _outbox_mock(_coord).notify.assert_not_called()
-    legs = await _sql_repo(_coord).get_paired_execution_legs("grp-1", datetime.now(UTC))
+    legs = await _sql_repo(_coord).get_paired_execution_legs(_GROUP_ID, datetime.now(UTC))
     assert legs == []
 
 
@@ -289,21 +387,161 @@ async def test_register_leg_does_not_arm_when_incomplete(
     Then: the leg is registered bound to its command, the group stays
         assembling, and the outbox is not notified.
     """
-    await _coord._ensure_paired_execution_group(_grouped_signal(instrument="BTC-USD", index=0))
+    await _coord._ensure_paired_execution_group(
+        _grouped_signal(instrument="BTC-USD", index=0),
+        _WALLET_PUBLIC_ID,
+        _OPERATOR_PUBLIC_ID,
+    )
+    await _insert_group_command(
+        _coord,
+        public_id="cmd-0",
+        group_public_id=_GROUP_ID,
+        instrument="BTC-USD",
+        client_order_id="oid-0",
+        signal_public_id="sig-BTC-USD-0",
+    )
     await _coord._register_and_arm_paired_leg(
         _grouped_signal(instrument="BTC-USD", index=0),
         _engine_stub("BTC-USD"),
-        group_public_id="grp-1",
+        group_public_id=_GROUP_ID,
         command_public_id="cmd-0",
         client_order_id="oid-0",
     )
     _outbox_mock(_coord).notify.assert_not_called()
-    group = await _sql_repo(_coord).get_paired_execution_group("grp-1", datetime.now(UTC))
+    group = await _sql_repo(_coord).get_paired_execution_group(_GROUP_ID, datetime.now(UTC))
     assert group is not None
     assert group["status"] == "assembling"
-    legs = await _sql_repo(_coord).get_paired_execution_legs("grp-1", datetime.now(UTC))
+    legs = await _sql_repo(_coord).get_paired_execution_legs(_GROUP_ID, datetime.now(UTC))
     assert len(legs) == 1
     assert legs[0]["command_public_id"] == "cmd-0"
+
+
+@pytest.mark.asyncio
+async def test_register_leg_rejects_missing_durable_command(
+    _coord: TraderCoordinator,
+) -> None:
+    """A paired leg cannot register against a command absent from durable state.
+
+    Given: An assembling group and a grouped signal whose command was never inserted,
+    When: the coordinator registers the leg,
+    Then: it raises and leaves the durable leg set empty.
+    """
+    signal = _grouped_signal(instrument="BTC-USD", index=0)
+    await _coord._ensure_paired_execution_group(
+        signal,
+        _WALLET_PUBLIC_ID,
+        _OPERATOR_PUBLIC_ID,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="paired-execution leg requires its current durable trade command",
+    ):
+        await _coord._register_and_arm_paired_leg(
+            signal,
+            _engine_stub("BTC-USD"),
+            group_public_id=_GROUP_ID,
+            command_public_id="cmd-missing",
+            client_order_id="oid-missing",
+        )
+
+    assert (
+        await _sql_repo(_coord).get_paired_execution_legs(
+            _GROUP_ID,
+            datetime.now(UTC),
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_register_leg_persists_actual_durable_command_economics(
+    _coord: TraderCoordinator,
+) -> None:
+    """The leg records the actual command side, quantity, signal and CID.
+
+    Given: a durable grouped command whose economics differ from defaults,
+    When: the coordinator registers its paired leg,
+    Then: the leg carries the command's exact side, quantity, signal and client id.
+    """
+    signal = _grouped_signal(instrument="BTC-USD", index=0)
+    await _coord._ensure_paired_execution_group(
+        signal,
+        _WALLET_PUBLIC_ID,
+        _OPERATOR_PUBLIC_ID,
+    )
+    await _insert_group_command(
+        _coord,
+        public_id="cmd-0",
+        group_public_id=_GROUP_ID,
+        instrument="BTC-USD",
+        client_order_id="actual-cid",
+        signal_public_id=signal.public_id,
+        side="sell",
+        quantity=2.5,
+    )
+
+    await _coord._register_and_arm_paired_leg(
+        signal,
+        _engine_stub("BTC-USD"),
+        group_public_id=_GROUP_ID,
+        command_public_id="cmd-0",
+        client_order_id="actual-cid",
+    )
+
+    legs = await _sql_repo(_coord).get_paired_execution_legs(_GROUP_ID, datetime.now(UTC))
+    assert len(legs) == 1
+    assert legs[0]["side"] == "sell"
+    assert legs[0]["target_qty"] == pytest.approx(2.5)
+    assert legs[0]["client_order_id"] == "actual-cid"
+    assert legs[0]["signal_public_id"] == signal.public_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command_overrides",
+    [
+        {"group_public_id": _GROUP_A},
+        {"signal_public_id": "sig-wrong"},
+        {"supersedes_command_id": "prior-command"},
+    ],
+)
+async def test_register_leg_rejects_wrong_command_lineage(
+    _coord: TraderCoordinator,
+    command_overrides: dict[str, Any],
+) -> None:
+    """Correlation, signal and original-command lineage must match the leg.
+
+    Given: a grouped command with one mismatched lineage field,
+    When: the coordinator tries to register the paired leg,
+    Then: registration raises and no durable leg is created.
+    """
+    signal = _grouped_signal(instrument="BTC-USD", index=0)
+    await _coord._ensure_paired_execution_group(
+        signal,
+        _WALLET_PUBLIC_ID,
+        _OPERATOR_PUBLIC_ID,
+    )
+    command_kwargs: dict[str, Any] = {
+        "public_id": "cmd-0",
+        "group_public_id": _GROUP_ID,
+        "instrument": "BTC-USD",
+        "client_order_id": "oid-0",
+        "signal_public_id": signal.public_id,
+    }
+    command_kwargs.update(command_overrides)
+    await _insert_group_command(_coord, **command_kwargs)
+
+    with pytest.raises(ValueError, match="does not match its current engine scope"):
+        await _coord._register_and_arm_paired_leg(
+            signal,
+            _engine_stub("BTC-USD"),
+            group_public_id=_GROUP_ID,
+            command_public_id="cmd-0",
+            client_order_id="oid-0",
+        )
+
+    assert await _sql_repo(_coord).get_paired_execution_legs(_GROUP_ID, datetime.now(UTC)) == []
 
 
 @pytest.mark.asyncio
@@ -319,11 +557,31 @@ async def test_second_leg_arms_group_and_notifies_outbox(
     Then: the validated CAS arms the group exactly once and the outbox is
         notified so the held commands dispatch together.
     """
-    await _coord._ensure_paired_execution_group(_grouped_signal(instrument="BTC-USD", index=0))
+    await _coord._ensure_paired_execution_group(
+        _grouped_signal(instrument="BTC-USD", index=0),
+        _WALLET_PUBLIC_ID,
+        _OPERATOR_PUBLIC_ID,
+    )
+    await _insert_group_command(
+        _coord,
+        public_id="cmd-0",
+        group_public_id=_GROUP_ID,
+        instrument="BTC-USD",
+        client_order_id="oid-0",
+        signal_public_id="sig-BTC-USD-0",
+    )
+    await _insert_group_command(
+        _coord,
+        public_id="cmd-1",
+        group_public_id=_GROUP_ID,
+        instrument="ETH-USD",
+        client_order_id="oid-1",
+        signal_public_id="sig-ETH-USD-1",
+    )
     await _coord._register_and_arm_paired_leg(
         _grouped_signal(instrument="BTC-USD", index=0),
         _engine_stub("BTC-USD"),
-        group_public_id="grp-1",
+        group_public_id=_GROUP_ID,
         command_public_id="cmd-0",
         client_order_id="oid-0",
     )
@@ -331,12 +589,12 @@ async def test_second_leg_arms_group_and_notifies_outbox(
     await _coord._register_and_arm_paired_leg(
         _grouped_signal(instrument="ETH-USD", index=1),
         _engine_stub("ETH-USD"),
-        group_public_id="grp-1",
+        group_public_id=_GROUP_ID,
         command_public_id="cmd-1",
         client_order_id="oid-1",
     )
     _outbox_mock(_coord).notify.assert_called_once()
-    group = await _sql_repo(_coord).get_paired_execution_group("grp-1", datetime.now(UTC))
+    group = await _sql_repo(_coord).get_paired_execution_group(_GROUP_ID, datetime.now(UTC))
     assert group is not None
     assert group["status"] == "armed"
 
@@ -356,10 +614,19 @@ async def test_on_signal_grouped_ensures_group_and_registers_leg(
     """
     _coord._current_topic = "signals.kraken.BTC-USD.live"
     await _coord._on_signal(_standalone_signal())
-    engine = _coord.engines["BTC-USD@kraken-live"]
+    engine = _coord.engines["BTC-USD@kraken-live-waaaaaaaaaaaa"]
 
     async def _stub_execute(*_args: Any, **_kwargs: Any) -> str:
         engine.pending_client_order_id = "oid-btc"
+        await _insert_group_command(
+            _coord,
+            public_id="cmd-btc",
+            group_public_id=_GROUP_ID,
+            instrument="BTC-USD",
+            client_order_id="oid-btc",
+            signal_public_id="sig-BTC-USD-0",
+            shard_key=engine._shard_key,
+        )
         return "cmd-btc"
 
     engine.execute_desired_units = AsyncMock(side_effect=_stub_execute)
@@ -367,21 +634,21 @@ async def test_on_signal_grouped_ensures_group_and_registers_leg(
     await _coord._on_signal(_grouped_signal(instrument="BTC-USD", index=0))
 
     _outbox_mock(_coord).notify.assert_not_called()
-    legs = await _sql_repo(_coord).get_paired_execution_legs("grp-1", datetime.now(UTC))
+    legs = await _sql_repo(_coord).get_paired_execution_legs(_GROUP_ID, datetime.now(UTC))
     assert len(legs) == 1
     assert legs[0]["command_public_id"] == "cmd-btc"
     assert legs[0]["client_order_id"] == "oid-btc"
     assert legs[0]["leg_index"] == 0
-    assert legs[0]["shard_key"] == "kraken.BTC-USD.live"
+    assert legs[0]["shard_key"] == "kraken.BTC-USD.live.waaaaaaaaaaaa"
 
 
 async def _insert_scope_halt(
     repo: SQLAlchemyRepository,
     *,
-    wallet_public_id: str = "",
+    wallet_public_id: str = _WALLET_PUBLIC_ID,
     strategy_id: str = "pairs-alpha",
     group_key: str = _GROUP_KEY,
-    group_public_id: str = "grp-prior",
+    group_public_id: str = _GROUP_PRIOR,
     reason: str = "paired-execution group broken",
 ) -> None:
     """Insert an active durable halt for a (wallet, strategy, group_key) scope."""
@@ -389,7 +656,7 @@ async def _insert_scope_halt(
     await repo.insert_paired_execution_halt(
         {
             "wallet_public_id": wallet_public_id,
-            "operator_public_id": None,
+            "operator_public_id": _OPERATOR_PUBLIC_ID,
             "strategy_id": strategy_id,
             "mode": "live",
             "group_key": group_key,
@@ -416,8 +683,8 @@ async def _insert_guard_group(
     await repo.insert_paired_execution_group(
         {
             "public_id": public_id,
-            "wallet_public_id": "",
-            "operator_public_id": None,
+            "wallet_public_id": _WALLET_PUBLIC_ID,
+            "operator_public_id": _OPERATOR_PUBLIC_ID,
             "strategy_id": "pairs-alpha",
             "policy": "simultaneous",
             "expected_leg_count": 2,
@@ -450,34 +717,36 @@ async def _insert_guard_leg(
     compensation_seq: int = 0,
     status: str = "pending",
 ) -> None:
-    """Insert a paired-execution leg for recovery / fill-projection tests."""
+    """Insert an explicitly historical leg for recovery projection tests."""
     stamp = timestamp if timestamp is not None else datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
-    await repo.insert_paired_execution_leg(
-        {
-            "public_id": public_id,
-            "group_public_id": group_public_id,
-            "leg_index": leg_index,
-            "exchange": "kraken",
-            "mode": "live",
-            "instrument": instrument,
-            "shard_key": shard_key,
-            "side": side,
-            "target_qty": 1.0,
-            "signal_public_id": f"sig-{public_id}",
-            "command_public_id": command_public_id,
-            "client_order_id": client_order_id,
-            "filled_signed_qty": filled_signed_qty,
-            "compensated_signed_qty": compensated_signed_qty,
-            "compensation_seq": compensation_seq,
-            "status": status,
-            "wallet_public_id": "",
-            "operator_public_id": None,
-            "created_at": stamp,
-            "session_id": "00000000-0000-0000-0000-000000000003",
-            "sequence_id": 1,
-            "timestamp": stamp,
-        }
-    )
+    async with repo.session() as session:
+        session.add(
+            PairedExecutionLeg(
+                public_id=public_id,
+                group_public_id=group_public_id,
+                leg_index=leg_index,
+                exchange="kraken",
+                mode="live",
+                instrument=instrument,
+                shard_key=shard_key,
+                side=side,
+                target_qty=1.0,
+                signal_public_id=f"sig-{public_id}",
+                command_public_id=command_public_id,
+                client_order_id=client_order_id,
+                filled_signed_qty=filled_signed_qty,
+                compensated_signed_qty=compensated_signed_qty,
+                compensation_seq=compensation_seq,
+                status=status,
+                wallet_public_id=_WALLET_PUBLIC_ID,
+                operator_public_id=_OPERATOR_PUBLIC_ID,
+                created_at=stamp,
+                session_id="00000000-0000-0000-0000-000000000003",
+                sequence_id=1,
+                timestamp=stamp,
+            )
+        )
+        await session.commit()
 
 
 async def _insert_flatten_cmd(
@@ -516,7 +785,8 @@ async def _insert_flatten_cmd(
                 idempotency_key=(
                     f"flatten:{client_order_id}" if idempotency_key is None else idempotency_key
                 ),
-                wallet_public_id="",
+                wallet_public_id=_WALLET_PUBLIC_ID,
+                operator_public_id=_OPERATOR_PUBLIC_ID,
                 session_id="00000000-0000-0000-0000-000000000003",
                 sequence_id=1,
                 timestamp=stamp,
@@ -567,7 +837,10 @@ async def test_halt_block_returns_false_for_standalone_signal(
     Then: it returns False so the cheap in-memory shard gate alone governs
         non-grouped signals.
     """
-    assert await _coord._grouped_signal_blocked_by_halt(_standalone_signal()) is False
+    assert (
+        await _coord._grouped_signal_blocked_by_halt(_standalone_signal(), _WALLET_PUBLIC_ID)
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -595,13 +868,13 @@ async def test_halt_block_returns_false_when_group_key_missing(
         price=50000.0,
         strategy_name="pairs-alpha",
         fired_at=datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
-        paired_group_id="grp-1",
+        paired_group_id=_GROUP_ID,
         paired_group_size=2,
         paired_group_index=0,
         paired_group_policy="simultaneous",
         paired_group_key=None,
     )
-    assert await _coord._grouped_signal_blocked_by_halt(signal) is False
+    assert await _coord._grouped_signal_blocked_by_halt(signal, _WALLET_PUBLIC_ID) is False
 
 
 @pytest.mark.asyncio
@@ -617,7 +890,9 @@ async def test_halt_block_returns_false_for_non_sql_repository(
     """
     _coord.repository = AsyncMock()
     assert (
-        await _coord._grouped_signal_blocked_by_halt(_grouped_signal(instrument="BTC-USD", index=0))
+        await _coord._grouped_signal_blocked_by_halt(
+            _grouped_signal(instrument="BTC-USD", index=0), _WALLET_PUBLIC_ID
+        )
         is False
     )
 
@@ -633,7 +908,9 @@ async def test_halt_block_returns_false_when_no_active_halt(
     Then: it returns False so the group can assemble normally.
     """
     assert (
-        await _coord._grouped_signal_blocked_by_halt(_grouped_signal(instrument="BTC-USD", index=0))
+        await _coord._grouped_signal_blocked_by_halt(
+            _grouped_signal(instrument="BTC-USD", index=0), _WALLET_PUBLIC_ID
+        )
         is False
     )
 
@@ -650,29 +927,31 @@ async def test_halt_block_returns_true_when_pair_scope_halted(
     """
     await _insert_scope_halt(_sql_repo(_coord))
     assert (
-        await _coord._grouped_signal_blocked_by_halt(_grouped_signal(instrument="BTC-USD", index=0))
+        await _coord._grouped_signal_blocked_by_halt(
+            _grouped_signal(instrument="BTC-USD", index=0), _WALLET_PUBLIC_ID
+        )
         is True
     )
 
 
 @pytest.mark.asyncio
-async def test_halt_block_fails_closed_on_db_error(
+async def test_halt_block_propagates_db_error_for_watchdog_recovery(
     _coord: TraderCoordinator,
 ) -> None:
-    """A DB error during the halt check drops the grouped signal (fail closed).
+    """A DB error during the halt check reaches watchdog recovery.
 
     Given: a SQL repository whose halt query raises,
     When: the grouped halt fast-reject runs,
-    Then: it returns True so a DB outage can never let a new grouped group open
-        unchecked on a possibly-halted pair.
+    Then: the failure propagates so a live listener cannot silently drop every
+        grouped signal while the watchdog remains unaware.
     """
     _sql_repo(_coord).get_active_paired_execution_halt = AsyncMock(
         side_effect=RuntimeError("db down")
     )
-    assert (
-        await _coord._grouped_signal_blocked_by_halt(_grouped_signal(instrument="BTC-USD", index=0))
-        is True
-    )
+    with pytest.raises(RuntimeError, match="db down"):
+        await _coord._grouped_signal_blocked_by_halt(
+            _grouped_signal(instrument="BTC-USD", index=0), _WALLET_PUBLIC_ID
+        )
 
 
 @pytest.mark.asyncio
@@ -692,7 +971,7 @@ async def test_on_signal_drops_grouped_signal_when_pair_scope_halted(
     await _insert_scope_halt(_sql_repo(_coord))
     _coord._current_topic = "signals.kraken.BTC-USD.live"
     await _coord._on_signal(_grouped_signal(instrument="BTC-USD", index=0))
-    group = await _sql_repo(_coord).get_paired_execution_group("grp-1", datetime.now(UTC))
+    group = await _sql_repo(_coord).get_paired_execution_group(_GROUP_ID, datetime.now(UTC))
     assert group is None
 
 
@@ -721,15 +1000,15 @@ async def test_guard_recovery_skips_without_ownership(_coord: TraderCoordinator)
     Then: nothing is halted — ownership is required to scope owned legs.
     """
     _coord._ownership = None
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-0",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
     await _coord._recover_paired_execution_guard_state()
     assert _coord.trade_service.is_halted(_BTC_SHARD) is False
 
@@ -748,20 +1027,20 @@ async def test_guard_recovery_mirrors_owned_halt_and_wakes_outbox(
         group's held commands re-dispatch without waiting for the first poll.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-b",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_ETH_SHARD,
         instrument="ETH-USD",
@@ -781,15 +1060,15 @@ async def test_guard_recovery_skips_non_owned_shard(_coord: TraderCoordinator) -
     Then: the non-owned shard is left un-halted for its owning coordinator.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=2)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-b",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
     await _coord._recover_paired_execution_guard_state()
     assert _coord.trade_service.is_halted(_BTC_SHARD) is False
 
@@ -806,16 +1085,18 @@ async def test_guard_recovery_does_not_restore_cleared_halt(_coord: TraderCoordi
         still-broken group).
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-b",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
-    halt = await _sql_repo(_coord).get_active_paired_execution_halt("", "pairs-alpha", _GROUP_KEY)
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
+    halt = await _sql_repo(_coord).get_active_paired_execution_halt(
+        _WALLET_PUBLIC_ID, "pairs-alpha", _GROUP_KEY
+    )
     assert halt is not None
     await _sql_repo(_coord).clear_paired_execution_halt(halt["public_id"], datetime.now(UTC))
     await _coord._recover_paired_execution_guard_state()
@@ -835,11 +1116,11 @@ async def test_guard_recovery_does_not_wake_outbox_without_owned_armed_leg(
         re-dispatch.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=2)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
@@ -858,20 +1139,20 @@ async def test_guard_recovery_mirrors_halt_even_without_outbox(_coord: TraderCoo
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
     _coord.outbox = None
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-b",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_ETH_SHARD,
         instrument="ETH-USD",
@@ -894,11 +1175,11 @@ async def test_guard_recovery_halt_mirror_failure_still_wakes_outbox(
         the independent re-dispatch kick nor blocks startup.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_ETH_SHARD,
         instrument="ETH-USD",
@@ -924,15 +1205,15 @@ async def test_guard_recovery_outbox_wake_failure_keeps_halt_mirror(
         mirror nor blocks startup.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-b",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
     _sql_repo(_coord).list_active_paired_execution_groups = AsyncMock(
         side_effect=RuntimeError("db down")
     )
@@ -955,16 +1236,16 @@ async def test_guard_recovery_mirrors_owned_halt_for_clock_skewed_future_leg(
         a future-stamped leg and leave the shard un-halted until the next scan.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-b", status="broken")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_B, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-b",
-        group_public_id="grp-b",
+        group_public_id=_GROUP_B,
         leg_index=0,
         shard_key=_BTC_SHARD,
         timestamp=datetime(2099, 1, 1, tzinfo=UTC),
     )
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-b")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_B)
     await _coord._recover_paired_execution_guard_state()
     assert _coord.trade_service.is_halted(_BTC_SHARD) is True
 
@@ -983,15 +1264,15 @@ async def test_guard_recovery_per_halt_leg_error_does_not_skip_other_halts(
         the other halted pairs.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_scope_halt(_sql_repo(_coord), group_key=_GROUP_KEY, group_public_id="grp-bad")
+    await _insert_scope_halt(_sql_repo(_coord), group_key=_GROUP_KEY, group_public_id=_GROUP_BAD)
     await _insert_scope_halt(
         _sql_repo(_coord),
         group_key="kraken:ADA-USD:live|kraken:SOL-USD:live",
-        group_public_id="grp-good",
+        group_public_id=_GROUP_GOOD,
     )
 
     async def _legs(group_public_id: str) -> list[dict[str, str]]:
-        if group_public_id == "grp-bad":
+        if group_public_id == _GROUP_BAD:
             raise RuntimeError("db down")
         return [{"shard_key": _BTC_SHARD}]
 
@@ -1012,11 +1293,11 @@ async def test_project_leg_fill_sets_signed_cumulative_on_owned_buy_leg(
     Then: the leg records filled_signed_qty=+size and status FILLED, so the guard
         scanner sees real exposure on the pair.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-f", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_F, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-f",
-        group_public_id="grp-f",
+        group_public_id=_GROUP_F,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1027,7 +1308,7 @@ async def test_project_leg_fill_sets_signed_cumulative_on_owned_buy_leg(
         _fill(client_order_id="cid-1", side="buy", size=5.0, status="filled"),
         cast(VenueEventRow, {"id": 99}),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-f")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_F)
     assert legs[0]["filled_signed_qty"] == 5.0
     assert legs[0]["status"] == "filled"
     assert legs[0]["last_venue_event_id"] == 99
@@ -1044,11 +1325,11 @@ async def test_project_leg_fill_sell_leg_negative_qty_and_partial_status(
     Then: filled_signed_qty=-size and status PARTIALLY_FILLED, preserving the
         signed-qty model and the partial-vs-filled distinction.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-f", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_F, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-f",
-        group_public_id="grp-f",
+        group_public_id=_GROUP_F,
         leg_index=0,
         shard_key=_ETH_SHARD,
         instrument="ETH-USD",
@@ -1062,7 +1343,7 @@ async def test_project_leg_fill_sell_leg_negative_qty_and_partial_status(
         ),
         cast(VenueEventRow, {"id": 7}),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-f")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_F)
     assert legs[0]["filled_signed_qty"] == -4.0
     assert legs[0]["status"] == "partially_filled"
 
@@ -1102,11 +1383,11 @@ async def test_project_leg_fill_routes_flatten_fill_to_compensation_when_enabled
     monkeypatch.setattr(
         trader_module._bootstrap_settings, "paired_execution_guard_enabled", True, raising=True
     )
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-c", status="compensating")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_C, status="compensating")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-c",
-        group_public_id="grp-c",
+        group_public_id=_GROUP_C,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1127,7 +1408,7 @@ async def test_project_leg_fill_routes_flatten_fill_to_compensation_when_enabled
         _fill(client_order_id="flat", side="sell", size=5.0, status="filled"),
         cast(VenueEventRow, {"id": 1}),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-c")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_C)
     assert legs[0]["compensated_signed_qty"] == 5.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FLATTENED.value
 
@@ -1164,11 +1445,11 @@ async def test_project_leg_fill_late_original_fill_reopens_flattened_leg(
     Then: filled grows to +15, the open residual reappears (+5) and the leg reopens
         to FILLED so the guard sweep re-flattens the residual.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-la", status="compensating")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_LA, status="compensating")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-la",
-        group_public_id="grp-la",
+        group_public_id=_GROUP_LA,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1182,7 +1463,7 @@ async def test_project_leg_fill_late_original_fill_reopens_flattened_leg(
         _fill(client_order_id="orig-la", side="buy", size=15.0, status="filled"),
         cast(VenueEventRow, {"id": 2}),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-la")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_LA)
     assert legs[0]["filled_signed_qty"] == 15.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FILLED.value
 
@@ -1206,11 +1487,11 @@ async def test_project_leg_terminal_routes_flatten_cancel_to_compensation(
     monkeypatch.setattr(
         trader_module._bootstrap_settings, "paired_execution_guard_enabled", True, raising=True
     )
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-tb", status="compensating")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_TB, status="compensating")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-tb",
-        group_public_id="grp-tb",
+        group_public_id=_GROUP_TB,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1227,11 +1508,11 @@ async def test_project_leg_terminal_routes_flatten_cancel_to_compensation(
         client_order_id="flat-tb",
         side="sell",
         quantity=10.0,
-        idempotency_key="paired:grp-tb:leg-tb:flatten:1",
+        idempotency_key=f"paired:{_GROUP_TB}:leg-tb:flatten:1",
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="flat-tb", cum_fill_size=4.0)
     await _coord._project_paired_execution_leg_terminal("flat-tb", "cancelled", "exch-flat-tb")
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-tb")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_TB)
     assert legs[0]["compensated_signed_qty"] == 4.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FILLED.value
 
@@ -1253,11 +1534,11 @@ async def test_recover_leg_fills_reprojects_compensation_when_enabled(
         trader_module._bootstrap_settings, "paired_execution_guard_enabled", True, raising=True
     )
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-r", status="compensating")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_R, status="compensating")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-r",
-        group_public_id="grp-r",
+        group_public_id=_GROUP_R,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1275,7 +1556,7 @@ async def test_recover_leg_fills_reprojects_compensation_when_enabled(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="flat-r", cum_fill_size=5.0)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-r")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_R)
     assert legs[0]["compensated_signed_qty"] == 5.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FLATTENED.value
 
@@ -1298,11 +1579,11 @@ async def test_recover_leg_fills_covers_manual_intervention_group(
         trader_module._bootstrap_settings, "paired_execution_guard_enabled", True, raising=True
     )
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-m", status="manual_intervention")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_M, status="manual_intervention")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-m",
-        group_public_id="grp-m",
+        group_public_id=_GROUP_M,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1320,7 +1601,7 @@ async def test_recover_leg_fills_covers_manual_intervention_group(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="flat-m", cum_fill_size=5.0)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-m")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_M)
     assert legs[0]["compensated_signed_qty"] == 5.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.MANUAL_INTERVENTION.value
 
@@ -1375,11 +1656,11 @@ async def test_project_leg_terminal_marks_owned_leg_terminal(
     Then: the leg records the cancelled status and the new exchange_order_id, so
         the guard scanner's armed sweep can break the group on a terminal leg.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-t", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_T, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-t",
-        group_public_id="grp-t",
+        group_public_id=_GROUP_T,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1387,7 +1668,7 @@ async def test_project_leg_terminal_marks_owned_leg_terminal(
         status="working",
     )
     await _coord._project_paired_execution_leg_terminal("cid-t", "cancelled", "exch-new")
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-t")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_T)
     assert legs[0]["status"] == "cancelled"
     assert legs[0]["exchange_order_id"] == "exch-new"
 
@@ -1418,11 +1699,11 @@ async def test_handle_order_status_rejected_projects_leg_rejected(
     When: a 'rejected' order-status frame for that client_order_id is handled,
     Then: the leg becomes rejected — the armed sweep can break the group.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-t", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_T, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-t",
-        group_public_id="grp-t",
+        group_public_id=_GROUP_T,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-t",
@@ -1432,7 +1713,7 @@ async def test_handle_order_status_rejected_projects_leg_rejected(
         "orders.events.kraken.BTC-USD.rejected",
         _order_status(client_order_id="cid-t", status="rejected"),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-t")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_T)
     assert legs[0]["status"] == "rejected"
 
 
@@ -1446,11 +1727,11 @@ async def test_handle_order_status_accepted_does_not_project_leg(
     When: an 'accepted' order-status frame is handled,
     Then: the leg stays working — only terminal statuses break the leg.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-t", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_T, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-t",
-        group_public_id="grp-t",
+        group_public_id=_GROUP_T,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-t",
@@ -1460,7 +1741,7 @@ async def test_handle_order_status_accepted_does_not_project_leg(
         "orders.events.kraken.BTC-USD.accepted",
         _order_status(client_order_id="cid-t", status="accepted"),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-t")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_T)
     assert legs[0]["status"] == "working"
 
 
@@ -1478,11 +1759,11 @@ async def test_handle_order_event_terminal_projects_leg(
     When: a 'cancelled' / 'expired' order event for that id is handled,
     Then: the leg records the corresponding terminal status.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-t", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_T, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-t",
-        group_public_id="grp-t",
+        group_public_id=_GROUP_T,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-t",
@@ -1492,7 +1773,7 @@ async def test_handle_order_event_terminal_projects_leg(
         f"orders.events.kraken.BTC-USD.{event}",
         _order_event(client_order_id="cid-t", event=event),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-t")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_T)
     assert legs[0]["status"] == expected_status
 
 
@@ -1507,11 +1788,11 @@ async def test_handle_order_event_rejected_does_not_project_leg(
         rejection) is handled,
     Then: the leg stays working — the original order is still live.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-t", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_T, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-t",
-        group_public_id="grp-t",
+        group_public_id=_GROUP_T,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-t",
@@ -1521,7 +1802,7 @@ async def test_handle_order_event_rejected_does_not_project_leg(
         "orders.events.kraken.BTC-USD.rejected",
         _order_event(client_order_id="cid-t", event="rejected"),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-t")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_T)
     assert legs[0]["status"] == "working"
 
 
@@ -1541,7 +1822,7 @@ async def _insert_fill_event(
         {
             "event_type": event_type,
             "shard_key": shard_key,
-            "wallet_public_id": "",
+            "wallet_public_id": _WALLET_PUBLIC_ID,
             "exchange": "kraken",
             "instrument": instrument,
             "mode": "live",
@@ -1579,11 +1860,11 @@ async def test_recover_leg_fills_projects_owned_leg_from_venue_event(
         observed while the coordinator was down is restored for the guard scanner.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1592,7 +1873,7 @@ async def test_recover_leg_fills_projects_owned_leg_from_venue_event(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-1", cum_fill_size=5.0)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-a")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_A)
     assert legs[0]["filled_signed_qty"] == 5.0
     assert legs[0]["status"] == "filled"
 
@@ -1606,18 +1887,18 @@ async def test_recover_leg_fills_noop_when_no_venue_event(_coord: TraderCoordina
     Then: the leg stays at filled_signed_qty 0 — nothing to restore.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-1",
         status="armed",
     )
     await _coord._recover_paired_execution_leg_fills()
-    assert await _leg_fill_qty(_coord, group="grp-a") == 0.0
+    assert await _leg_fill_qty(_coord, group=_GROUP_A) == 0.0
 
 
 @pytest.mark.asyncio
@@ -1632,11 +1913,11 @@ async def test_recover_leg_fills_skips_non_owned_leg(_coord: TraderCoordinator) 
     ownership = ShardOwnership(instance_id=0, instance_count=2)
     not_owned = next(s for s in (_BTC_SHARD, _ETH_SHARD) if not ownership.owns(s))
     _coord._ownership = ownership
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=not_owned,
         client_order_id="cid-1",
@@ -1646,7 +1927,7 @@ async def test_recover_leg_fills_skips_non_owned_leg(_coord: TraderCoordinator) 
         _sql_repo(_coord), client_order_id="cid-1", cum_fill_size=5.0, shard_key=not_owned
     )
     await _coord._recover_paired_execution_leg_fills()
-    assert await _leg_fill_qty(_coord, group="grp-a") == 0.0
+    assert await _leg_fill_qty(_coord, group=_GROUP_A) == 0.0
 
 
 @pytest.mark.asyncio
@@ -1660,18 +1941,18 @@ async def test_recover_leg_fills_skips_leg_without_client_order_id(
     Then: it is skipped without error.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id=None,
         status="armed",
     )
     await _coord._recover_paired_execution_leg_fills()
-    assert await _leg_fill_qty(_coord, group="grp-a") == 0.0
+    assert await _leg_fill_qty(_coord, group=_GROUP_A) == 0.0
 
 
 @pytest.mark.asyncio
@@ -1687,34 +1968,20 @@ async def test_recover_leg_fills_monotonic_noop_for_already_projected_leg(
         live-projected leg is a recovery no-op.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
-    await _sql_repo(_coord).insert_paired_execution_leg(
-        {
-            "public_id": "leg-a",
-            "group_public_id": "grp-a",
-            "leg_index": 0,
-            "exchange": "kraken",
-            "mode": "live",
-            "instrument": "BTC-USD",
-            "shard_key": _BTC_SHARD,
-            "side": "buy",
-            "target_qty": 10.0,
-            "signal_public_id": "sig-leg-a",
-            "command_public_id": None,
-            "client_order_id": "cid-1",
-            "status": "partially_filled",
-            "filled_signed_qty": 8.0,
-            "wallet_public_id": "",
-            "operator_public_id": None,
-            "created_at": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
-            "session_id": "00000000-0000-0000-0000-000000000003",
-            "sequence_id": 1,
-            "timestamp": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
-        }
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
+    await _insert_guard_leg(
+        _sql_repo(_coord),
+        public_id="leg-a",
+        group_public_id=_GROUP_A,
+        leg_index=0,
+        shard_key=_BTC_SHARD,
+        client_order_id="cid-1",
+        status="partially_filled",
+        filled_signed_qty=8.0,
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-1", cum_fill_size=5.0)
     await _coord._recover_paired_execution_leg_fills()
-    assert await _leg_fill_qty(_coord, group="grp-a") == 8.0
+    assert await _leg_fill_qty(_coord, group=_GROUP_A) == 8.0
 
 
 @pytest.mark.asyncio
@@ -1730,11 +1997,11 @@ async def test_recover_leg_fills_sell_leg_partial_and_zero_cumulative(
         zero-cumulative leg stays at 0 (a 0 cumulative is a monotonic no-op).
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-sell",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_ETH_SHARD,
         instrument="ETH-USD",
@@ -1745,7 +2012,7 @@ async def test_recover_leg_fills_sell_leg_partial_and_zero_cumulative(
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-zero",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=1,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -1763,7 +2030,7 @@ async def test_recover_leg_fills_sell_leg_partial_and_zero_cumulative(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-zero", cum_fill_size=0.0)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-a")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_A)
     by_index = {leg["leg_index"]: leg for leg in legs}
     assert by_index[0]["filled_signed_qty"] == -4.0
     assert by_index[0]["status"] == "partially_filled"
@@ -1780,11 +2047,11 @@ async def test_recover_leg_fills_per_leg_failure_is_isolated(_coord: TraderCoord
         projected, so one bad leg never blocks the rest nor startup.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-bad",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-bad",
@@ -1793,7 +2060,7 @@ async def test_recover_leg_fills_per_leg_failure_is_isolated(_coord: TraderCoord
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-good",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=1,
         shard_key=_ETH_SHARD,
         instrument="ETH-USD",
@@ -1816,7 +2083,7 @@ async def test_recover_leg_fills_per_leg_failure_is_isolated(_coord: TraderCoord
 
     _sql_repo(_coord).get_max_cumulative_fill_venue_event = AsyncMock(side_effect=_maybe_raise)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-a")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_A)
     by_index = {leg["leg_index"]: leg for leg in legs}
     assert by_index[0]["filled_signed_qty"] == 0.0
     assert by_index[1]["filled_signed_qty"] == 3.0
@@ -1846,11 +2113,11 @@ async def test_recover_leg_fills_skips_without_ownership(_coord: TraderCoordinat
     Then: nothing is projected.
     """
     _coord._ownership = None
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-a", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_A, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-1",
@@ -1858,7 +2125,7 @@ async def test_recover_leg_fills_skips_without_ownership(_coord: TraderCoordinat
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-1", cum_fill_size=5.0)
     await _coord._recover_paired_execution_leg_fills()
-    assert await _leg_fill_qty(_coord, group="grp-a") == 0.0
+    assert await _leg_fill_qty(_coord, group=_GROUP_A) == 0.0
 
 
 @pytest.mark.asyncio
@@ -1877,14 +2144,14 @@ async def test_recover_leg_fills_includes_future_timestamped_group(
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
     await _insert_guard_group(
         _sql_repo(_coord),
-        public_id="grp-a",
+        public_id=_GROUP_A,
         status="armed",
         timestamp=datetime(2099, 1, 1, tzinfo=UTC),
     )
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-a",
-        group_public_id="grp-a",
+        group_public_id=_GROUP_A,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-1",
@@ -1892,7 +2159,7 @@ async def test_recover_leg_fills_includes_future_timestamped_group(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-1", cum_fill_size=5.0)
     await _coord._recover_paired_execution_leg_fills()
-    assert await _leg_fill_qty(_coord, group="grp-a") == 5.0
+    assert await _leg_fill_qty(_coord, group=_GROUP_A) == 5.0
 
 
 @pytest.mark.asyncio
@@ -1927,12 +2194,12 @@ async def test_recover_leg_fills_per_group_leg_read_failure_is_isolated(
         still projected, so one bad group never blocks the rest.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-bad", status="armed")
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-good", status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_BAD, status="armed")
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_GOOD, status="armed")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-good",
-        group_public_id="grp-good",
+        group_public_id=_GROUP_GOOD,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-good",
@@ -1942,14 +2209,14 @@ async def test_recover_leg_fills_per_group_leg_read_failure_is_isolated(
     real = _sql_repo(_coord).get_current_paired_execution_legs
 
     async def _maybe_raise(group_public_id: str) -> object:
-        if group_public_id == "grp-bad":
+        if group_public_id == _GROUP_BAD:
             raise RuntimeError("db down")
         return await real(group_public_id)
 
     _sql_repo(_coord).get_current_paired_execution_legs = AsyncMock(side_effect=_maybe_raise)
     await _coord._recover_paired_execution_leg_fills()
-    assert await real("grp-good") is not None
-    legs = await real("grp-good")
+    assert await real(_GROUP_GOOD) is not None
+    legs = await real(_GROUP_GOOD)
     assert next(leg["filled_signed_qty"] for leg in legs if leg["leg_index"] == 0) == 6.0
 
 
@@ -1964,19 +2231,19 @@ async def test_guard_recovery_mirror_uses_scope_reason_key(_coord: TraderCoordin
         release exactly this mirror.
     """
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
-    await _insert_scope_halt(_sql_repo(_coord), group_public_id="grp-mirror")
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-mirror", status="broken")
+    await _insert_scope_halt(_sql_repo(_coord), group_public_id=_GROUP_MIRROR)
+    await _insert_guard_group(_sql_repo(_coord), public_id=_GROUP_MIRROR, status="broken")
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-mirror",
-        group_public_id="grp-mirror",
+        group_public_id=_GROUP_MIRROR,
         leg_index=0,
         shard_key=_BTC_SHARD,
         client_order_id="cid-mirror",
     )
     await _coord._recover_paired_execution_guard_state()
     assert _coord.trade_service.is_halted(_BTC_SHARD) is True
-    expected_key = paired_halt_reason("", "pairs-alpha", _GROUP_KEY)
+    expected_key = paired_halt_reason(_WALLET_PUBLIC_ID, "pairs-alpha", _GROUP_KEY)
     assert _coord.trade_service.shard_halt_reasons_with_prefix("paired-execution:") == [
         (_BTC_SHARD, expected_key)
     ]
@@ -2003,14 +2270,14 @@ async def test_recover_leg_fills_reopens_recently_completed_group(
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
     await _insert_guard_group(
         _sql_repo(_coord),
-        public_id="grp-cw",
+        public_id=_GROUP_CW,
         status="completed",
         timestamp=datetime.now(UTC),
     )
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-cw",
-        group_public_id="grp-cw",
+        group_public_id=_GROUP_CW,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -2022,11 +2289,11 @@ async def test_recover_leg_fills_reopens_recently_completed_group(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-cw", cum_fill_size=8.0)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-cw")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_CW)
     assert legs[0]["filled_signed_qty"] == 8.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FILLED.value
     group = await _sql_repo(_coord).get_paired_execution_group(
-        "grp-cw", datetime.now(UTC) + timedelta(seconds=60)
+        _GROUP_CW, datetime.now(UTC) + timedelta(seconds=60)
     )
     assert group is not None
     assert group["status"] == "compensating"
@@ -2048,14 +2315,14 @@ async def test_recover_leg_fills_skips_group_completed_outside_window(
     _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
     await _insert_guard_group(
         _sql_repo(_coord),
-        public_id="grp-old",
+        public_id=_GROUP_OLD,
         status="completed",
         timestamp=datetime.now(UTC) - timedelta(days=10),
     )
     await _insert_guard_leg(
         _sql_repo(_coord),
         public_id="leg-old",
-        group_public_id="grp-old",
+        group_public_id=_GROUP_OLD,
         leg_index=0,
         shard_key=_BTC_SHARD,
         side="buy",
@@ -2067,11 +2334,11 @@ async def test_recover_leg_fills_skips_group_completed_outside_window(
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="cid-old", cum_fill_size=8.0)
     await _coord._recover_paired_execution_leg_fills()
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-old")
+    legs = await _sql_repo(_coord).get_current_paired_execution_legs(_GROUP_OLD)
     assert legs[0]["filled_signed_qty"] == 5.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FLATTENED.value
     group = await _sql_repo(_coord).get_paired_execution_group(
-        "grp-old", datetime.now(UTC) + timedelta(seconds=60)
+        _GROUP_OLD, datetime.now(UTC) + timedelta(seconds=60)
     )
     assert group is not None
     assert group["status"] == "completed"

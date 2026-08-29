@@ -6,11 +6,13 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from typing import Protocol
+from uuid import UUID
 
 from pydantic import ValidationError
 
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.core.ids import is_uuid7
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ProcessRoleEnum
@@ -22,7 +24,7 @@ from snapper.data.repository_types import UserOperatorMembershipRow
 
 _STRATEGY_PARAMETER_KEYS = frozenset(("inputs", "outputs"))
 _STRATEGY_OPERATOR_REQUIRED_DETAIL = (
-    "operator_public_id required for live strategy wallet resolution"
+    "operator_public_id required for execution-bound strategy wallet resolution"
 )
 _LABEL_REFERENCE_PREFIX = "label:"
 
@@ -102,14 +104,15 @@ class StrategyScopeRepository(WalletResolutionRepository, Protocol):
     async def get_user_operator_memberships(
         self, user_public_id: str, as_of: datetime
     ) -> list[UserOperatorMembershipRow]:
-        """Return active operator memberships for a user at ``as_of``.
+        """Return active operator memberships for an active user at ``as_of``.
 
         Args:
             user_public_id: User whose memberships to read.
             as_of: Temporal anchor for the active-membership query.
 
         Returns:
-            Active membership rows for the user.
+            Active membership rows for the user, or an empty list when the
+            user itself is inactive at the temporal anchor.
         """
         ...
 
@@ -320,6 +323,15 @@ def _string_parameter(parameters: dict[str, object], key: str) -> str:
     return ""
 
 
+def _canonical_uuid7_parameter(parameters: dict[str, object], key: str, value: str) -> str:
+    """Validate and canonicalize one resolved execution identity."""
+    if not is_uuid7(value):
+        raise StrategyScopeError(f"{key} must be a valid UUID7")
+    canonical = str(UUID(value))
+    parameters[key] = canonical
+    return canonical
+
+
 def _raise_missing_strategy_operator() -> None:
     """Raise the canonical missing-operator strategy error."""
     raise StrategyScopeError(_STRATEGY_OPERATOR_REQUIRED_DETAIL)
@@ -524,11 +536,11 @@ async def _resolve_scope_reference_labels(
 ) -> None:
     """Rewrite ``label:`` operator and wallet references in place.
 
-    Only ``label:``-prefixed values are touched: empty strings and any
-    other value (a canonical public ID or a legacy explicit ID) pass
-    through unchanged, preserving the empty-wallet autolookup and
-    explicit-ID paths. Resolution is fail-closed — zero or multiple active
-    matches raise rather than silently mis-scoping the launch. The
+    Only ``label:``-prefixed values are touched: empty strings and explicit
+    UUID7 values pass through here for subsequent canonicalization and
+    validation, preserving the empty-wallet autolookup and explicit-ID paths.
+    Resolution is fail-closed — zero or multiple active matches raise rather
+    than silently mis-scoping the launch. The
     operator reference resolves first so a wallet reference can then match
     within the resolved operator's accessible set.
 
@@ -590,12 +602,152 @@ async def _resolve_user_label(
     public_id = await repository.get_active_user_public_id_by_username(label, as_of)
     if public_id is None:
         raise StrategyLabelUnresolvedError(f"no active user matches label {label!r}")
-    memberships = await repository.get_user_operator_memberships(public_id, as_of)
+    public_id = _canonical_nested_reference_id(public_id, "user")
+    await _enforce_nested_user_membership(repository, public_id, operator_public_id, as_of)
+    return public_id
+
+
+def _canonical_nested_reference_id(value: str, kind: str) -> str:
+    """Validate and canonicalize one declared nested identity reference."""
+    if not is_uuid7(value):
+        raise StrategyScopeError(f"nested {kind} reference must be a valid UUID7")
+    return str(UUID(value))
+
+
+async def _enforce_nested_user_membership(
+    repository: StrategyScopeRepository,
+    user_public_id: str,
+    operator_public_id: str,
+    as_of: datetime,
+) -> None:
+    """Require a nested user identity to belong to the resolved operator."""
+    memberships = await repository.get_user_operator_memberships(user_public_id, as_of)
     if not any(row["operator_public_id"] == operator_public_id for row in memberships):
         raise StrategyLabelUnresolvedError(
-            f"user label {label!r} has no active membership on operator {operator_public_id!r}"
+            f"user {user_public_id!r} has no active membership on operator "
+            f"{operator_public_id!r}"
+        )
+
+
+async def _resolve_nested_user_reference(
+    repository: StrategyScopeRepository,
+    value: str,
+    operator_public_id: str,
+    as_of: datetime,
+) -> str:
+    """Resolve or validate one nested user reference in operator scope."""
+    if value.startswith(_LABEL_REFERENCE_PREFIX):
+        return await _resolve_user_label(repository, value, operator_public_id, as_of)
+    public_id = _canonical_nested_reference_id(value, "user")
+    await _enforce_nested_user_membership(repository, public_id, operator_public_id, as_of)
+    return public_id
+
+
+async def _resolve_nested_operator_reference(
+    repository: StrategyScopeRepository,
+    value: str,
+    principal_operator_public_ids: list[str] | None,
+    as_of: datetime,
+) -> str:
+    """Resolve or validate one nested operator reference in caller scope."""
+    if value.startswith(_LABEL_REFERENCE_PREFIX):
+        public_id = await _resolve_operator_label(
+            repository, value, principal_operator_public_ids, as_of
+        )
+    else:
+        public_id = value
+    public_id = _canonical_nested_reference_id(public_id, "operator")
+    _enforce_operator_membership(public_id, principal_operator_public_ids)
+    return public_id
+
+
+async def _resolve_nested_wallet_reference(
+    repository: StrategyScopeRepository,
+    value: str,
+    operator_public_id: str,
+    wallet_resolution_mode: ExecutionModeEnum,
+    as_of: datetime,
+) -> str:
+    """Resolve or validate one nested wallet reference in operator scope."""
+    if value.startswith(_LABEL_REFERENCE_PREFIX):
+        return _canonical_nested_reference_id(
+            await _resolve_wallet_label(
+                repository,
+                value,
+                operator_public_id,
+                wallet_resolution_mode,
+                as_of,
+            ),
+            "wallet",
+        )
+    public_id = _canonical_nested_reference_id(value, "wallet")
+    wallets = await repository.list_accessible_wallets_for_operators([operator_public_id], as_of)
+    want_paper = wallet_resolution_mode == ExecutionModeEnum.PAPER
+    if not any(
+        wallet["public_id"] == public_id and wallet["is_paper"] == want_paper for wallet in wallets
+    ):
+        raise StrategyLabelUnresolvedError(
+            f"wallet {public_id!r} is not accessible on operator "
+            f"{operator_public_id!r} in {wallet_resolution_mode.value} mode"
         )
     return public_id
+
+
+async def _enforce_explicit_strategy_wallet(
+    repository: StrategyScopeRepository,
+    wallet_public_id: str,
+    operator_public_id: str,
+    wallet_resolution_mode: ExecutionModeEnum,
+    as_of: datetime,
+) -> None:
+    """Require an explicit top-level wallet to be active and in scope.
+
+    Explicit UUIDs must satisfy the same catalogue, operator-access, and
+    paper/live checks as label and default-wallet resolution.  Without this
+    check a caller could bypass the catalogue simply by supplying an ID.
+
+    Args:
+        repository: Repository exposing active and operator-scoped wallets.
+        wallet_public_id: Canonical explicit wallet public ID.
+        operator_public_id: Canonical operator public ID, or empty for the
+            trusted paper/admin path.
+        wallet_resolution_mode: Paper or live wallet selection mode.
+        as_of: Temporal anchor for the wallet lookup.
+
+    Raises:
+        StrategyLabelUnresolvedError: The wallet is inactive, inaccessible to
+            the operator, or incompatible with the strategy execution mode.
+    """
+    if operator_public_id:
+        wallets = await repository.list_accessible_wallets_for_operators(
+            [operator_public_id], as_of
+        )
+    else:
+        wallets = await repository.list_active_wallets(as_of)
+    want_paper = wallet_resolution_mode == ExecutionModeEnum.PAPER
+    if any(
+        wallet["public_id"] == wallet_public_id and wallet["is_paper"] == want_paper
+        for wallet in wallets
+    ):
+        return
+    raise StrategyLabelUnresolvedError(
+        f"wallet {wallet_public_id!r} is not active and accessible on operator "
+        f"{operator_public_id!r} in {wallet_resolution_mode.value} mode"
+    )
+
+
+def _require_nested_reference_operator(
+    operator_public_id: str,
+    kind: str,
+    param_name: str,
+    raw_value: str,
+) -> None:
+    """Require a resolved operator for one declared nested reference."""
+    if not operator_public_id:
+        raise StrategyLabelUnresolvedError(
+            f"cannot scope nested {kind} reference {raw_value!r} for {param_name!r} "
+            f"without a resolved operator"
+        )
 
 
 async def _resolve_nested_reference_labels(
@@ -607,20 +759,16 @@ async def _resolve_nested_reference_labels(
     principal_operator_public_ids: list[str] | None,
     as_of: datetime,
 ) -> None:
-    """Rewrite declared ``label:`` references in nested ``params`` in place.
+    """Validate and rewrite declared identities in nested ``params`` in place.
 
-    For each declared ``{param_name: kind}`` reference, a
-    ``label:``-prefixed value under ``parameters["params"]`` is resolved to
-    a canonical public ID; every other value (empty, a UUID7, or an
-    explicit id) passes through unchanged. Runs AFTER the top-level
-    operator/wallet resolution so a ``user`` reference resolves against the
-    final operator. A nested label reference of ANY kind requires a resolved
-    operator to scope it: when the launch has no operator (the unscoped-paper
-    early return) any nested ``label:`` fails closed rather than resolving an
-    operator/wallet/user reference unscoped. The nested ``params`` sub-dict
-    is copied before any rewrite so the caller's (frozen) classification is
-    never mutated. Resolution is fail-closed per kind, and an unknown
-    declared kind raises.
+    Every present ``{param_name: kind}`` reference must be a string naming
+    either ``label:<value>`` or an explicit UUID7. Labels are resolved and
+    explicit IDs are canonicalized; both forms are then checked against the
+    final operator, caller membership, and wallet mode as appropriate for the
+    declared identity kind. Every declared reference requires a resolved
+    operator, including explicit IDs. The nested ``params`` sub-dict is copied
+    before any rewrite so the caller's frozen classification is never mutated.
+    Resolution is fail-closed per kind, and an unknown declared kind raises.
 
     Args:
         repository: Repository exposing the identity catalogues.
@@ -628,16 +776,17 @@ async def _resolve_nested_reference_labels(
             is replaced with a rewritten copy when a reference resolves.
         reference_identity_params: Declared ``{param_name: kind}`` map.
         operator_public_id: The resolved operator scope (empty means no
-            nested label may be resolved).
+            declared nested identity may be accepted).
         wallet_resolution_mode: Paper or live wallet selection mode.
         principal_operator_public_ids: Caller operator memberships, or None.
         as_of: Temporal anchor for the catalogue reads.
 
     Raises:
+        StrategyScopeError: An explicit reference is not a UUID7 or is not a string.
         StrategyLabelInvalidError: A reference is blank after the prefix, or
             declares an unknown kind.
         StrategyLabelUnresolvedError: A reference matched no in-scope row, or
-            a nested label is present with no resolved operator to scope it.
+            a declared reference has no resolved operator to scope it.
         StrategyLabelAmbiguousError: A reference matched multiple rows.
     """
     if not reference_identity_params:
@@ -648,22 +797,22 @@ async def _resolve_nested_reference_labels(
     nested = dict(nested_raw)
     changed = False
     for param_name, kind in reference_identity_params.items():
-        raw_value = nested.get(param_name)
-        if not isinstance(raw_value, str) or not raw_value.startswith(_LABEL_REFERENCE_PREFIX):
+        if param_name not in nested:
             continue
-        if not operator_public_id:
-            raise StrategyLabelUnresolvedError(
-                f"cannot scope nested {kind} label {raw_value!r} for {param_name!r} "
-                f"without a resolved operator"
-            )
+        raw_value = nested[param_name]
+        if not isinstance(raw_value, str):
+            raise StrategyScopeError(f"nested {kind} reference must be a string")
+        _require_nested_reference_operator(operator_public_id, kind, param_name, raw_value)
         if kind == "user":
-            resolved = await _resolve_user_label(repository, raw_value, operator_public_id, as_of)
+            resolved = await _resolve_nested_user_reference(
+                repository, raw_value, operator_public_id, as_of
+            )
         elif kind == "operator":
-            resolved = await _resolve_operator_label(
+            resolved = await _resolve_nested_operator_reference(
                 repository, raw_value, principal_operator_public_ids, as_of
             )
         elif kind == "wallet":
-            resolved = await _resolve_wallet_label(
+            resolved = await _resolve_nested_wallet_reference(
                 repository, raw_value, operator_public_id, wallet_resolution_mode, as_of
             )
         else:
@@ -712,6 +861,9 @@ async def resolve_classified_strategy_scope(
     parameters = dict(classification.parameters)
     operator_public_id = _string_parameter(parameters, "operator_public_id")
     wallet_public_id = _string_parameter(parameters, "wallet_public_id")
+    wallet_was_explicit = bool(
+        wallet_public_id and not wallet_public_id.startswith(_LABEL_REFERENCE_PREFIX)
+    )
     wallet_resolution_mode = strategy_wallet_resolution_mode(parameters)
     if operator_public_id.startswith(_LABEL_REFERENCE_PREFIX) or wallet_public_id.startswith(
         _LABEL_REFERENCE_PREFIX
@@ -741,6 +893,10 @@ async def resolve_classified_strategy_scope(
                 datetime.now(UTC),
             )
             return scope
+    if operator_public_id:
+        operator_public_id = _canonical_uuid7_parameter(
+            parameters, "operator_public_id", operator_public_id
+        )
     _enforce_operator_membership(operator_public_id, principal_operator_public_ids)
     if not wallet_public_id:
         wallet_public_id = await _resolve_missing_strategy_wallet(
@@ -748,6 +904,15 @@ async def resolve_classified_strategy_scope(
             parameters,
             operator_public_id,
             wallet_resolution_mode,
+        )
+    wallet_public_id = _canonical_uuid7_parameter(parameters, "wallet_public_id", wallet_public_id)
+    if wallet_was_explicit:
+        await _enforce_explicit_strategy_wallet(
+            repository,
+            wallet_public_id,
+            operator_public_id,
+            wallet_resolution_mode,
+            datetime.now(UTC),
         )
     await _resolve_nested_reference_labels(
         repository,

@@ -532,7 +532,10 @@ def test_checkpoint_wallet_precedence_identity_engine_cache() -> None:
     cache_wallet = "00000000-0000-7000-8000-000000000103"
     coord = _make_coord(_make_repo())
     coord._projection_identities[_SHARD_A] = (_INSTRUMENT, "paper", identity_wallet)
-    coord.engines = {"BTC-USD@paper": _make_engine(_SHARD_A, wallet=engine_wallet)}
+    coord.engines = {
+        "empty-wallet": _make_engine(_SHARD_A, wallet=""),
+        "BTC-USD@paper": _make_engine(_SHARD_A, wallet=engine_wallet),
+    }
     coord._wallet_short_to_id = {_SHORT: cache_wallet}
     assert coord._resolve_checkpoint_wallet(_SHARD_A) == identity_wallet
     coord._projection_identities.clear()

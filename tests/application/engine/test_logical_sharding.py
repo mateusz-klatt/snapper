@@ -24,6 +24,10 @@ from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderEventData
 from snapper.messaging.schemas.data import SignalData
 
+_DURABLE_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_DURABLE_WALLET_SHORT = "aaaaaaaaaaaa"
+_DURABLE_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+
 
 def _make_coord(monkeypatch: pytest.MonkeyPatch) -> TraderCoordinator:
     """Build a TraderCoordinator with mocked infrastructure."""
@@ -68,7 +72,9 @@ def _make_signal(
         strength=strength,
         reason="test",
         price=50000.0,
-        strategy_name="test",
+        strategy_name="scalp",
+        operator_public_id=_DURABLE_OPERATOR_PUBLIC_ID,
+        wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
         fired_at=datetime.now(UTC),
     )
 
@@ -162,10 +168,11 @@ class TestCoordinatorSharding:
         coord._current_topic = "signals.paper.BTC-USD.scalp"
         await coord._on_signal(_make_signal())
 
-        assert "BTC-USD@paper-scalp" in coord.engines
-        engine = coord.engines["BTC-USD@paper-scalp"]
+        engine_key = f"BTC-USD@paper-scalp-w{_DURABLE_WALLET_SHORT}"
+        assert engine_key in coord.engines
+        engine = coord.engines[engine_key]
         assert engine._strategy_tag == "scalp"
-        assert engine._shard_key == "paper.BTC-USD.paper.scalp"
+        assert engine._shard_key == (f"paper.BTC-USD.paper.w{_DURABLE_WALLET_SHORT}.scalp")
 
     @pytest.mark.asyncio
     async def test_live_signal_creates_engine_without_strategy_tag(
@@ -181,10 +188,11 @@ class TestCoordinatorSharding:
         coord._current_topic = "signals.kraken.BTC-USD.live"
         await coord._on_signal(_make_signal(exchange="kraken"))
 
-        assert "BTC-USD@kraken-live" in coord.engines
-        engine = coord.engines["BTC-USD@kraken-live"]
+        engine_key = f"BTC-USD@kraken-live-w{_DURABLE_WALLET_SHORT}"
+        assert engine_key in coord.engines
+        engine = coord.engines[engine_key]
         assert engine._strategy_tag is None
-        assert engine._shard_key == "kraken.BTC-USD.live"
+        assert engine._shard_key == f"kraken.BTC-USD.live.w{_DURABLE_WALLET_SHORT}"
 
     @pytest.mark.asyncio
     async def test_order_shard_keys_populated_on_order(
@@ -200,7 +208,7 @@ class TestCoordinatorSharding:
         coord._current_topic = "signals.paper.BTC-USD.scalp"
         await coord._on_signal(_make_signal())
 
-        engine = coord.engines["BTC-USD@paper-scalp"]
+        engine = coord.engines[f"BTC-USD@paper-scalp-w{_DURABLE_WALLET_SHORT}"]
 
         def _mock_execute(
             desired_units: float,
@@ -224,7 +232,9 @@ class TestCoordinatorSharding:
         coord._current_topic = "signals.paper.BTC-USD.scalp"
         await coord._on_signal(_make_signal(strength=1.0))
 
-        assert coord._order_shard_keys.get("order-456") == "paper.BTC-USD.paper.scalp"
+        assert coord._order_shard_keys.get("order-456") == (
+            f"paper.BTC-USD.paper.w{_DURABLE_WALLET_SHORT}.scalp"
+        )
 
 
 class TestRecoveryShardingClusterGuards:

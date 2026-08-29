@@ -13,6 +13,8 @@ from datetime import datetime
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+from typing import TypedDict
+from typing import Unpack
 from unittest.mock import AsyncMock
 
 import pytest
@@ -44,8 +46,10 @@ _T0 = datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
 _T1 = _T0 + timedelta(seconds=1)
 _T2 = _T0 + timedelta(seconds=2)
 _T3 = _T0 + timedelta(seconds=3)
-_WALLET_ID = "00000000-0000-0000-0000-000000000001"
-_OPERATOR_ID = "00000000-0000-0000-0000-000000000002"
+_WALLET_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_OTHER_WALLET_ID = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+_OPERATOR_ID = "01975a8b-3c7d-7000-8000-cccccccccccc"
+_OTHER_OPERATOR_ID = "01975a8b-3c7d-7000-8000-dddddddddddd"
 _SESSION_ID = "00000000-0000-0000-0000-000000000003"
 _NEXT_SESSION_ID = "00000000-0000-0000-0000-000000000004"
 _STRATEGY_ID = "pairs-alpha"
@@ -65,15 +69,15 @@ async def _repo() -> AsyncIterator[SQLAlchemyRepository]:
 
 
 def _pid(slot: int) -> str:
-    """Return a deterministic UUID-shaped public id."""
-    return f"00000000-0000-0000-0000-{slot:012d}"
+    """Return a deterministic UUID7 public id."""
+    return f"01975a8b-3c7d-7000-8001-{slot:012x}"
 
 
 def _group_insert_row(
     *,
-    public_id: str | None = None,
+    public_id: str,
     wallet_public_id: str = _WALLET_ID,
-    operator_public_id: str | None = _OPERATOR_ID,
+    operator_public_id: str = _OPERATOR_ID,
     strategy_id: str = _STRATEGY_ID,
     policy: str = PairedExecutionPolicyEnum.SIMULTANEOUS.value,
     expected_leg_count: int = 2,
@@ -89,6 +93,7 @@ def _group_insert_row(
 ) -> PairedExecutionGroupInsertRow:
     """Build a paired-execution group insert row."""
     row = PairedExecutionGroupInsertRow(
+        public_id=public_id,
         wallet_public_id=wallet_public_id,
         operator_public_id=operator_public_id,
         strategy_id=strategy_id,
@@ -105,22 +110,20 @@ def _group_insert_row(
         sequence_id=sequence_id,
         timestamp=timestamp,
     )
-    if public_id is not None:
-        row["public_id"] = public_id
     return row
 
 
 def _leg_insert_row(
     *,
     public_id: str | None = None,
-    group_public_id: str = "00000000-0000-0000-0000-000000000100",
+    group_public_id: str = _pid(100),
     leg_index: int = 0,
     exchange: str = "kraken",
     mode: str = "live",
     instrument: str = "BTC-USD",
     shard_key: str = "kraken:BTC-USD:live",
     side: str = "buy",
-    target_qty: float = 1.5,
+    target_qty: float = 1.0,
     signal_public_id: str = "00000000-0000-0000-0000-000000000900",
     command_public_id: str | None = None,
     client_order_id: str | None = None,
@@ -131,7 +134,7 @@ def _leg_insert_row(
     compensation_seq: int = 0,
     last_venue_event_id: int | None = None,
     wallet_public_id: str = _WALLET_ID,
-    operator_public_id: str | None = _OPERATOR_ID,
+    operator_public_id: str = _OPERATOR_ID,
     created_at: datetime = _T0,
     sequence_id: int = 1,
     timestamp: datetime = _T0,
@@ -148,7 +151,7 @@ def _leg_insert_row(
         target_qty=target_qty,
         signal_public_id=signal_public_id,
         command_public_id=command_public_id,
-        client_order_id=client_order_id,
+        client_order_id=(command_public_id if client_order_id is None else client_order_id),
         exchange_order_id=exchange_order_id,
         status=status,
         filled_signed_qty=filled_signed_qty,
@@ -167,6 +170,46 @@ def _leg_insert_row(
     return row
 
 
+async def _insert_leg_row(
+    repo: SQLAlchemyRepository,
+    row: PairedExecutionLegInsertRow,
+) -> str:
+    """Insert a legitimate or explicitly historical leg test fixture."""
+    async with repo.session() as session:
+        active_group = (
+            (
+                await session.execute(
+                    select(PairedExecutionGroup).where(
+                        PairedExecutionGroup.public_id == row["group_public_id"],
+                        PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+    if active_group is None:
+        await repo.insert_paired_execution_group(
+            _group_insert_row(
+                public_id=row["group_public_id"],
+                wallet_public_id=row["wallet_public_id"],
+                operator_public_id=row["operator_public_id"],
+            )
+        )
+        return await repo.insert_paired_execution_leg(row)
+    if (
+        active_group is not None
+        and active_group.status != PairedExecutionGroupStatusEnum.ASSEMBLING.value
+    ):
+        async with repo.session() as session:
+            leg = PairedExecutionLeg(**row)
+            session.add(leg)
+            await session.commit()
+            await session.refresh(leg)
+            return leg.public_id
+    return await repo.insert_paired_execution_leg(row)
+
+
 def _halt_insert_row(
     *,
     public_id: str | None = None,
@@ -175,7 +218,7 @@ def _halt_insert_row(
     strategy_id: str = _STRATEGY_ID,
     mode: str = "live",
     group_key: str = _GROUP_KEY,
-    group_public_id: str = "00000000-0000-0000-0000-000000000100",
+    group_public_id: str = _pid(100),
     reason: str = "paired group broken",
     created_at: datetime = _T0,
     sequence_id: int = 1,
@@ -287,6 +330,58 @@ async def _active_halts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expected_leg_count", [0, 1, True])
+async def test_group_insert_rejects_non_paired_size(
+    _repo: SQLAlchemyRepository,
+    expected_leg_count: object,
+) -> None:
+    """Durable group writes reject singleton, empty and boolean sizes."""
+    with pytest.raises(ValueError, match="expected_leg_count >= 2"):
+        await _repo.insert_paired_execution_group(
+            _group_insert_row(
+                public_id=_pid(100),
+                expected_leg_count=expected_leg_count,
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_group_insert_rejects_non_uuid7_public_identity(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A paired group cannot persist under a malformed public identity.
+
+    Given: An otherwise valid group row with a non-UUID7 public ID,
+    When: the repository validates the insert,
+    Then: it rejects the identity before writing.
+    """
+    with pytest.raises(ValueError, match="valid UUID7 public_id"):
+        await _repo.insert_paired_execution_group(_group_insert_row(public_id="not-a-uuid"))
+
+
+@pytest.mark.asyncio
+async def test_group_insert_canonicalizes_uppercase_uuid7_identities(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Uppercase UUID7 spellings persist in one canonical lowercase form."""
+    group_id = _pid(100)
+    returned = await _repo.insert_paired_execution_group(
+        _group_insert_row(
+            public_id=group_id.upper(),
+            wallet_public_id=_WALLET_ID.upper(),
+            operator_public_id=_OPERATOR_ID.upper(),
+        )
+    )
+
+    group = await _repo.get_paired_execution_group(group_id, _T1)
+    assert returned == group_id
+    assert group is not None
+    assert group["public_id"] == group_id
+    assert group["wallet_public_id"] == _WALLET_ID
+    assert group["operator_public_id"] == _OPERATOR_ID
+
+
+@pytest.mark.asyncio
 async def test_insert_and_read_methods_round_trip_filter_and_order(
     _repo: SQLAlchemyRepository,
 ) -> None:
@@ -320,7 +415,8 @@ async def test_insert_and_read_methods_round_trip_filter_and_order(
             created_at=_T2,
         )
     )
-    returned_leg = await _repo.insert_paired_execution_leg(
+    returned_leg = await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_a_1,
             group_public_id=group_a,
@@ -330,9 +426,10 @@ async def test_insert_and_read_methods_round_trip_filter_and_order(
             side="sell",
             target_qty=2.5,
             signal_public_id=_pid(901),
-        )
+        ),
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_a_0,
             group_public_id=group_a,
@@ -340,9 +437,10 @@ async def test_insert_and_read_methods_round_trip_filter_and_order(
             instrument="BTC-USD",
             shard_key="kraken:BTC-USD:live",
             signal_public_id=_pid(902),
-        )
+        ),
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_b_0,
             group_public_id=group_b,
@@ -350,10 +448,14 @@ async def test_insert_and_read_methods_round_trip_filter_and_order(
             instrument="BTC-USD",
             shard_key="kraken:BTC-USD:live",
             signal_public_id=_pid(903),
-        )
+        ),
     )
     returned_halt = await _repo.insert_paired_execution_halt(
-        _halt_insert_row(public_id=halt_id, group_public_id=group_a)
+        _halt_insert_row(
+            public_id=halt_id,
+            group_public_id=group_a,
+            operator_public_id=None,
+        )
     )
 
     group = await _repo.get_paired_execution_group(group_a, _T2)
@@ -402,6 +504,7 @@ async def test_insert_and_read_methods_round_trip_filter_and_order(
     assert empty_status_groups == []
     assert halt is not None
     assert halt["public_id"] == halt_id
+    assert halt["operator_public_id"] is None
     assert halt["reason"] == "paired group broken"
     assert absent_halt is None
 
@@ -544,7 +647,7 @@ async def test_leg_cas_returns_false_when_status_mismatches(
 ) -> None:
     """Given an active leg in a different state, when CAS runs, then it is a no-op."""
     public_id = _pid(202)
-    await _repo.insert_paired_execution_leg(_leg_insert_row(public_id=public_id))
+    await _insert_leg_row(_repo, _leg_insert_row(public_id=public_id))
 
     applied = await _repo.cas_paired_execution_leg_status(
         public_id,
@@ -568,7 +671,7 @@ async def test_leg_cas_success_applies_updates_and_closes_old_version(
 ) -> None:
     """Given an expected active leg, when CAS has updates, then SCD2 advances."""
     public_id = _pid(203)
-    await _repo.insert_paired_execution_leg(_leg_insert_row(public_id=public_id))
+    await _insert_leg_row(_repo, _leg_insert_row(public_id=public_id))
 
     applied = await _repo.cas_paired_execution_leg_status(
         public_id,
@@ -590,7 +693,7 @@ async def test_leg_cas_success_applies_updates_and_closes_old_version(
     versions = await _leg_versions(_repo, public_id)
     active_versions = await _active_leg_versions(_repo, public_id, _T2)
     projected = await _repo.get_paired_execution_legs(
-        "00000000-0000-0000-0000-000000000100",
+        _pid(100),
         _T2,
     )
 
@@ -622,7 +725,8 @@ async def test_leg_cas_success_without_updates_carries_fields(
 ) -> None:
     """Given an expected leg, when CAS has no updates, then mutable fields carry forward."""
     public_id = _pid(204)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=public_id,
             status=PairedExecutionLegStatusEnum.WORKING.value,
@@ -633,7 +737,7 @@ async def test_leg_cas_success_without_updates_carries_fields(
             compensated_signed_qty=0.5,
             compensation_seq=3,
             last_venue_event_id=77,
-        )
+        ),
     )
 
     applied = await _repo.cas_paired_execution_leg_status(
@@ -646,7 +750,7 @@ async def test_leg_cas_success_without_updates_carries_fields(
         None,
     )
     projected = await _repo.get_paired_execution_legs(
-        "00000000-0000-0000-0000-000000000100",
+        _pid(100),
         _T3,
     )
 
@@ -728,7 +832,7 @@ async def test_leg_cas_rejects_unknown_update_fields(
     non-persisted attribute; the active version stays untouched.
     """
     public_id = _pid(207)
-    await _repo.insert_paired_execution_leg(_leg_insert_row(public_id=public_id))
+    await _insert_leg_row(_repo, _leg_insert_row(public_id=public_id))
     bad_update: dict[str, object] = {"filled_signed_quantity": 1.0}
 
     with pytest.raises(ValueError, match="unknown paired-execution leg update fields"):
@@ -762,7 +866,8 @@ async def test_leg_cas_carries_every_non_status_column(
     reset on every status transition.
     """
     public_id = _pid(208)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=public_id,
             command_public_id=_pid(702),
@@ -772,7 +877,7 @@ async def test_leg_cas_carries_every_non_status_column(
             compensated_signed_qty=1.5,
             compensation_seq=4,
             last_venue_event_id=99,
-        )
+        ),
     )
     before = (await _active_leg_versions(_repo, public_id, _T0))[0]
     carried = {
@@ -844,6 +949,23 @@ async def test_group_cas_carries_every_non_status_column(
     assert after.status == PairedExecutionGroupStatusEnum.COMPENSATING.value
 
 
+class _CreatedCommandOverrides(TypedDict, total=False):
+    """Optional fields for a created-command fixture."""
+
+    wallet_public_id: str
+    operator_public_id: str
+    exchange: str
+    instrument: str
+    mode: str
+    shard_key: str | None
+    signal_public_id: str
+    client_order_id: str | None
+    side: str
+    quantity: float
+    command_type: str
+    reduce_only: bool
+
+
 async def _insert_created_command(
     repo: SQLAlchemyRepository,
     *,
@@ -851,6 +973,7 @@ async def _insert_created_command(
     correlation_id: str,
     supersedes_command_id: str | None = None,
     now: datetime = _T0,
+    **overrides: Unpack[_CreatedCommandOverrides],
 ) -> None:
     """Insert a 'created' submit command with an explicit public_id.
 
@@ -858,33 +981,69 @@ async def _insert_created_command(
     so the outbox-gate tests can pin the command's ``public_id`` and bind a
     paired-execution leg to it.
     """
+    exchange = overrides.get("exchange", "kraken")
+    instrument = overrides.get("instrument", "BTC-USD")
+    mode = overrides.get("mode", "live")
+    client_order_id = overrides.get("client_order_id")
     async with repo.session() as session:
         session.add(
             TradeCommand(
                 public_id=public_id,
-                command_type="submit",
-                shard_key="kraken.BTC-USD.live",
-                exchange="kraken",
-                instrument="BTC-USD",
-                mode="live",
+                command_type=overrides.get("command_type", "submit"),
+                shard_key=overrides.get("shard_key") or f"{exchange}:{instrument}:{mode}",
+                exchange=exchange,
+                instrument=instrument,
+                mode=mode,
                 strategy_id="engine",
-                client_order_id=public_id,
-                venue_client_id=public_id,
-                side="buy",
+                signal_public_id=overrides.get(
+                    "signal_public_id", "00000000-0000-0000-0000-000000000900"
+                ),
+                client_order_id=client_order_id or public_id,
+                venue_client_id=client_order_id or public_id,
+                side=overrides.get("side", "buy"),
                 order_type="market",
-                quantity=1.0,
+                quantity=overrides.get("quantity", 1.0),
                 price=None,
+                reduce_only=overrides.get("reduce_only", False),
                 status="created",
                 created_at=now,
                 correlation_id=correlation_id,
                 supersedes_command_id=supersedes_command_id,
-                wallet_public_id="",
+                wallet_public_id=overrides.get("wallet_public_id", _WALLET_ID),
+                operator_public_id=overrides.get("operator_public_id", _OPERATOR_ID),
                 session_id=_SESSION_ID,
                 sequence_id=1,
                 timestamp=now,
             )
         )
         await session.commit()
+
+
+async def _mutate_current_command(
+    repo: SQLAlchemyRepository,
+    public_id: str,
+    **updates: object,
+) -> None:
+    """Corrupt one current command deliberately for legacy fail-closed tests."""
+    async with repo.session() as session:
+        command = (
+            await session.execute(
+                select(TradeCommand).where(
+                    TradeCommand.public_id == public_id,
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).scalar_one()
+        for field, value in updates.items():
+            setattr(command, field, value)
+        await session.commit()
+
+
+class _TwoLegGroupOverrides(TypedDict, total=False):
+    """Optional command-wallet overrides for the seeded legs."""
+
+    leg0_command_wallet: str
+    leg1_command_wallet: str
 
 
 async def _seed_two_leg_group(
@@ -899,6 +1058,7 @@ async def _seed_two_leg_group(
     leg1_command: str | None = "cmd-1",
     leg0_index: int = 0,
     leg1_index: int = 1,
+    **overrides: Unpack[_TwoLegGroupOverrides],
 ) -> None:
     """Seed an assembling 2-leg group with its two legs (BTC + ETH by default)."""
     await repo.insert_paired_execution_group(
@@ -908,7 +1068,8 @@ async def _seed_two_leg_group(
             assembly_deadline=assembly_deadline,
         )
     )
-    await repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        repo,
         _leg_insert_row(
             public_id=_pid(200),
             group_public_id=group_public_id,
@@ -916,9 +1077,10 @@ async def _seed_two_leg_group(
             instrument=leg0_instrument,
             shard_key=f"kraken:{leg0_instrument}:live",
             command_public_id=leg0_command,
-        )
+        ),
     )
-    await repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        repo,
         _leg_insert_row(
             public_id=_pid(201),
             group_public_id=group_public_id,
@@ -926,8 +1088,26 @@ async def _seed_two_leg_group(
             instrument=leg1_instrument,
             shard_key=f"kraken:{leg1_instrument}:live",
             command_public_id=leg1_command,
-        )
+        ),
     )
+    if leg0_command is not None:
+        await _insert_created_command(
+            repo,
+            public_id=leg0_command,
+            correlation_id=group_public_id,
+            wallet_public_id=overrides.get("leg0_command_wallet", _WALLET_ID),
+            instrument=leg0_instrument,
+            shard_key=f"kraken:{leg0_instrument}:live",
+        )
+    if leg1_command is not None:
+        await _insert_created_command(
+            repo,
+            public_id=leg1_command,
+            correlation_id=group_public_id,
+            wallet_public_id=overrides.get("leg1_command_wallet", _WALLET_ID),
+            instrument=leg1_instrument,
+            shard_key=f"kraken:{leg1_instrument}:live",
+        )
 
 
 @pytest.mark.asyncio
@@ -946,6 +1126,107 @@ async def test_ensure_group_creates_then_skips_active_duplicate(
     assert await _repo.ensure_paired_execution_group(_group_insert_row(public_id=group_id)) is False
     active = await _active_group_versions(_repo, group_id, _T0)
     assert len(active) == 1
+
+
+@pytest.mark.asyncio
+async def test_ensure_group_rejects_public_id_reused_by_another_wallet(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """An assembling group id cannot be reused with a different wallet."""
+    group_id = _pid(100)
+    await _repo.ensure_paired_execution_group(_group_insert_row(public_id=group_id))
+
+    with pytest.raises(ValueError, match="same assembling group"):
+        await _repo.ensure_paired_execution_group(
+            _group_insert_row(public_id=group_id, wallet_public_id=_OTHER_WALLET_ID)
+        )
+
+
+@pytest.mark.asyncio
+async def test_ensure_group_rejects_completed_public_id_reuse(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A completed group id is not treated as an assembling retry."""
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(
+        _group_insert_row(
+            public_id=group_id,
+            status=PairedExecutionGroupStatusEnum.COMPLETED.value,
+        )
+    )
+
+    with pytest.raises(ValueError, match="same assembling group"):
+        await _repo.ensure_paired_execution_group(_group_insert_row(public_id=group_id))
+
+
+@pytest.mark.asyncio
+async def test_insert_leg_rejects_wallet_mismatch_with_current_group(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A new leg cannot cross from its declared group into another wallet."""
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
+
+    with pytest.raises(ValueError, match="does not match its group"):
+        await _insert_leg_row(
+            _repo,
+            _leg_insert_row(
+                public_id=_pid(200),
+                group_public_id=group_id,
+                wallet_public_id=_OTHER_WALLET_ID,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_insert_leg_requires_current_group(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """An orphan paired leg is rejected before it can look like standalone traffic."""
+    with pytest.raises(ValueError, match="requires a current group"):
+        await _repo.insert_paired_execution_leg(
+            _leg_insert_row(
+                public_id=_pid(200),
+                group_public_id=_pid(999),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_insert_leg_rejects_operator_mismatch_with_current_group(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A new leg cannot cross from its declared group into another operator."""
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
+
+    with pytest.raises(ValueError, match="operator_public_id does not match"):
+        await _repo.insert_paired_execution_leg(
+            _leg_insert_row(
+                public_id=_pid(200),
+                group_public_id=group_id,
+                operator_public_id=_pid(999),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_insert_leg_rejects_non_assembling_current_group(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A new leg cannot be appended after its group leaves assembly."""
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(
+        _group_insert_row(
+            public_id=group_id,
+            status=PairedExecutionGroupStatusEnum.ARMED.value,
+        )
+    )
+
+    with pytest.raises(ValueError, match="requires an assembling current group"):
+        await _repo.insert_paired_execution_leg(
+            _leg_insert_row(public_id=_pid(200), group_public_id=group_id)
+        )
 
 
 @pytest.mark.asyncio
@@ -1006,8 +1287,9 @@ async def test_try_arm_false_when_leg_count_incomplete(_repo: SQLAlchemyReposito
     """A group missing a sibling leg never arms (no naked dispatch)."""
     group_id = _pid(100)
     await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
-    await _repo.insert_paired_execution_leg(
-        _leg_insert_row(public_id=_pid(200), group_public_id=group_id, command_public_id="cmd-0")
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(public_id=_pid(200), group_public_id=group_id, command_public_id="cmd-0"),
     )
     assert (
         await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
@@ -1031,6 +1313,202 @@ async def test_try_arm_false_when_a_leg_has_no_command(_repo: SQLAlchemyReposito
     """A leg without a durable command blocks arming (atomic pair release)."""
     group_id = _pid(100)
     await _seed_two_leg_group(_repo, group_public_id=group_id, leg1_command=None)
+    async with _repo.session() as session:
+        group = (
+            await session.execute(
+                select(PairedExecutionGroup).where(
+                    PairedExecutionGroup.public_id == group_id,
+                    PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).scalar_one()
+        legs = list(
+            (
+                await session.execute(
+                    select(PairedExecutionLeg).where(
+                        PairedExecutionLeg.group_public_id == group_id,
+                        PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert await _repo._paired_execution_commands_match_group(session, legs, group) is False
+    assert (
+        await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_try_arm_false_for_legacy_cross_wallet_leg(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A legacy leg whose wallet differs from the group can never arm."""
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(200),
+            group_public_id=group_id,
+            leg_index=0,
+            command_public_id="cmd-0",
+        ),
+    )
+    async with _repo.session() as session:
+        session.add(
+            PairedExecutionLeg(
+                **_leg_insert_row(
+                    public_id=_pid(201),
+                    group_public_id=group_id,
+                    leg_index=1,
+                    instrument="ETH-USD",
+                    shard_key="kraken:ETH-USD:live",
+                    command_public_id="cmd-1",
+                    wallet_public_id=_OTHER_WALLET_ID,
+                )
+            )
+        )
+        await session.commit()
+
+    assert (
+        await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_try_arm_false_for_legacy_cross_operator_leg(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A legacy leg belonging to another operator can never arm the group.
+
+    Given: A complete-shaped legacy pair whose second leg crosses operator scope,
+    When: arming is attempted,
+    Then: the exact group-shape proof fails closed.
+    """
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(200),
+            group_public_id=group_id,
+            leg_index=0,
+            command_public_id="cmd-0",
+        ),
+    )
+    async with _repo.session() as session:
+        session.add(
+            PairedExecutionLeg(
+                **_leg_insert_row(
+                    public_id=_pid(201),
+                    group_public_id=group_id,
+                    leg_index=1,
+                    instrument="ETH-USD",
+                    shard_key="kraken:ETH-USD:live",
+                    command_public_id="cmd-1",
+                    operator_public_id=_OTHER_OPERATOR_ID,
+                )
+            )
+        )
+        await session.commit()
+
+    assert (
+        await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_try_arm_false_when_bound_command_is_missing(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Every bound leg must have a matching current command row.
+
+    Given: Two command-bound legs but only one durable current command,
+    When: the group is armed,
+    Then: the command proof rejects the incomplete command set.
+    """
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(200),
+            group_public_id=group_id,
+            leg_index=0,
+            command_public_id="cmd-0",
+        ),
+    )
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(201),
+            group_public_id=group_id,
+            leg_index=1,
+            instrument="ETH-USD",
+            shard_key="kraken:ETH-USD:live",
+            command_public_id="cmd-missing",
+        ),
+    )
+    await _insert_created_command(
+        _repo,
+        public_id="cmd-0",
+        correlation_id=group_id,
+    )
+
+    assert (
+        await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_try_arm_false_for_legacy_cross_wallet_command(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A leg bound to another wallet's current command cannot arm its group."""
+    group_id = _pid(100)
+    await _seed_two_leg_group(
+        _repo,
+        group_public_id=group_id,
+        leg1_command_wallet=_OTHER_WALLET_ID,
+    )
+
+    assert (
+        await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
+        is False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("client_order_id", "wrong-cid"),
+        ("signal_public_id", "wrong-signal"),
+        ("side", "sell"),
+        ("quantity", 2.0),
+        ("exchange", "walutomat"),
+        ("instrument", "SOL-USD"),
+        ("mode", "paper"),
+        ("shard_key", "kraken:SOL-USD:live"),
+        ("operator_public_id", _OTHER_WALLET_ID),
+    ],
+)
+async def test_try_arm_false_when_command_differs_from_bound_leg(
+    _repo: SQLAlchemyRepository,
+    field: str,
+    value: object,
+) -> None:
+    """Every immutable command/leg field participates in the pre-arm proof."""
+    group_id = _pid(100)
+    await _seed_two_leg_group(_repo, group_public_id=group_id)
+    await _mutate_current_command(_repo, "cmd-1", **{field: value})
+
     assert (
         await _repo.try_arm_paired_execution_group_if_complete(group_id, _T1, _NEXT_SESSION_ID, 2)
         is False
@@ -1085,8 +1563,6 @@ async def test_outbox_holds_grouped_command_until_group_is_armed(
     await _seed_two_leg_group(
         _repo, group_public_id=group_id, leg0_command=_pid(300), leg1_command=_pid(301)
     )
-    await _insert_created_command(_repo, public_id=_pid(300), correlation_id=group_id)
-    await _insert_created_command(_repo, public_id=_pid(301), correlation_id=group_id)
     held = await _repo.get_undispatched_commands(as_of=_T1, limit=10)
     assert held == []
     assert (
@@ -1116,11 +1592,199 @@ async def test_outbox_never_dispatches_orphan_grouped_command(
         leg0_command=_pid(300),
         leg1_command=_pid(301),
     )
-    await _insert_created_command(_repo, public_id=_pid(300), correlation_id=group_id)
-    await _insert_created_command(_repo, public_id=_pid(301), correlation_id=group_id)
     await _insert_created_command(_repo, public_id=_pid(399), correlation_id=group_id)
     rows = await _repo.get_undispatched_commands(as_of=_T1, limit=10)
     assert sorted(row["public_id"] for row in rows) == [_pid(300), _pid(301)]
+
+
+@pytest.mark.asyncio
+async def test_outbox_armed_group_is_all_or_none_on_command_wallet_mismatch(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """One corrupt sibling command blocks every original in an armed group."""
+    group_id = _pid(100)
+    await _seed_two_leg_group(
+        _repo,
+        group_public_id=group_id,
+        status=PairedExecutionGroupStatusEnum.ARMED.value,
+        leg0_command=_pid(300),
+        leg1_command=_pid(301),
+        leg1_command_wallet=_OTHER_WALLET_ID,
+    )
+
+    assert await _repo.get_undispatched_commands(as_of=_T1, limit=10) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("client_order_id", "wrong-cid"),
+        ("signal_public_id", "wrong-signal"),
+        ("side", "sell"),
+        ("quantity", 2.0),
+        ("exchange", "walutomat"),
+        ("instrument", "SOL-USD"),
+        ("mode", "paper"),
+        ("shard_key", "kraken:SOL-USD:live"),
+        ("operator_public_id", _OTHER_WALLET_ID),
+    ],
+)
+async def test_outbox_armed_group_is_all_or_none_on_command_leg_mismatch(
+    _repo: SQLAlchemyRepository,
+    field: str,
+    value: object,
+) -> None:
+    """One immutable mismatch blocks every original command in the group."""
+    group_id = _pid(100)
+    await _seed_two_leg_group(
+        _repo,
+        group_public_id=group_id,
+        status=PairedExecutionGroupStatusEnum.ARMED.value,
+        leg0_command=_pid(300),
+        leg1_command=_pid(301),
+    )
+    await _mutate_current_command(_repo, _pid(301), **{field: value})
+
+    assert await _repo.get_undispatched_commands(as_of=_T1, limit=10) == []
+
+
+@pytest.mark.asyncio
+async def test_outbox_does_not_misclassify_future_stamped_current_group(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A CURRENT future-stamped group still holds its visible command."""
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(
+        _group_insert_row(
+            public_id=group_id,
+            timestamp=_T2,
+            created_at=_T2,
+            assembly_deadline=_T3,
+            fill_deadline=_T3,
+        )
+    )
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(300),
+        correlation_id=group_id,
+        now=_T0,
+    )
+
+    assert await _repo.get_undispatched_commands(as_of=_T1, limit=10) == []
+
+
+@pytest.mark.asyncio
+async def test_outbox_rejects_legacy_armed_singleton_group(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A historical one-leg ARMED record can never release an original."""
+    group_id = _pid(100)
+    command_id = _pid(300)
+    async with _repo.session() as session:
+        session.add(
+            PairedExecutionGroup(
+                **_group_insert_row(
+                    public_id=group_id,
+                    status=PairedExecutionGroupStatusEnum.ARMED.value,
+                    expected_leg_count=1,
+                    group_key="kraken:BTC-USD:live",
+                )
+            )
+        )
+        session.add(
+            PairedExecutionLeg(
+                **_leg_insert_row(
+                    public_id=_pid(200),
+                    group_public_id=group_id,
+                    command_public_id=command_id,
+                )
+            )
+        )
+        await session.commit()
+    await _insert_created_command(
+        _repo,
+        public_id=command_id,
+        correlation_id=group_id,
+    )
+
+    assert (
+        await _repo.complete_paired_execution_group_if_settled(
+            group_id,
+            PairedExecutionGroupStatusEnum.ARMED.value,
+            _T1,
+            _NEXT_SESSION_ID,
+            2,
+        )
+        is False
+    )
+    assert await _repo.get_undispatched_commands(as_of=_T1, limit=10) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformation", ["indices", "group_key", "operator"])
+async def test_outbox_fails_closed_on_malformed_legacy_armed_group(
+    _repo: SQLAlchemyRepository,
+    malformation: str,
+) -> None:
+    """Post-proof rejects malformed ARMED rows without shortening a page."""
+    group_id = _pid(100)
+    await _seed_two_leg_group(
+        _repo,
+        group_public_id=group_id,
+        status=PairedExecutionGroupStatusEnum.ARMED.value,
+        leg0_command=_pid(300),
+        leg1_command=_pid(301),
+    )
+    async with _repo.session() as session:
+        group = (
+            await session.execute(
+                select(PairedExecutionGroup).where(
+                    PairedExecutionGroup.public_id == group_id,
+                    PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).scalar_one()
+        legs = list(
+            (
+                await session.execute(
+                    select(PairedExecutionLeg).where(
+                        PairedExecutionLeg.group_public_id == group_id,
+                        PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if malformation == "indices":
+            legs[1].leg_index = 2
+        elif malformation == "group_key":
+            group.group_key = _OTHER_GROUP_KEY
+        else:
+            invalid_operator = "00000000-0000-4000-8000-000000000001"
+            group.operator_public_id = invalid_operator
+            for leg in legs:
+                leg.operator_public_id = invalid_operator
+            commands = (
+                (
+                    await session.execute(
+                        select(TradeCommand).where(
+                            TradeCommand.correlation_id == group_id,
+                            TradeCommand.known_to == KNOWN_TO_MAX,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for command in commands:
+                command.operator_public_id = invalid_operator
+            assert await _repo._paired_execution_commands_match_group(session, legs, group) is False
+        await session.commit()
+
+    with pytest.raises(ValueError, match="malformed durable group"):
+        await _repo.get_undispatched_commands(as_of=_T1, limit=10)
 
 
 @pytest.mark.asyncio
@@ -1138,10 +1802,182 @@ async def test_outbox_dispatches_compensation_command_despite_unarmed_group(
     group_id = _pid(100)
     await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
     await _insert_created_command(
-        _repo, public_id=_pid(400), correlation_id=group_id, supersedes_command_id=_pid(300)
+        _repo,
+        public_id=_pid(300),
+        correlation_id=group_id,
+    )
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(500),
+            group_public_id=group_id,
+            command_public_id=_pid(300),
+            client_order_id=_pid(300),
+        ),
+    )
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(400),
+        correlation_id=group_id,
+        supersedes_command_id=_pid(300),
+        client_order_id=_pid(300),
+        command_type="cancel",
     )
     rows = await _repo.get_undispatched_commands(as_of=_T1, limit=10)
     assert [row["public_id"] for row in rows] == [_pid(400)]
+
+
+@pytest.mark.asyncio
+async def test_outbox_rejects_compensation_without_durable_group_and_leg(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A compensation command cannot dispatch without its durable pair binding.
+
+    Given: a lineage-matching cancel whose correlation names no group or leg,
+    When: get_undispatched_commands performs its post-query durable proof,
+    Then: the page fails closed instead of dispatching the orphan compensation.
+    """
+    correlation_id = "missing-group"
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(300),
+        correlation_id=correlation_id,
+    )
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(400),
+        correlation_id=correlation_id,
+        supersedes_command_id=_pid(300),
+        client_order_id=_pid(300),
+        command_type="cancel",
+    )
+
+    with pytest.raises(ValueError, match="malformed durable group"):
+        await _repo.get_undispatched_commands(as_of=_T1, limit=10)
+
+
+@pytest.mark.asyncio
+async def test_outbox_rejects_flatten_bound_to_non_compensating_leg(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A flatten-shaped command requires a leg already claimed for compensation.
+
+    Given: a reduce-only submit bound to a pending leg and its exact original,
+    When: get_undispatched_commands performs the durable compensation proof,
+    Then: the page fails closed because the leg is not COMPENSATING.
+    """
+    group_id = _pid(100)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=group_id))
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(300),
+        correlation_id=group_id,
+    )
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(200),
+            group_public_id=group_id,
+            command_public_id=_pid(300),
+            client_order_id=_pid(300),
+        ),
+    )
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(400),
+        correlation_id=group_id,
+        supersedes_command_id=_pid(300),
+        client_order_id="flatten-1",
+        side="sell",
+        command_type="submit",
+        reduce_only=True,
+    )
+
+    with pytest.raises(ValueError, match="malformed durable group"):
+        await _repo.get_undispatched_commands(as_of=_T1, limit=10)
+
+
+@pytest.mark.asyncio
+async def test_outbox_rejects_legacy_armed_command_with_infinite_quantity(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Matching infinite leg/command quantities cannot bypass the ARMED gate."""
+    group_id = _pid(100)
+    command0 = _pid(300)
+    command1 = _pid(301)
+    await _seed_two_leg_group(
+        _repo,
+        group_public_id=group_id,
+        status=PairedExecutionGroupStatusEnum.ARMED.value,
+        leg0_command=command0,
+        leg1_command=command1,
+    )
+    async with _repo.session() as session:
+        leg = (
+            await session.execute(
+                select(PairedExecutionLeg).where(
+                    PairedExecutionLeg.command_public_id == command0,
+                    PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).scalar_one()
+        command = (
+            await session.execute(
+                select(TradeCommand).where(
+                    TradeCommand.public_id == command0,
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).scalar_one()
+        leg.target_qty = float("inf")
+        command.quantity = float("inf")
+        await session.commit()
+
+    with pytest.raises(ValueError, match="unsafe numeric payload"):
+        await _repo.get_undispatched_commands(as_of=_T1, limit=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_group", [False, True])
+async def test_outbox_excludes_cross_wallet_legacy_compensation(
+    _repo: SQLAlchemyRepository,
+    with_group: bool,
+) -> None:
+    """A legacy compensation cannot bypass wallet lineage with or without a group."""
+    correlation_id = _pid(100) if with_group else "solo-corr"
+    if with_group:
+        await _repo.insert_paired_execution_group(_group_insert_row(public_id=correlation_id))
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(300),
+        correlation_id=correlation_id,
+    )
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(400),
+        correlation_id=correlation_id,
+        supersedes_command_id=_pid(300),
+        wallet_public_id=_OTHER_WALLET_ID,
+    )
+
+    rows = await _repo.get_undispatched_commands(as_of=_T1, limit=10)
+    assert _pid(400) not in {row["public_id"] for row in rows}
+
+
+@pytest.mark.asyncio
+async def test_outbox_fails_closed_on_legacy_created_command_without_wallet(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A legacy unscoped CREATED command halts the outbox read."""
+    await _insert_created_command(
+        _repo,
+        public_id=_pid(300),
+        correlation_id="solo-corr",
+        wallet_public_id="",
+    )
+
+    with pytest.raises(ValueError, match="valid UUID7 wallet identity"):
+        await _repo.get_undispatched_commands(as_of=_T1, limit=10)
 
 
 @pytest.mark.asyncio
@@ -1262,17 +2098,19 @@ async def test_get_current_legs_includes_future_stamped_leg_excluded_by_temporal
         shard is still mirrored.
     """
     group_id = _pid(100)
-    await _repo.insert_paired_execution_leg(
-        _leg_insert_row(public_id=_pid(200), group_public_id=group_id, leg_index=0, shard_key="s0")
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(public_id=_pid(200), group_public_id=group_id, leg_index=0, shard_key="s0"),
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(201),
             group_public_id=group_id,
             leg_index=1,
             shard_key="s1",
             timestamp=_T2,
-        )
+        ),
     )
     current = await _repo.get_current_paired_execution_legs(group_id)
     assert [leg["leg_index"] for leg in current] == [0, 1]
@@ -1294,14 +2132,15 @@ async def test_project_leg_fill_sets_signed_cumulative_status_and_venue_ids(
         the guard scanner sees real exposure.
     """
     leg_id = _pid(200)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
             side="buy",
             client_order_id="cid-1",
             status=PairedExecutionLegStatusEnum.ARMED.value,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-1",
@@ -1336,7 +2175,8 @@ async def test_project_leg_fill_is_monotonic_skipping_stale_and_duplicate(
         duplicate fills never shrink the recorded exposure.
     """
     leg_id = _pid(200)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1344,7 +2184,7 @@ async def test_project_leg_fill_is_monotonic_skipping_stale_and_duplicate(
             client_order_id="cid-1",
             status=PairedExecutionLegStatusEnum.PARTIALLY_FILLED.value,
             filled_signed_qty=5.0,
-        )
+        ),
     )
     dup = await _repo.project_paired_execution_leg_fill(
         "cid-1", 5.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -1379,7 +2219,8 @@ async def test_project_leg_fill_clamps_bus_time_for_future_stamped_leg(
     """
     future = datetime(2099, 1, 1, tzinfo=UTC)
     leg_id = _pid(220)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1387,7 +2228,7 @@ async def test_project_leg_fill_clamps_bus_time_for_future_stamped_leg(
             client_order_id="cid-future",
             status=PairedExecutionLegStatusEnum.ARMED.value,
             timestamp=future,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-future",
@@ -1469,14 +2310,15 @@ async def test_project_leg_fill_late_reentry_per_terminal_status(
         without a re-entry policy is caught.
     """
     leg_id = _pid(200)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
             side="buy",
             client_order_id="cid-1",
             status=terminal_status,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-1", 5.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -1500,7 +2342,8 @@ async def test_project_leg_fill_late_reentry_keeps_flattened_when_no_residual(
         real residual exposure reappears.
     """
     leg_id = _pid(201)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1509,7 +2352,7 @@ async def test_project_leg_fill_late_reentry_keeps_flattened_when_no_residual(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=3.0,
             compensated_signed_qty=5.0,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-nores", 5.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -1533,7 +2376,8 @@ async def test_project_leg_fill_late_reentry_reopens_short_flattened_leg(
         case.
     """
     leg_id = _pid(202)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1542,7 +2386,7 @@ async def test_project_leg_fill_late_reentry_reopens_short_flattened_leg(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=-10.0,
             compensated_signed_qty=-10.0,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-short", -15.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -1562,7 +2406,8 @@ async def test_project_leg_fill_carries_every_other_column(_repo: SQLAlchemyRepo
     rather than silently reset on every fill projection.
     """
     leg_id = _pid(208)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -1574,7 +2419,7 @@ async def test_project_leg_fill_carries_every_other_column(_repo: SQLAlchemyRepo
             compensation_seq=4,
             last_venue_event_id=11,
             status=PairedExecutionLegStatusEnum.WORKING.value,
-        )
+        ),
     )
     before = (await _active_leg_versions(_repo, leg_id, _T0))[0]
     carried = {
@@ -1626,15 +2471,17 @@ async def test_project_leg_fill_raises_on_duplicate_active_client_order_id(
         client-order identity is surfaced (recovery catches it per leg).
     """
     group_id = _pid(100)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(200), group_public_id=group_id, leg_index=0, client_order_id="dup"
-        )
+        ),
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(201), group_public_id=group_id, leg_index=1, client_order_id="dup"
-        )
+        ),
     )
     with pytest.raises(ValueError, match="data integrity"):
         await _repo.project_paired_execution_leg_fill(
@@ -1745,14 +2592,15 @@ async def test_project_leg_fill_sell_leg_records_negative_signed_qty(
         (buy +, sell −) is preserved for the open-qty accounting.
     """
     leg_id = _pid(200)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
             side="sell",
             client_order_id="cid-1",
             status=PairedExecutionLegStatusEnum.WORKING.value,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-1",
@@ -1780,7 +2628,8 @@ async def test_project_leg_fill_carries_forward_venue_ids_when_none(
         filled_signed_qty.
     """
     leg_id = _pid(200)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1789,7 +2638,7 @@ async def test_project_leg_fill_carries_forward_venue_ids_when_none(
             status=PairedExecutionLegStatusEnum.WORKING.value,
             exchange_order_id="exch-existing",
             last_venue_event_id=7,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-1", 5.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -1815,7 +2664,8 @@ async def test_project_leg_terminal_sets_status_and_preserves_fill(
         compensator still sees the real partial exposure.
     """
     leg_id = _pid(240)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1823,7 +2673,7 @@ async def test_project_leg_terminal_sets_status_and_preserves_fill(
             client_order_id="cid-term",
             status=PairedExecutionLegStatusEnum.PARTIALLY_FILLED.value,
             filled_signed_qty=2.0,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_terminal(
         "cid-term",
@@ -1866,14 +2716,15 @@ async def test_project_leg_terminal_skips_filled_and_terminal(
         needs no breakage and a re-delivered terminal event is idempotent.
     """
     leg_id = _pid(241)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
             side="buy",
             client_order_id="cid-skip",
             status=skip_status,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_terminal(
         "cid-skip",
@@ -1914,16 +2765,18 @@ async def test_project_leg_terminal_raises_on_duplicate_active_client_order_id(
     Then: it raises ValueError rather than terminalizing an arbitrary leg — the
         scanner isolates this per leg so it never blocks the rest.
     """
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(242),
             leg_index=0,
             side="buy",
             client_order_id="cid-dup-term",
             status=PairedExecutionLegStatusEnum.WORKING.value,
-        )
+        ),
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(243),
             group_public_id=_pid(101),
@@ -1931,7 +2784,7 @@ async def test_project_leg_terminal_raises_on_duplicate_active_client_order_id(
             side="sell",
             client_order_id="cid-dup-term",
             status=PairedExecutionLegStatusEnum.WORKING.value,
-        )
+        ),
     )
     with pytest.raises(ValueError, match="2 active legs share client_order_id cid-dup-term"):
         await _repo.project_paired_execution_leg_terminal(
@@ -1957,7 +2810,8 @@ async def test_project_leg_terminal_clamps_bus_time_for_future_stamped_leg(
     """
     future = datetime(2099, 1, 1, tzinfo=UTC)
     leg_id = _pid(244)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             leg_index=0,
@@ -1965,7 +2819,7 @@ async def test_project_leg_terminal_clamps_bus_time_for_future_stamped_leg(
             client_order_id="cid-term-future",
             status=PairedExecutionLegStatusEnum.WORKING.value,
             timestamp=future,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_terminal(
         "cid-term-future",
@@ -2045,8 +2899,6 @@ async def test_outbox_ignores_historical_leg_command_binding(
             )
         )
         await session.commit()
-    await _insert_created_command(_repo, public_id=_pid(300), correlation_id=group_id)
-    await _insert_created_command(_repo, public_id=_pid(301), correlation_id=group_id)
     await _insert_created_command(_repo, public_id=_pid(399), correlation_id=group_id)
     rows = await _repo.get_undispatched_commands(as_of=_T1, limit=10)
     assert sorted(row["public_id"] for row in rows) == [_pid(300), _pid(301)]
@@ -2096,7 +2948,7 @@ async def _insert_flatten_command(
     side: str,
     quantity: float = 1.0,
     idempotency_key: str | None = None,
-    correlation_id: str = "00000000-0000-0000-0000-000000000100",
+    correlation_id: str = _pid(100),
     now: datetime = _T0,
 ) -> None:
     """Insert an active reduce-only MARKET flatten command superseding a leg's order.
@@ -2160,7 +3012,8 @@ async def test_compensation_fill_flattens_fully_compensated_long_leg(
     """
     leg_id = _pid(300)
     await _insert_created_command(_repo, public_id=_pid(700), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2168,7 +3021,7 @@ async def test_compensation_fill_flattens_fully_compensated_long_leg(
             client_order_id="orig-cid",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2204,7 +3057,8 @@ async def test_compensation_fill_flattens_fully_compensated_short_leg(
     """
     leg_id = _pid(301)
     await _insert_created_command(_repo, public_id=_pid(701), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="sell",
@@ -2212,7 +3066,7 @@ async def test_compensation_fill_flattens_fully_compensated_short_leg(
             client_order_id="orig-cid-s",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=-10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2242,7 +3096,8 @@ async def test_compensation_fill_partial_stays_compensating(_repo: SQLAlchemyRep
     """
     leg_id = _pid(302)
     await _insert_created_command(_repo, public_id=_pid(702), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2250,7 +3105,7 @@ async def test_compensation_fill_partial_stays_compensating(_repo: SQLAlchemyRep
             client_order_id="orig-p",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2286,7 +3141,8 @@ async def test_compensation_fill_sums_multiple_flatten_orders_additively(
     """
     leg_id = _pid(303)
     await _insert_created_command(_repo, public_id=_pid(703), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2294,7 +3150,7 @@ async def test_compensation_fill_sums_multiple_flatten_orders_additively(
             client_order_id="orig-m",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2342,7 +3198,8 @@ async def test_compensation_fill_sign_uses_command_side_not_venue_side(
     """
     leg_id = _pid(304)
     await _insert_created_command(_repo, public_id=_pid(706), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2350,7 +3207,7 @@ async def test_compensation_fill_sign_uses_command_side_not_venue_side(
             client_order_id="orig-sg",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2381,7 +3238,8 @@ async def test_compensation_fill_is_idempotent_noop_on_replay(
     """
     leg_id = _pid(305)
     await _insert_created_command(_repo, public_id=_pid(707), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2390,7 +3248,7 @@ async def test_compensation_fill_is_idempotent_noop_on_replay(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=10.0,
             compensated_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2423,7 +3281,8 @@ async def test_compensation_fill_preserves_manual_intervention_status(
     """
     leg_id = _pid(306)
     await _insert_created_command(_repo, public_id=_pid(708), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2431,7 +3290,7 @@ async def test_compensation_fill_preserves_manual_intervention_status(
             client_order_id="orig-mi",
             status=PairedExecutionLegStatusEnum.MANUAL_INTERVENTION.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2558,7 +3417,8 @@ async def test_compensation_fill_clamps_bus_time_for_future_stamped_leg(
     future = _T0 + timedelta(seconds=10)
     leg_id = _pid(309)
     await _insert_created_command(_repo, public_id=_pid(713), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2568,7 +3428,7 @@ async def test_compensation_fill_clamps_bus_time_for_future_stamped_leg(
             filled_signed_qty=10.0,
             timestamp=future,
             created_at=future,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2617,7 +3477,8 @@ async def test_reproject_leg_compensation_recovers_downtime_flatten_fill(
     """
     leg_id = _pid(310)
     await _insert_created_command(_repo, public_id=_pid(714), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2625,7 +3486,7 @@ async def test_reproject_leg_compensation_recovers_downtime_flatten_fill(
             client_order_id="orig-rec",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2667,7 +3528,8 @@ async def test_reproject_leg_compensation_noop_when_leg_has_no_command(
     Then: it returns COMPENSATION_NOOP and writes no successor.
     """
     leg_id = _pid(311)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2675,7 +3537,7 @@ async def test_reproject_leg_compensation_noop_when_leg_has_no_command(
             client_order_id="orig-nocmd",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     result = await _repo.reproject_paired_execution_leg_compensation(
         leg_id, _T1, _NEXT_SESSION_ID, 2
@@ -2701,7 +3563,8 @@ async def test_compensation_recompute_raises_on_duplicate_flatten_client_order_i
     """
     leg_id = _pid(320)
     await _insert_created_command(_repo, public_id=_pid(720), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2709,7 +3572,7 @@ async def test_compensation_recompute_raises_on_duplicate_flatten_client_order_i
             client_order_id="orig-dupcid",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     for cmd_pid, idem in ((_pid(820), "a"), (_pid(821), "b")):
         async with _repo.session() as session:
@@ -2764,7 +3627,8 @@ async def test_compensation_recompute_raises_on_unexpected_flatten_side(
     """
     leg_id = _pid(321)
     await _insert_created_command(_repo, public_id=_pid(721), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2772,7 +3636,7 @@ async def test_compensation_recompute_raises_on_unexpected_flatten_side(
             client_order_id="orig-badside",
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
-        )
+        ),
     )
     async with _repo.session() as session:
         await session.execute(text("PRAGMA ignore_check_constraints=ON"))
@@ -2808,7 +3672,7 @@ async def test_compensation_recompute_raises_on_unexpected_flatten_side(
         await _repo.reproject_paired_execution_leg_compensation(leg_id, _T1, _NEXT_SESSION_ID, 2)
 
 
-_DEFAULT_GROUP_PID = "00000000-0000-0000-0000-000000000100"
+_DEFAULT_GROUP_PID = _pid(100)
 
 
 def _current_seq_key(leg_public_id: str, seq: int) -> str:
@@ -2831,7 +3695,8 @@ async def test_compensation_reopens_leg_when_current_flatten_fully_fills_with_re
     """
     leg_id = _pid(330)
     await _insert_created_command(_repo, public_id=_pid(730), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2840,7 +3705,7 @@ async def test_compensation_reopens_leg_when_current_flatten_fully_fills_with_re
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=15.0,
             compensation_seq=1,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2885,7 +3750,8 @@ async def test_compensation_reopens_leg_when_current_flatten_aborts_with_residua
     """
     leg_id = _pid(331)
     await _insert_created_command(_repo, public_id=_pid(731), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2894,7 +3760,7 @@ async def test_compensation_reopens_leg_when_current_flatten_aborts_with_residua
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
             compensation_seq=1,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2938,7 +3804,8 @@ async def test_compensation_partial_current_flatten_in_flight_stays_compensating
     """
     leg_id = _pid(332)
     await _insert_created_command(_repo, public_id=_pid(732), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2947,7 +3814,7 @@ async def test_compensation_partial_current_flatten_in_flight_stays_compensating
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=10.0,
             compensation_seq=1,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -2984,7 +3851,8 @@ async def test_compensation_stale_terminal_does_not_reopen_while_current_seq_in_
     """
     leg_id = _pid(333)
     await _insert_created_command(_repo, public_id=_pid(733), correlation_id=_pid(100))
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             side="buy",
@@ -2993,7 +3861,7 @@ async def test_compensation_stale_terminal_does_not_reopen_while_current_seq_in_
             status=PairedExecutionLegStatusEnum.COMPENSATING.value,
             filled_signed_qty=20.0,
             compensation_seq=2,
-        )
+        ),
     )
     await _insert_flatten_command(
         _repo,
@@ -3044,7 +3912,8 @@ async def _seed_completion_group(
     )
     instruments = ["BTC-USD", "ETH-USD"]
     for index, (leg_status, filled, compensated) in enumerate(leg_statuses):
-        await repo.insert_paired_execution_leg(
+        await _insert_leg_row(
+            repo,
             _leg_insert_row(
                 public_id=f"00000000-0000-0000-0001-{index:012d}",
                 group_public_id=group_id,
@@ -3056,7 +3925,7 @@ async def _seed_completion_group(
                 status=leg_status,
                 filled_signed_qty=filled,
                 compensated_signed_qty=compensated,
-            )
+            ),
         )
 
 
@@ -3117,7 +3986,8 @@ async def test_complete_group_armed_rejects_partial_fill_and_incomplete_set(
     await _repo.insert_paired_execution_group(
         _group_insert_row(public_id=gid_short, status=PairedExecutionGroupStatusEnum.ARMED.value)
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(403),
             group_public_id=gid_short,
@@ -3126,7 +3996,7 @@ async def test_complete_group_armed_rejects_partial_fill_and_incomplete_set(
             client_order_id="cid-short-set",
             status=PairedExecutionLegStatusEnum.FILLED.value,
             filled_signed_qty=1.0,
-        )
+        ),
     )
     incomplete = await _repo.complete_paired_execution_group_if_settled(
         gid_short, PairedExecutionGroupStatusEnum.ARMED.value, _T1, _NEXT_SESSION_ID, 3
@@ -3139,6 +4009,96 @@ async def test_complete_group_armed_rejects_partial_fill_and_incomplete_set(
     assert (await _active_group_versions(_repo, gid_short, _T2))[
         0
     ].status == PairedExecutionGroupStatusEnum.ARMED.value
+
+
+@pytest.mark.asyncio
+async def test_complete_group_armed_rejects_commandless_complete_shape(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """An armed filled pair still requires every original command binding.
+
+    Given: An exact two-leg filled shape whose second leg lost its command ID,
+    When: armed completion is attempted,
+    Then: completion fails and the group remains armed.
+    """
+    group_id = _pid(405)
+    await _seed_completion_group(
+        _repo,
+        group_id=group_id,
+        status=PairedExecutionGroupStatusEnum.ARMED.value,
+        leg_statuses=[
+            (PairedExecutionLegStatusEnum.FILLED.value, 1.0, 0.0),
+            (PairedExecutionLegStatusEnum.FILLED.value, -1.0, 0.0),
+        ],
+    )
+    async with _repo.session() as session:
+        leg = (
+            await session.execute(
+                select(PairedExecutionLeg).where(
+                    PairedExecutionLeg.group_public_id == group_id,
+                    PairedExecutionLeg.leg_index == 1,
+                    PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).scalar_one()
+        leg.command_public_id = None
+        await session.commit()
+
+    assert (
+        await _repo.complete_paired_execution_group_if_settled(
+            group_id,
+            PairedExecutionGroupStatusEnum.ARMED.value,
+            _T1,
+            _NEXT_SESSION_ID,
+            2,
+        )
+        is False
+    )
+    assert (await _active_group_versions(_repo, group_id, _T2))[
+        0
+    ].status == PairedExecutionGroupStatusEnum.ARMED.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "group_status",
+    [
+        PairedExecutionGroupStatusEnum.BROKEN.value,
+        PairedExecutionGroupStatusEnum.COMPENSATING.value,
+    ],
+)
+async def test_complete_group_rejects_settled_visible_subset(
+    _repo: SQLAlchemyRepository,
+    group_status: str,
+) -> None:
+    """A settled subset never proves that a broken group's missing leg is safe.
+
+    Given: a two-leg BROKEN or COMPENSATING group with only leg zero visible,
+        already CANCELLED and flat,
+    When: the completion DAL runs,
+    Then: it returns False and preserves the group status because the absent
+        leg could still correspond to a live original or unresolved exposure.
+    """
+    gid = _pid(430)
+    await _repo.insert_paired_execution_group(_group_insert_row(public_id=gid, status=group_status))
+    await _insert_leg_row(
+        _repo,
+        _leg_insert_row(
+            public_id=_pid(431),
+            group_public_id=gid,
+            leg_index=0,
+            command_public_id=_pid(432),
+            client_order_id="cid-incomplete-settled-set",
+            status=PairedExecutionLegStatusEnum.CANCELLED.value,
+        ),
+    )
+
+    completed = await _repo.complete_paired_execution_group_if_settled(
+        gid, group_status, _T1, _NEXT_SESSION_ID, 2
+    )
+
+    assert completed is False
+    assert (await _active_group_versions(_repo, gid, _T2))[0].status == group_status
 
 
 @pytest.mark.asyncio
@@ -3443,7 +4403,8 @@ async def test_late_fill_reopens_completed_group_to_compensating(
         _group_insert_row(public_id=gid, status=PairedExecutionGroupStatusEnum.COMPLETED.value)
     )
     leg_id = _pid(431)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             group_public_id=gid,
@@ -3453,7 +4414,7 @@ async def test_late_fill_reopens_completed_group_to_compensating(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=10.0,
             compensated_signed_qty=10.0,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-reopen", 15.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -3484,7 +4445,8 @@ async def test_late_fill_with_zero_residual_keeps_group_completed(
         _group_insert_row(public_id=gid, status=PairedExecutionGroupStatusEnum.COMPLETED.value)
     )
     leg_id = _pid(434)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             group_public_id=gid,
@@ -3494,7 +4456,7 @@ async def test_late_fill_with_zero_residual_keeps_group_completed(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=3.0,
             compensated_signed_qty=5.0,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-zero-reopen", 5.0, PairedExecutionLegStatusEnum.FILLED.value, _T1, _NEXT_SESSION_ID, 2
@@ -3534,7 +4496,8 @@ async def test_late_fill_on_filled_leg_of_completed_group_reopens(
         _group_insert_row(public_id=gid, status=PairedExecutionGroupStatusEnum.COMPLETED.value)
     )
     leg_id = _pid(437)
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=leg_id,
             group_public_id=gid,
@@ -3544,7 +4507,7 @@ async def test_late_fill_on_filled_leg_of_completed_group_reopens(
             status=PairedExecutionLegStatusEnum.FILLED.value,
             filled_signed_qty=10.0,
             compensated_signed_qty=10.0,
-        )
+        ),
     )
     applied = await _repo.project_paired_execution_leg_fill(
         "cid-filled-reopen",
@@ -3577,7 +4540,8 @@ async def test_grouped_fill_path_handles_no_longer_completed_and_absent_groups(
     await _repo.insert_paired_execution_group(
         _group_insert_row(public_id=gid, status=PairedExecutionGroupStatusEnum.COMPENSATING.value)
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(441),
             group_public_id=gid,
@@ -3587,7 +4551,7 @@ async def test_grouped_fill_path_handles_no_longer_completed_and_absent_groups(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=10.0,
             compensated_signed_qty=10.0,
-        )
+        ),
     )
     moved = await _repo._project_original_fill_grouped(
         "cid-grp-moved",
@@ -3599,7 +4563,8 @@ async def test_grouped_fill_path_handles_no_longer_completed_and_absent_groups(
         None,
         None,
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(443),
             group_public_id=_pid(449),
@@ -3610,7 +4575,7 @@ async def test_grouped_fill_path_handles_no_longer_completed_and_absent_groups(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=10.0,
             compensated_signed_qty=10.0,
-        )
+        ),
     )
     gone = await _repo._project_original_fill_grouped(
         "cid-grp-gone",
@@ -3653,7 +4618,8 @@ async def test_grouped_fill_path_no_match_and_noop_guards(
     await _repo.insert_paired_execution_group(
         _group_insert_row(public_id=gid, status=PairedExecutionGroupStatusEnum.COMPLETED.value)
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(446),
             group_public_id=gid,
@@ -3663,7 +4629,7 @@ async def test_grouped_fill_path_no_match_and_noop_guards(
             status=PairedExecutionLegStatusEnum.FLATTENED.value,
             filled_signed_qty=10.0,
             compensated_signed_qty=10.0,
-        )
+        ),
     )
     stale = await _repo._project_original_fill_grouped(
         "cid-grp-noop",
@@ -4073,7 +5039,8 @@ async def test_terminalize_not_found_and_reason_truncation(
             failure_reason="x" * 512,
         )
     )
-    await _repo.insert_paired_execution_leg(
+    await _insert_leg_row(
+        _repo,
         _leg_insert_row(
             public_id=_pid(475),
             group_public_id=gid,
@@ -4082,7 +5049,7 @@ async def test_terminalize_not_found_and_reason_truncation(
             client_order_id="cid-trunc",
             status=PairedExecutionLegStatusEnum.MANUAL_INTERVENTION.value,
             filled_signed_qty=1.0,
-        )
+        ),
     )
     outcome = await _repo.terminalize_paired_execution_group(
         gid, "user-7", _T1, _NEXT_SESSION_ID, 3

@@ -11,6 +11,8 @@ Functions:
 import json
 from typing import Any
 
+from pydantic import ValidationError
+
 from snapper.api.schemas.base import PartialBody
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.messaging.schemas.data import AccountStateChangedEventData
@@ -129,13 +131,17 @@ def parse_message(data: str) -> StrictDataSchema[Any]:
         raw_data = json.loads(data)
     except json.JSONDecodeError as e:
         raise MessageParseError(f"Invalid JSON: {e}") from e
+    if not isinstance(raw_data, dict):
+        raise MessageParseError("Message must be a JSON object")
     msg_type = raw_data.get("type")
     if not msg_type:
         raise MessageParseError("Message missing 'type' field")
+    if not isinstance(msg_type, str):
+        raise MessageParseError("Message 'type' must be a string")
     message_class = MESSAGE_TYPE_MAP.get(msg_type)
     if not message_class:
         raise MessageParseError(f"Unknown message type: {msg_type}")
     try:
         return message_class.model_validate_json(data)
-    except Exception as e:
+    except ValidationError as e:
         raise MessageParseError(f"Failed to validate {msg_type} message: {e}") from e

@@ -12,6 +12,7 @@ executor / exchange-client path.
 import json
 import math
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -24,8 +25,13 @@ from loguru import logger
 from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.fill_booking import FillApplicationResult
+from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillEconomicFingerprintInput
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import fill_booking_amounts_are_valid
+from snapper.application.portfolio.fill_booking import fill_economic_fingerprint
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.core.types import FillStatusEnum
@@ -34,6 +40,7 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.repository_types import AccrualLedgerRow
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.messaging.schemas.data import execution_amounts_are_valid
 
 TERMINAL_STATUSES: Final[frozenset[str]] = frozenset(
     {
@@ -105,11 +112,24 @@ class ShardState:
     turnover: float = 0.0
     last_venue_event_id: int = 0
     seen_exec_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    seen_exec_fingerprints: dict[str, tuple[object, ...]] = field(default_factory=dict)
     halted: bool = False
     halt_reasons: set[str] = field(default_factory=set)
     recon_failure_count: int = 0
     active_cycle_public_id: str | None = None
     active_cycle_max_qty: float = 0.0
+
+
+@dataclass(frozen=True)
+class _FillEconomics:
+    """Precomputed economic transition shared by preflight and mutation."""
+
+    side: str
+    fill_size: float
+    fill_price: float
+    signed_qty: float
+    cash_fee_amount: float
+    event_time: datetime
 
 
 class FillProjection(TypedDict):
@@ -128,6 +148,7 @@ class FillProjection(TypedDict):
     cash: float
     turnover: float
     seen_exec_ids: OrderedDict[str, None]
+    seen_exec_fingerprints: dict[str, tuple[object, ...]]
     last_venue_event_id: int
 
 
@@ -276,7 +297,7 @@ class TradeService:
             in_flight=True,
         )
 
-    def apply_venue_event(self, event: VenueEventRow) -> None:
+    def apply_venue_event(self, event: VenueEventRow) -> FillApplicationResult | None:
         """Apply a venue event to the in-memory projection.
 
         Handles all event types: order_accepted, order_rejected,
@@ -289,11 +310,16 @@ class TradeService:
         Args:
             event: Venue event row to apply. Must contain shard_key,
                 event_type, and id fields at minimum.
+
+        Returns:
+            Fill outcome for a fill event, otherwise None for lifecycle events.
         """
         shard = self._get_or_create_shard(event["shard_key"])
-        self._apply_event_to_shard(shard, event)
+        return self._apply_event_to_shard(shard, event)
 
-    def _apply_event_to_shard(self, shard: ShardState, event: VenueEventRow) -> None:
+    def _apply_event_to_shard(
+        self, shard: ShardState, event: VenueEventRow
+    ) -> FillApplicationResult | None:
         """Dispatch one venue event onto a specific shard, enforcing id ordering.
 
         Shared by :meth:`apply_venue_event` (live/delta replay onto the stored
@@ -305,14 +331,17 @@ class TradeService:
         event_id = event["id"]
 
         if event_id <= shard.last_venue_event_id:
-            return
+            if event_type == "fill_observed":
+                return FillApplicationResult.DUPLICATE
+            return None
 
+        result: FillApplicationResult | None = None
         if event_type == "order_accepted":
             self._apply_order_accepted(shard, event)
         elif event_type in ("order_rejected", "order_breaker_open", "order_interlock_blocked"):
             self._apply_order_terminal(shard, event)
         elif event_type == "fill_observed":
-            self._apply_fill(shard, event)
+            result = self._apply_fill(shard, event)
         elif event_type == "order_terminal":
             self._apply_order_terminal(shard, event)
         elif event_type == "order_submit_unknown":
@@ -320,7 +349,9 @@ class TradeService:
         else:
             logger.warning(f"TradeService: unknown venue event type: {event_type}")
 
-        shard.last_venue_event_id = event_id
+        if result != FillApplicationResult.UNSAFE:
+            shard.last_venue_event_id = event_id
+        return result
 
     def reset_shard(self, shard_key: str) -> None:
         """Replace a shard's in-memory state with a fresh projection.
@@ -336,6 +367,44 @@ class TradeService:
             cash=self._initial_cash,
             peak_equity=self._initial_cash,
         )
+
+    @staticmethod
+    def _fill_event_fingerprint(event: VenueEventRow) -> tuple[object, ...]:
+        """Return every state-affecting field under a venue fill identity."""
+        return fill_economic_fingerprint(
+            FillEconomicFingerprintInput(
+                client_order_id=event.get("client_order_id"),
+                exchange_order_id=event.get("exchange_order_id"),
+                side=event.get("side"),
+                fill_size=event.get("fill_size"),
+                fill_price=event.get("fill_price"),
+                fee=event.get("fee"),
+                fee_asset=event.get("fee_asset"),
+            )
+        )
+
+    @classmethod
+    def fill_event_batch_is_consistent(cls, events: list[VenueEventRow]) -> bool:
+        """Reject two payloads that claim the same exec/trade identity.
+
+        Args:
+            events: Venue events whose fill identities and payloads are compared.
+
+        Returns:
+            True when every reused fill identity has one economic fingerprint.
+        """
+        fingerprints: dict[str, tuple[object, ...]] = {}
+        for event in events:
+            if event.get("event_type") != "fill_observed":
+                continue
+            fingerprint = cls._fill_event_fingerprint(event)
+            keys = cls._fill_identity_keys(event)
+            incumbents = [fingerprints[key] for key in keys if key in fingerprints]
+            if any(incumbent != fingerprint for incumbent in incumbents):
+                return False
+            for key in keys:
+                fingerprints[key] = fingerprint
+        return True
 
     @staticmethod
     def dedup_fill_events(events: list[VenueEventRow]) -> list[VenueEventRow]:
@@ -356,23 +425,17 @@ class TradeService:
         Returns:
             The events with duplicate fill identities removed (first kept).
         """
+        if not TradeService.fill_event_batch_is_consistent(events):
+            raise ValueError("conflicting duplicate fill payloads")
         seen: set[str] = set()
         result: list[VenueEventRow] = []
         for event in events:
             if event["event_type"] != "fill_observed":
                 result.append(event)
                 continue
-            exec_id = event.get("exec_id")
-            trade_id = event.get("trade_id")
-            keys = [key for key in (exec_id, trade_id) if key]
-            if not keys:
-                keys = [
-                    (
-                        f"fallback-{event.get('client_order_id')}"
-                        f"-{event.get('fill_size')}-{event.get('fill_price')}"
-                    )
-                ]
+            keys = TradeService._fill_identity_keys(event)
             if any(key in seen for key in keys):
+                seen.update(keys)
                 continue
             seen.update(keys)
             result.append(event)
@@ -397,7 +460,8 @@ class TradeService:
         """
         temp = ShardState(cash=self._initial_cash, peak_equity=self._initial_cash)
         for event in self.dedup_fill_events(events):
-            self._apply_event_to_shard(temp, event)
+            if self._apply_event_to_shard(temp, event) == FillApplicationResult.UNSAFE:
+                raise ValueError("unsafe fill transition in durable replay")
         return {
             "position_qty": temp.position.position_qty,
             "entry_price": temp.position.entry_price,
@@ -406,8 +470,38 @@ class TradeService:
             "cash": temp.cash,
             "turnover": temp.turnover,
             "seen_exec_ids": temp.seen_exec_ids,
+            "seen_exec_fingerprints": temp.seen_exec_fingerprints,
             "last_venue_event_id": temp.last_venue_event_id,
         }
+
+    def fill_transitions_are_safe(
+        self,
+        events: list[VenueEventRow],
+        *,
+        shard_key: str | None = None,
+    ) -> bool:
+        """Preflight an event sequence on isolated state without consuming it.
+
+        Args:
+            events: Venue events to replay against an isolated candidate shard.
+            shard_key: Existing shard whose state seeds the candidate, if any.
+
+        Returns:
+            True when every replayed fill transition leaves finite safe state.
+        """
+        current = self._shards.get(shard_key) if shard_key is not None else None
+        candidate = (
+            deepcopy(current)
+            if current is not None
+            else ShardState(
+                cash=self._initial_cash,
+                peak_equity=self._initial_cash,
+            )
+        )
+        for event in self.dedup_fill_events(events):
+            if self._apply_event_to_shard(candidate, event) == FillApplicationResult.UNSAFE:
+                return False
+        return True
 
     def overlay_fill_state(self, shard_key: str, projection: FillProjection) -> None:
         """Overlay gap-corrected fill-derived fields onto a live shard.
@@ -432,6 +526,7 @@ class TradeService:
         shard.cash = projection["cash"]
         shard.turnover = projection["turnover"]
         shard.seen_exec_ids = projection["seen_exec_ids"]
+        shard.seen_exec_fingerprints = projection["seen_exec_fingerprints"]
         shard.last_venue_event_id = projection["last_venue_event_id"]
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
@@ -457,91 +552,166 @@ class TradeService:
             f"holding command state until venue verification resolves"
         )
 
-    def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
-        """Apply a fill to position and cash projection."""
-        if not self._dedup_fill(shard, event):
-            return
-
-        fill_size = event.get("fill_size") or 0.0
-        fill_price = event.get("fill_price") or 0.0
-        side = event.get("side") or ""
-        fee = event.get("fee") or 0.0
-        notional = fill_size * fill_price
-        side_lower = side.lower()
-        event_time = event.get("venue_timestamp") or event["received_at"]
-
-        if side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL):
-            fee_asset = event.get("fee_asset")
-            base_asset = native_base_asset(event["instrument"])
-            quantity_unit = resolve_position_quantity_unit(event["exchange"])
-            signed_qty = booked_signed_quantity(
-                side_lower,
-                fill_size,
-                fee,
-                fee_asset,
-                base_asset,
-                quantity_unit,
+    def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> FillApplicationResult:
+        """Apply one safe, novel positive fill without partial state mutation."""
+        fill_size = event.get("fill_size")
+        fill_price = event.get("fill_price")
+        raw_fee = event.get("fee")
+        fee = 0.0 if raw_fee is None else raw_fee
+        cumulative = event.get("cum_fill_size")
+        total_size = fill_size if cumulative is None else cumulative
+        side = str(event.get("side") or "").lower()
+        event_time = event.get("venue_timestamp") or event.get("received_at")
+        if (
+            isinstance(fill_size, bool)
+            or not isinstance(fill_size, int | float)
+            or isinstance(fill_price, bool)
+            or not isinstance(fill_price, int | float)
+            or isinstance(fee, bool)
+            or not isinstance(fee, int | float)
+            or isinstance(total_size, bool)
+            or not isinstance(total_size, int | float)
+            or not isinstance(event_time, datetime)
+            or not execution_amounts_are_valid(
+                size=float(total_size),
+                price=float(fill_price),
+                last_size=float(fill_size),
+                last_price=float(fill_price),
+                fee=float(fee),
             )
-            self._update_position(
-                shard.position,
-                signed_qty,
-                abs(signed_qty),
-                fill_price,
-                event_time,
+            or fill_size <= 0.0
+        ):
+            return FillApplicationResult.UNSAFE
+        fee_asset = event.get("fee_asset")
+        base_asset = native_base_asset(event["instrument"])
+        quantity_unit = resolve_position_quantity_unit(event["exchange"])
+        if not fill_booking_amounts_are_valid(
+            FillBookingInput(
+                side=side,
+                fill_size=float(fill_size),
+                fill_price=float(fill_price),
+                fee=float(fee),
+                fee_asset=fee_asset,
+                base_asset=base_asset,
+                quantity_unit=quantity_unit,
             )
-            self._update_cash(
-                shard,
-                side_lower,
-                notional,
-                cash_fee(fill_size, fee, fee_asset, base_asset, quantity_unit),
-            )
+        ):
+            return FillApplicationResult.UNSAFE
+        duplicate_result = self._fill_duplicate_result(shard, event)
+        if duplicate_result is not None:
+            return duplicate_result
+        signed_qty = booked_signed_quantity(
+            side,
+            float(fill_size),
+            float(fee),
+            fee_asset,
+            base_asset,
+            quantity_unit,
+        )
+        resolved_cash_fee = cash_fee(
+            float(fill_size),
+            float(fee),
+            fee_asset,
+            base_asset,
+            quantity_unit,
+        )
+        economics = _FillEconomics(
+            side=side,
+            fill_size=float(fill_size),
+            fill_price=float(fill_price),
+            signed_qty=signed_qty,
+            cash_fee_amount=resolved_cash_fee,
+            event_time=event_time,
+        )
+        if not self._fill_transition_is_finite(shard, event, economics):
+            return FillApplicationResult.UNSAFE
+        self._record_fill_identity(shard, event)
+        self._apply_fill_economics(shard, event, economics)
+        return FillApplicationResult.APPLIED
 
+    @staticmethod
+    def _fill_identity_keys(event: VenueEventRow) -> tuple[str, ...]:
+        """Return every dedup identity carried by one fill event."""
+        keys = tuple(str(key) for key in (event.get("exec_id"), event.get("trade_id")) if key)
+        if keys:
+            return keys
+        fallback = (
+            f"fallback-{event.get('client_order_id')}"
+            f"-{event.get('cum_fill_size')}"
+            f"-{event.get('fill_size')}-{event.get('fill_price')}"
+        )
+        return (fallback,)
+
+    @classmethod
+    def _fill_duplicate_result(
+        cls,
+        shard: ShardState,
+        event: VenueEventRow,
+    ) -> FillApplicationResult | None:
+        """Distinguish an identical replay from a conflicting identity reuse."""
+        fingerprint = cls._fill_event_fingerprint(event)
+        duplicate = False
+        keys = cls._fill_identity_keys(event)
+        for key in keys:
+            if key not in shard.seen_exec_ids:
+                continue
+            duplicate = True
+            incumbent = shard.seen_exec_fingerprints.get(key)
+            if incumbent is not None and incumbent != fingerprint:
+                return FillApplicationResult.UNSAFE
+        if duplicate:
+            for key in keys:
+                shard.seen_exec_ids[key] = None
+                shard.seen_exec_fingerprints[key] = fingerprint
+        return FillApplicationResult.DUPLICATE if duplicate else None
+
+    @classmethod
+    def _record_fill_identity(cls, shard: ShardState, event: VenueEventRow) -> None:
+        """Record a proven-safe fill's identities in the bounded FIFO set."""
+        for key in cls._fill_identity_keys(event):
+            shard.seen_exec_ids[key] = None
+            shard.seen_exec_fingerprints[key] = cls._fill_event_fingerprint(event)
+        while len(shard.seen_exec_ids) > 10_000:
+            evicted_key, _ = shard.seen_exec_ids.popitem(last=False)
+            shard.seen_exec_fingerprints.pop(evicted_key, None)
+
+    def _fill_transition_is_finite(
+        self,
+        shard: ShardState,
+        event: VenueEventRow,
+        economics: _FillEconomics,
+    ) -> bool:
+        """Run the exact economic transition against an isolated shard copy."""
+        candidate = deepcopy(shard)
+        self._apply_fill_economics(candidate, event, economics)
+        values: tuple[float, ...] = (
+            candidate.position.position_qty,
+            candidate.position.realized_pnl,
+            candidate.cash,
+            candidate.turnover,
+        )
+        if candidate.position.entry_price is not None:
+            values += (candidate.position.entry_price,)
+        return all(math.isfinite(value) for value in values)
+
+    def _apply_fill_economics(
+        self,
+        shard: ShardState,
+        event: VenueEventRow,
+        economics: _FillEconomics,
+    ) -> None:
+        """Mutate a shard after validation and transition preflight succeed."""
+        notional = economics.fill_size * economics.fill_price
+        self._update_position(
+            shard.position,
+            economics.signed_qty,
+            abs(economics.signed_qty),
+            economics.fill_price,
+            economics.event_time,
+        )
+        self._update_cash(shard, economics.side, notional, economics.cash_fee_amount)
         shard.turnover += notional
         self._update_command_fill_status(shard, event)
-
-    def _dedup_fill(self, shard: ShardState, event: VenueEventRow) -> bool:
-        """Return True if the fill is new and should be applied.
-
-        A fill is a duplicate if EITHER its ``exec_id`` OR its ``trade_id``
-        was already seen, not merely the preferred key. The execution plane
-        (full replay) carries only ``trade_id`` (its ``exec_id`` is ``None``)
-        while the venue-events plane (delta replay) carries both, so probing
-        only the preferred key let the SAME fill re-apply across planes once a
-        conservative recovery watermark replayed it again. Both keys are
-        recorded on apply and both are probed on dedup so cross-plane
-        re-replay is idempotent regardless of which plane recorded it first.
-
-        The id-less fallback key mirrors the live engine's apply_fill
-        fallback shape (client_order_id + fill size + fill price) instead
-        of the venue_events row PK: id-less fills (Walutomat cumulative
-        polls carry no venue exec id) must dedupe ACROSS planes — a
-        recovery republish seen live by the engine and the same row seen
-        by checkpoint replay have no common row id, so a row-PK fallback
-        let the two planes double-apply the same quantity after a
-        coordinator restart.
-        """
-        exec_id = event.get("exec_id")
-        trade_id = event.get("trade_id")
-        if exec_id and exec_id in shard.seen_exec_ids:
-            return False
-        if trade_id and trade_id in shard.seen_exec_ids:
-            return False
-        if not exec_id and not trade_id:
-            fallback = (
-                f"fallback-{event.get('client_order_id')}"
-                f"-{event.get('fill_size')}-{event.get('fill_price')}"
-            )
-            if fallback in shard.seen_exec_ids:
-                return False
-            shard.seen_exec_ids[fallback] = None
-        else:
-            if exec_id:
-                shard.seen_exec_ids[exec_id] = None
-            if trade_id:
-                shard.seen_exec_ids[trade_id] = None
-        while len(shard.seen_exec_ids) > 10_000:
-            shard.seen_exec_ids.popitem(last=False)
-        return True
 
     @staticmethod
     def _detect_cycle_transition(old_qty: float, new_qty: float) -> CycleTransition | None:

@@ -1671,6 +1671,7 @@ class TestCreateApp:
         """
         with (
             patch("snapper.server.app.os.path.exists", return_value=True),
+            patch("snapper.server.app.StaticFiles"),
             patch.object(FastAPI, "mount") as mock_mount,
         ):
             create_app()
@@ -3520,16 +3521,29 @@ class TestAppCoverageImprovement:
         data = response.json()
         assert data["payload"]["status"] == "error"
 
-    def test_root_dashboard_endpoint(self) -> None:
+    def test_root_dashboard_endpoint(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Verify root endpoint returns HTML dashboard.
 
         Given: Running application with static files,
         When: GET / is called,
         Then: Response is 200 with HTML content type.
         """
-        response = self.client.get("/")
-        assert response.status_code == 200
-        assert "text/html" in response.headers.get("content-type", "")
+        dist_dir = tmp_path / "frontend" / "dist"
+        dist_dir.mkdir(parents=True)
+        (dist_dir / "index.html").write_text("<html>Snapper</html>", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        app = create_app()
+        client = _track_test_client(TestClient(app))
+        try:
+            response = client.get("/")
+            assert response.status_code == 200
+            assert "text/html" in response.headers.get("content-type", "")
+        finally:
+            client.close()
 
     def test_static_files_mounting(self) -> None:
         """Verify static files are mounted correctly.

@@ -312,6 +312,96 @@ class TestMessages:
         assert parsed.price == pytest.approx(50000.0)
         assert parsed.status == "filled"
 
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"size": float("nan")},
+            {"price": float("inf")},
+            {"last_size": float("-inf")},
+            {"last_price": float("nan")},
+            {"fee": float("inf")},
+            {"size": -0.1},
+            {"price": -1.0},
+            {"last_size": -0.1},
+            {"last_price": -1.0},
+            {"last_size": 0.6},
+            {
+                "size": 0.0,
+                "price": 1e308,
+                "last_size": 5e-13,
+                "last_price": 1e308,
+            },
+            {"price": 0.0},
+            {"last_price": 0.0},
+            {"size": 1e308, "price": 1e308},
+            {
+                "size": 1e308,
+                "price": 1.0,
+                "last_size": 1e308,
+                "last_price": 1.0,
+                "fee": -1e308,
+            },
+        ],
+    )
+    def test_fill_message_rejects_unsafe_execution_amounts(
+        self,
+        overrides: dict[str, float],
+    ) -> None:
+        """Non-finite, negative, or incoherent fill amounts fail validation."""
+        values = {
+            "size": 0.5,
+            "price": 50000.0,
+            "last_size": 0.5,
+            "last_price": 50000.0,
+            "fee": 0.1,
+        }
+        values.update(overrides)
+
+        with pytest.raises(ValidationError, match="finite and coherent"):
+            ExecutionData(
+                session_id="",
+                sequence_id=0,
+                public_id="invalid-fill",
+                timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+                client_order_id="order-123",
+                instrument="BTCUSD",
+                exchange="kraken",
+                side="buy",
+                fee_asset="USD",
+                status="filled",
+                executed_at=datetime.now(UTC),
+                **values,
+            )
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"size": 0.5, "price": 0.0, "last_size": 0.0, "last_price": 0.0, "fee": 0.0},
+            {"size": 0.5, "price": 50000.0, "last_size": 0.5, "last_price": 50000.0, "fee": -0.1},
+        ],
+    )
+    def test_fill_message_accepts_status_only_terminal_and_fee_rebate(
+        self,
+        values: dict[str, float],
+    ) -> None:
+        """Zero-delta terminals and finite negative fee rebates remain legal."""
+        fill = ExecutionData(
+            session_id="",
+            sequence_id=0,
+            public_id="valid-fill",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            client_order_id="order-123",
+            instrument="BTCUSD",
+            exchange="kraken",
+            side="buy",
+            fee_asset="USD",
+            status="filled",
+            executed_at=datetime.now(UTC),
+            **values,
+        )
+
+        assert fill.last_size == values["last_size"]
+
     def test_heartbeat_message(self) -> None:
         """Test HeartbeatData serialization.
 
@@ -420,6 +510,30 @@ class TestMessages:
         """
         with pytest.raises(MessageParseError, match="Invalid JSON"):
             parse_message("invalid json")
+
+    @pytest.mark.parametrize("payload", ["[]", "null", "1", '"message"'])
+    def test_parse_message_rejects_non_object_json(self, payload: str) -> None:
+        """A valid JSON scalar or array is not a valid message envelope."""
+        with pytest.raises(MessageParseError, match="Message must be a JSON object"):
+            parse_message(payload)
+
+    @pytest.mark.parametrize("message_type", [["signal"], {"name": "signal"}])
+    def test_parse_message_rejects_non_string_type(self, message_type: object) -> None:
+        """An unhashable discriminator is classified as malformed input."""
+        with pytest.raises(MessageParseError, match="Message 'type' must be a string"):
+            parse_message(json.dumps({"type": message_type}))
+
+    def test_parse_message_propagates_unexpected_validator_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A programmer/runtime failure is not relabeled as a poison payload."""
+
+        def _crash(_cls: type[SignalData], _data: str) -> SignalData:
+            raise RuntimeError("validator runtime failed")
+
+        monkeypatch.setattr(SignalData, "model_validate_json", classmethod(_crash))
+        with pytest.raises(RuntimeError, match="validator runtime failed"):
+            parse_message('{"type":"signal"}')
 
     def test_parse_message_unknown_type(self) -> None:
         """Test parse_message handles unknown type.

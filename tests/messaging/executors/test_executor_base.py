@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from types import TracebackType
 from typing import Any
 from typing import Literal
+from typing import TypedDict
+from typing import Unpack
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -54,6 +56,7 @@ from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.topics.builders import order_commands_prefix
 
 TEST_DB_URL = "sqlite:///:memory:"
+_DURABLE_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 
 
 def zmq_socket_stub(
@@ -5696,6 +5699,52 @@ class TestExecutorBasePersistence:
         assert call_args.kwargs["average_price"] == 50000.0
 
     @pytest.mark.asyncio
+    async def test_terminal_zero_delta_updates_order_without_execution_row(self) -> None:
+        """Lifecycle-only terminal state closes the order but writes no fill ledger row."""
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        order = make_order(client_order_id="db-terminal-1", quantity=1.0)
+        pending = base_module.PendingOrderState(
+            request=order,
+            db_order_id=42,
+            order_public_id="pub-42",
+            last_seen_cum_qty=1.0,
+            last_recorded_cum_qty=1.0,
+        )
+        ex.pending_orders[order.client_order_id] = pending
+        ex.client_by_exchange["ex-terminal"] = order.client_order_id
+        ex._publish_execution = AsyncMock(return_value=True)
+        ex._record_venue_event = AsyncMock()
+        mock_client = AsyncMock()
+        mock_client._log_order_update_to_db = AsyncMock(return_value=43)
+        ex.exchange_client = mock_client
+        terminal = SimpleNamespace(
+            order_id="ex-terminal",
+            exec_type="filled",
+            exec_id="terminal-only",
+            order_status=ExchangeOrderStatusEnum.CLOSED,
+            cum_qty=None,
+            average_price=None,
+            fee_usd_equiv=None,
+            fees=None,
+            last_qty=None,
+            last_price=None,
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            side=SimpleNamespace(value="buy"),
+            trade_id=None,
+            liquidity_ind=None,
+        )
+
+        await ex._process_execution(terminal)
+
+        ex._publish_execution.assert_awaited_once()
+        ex._record_venue_event.assert_not_awaited()
+        mock_client._log_execution_to_db.assert_not_awaited()
+        mock_client._log_order_update_to_db.assert_awaited_once()
+        assert "terminal-only" not in ex._seen_exec_ids
+        assert order.client_order_id not in ex.pending_orders
+
+    @pytest.mark.asyncio
     async def test_process_execution_partial_logs_open_status(self) -> None:
         """Verify partial fill logs OPEN status (not CLOSED) to DB.
 
@@ -6129,7 +6178,7 @@ async def test_record_venue_event_writes_to_sqlalchemy_repo() -> None:
     When: _record_venue_event is called with fill_observed event,
     Then: insert_venue_event is called on the repository.
     """
-    ex: Any = MergedDummyExecutor()
+    ex: Any = MergedDummyExecutor(wallet_public_id=_DURABLE_WALLET_PUBLIC_ID)
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.insert_venue_event = AsyncMock(return_value=1)
     ex.repository = mock_repo
@@ -6149,7 +6198,8 @@ async def test_record_venue_event_writes_to_sqlalchemy_repo() -> None:
     mock_repo.insert_venue_event.assert_called_once()
     call_dict = mock_repo.insert_venue_event.call_args.args[0]
     assert call_dict["event_type"] == "fill_observed"
-    assert call_dict["shard_key"] == "kraken.BTC-USD.live"
+    assert call_dict["shard_key"] == "kraken.BTC-USD.live.waaaaaaaaaaaa"
+    assert call_dict["wallet_public_id"] == _DURABLE_WALLET_PUBLIC_ID
 
 
 @pytest.mark.asyncio
@@ -6160,7 +6210,7 @@ async def test_record_venue_event_paper_strategy_tag_shard_key() -> None:
     When: _record_venue_event is called with exchange_name=paper and strategy_tag=scalp,
     Then: shard_key is paper.BTC-USD.paper.scalp.
     """
-    ex: Any = MergedDummyExecutor()
+    ex: Any = MergedDummyExecutor(wallet_public_id=_DURABLE_WALLET_PUBLIC_ID)
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.insert_venue_event = AsyncMock(return_value=1)
     ex.repository = mock_repo
@@ -6175,7 +6225,7 @@ async def test_record_venue_event_paper_strategy_tag_shard_key() -> None:
     )
     mock_repo.insert_venue_event.assert_called_once()
     call_dict = mock_repo.insert_venue_event.call_args.args[0]
-    assert call_dict["shard_key"] == "paper.BTC-USD.paper.scalp"
+    assert call_dict["shard_key"] == "paper.BTC-USD.paper.waaaaaaaaaaaa.scalp"
 
 
 @pytest.mark.asyncio
@@ -6209,7 +6259,7 @@ async def test_handle_cancellation_records_terminal_venue_event() -> None:
     When: _handle_cancellation is called with a cancelled execution,
     Then: _record_venue_event is called with event_type='order_terminal'.
     """
-    ex: Any = MergedDummyExecutor()
+    ex: Any = MergedDummyExecutor(wallet_public_id=_DURABLE_WALLET_PUBLIC_ID)
     mock_client = AsyncMock()
     mock_client._log_order_update_to_db = AsyncMock()
     ex.exchange_client = mock_client
@@ -6238,7 +6288,7 @@ async def test_handle_cancellation_without_pending_uses_execution_symbol() -> No
     When: _handle_cancellation is called with an expired execution,
     Then: instrument is taken from execution.symbol as fallback.
     """
-    ex: Any = MergedDummyExecutor()
+    ex: Any = MergedDummyExecutor(wallet_public_id=_DURABLE_WALLET_PUBLIC_ID)
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.insert_venue_event = AsyncMock(return_value=1)
     ex.repository = mock_repo
@@ -6266,7 +6316,7 @@ async def test_record_venue_event_fail_closed() -> None:
         requires every venue event to persist before the executor
         acknowledges it.
     """
-    ex: Any = MergedDummyExecutor()
+    ex: Any = MergedDummyExecutor(wallet_public_id=_DURABLE_WALLET_PUBLIC_ID)
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.insert_venue_event = AsyncMock(side_effect=RuntimeError("DB down"))
     ex.repository = mock_repo
@@ -7821,6 +7871,12 @@ class TestSupervisedExecutionStream:
         assert ex._exec_stream_restarts == 0
 
 
+class _DedupeFillOverrides(TypedDict, total=False):
+    """Optional economics fields for a dedupe fill."""
+
+    fee_usd_equiv: float | None
+
+
 class TestFillDedupe:
     """Tests for the executor-level fill dedupe gate."""
 
@@ -7842,6 +7898,7 @@ class TestFillDedupe:
         cum_qty: float | None,
         last_price: float | None = 100.0,
         order_status: Any = None,
+        **overrides: Unpack[_DedupeFillOverrides],
     ) -> SimpleNamespace:
         """Build a minimal execution frame correlated to ex1."""
         return SimpleNamespace(
@@ -7851,7 +7908,7 @@ class TestFillDedupe:
             order_status=order_status,
             cum_qty=cum_qty,
             average_price=None,
-            fee_usd_equiv=None,
+            fee_usd_equiv=overrides.get("fee_usd_equiv"),
             fees=None,
             last_qty=last_qty,
             last_price=last_price,
@@ -7993,6 +8050,24 @@ class TestFillDedupe:
         assert ex._publish_execution.await_count == 2
         assert ex._record_venue_event.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_zero_delta_with_nonzero_fee_aborts_before_publish(self) -> None:
+        """A status-only frame cannot smuggle cash-only fee economics."""
+        ex, order = self._executor()
+        await ex._process_execution(
+            self._fill(
+                "fee-only",
+                None,
+                None,
+                order_status=ExchangeOrderStatusEnum.CLOSED,
+                fee_usd_equiv=0.1,
+            )
+        )
+        assert ex._publish_execution.await_count == 0
+        assert ex._record_venue_event.await_count == 0
+        assert "fee-only" not in ex._seen_exec_ids
+        assert order.client_order_id in ex.pending_orders
+
     def test_fill_economics_sound_branches(self) -> None:
         """The writer soundness helper rejects each malformed shape."""
         sound = base_module.ExchangeExecutorService._fill_economics_sound
@@ -8011,11 +8086,22 @@ class TestFillDedupe:
         """The published-delta harm check gates each publish-side shape."""
         ex = self._executor()[0]
 
-        def fill(last_size: float, last_price: float = 100.0, side: str = "buy") -> Any:
-            return SimpleNamespace(last_size=last_size, last_price=last_price, side=side)
+        def fill(
+            last_size: float,
+            last_price: float = 100.0,
+            side: str = "buy",
+            fee: float = 0.0,
+        ) -> Any:
+            return SimpleNamespace(
+                last_size=last_size,
+                last_price=last_price,
+                side=side,
+                fee=fee,
+            )
 
         assert ex._published_fill_harmful(fill(0.5)) is False
         assert ex._published_fill_harmful(fill(0.0, last_price=0.0)) is False
+        assert ex._published_fill_harmful(fill(0.0, fee=0.01)) is True
         assert ex._published_fill_harmful(fill(-0.5)) is True
         assert ex._published_fill_harmful(fill(float("nan"))) is True
         assert ex._published_fill_harmful(fill(float("inf"))) is True

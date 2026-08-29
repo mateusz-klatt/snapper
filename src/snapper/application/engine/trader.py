@@ -25,11 +25,13 @@ from datetime import timedelta
 from typing import Any
 from typing import cast
 from typing import get_args
+from uuid import UUID
 from uuid import uuid7
 
 import zmq
 import zmq.asyncio
 from loguru import logger
+from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 
@@ -39,6 +41,7 @@ from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import FillApplicationResult
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.process_manager.models import RegisterableProcess
@@ -60,6 +63,7 @@ from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
+from snapper.core.ids import is_uuid7
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
@@ -74,6 +78,7 @@ from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedFillProjection
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_legacy_wallet_short
 from snapper.core.wallet_short import compute_wallet_short
@@ -100,6 +105,7 @@ from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import HWM_ORDER_FLOW
+from snapper.messaging.infrastructure.validated_socket import MalformedMultipartFrameError
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
@@ -111,9 +117,12 @@ from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderEventData
 from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.schemas.data import SignalData
+from snapper.messaging.schemas.data import SymbolAliasUpdateData
+from snapper.messaging.schemas.data import execution_amounts_are_valid
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.schemas.messages import parse_message
 from snapper.messaging.topics.builders import ParsedOrderTopic
+from snapper.messaging.topics.builders import ParsedSignalTopic
 from snapper.messaging.topics.builders import accrual_topic
 from snapper.messaging.topics.builders import order_command_topic
 from snapper.messaging.topics.builders import order_event_topic
@@ -1126,8 +1135,15 @@ class TraderCoordinator(RegisterableProcess):
         delta_events = await self._load_checkpoint_delta_events(checkpoint, shard_key)
         if delta_events is None:
             return None
-        await self._validate_checkpoint_delta(context, checkpoint, delta_events)
-        self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events)
+        if not await self._validate_checkpoint_delta(context, checkpoint, delta_events):
+            return None
+        if not self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events):
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=context.wallet_public_id or None,
+                anchor=checkpoint.get("checkpoint_at"),
+            )
+            return None
         self._checkpoint_recovered_shard_keys.add(shard_key)
         if context.wallet_public_id:
             self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
@@ -1267,8 +1283,9 @@ class TraderCoordinator(RegisterableProcess):
         context: CheckpointRecoveryContext,
         checkpoint: TradeProjectionCheckpointRow,
         delta_events: list[VenueEventRow],
-    ) -> None:
+    ) -> bool:
         """Apply fail-closed identity and payload checks to checkpoint delta events."""
+        valid = True
         parsed_shard = self._parse_shard_key(context.shard_key)
         wallet_short = parsed_shard[3] if parsed_shard is not None else ""
         if (
@@ -1282,6 +1299,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"{context.wallet_public_id} — failing the whole projection certification"
             )
             self._recovery_certification_failed = True
+            valid = False
         foreign_delta = [
             event
             for event in delta_events
@@ -1297,6 +1315,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"certification"
             )
             self._recovery_certification_failed = True
+            valid = False
         if not self._venue_events_match_shard(
             delta_events, context.exchange, context.instrument, context.mode
         ):
@@ -1306,6 +1325,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"the whole projection certification"
             )
             self._recovery_certification_failed = True
+            valid = False
         delta_fills = [
             event for event in delta_events if event.get("event_type") == "fill_observed"
         ]
@@ -1321,6 +1341,27 @@ class TraderCoordinator(RegisterableProcess):
                 durable_wallet_public_id=context.wallet_public_id or None,
                 anchor=checkpoint.get("checkpoint_at"),
             )
+            valid = False
+        if valid and delta_fills and isinstance(self.repository, SQLAlchemyRepository):
+            try:
+                full_events = await self.repository.get_venue_events_after(
+                    context.shard_key,
+                    0,
+                )
+            except Exception:
+                valid = False
+            else:
+                full_fills = [
+                    event for event in full_events if event.get("event_type") == "fill_observed"
+                ]
+                if not self._fill_events_sound(full_fills):
+                    await self._record_recovery_shard_failure(
+                        context.shard_key,
+                        durable_wallet_public_id=context.wallet_public_id or None,
+                        anchor=checkpoint.get("checkpoint_at"),
+                    )
+                    valid = False
+        return valid
 
     async def _checkpoint_accruals_certain(
         self,
@@ -1518,7 +1559,7 @@ class TraderCoordinator(RegisterableProcess):
         checkpoint: TradeProjectionCheckpointRow,
         shard_key: str,
         delta_events: list[VenueEventRow],
-    ) -> None:
+    ) -> bool:
         """Restore TradeService state from one checkpoint plus delta venue events."""
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
         open_command_ids_raw: list[object] = json.loads(checkpoint["open_command_ids"] or "[]")
@@ -1543,14 +1584,24 @@ class TraderCoordinator(RegisterableProcess):
             seen_exec_ids=seen_ids,
             position_opened_at=checkpoint.get("position_opened_at"),
         )
+        if not self.trade_service.fill_transitions_are_safe(
+            delta_events,
+            shard_key=shard_key,
+        ):
+            self.trade_service.reset_shard(shard_key)
+            return False
         for event in delta_events:
-            self.trade_service.apply_venue_event(event)
+            result = self.trade_service.apply_venue_event(event)
+            if result == FillApplicationResult.UNSAFE:
+                self.trade_service.reset_shard(shard_key)
+                return False
         if delta_events:
             logger.info(f"ZMQTrader: Replayed {len(delta_events)} delta events for {shard_key}")
         seed = checkpoint["last_venue_event_id"] or 0
         if delta_events:
             seed = max(seed, *(event["id"] for event in delta_events))
         self._consumed_venue_event_watermarks[shard_key] = seed
+        return True
 
     async def _correct_checkpoint_fill_gap(
         self,
@@ -1913,6 +1964,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
+        shard.seen_exec_fingerprints = dict(projection["seen_exec_fingerprints"])
         return True
 
     async def _checkpoint_cash_is_fill_reconstructable(
@@ -2015,8 +2067,7 @@ class TraderCoordinator(RegisterableProcess):
             return restored is replayed
         return cls._finite_values_match(restored, replayed)
 
-    @staticmethod
-    def _fill_events_sound(fill_events: list[VenueEventRow]) -> bool:
+    def _fill_events_sound(self, fill_events: list[VenueEventRow]) -> bool:
         """Validate durable fill payloads before any replay consumes them.
 
         Three guarantees: every fill carries finite, positive economics
@@ -2033,29 +2084,12 @@ class TraderCoordinator(RegisterableProcess):
         conflicting duplicate would otherwise be silently laundered into
         whichever row happened to be recorded first.
         """
-        payload_by_key: dict[str, tuple[float, float, str]] = {}
-        for event in fill_events:
-            fill_size = event.get("fill_size")
-            fill_price = event.get("fill_price")
-            side = str(event.get("side") or "").lower()
-            if (
-                not isinstance(fill_size, int | float)
-                or not isinstance(fill_price, int | float)
-                or not math.isfinite(fill_size)
-                or not math.isfinite(fill_price)
-                or fill_size <= 0
-                or fill_price <= 0
-                or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
-            ):
-                return False
-            payload = (float(fill_size), float(fill_price), side)
-            for key in (event.get("exec_id"), event.get("trade_id")):
-                if not key:
-                    continue
-                existing = payload_by_key.setdefault(str(key), payload)
-                if existing != payload:
-                    return False
-        return True
+        if not TradeService.fill_event_batch_is_consistent(fill_events):
+            return False
+        try:
+            return self.trade_service.fill_transitions_are_safe(fill_events)
+        except TypeError, ValueError, OverflowError:
+            return False
 
     async def _recover_venue_event_gaps(self, now: datetime) -> None:
         """Rebuild non-checkpoint shards whose recorded fills were never consumed.
@@ -2666,6 +2700,7 @@ class TraderCoordinator(RegisterableProcess):
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
+        engine._seen_exec_fingerprints = dict(shard.seen_exec_fingerprints)
         engine.portfolio.cash = shard.cash
         engine.portfolio.turnover = shard.turnover
         if shard.position.position_qty != 0 and shard.position.entry_price is not None:
@@ -4274,13 +4309,14 @@ class TraderCoordinator(RegisterableProcess):
         """
         try:
             message = SettingChangedData.from_json(payload.decode("utf-8"))
-            settings_service = SettingsService.get_instance()
-            if settings_service:
-                parsed_value = settings_service._parse_value(message.value)
-                settings_service._cache[message.key] = parsed_value
-                logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")
-        except Exception as e:
+        except (UnicodeDecodeError, ValidationError) as e:
             logger.error(f"ZMQTrader: Error handling settings update: {e}")
+            return
+        settings_service = SettingsService.get_instance()
+        if settings_service:
+            parsed_value = settings_service._parse_value(message.value)
+            settings_service._cache[message.key] = parsed_value
+            logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")
 
     async def _dispatch_order_event(self, topic: str, payload: bytes) -> None:
         """Dispatch order event to appropriate handler based on message type.
@@ -4313,7 +4349,7 @@ class TraderCoordinator(RegisterableProcess):
         """
         try:
             msg = parse_message(payload.decode("utf-8"))
-        except MessageParseError as e:
+        except (MessageParseError, UnicodeDecodeError) as e:
             logger.error(f"ZMQTrader: Invalid orders.events payload on {topic}: {e}")
             return
         if not isinstance(msg, ExecutionData | OrderData | OrderEventData):
@@ -4634,6 +4670,21 @@ class TraderCoordinator(RegisterableProcess):
                 f"!= payload '{fill.exchange}/{fill.instrument}'"
             )
             return
+        if parsed.suffix != "executed":
+            logger.warning(
+                f"ZMQTrader: Invariant violation - execution payload arrived on "
+                f"topic suffix '{parsed.suffix}', dropping message"
+            )
+            return
+        if not execution_amounts_are_valid(
+            size=fill.size,
+            price=fill.price,
+            last_size=fill.last_size,
+            last_price=fill.last_price,
+            fee=fill.fee,
+        ):
+            logger.warning("ZMQTrader: invalid execution amounts, dropping fill")
+            return
         engine = self._find_engine_for_fill(fill)
         if engine is None:
             logger.info(
@@ -4641,10 +4692,19 @@ class TraderCoordinator(RegisterableProcess):
                 f"{fill.instrument} on {fill.exchange}"
             )
             return
-        if fill.status == FillStatusEnum.FILLED:
+        result = engine.apply_fill(fill)
+        if (
+            result
+            in (
+                FillApplicationResult.APPLIED,
+                FillApplicationResult.DUPLICATE,
+                FillApplicationResult.LIFECYCLE,
+            )
+            and fill.status == FillStatusEnum.FILLED
+            and fill.size > 0.0
+        ):
             self._retire_rearmable_cid(fill.client_order_id)
-        applied = engine.apply_fill(fill)
-        if applied:
+        if result == FillApplicationResult.APPLIED:
             logger.info(
                 f"ZMQTrader: Fill applied - {fill.client_order_id} "
                 f"{fill.side} {fill.last_size}@{fill.last_price} "
@@ -4652,10 +4712,17 @@ class TraderCoordinator(RegisterableProcess):
                 f"(pos={engine.position_qty:.6f}, status={fill.status})"
             )
             await self._sync_fill_to_trade_service(fill, engine)
-        else:
+        elif result == FillApplicationResult.LIFECYCLE:
+            await self._sync_execution_lifecycle_to_trade_service(fill, engine)
+        elif result == FillApplicationResult.DUPLICATE:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
                 f"trade_id={fill.trade_id} {fill.instrument} on {parsed.exchange}"
+            )
+        else:
+            logger.error(
+                f"ZMQTrader: Unsafe fill rejected without retiring "
+                f"{fill.client_order_id} on {parsed.exchange}"
             )
 
     def _parse_valid_order_status_topic(
@@ -5011,12 +5078,71 @@ class TraderCoordinator(RegisterableProcess):
             "venue_timestamp": fill.executed_at,
             "received_at": datetime.now(UTC),
         }
-        self.trade_service.apply_venue_event(venue_event)
+        trade_result = self.trade_service.apply_venue_event(venue_event)
+        if trade_result != FillApplicationResult.APPLIED:
+            logger.error(
+                "ZMQTrader: engine/TradeService fill result diverged for {}: {}; "
+                "halting shard without checkpointing the contradiction",
+                fill.client_order_id,
+                trade_result,
+            )
+            self.trade_service.halt_shard(
+                shard_key,
+                f"fill-transition-{trade_result or 'unknown'}",
+            )
+            self._recovery_certification_failed = True
+            return
         await self._project_paired_execution_leg_fill(fill, venue_event)
         pos = self.trade_service.get_position(shard_key)
         new_qty = pos.position_qty
         await self._sync_position_cycle_on_fill(engine, old_qty, new_qty, fill)
         await self._persist_checkpoint(shard_key, consumed_fill=fill)
+
+    async def _sync_execution_lifecycle_to_trade_service(
+        self,
+        fill: ExecutionData,
+        engine: TradingEngineService,
+    ) -> None:
+        """Apply a zero-delta terminal as lifecycle only, never as economics."""
+        if fill.status != FillStatusEnum.FILLED or fill.size <= 0.0:
+            return
+        shard_key = engine._shard_key
+        now = datetime.now(UTC)
+        venue_event: VenueEventRow = {
+            "id": int(time.monotonic_ns()),
+            "public_id": "",
+            "timestamp": now,
+            "session_id": fill.session_id,
+            "sequence_id": fill.sequence_id,
+            "event_type": "order_terminal",
+            "shard_key": shard_key,
+            "command_public_id": None,
+            "exchange": fill.exchange,
+            "instrument": fill.instrument,
+            "mode": engine.mode,
+            "exchange_order_id": fill.exchange_order_id,
+            "client_order_id": fill.client_order_id,
+            "venue_client_id": None,
+            "side": fill.side,
+            "status": FillStatusEnum.FILLED,
+            "fill_price": None,
+            "fill_size": None,
+            "cum_fill_size": fill.size,
+            "fee": None,
+            "fee_asset": None,
+            "exec_id": None,
+            "trade_id": None,
+            "error": None,
+            "venue_timestamp": fill.executed_at,
+            "received_at": now,
+        }
+        self.trade_service.apply_venue_event(venue_event)
+        await self._project_paired_execution_leg_terminal(
+            fill.client_order_id,
+            PairedExecutionLegStatusEnum.FILLED.value,
+            fill.exchange_order_id,
+        )
+        await self._persist_checkpoint(shard_key)
 
     async def _project_paired_execution_leg_fill(
         self, fill: ExecutionData, venue_event: VenueEventRow
@@ -6579,46 +6705,77 @@ class TraderCoordinator(RegisterableProcess):
     async def _listen_signals(self) -> None:
         """Listen for incoming signals and system events.
 
-        Main message processing loop that routes messages based on topic:
-        - Signals → _on_signal()
-        - Settings → _handle_settings_update()
-        - Order events → _handle_execution_fill() or _handle_order_status()
+        Malformed frames are isolated before any side effect so one poisoned
+        delivery cannot leave the coordinator running but permanently deaf.
+        Uncaught transport and post-validation dispatch failures propagate so
+        the process watchdog can restart and recover safely. Deliberate domain
+        fallbacks inside individual handlers retain their documented behavior.
         """
-        if not self.signal_subscriber:
+        subscriber = self.signal_subscriber
+        if subscriber is None:
             logger.error("ZMQTrader: No signal subscriber in listen loop")
             return
         logger.info("ZMQTrader: Starting signal listen loop")
         try:
             while True:
-                topic_str, msg_bytes = await self.signal_subscriber.recv_multipart()
-                if topic_str == "system.symbol_aliases":
-                    logger.info("ZMQTrader: Received symbol_aliases update, refreshing cache")
-                    SymbolMapperService.get_instance().trigger_cache_invalidation(fail_fast=False)
+                frame = await self._recv_signal_frame(subscriber)
+                if frame is None:
                     continue
-                if topic_str == "system.settings":
-                    self._handle_settings_update(msg_bytes)
-                    continue
-                if topic_str.startswith("orders.events."):
-                    await self._dispatch_order_event(topic_str, msg_bytes)
-                    continue
-                if topic_str.startswith("system.heartbeats.executor."):
-                    self._handle_executor_heartbeat(topic_str, msg_bytes)
-                    continue
-                signal = SignalData.from_json(msg_bytes.decode())
-                self._gap_detector.check(
-                    topic_str,
-                    signal.session_id,
-                    signal.sequence_id,
-                    wallet_public_id=signal.wallet_public_id or "",
-                )
-                logger.info(f"ZMQTrader: Received signal from {topic_str}: {signal}")
-                self._current_topic = topic_str
-                await self._on_signal(signal)
+                await self._dispatch_signal_frame(*frame)
         except asyncio.CancelledError:
             logger.info("ZMQTrader: Signal listen loop cancelled")
             raise
         except Exception as e:
-            logger.error(f"ZMQTrader: Error in signal listen loop: {e}", exc_info=True)
+            logger.exception(f"ZMQTrader: Fatal signal listen-loop error: {e}")
+            raise
+
+    async def _recv_signal_frame(self, subscriber: ValidatedSubscriber) -> tuple[str, bytes] | None:
+        """Receive one frame, dropping only an already-consumed poison frame."""
+        try:
+            return await subscriber.recv_multipart()
+        except asyncio.CancelledError:
+            raise
+        except MalformedMultipartFrameError as e:
+            logger.error("ZMQTrader: Poison signal frame dropped during receive: {}", e)
+            return None
+
+    async def _dispatch_signal_frame(self, topic_str: str, msg_bytes: bytes) -> None:
+        """Route one frame, isolating only decode and schema failures."""
+        if topic_str == "system.symbol_aliases":
+            try:
+                SymbolAliasUpdateData.from_json(msg_bytes.decode())
+            except (UnicodeDecodeError, ValidationError) as e:
+                logger.error(f"ZMQTrader: Invalid symbol-alias payload: {e}")
+                return
+            logger.info("ZMQTrader: Received symbol_aliases update, refreshing cache")
+            SymbolMapperService.get_instance().trigger_cache_invalidation(fail_fast=True)
+            return
+        if topic_str == "system.settings":
+            self._handle_settings_update(msg_bytes)
+            return
+        if topic_str.startswith("orders.events."):
+            await self._dispatch_order_event(topic_str, msg_bytes)
+            return
+        if topic_str.startswith("system.heartbeats.executor."):
+            self._handle_executor_heartbeat(topic_str, msg_bytes)
+            return
+        try:
+            signal = SignalData.from_json(msg_bytes.decode())
+        except (UnicodeDecodeError, ValidationError) as e:
+            logger.error(f"ZMQTrader: Invalid signal payload on {topic_str}: {e}")
+            return
+        self._current_topic = topic_str
+        context = self._build_signal_routing_context(signal)
+        if context is None:
+            return
+        self._gap_detector.check(
+            topic_str,
+            signal.session_id,
+            signal.sequence_id,
+            wallet_public_id=context.wallet_public_id,
+        )
+        logger.info(f"ZMQTrader: Received signal from {topic_str}: {signal}")
+        await self._on_signal(signal)
 
     async def _on_signal(self, signal: SignalData) -> None:
         """Process incoming trading signal.
@@ -6645,7 +6802,7 @@ class TraderCoordinator(RegisterableProcess):
         if self.trade_service.is_halted(halt_key):
             logger.warning(f"ZMQTrader: shard {halt_key} is halted, dropping signal")
             return
-        if await self._grouped_signal_blocked_by_halt(signal):
+        if await self._grouped_signal_blocked_by_halt(signal, context.wallet_public_id):
             return
         assert (
             self.execution_publisher is not None
@@ -6663,7 +6820,11 @@ class TraderCoordinator(RegisterableProcess):
         )
         signaled_at = signal.fired_at.timestamp()
         prev_oid = engine.pending_client_order_id
-        group_public_id = await self._ensure_paired_execution_group(signal)
+        group_public_id = await self._ensure_paired_execution_group(
+            signal,
+            context.wallet_public_id,
+            context.operator_public_id,
+        )
         command_public_id = await engine.execute_desired_units(
             desired_units,
             price,
@@ -6713,7 +6874,9 @@ class TraderCoordinator(RegisterableProcess):
         )
         return True
 
-    async def _grouped_signal_blocked_by_halt(self, signal: SignalData) -> bool:
+    async def _grouped_signal_blocked_by_halt(
+        self, signal: SignalData, wallet_public_id: str
+    ) -> bool:
         """Fast-reject a NEW grouped signal whose pair scope is durably halted.
 
         Only grouped signals (``paired_group_id`` set) on a SQL repository are
@@ -6721,12 +6884,13 @@ class TraderCoordinator(RegisterableProcess):
         ``(wallet, strategy, group_key)`` scope means a prior group on this pair
         broke with exposure (compensation pending), so opening a new group would
         stack a second one-sided position. Identity is normalized exactly as
-        :meth:`_ensure_paired_execution_group` stores it (wallet ``or ""``,
+        :meth:`_ensure_paired_execution_group` stores it (validated wallet,
         strategy ``or "unknown"``) so the query matches the projected halt.
-        Fails CLOSED: any DB error drops the grouped signal rather than risk a
-        naked group. Non-grouped signals keep the cheap in-memory shard-halt gate
-        and never reach the DB here; the no-SQL-repository test path is unguarded
-        because the guard tables do not exist there.
+        Database failures propagate to watchdog recovery, which also fails closed
+        without leaving a live listener that silently drops every grouped signal.
+        Non-grouped signals keep the cheap in-memory shard-halt gate and never
+        reach the DB here; the no-SQL-repository test path is unguarded because
+        the guard tables do not exist there.
         """
         group_id = signal.paired_group_id
         if group_id is None:
@@ -6736,18 +6900,10 @@ class TraderCoordinator(RegisterableProcess):
             return False
         if not isinstance(self.repository, SQLAlchemyRepository):
             return False
-        wallet_public_id = signal.wallet_public_id or ""
         strategy_id = signal.strategy_name or "unknown"
-        try:
-            halt = await self.repository.get_active_paired_execution_halt(
-                wallet_public_id, strategy_id, group_key
-            )
-        except Exception as exc:
-            logger.warning(
-                f"ZMQTrader: paired-execution halt check failed for group {group_id}, "
-                f"dropping grouped signal (fail-closed): {exc}"
-            )
-            return True
+        halt = await self.repository.get_active_paired_execution_halt(
+            wallet_public_id, strategy_id, group_key
+        )
         if halt is None:
             return False
         logger.warning(
@@ -6756,7 +6912,12 @@ class TraderCoordinator(RegisterableProcess):
         )
         return True
 
-    async def _ensure_paired_execution_group(self, signal: SignalData) -> str | None:
+    async def _ensure_paired_execution_group(
+        self,
+        signal: SignalData,
+        wallet_public_id: str,
+        operator_public_id: str,
+    ) -> str | None:
         """Ensure a paired-execution group row exists for a grouped signal.
 
         Returns the group ``public_id`` (== ``signal.paired_group_id``) so the
@@ -6782,8 +6943,8 @@ class TraderCoordinator(RegisterableProcess):
         now = datetime.now(UTC)
         row: PairedExecutionGroupInsertRow = {
             "public_id": group_id,
-            "wallet_public_id": signal.wallet_public_id or "",
-            "operator_public_id": signal.operator_public_id or None,
+            "wallet_public_id": wallet_public_id,
+            "operator_public_id": operator_public_id,
             "strategy_id": signal.strategy_name or "unknown",
             "policy": policy,
             "expected_leg_count": size,
@@ -6827,6 +6988,42 @@ class TraderCoordinator(RegisterableProcess):
         if leg_index is None:
             return
         now = datetime.now(UTC)
+        command = await self.repository.get_trade_command_by_public_id(
+            command_public_id,
+            as_of=now,
+        )
+        if command is None:
+            raise ValueError("paired-execution leg requires its current durable trade command")
+        command_scope = (
+            command["wallet_public_id"],
+            command["operator_public_id"],
+            command["exchange"],
+            command["instrument"],
+            command["mode"],
+            command["shard_key"],
+            command["client_order_id"],
+            command["correlation_id"],
+            command["supersedes_command_id"],
+            command["signal_public_id"],
+        )
+        expected_scope = (
+            engine.wallet_public_id,
+            engine.operator_public_id,
+            engine.exchange,
+            signal.instrument,
+            engine.mode,
+            engine._shard_key,
+            client_order_id,
+            group_public_id,
+            None,
+            signal.public_id,
+        )
+        if (
+            command_scope != expected_scope
+            or command["command_type"] != OrderCommandEnum.SUBMIT.value
+            or command["status"] != TradeCommandStatusEnum.CREATED.value
+        ):
+            raise ValueError("paired-execution leg command does not match its current engine scope")
         leg_row: PairedExecutionLegInsertRow = {
             "public_id": str(uuid7()),
             "group_public_id": group_public_id,
@@ -6835,14 +7032,14 @@ class TraderCoordinator(RegisterableProcess):
             "mode": engine.mode,
             "instrument": signal.instrument,
             "shard_key": engine._shard_key,
-            "side": signal.side,
-            "target_qty": abs(signal.strength),
+            "side": command["side"],
+            "target_qty": command["quantity"],
             "signal_public_id": signal.public_id,
             "command_public_id": command_public_id,
-            "client_order_id": client_order_id,
+            "client_order_id": command["client_order_id"],
             "status": PairedExecutionLegStatusEnum.PENDING.value,
-            "wallet_public_id": signal.wallet_public_id or "",
-            "operator_public_id": signal.operator_public_id or None,
+            "wallet_public_id": engine.wallet_public_id,
+            "operator_public_id": engine.operator_public_id,
             "created_at": now,
             "session_id": self._tracker.session_id,
             "sequence_id": self._tracker.next_sequence(f"paired.leg.{group_public_id}"),
@@ -6859,6 +7056,43 @@ class TraderCoordinator(RegisterableProcess):
             self.outbox.notify()
             logger.info(f"Paired-execution group armed, outbox notified: {group_public_id}")
 
+    @staticmethod
+    def _signal_topic_matches_payload(
+        parsed: ParsedSignalTopic,
+        signal: SignalData,
+        exchange: OrderExchange,
+    ) -> bool:
+        """Return whether topic identity and mode agree with the signal payload."""
+        if parsed.exchange != signal.exchange:
+            logger.warning(
+                "ZMQTrader: signal exchange mismatch topic={} payload={}",
+                parsed.exchange,
+                signal.exchange,
+            )
+            return False
+        if parsed.instrument != signal.instrument:
+            logger.warning(
+                "ZMQTrader: signal instrument mismatch topic={} payload={}",
+                parsed.instrument,
+                signal.instrument,
+            )
+            return False
+        if exchange != ExchangeEnum.PAPER and parsed.signal_type != "live":
+            logger.warning(
+                "ZMQTrader: live signal topic has invalid suffix '{}'", parsed.signal_type
+            )
+            return False
+        if exchange == ExchangeEnum.PAPER and parsed.signal_type != (
+            signal.strategy_name or "live"
+        ):
+            logger.warning(
+                "ZMQTrader: paper signal strategy mismatch topic={} payload={}",
+                parsed.signal_type,
+                signal.strategy_name or "live",
+            )
+            return False
+        return True
+
     def _build_signal_routing_context(self, signal: SignalData) -> SignalRoutingContext | None:
         """Parse and validate the routing identity for one signal."""
         parsed = parse_signal_topic(self._current_topic)
@@ -6868,9 +7102,16 @@ class TraderCoordinator(RegisterableProcess):
         exchange = self._validate_signal_exchange(parsed.exchange)
         if exchange is None:
             return None
+        if not self._signal_topic_matches_payload(parsed, signal, exchange):
+            return None
         if not self._validate_signal_payload(signal, exchange):
             return None
-        wallet_public_id = signal.wallet_public_id or ""
+        wallet_public_id = self._canonical_signal_wallet_public_id(signal)
+        if wallet_public_id is None:
+            return None
+        operator_public_id = self._canonical_signal_operator_public_id(signal)
+        if operator_public_id is None:
+            return None
         strategy_tag = parsed.signal_type if exchange == ExchangeEnum.PAPER else None
         execution_mode = (
             ExecutionModeEnum.PAPER if exchange == ExchangeEnum.PAPER else ExecutionModeEnum.LIVE
@@ -6897,7 +7138,7 @@ class TraderCoordinator(RegisterableProcess):
             mode=parsed.signal_type,
             strategy_tag=strategy_tag,
             wallet_public_id=wallet_public_id,
-            operator_public_id=signal.operator_public_id or "",
+            operator_public_id=operator_public_id,
             engine_key=self._build_engine_key(
                 signal.instrument,
                 exchange,
@@ -6912,6 +7153,40 @@ class TraderCoordinator(RegisterableProcess):
                 strategy_tag=strategy_tag,
             ),
         )
+
+    @staticmethod
+    def _canonical_signal_wallet_public_id(signal: SignalData) -> str | None:
+        """Return the canonical UUID7 wallet or reject an unscoped signal."""
+        wallet_public_id = signal.wallet_public_id
+        if not is_uuid7(wallet_public_id):
+            logger.error(
+                "ZMQTrader: dropping signal {} for {} because wallet_public_id "
+                "is missing or is not UUID7",
+                signal.public_id,
+                signal.instrument,
+            )
+            return None
+        return str(UUID(wallet_public_id))
+
+    @staticmethod
+    def _canonical_signal_operator_public_id(signal: SignalData) -> str | None:
+        """Return the canonical UUID7 operator required for execution."""
+        operator_public_id = signal.operator_public_id
+        if not operator_public_id:
+            logger.error(
+                "ZMQTrader: dropping signal {} for {} because operator_public_id is missing",
+                signal.public_id,
+                signal.instrument,
+            )
+            return None
+        if not is_uuid7(operator_public_id):
+            logger.error(
+                "ZMQTrader: dropping signal {} for {} because operator_public_id is not UUID7",
+                signal.public_id,
+                signal.instrument,
+            )
+            return None
+        return str(UUID(operator_public_id))
 
     def _validate_signal_exchange(self, exchange_str: str) -> OrderExchange | None:
         """Validate the exchange segment from the current signal topic."""
@@ -6928,7 +7203,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"ZMQTrader: instrument {instrument} not tradeable on {exchange}, dropping signal"
             )
             return False
-        if not signal.price or signal.price <= 0:
+        if signal.price is None or not math.isfinite(signal.price) or signal.price <= 0:
             logger.warning(f"ZMQTrader: Invalid signal (missing or invalid price): {signal}")
             return False
         return True
@@ -6982,8 +7257,16 @@ class TraderCoordinator(RegisterableProcess):
         wallet_short = parts[4] if len(parts) == 5 else ""
         try:
             heartbeat = HeartbeatData.from_json(payload.decode())
-        except Exception as exc:
+        except (UnicodeDecodeError, ValidationError) as exc:
             logger.warning(f"ZMQTrader: invalid executor heartbeat payload on {topic}: {exc}")
+            return
+        expected_component = ".".join(parts[2:])
+        if heartbeat.component != expected_component:
+            logger.warning(
+                "ZMQTrader: executor heartbeat component mismatch topic={} payload={}",
+                expected_component,
+                heartbeat.component,
+            )
             return
         scope = self._executor_health_scope(exchange, wallet_short)
         if heartbeat.meta.get("venue_health_halt_recommended") is True:
@@ -7022,6 +7305,16 @@ class TraderCoordinator(RegisterableProcess):
         """Fetch the routed engine or create it with the current settings."""
         existing = self.engines.get(context.engine_key)
         if existing is not None:
+            incumbent_wallet = getattr(existing, "wallet_public_id", "") or ""
+            incumbent_operator = getattr(existing, "operator_public_id", "") or ""
+            if (
+                incumbent_wallet != context.wallet_public_id
+                or incumbent_operator != context.operator_public_id
+            ):
+                raise ValueError(
+                    f"signal engine key {context.engine_key} collides across full wallet/operator "
+                    "identities; refusing unsafe reuse"
+                )
             return existing
         logger.info(f"ZMQTrader: Creating new engine for {context.engine_key}")
         await self._ensure_instrument(signal.instrument, exchange=context.exchange)

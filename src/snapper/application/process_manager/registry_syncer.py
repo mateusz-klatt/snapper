@@ -16,6 +16,8 @@ from uuid import uuid7
 
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
@@ -28,14 +30,20 @@ from snapper.core.json_types import JsonObject
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessMode
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 from snapper.data.repository import Repository
 from snapper.data.repository import close_and_insert
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
+from snapper.data.repository import where_canonical_current
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SETTINGS_TOPIC = "settings"
+
+
+class ProcessConfigRevisionConflictError(RuntimeError):
+    """Raised when a config write targets a superseded physical version."""
 
 
 def _seeded_identity_params_for_registry_name(registry_name: str) -> tuple[str, ...]:
@@ -106,6 +114,128 @@ class ProcessRegistrySyncer:
         """
         self.settings = settings
         self._tracker = SequenceTracker()
+
+    @staticmethod
+    async def _lock_authorized_process_config(
+        session: AsyncSession,
+        *,
+        name: str,
+        config_key: str,
+        expected_revision_id: int,
+    ) -> Setting:
+        """Lock the exact canonical config revision authorized by a route.
+
+        The comparison is against the physical SCD-2 row ID and canonical
+        open-ended marker, not ``where_active_now``. A time-anchored predicate
+        is unsafe for a waiter: after a concurrent writer closes revision A,
+        A can still be historically active at the waiter's earlier timestamp
+        and pass a stale authorization check. PostgreSQL re-evaluates this
+        exact ``id + known_to`` predicate after the row lock is released, so a
+        closed A cannot be returned as current.
+
+        Args:
+            session: Transactional session used for the subsequent write.
+            name: Process name, used in errors.
+            config_key: Physical ``Setting.key`` natural key.
+            expected_revision_id: Row ID observed during authorization.
+
+        Returns:
+            The locked, still-current authorized Setting row.
+
+        Raises:
+            KeyError: If the process no longer has a current config row.
+            ProcessConfigRevisionConflictError: If another current revision
+                exists or the selected row does not match the expected ID.
+        """
+        result = await session.execute(
+            select(Setting)
+            .where(
+                Setting.key == config_key,
+                Setting.id == expected_revision_id,
+                *where_canonical_current(Setting),
+            )
+            .with_for_update()
+        )
+        existing = result.scalar_one_or_none()
+        if existing is not None:
+            if existing.id != expected_revision_id:
+                raise ProcessConfigRevisionConflictError(
+                    f"Process '{name}' configuration changed during authorization"
+                )
+            return existing
+
+        current_result = await session.execute(
+            select(Setting.id)
+            .where(Setting.key == config_key, *where_canonical_current(Setting))
+            .limit(1)
+        )
+        if current_result.scalar_one_or_none() is not None:
+            raise ProcessConfigRevisionConflictError(
+                f"Process '{name}' configuration changed during authorization"
+            )
+        raise KeyError(f"Process '{name}' is not configured")
+
+    async def _supersede_authorized_process_config(
+        self,
+        session: AsyncSession,
+        *,
+        name: str,
+        existing: Setting,
+        value: str,
+        updated_by: str,
+    ) -> None:
+        """CAS-close one locked config row and stage its exact successor.
+
+        This deliberately does not use the generic temporal
+        ``close_and_insert`` helper. That helper re-selects by a freshly
+        captured bus-time interval; a clock-behind writer could miss the row
+        it already authorized, and SQLite cannot enforce its ``FOR UPDATE``.
+        The physical UPDATE below is the shared compare-and-swap boundary for
+        both desired-state and scope writers: only the expected, still-open
+        row may be closed, and its affected-row count must be exactly one.
+
+        Args:
+            session: Transactional session holding (where supported) the row
+                lock acquired by :meth:`_lock_authorized_process_config`.
+            name: Process name, used in conflict errors.
+            existing: Exact authorized current row and source metadata.
+            value: Fully serialized successor configuration.
+            updated_by: Principal recorded in the temporal audit trail.
+
+        Raises:
+            ProcessConfigRevisionConflictError: If the row was closed between
+                the read and UPDATE (notably on databases without row locks).
+        """
+        config_key = f"process_{name}"
+        bus_time = max(datetime.now(UTC), existing.timestamp)
+        closed = await session.execute(
+            update(Setting)
+            .where(
+                Setting.id == existing.id,
+                Setting.key == config_key,
+                *where_canonical_current(Setting),
+            )
+            .values(known_to=bus_time)
+        )
+        if int(cast(Any, closed).rowcount or 0) != 1:
+            raise ProcessConfigRevisionConflictError(
+                f"Process '{name}' configuration changed during authorization"
+            )
+        session.add(
+            Setting(
+                key=config_key,
+                value=value,
+                category=existing.category,
+                description=existing.description,
+                is_encrypted=existing.is_encrypted,
+                updated_by=updated_by,
+                public_id=existing.public_id,
+                timestamp=bus_time,
+                known_to=KNOWN_TO_MAX,
+                session_id=self._tracker.session_id,
+                sequence_id=self._tracker.next_sequence(_SETTINGS_TOPIC),
+            )
+        )
 
     def _get_defaults_from_entry(self, entry: ProcessRegistryEntry) -> JsonObject:
         """Extract default configuration values from registry entry.
@@ -461,11 +591,12 @@ class ProcessRegistrySyncer:
         enabled: bool | None = None,
         restart_nonce: str | None = None,
         updated_by: str,
+        expected_revision_id: int,
     ) -> None:
         """Mutate the desired-state fields of an existing process config.
 
         Loads the active ``process_<name>`` Setting and persists a new
-        bitemporal version via close-and-insert (the SCD-2 UPDATE path —
+        bitemporal version via an exact-row CAS close-and-insert (the SCD-2 UPDATE path —
         NOT the INSERT-only :meth:`create_process_config`, which 409s on an
         existing key). Only ``enabled`` and/or ``restart_nonce`` are
         mutated; the rest of the config JSON round-trips untouched, so
@@ -485,20 +616,25 @@ class ProcessRegistrySyncer:
                 the reconcile loop bounce the process.
             updated_by: Principal recorded in the temporal audit trail so
                 operator edits are distinguishable from ``sync_registry``.
+            expected_revision_id: Physical ID of the exact active Setting row
+                whose role and scope were authorized by the caller. The row is
+                locked and compared before mutation.
 
         Raises:
             KeyError: If no active config exists for ``name`` (the REST
                 layer maps this to 404).
+            ProcessConfigRevisionConflictError: If another writer superseded
+                the authorized config before this write acquired its lock.
         """
         repository = get_repository(self.settings.db_url)
         config_key = f"process_{name}"
         async with repository.session() as session:
-            result = await session.execute(
-                select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+            existing = await self._lock_authorized_process_config(
+                session,
+                name=name,
+                config_key=config_key,
+                expected_revision_id=expected_revision_id,
             )
-            existing = result.scalar_one_or_none()
-            if existing is None:
-                raise KeyError(f"Process '{name}' is not configured")
             config_dict = json.loads(existing.value)
             if enabled is not None:
                 config_dict["enabled"] = enabled
@@ -508,21 +644,12 @@ class ProcessRegistrySyncer:
                 config_dict.get("parameters"),
                 _seeded_identity_params_for_registry_name(str(config_dict.get("template") or name)),
             )
-            await close_and_insert(
-                session=session,
-                model=Setting,
-                match_filters=[Setting.key == config_key],
-                new_values={
-                    "key": config_key,
-                    "value": json.dumps(config_dict, indent=4),
-                    "category": existing.category,
-                    "description": existing.description,
-                    "is_encrypted": existing.is_encrypted,
-                    "updated_by": updated_by,
-                    "session_id": self._tracker.session_id,
-                    "sequence_id": self._tracker.next_sequence(_SETTINGS_TOPIC),
-                },
-                bus_time=datetime.now(UTC),
+            await self._supersede_authorized_process_config(
+                session,
+                name=name,
+                existing=existing,
+                value=json.dumps(config_dict, indent=4),
+                updated_by=updated_by,
             )
             await session.commit()
 
@@ -532,15 +659,17 @@ class ProcessRegistrySyncer:
         name: str,
         parameters: dict[str, Any],
         updated_by: str,
+        expected_revision_id: int,
     ) -> dict[str, Any]:
         """Replace the ``parameters`` subtree of an existing process config.
 
-        The scope-editor SCD-2 UPDATE path: loads the active
+        The scope-editor SCD-2 UPDATE path loads the active
         ``process_<name>`` Setting, swaps its ``parameters`` for the caller's
-        (``label:<...>`` references preserved VERBATIM — they resolve to UUIDs
-        at (re)start, not here), back-fills any missing seeded-identity token
-        fill-if-empty, and persists a new bitemporal version via
-        close-and-insert. Every other config key (``class``, ``role``,
+        already-authorized values, back-fills any missing seeded-identity token
+        fill-if-empty, and persists a new bitemporal version via an exact-row
+        CAS close-and-insert. Resolution and canonicalization belong to the route;
+        this writer stores the supplied parameter tree. Every other config key
+        (``class``, ``role``,
         ``mode``, ``template``, ``enabled``, ``restart_nonce``, ...)
         round-trips untouched, and NO ``restart_nonce`` is minted — the change
         applies only when the process is next (re)started.
@@ -550,6 +679,8 @@ class ProcessRegistrySyncer:
             parameters: The new full ``parameters`` dict to persist.
             updated_by: Principal recorded in the temporal audit trail so
                 operator edits are distinguishable from ``sync_registry``.
+            expected_revision_id: Physical ID of the exact active Setting row
+                whose strategy scope was authorized by the caller.
 
         Returns:
             The persisted ``parameters`` dict (after the seeded-identity
@@ -558,16 +689,18 @@ class ProcessRegistrySyncer:
         Raises:
             KeyError: If no active config exists for ``name`` (the REST layer
                 maps this to 404).
+            ProcessConfigRevisionConflictError: If another writer superseded
+                the authorized config before this write acquired its lock.
         """
         repository = get_repository(self.settings.db_url)
         config_key = f"process_{name}"
         async with repository.session() as session:
-            result = await session.execute(
-                select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+            existing = await self._lock_authorized_process_config(
+                session,
+                name=name,
+                config_key=config_key,
+                expected_revision_id=expected_revision_id,
             )
-            existing = result.scalar_one_or_none()
-            if existing is None:
-                raise KeyError(f"Process '{name}' is not configured")
             config_dict = json.loads(existing.value)
             template_name = config_dict.get("template")
             validate_delegate_config_references(
@@ -580,21 +713,12 @@ class ProcessRegistrySyncer:
                 config_dict.get("parameters"),
                 _seeded_identity_params_for_registry_name(str(config_dict.get("template") or name)),
             )
-            await close_and_insert(
-                session=session,
-                model=Setting,
-                match_filters=[Setting.key == config_key],
-                new_values={
-                    "key": config_key,
-                    "value": json.dumps(config_dict, indent=4),
-                    "category": existing.category,
-                    "description": existing.description,
-                    "is_encrypted": existing.is_encrypted,
-                    "updated_by": updated_by,
-                    "session_id": self._tracker.session_id,
-                    "sequence_id": self._tracker.next_sequence(_SETTINGS_TOPIC),
-                },
-                bus_time=datetime.now(UTC),
+            await self._supersede_authorized_process_config(
+                session,
+                name=name,
+                existing=existing,
+                value=json.dumps(config_dict, indent=4),
+                updated_by=updated_by,
             )
             await session.commit()
             return dict(config_dict["parameters"])

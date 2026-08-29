@@ -10,6 +10,7 @@ from snapper.messaging.infrastructure.validated_socket import HWM_AUDIT
 from snapper.messaging.infrastructure.validated_socket import HWM_BROKER
 from snapper.messaging.infrastructure.validated_socket import HWM_MARKET_DATA
 from snapper.messaging.infrastructure.validated_socket import HWM_ORDER_FLOW
+from snapper.messaging.infrastructure.validated_socket import MalformedMultipartFrameError
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
@@ -203,7 +204,21 @@ class TestValidatedSubscriber:
         mock_socket.close = MagicMock()
         mock_socket.recv_multipart.return_value = [b"only_one_part"]
         subscriber = ValidatedSubscriber(mock_socket)
-        with pytest.raises(ValueError, match="Expected 2-part message, got 1 parts"):
+        with pytest.raises(
+            MalformedMultipartFrameError, match="Expected 2-part message, got 1 parts"
+        ):
+            await subscriber.recv_multipart()
+
+    @pytest.mark.asyncio
+    async def test_recv_multipart_invalid_topic_encoding_raises(self) -> None:
+        """An undecodable topic is classified as an already-consumed poison frame."""
+        mock_socket = AsyncMock()
+        mock_socket.setsockopt = MagicMock()
+        mock_socket.close = MagicMock()
+        mock_socket.recv_multipart.return_value = [b"\xff", b"payload"]
+        subscriber = ValidatedSubscriber(mock_socket)
+
+        with pytest.raises(MalformedMultipartFrameError, match="not valid UTF-8"):
             await subscriber.recv_multipart()
 
     def test_close(self) -> None:

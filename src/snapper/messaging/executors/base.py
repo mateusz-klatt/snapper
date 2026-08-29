@@ -713,7 +713,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 is a no-op and ``self._credentials`` stays ``None``;
                 those tests must inject ``self._credentials`` directly
                 before calling ``start()``, otherwise the concrete
-                ``_create_exchange_client`` raises ``RuntimeError``.
+                ``_create_exchange_client`` raises ``RuntimeError``. Durable
+                venue-event writes also reject the empty identity and propagate
+                the failure.
         """
         self.settings = get_settings()
         self.wallet_public_id: str = wallet_public_id
@@ -7053,11 +7055,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         durable_holder = self.pending_orders.get(client_order_id)
         accounting = self._resolve_fill_accounting(execution, fill, durable_holder)
-        if accounting.is_fill_frame and self._published_fill_harmful(fill):
+        if self._published_fill_harmful(fill):
             logger.error(
                 f"ExchangeExecutorService: refusing to book a malformed fill frame for "
                 f"{client_order_id} (published last_size={fill.last_size}, "
-                f"price={fill.last_price}, side={fill.side}) — dropping the fill "
+                f"price={fill.last_price}, fee={fill.fee}, side={fill.side}) — "
+                f"dropping the fill "
                 f"entirely rather than writing poison to the durable plane or "
                 f"publishing a corrupt economics delta to the engine; reconciliation "
                 f"recovers a lost fill, a mis-booked one corrupts a position"
@@ -7070,9 +7073,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not await self._publish_execution(topic, fill):
             return
         self._advance_committed_fill_watermark(client_order_id, fill, accounting)
-        self._register_fill_exec_id(execution, accounting)
+        self._register_fill_exec_id(execution, fill)
         order_terminal = await self._persist_correlated_fill(
-            execution, fill, client_order_id, self.wallet_public_id
+            execution,
+            fill,
+            client_order_id,
+            self.wallet_public_id,
+            persist_execution=fill.last_size > 0.0,
         )
         self._remove_filled_order(order_terminal, client_order_id, exchange_order_id, exchange_name)
 
@@ -7114,16 +7121,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         or negative (a spurious reduction, e.g. a futures bust or a
         cumulative regressing after a NaN poll), or when a POSITIVE size
         carries an unsound price or side. A published size of exactly
-        zero is a legitimate no-op: terminal-status frames (and the
+        zero with exactly zero fee is a legitimate no-op: terminal-status frames (and the
         walutomat ``-t`` zero-delta upgrade) publish a zero delta to
         carry FILLED status without moving the position, so they must
-        NOT be aborted regardless of the (unused) price.
+        NOT be aborted regardless of the (unused) price. A non-zero fee on
+        a zero delta is not lifecycle metadata: publishing it would create
+        cash-only economics, so the whole frame is refused.
         """
         size = fill.last_size
         if not isinstance(size, int | float) or not math.isfinite(size) or size < 0:
             return True
         if size == 0:
-            return False
+            return getattr(fill, "fee", 0.0) != 0.0
         return not self._fill_economics_sound(size, fill.last_price, fill.side)
 
     def _resolve_fill_accounting(
@@ -7249,10 +7258,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     def _register_fill_exec_id(
         self,
         execution: ExecutionUpdate,
-        accounting: _FillAccounting,
+        fill: ExecutionData,
     ) -> None:
         """Register the execution id once a real fill was published."""
-        if accounting.is_fill_frame:
+        if fill.last_size > 0.0:
             self._register_seen_exec_id(getattr(execution, "exec_id", None))
 
     async def _persist_correlated_fill(
@@ -7261,6 +7270,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         fill: ExecutionData,
         client_order_id: str,
         wallet_public_id: str,
+        *,
+        persist_execution: bool = True,
     ) -> bool:
         """Persist execution and order status rows after a successful publish.
 
@@ -7287,7 +7298,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = self.pending_orders.get(client_order_id)
         if pending is None or self.exchange_client is None:
             return fill.status == FillStatusEnum.FILLED
-        if pending.order_public_id is not None:
+        if (
+            persist_execution
+            and pending.order_public_id is not None
+            and isinstance(fill.last_size, int | float)
+            and not isinstance(fill.last_size, bool)
+            and math.isfinite(fill.last_size)
+            and fill.last_size > 0.0
+        ):
             await self.exchange_client._log_execution_to_db(
                 order_public_id=pending.order_public_id,
                 execution=execution,

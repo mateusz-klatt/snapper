@@ -6,6 +6,7 @@ from datetime import datetime
 
 import pytest
 
+from snapper.application.portfolio.fill_booking import FillApplicationResult
 from snapper.application.trade.trade_service import FillProjection
 from snapper.application.trade.trade_service import TradeService
 from snapper.data.repository_types import AccrualLedgerRow
@@ -262,6 +263,182 @@ def test_apply_fill_futures_base_fee_keeps_contract_quantity() -> None:
     )
     pos = svc.get_position("kraken_futures.ETH-USD-PERP.live")
     assert pos.position_qty == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("fee", [-1.01, 1.01])
+def test_cash_fee_larger_than_notional_is_atomic_unsafe(side: str, fee: float) -> None:
+    """Oversized cash fees/rebates never mutate economics, dedup, or watermark.
+
+    Given: a fill whose cash fee or rebate exceeds its notional,
+    When: the trade service applies the venue event,
+    Then: it returns unsafe and leaves all shard state unchanged.
+    """
+    svc = TradeService()
+    event = _make_venue_event(
+        event_id=1,
+        side=side,
+        fill_size=1.0,
+        fill_price=1.0,
+        fee=fee,
+        fee_asset="USD",
+    )
+
+    assert svc.apply_venue_event(event) == FillApplicationResult.UNSAFE
+    shard = svc._shards[event["shard_key"]]
+    assert shard.position.position_qty == 0.0
+    assert shard.cash == 10_000.0
+    assert shard.turnover == 0.0
+    assert shard.last_venue_event_id == 0
+    assert not shard.seen_exec_ids
+    assert not shard.seen_exec_fingerprints
+
+
+def test_aggregate_overflow_is_atomic_and_does_not_poison_followup() -> None:
+    """A finite delta that would overflow aggregates is refused without consumption.
+
+    Given: a shard near floating-point saturation and another enormous fill,
+    When: that fill would overflow aggregates and a normal fill follows,
+    Then: the overflow is atomic while the later fill still applies normally.
+    """
+    svc = TradeService()
+    first = _make_venue_event(
+        event_id=1,
+        side="sell",
+        fill_size=1e308,
+        fill_price=1.0,
+        fee=0.0,
+        exec_id="huge-1",
+    )
+    overflowing = _make_venue_event(
+        event_id=2,
+        side="sell",
+        fill_size=1e308,
+        fill_price=1.0,
+        fee=0.0,
+        exec_id="huge-2",
+    )
+    assert svc.apply_venue_event(first) == FillApplicationResult.APPLIED
+    shard = svc._shards[first["shard_key"]]
+    before = (
+        shard.position.position_qty,
+        shard.position.entry_price,
+        shard.position.realized_pnl,
+        shard.cash,
+        shard.turnover,
+        shard.last_venue_event_id,
+        tuple(shard.seen_exec_ids),
+        dict(shard.seen_exec_fingerprints),
+    )
+
+    assert svc.apply_venue_event(overflowing) == FillApplicationResult.UNSAFE
+    assert "huge-2" not in shard.seen_exec_ids
+    assert (
+        shard.position.position_qty,
+        shard.position.entry_price,
+        shard.position.realized_pnl,
+        shard.cash,
+        shard.turnover,
+        shard.last_venue_event_id,
+        tuple(shard.seen_exec_ids),
+        dict(shard.seen_exec_fingerprints),
+    ) == before
+
+    ordinary = _make_venue_event(
+        event_id=3,
+        side="buy",
+        fill_size=0.5,
+        fill_price=1.0,
+        fee=0.0,
+        exec_id="ordinary-after-overflow",
+    )
+    assert svc.apply_venue_event(ordinary) == FillApplicationResult.APPLIED
+    assert shard.last_venue_event_id == 3
+    assert "ordinary-after-overflow" in shard.seen_exec_ids
+
+
+def test_conflicting_fill_identity_is_unsafe_without_mutation() -> None:
+    """One venue identity cannot be reused for a different economic payload.
+
+    Given: an applied fill and a later event reusing its id with another fee,
+    When: the conflicting event is applied,
+    Then: it returns unsafe without changing the incumbent shard state.
+    """
+    svc = TradeService()
+    first = _make_venue_event(event_id=1, exec_id="same", fee=0.1)
+    conflict = _make_venue_event(event_id=2, exec_id="same", fee=0.2)
+    assert svc.apply_venue_event(first) == FillApplicationResult.APPLIED
+    shard = svc._shards[first["shard_key"]]
+    before = (
+        shard.position.position_qty,
+        shard.cash,
+        shard.turnover,
+        shard.last_venue_event_id,
+        tuple(shard.seen_exec_ids),
+        dict(shard.seen_exec_fingerprints),
+    )
+
+    assert svc.apply_venue_event(conflict) == FillApplicationResult.UNSAFE
+    assert (
+        shard.position.position_qty,
+        shard.cash,
+        shard.turnover,
+        shard.last_venue_event_id,
+        tuple(shard.seen_exec_ids),
+        dict(shard.seen_exec_fingerprints),
+    ) == before
+
+
+def test_fill_alias_bridge_applies_economics_once() -> None:
+    """Exec/trade aliases learned across redeliveries close transitively.
+
+    Given: a fill, an exec-to-trade alias bridge, and a replay under that trade id,
+    When: the three events are applied in order,
+    Then: economics apply once while every observed alias becomes deduplicated.
+    """
+    svc = TradeService()
+    first = _make_venue_event(event_id=1, exec_id="exec-a", trade_id=None, fee=0.0)
+    bridge = _make_venue_event(event_id=2, exec_id="exec-a", trade_id="trade-b", fee=0.0)
+    bridged_replay = _make_venue_event(
+        event_id=3,
+        exec_id="exec-c",
+        trade_id="trade-b",
+        fee=0.0,
+    )
+
+    assert svc.apply_venue_event(first) == FillApplicationResult.APPLIED
+    assert svc.apply_venue_event(bridge) == FillApplicationResult.DUPLICATE
+    assert svc.apply_venue_event(bridged_replay) == FillApplicationResult.DUPLICATE
+    shard = svc._shards[first["shard_key"]]
+    assert shard.position.position_qty == pytest.approx(0.5)
+    assert set(shard.seen_exec_ids) == {"exec-a", "trade-b", "exec-c"}
+    assert shard.last_venue_event_id == 3
+
+
+def test_idless_equal_deltas_use_cumulative_fallback_identity() -> None:
+    """Two equal id-less partials apply when cumulative quantity advances.
+
+    Given: two equal id-less deltas at successive cumulative quantities and a replay,
+    When: the three venue events are applied,
+    Then: both real partials apply and the repeated cumulative point is deduplicated.
+    """
+    svc = TradeService()
+    first = _make_venue_event(event_id=1, exec_id=None, trade_id=None, fee=0.0)
+    first["client_order_id"] = "cid-1"
+    first["cum_fill_size"] = 0.5
+    second = _make_venue_event(event_id=2, exec_id=None, trade_id=None, fee=0.0)
+    second["client_order_id"] = "cid-1"
+    second["cum_fill_size"] = 1.0
+    replay = _make_venue_event(event_id=3, exec_id=None, trade_id=None, fee=0.0)
+    replay["client_order_id"] = "cid-1"
+    replay["cum_fill_size"] = 1.0
+
+    assert svc.apply_venue_event(first) == FillApplicationResult.APPLIED
+    assert svc.apply_venue_event(second) == FillApplicationResult.APPLIED
+    assert svc.apply_venue_event(replay) == FillApplicationResult.DUPLICATE
+    shard = svc._shards[first["shard_key"]]
+    assert shard.position.position_qty == pytest.approx(1.0)
+    assert len(shard.seen_exec_ids) == 2
 
 
 def test_apply_fill_sell_clears_position() -> None:
@@ -1742,6 +1919,7 @@ def test_overlay_fill_state_preserves_command_and_peak() -> None:
         "cash": 9000.0,
         "turnover": 70.0,
         "seen_exec_ids": OrderedDict.fromkeys(["x"]),
+        "seen_exec_fingerprints": {"x": ("fingerprint",)},
         "last_venue_event_id": 9,
     }
     svc.overlay_fill_state(shard_key, projection)
@@ -1750,6 +1928,7 @@ def test_overlay_fill_state_preserves_command_and_peak() -> None:
     assert shard.turnover == pytest.approx(70.0)
     assert shard.last_venue_event_id == 9
     assert "x" in shard.seen_exec_ids
+    assert shard.seen_exec_fingerprints["x"] == ("fingerprint",)
     assert shard.peak_equity == 12345.0
     assert shard.command.in_flight is True
     assert shard.command.command_public_id == "cmd-1"
@@ -1801,6 +1980,35 @@ def test_dedup_fill_events_idless_fallback_identity() -> None:
     ]
     out = TradeService.dedup_fill_events(events)
     assert [event["id"] for event in out] == [1, 3]
+
+
+def test_dedup_fill_events_rejects_conflicting_payloads() -> None:
+    """One durable fill identity cannot name two economic payloads.
+
+    Given: Two fill rows sharing an execution ID but carrying different prices,
+    When: the replay batch is deduplicated,
+    Then: replay fails closed instead of choosing either payload.
+    """
+    events = [
+        _make_venue_event(event_id=1, exec_id="X", fill_price=100.0),
+        _make_venue_event(event_id=2, exec_id="X", fill_price=101.0),
+    ]
+
+    with pytest.raises(ValueError, match="conflicting duplicate fill payloads"):
+        TradeService.dedup_fill_events(events)
+
+
+def test_project_fill_state_rejects_unsafe_transition() -> None:
+    """Durable replay rejects a lifecycle-shaped row in the economic fill stream.
+
+    Given: A zero-quantity fill_observed event,
+    When: a throwaway fill projection is rebuilt,
+    Then: the unsafe transition aborts replay.
+    """
+    event = _make_venue_event(event_id=1, fill_size=0.0, fee=0.0)
+
+    with pytest.raises(ValueError, match="unsafe fill transition in durable replay"):
+        TradeService().project_fill_state_from_events([event])
 
 
 def test_project_fill_state_dedups_duplicate_beyond_window() -> None:

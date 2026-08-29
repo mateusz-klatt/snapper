@@ -12,13 +12,16 @@ by the cleanup_zmq_sockets autouse fixture in the root conftest.
 
 import asyncio
 import contextlib
+import shutil
 import socket
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -34,6 +37,7 @@ from snapper.messaging.executors.paper import PaperOrderExecutor
 from snapper.messaging.infrastructure.broker import ZmqBrokerThread
 
 _SIGNAL_TOPIC_PREFIX = "signals."
+_E2E_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 
 
 def _free_tcp_port() -> int:
@@ -82,6 +86,8 @@ def _patch_settings_for_e2e(
     monkeypatch: pytest.MonkeyPatch,
     xsub_endpoint: str,
     xpub_endpoint: str,
+    *,
+    pretend_postgresql: bool = False,
 ) -> None:
     """Override mock_settings with broker endpoints and short selling on.
 
@@ -91,22 +97,24 @@ def _patch_settings_for_e2e(
     get_settings_with_service so _initialize_settings does not replace
     the mock at start time.
 
-    Also reports the repository dialect as ``postgresql`` for the e2e
-    scope: these tests exercise multi-coordinator PARTITIONING and
-    dispatch over an isolated SQLite copy, while the coordinator's
-    fail-fast ownership validation (correctly) rejects a real
-    multi-instance SQLite deployment because FOR UPDATE is a no-op
-    there — row-locking semantics are not what these tests verify.
+    When ``pretend_postgresql`` is set, reports the repository dialect as
+    PostgreSQL: the partitioning tests dispatch over an isolated SQLite copy,
+    while the coordinator correctly rejects a real multi-instance SQLite
+    deployment because FOR UPDATE is a no-op there. The single-coordinator
+    paper stack keeps its real SQLite dialect.
 
     Args:
         monkeypatch: pytest monkeypatch fixture for module-level patches.
         xsub_endpoint: Broker XSUB endpoint to inject into settings.
         xpub_endpoint: Broker XPUB endpoint to inject into settings.
+        pretend_postgresql: Report PostgreSQL locking semantics for the
+            multi-coordinator partitioning harness.
     """
-    monkeypatch.setattr(
-        "snapper.data.repository.SQLAlchemyRepository.dialect_name",
-        property(lambda _self: "postgresql"),
-    )
+    if pretend_postgresql:
+        monkeypatch.setattr(
+            "snapper.data.repository.SQLAlchemyRepository.dialect_name",
+            property(lambda _self: "postgresql"),
+        )
     mock_settings = snapper_settings.get_settings()
     mock_settings.zmq_broker_xsub = xsub_endpoint
     mock_settings.zmq_broker_xpub = xpub_endpoint
@@ -145,6 +153,16 @@ def _patch_settings_for_e2e(
             }
         ),
     )
+
+
+def _use_fresh_stack_database(
+    db_template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Point mocked component settings at a fresh per-test SQLite copy."""
+    stack_db_path = tmp_path / "stack.db"
+    shutil.copy2(db_template_path, stack_db_path)
+    snapper_settings.get_settings().db_url = f"sqlite+aiosqlite:///{stack_db_path.as_posix()}"
 
 
 async def _wait_for_executor_subscription(stack_xsub: str, instrument: str) -> None:
@@ -189,6 +207,8 @@ async def _stop_background_process(
 @pytest_asyncio.fixture
 async def paper_e2e_stack(
     monkeypatch: pytest.MonkeyPatch,
+    db_template_path: Path,
+    tmp_path: Path,
 ) -> AsyncIterator[PaperE2EStack]:
     """Spin up broker + paper executor + trader on random ports.
 
@@ -201,16 +221,24 @@ async def paper_e2e_stack(
     xpub_port = _free_tcp_port()
     xsub_endpoint = f"tcp://127.0.0.1:{xsub_port}"
     xpub_endpoint = f"tcp://127.0.0.1:{xpub_port}"
-    _patch_settings_for_e2e(monkeypatch, xsub_endpoint, xpub_endpoint)
+    _patch_settings_for_e2e(
+        monkeypatch,
+        xsub_endpoint,
+        xpub_endpoint,
+        pretend_postgresql=False,
+    )
+    _use_fresh_stack_database(db_template_path, tmp_path)
 
     broker = ZmqBrokerThread(xsub_endpoint=xsub_endpoint, xpub_endpoint=xpub_endpoint)
     broker.start()
 
-    executor = PaperOrderExecutor()
+    executor = PaperOrderExecutor(wallet_public_id=_E2E_WALLET_PUBLIC_ID)
     executor._credentials = {"initial_balance": "1000000"}
+    executor._resolve_credentials = AsyncMock()
     executor_task = asyncio.create_task(executor.start())
 
     trader = TraderCoordinator(signal_topics=[_SIGNAL_TOPIC_PREFIX])
+    trader._recover_engine_state_with_retry = AsyncMock()
     trader_task = asyncio.create_task(trader.start())
 
     client_context = zmq.asyncio.Context()
@@ -263,11 +291,9 @@ class TwoCoordinatorStack:
 
     Attributes:
         broker: Running ZmqBrokerThread shared by both coordinators.
-        executor: Running PaperOrderExecutor (background task).
         traders: Tuple of the two running TraderCoordinator instances
             (trader_0 at instance_id=0, trader_1 at instance_id=1).
         trader_tasks: Background tasks for each ``trader.start()`` loop.
-        executor_task: Background task for ``executor.start()``.
         xsub_endpoint: Broker XSUB endpoint (publishers connect here).
         xpub_endpoint: Broker XPUB endpoint (subscribers connect here).
         client_context: zmq.asyncio.Context owned by the test for
@@ -278,10 +304,8 @@ class TwoCoordinatorStack:
     """
 
     broker: ZmqBrokerThread
-    executor: PaperOrderExecutor
     traders: tuple[TraderCoordinator, TraderCoordinator]
     trader_tasks: tuple[asyncio.Task[None], asyncio.Task[None]]
-    executor_task: asyncio.Task[None]
     xsub_endpoint: str
     xpub_endpoint: str
     client_context: zmq.asyncio.Context
@@ -291,8 +315,10 @@ class TwoCoordinatorStack:
 @pytest_asyncio.fixture
 async def two_coordinator_stack(
     monkeypatch: pytest.MonkeyPatch,
+    db_template_path: Path,
+    tmp_path: Path,
 ) -> AsyncIterator[TwoCoordinatorStack]:
-    """Spin up broker + paper executor + TWO TraderCoordinator instances.
+    """Spin up a broker plus two TraderCoordinator instances.
 
     Both coordinators share the same ZMQ broker + SQLite DB. Each is
     constructed with its own ``coordinator_instance_id`` (0, 1) via
@@ -302,6 +328,11 @@ async def two_coordinator_stack(
     (essential — ``_setup_signal_subscriber`` reads the module-level
     variable), then threads per-coordinator ownership via
     ``settings=``.
+
+    The two initial recovery passes are stubbed because concurrent
+    recovery writers against SQLite are explicitly unsupported. Restart
+    scenarios create a fresh coordinator without those stubs and therefore
+    still exercise real checkpoint recovery after the initial empty stack.
 
     Readiness: gives the broker proxy thread + both coordinator
     subscribers time to establish subscriptions before yielding.
@@ -314,16 +345,18 @@ async def two_coordinator_stack(
     xpub_port = _free_tcp_port()
     xsub_endpoint = f"tcp://127.0.0.1:{xsub_port}"
     xpub_endpoint = f"tcp://127.0.0.1:{xpub_port}"
-    _patch_settings_for_e2e(monkeypatch, xsub_endpoint, xpub_endpoint)
+    _patch_settings_for_e2e(
+        monkeypatch,
+        xsub_endpoint,
+        xpub_endpoint,
+        pretend_postgresql=True,
+    )
+    _use_fresh_stack_database(db_template_path, tmp_path)
 
     base_mock = snapper_settings.get_settings()
 
     broker = ZmqBrokerThread(xsub_endpoint=xsub_endpoint, xpub_endpoint=xpub_endpoint)
     broker.start()
-
-    executor = PaperOrderExecutor()
-    executor._credentials = {"initial_balance": "1000000"}
-    executor_task = asyncio.create_task(executor.start())
 
     trader_0 = TraderCoordinator(
         signal_topics=[_SIGNAL_TOPIC_PREFIX],
@@ -333,20 +366,22 @@ async def two_coordinator_stack(
         signal_topics=[_SIGNAL_TOPIC_PREFIX],
         settings=cast(AppSettings, _per_coordinator_settings(base_mock, 1)),
     )
+    for trader in (trader_0, trader_1):
+        trader_any = cast(Any, trader)
+        trader_any._recover_engine_state_with_retry = AsyncMock()
+        trader_any._recover_paired_execution_leg_fills = AsyncMock()
+        trader_any._recover_paired_execution_guard_state = AsyncMock()
     trader_0_task = asyncio.create_task(trader_0.start())
     trader_1_task = asyncio.create_task(trader_1.start())
 
     client_context = zmq.asyncio.Context()
 
-    await _wait_for_executor_subscription(xsub_endpoint, "BTC-USD")
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(0.5)
 
     stack = TwoCoordinatorStack(
         broker=broker,
-        executor=executor,
         traders=(trader_0, trader_1),
         trader_tasks=(trader_0_task, trader_1_task),
-        executor_task=executor_task,
         xsub_endpoint=xsub_endpoint,
         xpub_endpoint=xpub_endpoint,
         client_context=client_context,
@@ -357,7 +392,6 @@ async def two_coordinator_stack(
     finally:
         for trader, task in zip(stack.traders, stack.trader_tasks, strict=True):
             await _stop_background_process(trader.stop(), task)
-        await _stop_background_process(executor.stop(), executor_task)
         with contextlib.suppress(Exception):
             broker.stop()
         with contextlib.suppress(Exception):

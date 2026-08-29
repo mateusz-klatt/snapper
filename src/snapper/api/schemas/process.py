@@ -977,16 +977,16 @@ class ProcessConfigScopeBody(StrictBody):
 
     Only the scope-bearing parameters are updatable; the launcher ``class``,
     ``role``, ``template``, ``mode``, ``enabled`` flag and non-scope kwargs are
-    preserved untouched. Values are stored VERBATIM — ``label:<...>`` references
-    (e.g. ``label:paper``) are kept and resolve to UUIDs at (re)start, NOT at
-    edit time — so an operator can retarget a strategy's operator / wallet /
-    reviewer without hand-editing the ``process_<name>`` config JSON. The PATCH
-    does NOT restart the process; the change applies on the next (re)start.
+    preserved untouched. The complete resulting scope is authorized at edit
+    time: top-level labels are resolved, operator and wallet are validated and
+    canonicalized as UUID7, and declared nested labels are resolved in the final
+    operator scope before persistence. The PATCH does NOT restart the process;
+    the change applies on the next (re)start.
 
     Attributes:
-        operator_public_id: New operator scope — a wallet-operator public_id or
-            a ``label:<operator>`` reference. Omit (``None``) to leave unchanged;
-            an empty string clears it (deferred wallet-mode resolution).
+        operator_public_id: New operator scope — a canonical UUID7 or a
+            ``label:<operator>`` reference. Omit (``None``) to leave unchanged;
+            an empty final operator is rejected.
         wallet_public_id: New wallet scope — a wallet public_id or a
             ``label:<wallet>`` reference. Omit to leave unchanged.
         reference_identity_params: New values for the strategy's nested
@@ -1026,8 +1026,9 @@ class ProcessConfigScopeData(StrictDataSchema[Literal["process_config_scope"]]):
         type: Payload item type discriminator.
         status: Always ``success`` (failures surface as HTTP errors).
         name: Process name.
-        parameters: The full persisted ``parameters`` subtree after the merge
-            (labels preserved), so the client can re-render the saved scope.
+        parameters: The full persisted ``parameters`` subtree after scope
+            resolution and canonicalization, so the client can re-render the
+            saved scope.
         restart_required: Always True — the endpoint persists the config but
             does NOT restart the process, so the change only takes effect on the
             next (re)start. The UI surfaces this as a "restart required" banner.

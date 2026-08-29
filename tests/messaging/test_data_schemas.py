@@ -15,6 +15,7 @@ from snapper.messaging.schemas.data import RelatedInstrumentsUnderlying
 from snapper.messaging.schemas.data import SignalData
 
 _FIXED_TIME = datetime(2026, 6, 8, 12, 0, 0, tzinfo=UTC)
+_GROUP_ID = "01975a8b-3c7d-7000-8001-000000000001"
 
 
 def _signal_kwargs(**overrides: Any) -> dict[str, Any]:
@@ -81,14 +82,14 @@ class TestSignalDataPairedGroupValidation:
         """
         signal = SignalData(
             **_signal_kwargs(
-                paired_group_id="grp-1",
+                paired_group_id=_GROUP_ID,
                 paired_group_size=2,
                 paired_group_index=1,
                 paired_group_policy="simultaneous",
                 paired_group_key="kraken:BTC-USD:live|kraken:ETH-USD:live",
             )
         )
-        assert signal.paired_group_id == "grp-1"
+        assert signal.paired_group_id == _GROUP_ID
         assert signal.paired_group_size == 2
         assert signal.paired_group_index == 1
         assert signal.paired_group_policy == "simultaneous"
@@ -112,7 +113,7 @@ class TestSignalDataPairedGroupValidation:
         When: the schema is constructed,
         Then: a ValidationError is raised.
         """
-        id_without_size_kwargs = _signal_kwargs(paired_group_id="grp-1")
+        id_without_size_kwargs = _signal_kwargs(paired_group_id=_GROUP_ID)
         with pytest.raises(ValidationError, match="requires paired_group_size"):
             SignalData(**id_without_size_kwargs)
 
@@ -124,7 +125,7 @@ class TestSignalDataPairedGroupValidation:
         Then: a ValidationError is raised.
         """
         single_leg_group_kwargs = _signal_kwargs(
-            paired_group_id="grp-1",
+            paired_group_id=_GROUP_ID,
             paired_group_size=1,
             paired_group_index=0,
             paired_group_policy="simultaneous",
@@ -141,7 +142,7 @@ class TestSignalDataPairedGroupValidation:
         Then: a ValidationError is raised.
         """
         index_out_of_range_kwargs = _signal_kwargs(
-            paired_group_id="grp-1",
+            paired_group_id=_GROUP_ID,
             paired_group_size=2,
             paired_group_index=2,
             paired_group_policy="sequential_handoff",
@@ -166,8 +167,22 @@ class TestSignalDataPairedGroupValidation:
             paired_group_policy="simultaneous",
             paired_group_key="kraken:BTC-USD:live",
         )
-        with pytest.raises(ValidationError, match="non-empty group identifier"):
+        with pytest.raises(ValidationError, match="valid UUID7 group identifier"):
             SignalData(**blank_group_id_kwargs)
+
+    def test_group_id_is_canonicalized(self) -> None:
+        """An uppercase UUID7 spelling becomes one durable group identity."""
+        signal = SignalData(
+            **_signal_kwargs(
+                paired_group_id=_GROUP_ID.upper(),
+                paired_group_size=2,
+                paired_group_index=0,
+                paired_group_policy="simultaneous",
+                paired_group_key="kraken:BTC-USD:live|kraken:ETH-USD:live",
+            )
+        )
+
+        assert signal.paired_group_id == _GROUP_ID
 
     def test_group_without_key_is_rejected(self) -> None:
         """A group id requires a paired_group_key alongside it.
@@ -179,7 +194,7 @@ class TestSignalDataPairedGroupValidation:
             without the canonical leg-set key the arming barrier validates.
         """
         group_without_key_kwargs = _signal_kwargs(
-            paired_group_id="grp-1",
+            paired_group_id=_GROUP_ID,
             paired_group_size=2,
             paired_group_index=0,
             paired_group_policy="simultaneous",
@@ -197,7 +212,7 @@ class TestSignalDataPairedGroupValidation:
             silently fails every arming validation.
         """
         blank_group_key_kwargs = _signal_kwargs(
-            paired_group_id="grp-1",
+            paired_group_id=_GROUP_ID,
             paired_group_size=2,
             paired_group_index=0,
             paired_group_policy="simultaneous",
@@ -231,7 +246,7 @@ def test_downstream_schemas_carry_paired_group_descriptor() -> None:
         group, so it is not threaded onto the downstream schemas.
     """
     group = {
-        "paired_group_id": "grp-1",
+        "paired_group_id": _GROUP_ID,
         "paired_group_size": 2,
         "paired_group_index": 0,
         "paired_group_policy": "simultaneous",
@@ -303,7 +318,7 @@ def test_downstream_schemas_carry_paired_group_descriptor() -> None:
         **group,
     )
     for payload in (request, order, execution, event):
-        assert payload.paired_group_id == "grp-1"
+        assert payload.paired_group_id == _GROUP_ID
         assert payload.paired_group_size == 2
         assert payload.paired_group_index == 0
         assert payload.paired_group_policy == "simultaneous"

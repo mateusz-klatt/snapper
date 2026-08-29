@@ -24,6 +24,9 @@ from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 
+_WALLET_1 = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_WALLET_2 = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+
 
 async def _repo_with_symbol(tmp_path: Path, name: str) -> tuple[SQLAlchemyRepository, str]:
     """Create a repo seeded with one BTC-USD symbol row.
@@ -333,7 +336,7 @@ async def test_fill_events_for_order_identity_scopes_strictly(tmp_path: Path) ->
         exec_id: str | None,
         *,
         mode: str = "live",
-        wallet: str = "wal-1",
+        wallet: str = _WALLET_1,
         exchange: str = "kraken",
         exchange_order_id: str | None = None,
     ) -> None:
@@ -370,11 +373,11 @@ async def test_fill_events_for_order_identity_scopes_strictly(tmp_path: Path) ->
     await _insert_event(1, 0.3, "ex-a", exchange_order_id="xo-1")
     await _insert_event(2, 0.2, None, exchange_order_id=None)
     await _insert_event(3, 0.9, "ex-f", mode="paper")
-    await _insert_event(4, 0.8, "ex-g", wallet="wal-2")
+    await _insert_event(4, 0.8, "ex-g", wallet=_WALLET_2)
     await _insert_event(5, 0.7, "ex-h", exchange="walutomat")
     await _insert_event(6, 0.6, "ex-i", exchange_order_id="xo-OTHER")
     rows = await repo.get_fill_venue_events_for_order_identity(
-        "cid-add-1", "wal-1", "live", "kraken", "xo-1"
+        "cid-add-1", _WALLET_1, "live", "kraken", "xo-1"
     )
     assert [row["fill_size"] for row in rows] == [0.3, 0.2]
 
@@ -389,7 +392,7 @@ async def test_fill_events_for_order_identity_empty_is_empty(tmp_path: Path) -> 
     """
     repo, _spid = await _repo_with_symbol(tmp_path, "identity_empty.db")
     rows = await repo.get_fill_venue_events_for_order_identity(
-        "cid-none", "wal-1", "live", "kraken", None
+        "cid-none", _WALLET_1, "live", "kraken", None
     )
     assert rows == []
 

@@ -417,7 +417,7 @@ caches (no REST polling).
 
 | Topic | Description |
 | ----- | ----------- |
-| `processes.events.summary.<instance_id>` | Full snapshot of every configured process's current status (start/stop/crash/completion transitions) |
+| `processes.events.summary.<instance_id>` | Full snapshot of every configured process's current status. Emitted after start/stop/crash/completion transitions, config create/update/scope mutations, and by the periodic coordinator refresh. |
 | `processes.events.configured.<instance_id>` | Snapshot of currently-known process names. Emits in four places: `create_process_config` (persisted-config-row create), `spawn_per_wallet_executors` (per-wallet executor instances appear), `update_process_config` (desired-state mutation), and `update_process_config_parameters` (strategy scope editor). It does NOT fire on persisted-row delete or on per-wallet teardown today. The snapshot's `process_names` is the union of persisted config names and `instance_configs.keys()`. |
 | `processes.events.runs.<process_name>` | Per-run lifecycle transitions: `running` / `succeeded` / `failed` / `cancelled` |
 | `strategies.events.list.<instance_id>` | Snapshot of canonical class paths for every STRATEGY-role process config (drives the Strategies view) |
@@ -566,6 +566,8 @@ signal = SignalData(
     strength=0.85,
     reason="RSI <= 30",
     strategy_name="rsi_btc_1h",
+    operator_public_id="01975a8b-3c7d-7000-8000-bbbbbbbbbbbb",
+    wallet_public_id="01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
     price=42000.0,
     fired_at=datetime.now(UTC),
 )
@@ -586,19 +588,22 @@ signal = SignalData(
 | `price` | float \| None | Suggested entry/exit price (optional) |
 | `fired_at` | datetime | Domain time when signal was generated |
 | `timestamp` | datetime | System timestamp |
-| `paired_group_id` | string \| None | Paired-execution group identifier; unset for standalone signals |
+| `paired_group_id` | string \| None | Paired-execution group UUID7; unset for standalone signals |
 | `paired_group_size` | int \| None | Number of legs in the group (must be >= 2) |
 | `paired_group_index` | int \| None | This leg's position in the group (`0 <= index < size`) |
 | `paired_group_policy` | string \| None | Coordination policy: `simultaneous` or `sequential_handoff` |
 | `paired_group_key` | string \| None | Canonical sorted `{exchange}:{instrument}:{mode}` leg-set key |
-| `wallet_public_id` | string | Owning wallet public id (empty string when unscoped) |
-| `operator_public_id` | string \| None | Operator scope |
+| `wallet_public_id` | string | Owning wallet UUID7. Trading intake rejects missing, empty, or non-UUID7 values before gap tracking or execution. |
+| `operator_public_id` | string \| None | Operator UUID7. Trading intake rejects missing, empty, or non-UUID7 values before gap tracking or execution. |
 | `user_public_id` | string \| None | User scope |
 | `ai_review_public_id` | string \| None | Citation of an approved AI delegate review (CONSULT outcome), threaded into the attribution-aware caps gate |
 | `ai_review_dispatch_version` | int \| None | Companion dispatch version for the bridge dedup contract (carried transport-only) |
 
 Paper signals (`exchange == "paper"`) require `strategy_name` to be set. The schema
 enforces this invariant at construction time so invalid paper signals cannot be created.
+The trader also requires the topic exchange and instrument to match the payload,
+requires `.live` for non-paper topics, and requires the paper topic suffix to match
+`strategy_name`. Mismatched routing identities are dropped before gap tracking.
 
 The paired-group descriptor is fail-closed and all-or-nothing: a model
 validator requires either every `paired_group_*` field unset (a standalone
@@ -726,9 +731,10 @@ heartbeat = HeartbeatData(
 
 ### ProcessSummaryEventData
 
-Full snapshot published on `processes.events.summary.<instance_id>`
-whenever the launcher detects a status transition. Frontend replaces
-its React Query cache entry wholesale — no diff reconciliation.
+Full snapshot published on `processes.events.summary.<instance_id>` after
+runtime status transitions, persisted config create/update/scope mutations,
+and the coordinator's periodic refresh. Frontend replaces its React Query
+cache entry wholesale — no diff reconciliation.
 
 **Fields:**
 
@@ -793,8 +799,8 @@ consumers can append to their run-history view without re-fetching.
 ### StrategyListEventData
 
 Published on `strategies.events.list.<instance_id>` whenever a
-STRATEGY-role process config is created or its start/stop state
-transitions. The launcher derives the payload from **persisted**
+STRATEGY-role process config is created, its desired state or scope config
+changes, or its runtime state transitions. The launcher derives the payload from **persisted**
 process configs filtered by `role == STRATEGY` — NOT from the
 in-memory `StrategyFactory.STRATEGY_CLASSES` registry (which is
 static after import time). Frontend uses this to refresh the

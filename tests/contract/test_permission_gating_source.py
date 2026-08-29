@@ -320,7 +320,7 @@ _ALLOWED_FINDINGS: tuple[AllowedFinding, ...] = (
             "frontend",
             "src/features/strategies/StrategyLaunchModal.tsx",
             "role-comparison",
-            "const isScoped = selectedRole === 'strategy' && referenceEntries.length > 0",
+            "const isScoped = selectedRole === 'strategy'",
         ),
         "strategy template topology uses the unrelated process role domain",
     ),

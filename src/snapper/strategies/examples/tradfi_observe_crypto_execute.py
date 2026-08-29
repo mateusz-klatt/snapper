@@ -14,6 +14,8 @@ How to activate a copy of this strategy
    the crypto execution instrument (for example ``BTC-USD``).
 4. Point ``exchange`` at the execution venue (for example
    ``ExchangeEnum.KRAKEN``).
+5. Bind ``operator_public_id`` and ``wallet_public_id`` to an active,
+   granted pair; both identities must be canonical UUID7 values.
 Safety rails
 Feed latency on ``kraken_equities`` is conditional, not a fixed lag.
   The publisher uses the authenticated realtime WS when the

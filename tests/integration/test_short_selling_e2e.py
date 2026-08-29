@@ -25,6 +25,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SignalData
+from tests.integration.conftest import _E2E_WALLET_PUBLIC_ID
 from tests.integration.conftest import PaperE2EStack
 
 pytestmark = pytest.mark.integration
@@ -53,6 +54,7 @@ def _make_signal(
         reason="e2e short selling test",
         price=price,
         strategy_name=_STRATEGY_NAME,
+        wallet_public_id=_E2E_WALLET_PUBLIC_ID,
         fired_at=now,
     )
 

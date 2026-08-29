@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
@@ -15,6 +17,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.application.process_manager import launcher as launcher_module
@@ -23,10 +26,12 @@ from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.launcher import ProcessStopResult
 from snapper.application.process_manager.launcher import _DesiredState
 from snapper.application.process_manager.models import ProcessConfigModel
+from snapper.application.process_manager.models import ProcessDesiredStateUpdate
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
+from snapper.application.process_manager.registry_syncer import ProcessConfigRevisionConflictError
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
@@ -36,6 +41,9 @@ from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.core.types import StopProcessStatusEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Setting
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ProcessConfiguredEventData
 from snapper.messaging.schemas.data import ProcessRunEventData
@@ -1786,9 +1794,16 @@ class TestUpdateProcessConfig:
         """
         mock_repo = MagicMock()
         mock_session = MagicMock()
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = existing
-        mock_session.execute = AsyncMock(return_value=mock_result)
+        select_result = MagicMock()
+        select_result.scalar_one_or_none.return_value = existing
+        update_result = MagicMock()
+        update_result.rowcount = 1
+        if existing is None:
+            current_result = MagicMock()
+            current_result.scalar_one_or_none.return_value = None
+            mock_session.execute = AsyncMock(side_effect=[select_result, current_result])
+        else:
+            mock_session.execute = AsyncMock(side_effect=[select_result, update_result])
         mock_session.commit = AsyncMock()
         mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
         mock_repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -1805,6 +1820,9 @@ class TestUpdateProcessConfig:
             A mock Setting with category/description/is_encrypted set.
         """
         existing = MagicMock()
+        existing.id = 101
+        existing.public_id = "01960a7e-2c1a-7c00-8000-000000000101"
+        existing.timestamp = datetime(2024, 1, 1, tzinfo=UTC)
         existing.value = json.dumps(value)
         existing.category = "process"
         existing.description = None
@@ -1819,33 +1837,27 @@ class TestUpdateProcessConfig:
 
         Given: an active config with enabled=True and extra parameters,
         When: update_process_config(enabled=False) is called,
-        Then: close_and_insert persists enabled=False with parameters intact,
+        Then: the exact-row CAS persists enabled=False with parameters intact,
             no restart_nonce added, and the operator principal stamped.
         """
         existing = self._existing_setting(
             {"class": "a.B", "enabled": True, "mode": "thread", "parameters": {"k": "v"}}
         )
         mock_repo, mock_session = self._mock_repo_with_existing(existing)
-        with (
-            patch(
-                "snapper.application.process_manager.registry_syncer.get_repository",
-                return_value=mock_repo,
-            ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-            ) as mock_cai,
+        with patch(
+            "snapper.application.process_manager.registry_syncer.get_repository",
+            return_value=mock_repo,
         ):
             await launcher._registry_syncer.update_process_config(
-                name="p", enabled=False, updated_by="alice"
+                name="p", enabled=False, updated_by="alice", expected_revision_id=101
             )
-        await_args = mock_cai.await_args
-        assert await_args is not None
-        written = json.loads(await_args.kwargs["new_values"]["value"])
+        added = mock_session.add.call_args.args[0]
+        written = json.loads(added.value)
         assert written["enabled"] is False
         assert written["parameters"] == {"k": "v"}
         assert "restart_nonce" not in written
-        assert await_args.kwargs["new_values"]["updated_by"] == "alice"
+        assert added.updated_by == "alice"
+        assert added.public_id == existing.public_id
         mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -1859,23 +1871,15 @@ class TestUpdateProcessConfig:
         Then: restart_nonce is written and enabled stays True (unchanged).
         """
         existing = self._existing_setting({"class": "a.B", "enabled": True, "parameters": {}})
-        mock_repo, _ = self._mock_repo_with_existing(existing)
-        with (
-            patch(
-                "snapper.application.process_manager.registry_syncer.get_repository",
-                return_value=mock_repo,
-            ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-            ) as mock_cai,
+        mock_repo, mock_session = self._mock_repo_with_existing(existing)
+        with patch(
+            "snapper.application.process_manager.registry_syncer.get_repository",
+            return_value=mock_repo,
         ):
             await launcher._registry_syncer.update_process_config(
-                name="p", restart_nonce="n1", updated_by="bob"
+                name="p", restart_nonce="n1", updated_by="bob", expected_revision_id=101
             )
-        await_args = mock_cai.await_args
-        assert await_args is not None
-        written = json.loads(await_args.kwargs["new_values"]["value"])
+        written = json.loads(mock_session.add.call_args.args[0].value)
         assert written["restart_nonce"] == "n1"
         assert written["enabled"] is True
 
@@ -1886,8 +1890,8 @@ class TestUpdateProcessConfig:
         """§8 PATCH retry idempotency (syncer leg): a re-sent nonce write is harmless.
 
         Given: an active config with enabled=True and extra parameters behind
-            a STATEFUL close_and_insert stub — every write becomes the Setting
-            the NEXT active-row read returns, mirroring the real SCD2 table,
+            a stateful exact-row CAS stub — every staged successor becomes the
+            Setting the NEXT canonical-row read returns,
         When: update_process_config(restart_nonce='n1') is called TWICE (the
             client retried the same PATCH after a lost response), so the
             second call reads a Setting whose value ALREADY carries
@@ -1902,54 +1906,47 @@ class TestUpdateProcessConfig:
             {"class": "a.B", "enabled": True, "mode": "thread", "parameters": {"k": "v"}}
         )
         current: dict[str, MagicMock] = {"setting": existing}
+        next_revision = 102
 
-        async def _read_active(*args: object, **kwargs: object) -> MagicMock:
+        async def _execute(statement: object, *args: object, **kwargs: object) -> MagicMock:
+            del args, kwargs
             result = MagicMock()
-            result.scalar_one_or_none.return_value = current["setting"]
+            if getattr(statement, "is_select", False):
+                result.scalar_one_or_none.return_value = current["setting"]
+            else:
+                result.rowcount = 1
             return result
 
-        def _persist_version(
-            *,
-            session: object,
-            model: object,
-            match_filters: object,
-            new_values: dict[str, object],
-            bus_time: object,
-        ) -> None:
-            successor = MagicMock()
-            successor.value = new_values["value"]
-            successor.category = new_values["category"]
-            successor.description = new_values["description"]
-            successor.is_encrypted = new_values["is_encrypted"]
-            current["setting"] = successor
+        staged: list[object] = []
+
+        def _stage_successor(successor: Any) -> None:
+            nonlocal next_revision
+            successor.id = next_revision
+            next_revision += 1
+            staged.append(successor)
+            current["setting"] = cast(MagicMock, successor)
 
         mock_repo = MagicMock()
         mock_session = MagicMock()
-        mock_session.execute = AsyncMock(side_effect=_read_active)
+        mock_session.execute = AsyncMock(side_effect=_execute)
+        mock_session.add = MagicMock(side_effect=_stage_successor)
         mock_session.commit = AsyncMock()
         mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
         mock_repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
-        with (
-            patch(
-                "snapper.application.process_manager.registry_syncer.get_repository",
-                return_value=mock_repo,
-            ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-                side_effect=_persist_version,
-            ) as mock_cai,
+        with patch(
+            "snapper.application.process_manager.registry_syncer.get_repository",
+            return_value=mock_repo,
         ):
             await launcher._registry_syncer.update_process_config(
-                name="p", restart_nonce="n1", updated_by="alice"
+                name="p", restart_nonce="n1", updated_by="alice", expected_revision_id=101
             )
             assert json.loads(current["setting"].value)["restart_nonce"] == "n1"
             await launcher._registry_syncer.update_process_config(
-                name="p", restart_nonce="n1", updated_by="alice"
+                name="p", restart_nonce="n1", updated_by="alice", expected_revision_id=102
             )
-        assert mock_cai.await_count == 2
-        first = json.loads(mock_cai.await_args_list[0].kwargs["new_values"]["value"])
-        second = json.loads(mock_cai.await_args_list[1].kwargs["new_values"]["value"])
+        assert mock_session.add.call_count == 2
+        first = json.loads(cast(Any, staged[0]).value)
+        second = json.loads(cast(Any, staged[1]).value)
         assert first == second
         assert second["restart_nonce"] == "n1"
         assert second["enabled"] is True
@@ -1970,8 +1967,231 @@ class TestUpdateProcessConfig:
             pytest.raises(KeyError),
         ):
             await launcher._registry_syncer.update_process_config(
-                name="ghost", enabled=True, updated_by="alice"
+                name="ghost", enabled=True, updated_by="alice", expected_revision_id=101
             )
+
+    @pytest.mark.parametrize("writer", ["desired", "parameters"])
+    @pytest.mark.asyncio
+    async def test_writers_supersede_future_stamped_canonical_revision(
+        self,
+        launcher: ProcessLauncherService,
+        tmp_path: Path,
+        writer: str,
+    ) -> None:
+        """Both CAS writers supersede a canonical row ahead of the host clock.
+
+        A generic time-anchored close misses this row and attempts a second
+        open insert. The dedicated CAS instead closes the exact physical row
+        at its own timestamp and creates one contiguous open successor.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'future-setting.db'}")
+        await repo.create_all()
+        future = datetime.now(UTC) + timedelta(hours=1)
+        existing = Setting(
+            key="process_p",
+            value=json.dumps({"class": "a.B", "enabled": True, "parameters": {"scope": "A"}}),
+            category="process",
+            timestamp=future,
+            known_to=KNOWN_TO_MAX,
+            session_id=str(uuid4()),
+            sequence_id=1,
+        )
+        async with repo.session() as session:
+            session.add(existing)
+            await session.commit()
+            await session.refresh(existing)
+        expected_revision_id = existing.id
+        original_public_id = existing.public_id
+
+        with patch(
+            "snapper.application.process_manager.registry_syncer.get_repository",
+            return_value=repo,
+        ):
+            if writer == "desired":
+                await launcher._registry_syncer.update_process_config(
+                    name="p",
+                    enabled=False,
+                    updated_by="alice",
+                    expected_revision_id=expected_revision_id,
+                )
+            else:
+                await launcher._registry_syncer.update_process_config_parameters(
+                    name="p",
+                    parameters={"scope": "B"},
+                    updated_by="alice",
+                    expected_revision_id=expected_revision_id,
+                )
+
+        async with repo.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(Setting).where(Setting.key == "process_p").order_by(Setting.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(rows) == 2
+        assert rows[0].known_to == rows[1].timestamp == future
+        assert rows[1].known_to == KNOWN_TO_MAX
+        assert sum(row.known_to == KNOWN_TO_MAX for row in rows) == 1
+        assert rows[1].public_id == rows[0].public_id == original_public_id
+        await repo.engine.dispose()
+
+    @pytest.mark.parametrize("writer", ["desired", "parameters"])
+    @pytest.mark.asyncio
+    async def test_writers_reject_historically_active_but_noncanonical_revision(
+        self,
+        launcher: ProcessLauncherService,
+        tmp_path: Path,
+        writer: str,
+    ) -> None:
+        """An old row active at wall-clock now cannot authorize over canonical B."""
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'stale-setting.db'}")
+        await repo.create_all()
+        now = datetime.now(UTC)
+        transition = now + timedelta(hours=1)
+        public_id = str(uuid4())
+        historical = Setting(
+            key="process_p",
+            value=json.dumps({"class": "a.B", "enabled": True, "parameters": {"scope": "A"}}),
+            category="process",
+            public_id=public_id,
+            timestamp=now - timedelta(hours=1),
+            known_to=transition,
+            session_id=str(uuid4()),
+            sequence_id=1,
+        )
+        canonical = Setting(
+            key="process_p",
+            value=json.dumps({"class": "a.B", "enabled": True, "parameters": {"scope": "B"}}),
+            category="process",
+            public_id=public_id,
+            timestamp=transition,
+            known_to=KNOWN_TO_MAX,
+            session_id=str(uuid4()),
+            sequence_id=2,
+        )
+        async with repo.session() as session:
+            session.add_all([historical, canonical])
+            await session.commit()
+            await session.refresh(historical)
+            await session.refresh(canonical)
+
+        with (
+            patch(
+                "snapper.application.process_manager.registry_syncer.get_repository",
+                return_value=repo,
+            ),
+            pytest.raises(ProcessConfigRevisionConflictError),
+        ):
+            if writer == "desired":
+                await launcher._registry_syncer.update_process_config(
+                    name="p",
+                    enabled=False,
+                    updated_by="alice",
+                    expected_revision_id=historical.id,
+                )
+            else:
+                await launcher._registry_syncer.update_process_config_parameters(
+                    name="p",
+                    parameters={"scope": "C"},
+                    updated_by="alice",
+                    expected_revision_id=historical.id,
+                )
+
+        async with repo.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(Setting).where(Setting.key == "process_p").order_by(Setting.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(rows) == 2
+        assert rows[0].known_to == transition
+        assert rows[1].id == canonical.id
+        assert rows[1].known_to == KNOWN_TO_MAX
+        assert json.loads(rows[1].value)["parameters"] == {"scope": "B"}
+        await repo.engine.dispose()
+
+    @pytest.mark.parametrize("writer", ["desired", "parameters"])
+    @pytest.mark.asyncio
+    async def test_writers_reject_zero_row_conditional_close(
+        self, launcher: ProcessLauncherService, writer: str
+    ) -> None:
+        """A race after the read fails at rowcount zero before insert/commit."""
+        existing = self._existing_setting(
+            {"class": "a.B", "enabled": True, "parameters": {"scope": "A"}}
+        )
+        selected = MagicMock()
+        selected.scalar_one_or_none.return_value = existing
+        lost_cas = MagicMock()
+        lost_cas.rowcount = 0
+        mock_repo = MagicMock()
+        mock_session = MagicMock()
+        mock_session.execute = AsyncMock(side_effect=[selected, lost_cas])
+        mock_session.commit = AsyncMock()
+        mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "snapper.application.process_manager.registry_syncer.get_repository",
+                return_value=mock_repo,
+            ),
+            pytest.raises(ProcessConfigRevisionConflictError),
+        ):
+            if writer == "desired":
+                await launcher._registry_syncer.update_process_config(
+                    name="p",
+                    enabled=False,
+                    updated_by="alice",
+                    expected_revision_id=101,
+                )
+            else:
+                await launcher._registry_syncer.update_process_config_parameters(
+                    name="p",
+                    parameters={"scope": "B"},
+                    updated_by="alice",
+                    expected_revision_id=101,
+                )
+        mock_session.add.assert_not_called()
+        mock_session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_update_rejects_superseded_authorized_revision(
+        self, launcher: ProcessLauncherService
+    ) -> None:
+        """The locked writer refuses to mutate a row newer than preflight.
+
+        Given: authorization and scope validation saw revision 100, while the
+            current locked Setting row is revision 101 after a concurrent edit,
+        When: desired-state update runs,
+        Then: it raises a dedicated conflict before CAS-close, insert, or commit.
+        """
+        existing = self._existing_setting(
+            {"class": "a.B", "enabled": False, "parameters": {"scope": "B"}}
+        )
+        mock_repo, mock_session = self._mock_repo_with_existing(existing)
+        with (
+            patch(
+                "snapper.application.process_manager.registry_syncer.get_repository",
+                return_value=mock_repo,
+            ),
+            pytest.raises(ProcessConfigRevisionConflictError),
+        ):
+            await launcher._registry_syncer.update_process_config(
+                name="p",
+                enabled=True,
+                updated_by="alice",
+                expected_revision_id=100,
+            )
+        mock_session.add.assert_not_called()
+        mock_session.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_parameters_replaces_subtree_preserving_other_keys(
@@ -1982,7 +2202,7 @@ class TestUpdateProcessConfig:
         Given: an active strategy config with class/enabled/role/template and
             old parameters,
         When: update_process_config_parameters(parameters={new}) is called,
-        Then: close_and_insert persists the new parameters, every other config
+        Then: the exact-row CAS persists the new parameters, every other config
             key survives, NO restart_nonce is added, and the persisted
             parameters dict is returned.
         """
@@ -2002,28 +2222,24 @@ class TestUpdateProcessConfig:
             "wallet_public_id": "label:paper",
             "params": {"ai_review_user_public_id": "label:bob"},
         }
-        with (
-            patch(
-                "snapper.application.process_manager.registry_syncer.get_repository",
-                return_value=mock_repo,
-            ),
-            patch(
-                "snapper.application.process_manager.registry_syncer.close_and_insert",
-                new_callable=AsyncMock,
-            ) as mock_cai,
+        with patch(
+            "snapper.application.process_manager.registry_syncer.get_repository",
+            return_value=mock_repo,
         ):
             returned = await launcher._registry_syncer.update_process_config_parameters(
-                name="p", parameters=new_params, updated_by="alice"
+                name="p",
+                parameters=new_params,
+                updated_by="alice",
+                expected_revision_id=101,
             )
-        await_args = mock_cai.await_args
-        assert await_args is not None
-        written = json.loads(await_args.kwargs["new_values"]["value"])
+        added = mock_session.add.call_args.args[0]
+        written = json.loads(added.value)
         assert written["parameters"] == new_params
         assert written["class"] == "a.B"
         assert written["enabled"] is True
         assert written["role"] == "strategy"
         assert "restart_nonce" not in written
-        assert await_args.kwargs["new_values"]["updated_by"] == "alice"
+        assert added.updated_by == "alice"
         assert returned == new_params
         mock_session.commit.assert_awaited_once()
 
@@ -2041,7 +2257,10 @@ class TestUpdateProcessConfig:
             pytest.raises(KeyError),
         ):
             await launcher._registry_syncer.update_process_config_parameters(
-                name="ghost", parameters={}, updated_by="alice"
+                name="ghost",
+                parameters={},
+                updated_by="alice",
+                expected_revision_id=101,
             )
 
 
@@ -3311,7 +3530,11 @@ class TestEmitSitesIntegration:
         launcher.get_process_configs = AsyncMock(return_value=[])
 
         await launcher.update_process_config(
-            name="momentum", enabled=False, updated_by="op", is_strategy=True
+            name="momentum",
+            desired_state=ProcessDesiredStateUpdate(enabled=False),
+            updated_by="op",
+            expected_revision_id=101,
+            is_strategy=True,
         )
         topics = [topic for topic, _ in publisher.sent]
         assert any(t.startswith("processes.events.configured.") for t in topics)
@@ -3329,7 +3552,10 @@ class TestEmitSitesIntegration:
         launcher.get_process_configs = AsyncMock(return_value=[])
 
         await launcher.update_process_config(
-            name="kraken_feed_publisher", restart_nonce="n1", updated_by="op"
+            name="kraken_feed_publisher",
+            desired_state=ProcessDesiredStateUpdate(restart_nonce="n1"),
+            updated_by="op",
+            expected_revision_id=101,
         )
         topics = [topic for topic, _ in publisher.sent]
         assert any(t.startswith("processes.events.configured.") for t in topics)
@@ -3358,6 +3584,7 @@ class TestEmitSitesIntegration:
             name="momentum",
             parameters={"operator_public_id": "label:default"},
             updated_by="op",
+            expected_revision_id=101,
         )
         assert returned == persisted
         topics = [topic for topic, _ in publisher.sent]

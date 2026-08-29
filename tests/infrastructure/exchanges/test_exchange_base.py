@@ -932,6 +932,44 @@ async def test_log_execution_to_db_returns_early_when_no_repository() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delta_size", [0.0, -1.0, float("nan"), float("inf")])
+async def test_log_execution_to_db_rejects_nonpositive_or_nonfinite_size(
+    delta_size: float,
+) -> None:
+    """The exchange persistence boundary never inserts a non-fill ledger row.
+
+    Given: an execution update with a non-positive or non-finite delta size,
+    When: the exchange client attempts to persist the execution,
+    Then: no execution ledger row is inserted.
+    """
+    mock_repo = MagicMock(spec=Repository)
+    mock_repo.insert_execution = AsyncMock()
+    client = DummyExchangeClient(repository=mock_repo)
+    client.set_tracker(SequenceTracker())
+    execution = ExecutionUpdate(
+        order_id="order_123",
+        exec_type="trade",
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.FILLED,
+        timestamp=datetime.now(UTC),
+        last_price=50000.0,
+        last_qty=1.0,
+    )
+
+    await client._log_execution_to_db(
+        order_public_id="order-pub-1",
+        wallet_public_id="",
+        execution=execution,
+        delta_size=delta_size,
+        delta_price=50000.0,
+    )
+
+    mock_repo.insert_execution.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_log_execution_to_db_logs_successfully() -> None:
     """Log execution persists fill data.
 
@@ -1188,6 +1226,8 @@ async def test_log_execution_to_db_uses_cumulative_decimal_for_ambiguous_fees() 
         ],
         cum_fee=5.0,
         cum_fee_decimal="5.000000000000000007",
+        last_qty=1.0,
+        last_price=50000.0,
     )
     await client._log_execution_to_db(
         order_public_id="order-pub-ambiguous-fee",
@@ -1220,6 +1260,8 @@ async def test_log_execution_to_db_handles_exception() -> None:
         order_type=ExchangeOrderTypeEnum.LIMIT,
         order_status=ExchangeOrderStatusEnum.FILLED,
         timestamp=datetime.now(UTC),
+        last_qty=1.0,
+        last_price=50000.0,
     )
     await client._log_execution_to_db(
         order_public_id="order-pub-4",
@@ -1255,6 +1297,8 @@ async def test_log_execution_to_db_swallows_scope_resolution_refusal() -> None:
         order_type=ExchangeOrderTypeEnum.LIMIT,
         order_status=ExchangeOrderStatusEnum.FILLED,
         timestamp=datetime.now(UTC),
+        last_qty=1.0,
+        last_price=50000.0,
     )
     with patch("snapper.infrastructure.exchanges.base.logger.error") as error_log:
         await client._log_execution_to_db(

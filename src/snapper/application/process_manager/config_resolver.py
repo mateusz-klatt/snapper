@@ -25,7 +25,7 @@ from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import Setting
 from snapper.data.repository import get_repository
-from snapper.data.repository import where_active_now
+from snapper.data.repository import where_canonical_current
 
 VALID_PROCESS_MODES: frozenset[str] = frozenset(m.value for m in ProcessModeEnum)
 """Valid process mode values matching the ProcessMode Literal."""
@@ -183,6 +183,8 @@ def build_process_config_from_dict(
     process_name: str,
     config_dict: dict[str, Any],
     entry: ProcessRegistryEntry | None,
+    *,
+    revision_id: int | None = None,
 ) -> ProcessConfigModel:
     """Build ProcessConfigModel from parsed config dict and registry entry.
 
@@ -190,6 +192,7 @@ def build_process_config_from_dict(
         process_name: The process name.
         config_dict: Parsed JSON config dictionary.
         entry: Registry entry, or None if not registered.
+        revision_id: Physical ID of the active temporal Setting version.
 
     Returns:
         Fully resolved ProcessConfigModel.
@@ -221,6 +224,7 @@ def build_process_config_from_dict(
         parameters_schema=resolve_parameters_schema(config_dict, entry),
         template=config_dict.get("template"),
         restart_nonce=config_dict.get("restart_nonce"),
+        revision_id=revision_id,
     )
 
 
@@ -283,7 +287,10 @@ async def get_process_configs(settings: AppSettings) -> list[ProcessConfigModel]
     registry = get_registered_processes()
     async with repository.session() as session:
         result = await session.execute(
-            select(Setting).where(Setting.key.like("process_%"), *where_active_now(Setting))
+            select(Setting).where(
+                Setting.key.like("process_%"),
+                *where_canonical_current(Setting),
+            )
         )
         settings_rows = result.scalars().all()
         configs: list[ProcessConfigModel] = []
@@ -292,7 +299,12 @@ async def get_process_configs(settings: AppSettings) -> list[ProcessConfigModel]
                 config_dict = json.loads(setting.value)
                 process_name = setting.key.replace("process_", "")
                 entry = registry.get(process_name)
-                config = build_process_config_from_dict(process_name, config_dict, entry)
+                config = build_process_config_from_dict(
+                    process_name,
+                    config_dict,
+                    entry,
+                    revision_id=setting.id,
+                )
                 configs.append(config)
             except (json.JSONDecodeError, KeyError) as e:
                 logger.error(f"Failed to parse process config '{setting.key}': {e}")

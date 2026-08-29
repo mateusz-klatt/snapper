@@ -36,6 +36,10 @@ from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderEventData
 from snapper.messaging.schemas.data import SignalData
 
+_DURABLE_WALLET_PUBLIC_ID = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_DURABLE_WALLET_SHORT = "aaaaaaaaaaaa"
+_DURABLE_OPERATOR_PUBLIC_ID = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+
 
 def _build_injected_settings(instance_id: int = 0, instance_count: int = 1) -> SimpleNamespace:
     """Build an AppSettings-shaped SimpleNamespace for test injection.
@@ -203,6 +207,8 @@ class TestOnSignalOwnershipFilter:
             reason="test",
             price=50000.0,
             strategy_name="test",
+            operator_public_id=_DURABLE_OPERATOR_PUBLIC_ID,
+            wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
             fired_at=datetime.now(UTC),
         )
 
@@ -219,7 +225,7 @@ class TestOnSignalOwnershipFilter:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         """At N=2 a non-owned shard produces NO engine + debug log."""
-        shard_key = "kraken.BTC-USD.live"
+        shard_key = f"kraken.BTC-USD.live.w{_DURABLE_WALLET_SHORT}"
         hash_val = ShardOwnership._hash(shard_key)
         foreign_id = 0 if hash_val % 2 == 1 else 1
         coord = _make_coordinator_with_ownership(
@@ -234,7 +240,7 @@ class TestOnSignalOwnershipFilter:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Owned shard under N=2 → engine gets ``self._ownership`` plumbed."""
-        shard_key = "kraken.BTC-USD.live"
+        shard_key = f"kraken.BTC-USD.live.w{_DURABLE_WALLET_SHORT}"
         hash_val = ShardOwnership._hash(shard_key)
         owner_id = hash_val % 2
         coord = _make_coordinator_with_ownership(
@@ -266,7 +272,7 @@ class TestOnSignalOwnershipFilter:
         """
         coord = _make_coordinator_with_ownership(monkeypatch, instance_id=0, instance_count=1)
         coord._current_topic = "signals.paper.BTC-USD.momentum"
-        expected_shard_key = "paper.BTC-USD.paper.momentum"
+        expected_shard_key = f"paper.BTC-USD.paper.w{_DURABLE_WALLET_SHORT}.momentum"
         coord.trade_service.halt_shard(expected_shard_key, reason="test")
         paper_signal = SignalData(
             type="signal",
@@ -280,7 +286,9 @@ class TestOnSignalOwnershipFilter:
             strength=0.5,
             reason="test",
             price=50000.0,
-            strategy_name="test",
+            strategy_name="momentum",
+            operator_public_id=_DURABLE_OPERATOR_PUBLIC_ID,
+            wallet_public_id=_DURABLE_WALLET_PUBLIC_ID,
             fired_at=datetime.now(UTC),
         )
         await coord._on_signal(paper_signal)
