@@ -211,6 +211,84 @@ class TestSpawnerTemplateSupport:
                 "strategy_heartbeat_e2e", _LOCALS_PATH, "strategy_heartbeat_consult_btc_1h"
             )
 
+    def test_validate_accepts_registered_primary_without_template(self) -> None:
+        """Registry-native function-local classes pass PROCESS validation."""
+        spawner = ProcessSpawnerService()
+        registry = _fake_registry()
+        registry["native_process"] = registry.pop("strategy_heartbeat_consult_btc_1h")
+        with patch(
+            "snapper.application.process_manager.spawner.get_registered_processes",
+            return_value=registry,
+        ):
+            spawner._validate_class_path("native_process", _LOCALS_PATH, None)
+
+    def test_validate_rejects_malformed_registered_class(self) -> None:
+        """A registry identity whose class_ref is not a type fails closed."""
+        spawner = ProcessSpawnerService()
+        entry = MagicMock()
+        entry.class_ref = "not-a-class"
+        with (
+            patch(
+                "snapper.application.process_manager.spawner.get_registered_processes",
+                return_value={"ordinary": entry},
+            ),
+            pytest.raises(RuntimeError, match="invalid registered class"),
+        ):
+            spawner._validate_class_path("ordinary", _LOCALS_PATH, None)
+
+    def test_validate_rejects_bare_executor_template(self) -> None:
+        """A config-only executor template never reaches import validation."""
+        spawner = ProcessSpawnerService()
+
+        with pytest.raises(RuntimeError, match="config-only executor template"):
+            spawner._validate_class_path(
+                "executor_kraken",
+                "tests.application.process_manager.test_template_resolution._TemplateClass",
+            )
+
+    @pytest.mark.parametrize(
+        ("name", "class_path", "should_raise"),
+        [
+            (
+                "ordinary",
+                "snapper.application.process_manager.models.ProcessConfigModel",
+                True,
+            ),
+            (
+                "executor_kraken_wabcdef123456",
+                "snapper.application.process_manager.models.ProcessInstanceInfo",
+                True,
+            ),
+            (
+                "executor_kraken_wabcdef123456",
+                "snapper.application.process_manager.models.ProcessConfigModel",
+                False,
+            ),
+        ],
+    )
+    def test_validate_enforces_executor_name_class_biconditional(
+        self,
+        name: str,
+        class_path: str,
+        should_raise: bool,
+    ) -> None:
+        """Spawner validation accepts only matching executor name/class pairs."""
+        spawner = ProcessSpawnerService()
+        entry = MagicMock()
+        entry.class_ref = ProcessConfigModel
+        entry.class_path = "snapper.application.process_manager.models.ProcessConfigModel"
+        registry = {"executor_kraken": entry}
+
+        with patch(
+            "snapper.application.process_manager.spawner.get_registered_processes",
+            return_value=registry,
+        ):
+            if should_raise:
+                with pytest.raises(RuntimeError, match="invalid executor runtime identity"):
+                    spawner._validate_class_path(name, class_path, None)
+            else:
+                spawner._validate_class_path(name, class_path, None)
+
     def test_validate_rejects_unimportable_without_template(self) -> None:
         """Verify template-less validation keeps failing fast.
 
@@ -221,6 +299,17 @@ class TestSpawnerTemplateSupport:
         spawner = ProcessSpawnerService()
         with pytest.raises(RuntimeError, match="invalid class"):
             spawner._validate_class_path("strategy_orphan", _LOCALS_PATH, None)
+
+    def test_validate_rejects_dynamic_non_class_attribute(self) -> None:
+        """Dynamic import validation rejects an existing function attribute."""
+        spawner = ProcessSpawnerService()
+
+        with pytest.raises(RuntimeError, match="invalid class"):
+            spawner._validate_class_path(
+                "ordinary",
+                "snapper.application.process_manager.spawner._build_process_command",
+                None,
+            )
 
     def test_command_json_carries_template_name(self) -> None:
         """Verify the runner config JSON includes template_name.
@@ -262,6 +351,28 @@ class TestRunnerTemplateResolution:
             resolved = _resolve_process_class(
                 _LOCALS_PATH, "strategy_heartbeat_e2e", "strategy_heartbeat_consult_btc_1h"
             )
+        assert resolved is _TemplateClass
+        mock_discover.assert_called_once()
+
+    def test_runner_resolves_registry_native_name_without_template(self) -> None:
+        """A registry-native function-local class resolves identically in PROCESS mode.
+
+        Given: The persisted process name itself is registered, no template is
+            present, and the class path cannot be imported dynamically.
+        When: The subprocess runner resolves the target.
+        Then: Discovery plus the primary registry name returns the class.
+        """
+        registry = _fake_registry()
+        registry["native_process"] = registry.pop("strategy_heartbeat_consult_btc_1h")
+        with (
+            patch("snapper.server.process_runner.discover_processes") as mock_discover,
+            patch(
+                "snapper.server.process_runner.get_registered_processes",
+                return_value=registry,
+            ),
+        ):
+            resolved = _resolve_process_class(_LOCALS_PATH, "native_process", None)
+
         assert resolved is _TemplateClass
         mock_discover.assert_called_once()
 
@@ -398,3 +509,17 @@ class TestRunnerResolutionBranches:
                 "not_a_class",
                 None,
             )
+
+    def test_malformed_registered_class_raises_type_error(self) -> None:
+        """A selected registry entry must expose an actual class."""
+        entry = MagicMock()
+        entry.class_ref = "not-a-class"
+        with (
+            patch("snapper.server.process_runner.discover_processes"),
+            patch(
+                "snapper.server.process_runner.get_registered_processes",
+                return_value={"ordinary": entry},
+            ),
+            pytest.raises(TypeError, match="is not a class"),
+        ):
+            _resolve_process_class(_LOCALS_PATH, "ordinary", None)

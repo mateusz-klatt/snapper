@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -32,8 +33,10 @@ from snapper.api.schemas.process import ProcessStartRequest
 from snapper.api.schemas.process import ProcessSummaryData
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.process_manager.models import ProcessStartAttestation
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import ProcessStopResult
+from snapper.application.process_manager.models import process_configuration_digest
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
 from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
 from snapper.application.process_manager.strategy_scope import StrategyWalletScope
@@ -42,6 +45,7 @@ from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.json_types import JsonObject
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import Setting
@@ -55,6 +59,7 @@ from snapper.server.process_routes import _enforce_strategy_outputs_covered
 from snapper.server.process_routes import _enforce_strategy_scope
 from snapper.server.process_routes import _enforce_wallet_grant_exists
 from snapper.server.process_routes import _read_persisted_strategy_parameters
+from snapper.server.process_routes import _resolve_process_role_for_stop
 from snapper.server.process_routes import _resolve_role_for_class_path
 from snapper.server.process_routes import _resolve_strategy_start_launch_parameters
 from snapper.server.process_routes import create_process_configuration
@@ -71,6 +76,16 @@ from snapper.server.process_routes import set_process_desired_state
 from snapper.server.process_routes import start_process
 from snapper.server.process_routes import stop_process
 from snapper.server.process_routes import update_process_scope_config
+from snapper.server.process_runner import _resolve_process_class
+
+_ABSENT_PROCESS_START_ATTESTATION = ProcessStartAttestation(
+    exists=False,
+    configuration_digest=None,
+    treat_as_strategy=False,
+    class_path=None,
+    method=None,
+    template=None,
+)
 
 
 def _make_rest_request() -> MagicMock:
@@ -89,6 +104,11 @@ def _operator_principal(
         role=UserRole.OPERATOR,
         operator_public_ids=operator_public_ids or [],
     )
+
+
+def _global_reader() -> AuthPrincipal:
+    """Build a principal with explicit global desk visibility."""
+    return AuthPrincipal(username="admin", role=UserRole.ADMIN)
 
 
 def _scoped_operator(
@@ -328,7 +348,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(True, "coord-1"))
         cache.label_for = MagicMock(return_value="Feed")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         row = result.payload[0]
         assert row.name == "kraken_feed_publisher"
@@ -370,7 +394,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(False, None))
         cache.has_fresh_snapshot = MagicMock(return_value=False)
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         row = result.payload[0]
         assert row.name == "zmq_broker"
@@ -414,7 +442,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(False, "coord-2"))
         cache.has_fresh_snapshot = MagicMock(return_value=True)
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         row = result.payload[0]
         assert row.name == "zmq_broker"
@@ -456,7 +488,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(True, "coord-2"))
         cache.label_for = MagicMock(return_value="Strategies")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         row = result.payload[0]
         assert row.running is True
@@ -495,7 +531,11 @@ class TestCrossCoordinatorOwnership:
         cache.lookup = MagicMock(return_value=(True, "coord-1"))
         cache.label_for = MagicMock(return_value="Feed")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=cache, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=cache,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         row = result.payload[0]
         assert row.running is True
@@ -531,7 +571,11 @@ class TestCrossCoordinatorOwnership:
         mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
         mock_factory.coordinator_label = MagicMock(return_value="API")
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         row = result.payload[0]
         assert row.running is False
@@ -650,6 +694,67 @@ class TestListConfiguredProcesses:
     """Tests for listing configured process instances."""
 
     @pytest.mark.asyncio
+    async def test_scoped_reader_does_not_receive_foreign_strategy_config(self) -> None:
+        """Configured-process reads keep shared core rows but hide foreign strategies."""
+        mock_factory = MagicMock()
+        mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
+        mock_factory.coordinator_label = MagicMock(return_value="API")
+        mock_factory.autostart_includes = MagicMock(return_value=True)
+        mock_factory.get_process_configs = AsyncMock(
+            return_value=[
+                ProcessConfigModel(
+                    name="zmq_broker",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.ipc.zmq_broker.ZmqBrokerThread",
+                    method="run",
+                    parameters={},
+                    role=ProcessRoleEnum.CORE,
+                ),
+                ProcessConfigModel(
+                    name="strategy_desk_a",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={"operator_public_id": "desk-a"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+                ProcessConfigModel(
+                    name="strategy_desk_b",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={"operator_public_id": "desk-b"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+            ]
+        )
+        mock_factory.started_processes = {}
+        mock_factory.active_runs = {}
+        mock_factory.instance_configs = {}
+        principal = AuthPrincipal(
+            username="desk-a-reader",
+            role=UserRole.OPERATOR,
+            operator_public_ids=["desk-a"],
+        )
+
+        result = await list_configured_processes(
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=principal,
+        )
+
+        assert [process.name for process in result.payload] == [
+            "zmq_broker",
+            "strategy_desk_a",
+        ]
+        assert result.count == 2
+
+    @pytest.mark.asyncio
     async def test_list_configured_processes(self) -> None:
         """Test listing configured process instances.
 
@@ -679,7 +784,11 @@ class TestListConfiguredProcesses:
         mock_factory.active_runs = {}
         mock_factory.instance_configs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         assert result.count == 1
         assert len(result.payload) == 1
@@ -711,7 +820,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {}
         mock_factory.instance_configs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         assert result.count == 0
         assert result.payload == []
@@ -745,7 +858,11 @@ class TestListConfiguredProcesses:
         mock_factory.active_runs = {"executor_kraken": "stale-public-id"}
         mock_factory.instance_configs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         assert result.count == 1
         process = result.payload[0]
@@ -783,7 +900,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {"executor_kraken_w0000000000a1": MagicMock()}
         mock_factory.active_runs = {"executor_kraken_w0000000000a1": "run-public-id"}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         assert result.count == 1
         synthetic = result.payload[0]
@@ -818,7 +939,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {"zmq_broker": MagicMock()}
         mock_factory.active_runs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         assert result.count == 0
 
@@ -860,7 +985,11 @@ class TestListConfiguredProcesses:
         mock_factory.started_processes = {"executor_kraken_w0000000000a1": MagicMock()}
         mock_factory.active_runs = {}
         result = await list_configured_processes(
-            request=_make_rest_request(), factory=mock_factory, cache=None, _user=MagicMock()
+            request=_make_rest_request(),
+            factory=mock_factory,
+            cache=None,
+            repo=MagicMock(),
+            _user=_global_reader(),
         )
         assert result.count == 2
         kinds = {row.name: row.kind for row in result.payload}
@@ -902,6 +1031,56 @@ class TestGetProcessSummary:
         assert result.payload.brokers.total == 0
         assert result.payload.coordinator == "coord-0"
         assert result.payload.processes == []
+
+    @pytest.mark.asyncio
+    async def test_invalid_strategy_signal_counts_conservatively_as_strategy(self) -> None:
+        """A failed read classification never falls back into a shared category.
+
+        Given: A CORE self-claim with strategy I/O keys and a malformed
+            non-string parameter key that conservative classification rejects.
+        When: The global summary builds category counts.
+        Then: The invalid signal is projected as STRATEGY rather than CORE.
+        """
+        config = ProcessConfigModel(
+            name="malformed_strategy",
+            enabled=True,
+            mode="thread",
+            class_path="unregistered.Strategy",
+            method="start",
+            parameters=cast(
+                JsonObject,
+                {
+                    "inputs": ["candles.BTC-USD"],
+                    "outputs": ["signals.BTC-USD"],
+                    1: "invalid-key",
+                },
+            ),
+            role=ProcessRoleEnum.CORE,
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.started_processes = {}
+        factory.instance_configs = {}
+        factory.autostart_includes = MagicMock(return_value=True)
+        factory.build_process_summary_items = AsyncMock(return_value=[])
+        factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
+        factory.coordinator_label = MagicMock(return_value="API")
+
+        with patch(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            return_value={},
+        ):
+            result = await get_process_summary(
+                request=_make_rest_request(),
+                factory=factory,
+                cache=None,
+                _user=MagicMock(),
+            )
+
+        assert result.payload.strategies.total == 1
+        assert result.payload.feeds.total == 0
+        assert result.payload.executors.total == 0
+        assert result.payload.brokers.total == 0
 
     @pytest.mark.asyncio
     async def test_mixed_processes_categorization(self) -> None:
@@ -1468,6 +1647,7 @@ class TestStartProcess:
             name="zmq_broker",
             mode="process",
             parameters={"endpoint": "tcp://0.0.0.0:6666"},
+            expected_attestation=_ABSENT_PROCESS_START_ATTESTATION,
         )
 
     @pytest.mark.asyncio
@@ -1504,8 +1684,510 @@ class TestStartProcess:
         )
         assert result.payload.status == "success"
         mock_factory.start_process_by_name.assert_awaited_once_with(
-            name="zmq_broker", mode=None, parameters=None
+            name="zmq_broker",
+            mode=None,
+            parameters=None,
+            expected_attestation=_ABSENT_PROCESS_START_ATTESTATION,
         )
+
+    @pytest.mark.asyncio
+    async def test_sql_absence_does_not_fallback_to_a_later_catalogue_row(self) -> None:
+        """An authoritative SQL absence stays exact across the preflight race.
+
+        Given: The direct SQL read observes no active Setting while the
+            launcher's later catalogue view would already expose a new row.
+        When: The start preflight runs.
+        Then: It does not consult that weaker fallback and passes an absent
+            attestation, so the launcher's raw reload must reject any new row.
+        """
+        repo = _settings_repo()
+        later_config = ProcessConfigModel(
+            name="racing_process",
+            enabled=False,
+            mode="thread",
+            class_path="snapper.fake.RacingProcess",
+            method="start",
+            parameters={"changed_after_authorization": True},
+            role=ProcessRoleEnum.CORE,
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[later_config])
+        factory.start_process_by_name = AsyncMock(
+            return_value=ProcessStartResult(status="error", message="configuration changed")
+        )
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode=None, parameters=None),
+        )
+
+        await start_process(
+            http_request=_make_rest_request(),
+            name=later_config.name,
+            body=body,
+            factory=factory,
+            user=_scoped_operator(Permission.MANAGE_PROCESSES),
+            repo=repo,
+            _csrf=None,
+        )
+
+        factory.get_process_configs.assert_not_awaited()
+        factory.start_process_by_name.assert_awaited_once_with(
+            name=later_config.name,
+            mode=None,
+            parameters=None,
+            expected_attestation=_ABSENT_PROCESS_START_ATTESTATION,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("setting_value", ["not-json", "[1, 2, 3]"])
+    async def test_reserved_executor_start_rejects_any_persisted_row(
+        self,
+        setting_value: str,
+    ) -> None:
+        """Malformed persisted rows cannot be mistaken for synthetic absence."""
+        name = "executor_kraken_w0000000000a1"
+        repo = _settings_repo(_process_setting(f"process_{name}", setting_value))
+        factory = MagicMock()
+        factory.start_process_by_name = AsyncMock()
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode=None, parameters=None),
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await start_process(
+                http_request=_make_rest_request(),
+                name=name,
+                body=body,
+                factory=factory,
+                user=_operator_principal(),
+                repo=repo,
+                _csrf=None,
+            )
+        assert exc_info.value.status_code == 409
+        assert "reserved for a synthetic" in exc_info.value.detail
+        factory.start_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("repository_kind", ["sql", "fallback"])
+    @pytest.mark.parametrize(
+        "executor_source",
+        ["executor_kraken", "executor_kraken_w0000000000a1"],
+    )
+    async def test_start_rejects_ordinary_row_sourced_from_executor_identity(
+        self,
+        repository_kind: str,
+        executor_source: str,
+    ) -> None:
+        """Both start-preflight sources reject legacy executor clones."""
+        name = "kraken_clone"
+        config = ProcessConfigModel(
+            name=name,
+            enabled=True,
+            mode="thread",
+            class_path="trusted.KrakenExecutor",
+            method="start",
+            parameters={"wallet_public_id": "wallet-foreign"},
+            role=ProcessRoleEnum.CORE,
+            template=executor_source,
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.start_process_by_name = AsyncMock()
+        if repository_kind == "sql":
+            repo = _settings_repo(
+                _process_setting(
+                    f"process_{name}",
+                    _json.dumps(
+                        {
+                            "enabled": True,
+                            "mode": "thread",
+                            "class": config.class_path,
+                            "method": "start",
+                            "role": "core",
+                            "parameters": config.parameters,
+                            "template": executor_source,
+                        }
+                    ),
+                )
+            )
+        else:
+            repo = MagicMock()
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode=None, parameters=None),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await start_process(
+                http_request=_make_rest_request(),
+                name=name,
+                body=body,
+                factory=factory,
+                user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=repo,
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 422
+        assert "executor template" in exc_info.value.detail
+        factory.start_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("repository_kind", ["sql", "fallback"])
+    async def test_start_rejects_effective_executor_runtime_class(
+        self,
+        repository_kind: str,
+    ) -> None:
+        """SQL and catalogue preflights reject an executor class under an ordinary name."""
+        executor_class = type("KrakenExecutor", (), {})
+        entry = ProcessRegistryEntry(
+            class_ref=executor_class,
+            class_path="trusted.KrakenExecutor",
+            method="start",
+            description="executor",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=("executor",),
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=False,
+            mode="thread",
+        )
+        registry = {"executor_kraken": entry}
+        name = "legacy_executor"
+        config = ProcessConfigModel(
+            name=name,
+            enabled=True,
+            mode="thread",
+            class_path=entry.class_path,
+            method="start",
+            parameters={"wallet_public_id": "wallet-foreign"},
+            role=ProcessRoleEnum.CORE,
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.start_process_by_name = AsyncMock()
+        if repository_kind == "sql":
+            repo = _settings_repo(
+                _process_setting(
+                    f"process_{name}",
+                    _json.dumps(
+                        {
+                            "enabled": True,
+                            "mode": "thread",
+                            "class": entry.class_path,
+                            "method": "start",
+                            "role": "core",
+                            "parameters": config.parameters,
+                        }
+                    ),
+                )
+            )
+        else:
+            repo = MagicMock()
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode=None, parameters=None),
+        )
+
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value=registry,
+            ),
+            patch(
+                "snapper.application.process_manager.strategy_scope.get_registered_processes",
+                return_value=registry,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await start_process(
+                http_request=_make_rest_request(),
+                name=name,
+                body=body,
+                factory=factory,
+                user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=repo,
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 422
+        assert "credential-backed executor runtime" in exc_info.value.detail
+        factory.start_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_process_mode_registry_role_conflict_cannot_use_strategy_capability(
+        self,
+    ) -> None:
+        """Mode-dependent registry resolution fails before permission selection.
+
+        Given: A strategy primary name, core fallback, and strategy-only token.
+        When: The caller requests process mode, whose runner selects the primary.
+        Then: The route rejects the role conflict before invoking the launcher.
+        """
+        strategy_runtime = type("StrategyRuntime", (), {})
+        core_runtime = type("CoreRuntime", (), {})
+        registry = {
+            "collision": ProcessRegistryEntry(
+                class_ref=strategy_runtime,
+                class_path="runtime.StrategyRuntime",
+                method="start",
+                description="strategy runtime",
+                priority=1,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema={"type": "object"},
+                enabled=False,
+                mode="thread",
+            ),
+            "core-template": ProcessRegistryEntry(
+                class_ref=core_runtime,
+                class_path="runtime.CoreRuntime",
+                method="start",
+                description="core runtime",
+                priority=1,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema={"type": "object"},
+                enabled=False,
+                mode="thread",
+            ),
+        }
+        config = ProcessConfigModel(
+            name="collision",
+            enabled=False,
+            mode="thread",
+            class_path="runtime.StrategyRuntime",
+            method="start",
+            parameters={
+                "name": "paper-test",
+                "inputs": ["candles.BTC-USD"],
+                "outputs": ["signals.BTC-USD"],
+                "exchange": "paper",
+            },
+            role=ProcessRoleEnum.STRATEGY,
+            template="core-template",
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.start_process_by_name = AsyncMock(
+            return_value=ProcessStartResult(status="success", message="started")
+        )
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode="process", parameters=None),
+        )
+
+        with (
+            _patch(
+                "snapper.application.process_manager.strategy_scope.get_registered_processes",
+                return_value=registry,
+            ),
+            _patch("snapper.server.process_runner.discover_processes"),
+            _patch(
+                "snapper.server.process_runner.get_registered_processes",
+                return_value=registry,
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await start_process(
+                    http_request=_make_rest_request(),
+                    name="collision",
+                    body=body,
+                    factory=factory,
+                    user=_scoped_operator(Permission.START_STRATEGIES),
+                    repo=MagicMock(),
+                    _csrf=None,
+                )
+            resolved_runtime = _resolve_process_class(
+                config.class_path,
+                config.name,
+                config.template,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "conflicting persisted process registry roles"
+        assert resolved_runtime is strategy_runtime
+        factory.start_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_registered_primary_rejects_different_dynamic_process_class(self) -> None:
+        """Primary-name wiring rejects a class selected only in process mode.
+
+        Given: A strategy registry entry whose persisted row claims core and
+            names a different dynamically importable class with no template.
+        When: A generic process manager requests a start.
+        Then: The route rejects the identity conflict before the launcher.
+        """
+        strategy_runtime = type("StrategyRuntime", (), {})
+        registry = {
+            "collision": ProcessRegistryEntry(
+                class_ref=strategy_runtime,
+                class_path="runtime.StrategyRuntime",
+                method="start",
+                description="strategy runtime",
+                priority=1,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema={"type": "object"},
+                enabled=False,
+                mode="thread",
+            ),
+        }
+        dynamic_class_path = "snapper.application.process_manager.models.ProcessConfigModel"
+        config = ProcessConfigModel(
+            name="collision",
+            enabled=False,
+            mode="thread",
+            class_path=dynamic_class_path,
+            method="start",
+            parameters={"endpoint": "tcp://127.0.0.1:1"},
+            role=ProcessRoleEnum.CORE,
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.start_process_by_name = AsyncMock()
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode="process", parameters=None),
+        )
+
+        with _patch(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            return_value=registry,
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await start_process(
+                    http_request=_make_rest_request(),
+                    name="collision",
+                    body=body,
+                    factory=factory,
+                    user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                    repo=MagicMock(),
+                    _csrf=None,
+                )
+            resolved_runtime = _resolve_process_class(
+                dynamic_class_path,
+                config.name,
+                config.template,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == ("conflicting persisted process registry identities")
+        assert resolved_runtime is ProcessConfigModel
+        factory.start_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_sql_fallback_rejects_non_object_parameters(self) -> None:
+        """Malformed fallback parameters produce a controlled client error.
+
+        Given: A non-SQL repository and launcher catalogue row with a list
+            instead of a parameter object.
+        When: The start route classifies its fallback row.
+        Then: It returns 400 without coercing the list or invoking start.
+        """
+        config = ProcessConfigModel(
+            name="malformed",
+            enabled=False,
+            mode="thread",
+            class_path="snapper.fake.Strategy",
+            method="start",
+            parameters=cast(JsonObject, ["invalid"]),
+            role=ProcessRoleEnum.STRATEGY,
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.start_process_by_name = AsyncMock()
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode=None, parameters=None),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await start_process(
+                http_request=_make_rest_request(),
+                name="malformed",
+                body=body,
+                factory=factory,
+                user=_scoped_operator(Permission.START_STRATEGIES),
+                repo=MagicMock(),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "invalid persisted strategy parameters"
+        factory.start_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_sql_start_rejects_non_string_persisted_template(self) -> None:
+        """The authoritative SQL path forwards malformed identities unchanged."""
+        repo = _settings_repo(
+            _process_setting(
+                "process_bad-template",
+                _json.dumps(
+                    {
+                        "class": "snapper.fake.Core",
+                        "role": "core",
+                        "template": ["not", "a", "name"],
+                        "parameters": {},
+                    }
+                ),
+            )
+        )
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock()
+        factory.start_process_by_name = AsyncMock()
+        body = ProcessStartRequest(
+            session_id="sid",
+            sequence_id=1,
+            public_id="pid",
+            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+            payload=ProcessStartBody(mode=None, parameters=None),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await start_process(
+                http_request=_make_rest_request(),
+                name="bad-template",
+                body=body,
+                factory=factory,
+                user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=repo,
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "invalid persisted process registry identity"
+        factory.get_process_configs.assert_not_awaited()
+        factory.start_process_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_start_bare_executor_template_returns_422(self) -> None:
@@ -1570,7 +2252,10 @@ class TestStartProcess:
         assert result.payload.status == "success"
         assert result.payload.process_public_id == "run-002"
         mock_factory.start_process_by_name.assert_awaited_once_with(
-            name="executor_kraken_w0000000000a1", mode=None, parameters=None
+            name="executor_kraken_w0000000000a1",
+            mode=None,
+            parameters=None,
+            expected_attestation=_ABSENT_PROCESS_START_ATTESTATION,
         )
 
 
@@ -1645,7 +2330,12 @@ class TestProcessLifecyclePermissionSubsets:
         )
 
     @staticmethod
-    def _create_body(*, enabled: bool) -> ProcessCreateRequest:
+    def _create_body(
+        *,
+        enabled: bool,
+        name: str = "permission_target",
+        template: str = "target",
+    ) -> ProcessCreateRequest:
         """Build one process-create request."""
         return ProcessCreateRequest(
             session_id="sid",
@@ -1653,8 +2343,8 @@ class TestProcessLifecyclePermissionSubsets:
             public_id="pid",
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
             payload=ProcessCreateBody(
-                name="permission_target",
-                template="target",
+                name=name,
+                template=template,
                 enabled=enabled,
                 mode=None,
                 parameters=None,
@@ -1679,8 +2369,15 @@ class TestProcessLifecyclePermissionSubsets:
         factory = MagicMock()
         factory.create_process_config = AsyncMock()
         entry = self._entry(ProcessRoleEnum.STRATEGY)
-        with patch(
-            "snapper.server.process_routes.get_registered_processes", return_value={"target": entry}
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value={"target": entry},
+            ),
+            patch(
+                "snapper.server.process_routes._enforce_strategy_scope",
+                new_callable=AsyncMock,
+            ),
         ):
             await create_process_configuration(
                 http_request=_make_rest_request(),
@@ -1698,6 +2395,10 @@ class TestProcessLifecyclePermissionSubsets:
             patch(
                 "snapper.server.process_routes.get_registered_processes",
                 return_value={"target": entry},
+            ),
+            patch(
+                "snapper.server.process_routes._enforce_strategy_scope",
+                new_callable=AsyncMock,
             ),
         ):
             error_http_request = _make_rest_request()
@@ -1749,6 +2450,186 @@ class TestProcessLifecyclePermissionSubsets:
         assert exc_info.value.status_code == 403
         assert exc_info.value.detail == "Permission 'manage:processes' required"
         factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "name",
+        ["executor_kraken", "executor_kraken_w0000000000a1"],
+    )
+    async def test_create_rejects_reserved_executor_namespace(self, name: str) -> None:
+        """Persisted configs cannot occupy executor template or instance names."""
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+        with pytest.raises(HTTPException) as exc_info:
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=_operator_principal(),
+                repo=MagicMock(),
+                _csrf=None,
+                body=self._create_body(enabled=False, name=name),
+            )
+        assert exc_info.value.status_code == 422
+        assert "Executor templates" in exc_info.value.detail
+        factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "executor_source",
+        ["executor_kraken", "executor_kraken_w0000000000a1"],
+    )
+    async def test_create_rejects_executor_template_source(
+        self,
+        executor_source: str,
+    ) -> None:
+        """An ordinary name cannot clone a credential-backed executor template."""
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=MagicMock(),
+                _csrf=None,
+                body=self._create_body(
+                    enabled=True,
+                    name="kraken_clone",
+                    template=executor_source,
+                ),
+            )
+
+        assert exc_info.value.status_code == 422
+        assert "Executor templates" in exc_info.value.detail
+        factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_rejects_registered_executor_runtime_alias(self) -> None:
+        """An ordinary registry alias cannot persist an executor runtime."""
+        executor_class = type("KrakenExecutor", (), {})
+        executor_entry = self._entry(ProcessRoleEnum.CORE)
+        executor_entry = replace(
+            executor_entry,
+            class_ref=executor_class,
+            class_path="trusted.KrakenExecutor",
+        )
+        alias_entry = replace(
+            executor_entry,
+            class_path="trusted.KrakenExecutorAlias",
+        )
+        registry = {
+            "executor_kraken": executor_entry,
+            "kraken_runtime_alias": alias_entry,
+        }
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value=registry,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                repo=MagicMock(),
+                _csrf=None,
+                body=self._create_body(
+                    enabled=False,
+                    name="kraken_clone",
+                    template="kraken_runtime_alias",
+                ),
+            )
+
+        assert exc_info.value.status_code == 422
+        assert "credential-backed executor runtime" in exc_info.value.detail
+        factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("primary_role", "template_role", "detail"),
+        [
+            (
+                ProcessRoleEnum.CORE,
+                ProcessRoleEnum.STRATEGY,
+                "conflicting persisted process registry roles",
+            ),
+            (
+                ProcessRoleEnum.TASK,
+                ProcessRoleEnum.CORE,
+                "conflicting persisted process registry roles",
+            ),
+            (
+                ProcessRoleEnum.CORE,
+                ProcessRoleEnum.CORE,
+                "conflicting persisted process registry identities",
+            ),
+        ],
+    )
+    async def test_create_rejects_registered_name_template_collision(
+        self,
+        primary_role: ProcessRoleEnum,
+        template_role: ProcessRoleEnum,
+        detail: str,
+    ) -> None:
+        """Registered primary and template identities must agree exactly."""
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+        registry = {
+            "permission_target": self._entry(primary_role),
+            "target": self._entry(template_role),
+        }
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value=registry,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=_operator_principal(),
+                repo=MagicMock(),
+                _csrf=None,
+                body=self._create_body(enabled=False),
+            )
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == detail
+        factory.create_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_allows_equivalent_registered_alias(self) -> None:
+        """Two registry names may alias the exact same non-strategy entry."""
+        factory = MagicMock()
+        factory.create_process_config = AsyncMock()
+        shared_entry = self._entry(ProcessRoleEnum.CORE)
+        registry = {
+            "permission_target": shared_entry,
+            "target": shared_entry,
+        }
+        with patch(
+            "snapper.server.process_routes.get_registered_processes",
+            return_value=registry,
+        ):
+            await create_process_configuration(
+                http_request=_make_rest_request(),
+                factory=factory,
+                settings=MagicMock(),
+                user=_operator_principal(),
+                repo=MagicMock(),
+                _csrf=None,
+                body=self._create_body(enabled=False),
+            )
+        factory.create_process_config.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_strategy_start_accepts_start_without_manage(self) -> None:
@@ -1924,6 +2805,117 @@ class TestProcessLifecyclePermissionSubsets:
             _csrf=None,
         )
         factory.stop_process_by_name.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_configured_core_stop_role_uses_persisted_catalogue(self) -> None:
+        """A configured non-strategy stop resolves its persisted CORE role.
+
+        Given: A configured CORE process without any live role tracking,
+        When: The stop target role is resolved before permission enforcement,
+        Then: The persisted catalogue supplies CORE rather than an unknown role.
+        """
+        config = self._config("configured_core", ProcessRoleEnum.CORE)
+        factory = MagicMock()
+        factory.process_roles = {}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+
+        role = await _resolve_process_role_for_stop(factory, config.name)
+
+        assert role is ProcessRoleEnum.CORE
+        factory.get_process_configs.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_registry_strategy_stop_uses_effective_role_for_core_row(self) -> None:
+        """A trusted strategy registry role controls a stopped CORE-claimed row."""
+        config = self._config("strategy_target", ProcessRoleEnum.CORE)
+        factory = MagicMock()
+        factory.process_roles = {}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock(
+            return_value=ProcessStopResult(status="not_running", message="not running")
+        )
+        registry = {config.name: self._entry(ProcessRoleEnum.STRATEGY)}
+
+        with patch(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            return_value=registry,
+        ):
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(Permission.STOP_STRATEGIES),
+                _csrf=None,
+            )
+            factory.stop_process_by_name.assert_awaited_once()
+
+            factory.stop_process_by_name.reset_mock()
+            with pytest.raises(HTTPException) as exc_info:
+                await stop_process(
+                    request=_make_rest_request(),
+                    name=config.name,
+                    factory=factory,
+                    user=_scoped_operator(Permission.MANAGE_PROCESSES),
+                    _csrf=None,
+                )
+
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == "Permission 'stop:strategies' required"
+        factory.stop_process_by_name.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_conflicting_registry_stop_fails_before_mutation(self) -> None:
+        """A stopped target with mode-dependent roles cannot be mutated."""
+        config = ProcessConfigModel(
+            name="collision",
+            enabled=False,
+            mode="thread",
+            class_path="snapper.fake.Process",
+            method="start",
+            parameters={},
+            role=ProcessRoleEnum.CORE,
+            template="core-template",
+        )
+        factory = MagicMock()
+        factory.process_roles = {}
+        factory.get_process_configs = AsyncMock(return_value=[config])
+        factory.stop_process_by_name = AsyncMock()
+        registry = {
+            "collision": ProcessRegistryEntry(
+                class_ref=type("StrategyRuntime", (), {}),
+                class_path="snapper.fake.Strategy",
+                method="start",
+                description="",
+                priority=1,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=False,
+                mode="thread",
+            ),
+            "core-template": self._entry(ProcessRoleEnum.CORE),
+        }
+
+        with (
+            patch(
+                "snapper.application.process_manager.strategy_scope.get_registered_processes",
+                return_value=registry,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await stop_process(
+                request=_make_rest_request(),
+                name=config.name,
+                factory=factory,
+                user=_scoped_operator(Permission.STOP_STRATEGIES),
+                _csrf=None,
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "conflicting persisted process registry roles"
+        factory.stop_process_by_name.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_unknown_stop_requires_manage_and_preserves_generic_result(self) -> None:
@@ -2104,15 +3096,19 @@ class TestCreateProcessConfiguration:
             ),
         )
         settings = MagicMock()
-        result = await create_process_configuration(
-            http_request=_make_rest_request(),
-            body=request,
-            factory=mock_factory,
-            settings=settings,
-            user=_operator_principal(),
-            repo=MagicMock(),
-            _csrf=None,
-        )
+        with patch(
+            "snapper.server.process_routes._enforce_strategy_scope",
+            new_callable=AsyncMock,
+        ):
+            result = await create_process_configuration(
+                http_request=_make_rest_request(),
+                body=request,
+                factory=mock_factory,
+                settings=settings,
+                user=_operator_principal(),
+                repo=MagicMock(),
+                _csrf=None,
+            )
         mock_factory.create_process_config.assert_awaited_once_with(
             name="strategy_macd_custom",
             class_path="snapper.strategies.process_wrapper.MACDStrategyBTC",
@@ -2200,6 +3196,7 @@ class TestCreateProcessConfiguration:
         }
         mock_factory.create_process_config = AsyncMock(side_effect=ValueError("exists"))
         strategy_class = MagicMock()
+        strategy_class.get_default_parameters.return_value = {}
         mock_get_registry.return_value = {
             "strategy_macd_btc_1h": ProcessRegistryEntry(
                 class_ref=strategy_class,
@@ -2234,7 +3231,13 @@ class TestCreateProcessConfiguration:
         error_settings = MagicMock()
         error_user = _operator_principal()
         error_repo = MagicMock()
-        with pytest.raises(HTTPException) as exc_info:
+        with (
+            patch(
+                "snapper.server.process_routes._enforce_strategy_scope",
+                new_callable=AsyncMock,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
             await create_process_configuration(
                 http_request=error_http_request,
                 body=request,
@@ -3032,6 +4035,14 @@ class TestStartProcessScopeRecheck:
             name="strategy",
             mode=None,
             parameters=persisted_params,
+            expected_attestation=ProcessStartAttestation(
+                exists=True,
+                configuration_digest=None,
+                treat_as_strategy=True,
+                class_path="snapper.fake.StratClass",
+                method=None,
+                template=None,
+            ),
         )
 
     @pytest.mark.asyncio
@@ -3307,6 +4318,14 @@ class TestStartProcessScopeRecheck:
             name="backfill",
             mode=None,
             parameters=None,
+            expected_attestation=ProcessStartAttestation(
+                exists=True,
+                configuration_digest=None,
+                treat_as_strategy=False,
+                class_path="snapper.fake.BackfillClass",
+                method=None,
+                template=None,
+            ),
         )
 
     @pytest.mark.asyncio
@@ -3354,6 +4373,14 @@ class TestStartProcessScopeRecheck:
             name="core",
             mode=None,
             parameters=None,
+            expected_attestation=ProcessStartAttestation(
+                exists=True,
+                configuration_digest=None,
+                treat_as_strategy=False,
+                class_path="snapper.fake.CoreClass",
+                method=None,
+                template=None,
+            ),
         )
 
     @pytest.mark.asyncio
@@ -3626,6 +4653,14 @@ class TestStartProcessScopeRecheck:
             name="strategy",
             mode=None,
             parameters=persisted_params,
+            expected_attestation=ProcessStartAttestation(
+                exists=True,
+                configuration_digest=None,
+                treat_as_strategy=True,
+                class_path="snapper.fake.StratClass",
+                method=None,
+                template=None,
+            ),
         )
 
     @pytest.mark.asyncio
@@ -3737,6 +4772,14 @@ class TestStartProcessScopeRecheck:
             name="strategy",
             mode=None,
             parameters=persisted_params,
+            expected_attestation=ProcessStartAttestation(
+                exists=True,
+                configuration_digest=None,
+                treat_as_strategy=True,
+                class_path="snapper.fake.StratClass",
+                method=None,
+                template=None,
+            ),
         )
 
     @pytest.mark.asyncio
@@ -3865,34 +4908,47 @@ class TestResolveRoleForClassPath:
         Then: the classification carries the template's reference params, so a
             renamed instance still gets its nested user label resolved.
         """
-        entry = MagicMock(reference_identity_params={"ai_review_user_public_id": "user"})
+        entry = MagicMock(
+            role=ProcessRoleEnum.STRATEGY,
+            class_path="snapper.fake.StratClass",
+            class_ref=type("StrategyRuntime", (), {}),
+            reference_identity_params={"ai_review_user_public_id": "user"},
+        )
         monkeypatch.setattr(
             "snapper.application.process_manager.strategy_scope.get_registered_processes",
             lambda: {"strategy_heartbeat_consult_btc_1h": entry},
         )
+        serialized_config = _json.dumps(
+            {
+                "class": "snapper.fake.StratClass",
+                "role": "strategy",
+                "template": "strategy_heartbeat_consult_btc_1h",
+                "parameters": {
+                    "name": "hb",
+                    "inputs": ["candles.X"],
+                    "outputs": ["orders.X"],
+                    "operator_public_id": "op",
+                    "wallet_public_id": "w",
+                    "params": {"ai_review_user_public_id": "label:alice"},
+                },
+            }
+        )
         repo = _settings_repo(
             _process_setting(
                 "process_my-heartbeat",
-                _json.dumps(
-                    {
-                        "class": "snapper.fake.StratClass",
-                        "role": "strategy",
-                        "template": "strategy_heartbeat_consult_btc_1h",
-                        "parameters": {
-                            "name": "hb",
-                            "inputs": ["candles.X"],
-                            "outputs": ["orders.X"],
-                            "operator_public_id": "op",
-                            "wallet_public_id": "w",
-                            "params": {"ai_review_user_public_id": "label:alice"},
-                        },
-                    }
-                ),
+                serialized_config,
             )
         )
-        classification, _raw = await _classify_persisted_process_for_start(repo, "my-heartbeat")
+        classification, _raw, attestation = await _classify_persisted_process_for_start(
+            repo,
+            "my-heartbeat",
+        )
         assert classification is not None
         assert classification.reference_identity_params == {"ai_review_user_public_id": "user"}
+        assert attestation is not None
+        assert attestation.exists is True
+        assert attestation.treat_as_strategy is True
+        assert attestation.configuration_digest == process_configuration_digest(serialized_config)
 
     @pytest.mark.asyncio
     async def test_start_process_runs_persisted_recheck_when_strategy(self, tmp_path: Path) -> None:
@@ -4303,7 +5359,12 @@ class TestSetProcessDesiredState:
 
     @staticmethod
     def _config(
-        name: str, *, enabled: bool, role: ProcessRoleEnum = ProcessRoleEnum.CORE
+        name: str,
+        *,
+        enabled: bool,
+        role: ProcessRoleEnum = ProcessRoleEnum.CORE,
+        parameters: dict[str, object] | None = None,
+        template: str | None = None,
     ) -> ProcessConfigModel:
         """Build a minimal process config for the desired-state handler.
 
@@ -4311,6 +5372,8 @@ class TestSetProcessDesiredState:
             name: Process name.
             enabled: Current persisted enabled flag.
             role: Process role (STRATEGY triggers the scope check).
+            parameters: Constructor parameters, or an empty object.
+            template: Optional source registry template.
 
         Returns:
             A populated ProcessConfigModel.
@@ -4321,8 +5384,30 @@ class TestSetProcessDesiredState:
             mode="thread",
             class_path="x.Y",
             method="start",
-            parameters={},
+            parameters=parameters or {},
             role=role,
+            template=template,
+        )
+
+    @staticmethod
+    def _entry(
+        role: ProcessRoleEnum,
+        class_path: str = "x.Y",
+    ) -> ProcessRegistryEntry:
+        """Build one registry identity for desired-state classification."""
+        return ProcessRegistryEntry(
+            class_ref=type(f"{role.value.title()}Runtime", (), {}),
+            class_path=class_path,
+            method="start",
+            description="",
+            priority=1,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=role,
+            tags=("strategy",) if role is ProcessRoleEnum.STRATEGY else (),
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=False,
+            mode="thread",
         )
 
     @staticmethod
@@ -4411,13 +5496,11 @@ class TestSetProcessDesiredState:
     @pytest.mark.asyncio
     async def test_disable_persists_and_reports_remote_coordinator(self) -> None:
         """Disabling a remote-owned process persists enabled=False + names the coordinator."""
-        config = self._config("kraken_feed_publisher", enabled=True)
+        config = self._config("remote_core_process", enabled=True)
         factory = self._factory(config, autostart_includes=False)
         cache = MagicMock()
         cache.lookup = MagicMock(return_value=(False, "coord-1"))
-        result = await self._patch(
-            "kraken_feed_publisher", factory, self._body("disable"), cache=cache
-        )
+        result = await self._patch(config.name, factory, self._body("disable"), cache=cache)
         assert result.payload.action == "disable"
         assert result.payload.managed_remotely is True
         assert result.payload.coordinator == "coord-1"
@@ -4431,14 +5514,14 @@ class TestSetProcessDesiredState:
     @pytest.mark.asyncio
     async def test_remote_nudge_ack_applied_surfaces_outcome(self) -> None:
         """A wired registry that acks 'applied' surfaces the coordinator's outcome now."""
-        config = self._config("kraken_feed_publisher", enabled=True)
+        config = self._config("remote_core_process", enabled=True)
         factory = self._factory(config, autostart_includes=False)
         cache = MagicMock()
         cache.lookup = MagicMock(return_value=(False, "coord-1"))
         registry = MagicMock()
         registry.nudge = AsyncMock(return_value=MagicMock(status="applied", detail=None))
         result = await self._patch(
-            "kraken_feed_publisher",
+            config.name,
             factory,
             self._body("disable"),
             cache=cache,
@@ -4450,14 +5533,14 @@ class TestSetProcessDesiredState:
     @pytest.mark.asyncio
     async def test_remote_nudge_ack_detail_included(self) -> None:
         """An ack carrying a detail (e.g. a rejection reason) includes it in the message."""
-        config = self._config("kraken_feed_publisher", enabled=True)
+        config = self._config("remote_core_process", enabled=True)
         factory = self._factory(config, autostart_includes=False)
         cache = MagicMock()
         cache.lookup = MagicMock(return_value=(False, "coord-1"))
         registry = MagicMock()
         registry.nudge = AsyncMock(return_value=MagicMock(status="rejected", detail="parked"))
         result = await self._patch(
-            "kraken_feed_publisher",
+            config.name,
             factory,
             self._body("disable"),
             cache=cache,
@@ -4469,14 +5552,14 @@ class TestSetProcessDesiredState:
     @pytest.mark.asyncio
     async def test_remote_nudge_timeout_falls_back_to_reconcile_pending(self) -> None:
         """No ack in time falls back to the reconcile-pending message."""
-        config = self._config("kraken_feed_publisher", enabled=True)
+        config = self._config("remote_core_process", enabled=True)
         factory = self._factory(config, autostart_includes=False)
         cache = MagicMock()
         cache.lookup = MagicMock(return_value=(False, "coord-1"))
         registry = MagicMock()
         registry.nudge = AsyncMock(return_value=None)
         result = await self._patch(
-            "kraken_feed_publisher",
+            config.name,
             factory,
             self._body("disable"),
             cache=cache,
@@ -4493,6 +5576,91 @@ class TestSetProcessDesiredState:
         assert result.payload.managed_remotely is False
         assert result.payload.message == "Desired state persisted"
         assert factory.update_process_config.await_args.kwargs["enabled"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "restart_nonce", "repair_action"),
+        [
+            ("enable", None, "enabling"),
+            ("restart", "nonce-restart-01", "restarting"),
+        ],
+    )
+    async def test_stop_only_config_rejects_starting_desired_states(
+        self,
+        action: str,
+        restart_nonce: str | None,
+        repair_action: str,
+    ) -> None:
+        """A damaged disabled tombstone cannot be enabled or restarted."""
+        config = self._config(
+            "damaged",
+            enabled=False,
+            role=ProcessRoleEnum.STRATEGY,
+        )
+        config.stop_only = True
+        factory = self._factory(config, autostart_includes=True)
+
+        with (
+            patch(
+                "snapper.server.process_routes._enforce_strategy_scope",
+                new_callable=AsyncMock,
+            ) as scope_mock,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await self._patch(
+                config.name,
+                factory,
+                self._body(action, restart_nonce=restart_nonce),
+            )
+
+        assert exc_info.value.status_code == 409
+        assert f"repair it before {repair_action}" in exc_info.value.detail
+        factory.update_process_config.assert_not_awaited()
+        scope_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stop_only_config_accepts_idempotent_disable(self) -> None:
+        """A conflicting strategy tombstone remains controllable with stop scope."""
+        config = self._config(
+            "damaged",
+            enabled=False,
+            role=ProcessRoleEnum.STRATEGY,
+            parameters=_strategy_params(),
+        )
+        config.stop_only = True
+        factory = self._factory(config, autostart_includes=True)
+
+        with patch(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            return_value={config.name: self._entry(ProcessRoleEnum.CORE)},
+        ):
+            await self._patch(
+                config.name,
+                factory,
+                self._body("disable"),
+                principal=_scoped_operator(Permission.STOP_STRATEGIES),
+            )
+
+        assert factory.update_process_config.await_args.kwargs["enabled"] is False
+        assert factory.update_process_config.await_args.kwargs["is_strategy"] is True
+
+    @pytest.mark.asyncio
+    async def test_core_stop_only_config_uses_shared_disable_permissions(self) -> None:
+        """A damaged CORE tombstone stays on the generic stop boundary."""
+        config = self._config("damaged_core", enabled=False)
+        config.stop_only = True
+        factory = self._factory(config, autostart_includes=True)
+
+        await self._patch(
+            config.name,
+            factory,
+            self._body("disable"),
+            principal=_scoped_operator(Permission.MANAGE_PROCESSES),
+        )
+
+        kwargs = factory.update_process_config.await_args.kwargs
+        assert kwargs["enabled"] is False
+        assert kwargs["is_strategy"] is False
 
     @pytest.mark.asyncio
     async def test_enable_strategy_runs_scope_check(self) -> None:
@@ -4612,6 +5780,115 @@ class TestSetProcessDesiredState:
             )
         assert exc_info.value.status_code == 403
         assert exc_info.value.detail == "Permission 'manage:processes' required"
+        factory.update_process_config.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "permissions", "restart_nonce"),
+        [
+            ("enable", (Permission.START_STRATEGIES,), None),
+            ("disable", (Permission.STOP_STRATEGIES,), None),
+            (
+                "restart",
+                (Permission.START_STRATEGIES, Permission.STOP_STRATEGIES),
+                "nonce-restart-01",
+            ),
+        ],
+    )
+    async def test_registry_strategy_core_row_uses_strategy_desired_state_gates(
+        self,
+        action: str,
+        permissions: tuple[Permission, ...],
+        restart_nonce: str | None,
+    ) -> None:
+        """Every desired-state action uses the trusted effective strategy role."""
+        config = self._config(
+            "effective_strategy",
+            enabled=action != "enable",
+            role=ProcessRoleEnum.CORE,
+            parameters=_strategy_params(),
+        )
+        factory = self._factory(config, autostart_includes=True)
+        body = self._body(action, restart_nonce=restart_nonce)
+        registry = {config.name: self._entry(ProcessRoleEnum.STRATEGY)}
+
+        with (
+            patch(
+                "snapper.application.process_manager.strategy_scope.get_registered_processes",
+                return_value=registry,
+            ),
+            patch(
+                "snapper.server.process_routes._enforce_strategy_scope",
+                new_callable=AsyncMock,
+            ) as mock_scope,
+        ):
+            await self._patch(
+                config.name,
+                factory,
+                body,
+                principal=_scoped_operator(*permissions),
+            )
+
+            kwargs = factory.update_process_config.await_args.kwargs
+            assert kwargs["is_strategy"] is True
+            ownership_config = factory.autostart_includes.call_args.args[0]
+            assert ownership_config.role is ProcessRoleEnum.STRATEGY
+            if action == "enable":
+                mock_scope.assert_awaited_once()
+                scope_args = mock_scope.await_args
+                assert scope_args is not None
+                assert scope_args.args[1] is ProcessRoleEnum.STRATEGY
+            else:
+                mock_scope.assert_not_awaited()
+
+            factory.update_process_config.reset_mock()
+            mock_scope.reset_mock()
+            with pytest.raises(HTTPException) as exc_info:
+                await self._patch(
+                    config.name,
+                    factory,
+                    body,
+                    principal=_scoped_operator(Permission.MANAGE_PROCESSES),
+                )
+
+        assert exc_info.value.status_code == 403
+        factory.update_process_config.assert_not_awaited()
+        mock_scope.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_conflicting_registry_desired_state_fails_before_write(self) -> None:
+        """Mode-dependent registry roles reject desired-state mutation."""
+        config = self._config(
+            "collision",
+            enabled=True,
+            role=ProcessRoleEnum.CORE,
+            template="core-template",
+        )
+        factory = self._factory(config, autostart_includes=True)
+        registry = {
+            "collision": self._entry(
+                ProcessRoleEnum.STRATEGY,
+                "strategy.Runtime",
+            ),
+            "core-template": self._entry(ProcessRoleEnum.CORE),
+        }
+
+        with (
+            patch(
+                "snapper.application.process_manager.strategy_scope.get_registered_processes",
+                return_value=registry,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await self._patch(
+                config.name,
+                factory,
+                self._body("disable"),
+                principal=_scoped_operator(Permission.STOP_STRATEGIES),
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "conflicting persisted process registry roles"
         factory.update_process_config.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -4988,12 +6265,55 @@ class TestUpdateProcessScopeConfig:
     @pytest.mark.asyncio
     async def test_non_strategy_is_400(self) -> None:
         """A non-strategy config is not scope-editable -> 400."""
-        config = self._config("kraken_feed_publisher", role=ProcessRoleEnum.CORE)
+        config = self._config("core_process", role=ProcessRoleEnum.CORE)
         factory = self._factory(config)
         error_arg_3 = self._body(wallet="wal-1")
         with pytest.raises(HTTPException) as exc:
-            await self._invoke("kraken_feed_publisher", factory, error_arg_3)
+            await self._invoke(config.name, factory, error_arg_3)
         assert exc.value.status_code == 400
+        assert "not a strategy" in exc.value.detail
+
+    @pytest.mark.asyncio
+    async def test_registry_role_drift_rejects_scope_update_before_write(self) -> None:
+        """A disappearing registry strategy role aborts the scope update.
+
+        Given: A CORE row classified as a strategy only by its registry entry,
+        When: That entry disappears before the post-merge classification,
+        Then: The request fails closed before scope enforcement or persistence.
+        """
+        config = self._config("registry_strategy", role=ProcessRoleEnum.CORE)
+        entry = ProcessRegistryEntry(
+            class_ref=MagicMock(),
+            class_path=config.class_path,
+            method=config.method,
+            description="strategy role",
+            priority=1,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("strategy",),
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=True,
+            mode="thread",
+        )
+        factory = self._factory(config)
+        registry_path = (
+            "snapper.application.process_manager.strategy_scope.get_registered_processes"
+        )
+        with (
+            patch(registry_path, side_effect=[{config.name: entry}, {}]) as registry_lookup,
+            patch(self._ENFORCE, new_callable=AsyncMock) as scope_enforcement,
+            pytest.raises(HTTPException) as exc,
+        ):
+            await self._invoke(config.name, factory, self._body())
+
+        assert exc.value.status_code == 400
+        assert exc.value.detail == (
+            f"Process '{config.name}' is not a strategy; only strategy scope is editable"
+        )
+        assert registry_lookup.call_count == 2
+        scope_enforcement.assert_not_awaited()
+        factory.update_process_config_parameters.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_writer_keyerror_maps_to_404(self) -> None:

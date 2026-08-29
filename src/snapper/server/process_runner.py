@@ -60,6 +60,9 @@ from loguru import logger
 
 from snapper.application.ai_review.service import _BUS_AI_REVIEW_DECISION_TOPIC
 from snapper.application.ai_review.service import get_ai_review_service
+from snapper.application.process_manager.executor_naming import is_executor_instance
+from snapper.application.process_manager.executor_naming import is_executor_runtime_class
+from snapper.application.process_manager.executor_naming import is_executor_template
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.config.settings import get_settings
@@ -99,13 +102,12 @@ async def _await_result[Result](awaitable: Awaitable[Result]) -> Result:
 
 
 def _resolve_process_class(class_path: str, name: str, template_name: str | None) -> type:
-    """Resolve the process class: registry template first, then dynamic import.
+    """Resolve the process class: registry name/template, then dynamic import.
 
-    Configs created FROM a registered template persist a function-local
-    wrapper class_path that can never be imported dynamically; the runner
-    resolves such classes by running process discovery and reading the
-    template's registry entry. A plain importable class_path keeps the
-    legacy dynamic import (no discovery cost).
+    Registry-native and template-cloned configs can persist a function-local
+    wrapper class_path that can never be imported dynamically. The subprocess
+    runner therefore uses the same primary-name, fallback-template, dynamic
+    resolution order as the in-process launcher.
 
     Args:
         class_path: Fully qualified class path from the runner config.
@@ -118,13 +120,25 @@ def _resolve_process_class(class_path: str, name: str, template_name: str | None
     Raises:
         ImportError: When neither the registry nor the dynamic import
             can produce the class.
+        TypeError: When the registered or dynamically imported object is not
+            a class.
     """
-    if template_name:
-        discover_processes()
-        entry = get_registered_processes().get(template_name)
-        if entry is not None and isinstance(entry.class_ref, type):
-            logger.info(f"Process '{name}' resolved class via registry template '{template_name}'")
-            return entry.class_ref
+    discover_processes()
+    registry = get_registered_processes()
+    for registry_name in (name, template_name):
+        if not registry_name:
+            continue
+        entry = registry.get(registry_name)
+        if entry is None:
+            continue
+        if not isinstance(entry.class_ref, type):
+            raise TypeError(f"{class_path} is not a class")
+        logger.info(
+            "Process '{}' resolved class via registry identity '{}'",
+            name,
+            registry_name,
+        )
+        return entry.class_ref
     module_path, class_name = class_path.rsplit(".", 1)
     module = importlib.import_module(module_path)
     resolved = getattr(module, class_name)
@@ -337,7 +351,15 @@ def main() -> int:
     set_log_context(f"proc:{name}")
     logger.info(f"Process '{name}' starting (PID: {os.getpid()})")
     try:
+        if is_executor_template(name):
+            raise ValueError("config-only executor template cannot run")
         process_class = _resolve_process_class(class_path, name, template_name)
+        executor_runtime = is_executor_runtime_class(
+            process_class,
+            get_registered_processes(),
+        )
+        if executor_runtime != is_executor_instance(name):
+            raise ValueError("invalid executor runtime identity")
         instance = process_class(**class_parameters)
         target_method = getattr(instance, method)
         logger.info(f"Process '{name}' calling {class_path}.{method}()")

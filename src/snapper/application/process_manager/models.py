@@ -12,6 +12,7 @@ This module defines the core data structures for process management:
 """
 
 import asyncio
+import hashlib
 import subprocess
 from abc import ABC
 from abc import abstractmethod
@@ -200,6 +201,10 @@ class ProcessConfigModel:
             nonce it last applied, so an operator restart survives retries
             and coordinator restarts idempotently. None for a config that
             has never been restarted through the control plane.
+        stop_only: Internal marker for a damaged, explicitly disabled row.
+            Such a row remains in the launcher catalogue only so reconcile
+            can stop an already-running process; no start boundary may execute
+            it. This marker is derived at read time and is never persisted.
     """
 
     name: str
@@ -216,6 +221,46 @@ class ProcessConfigModel:
     parameters_schema: JsonObject | None = None
     template: str | None = None
     restart_nonce: str | None = None
+    stop_only: bool = False
+
+
+@dataclass(frozen=True)
+class ProcessStartAttestation:
+    """Classification-bearing identity observed before a two-stage start.
+
+    The REST layer reads and authorizes one persisted snapshot, while the
+    launcher reloads the row immediately before spawn. Exact equality prevents
+    a concurrent role, class, method, or template change from crossing that
+    boundary.
+
+    Attributes:
+        exists: Whether the authorized snapshot contained a configured target.
+        configuration_digest: SHA-256 of the exact persisted JSON value, or
+            None when no SQL snapshot was available.
+        treat_as_strategy: Effective capability category selected by classification.
+        class_path: Persisted runtime class identity from the authorized snapshot.
+        method: Persisted callable selected on the runtime class.
+        template: Persisted fallback registry identity from that snapshot.
+    """
+
+    exists: bool
+    configuration_digest: str | None
+    treat_as_strategy: bool
+    class_path: object
+    method: object
+    template: object
+
+
+def process_configuration_digest(serialized_config: str) -> str:
+    """Return a stable digest for one exact persisted process configuration.
+
+    Args:
+        serialized_config: Exact serialized configuration value.
+
+    Returns:
+        SHA-256 digest of the serialized value.
+    """
+    return hashlib.sha256(serialized_config.encode()).hexdigest()
 
 
 @dataclass

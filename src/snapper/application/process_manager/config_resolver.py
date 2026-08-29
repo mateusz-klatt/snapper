@@ -14,6 +14,7 @@ from typing import cast
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.process_manager.executor_naming import is_executor_template
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.registry import get_registered_processes
@@ -29,6 +30,8 @@ from snapper.data.repository import where_active_now
 
 VALID_PROCESS_MODES: frozenset[str] = frozenset(m.value for m in ProcessModeEnum)
 """Valid process mode values matching the ProcessMode Literal."""
+
+_INVALID_DISABLED_CLASS_PATH = "snapper.invalid.DisabledProcess"
 
 
 def resolve_lifecycle(
@@ -176,7 +179,67 @@ def resolve_parameters_schema(
     schema = config_dict.get("parameters_schema")
     if schema is None and entry is not None:
         schema = entry.parameters_schema
-    return schema
+    if schema is None or isinstance(schema, dict):
+        return schema
+    logger.warning("Invalid parameters_schema for process config; falling back to registry/default")
+    if entry is not None and isinstance(entry.parameters_schema, dict):
+        return entry.parameters_schema
+    return None
+
+
+def _build_registered_executor_template_config(
+    process_name: str,
+    config_dict: dict[str, Any],
+    entry: ProcessRegistryEntry,
+) -> ProcessConfigModel:
+    """Project one executor template from trusted registry metadata."""
+    template_mode = entry.mode
+    raw_mode = config_dict.get("mode")
+    if raw_mode is not None:
+        try:
+            template_mode = resolve_mode(raw_mode, process_name)
+        except ValueError as exc:
+            logger.warning(
+                "Invalid mode for executor template '{}': {}; falling back to "
+                "registry mode '{}'",
+                process_name,
+                exc,
+                entry.mode,
+            )
+    note = config_dict.get("note")
+    if note is not None and not isinstance(note, str):
+        logger.warning(
+            "Invalid note for process '{}'; omitting it from the runtime catalogue",
+            process_name,
+        )
+        note = None
+    return ProcessConfigModel(
+        name=process_name,
+        enabled=False,
+        mode=template_mode,
+        class_path=entry.class_path,
+        method=entry.method,
+        parameters=config_dict.get("parameters", {}),
+        note=note,
+        lifecycle=entry.lifecycle,
+        role=entry.role,
+        restart_policy=entry.restart_policy,
+        tags=entry.tags,
+        parameters_schema=resolve_parameters_schema(config_dict, entry),
+        template=None,
+        restart_nonce=config_dict.get("restart_nonce"),
+    )
+
+
+def _require_non_blank_process_string(
+    process_name: str,
+    field: str,
+    value: object,
+) -> str:
+    """Return one required process string or raise a controlled type error."""
+    if not isinstance(value, str) or not value.strip():
+        raise TypeError(f"Process '{process_name}' {field} must be a non-blank string")
+    return value
 
 
 def build_process_config_from_dict(
@@ -194,6 +257,36 @@ def build_process_config_from_dict(
     Returns:
         Fully resolved ProcessConfigModel.
     """
+    if entry is not None and is_executor_template(process_name):
+        return _build_registered_executor_template_config(
+            process_name,
+            config_dict,
+            entry,
+        )
+
+    class_path = _require_non_blank_process_string(
+        process_name,
+        "class",
+        config_dict["class"],
+    )
+    method = _require_non_blank_process_string(
+        process_name,
+        "method",
+        config_dict.get("method", "start"),
+    )
+    enabled = config_dict.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise TypeError(f"Process '{process_name}' enabled must be a boolean")
+    parameters = config_dict.get("parameters", {})
+    if not isinstance(parameters, dict):
+        raise TypeError(f"Process '{process_name}' parameters must be an object")
+    note = config_dict.get("note")
+    if note is not None and not isinstance(note, str):
+        logger.warning(
+            "Invalid note for process '{}'; omitting it from the runtime catalogue",
+            process_name,
+        )
+        note = None
     lifecycle_raw = config_dict.get("lifecycle")
     if lifecycle_raw is None:
         lifecycle_raw = entry.lifecycle if entry else ProcessLifecycleEnum.LONG_RUNNING
@@ -208,12 +301,12 @@ def build_process_config_from_dict(
         restart_policy_raw = entry.restart_policy if entry else ProcessRestartPolicyEnum.ON_FAILURE
     return ProcessConfigModel(
         name=process_name,
-        enabled=config_dict.get("enabled", False),
+        enabled=enabled,
         mode=resolve_mode(config_dict.get("mode", ProcessModeEnum.THREAD), process_name),
-        class_path=config_dict["class"],
-        method=config_dict.get("method", "start"),
-        parameters=config_dict.get("parameters", {}),
-        note=config_dict.get("note"),
+        class_path=class_path,
+        method=method,
+        parameters=parameters,
+        note=note,
         lifecycle=resolve_lifecycle(lifecycle_raw, process_name),
         role=resolve_role(role_raw, process_name),
         restart_policy=resolve_restart_policy(restart_policy_raw, process_name),
@@ -222,6 +315,127 @@ def build_process_config_from_dict(
         template=config_dict.get("template"),
         restart_nonce=config_dict.get("restart_nonce"),
     )
+
+
+def _build_invalid_disabled_tombstone(
+    process_name: str,
+    config_dict: dict[str, Any],
+    entry: ProcessRegistryEntry | None,
+) -> ProcessConfigModel:
+    """Keep an explicit disable actionable without weakening read scope.
+
+    Each independently usable classification field is preserved. Otherwise a
+    malformed disabled strategy could collapse to a synthetic CORE row and
+    escape desk-scoped reads while reconcile was retaining it for stop
+    convergence. Executable fields still receive safe fallbacks and the
+    internal ``stop_only`` bit makes every launch boundary reject the model.
+    """
+    raw_mode = config_dict.get("mode")
+    try:
+        mode = resolve_mode(
+            raw_mode if raw_mode is not None else entry.mode if entry is not None else None,
+            process_name,
+        )
+    except ValueError:
+        mode = entry.mode if entry is not None else ProcessModeEnum.THREAD
+    raw_class_path = config_dict.get("class")
+    class_path = (
+        raw_class_path
+        if isinstance(raw_class_path, str) and raw_class_path.strip()
+        else entry.class_path if entry is not None else _INVALID_DISABLED_CLASS_PATH
+    )
+    raw_method = config_dict.get("method")
+    method = (
+        raw_method
+        if isinstance(raw_method, str) and raw_method.strip()
+        else entry.method if entry is not None else "start"
+    )
+    raw_parameters = config_dict.get("parameters")
+    parameters = raw_parameters if isinstance(raw_parameters, dict) else {}
+    raw_note = config_dict.get("note")
+    note = raw_note if isinstance(raw_note, str) else None
+    lifecycle_raw = config_dict.get("lifecycle")
+    if lifecycle_raw is None:
+        lifecycle_raw = entry.lifecycle if entry is not None else None
+    role_raw = config_dict.get("role")
+    if role_raw is None:
+        role_raw = entry.role if entry is not None else None
+    restart_policy_raw = config_dict.get("restart_policy")
+    if restart_policy_raw is None:
+        restart_policy_raw = entry.restart_policy if entry is not None else None
+    tags_raw = config_dict.get("tags")
+    if tags_raw is None:
+        tags_raw = entry.tags if entry is not None else ()
+    raw_template = config_dict.get("template")
+    return ProcessConfigModel(
+        name=process_name,
+        enabled=False,
+        mode=mode,
+        class_path=class_path,
+        method=method,
+        parameters=parameters,
+        note=note,
+        lifecycle=resolve_lifecycle(lifecycle_raw, process_name),
+        role=resolve_role(role_raw, process_name),
+        restart_policy=resolve_restart_policy(restart_policy_raw, process_name),
+        tags=resolve_tags(tags_raw),
+        parameters_schema=resolve_parameters_schema(config_dict, entry),
+        template=(raw_template if isinstance(raw_template, str) and raw_template.strip() else None),
+        restart_nonce=(
+            config_dict.get("restart_nonce")
+            if isinstance(config_dict.get("restart_nonce"), str)
+            else None
+        ),
+        stop_only=True,
+    )
+
+
+def resolve_process_config_setting(
+    process_name: str,
+    serialized_value: str,
+    entry: ProcessRegistryEntry | None,
+) -> ProcessConfigModel | None:
+    """Resolve one serialized process Setting with fail-soft tombstone rules.
+
+    Args:
+        process_name: Setting key suffix after ``process_``.
+        serialized_value: Exact persisted JSON value.
+        entry: Matching registry metadata, when registered.
+
+    Returns:
+        A runnable config, a disabled stop-only tombstone, a normalized
+        executor template, or None when an enabled row is malformed.
+    """
+    config_dict: dict[str, Any] | None = None
+    try:
+        decoded = json.loads(serialized_value)
+        if not isinstance(decoded, dict):
+            raise TypeError("top-level process configuration must be an object")
+        config_dict = decoded
+        return build_process_config_from_dict(process_name, config_dict, entry)
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        logger.error("Failed to parse process config 'process_{}': {}", process_name, exc)
+        if entry is not None and is_executor_template(process_name):
+            logger.warning(
+                "Retaining executor template '{}' from registry defaults",
+                process_name,
+            )
+            return build_process_config_from_dict(
+                process_name,
+                {},
+                entry,
+            )
+        if config_dict is not None and config_dict.get("enabled") is False:
+            logger.warning(
+                "Retaining invalid disabled process '{}' as a stop-only tombstone",
+                process_name,
+            )
+            return _build_invalid_disabled_tombstone(
+                process_name,
+                config_dict,
+                entry,
+            )
+        return None
 
 
 def import_process_class(
@@ -283,17 +497,21 @@ async def get_process_configs(settings: AppSettings) -> list[ProcessConfigModel]
     registry = get_registered_processes()
     async with repository.session() as session:
         result = await session.execute(
-            select(Setting).where(Setting.key.like("process_%"), *where_active_now(Setting))
+            select(Setting).where(
+                Setting.key.startswith("process_", autoescape=True),
+                *where_active_now(Setting),
+            )
         )
         settings_rows = result.scalars().all()
         configs: list[ProcessConfigModel] = []
         for setting in settings_rows:
-            try:
-                config_dict = json.loads(setting.value)
-                process_name = setting.key.replace("process_", "")
-                entry = registry.get(process_name)
-                config = build_process_config_from_dict(process_name, config_dict, entry)
+            process_name = setting.key.removeprefix("process_")
+            entry = registry.get(process_name)
+            config = resolve_process_config_setting(
+                process_name,
+                setting.value,
+                entry,
+            )
+            if config is not None:
                 configs.append(config)
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.error(f"Failed to parse process config '{setting.key}': {e}")
     return configs

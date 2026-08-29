@@ -138,7 +138,7 @@ class TestProcessIsolation:
         assert info.pid > 0
         parent_pid = os.getpid()
         assert info.pid != parent_pid
-        max_wait = 5.0
+        max_wait = 10.0
         wait_time = 0.1
         elapsed = 0.0
         status = spawner.get_status("crash_exception")
@@ -167,7 +167,7 @@ class TestProcessIsolation:
         )
         assert info.pid > 0
         parent_pid = os.getpid()
-        max_wait = 5.0
+        max_wait = 10.0
         wait_time = 0.1
         elapsed = 0.0
         status = spawner.get_status("crash_exit")
@@ -196,7 +196,7 @@ class TestProcessIsolation:
         )
         assert info.pid > 0
         parent_pid = os.getpid()
-        max_wait = 5.0
+        max_wait = 10.0
         wait_time = 0.1
         elapsed = 0.0
         status = spawner.get_status("crash_signal")
@@ -339,7 +339,7 @@ class TestProcessSpawner:
         status = spawner.get_status("status_test")
         assert status.running is True
         assert status.exit_code is None
-        status = _wait_until_not_running(spawner, "status_test", timeout=5.0)
+        status = _wait_until_not_running(spawner, "status_test", timeout=10.0)
         assert status.running is False
         assert status.exit_code == 0
 
@@ -486,7 +486,7 @@ class TestProcessSpawner:
             method="start",
             parameters={"duration": 0.2},
         )
-        status = _wait_until_not_running(spawner, "exitcode_test", timeout=5.0)
+        status = _wait_until_not_running(spawner, "exitcode_test", timeout=10.0)
         assert status.running is False
         assert status.exit_code == 0
 

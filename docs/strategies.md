@@ -26,14 +26,14 @@ flowchart TB
 
 ## Authorization
 
-Authorization uses effective token permissions from Snapper's 34-permission
+Authorization uses effective token permissions from Snapper's 35-permission
 catalogue, not a role hierarchy. The frontend opens the Strategies resource
 with `read:strategies`, derives each control from its exact mutation
 permission, and rechecks that permission when the action runs.
 
 | Surface | Required permission | Current named permission sets |
 | --- | --- | --- |
-| `GET /api/strategies` | `read:strategies` | `ai_reviewer`, `ai_delegate`, `viewer`, `operator`, `admin` |
+| `GET /api/strategies` | `read:strategies`, then desk-projected unless effective `impersonate:operator` | `ai_reviewer`, `ai_delegate`, `viewer`, `operator`, `admin` |
 | Read the process catalogue, configured rows, schemas, and runs | `read:processes` | `viewer`, `operator`, `admin` |
 | Register a disabled strategy or edit its scope | `configure:strategies` | `operator`, `admin` |
 | Register an enabled strategy | `configure:strategies` and `start:strategies` | `operator`, `admin` |
@@ -42,12 +42,47 @@ permission, and rechecks that permission when the action runs.
 | Restart desired state | `start:strategies` and `stop:strategies` | `operator`, `admin` |
 | Create a backtest from a strategy card | `manage:backtests` | `operator`, `admin` |
 
-The current `viewer` set contains both read permissions, so it sees the full
-operator read surface while every strategy mutation remains unavailable.
+The current `viewer` set contains both read permissions, while every strategy
+mutation remains unavailable. Read permission admits the route but does not
+make the payload global.
+
+### Strategy list visibility
+
+Both strategy read routes classify from one immutable request-local catalogue
+derived from the process registry discovered at boot. Any `strategy` signal
+from the persisted role, exact name, template fallback, registered class-path
+roles, or the canonical unregistered strategy parameter shape projects the row
+as an effective strategy. A conflicting identity remains strategy-scoped and
+owner-filtered only when an independent strategy signal exists; a CORE-only
+identity conflict remains shared CORE on reads. Strict lifecycle paths reject
+either identity conflict. Rows with malformed parameter containers or keys that
+cannot be projected safely are omitted for scoped callers.
+Runtime registry/plugin hot reload is unsupported: restart every coordinator
+and matching subprocess image after a registry change.
+
+For a caller without effective `impersonate:operator`, a concrete persisted
+`operator_public_id` must exactly match one of the caller's desk IDs. A
+`label:<name>` owner is resolved once against the full active operator
+catalogue, must be globally unique, and must resolve into the caller's desk
+set. Foreign, missing, non-string, blank, unresolved, ambiguous, and otherwise
+malformed owners are silently omitted with a reduced `payload` and `count`.
+Effective `impersonate:operator` retains an unfiltered audit and repair view.
+`GET /api/processes/configured` applies the same projection to configured
+strategy and strategy-shaped rows while leaving shared non-strategy and
+synthetic executor rows global.
+
 Strategy targets use these target-specific permissions; `manage:processes`
 continues to authorize only non-strategy process targets. Scope configuration
-and launch also validate operator membership, wallet grants, and live-output
-coverage.
+through REST creation, retarget, start, and enable validates the proposed or
+effective top-level operator membership, wallet resolution, active grants, and
+live-output coverage. These REST paths retain the legacy fully-unscoped paper
+exception. Boot and reconcile do not keep a paper strategy fully unscoped:
+when both IDs are absent they require exactly one globally resolvable active
+paper wallet and inject its ID; an explicit wallet without an operator still
+fails closed. Creation persists resolved operator/wallet IDs. Existing-target ownership is not yet proved for
+stop, disable, restart, or retarget operations, and REST order
+creation does not yet prove operator membership plus wallet/operator
+consistency.
 
 ## Creating Strategies
 
@@ -167,7 +202,7 @@ class RSIReversion(BaseStrategy):
 | `outputs` | list[str] | List of instruments for signals |
 | `exchange` | string | Target exchange (`paper`, `kraken`, `kraken_futures`, `walutomat`) |
 | `params` | dict | Strategy-specific parameters |
-| `wallet_public_id` | string | Wallet that will execute orders for this strategy. Still defaults to empty and is NOT validated by `StrategyConfig` itself (the dataclass keeps an empty default pending the NOT NULL tightening migration). Process routes validate active operator/wallet grant coverage when both this field and `operator_public_id` are populated; a wallet without an operator is rejected. The non-empty requirement applies at runtime via the caps guard for any strategy that uses `create_ai_review_and_await()` — see "AI delegate consultation" below. |
+| `wallet_public_id` | string | Wallet that will execute orders for this strategy. Still defaults to empty and is NOT validated by `StrategyConfig` itself (the dataclass keeps an empty default pending the NOT NULL tightening migration). REST process routes reject a wallet without an operator; when an operator is present, an empty wallet is resolved to its single accessible wallet before active-grant and live-output checks. The non-empty requirement applies at runtime via the caps guard for any strategy that uses `create_ai_review_and_await()` — see "AI delegate consultation" below. |
 | `operator_public_id` | string | Trading-identity operator that owns this strategy instance. Empty default; validated against the launching principal's `operator_public_ids` when populated, and used with `wallet_public_id` for active grant and live-output coverage checks. |
 
 ### Scoped-strategy reference identities
@@ -1101,8 +1136,9 @@ public delayed feed. Ticks carry ``TickData.is_delayed`` accordingly.
   ``TickData.is_delayed=True`` before treating the price as current.
   Candle-driven cross-asset strategies inherit the source-feed latency
   implicitly; document the lag in the live runbook.
-- Output-coverage enforcement at startup: whenever ``operator_public_id``
-  is populated on the process config, the launch path resolves the wallet
+- Output-coverage enforcement on REST create, retarget, enable, and start — and
+  on boot/reconcile startup — applies whenever ``operator_public_id`` is
+  populated on the process config. The path resolves the wallet
   (an explicit ``wallet_public_id`` passes through; an empty one is
   auto-resolved to the operator's single accessible wallet, failing the
   launch if zero or several match) and then
@@ -1110,9 +1146,15 @@ public delayed feed. Ticks carry ``TickData.is_delayed`` accordingly.
   ``StrategyConfig.outputs`` falls within the operator's active scope
   grants — a config with only `operator_public_id` populated does not skip the
   check. Coverage applies to live outputs only (paper-exchange configs return
-  early), and the fully-unscoped paper path (neither field set) is still
-  permitted for backwards compatibility on the REST start route; live
-  launches without an operator are rejected.
+  early). The fully-unscoped paper path (neither field set) remains permitted
+  for backwards compatibility on REST create, retarget, enable, and start.
+  Boot/reconcile instead require exactly one globally resolvable active paper
+  wallet and inject it when both IDs are absent; an explicit wallet without an
+  operator remains invalid. REST caller paths prove persisted operator
+  membership. Trusted boot/reconcile have no caller desk set, but a populated
+  operator still triggers active-grant and live-output checks. The injected
+  global paper-wallet case has no operator, so those operator-specific checks
+  do not run.
 
 ### Reference implementation
 

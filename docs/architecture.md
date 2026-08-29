@@ -1267,18 +1267,27 @@ publisher onto its own process/core removes the contention.
 `PROCESS_AUTOSTART_PROFILE` selects which registered processes a node
 autostarts (see `snapper.core.types.ProcessAutostartProfileEnum`):
 
-- `all` (default) — every enabled process (single-container / dev).
-- `api` — everything EXCEPT market-data publishers (the backend
-  container: broker, executors, strategies, API).
-- `feed` — ONLY market-data publishers (the feed container). Set by the
+- `all` (default) — every enabled non-strategy process plus effective
+  strategies while `STRATEGIES_EMBEDDED` is not false (single-container/dev).
+- `api` — non-strategy processes EXCEPT market-data publishers and delegate
+  runners, plus effective strategies while `STRATEGIES_EMBEDDED` is not false.
+- `feed` — ONLY non-strategy market-data publishers (the feed container). Set by the
   `feed-engine` CLI command, which launches each publisher as its own OS
   subprocess (`mode=PROCESS`, uvloop) via
   `ProcessLauncherService.start_feed_publishers`. A market-data publisher
   is any registered process tagged both `market-data` and `publisher`.
-- `strategy` — ONLY role-STRATEGY processes (the strategies container).
-  Set by the `strategies-engine` CLI command, which starts them
-  THREAD-mode off the backend loop; the backend excludes them via
+- `strategy` — ONLY effective STRATEGY processes (the strategies container).
+  Set by the `strategies-engine` CLI command, which starts each in its
+  persisted mode off the backend loop; the backend excludes them via
   `STRATEGIES_EMBEDDED=false`.
+- `delegate` — ONLY non-strategy delegate runner workloads (the delegate
+  coordinator); the API profile excludes them.
+
+Effective STRATEGY role takes precedence over incidental publisher, delegate,
+or broker tags. This prevents a mixed-tag row from being adopted by two
+coordinators or receiving the feed publisher's forced-`PROCESS` transform.
+For non-strategy delegate runners, `PROCESS` remains a runtime requirement
+rather than a launch-time mode transform.
 
 A market-data publisher is filtered out of the backend's `start_all_processes`
 under the `api` profile, and `get_core_health` honours the same filter so a
@@ -1313,7 +1322,7 @@ port liveness IS the health of a single-thread proxy.
 
 Strategies run in their own `snapper-strategies` container
 (`snapper strategies-engine`, `PROCESS_AUTOSTART_PROFILE=strategy`):
-role-STRATEGY processes start THREAD-mode through the SAME
+effective role-STRATEGY processes start in their persisted mode through the SAME
 `start_all_processes` path they used in the backend — boot wallet/grant
 scope enforcement, watchdog restart budgets, and parking included. The
 backend sets `STRATEGIES_EMBEDDED=false`, which excludes strategies from

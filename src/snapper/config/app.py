@@ -141,8 +141,11 @@ class AppSettings:
         Selects which registered processes this node autostarts so the
         market-data ingest tier can run in its own container off the
         FastAPI event loop. ``ALL`` starts everything, ``API`` skips
-        market-data publishers and delegate workloads, ``FEED`` starts
-        only publishers, and ``DELEGATE`` starts only delegate workloads.
+        non-strategy market-data publishers and delegate workloads, ``FEED``
+        starts only non-strategy publishers, ``STRATEGY`` starts only
+        effective strategies, and ``DELEGATE`` starts only non-strategy
+        delegate workloads. Effective STRATEGY role takes precedence over
+        incidental publisher, delegate, or broker tags.
 
         Returns:
             The configured :class:`ProcessAutostartProfileEnum` member.
@@ -347,7 +350,7 @@ class AppSettings:
 
     @property
     def strategies_embedded(self) -> bool:
-        """Return whether this node's launcher owns role-STRATEGY processes.
+        """Return whether this node's launcher owns effective STRATEGY processes.
 
         True (default) keeps strategies embedded (single container /
         dev). False means a dedicated ``snapper strategies-engine``

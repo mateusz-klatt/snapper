@@ -28,9 +28,9 @@ label; it is not an authorization hierarchy.
 | `ai_researcher` | 3 | Research-only access: read market data and market views, then submit market views. It has no signal, order, position, process, or health access. |
 | `ai_reviewer` | 11 | Read market data, market views, orders, positions, strategies, signals, system status, and backtests; create backtest comparisons; control runtime diagnostics; and see the MCP AI-review decision tool in its catalog. It has no order-execution or position-management permission, so current invocation of that tool remains unavailable. |
 | `ai_delegate` | 14 | Scoped MCP and AI-review automation: the reviewer set plus scoped order creation, cancellation, and position management. It cannot manage users, settings, processes, AI integration, credentials, scope grants, or paired execution, and cannot subscribe to `alerts.` WebSocket topics. |
-| `viewer` | 14 | Full read-only operator visibility: account state; operator-scoped wallets and portfolio; market data and views; orders and positions; signals and AI-review decisions; P&L timeline and attribution; backtests; strategies; process state; health; AI integration; and notifications. It cannot trade, manage positions, create backtest comparisons, control runtime diagnostics, configure or control strategies and processes, manage AI integration, or perform administrative mutations. Self-service notification-device management remains available. |
-| `operator` | 26 | The complete viewer read set plus trade execution, position management, strategy configuration and lifecycle control, non-strategy process management, AI-integration management, runtime diagnostics, backtest comparisons and run management, and paired-execution terminalization. |
-| `admin` | 34 | Every permission in the current `Permission` catalog, including user and system configuration, wallet credentials, scope grants, and operator impersonation. The mapping is defined as the complete catalog, so newly introduced permissions are included automatically. |
+| `viewer` | 14 | Broad read-only access to operator-facing resources, with payloads narrowed by desk and wallet scope where the endpoint defines that projection: account state; operator-scoped wallets and portfolio; market data and views; orders and positions; signals and AI-review decisions; P&L timeline and attribution; backtests; strategies; process state; health; AI integration; and notifications. It cannot trade, manage positions, create backtest comparisons, control runtime diagnostics, configure or control strategies and processes, manage AI integration, or perform administrative mutations. Self-service notification-device management remains available. |
+| `operator` | 27 | The complete viewer read set plus trade execution, position management, strategy configuration and lifecycle control, non-strategy process management, desk-membership management, AI-integration management, runtime diagnostics, backtest comparisons and run management, and paired-execution terminalization. |
+| `admin` | 35 | Every permission in the current `Permission` catalog, including user and system configuration, wallet credentials, scope grants, and operator impersonation. The mapping is defined as the complete catalog, so newly introduced permissions are included automatically. |
 
 The viewer's wallet and portfolio reads use its explicit operator memberships
 and active scope grants, exactly like an operator's reads. Runtime scope
@@ -2055,6 +2055,65 @@ narrow permissions `configure:strategies`, `start:strategies`, and
 and `admin` sets contain all three strategy permissions; `viewer` contains the
 read permissions and no process or strategy mutation permission.
 
+### Desk-scoped strategy read projection (partial)
+
+The current desk boundary narrows configured strategy rows on exactly two REST
+reads: `GET /api/processes/configured` and `GET /api/strategies`. Each request
+builds one immutable classification catalogue from the process registry
+discovered at boot. A row is strategy-scoped when either its persisted role or
+any trusted runtime identity signal — exact process name, template fallback,
+or a registered role sharing the class path — classifies it as a strategy. An
+unregistered row with the canonical strategy parameter shape is also a
+conservative read-side strategy signal.
+`/configured` returns that effective `strategy` role and uses it for ownership;
+`/strategies` includes the same effective strategy rows rather than trusting the
+persisted self-claim alone. A conflicting identity is conservatively retained
+as strategy-scoped only when an independent strategy signal exists, then it is
+owner-filtered on these reads while strict lifecycle paths reject it. A conflict
+limited to CORE identities remains shared CORE on reads and still fails strict
+lifecycle validation.
+
+For a principal without effective `impersonate:operator`, a concrete persisted
+`operator_public_id` must exactly match one of
+`principal.operator_public_ids`. A `label:<name>` reference is resolved against
+one full active-operator snapshot, must have exactly one global match, and that
+match must belong to the caller. Missing, non-string, blank, unresolved,
+globally ambiguous, and foreign strategy owners are silently omitted.
+Rows whose malformed parameter container or keys cannot be safely projected
+are omitted on the same basis: the route still returns 200 with a smaller
+`payload` and `count`.
+Callers with no desk memberships therefore see no strategy rows.
+
+Effective `impersonate:operator` provides an unfiltered audit and repair view,
+including configured strategy rows with malformed scope owners, parameter
+containers, or templates. On `/configured`, a non-object parameter container
+is represented as `{}` and a non-string or empty template as the process name;
+these response-only fallbacks do not mutate the stored configuration. The
+global capability changes only the read projection; it does not waive the
+endpoint's read permission or any mutation permission, CSRF check, or scope
+validation.
+
+This is not a complete process-plane desk boundary.
+`GET /api/processes/configured` continues to include shared non-strategy rows
+and synthetic per-wallet executor instances from every desk.
+`GET /api/processes/summary`, `GET /api/processes/runs`, and the
+`processes.events.summary.*`, `processes.events.configured.*`,
+`processes.events.runs.*`, and `strategies.events.list.*` WebSocket families
+remain permission-gated but not desk-filtered. `/available` and `/schema` are
+shared registry surfaces.
+
+> Current desk-authorization limitation: strategy start, enable, and creation
+> validate the effective scope. Creation classifies the effective target before
+> writing and validates its proposed top-level operator/wallet membership,
+> wallet resolution, active grant, and live-output coverage; resolved IDs are
+> persisted. The legacy fully-unscoped paper path remains allowed. Stop,
+> disable, and restart do not yet prove ownership of the existing target.
+> `PATCH /api/processes/{name}/config` validates the proposed new scope but does
+> not yet prove that the caller owns the configuration being retargeted. REST
+> order creation also accepts an operator attribution without yet proving desk
+> membership and wallet/operator consistency. Do not treat these two read
+> projections as authorization for a multi-desk rollout.
+
 ### GET /api/processes/available
 
 List registered process templates that can be instantiated. Requires
@@ -2096,6 +2155,13 @@ List registered process templates that can be instantiated. Requires
 
 List configured process instances with runtime state. Requires
 `read:processes` permission.
+
+The response example below is a caller-visible subset. Configured effective
+strategy rows follow the
+[partial desk projection](#desk-scoped-strategy-read-projection-partial);
+shared non-strategy rows and synthetic executor instances remain global. The
+reported `role` is the effective role, so an exact registry strategy persisted
+with a stale `core` self-claim is returned and owned as `strategy`.
 
 **Response (200):**
 
@@ -2178,7 +2244,13 @@ Lightweight process category counts for the overview dashboard. Requires
 Create a new process configuration from a registered template. A non-strategy
 template requires `manage:processes`. A strategy template requires
 `configure:strategies`; creating it enabled also requires `start:strategies`.
-Returns 201 on success.
+Before writing an effective strategy target, the route validates its proposed
+top-level operator/wallet scope: desk membership, wallet resolution, active
+grant, and live-output coverage. Resolved operator/wallet IDs are persisted;
+the legacy fully-unscoped paper path remains allowed. Returns 201 on success.
+Executor template and synthetic instance identities are reserved: neither may
+be used as the new name or as the source template for an ordinary configured
+process; such requests return 422.
 
 **Request:**
 
@@ -2297,6 +2369,25 @@ parameters. `operator_public_id` and `wallet_public_id` can never be
 overridden at start time. Executor templates cannot be started directly; start
 the generated `executor_<exchange>_w<wallet_short>` instance instead.
 
+For a SQL-backed configured process, start is a two-phase fail-closed operation.
+The REST preflight authorizes the exact active `process_<name>` Setting and
+passes a SHA-256 fingerprint of its exact serialized JSON value. Before decode,
+runtime overrides, lifecycle checks, or spawn, the launcher reloads the row and
+requires the same fingerprint. An absent-to-present or present-to-absent
+transition, or a different exact serialized value, is refused without mutating
+launcher state; a temporal replacement carrying the identical serialized value
+is intentionally indistinguishable. Retry so the request can be authorized
+against the current snapshot. Runtime `mode` for any target and permitted
+non-strategy `parameters` are applied only after this match and are not part of
+the persisted fingerprint. The hash is a concurrency token, not a signature,
+and assumes the documented boot-frozen process registry.
+
+A persisted `process_executor_<exchange>_w<wallet_short>` row conflicts with
+the credential-backed synthetic identity and blocks its start with 409 until
+the legacy/tampered Setting is repaired. Pre-existing ordinary rows sourced
+from any executor template or synthetic instance identity are rejected with
+422 rather than launched.
+
 **Response (200):**
 
 ```json
@@ -2326,6 +2417,9 @@ the generated `executor_<exchange>_w<wallet_short>` instance instead.
 
 Stop a running process. A strategy target requires `stop:strategies`; a
 non-strategy target requires `manage:processes`.
+
+The route classifies the target for permission selection but does not yet prove
+that the caller owns an existing strategy target's desk scope.
 
 **Request:**
 
@@ -2395,6 +2489,10 @@ client-minted idempotency token (pattern `^[A-Za-z0-9_-]+$`, length 8-64),
 does not double-bounce the process. Enabling a strategy re-runs the
 operator/wallet/grant scope check (fail-closed) before the write.
 
+Container ownership and desk authorization are separate. `disable` and
+`restart` do not yet prove that the caller owns the existing strategy target;
+only `enable` revalidates its current operator/wallet/grant scope.
+
 **Response (200):**
 
 ```json
@@ -2424,7 +2522,20 @@ operator/wallet/grant scope check (fail-closed) before the write.
 
 **Errors:** 404 (per-wallet executor instance or unknown process), 422 (bare
 executor template, or a `restart` without `restart_nonce`), 409 (`restart` of a
-disabled process), 403/400 (strategy operator/wallet/grant scope denied).
+disabled process, or `enable`/`restart` of a damaged disabled configuration
+retained as a stop-only tombstone), 403 (missing permission for the requested action; on
+`enable`, operator/wallet/grant scope denied), and 400 (invalid or ambiguous
+effective classification on any action; invalid or unresolvable top-level
+strategy scope additionally on `enable`).
+
+A stop-only tombstone remains addressable so reconcile and an idempotent
+`disable` can stop legacy local residue, but it can never cross a start
+boundary. Repair or replace the active `process_<name>` Setting with a valid
+registered configuration before enabling or restarting it. Permission
+selection remains fail-closed: for a conservative strategy signal, idempotent
+`disable` requires `stop:strategies`, `enable` requires `start:strategies`
+before the 409 response, and `restart` requires both permissions before 409. A
+shared CORE tombstone uses `manage:processes`.
 
 ### PATCH /api/processes/{name}/config
 
@@ -2433,9 +2544,9 @@ AI-reviewer reference-identity params) without hand-editing the config JSON.
 Requires `configure:strategies` and CSRF for cookie auth. The endpoint does not
 restart the process: the response carries `restart_required: true` (surfaced by
 the UI as a "restart required" banner), and the change applies on the next
-start or restart. Authorization is fully enforced at edit time against the
-caller's principal; it does not defer cross-tenant checks to the trusted start
-resolver.
+start or restart. The proposed top-level operator/wallet scope is enforced at
+edit time against the caller's principal. The route does not yet prove that the
+caller owns the existing configuration being retargeted.
 
 **Request:**
 
@@ -2469,13 +2580,14 @@ memberships (and, for a wallet, the resolved operator's accessible wallets of th
 strategy's paper/live mode), so it can never resolve outside the caller's
 authority. A label that resolves to exactly one in-scope entity is accepted; a
 blank, unresolved, or ambiguous label is rejected with 400, and a concrete
-operator the caller has no membership on is rejected with 403. Values are
-persisted **verbatim** — a `label:` reference is stored as-is and resolved to a
-concrete UUID only at the next (re)start (the authorization check runs on a
-throwaway resolved copy). `reference_identity_params` values may likewise be
-`label:<name>` references (e.g. `label:<username>` for the AI reviewer); their
-keys must be reference-identity params the strategy **declares** (whitelisted
-against the registry; an undeclared key returns 400).
+operator the caller has no membership on is rejected with 403. Accepted
+top-level labels — and an omitted wallet resolved from an operator — are
+canonicalized to concrete IDs before persistence. `reference_identity_params`
+values may likewise be `label:<name>` references (e.g. `label:<username>` for
+the AI reviewer); at edit time only their declared keys are whitelisted against
+the registry. Their values remain persisted as supplied. At launch, `label:`
+values resolve fail-closed while non-label values pass through unchanged. An
+undeclared key returns 400.
 
 **Response (200):**
 
@@ -2563,6 +2675,11 @@ List historical process runs. Requires `read:processes` permission.
 
 List configured strategy processes with lightweight status. Requires
 `read:strategies` permission.
+
+The response example below is a caller-visible subset. Effective strategy rows
+follow the [partial desk projection](#desk-scoped-strategy-read-projection-partial):
+scoped callers receive only their desk's resolvable owners, while effective
+`impersonate:operator` callers retain the unfiltered audit and repair view.
 
 **Response (200):**
 

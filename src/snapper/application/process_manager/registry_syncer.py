@@ -20,6 +20,12 @@ from sqlalchemy import select
 from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
 )
+from snapper.application.process_manager.executor_naming import is_executor_instance
+from snapper.application.process_manager.executor_naming import is_executor_template
+from snapper.application.process_manager.executor_naming import uses_executor_template_runtime
+from snapper.application.process_manager.executor_naming import (
+    validate_ordinary_process_executor_identity,
+)
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.registry import get_registered_processes
@@ -359,6 +365,25 @@ class ProcessRegistrySyncer:
         logger.info(f"Syncing {len(registry)} registered processes to database")
         repository = get_repository(self.settings.db_url)
         for name, entry in registry.items():
+            if is_executor_instance(name):
+                logger.error(
+                    "Ignoring registered process '{}': synthetic per-wallet executor "
+                    "instance names cannot be persisted by registry sync",
+                    name,
+                )
+                continue
+            if not is_executor_template(name) and uses_executor_template_runtime(
+                name,
+                None,
+                entry.class_path,
+                registry,
+            ):
+                logger.error(
+                    "Ignoring registered process '{}': ordinary registry aliases "
+                    "cannot persist a credential-backed executor runtime",
+                    name,
+                )
+                continue
             try:
                 config_key = f"process_{name}"
                 async with repository.session() as session:
@@ -413,6 +438,16 @@ class ProcessRegistrySyncer:
         Raises:
             ValueError: If process name already exists.
         """
+        validate_ordinary_process_executor_identity(name, template)
+        if uses_executor_template_runtime(
+            name,
+            template,
+            class_path,
+            get_registered_processes(),
+        ):
+            raise ValueError(
+                "Ordinary process configurations cannot use a credential-backed executor runtime"
+            )
         validate_delegate_config_references(name, template, parameters)
         repository = get_repository(self.settings.db_url)
         config_key = f"process_{name}"

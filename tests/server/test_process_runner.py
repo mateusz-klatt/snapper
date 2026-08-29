@@ -10,6 +10,7 @@ the fast-path even when launched via
 """
 
 import asyncio
+import json
 import signal
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -27,6 +28,26 @@ from snapper.server.process_runner import _ai_review_decision_listener
 from snapper.server.process_runner import _await_result_with_listener
 from snapper.server.process_runner import _run_async_method_with_listener
 from snapper.server.process_runner import _run_with_sigterm_drain
+
+
+class _RunnerExecutor:
+    """Minimal executor runtime for subprocess identity tests."""
+
+    started = False
+
+    def start(self) -> None:
+        """Record successful synchronous invocation."""
+        type(self).started = True
+
+
+class _RunnerOrdinary:
+    """Minimal non-executor runtime for subprocess identity tests."""
+
+    started = False
+
+    def start(self) -> None:
+        """Record successful synchronous invocation."""
+        type(self).started = True
 
 
 @pytest.fixture(autouse=True)
@@ -418,6 +439,113 @@ def test_main_core_sync_awaitable_path_skips_listener_wrapper(
     assert exit_code == 0
     assert captured == {"started": True}
     mock_wrapper.assert_not_awaited()
+
+
+class TestMainExecutorRuntimeIdentity:
+    """Subprocess entry point enforces the executor name/class biconditional."""
+
+    @staticmethod
+    def _config(name: str) -> str:
+        """Serialize one minimal synchronous runner configuration."""
+        return json.dumps(
+            {
+                "name": name,
+                "class_path": "test.Runtime",
+                "method": "start",
+                "parameters": {},
+                "role": "core",
+            }
+        )
+
+    @staticmethod
+    def _executor_registry() -> dict[str, MagicMock]:
+        """Build the canonical executor template registry entry."""
+        entry = MagicMock()
+        entry.class_ref = _RunnerExecutor
+        entry.class_path = "test.Executor"
+        return {"executor_kraken": entry}
+
+    def test_bare_executor_template_is_rejected_before_resolution(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A config-only template cannot trigger discovery or class imports."""
+        monkeypatch.setattr(
+            "sys.argv",
+            ["process_runner", "--config", self._config("executor_kraken")],
+        )
+        with (
+            patch("snapper.server.process_runner.setup_logging"),
+            patch("snapper.server.process_runner.log_kraken_sdk_patches_status"),
+            patch("snapper.server.process_runner._resolve_process_class") as resolver,
+        ):
+            assert process_runner.main() == 1
+
+        resolver.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("name", "resolved_class"),
+        [
+            ("ordinary", _RunnerExecutor),
+            ("executor_kraken_wabcdef123456", _RunnerOrdinary),
+        ],
+    )
+    def test_mismatched_executor_name_and_class_are_rejected(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        resolved_class: type[object],
+    ) -> None:
+        """Neither an aliased executor nor a synthetic ordinary class may run."""
+        _RunnerExecutor.started = False
+        _RunnerOrdinary.started = False
+        monkeypatch.setattr(
+            "sys.argv",
+            ["process_runner", "--config", self._config(name)],
+        )
+        with (
+            patch("snapper.server.process_runner.setup_logging"),
+            patch("snapper.server.process_runner.log_kraken_sdk_patches_status"),
+            patch(
+                "snapper.server.process_runner._resolve_process_class",
+                return_value=resolved_class,
+            ),
+            patch(
+                "snapper.server.process_runner.get_registered_processes",
+                return_value=self._executor_registry(),
+            ),
+        ):
+            assert process_runner.main() == 1
+
+        assert _RunnerExecutor.started is False
+        assert _RunnerOrdinary.started is False
+
+    def test_matching_synthetic_executor_runtime_runs(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A synthetic instance paired with its executor runtime remains valid."""
+        _RunnerExecutor.started = False
+        name = "executor_kraken_wabcdef123456"
+        monkeypatch.setattr(
+            "sys.argv",
+            ["process_runner", "--config", self._config(name)],
+        )
+        with (
+            patch("snapper.server.process_runner.setup_logging"),
+            patch("snapper.server.process_runner.log_kraken_sdk_patches_status"),
+            patch(
+                "snapper.server.process_runner._resolve_process_class",
+                return_value=_RunnerExecutor,
+            ),
+            patch(
+                "snapper.server.process_runner.get_registered_processes",
+                return_value=self._executor_registry(),
+            ),
+        ):
+            assert process_runner.main() == 0
+
+        assert _RunnerExecutor.started is True
 
 
 def test_main_logs_to_container_subprocess_logfile(monkeypatch: pytest.MonkeyPatch) -> None:

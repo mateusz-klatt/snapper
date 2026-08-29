@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from typing import Any
@@ -26,6 +27,9 @@ from snapper.application.process_manager.delegate_config_guard import is_delegat
 from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
 )
+from snapper.application.process_manager.executor_naming import is_executor_instance
+from snapper.application.process_manager.executor_naming import is_executor_runtime_class
+from snapper.application.process_manager.executor_naming import is_executor_template
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
 from snapper.application.process_manager.registry import get_registered_processes
@@ -117,6 +121,24 @@ def _build_process_command(
     ]
 
 
+def _resolve_registered_class_for_spawn(
+    name: str,
+    template_name: str | None,
+    registry: Mapping[str, object],
+) -> type | None:
+    """Resolve and validate the first registered spawn identity."""
+    for registry_name in (name, template_name):
+        if not registry_name or registry_name not in registry:
+            continue
+        resolved_class = getattr(registry[registry_name], "class_ref", None)
+        if not isinstance(resolved_class, type):
+            raise RuntimeError(
+                f"Process '{name}' failed to start (invalid registered class '{registry_name}')"
+            )
+        return resolved_class
+    return None
+
+
 class ProcessSpawnerService:
     """Service for spawning and managing subprocesses.
 
@@ -147,10 +169,11 @@ class ProcessSpawnerService:
     ) -> None:
         """Validate that a class path is importable.
 
-        A registered template resolves FIRST: configs created from a
-        registry template store a function-local wrapper class_path that
-        can never be imported dynamically, but the runner resolves the
-        class through the registry, so validation must accept it too.
+        A registered primary name or fallback template resolves FIRST:
+        registry-native and template-created configs can store a function-local
+        wrapper class_path that can never be imported dynamically, but the
+        runner resolves the class through the registry, so validation must
+        accept both identities too.
         Temporarily adds cwd to sys.path if needed for import resolution.
 
         Args:
@@ -161,18 +184,27 @@ class ProcessSpawnerService:
         Raises:
             RuntimeError: If class cannot be imported.
         """
-        if template_name and template_name in get_registered_processes():
-            return
+        if is_executor_template(name):
+            raise RuntimeError(f"Process '{name}' failed to start (config-only executor template)")
+        registry = get_registered_processes()
+        resolved_class = _resolve_registered_class_for_spawn(
+            name,
+            template_name,
+            registry,
+        )
         validation_path_added = False
         cwd = os.getcwd()
-        if cwd not in sys.path:
+        if resolved_class is None and cwd not in sys.path:
             sys.path.insert(0, cwd)
             validation_path_added = True
         try:
-            module_path, class_name = class_path.rsplit(".", 1)
-            module = importlib.import_module(module_path)
-            getattr(module, class_name)
-        except (ValueError, ModuleNotFoundError, AttributeError) as exc:
+            if resolved_class is None:
+                module_path, class_name = class_path.rsplit(".", 1)
+                module = importlib.import_module(module_path)
+                resolved_class = getattr(module, class_name)
+                if not isinstance(resolved_class, type):
+                    raise TypeError(f"{class_path} is not a class")
+        except (ValueError, ModuleNotFoundError, AttributeError, TypeError) as exc:
             raise RuntimeError(
                 f"Process '{name}' failed to start (invalid class '{class_path}')"
             ) from exc
@@ -180,6 +212,11 @@ class ProcessSpawnerService:
             if validation_path_added:
                 with contextlib.suppress(ValueError):
                     sys.path.remove(cwd)
+        executor_runtime = is_executor_runtime_class(resolved_class, registry)
+        if executor_runtime != is_executor_instance(name):
+            raise RuntimeError(
+                f"Process '{name}' failed to start (invalid executor runtime identity)"
+            )
 
     def _build_process_info(
         self,

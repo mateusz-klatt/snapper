@@ -7,6 +7,8 @@ import pytest
 from fastapi import Request
 
 from snapper.application.process_manager.models import ProcessConfigModel
+from snapper.auth.domain.roles import UserRole
+from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.types import ProcessRoleEnum
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.strategy_routes import list_strategies
@@ -14,8 +16,72 @@ from snapper.strategies.factory import StrategyFactory
 from snapper.strategies.rsi import RSIReversion
 
 
+def _global_reader() -> AuthPrincipal:
+    """Build a principal with explicit global desk visibility."""
+    return AuthPrincipal(username="admin", role=UserRole.ADMIN)
+
+
+def _operator_catalog_repo(*operator_public_ids: str) -> MagicMock:
+    """Build a repository mock exposing the requested active operators."""
+    repo = MagicMock()
+    repo.list_active_operators = AsyncMock(
+        return_value=[
+            {"public_id": public_id, "label": public_id} for public_id in operator_public_ids
+        ]
+    )
+    return repo
+
+
 class TestListStrategies:
     """Tests for listing strategy processes with lightweight status."""
+
+    @pytest.mark.asyncio
+    async def test_scoped_reader_does_not_receive_foreign_strategy(self) -> None:
+        """A desk-scoped reader sees only strategies owned by that desk."""
+        mock_factory = MagicMock()
+        mock_factory.get_process_configs = AsyncMock(
+            return_value=[
+                ProcessConfigModel(
+                    name="strategy_desk_a",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={"operator_public_id": "desk-a"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+                ProcessConfigModel(
+                    name="strategy_desk_b",
+                    enabled=True,
+                    mode="thread",
+                    class_path="snapper.strategies.process_wrapper.X",
+                    method="start",
+                    parameters={"operator_public_id": "desk-b"},
+                    role=ProcessRoleEnum.STRATEGY,
+                ),
+            ]
+        )
+        mock_factory.started_processes = {}
+        mock_factory.autostart_includes = MagicMock(return_value=True)
+        mock_factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
+        mock_factory.coordinator_label = MagicMock(return_value="API")
+        mock_request = MagicMock(spec=Request)
+        mock_request.app.state.process_factory = mock_factory
+        mock_request.app.state.rest_tracker = SequenceTracker()
+        principal = AuthPrincipal(
+            username="desk-a-reader",
+            role=UserRole.OPERATOR,
+            operator_public_ids=["desk-a"],
+        )
+
+        result = await list_strategies(
+            request=mock_request,
+            repo=_operator_catalog_repo("desk-a", "desk-b"),
+            user=principal,
+        )
+
+        assert [strategy.name for strategy in result.payload] == ["strategy_desk_a"]
+        assert result.count == 1
 
     @pytest.mark.asyncio
     async def test_empty_processes(self) -> None:
@@ -34,7 +100,11 @@ class TestListStrategies:
         mock_request = MagicMock(spec=Request)
         mock_request.app.state.process_factory = mock_factory
         mock_request.app.state.rest_tracker = SequenceTracker()
-        result = await list_strategies(request=mock_request, _user=MagicMock())
+        result = await list_strategies(
+            request=mock_request,
+            repo=MagicMock(),
+            user=_global_reader(),
+        )
         assert result.count == 0
         assert result.payload == []
 
@@ -85,7 +155,11 @@ class TestListStrategies:
         mock_request = MagicMock(spec=Request)
         mock_request.app.state.process_factory = mock_factory
         mock_request.app.state.rest_tracker = SequenceTracker()
-        result = await list_strategies(request=mock_request, _user=MagicMock())
+        result = await list_strategies(
+            request=mock_request,
+            repo=MagicMock(),
+            user=_global_reader(),
+        )
         assert result.count == 1
         assert len(result.payload) == 1
         strategy = result.payload[0]
@@ -128,7 +202,11 @@ class TestListStrategies:
         mock_request.app.state.process_factory = mock_factory
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_request.app.state.remote_summary_cache = cache
-        result = await list_strategies(request=mock_request, _user=MagicMock())
+        result = await list_strategies(
+            request=mock_request,
+            repo=MagicMock(),
+            user=_global_reader(),
+        )
         row = result.payload[0]
         assert row.running is True
         assert row.coordinator == "coord-2"
@@ -164,7 +242,11 @@ class TestListStrategies:
         mock_request.app.state.process_factory = mock_factory
         mock_request.app.state.rest_tracker = SequenceTracker()
         del mock_request.app.state.remote_summary_cache
-        result = await list_strategies(request=mock_request, _user=MagicMock())
+        result = await list_strategies(
+            request=mock_request,
+            repo=MagicMock(),
+            user=_global_reader(),
+        )
         row = result.payload[0]
         assert row.running is False
         assert row.managed_remotely is True
@@ -198,7 +280,11 @@ class TestListStrategies:
         mock_request = MagicMock(spec=Request)
         mock_request.app.state.process_factory = mock_factory
         mock_request.app.state.rest_tracker = SequenceTracker()
-        result = await list_strategies(request=mock_request, _user=MagicMock())
+        result = await list_strategies(
+            request=mock_request,
+            repo=MagicMock(),
+            user=_global_reader(),
+        )
         row = result.payload[0]
         assert row.running is True
         assert row.managed_remotely is False
@@ -242,7 +328,11 @@ class TestListStrategies:
         mock_request = MagicMock(spec=Request)
         mock_request.app.state.process_factory = mock_factory
         mock_request.app.state.rest_tracker = SequenceTracker()
-        result = await list_strategies(request=mock_request, _user=MagicMock())
+        result = await list_strategies(
+            request=mock_request,
+            repo=MagicMock(),
+            user=_global_reader(),
+        )
         assert result.count == 2
         running = next(s for s in result.payload if s.name == "strategy_running")
         stopped = next(s for s in result.payload if s.name == "strategy_stopped")
@@ -298,7 +388,11 @@ class TestListStrategies:
             mock_request = MagicMock(spec=Request)
             mock_request.app.state.process_factory = mock_factory
             mock_request.app.state.rest_tracker = SequenceTracker()
-            result = await list_strategies(request=mock_request, _user=MagicMock())
+            result = await list_strategies(
+                request=mock_request,
+                repo=MagicMock(),
+                user=_global_reader(),
+            )
         finally:
             StrategyFactory.STRATEGY_CLASSES.clear()
             StrategyFactory.STRATEGY_CLASSES.update(saved)

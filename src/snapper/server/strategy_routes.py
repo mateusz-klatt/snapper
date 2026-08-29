@@ -11,6 +11,7 @@ The endpoint requires only READ_STRATEGIES permission.
 """
 
 import datetime as dt
+from dataclasses import replace
 from typing import Annotated
 from uuid import uuid7
 
@@ -25,10 +26,13 @@ from snapper.auth.dependencies import require_permission
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.process_routes import _coordinator_label
 from snapper.server.process_routes import _resolve_ownership
+from snapper.server.process_routes import _visible_process_configs
 from snapper.server.process_routes import get_remote_summary_cache
+from snapper.server.process_routes import get_repository_for_processes
 from snapper.strategies.factory import StrategyFactory
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -63,21 +67,29 @@ def _resolve_strategy_class(tags: tuple[str, ...]) -> str | None:
 @router.get("")
 async def list_strategies(
     request: Request,
-    _user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_STRATEGIES))],
+    repo: Annotated[Repository, Depends(get_repository_for_processes)],
+    user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_STRATEGIES))],
 ) -> StrategyListResponse:
     """List configured strategy processes with lightweight status.
 
-    Returns only strategy-role processes with minimal fields
-    (name, running, enabled, mode) for read-only views. Running state
+    Returns effective strategy processes with read-only identity, lifecycle,
+    strategy-class, and coordinator status fields. Running state
     unions the local launcher with the cross-coordinator summary cache
     (the ``_resolve_ownership`` contract shared with the processes
     routes), so a strategy owned by the dedicated strategies container
     reports ``running=True`` + ``managed_remotely=True`` with its
     coordinator slug instead of a stale local ``Stopped``.
 
+    Desk-scoped callers see only effective strategy rows whose concrete persisted
+    operator identity belongs to their authenticated desk set or whose label
+    resolves uniquely in one active catalogue snapshot and then belongs to
+    that set. An effective ``IMPERSONATE_OPERATOR`` principal sees every
+    effective strategy row, including malformed owners, as a repair path.
+
     Args:
         request: FastAPI request containing app state.
-        _user: Authenticated user with READ_STRATEGIES permission.
+        repo: Repository used for one active-operator snapshot.
+        user: Authenticated user with READ_STRATEGIES permission.
 
     Returns:
         Strategy list with running status.
@@ -88,14 +100,19 @@ async def list_strategies(
     factory: ProcessLauncherService = request.app.state.process_factory
     cache = get_remote_summary_cache(request)
     configs = await factory.get_process_configs()
+    visible_configs = await _visible_process_configs(
+        configs,
+        user,
+        repo,
+        include_shared=False,
+    )
     strategies: list[StrategyProcess] = []
-    for config in configs:
-        if config.role is not ProcessRoleEnum.STRATEGY:
-            continue
+    for config in visible_configs:
+        ownership_config = replace(config, role=ProcessRoleEnum.STRATEGY)
         running, coordinator, managed_remotely = _resolve_ownership(
             factory,
             cache,
-            config,
+            ownership_config,
             local_running=config.name in factory.started_processes,
         )
         strategies.append(

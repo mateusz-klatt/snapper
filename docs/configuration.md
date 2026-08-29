@@ -50,7 +50,7 @@ derived key at the next restart — see the rotation runbook in
 | `SERVER_PROXY_HEADERS` | `true` | Enable proxy header parsing in uvicorn |
 | `SERVER_FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted proxy IPs/CIDRs for forwarded headers |
 | `SERVER_API_ONLY` | `false` | Skip process autostart; serve API + WS bridge only (separate-engine boots). Multi-worker uvicorn (multiple FastAPI processes sharing a broker) is supported — see `docs/architecture.md` Deployment Modes for the AI-review fanout dedup contract under N>1. Set `SNAPPER_COORDINATOR_INSTANCE_ID` + `SNAPPER_COORDINATOR_INSTANCE_COUNT` per worker to enable the shared partitioning. |
-| `PROCESS_AUTOSTART_PROFILE` | `all` | Select which enabled process configs this node starts: `all` for single-container/dev, `api` for backend-without-market-publishers, `feed` for the dedicated feed container. |
+| `PROCESS_AUTOSTART_PROFILE` | `all` | Select ownership for enabled configs: `all`, `api`, `feed`, `strategy`, or `delegate`. `feed`/`delegate` select only matching non-strategy tags; `strategy` selects effective STRATEGY rows. On `api`/`all`, effective STRATEGY outranks incidental publisher/delegate/broker tags and is included only while `STRATEGIES_EMBEDDED` is not false. |
 | `TELEMETRY_RECORDING_ENABLED` | `false` | Record pings, heartbeats, and GET reads to `telemetry` table. High volume — enable for debugging only |
 
 The `Default` column reflects the Pydantic defaults on
@@ -96,7 +96,7 @@ either value.
 | `ZMQ_BROKER_BIND_XSUB` | empty | Optional broker bind endpoint for XSUB. Empty means bind `ZMQ_BROKER_XSUB`; cross-container deployments set this to `tcp://0.0.0.0:7500`. |
 | `ZMQ_BROKER_BIND_XPUB` | empty | Optional broker bind endpoint for XPUB. Empty means bind `ZMQ_BROKER_XPUB`; cross-container deployments set this to `tcp://0.0.0.0:7501`. |
 | `ZMQ_BROKER_EMBEDDED` | `true` | When `false`, this node's launcher excludes the `zmq_broker` CORE process (a dedicated `snapper-broker` container owns the bus); the dashboard shows the broker as remotely managed. |
-| `STRATEGIES_EMBEDDED` | `true` | When `false`, this node's launcher excludes role-STRATEGY processes and refuses manual local starts (a dedicated `snapper-strategies` container owns them). |
+| `STRATEGIES_EMBEDDED` | `true` | When `false`, this node's launcher excludes processes effectively classified as STRATEGY and refuses manual local starts (a dedicated `snapper-strategies` container owns them). |
 | `STRATEGY_EXTRA_PACKAGES` | empty | Comma-separated extra top-level packages process discovery imports (fail-soft) so out-of-tree strategies (e.g. a mounted proprietary tree on `PYTHONPATH`) register their processes. |
 
 Bind endpoints exist because ZMQ `bind()` requires a local interface
@@ -133,6 +133,8 @@ because SQLite does not enforce `SELECT ... FOR UPDATE` row claims.
 Process-registry DB sync at server startup runs only on instance `0`
 (or when the count is `1`); other instances skip it with a log line so
 concurrent workers do not race on the registry setting rows.
+The in-memory registry is a boot snapshot, not a hot-reload surface; plugin or
+registry changes require restarting every coordinator and matching subprocess.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |

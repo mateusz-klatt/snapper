@@ -1,5 +1,7 @@
 """Tests for process registration and discovery system."""
 
+import pytest
+
 from snapper.api.schemas.base import StrictBody
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
@@ -158,6 +160,11 @@ class TestRegisterProcess:
         assert metadata.class_path.endswith(
             "test_registry.TestRegisterProcess.test_class_path_generation.<locals>.ClassPathProcess"
         )
+
+    def test_rejects_synthetic_executor_instance_name(self) -> None:
+        """Plugins cannot register a class under a per-wallet runtime name."""
+        with pytest.raises(ValueError, match="cannot be registered"):
+            register_process(name="executor_kraken_w0000000000a1")
 
 
 class TestGetRegisteredProcesses:

@@ -1016,14 +1016,58 @@ Those instances load credentials through `CredentialResolver` and ignore
 commands for other wallets. Operators should start/stop the generated
 wallet instances, not the bare templates.
 
+The exact active Setting key
+`process_executor_<exchange>_w<wallet_short>` is reserved and must not exist:
+the runtime instance is synthesized from `wallet_credentials`, not persisted as
+an ordinary process row. Before spawning each active, non-skipped credential,
+boot checks the exact would-be instance key. A collision for that credential
+skips the instance, continues collecting the remaining per-wallet outcomes,
+and then fails CORE startup with `CoreProcessStartupError`. An orphaned reserved
+Setting with no matching active credential is still invalid and blocks a manual
+start, but is not itself a boot-fatal would-be instance. Watchdog respawn of an
+existing synthetic instance treats a new collision as a failed retry until it
+is repaired or the process parks. To recover, back up and inspect the exact
+active Setting, retire the legacy/tampered row through the normal Settings
+administration or migration path, verify that only the bare
+`process_executor_<exchange>` template remains, and restart the owning
+coordinator. Never recreate the synthetic instance through `POST /api/processes`.
+
 ## Persistent process control across containers
 
 The read-side process catalog routes (`GET /api/processes/available`,
 `/configured`, `/schema/<name>`, and `/runs`) require effective
 `READ_PROCESSES`; `GET /api/processes/summary` requires effective
 `READ_SYSTEM_STATUS`. The current `viewer` named set contains both read
-permissions, so a viewer can inspect the same process surface as an operator
-but has none of the lifecycle permissions described below.
+permissions, but equal permissions do not imply equal payloads:
+`/configured` projects effective strategy rows by the caller's desk memberships,
+while `/available`, `/schema/<name>`, `/runs`, and `/summary` remain shared.
+Non-strategy rows and synthetic executor instances in `/configured` also
+remain global. A viewer has none of the lifecycle permissions described below.
+
+The process registry is operationally a boot snapshot. HTTP lifespan startup
+runs discovery before registry sync, autostart, and serving requests; the other
+coordinator entrypoints discover before their own sync/autostart. The two desk
+reads and each launcher status/reconcile pass derive one immutable local
+classification catalogue from that snapshot. Runtime registration, a second
+discovery pass, and plugin/code hot reload after traffic starts are unsupported.
+Registry changes require restarting all coordinators/containers (and using
+matching subprocess code). Persisted-JSON start attestation protects a race in
+the Setting row; it does not protect a mutating runtime registry. This is an
+operational invariant, not a runtime-enforced freeze.
+
+Operational verification should compare a desk-A caller, a caller with no desk
+membership, and an effective `IMPERSONATE_OPERATOR` caller against both
+`GET /api/processes/configured` and `GET /api/strategies`. The first should see
+desk-A strategies, the second no strategies, and the global repair caller all
+configured strategy rows, including malformed owners. A row hidden from a
+scoped response has not been deleted.
+
+This partial projection is not readiness for a second desk. Process summary
+and run reads, process and strategy WebSocket event families, and existing
+target ownership on stop, disable, restart, and retarget remain outside this
+slice. Strategy creation now validates the proposed top-level scope before its
+write; REST order creation still lacks operator-membership plus wallet/operator
+consistency validation.
 
 `POST /api/processes/<name>/start` and `/stop` are LOCAL runtime
 operations on the node that receives them, so in the split topology
@@ -1047,11 +1091,36 @@ to be enabled (409 otherwise) and a client-minted `restart_nonce`
 same nonce does not double-bounce). A per-wallet executor instance (404) and a
 bare executor template (422) have no desired-state row; enabling a STRATEGY
 re-runs the operator/wallet/grant scope check fail-closed before the write.
+Stopping a strategy, and disabling or restarting its desired state, do not yet
+prove that the caller owns the existing target's desk scope.
+
+An explicitly disabled row whose JSON or fixed runtime metadata is damaged is
+retained as a stop-only tombstone so reconcile can still stop local residue.
+For an effective strategy tombstone, `disable` remains idempotent only with
+`STOP_STRATEGIES`; `enable` requires `START_STRATEGIES` before returning 409,
+and `restart` requires both START and STOP before returning 409. A shared CORE
+tombstone uses `MANAGE_PROCESSES`. The lock-free launcher start primitive also
+rejects the model. Repair or retire the active `process_<name>` Setting first,
+then recreate or enable a valid config. Permission classification is
+conservative during repair. Do not work around the 409 by changing only
+`enabled=true` in malformed JSON.
 
 `POST /api/processes` uses the same target-aware model when it creates a
 configuration. A STRATEGY target requires effective `CONFIGURE_STRATEGIES` and,
 when created enabled, effective `START_STRATEGIES`; a non-strategy target
-requires effective `MANAGE_PROCESSES`.
+requires effective `MANAGE_PROCESSES`. Before the write, an effective strategy
+target validates proposed top-level operator membership, wallet resolution,
+active grant, and live-output coverage. Resolved operator/wallet IDs replace
+label or omitted-wallet inputs; the legacy fully-unscoped paper path remains
+allowed.
+
+A SQL-backed REST start authorizes one exact serialized `process_<name>` Setting
+value and carries its SHA-256 digest into the launcher. The launcher reloads the
+row and requires the same digest before decode, overrides, lifecycle checks, or
+spawn. An absent/present transition or a different serialized value refuses the
+start without launcher-state mutation; replacement with the identical value is
+intentionally indistinguishable. The digest is a concurrency token, not a
+signature, and relies on the boot-snapshot registry invariant above.
 
 ### Retargeting a strategy's scope (restart required)
 
@@ -1059,9 +1128,10 @@ requires effective `MANAGE_PROCESSES`.
 config's scope (operator / wallet / AI-reviewer reference-identity
 params) without hand-editing the config JSON. It requires effective
 `CONFIGURE_STRATEGIES`; cookie-authenticated requests also require CSRF. The
-route fully enforces the caller's authorization at edit time via
+route enforces the proposed top-level operator/wallet scope at edit time via
 `_enforce_strategy_scope` (operator membership, wallet grant, output coverage
-→ 403/400). A non-strategy target → 400, an
+→ 403/400), but it does not yet prove that the caller owns the existing
+configuration being retargeted. A non-strategy target → 400, an
 executor instance / unknown name → 404, a bare executor template → 422,
 and an undeclared reference-identity key → 400. `operator_public_id` /
 `wallet_public_id` may be a concrete public_id or a `label:<name>`
@@ -1069,10 +1139,10 @@ reference: a label is resolved at edit time scope-qualified to the
 caller's own operator memberships (so it can never resolve outside the
 caller's authority), and an in-scope unambiguous label is accepted while
 a blank/unresolved/ambiguous label → 400 and a concrete foreign operator
-→ 403. The value is persisted verbatim — a `label:` reference is stored
-as-is and resolved to a concrete UUID only at the next (re)start (the
-authorization check runs on a throwaway resolved copy). The edit does NOT
-restart the process: the
+→ 403. Accepted top-level labels and an auto-resolved wallet are persisted as
+concrete IDs. Declared nested reference-identity keys are whitelisted at edit
+time and their values remain as supplied. At launch, `label:` values resolve
+fail-closed while non-label values pass through unchanged. The edit does NOT restart the process: the
 response carries `restart_required: true` (surfaced in the UI as a
 "restart required" banner) and the new scope takes effect only on the
 next (re)start of the owning process (via the desired-state `restart`
@@ -1102,7 +1172,9 @@ sqlite3 data/snapper.db \
 #    reads the existing persisted Setting row and applies the
 #    request payload as RUNTIME-ONLY overrides — it does NOT
 #    persist a new config row, and it does NOT go through
-#    `ProcessRegistrySyncer`. (Persistent enable/autostart state
+#    `ProcessRegistrySyncer`. The route fingerprints the exact serialized
+#    Setting it authorized; the launcher reloads and compares that value
+#    before decoding or spawning, and refuses a changed/missing row. (Persistent enable/autostart state
 #    lives on the create / configure path: `POST /api/processes` or
 #    the Settings page; the launcher reads that persisted state at
 #    startup, while the registry syncer only seeds and updates the

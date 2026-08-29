@@ -12,6 +12,7 @@ from typing import Any
 
 from loguru import logger
 
+from snapper.application.process_manager.executor_naming import is_executor_instance
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.config.settings import get_bootstrap_settings
@@ -98,6 +99,8 @@ def register_process[T: type[RegisterableProcess]](
         async def start(self) -> None
         pass
     """
+    if is_executor_instance(name):
+        raise ValueError("Synthetic per-wallet executor instance names cannot be registered")
 
     def decorator(cls: T) -> T:
         """Inner decorator that performs the registration."""

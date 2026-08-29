@@ -22,7 +22,9 @@ import re
 import time
 import zlib
 from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from enum import StrEnum
@@ -36,11 +38,13 @@ from loguru import logger
 from sqlalchemy import select
 
 from snapper.application.process_manager.config_resolver import VALID_PROCESS_MODES
+from snapper.application.process_manager.config_resolver import build_process_config_from_dict
 from snapper.application.process_manager.config_resolver import get_process_configs
 from snapper.application.process_manager.config_resolver import import_process_class
 from snapper.application.process_manager.config_resolver import resolve_lifecycle
 from snapper.application.process_manager.config_resolver import resolve_mode
 from snapper.application.process_manager.config_resolver import resolve_parameters_schema
+from snapper.application.process_manager.config_resolver import resolve_process_config_setting
 from snapper.application.process_manager.config_resolver import resolve_restart_policy
 from snapper.application.process_manager.config_resolver import resolve_role
 from snapper.application.process_manager.config_resolver import resolve_tags
@@ -48,23 +52,33 @@ from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
 )
 from snapper.application.process_manager.executor_naming import is_executor_instance
+from snapper.application.process_manager.executor_naming import is_executor_runtime_class
 from snapper.application.process_manager.executor_naming import is_executor_template
 from snapper.application.process_manager.executor_naming import parse_executor_instance
+from snapper.application.process_manager.executor_naming import uses_executor_template_runtime
 from snapper.application.process_manager.executor_topology import ExecutorCredentialDisposition
 from snapper.application.process_manager.executor_topology import ExecutorTopology
 from snapper.application.process_manager.executor_topology import resolve_executor_topology
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.process_manager.models import ProcessStartAttestation
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import ProcessStatusResult
 from snapper.application.process_manager.models import ProcessStopResult
 from snapper.application.process_manager.models import RegisterableProcess
+from snapper.application.process_manager.models import process_configuration_digest
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.run_recorder import ProcessRunRecorder
 from snapper.application.process_manager.spawner import ProcessSpawnerService
+from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryCatalog
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryContext
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.process_manager.strategy_scope import (
+    build_strategy_process_registry_catalog,
+)
 from snapper.application.process_manager.strategy_scope import classify_strategy_process
 from snapper.application.process_manager.strategy_scope import (
     enforce_classified_strategy_scope_complete,
@@ -87,6 +101,7 @@ from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.models import Setting
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
 from snapper.data.repository_types import WalletCredentialRow
@@ -338,20 +353,25 @@ def _copy_process_config_with_mode(
         parameters_schema=config.parameters_schema,
         template=config.template,
         restart_nonce=config.restart_nonce,
+        stop_only=config.stop_only,
     )
 
 
 def _copy_process_config_with_parameters(
-    config: ProcessConfigModel, parameters: JsonObject
+    config: ProcessConfigModel,
+    parameters: JsonObject,
+    *,
+    role: ProcessRoleEnum | None = None,
 ) -> ProcessConfigModel:
-    """Return a process config copy with different constructor parameters.
+    """Return a process config copy with parameters and an optional role.
 
     Args:
         config: Process configuration to copy.
         parameters: Constructor parameters for the returned configuration.
+        role: Effective runtime role, or None to preserve the persisted role.
 
     Returns:
-        ProcessConfigModel with all fields preserved except ``parameters``.
+        ProcessConfigModel with parameters replaced and, when supplied, role.
     """
     return ProcessConfigModel(
         name=config.name,
@@ -362,13 +382,373 @@ def _copy_process_config_with_parameters(
         parameters=parameters,
         note=config.note,
         lifecycle=config.lifecycle,
-        role=config.role,
+        role=config.role if role is None else role,
         restart_policy=config.restart_policy,
         tags=config.tags,
         parameters_schema=config.parameters_schema,
         template=config.template,
         restart_nonce=config.restart_nonce,
+        stop_only=config.stop_only,
     )
+
+
+def _mark_process_config_stop_only(
+    config: ProcessConfigModel,
+    reason: str,
+) -> ProcessConfigModel:
+    """Retain a disabled forbidden row solely for reconcile stop convergence."""
+    logger.warning(
+        "Retaining disabled process config '{}' only for stop convergence: {}",
+        config.name,
+        reason,
+    )
+    return replace(config, stop_only=True)
+
+
+def _normalize_executor_template_for_catalog(
+    config: ProcessConfigModel,
+    registry: Mapping[str, ProcessRegistryEntry],
+) -> ProcessConfigModel:
+    """Project a config-only executor template onto trusted catalogue metadata."""
+    entry = registry.get(config.name)
+    class_path = config.class_path
+    method = config.method
+    lifecycle = config.lifecycle
+    role = config.role
+    restart_policy = config.restart_policy
+    tags = config.tags
+    parameters_schema = config.parameters_schema
+    if entry is not None:
+        class_path = entry.class_path
+        method = entry.method
+        lifecycle = entry.lifecycle
+        role = entry.role
+        restart_policy = entry.restart_policy
+        tags = entry.tags
+        if not isinstance(config.parameters_schema, dict):
+            parameters_schema = entry.parameters_schema
+    elif not isinstance(config.parameters_schema, dict):
+        parameters_schema = None
+    note = config.note if isinstance(config.note, str) else None
+    if not isinstance(config.parameters, dict):
+        parameters: JsonObject = {}
+    else:
+        parameters = {
+            key: value for key, value in config.parameters.items() if key != "wallet_public_id"
+        }
+    return replace(
+        config,
+        enabled=False,
+        class_path=class_path,
+        method=method,
+        parameters=parameters,
+        note=note,
+        lifecycle=lifecycle,
+        role=role,
+        restart_policy=restart_policy,
+        tags=tags,
+        parameters_schema=parameters_schema,
+    )
+
+
+def _normalize_persisted_executor_boundary(
+    config: ProcessConfigModel,
+    registry: Mapping[str, ProcessRegistryEntry],
+) -> ProcessConfigModel | None:
+    """Return a safe catalogue row, or None for a forbidden enabled row."""
+    if is_executor_instance(config.name):
+        logger.error(
+            "Ignoring persisted process config '{}': executor instance names are "
+            "reserved for synthetic credential-backed processes",
+            config.name,
+        )
+        return None
+    if is_executor_template(config.name):
+        return _normalize_executor_template_for_catalog(config, registry)
+    if config.stop_only:
+        return config
+    reserved_template_clone = isinstance(config.template, str) and (
+        is_executor_template(config.template) or is_executor_instance(config.template)
+    )
+    if reserved_template_clone:
+        if config.enabled:
+            logger.error(
+                "Ignoring persisted process config '{}': executor template clones "
+                "are reserved for synthetic credential-backed processes",
+                config.name,
+            )
+            return None
+        return _mark_process_config_stop_only(
+            config,
+            "its executor template source is reserved",
+        )
+    if not uses_executor_template_runtime(
+        config.name,
+        config.template,
+        config.class_path,
+        registry,
+    ):
+        return config
+    if config.enabled:
+        logger.error(
+            "Ignoring persisted process config '{}': ordinary processes cannot "
+            "resolve to a credential-backed executor runtime",
+            config.name,
+        )
+        return None
+    return _mark_process_config_stop_only(
+        config,
+        "ordinary processes cannot resolve to a credential-backed executor runtime",
+    )
+
+
+def _validate_startable_process_config(
+    config: ProcessConfigModel,
+    registry: Mapping[str, ProcessRegistryEntry],
+) -> None:
+    """Reject stop-only and mismatched executor identities before side effects."""
+    if config.stop_only:
+        raise ValueError(
+            f"Process '{config.name}' has a damaged disabled configuration "
+            "retained only for stop convergence"
+        )
+    if not isinstance(config.class_path, str) or not config.class_path.strip():
+        raise ValueError(f"Process '{config.name}' class must be a non-blank string")
+    if not isinstance(config.method, str) or not config.method.strip():
+        raise ValueError(f"Process '{config.name}' method must be a non-blank string")
+    if not isinstance(config.parameters, dict):
+        raise ValueError(f"Process '{config.name}' parameters must be an object")
+    if is_executor_template(config.name):
+        raise ValueError(f"Process '{config.name}' is a config-only executor template")
+    executor_runtime = uses_executor_template_runtime(
+        config.name,
+        config.template,
+        config.class_path,
+        registry,
+    )
+    if executor_runtime == is_executor_instance(config.name):
+        return
+    detail = (
+        "cannot use a credential-backed executor runtime"
+        if executor_runtime
+        else "requires a credential-backed executor runtime"
+    )
+    raise ValueError(f"Process '{config.name}' {detail}")
+
+
+def _classify_effective_process_config(
+    config: ProcessConfigModel,
+    registry_catalog: StrategyProcessRegistryCatalog | None = None,
+) -> tuple[ProcessConfigModel, StrategyProcessClassification]:
+    """Classify a config and normalize a trusted strategy role for runtime.
+
+    Registry classification can strengthen a persisted non-strategy self-claim.
+    Every launcher boundary must carry that effective role into ownership,
+    runtime tracking, subprocess metadata, and lifecycle event selection.
+
+    Args:
+        config: Persisted or synthesized process configuration.
+        registry_catalog: Optional loop-local immutable registry snapshot.
+
+    Returns:
+        Effective config plus the classification that produced it.
+
+    Raises:
+        StrategyScopeError: Runtime registry identities are inconsistent.
+    """
+    classification = classify_strategy_process(
+        raw_role=config.role,
+        class_path=config.class_path,
+        raw_parameters=config.parameters,
+        registry_context=StrategyProcessRegistryContext(
+            registry_name=config.name,
+            registry_fallback_name=config.template,
+            registry_catalog=registry_catalog,
+        ),
+    )
+    if not classification.treat_as_strategy or config.role is ProcessRoleEnum.STRATEGY:
+        return config, classification
+    return (
+        _copy_process_config_with_parameters(
+            config,
+            config.parameters,
+            role=ProcessRoleEnum.STRATEGY,
+        ),
+        classification,
+    )
+
+
+def _with_effective_process_role(
+    config: ProcessConfigModel,
+    registry_catalog: StrategyProcessRegistryCatalog | None = None,
+) -> ProcessConfigModel:
+    """Return a config with its trusted effective role normalized.
+
+    Args:
+        config: Persisted or synthesized process configuration.
+        registry_catalog: Optional loop-local immutable registry snapshot.
+
+    Returns:
+        Original config or a STRATEGY-role copy.
+
+    Raises:
+        StrategyScopeError: Runtime registry identities are inconsistent.
+    """
+    effective_config, _classification = _classify_effective_process_config(
+        config,
+        registry_catalog,
+    )
+    return effective_config
+
+
+def _with_effective_process_role_for_read(
+    config: ProcessConfigModel,
+    registry_catalog: StrategyProcessRegistryCatalog,
+) -> ProcessConfigModel:
+    """Project a conservative effective role for status-only surfaces.
+
+    Runtime lifecycle paths reject conflicting identities. Read paths instead
+    preserve visibility while projecting every independent strategy signal as
+    STRATEGY, including one carried by a conflicting identity, so a malformed
+    strategy row cannot masquerade as shared CORE infrastructure. A conflict
+    containing only CORE signals remains shared CORE on the read projection.
+
+    Args:
+        config: Persisted or synthesized process configuration.
+        registry_catalog: Immutable registry snapshot shared by the read.
+
+    Returns:
+        Original config or a conservative STRATEGY-role copy.
+    """
+    if is_executor_template(config.name) or is_executor_instance(config.name):
+        return config
+    try:
+        effective_config, _classification = _classify_effective_process_config(
+            config,
+            registry_catalog,
+        )
+        return effective_config
+    except StrategyScopeError:
+        try:
+            classification = classify_strategy_process(
+                raw_role=config.role,
+                class_path=config.class_path,
+                raw_parameters=config.parameters,
+                registry_context=StrategyProcessRegistryContext(
+                    registry_name=config.name,
+                    registry_fallback_name=config.template,
+                    registry_catalog=registry_catalog,
+                ),
+                conservative_read_projection=True,
+            )
+        except StrategyScopeError:
+            return config
+        if not classification.treat_as_strategy or config.role is ProcessRoleEnum.STRATEGY:
+            return config
+        return _copy_process_config_with_parameters(
+            config,
+            config.parameters,
+            role=ProcessRoleEnum.STRATEGY,
+        )
+
+
+def _process_start_attestation_matches(
+    expected: ProcessStartAttestation,
+    actual: ProcessStartAttestation,
+) -> bool:
+    """Return whether a launch reload matches its authorized snapshot.
+
+    SQL-backed preflights carry an exact persisted-value digest. The limited
+    identity comparison remains only for non-SQL catalogue fallbacks, which do
+    not expose a serialized Setting row.
+    """
+    if expected.exists != actual.exists or expected.treat_as_strategy != actual.treat_as_strategy:
+        return False
+    if expected.configuration_digest is not None:
+        return expected.configuration_digest == actual.configuration_digest
+    return (
+        expected.class_path == actual.class_path
+        and expected.method == actual.method
+        and expected.template == actual.template
+    )
+
+
+def _configuration_changed_result(name: str) -> ProcessStartResult:
+    """Return the stable refusal for a stale authorized process snapshot."""
+    return ProcessStartResult(
+        status=StartProcessStatusEnum.ERROR,
+        message=(
+            f"Process '{name}' configuration changed after authorization; retry the start request"
+        ),
+    )
+
+
+def _stopped_during_start_result(name: str) -> ProcessStartResult:
+    """Return the stable refusal when a newer stop overtook a start."""
+    return ProcessStartResult(
+        status=StartProcessStatusEnum.ERROR,
+        message=f"Process '{name}' was stopped during start",
+    )
+
+
+def _persisted_snapshot_changed(
+    expected: ProcessStartAttestation | None,
+    actual_digest: str,
+) -> bool:
+    """Return whether an exact SQL-backed preflight observed different bytes."""
+    if expected is None:
+        return False
+    if not expected.exists:
+        return True
+    return (
+        expected.configuration_digest is not None and expected.configuration_digest != actual_digest
+    )
+
+
+def _decode_process_config(
+    name: str,
+    serialized_config: str,
+) -> dict[str, Any] | ProcessStartResult:
+    """Decode one persisted process object into a controlled result."""
+    try:
+        decoded = json.loads(serialized_config)
+    except json.JSONDecodeError:
+        return ProcessStartResult(
+            status=StartProcessStatusEnum.ERROR,
+            message=f"Process '{name}' has invalid persisted configuration",
+        )
+    if not isinstance(decoded, dict):
+        return ProcessStartResult(
+            status=StartProcessStatusEnum.ERROR,
+            message=f"Process '{name}' has invalid persisted configuration",
+        )
+    return cast(dict[str, Any], decoded)
+
+
+def _build_persisted_source_for_manual_start(
+    name: str,
+    config_dict: dict[str, Any],
+) -> ProcessConfigModel | ProcessStartResult:
+    """Validate the raw persisted row before any runtime override is applied."""
+    try:
+        return build_process_config_from_dict(
+            name,
+            config_dict,
+            get_registered_processes().get(name),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if config_dict.get("enabled") is False:
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=(
+                    f"Process '{name}' has a damaged disabled configuration "
+                    "retained only for stop convergence"
+                ),
+            )
+        return ProcessStartResult(
+            status=StartProcessStatusEnum.ERROR,
+            message=f"Process '{name}' has invalid persisted configuration: {exc}",
+        )
 
 
 class CoreProcessStartupError(RuntimeError):
@@ -406,6 +786,31 @@ class _PerWalletStartTarget:
     entry: ProcessRegistryEntry
 
 
+@dataclass(frozen=True, slots=True)
+class _PersistedRestartSource:
+    """Persisted desired snapshot associated with a cached watchdog config."""
+
+    configuration_digest: str | None
+    effective_generation: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistedProcessSnapshot:
+    """Exact active Setting value and its normalized process projection."""
+
+    serialized_value: str
+    config: ProcessConfigModel | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistedRestartRefresh:
+    """Fresh ownership decision and launch input for one watchdog respawn."""
+
+    launch_config: ProcessConfigModel
+    persisted_config: ProcessConfigModel
+    source: _PersistedRestartSource
+
+
 class ProcessLauncherService:
     """Service for launching and managing application processes.
 
@@ -427,12 +832,12 @@ class ProcessLauncherService:
         ``asyncio.Lock`` obtained from :meth:`_restart_lock_for`.
         Single-loop asyncio makes a synchronous check-and-set atomic.
 
-        NO-REENTRANCY RULE: only :meth:`_maybe_schedule_restart`,
-        :meth:`_delayed_restart`, :meth:`start_process_by_name`,
-        :meth:`stop_process_by_name`, and :meth:`stop_all_processes`
-        acquire ``_restart_lock_for``. :meth:`start_process` and the
-        internal stop primitive used INSIDE a locked region MUST NOT
-        acquire it (the lock is not reentrant). The backoff
+        NO-REENTRANCY RULE: lifecycle entrypoints and reconcile/watchdog
+        transactions acquire ``_restart_lock_for`` before calling their
+        lock-owned primitives. :meth:`start_process`,
+        :meth:`_stop_process_by_name_locked`, and
+        :meth:`_start_resolved_reconcile_locked` used INSIDE a locked region
+        MUST NOT acquire it (the lock is not reentrant). The backoff
         ``asyncio.sleep`` in :meth:`_delayed_restart` stays OUTSIDE the
         lock so a stop can cancel it cleanly. No path acquires two
         different name-locks, so there is no cross-name deadlock.
@@ -471,8 +876,10 @@ class ProcessLauncherService:
         self._total_failed_restarts: dict[str, int] = {}
         self._restart_uptime_start: dict[str, float] = {}
         self._restart_configs: dict[str, ProcessConfigModel] = {}
+        self._persisted_restart_sources: dict[str, _PersistedRestartSource] = {}
         self._restart_tasks: dict[str, asyncio.Task[None]] = {}
         self._restart_locks: dict[str, asyncio.Lock] = {}
+        self._stop_request_generation: dict[str, int] = {}
         self._psutil_handles: dict[str, psutil.Process] = {}
         self._process_metrics: dict[str, tuple[int | None, float | None]] = {}
         self._run_recorder = ProcessRunRecorder(settings)
@@ -489,6 +896,7 @@ class ProcessLauncherService:
         self._terminal_no_restart_generation: dict[str, str] = {}
         self._finalized_run_ids: dict[str, None] = {}
         self._launch_generation: dict[str, int] = {}
+        self._launch_commit_generation: dict[str, int] = {}
 
     def set_msg_publisher(self, publisher: MessagePublisher | None) -> None:
         """Inject the bus publisher used for processes/strategies fanout.
@@ -566,9 +974,14 @@ class ProcessLauncherService:
             per-wallet instances, each carrying any sampled RSS/CPU.
         """
         configs = await self.get_process_configs()
+        registry_catalog = build_strategy_process_registry_catalog()
         items: list[ProcessSummaryItem] = []
         seen: set[str] = set()
-        for config in configs:
+        for persisted_config in configs:
+            config = _with_effective_process_role_for_read(
+                persisted_config,
+                registry_catalog,
+            )
             name = config.name
             rss, cpu = self._process_metrics.get(name, (None, None))
             items.append(
@@ -585,9 +998,13 @@ class ProcessLauncherService:
                 )
             )
             seen.add(name)
-        for name, instance_config in self.instance_configs.items():
+        for name, persisted_instance_config in self.instance_configs.items():
             if name in seen:
                 continue
+            instance_config = _with_effective_process_role_for_read(
+                persisted_instance_config,
+                registry_catalog,
+            )
             rss, cpu = self._process_metrics.get(name, (None, None))
             items.append(
                 ProcessSummaryItem(
@@ -608,11 +1025,12 @@ class ProcessLauncherService:
     async def emit_summary_snapshot(self) -> None:
         """Emit one cross-coordinator summary snapshot now (public wrapper).
 
-        Container entrypoints without PROCESS children (the strategies
-        engine runs THREAD-mode tasks) drive a periodic loop through
-        this wrapper so the API-side ``RemoteSummaryCache`` (15s TTL)
-        keeps seeing fresh coord snapshots; the native-process monitor
-        only emits when subprocesses exist.
+        Container entrypoints whose current workload has no PROCESS child
+        drive a periodic loop through this wrapper. In particular, the
+        strategies engine honors each strategy's persisted mode, so it may
+        have only THREAD children. The loop keeps the API-side
+        ``RemoteSummaryCache`` (15s TTL) fresh when the native-process monitor
+        has no subprocess from which to trigger snapshots.
         """
         await self._emit_summary_snapshot()
 
@@ -697,9 +1115,16 @@ class ProcessLauncherService:
         topic = f"{_STRATEGIES_LIST_STREAM}.{self.coordinator_topic_slug()}"
         try:
             configs = await self.get_process_configs()
-            class_paths = sorted(
-                {config.class_path for config in configs if config.role is ProcessRoleEnum.STRATEGY}
-            )
+            registry_catalog = build_strategy_process_registry_catalog()
+            strategy_class_paths: set[str] = set()
+            for config in configs:
+                effective_config = _with_effective_process_role_for_read(
+                    config,
+                    registry_catalog,
+                )
+                if effective_config.role is ProcessRoleEnum.STRATEGY:
+                    strategy_class_paths.add(effective_config.class_path)
+            class_paths = sorted(strategy_class_paths)
             tracker = publisher.tracker
             payload = StrategyListEventData(
                 session_id=tracker.session_id,
@@ -1075,32 +1500,29 @@ class ProcessLauncherService:
     async def get_process_configs(self) -> list[ProcessConfigModel]:
         """Load process configurations from database.
 
-        Executor templates have ``enabled`` forced to ``False`` at read
-        time and any ``wallet_public_id`` leak is stripped from
-        ``parameters``. Templates are config-only — never directly
-        runnable — so the persisted ``enabled=True`` flag from the
-        legacy single-wallet era must not flow back into
-        :meth:`start_all_processes` (which would try to launch the
-        template directly, defeating the per-wallet design). Stripping
-        the wallet leak keeps the template a clean source of operator
-        defaults shared across all wallets on that exchange.
+        Persisted rows occupying a synthetic per-wallet executor identity are
+        omitted with an error log. Executor templates have ``enabled`` forced
+        to ``False`` at read time and any ``wallet_public_id`` leak is stripped
+        from ``parameters``. Templates are config-only — never directly
+        runnable — so the persisted ``enabled=True`` flag from the legacy
+        single-wallet era must not flow back into :meth:`start_all_processes`
+        (which would try to launch the template directly, defeating the
+        per-wallet design). Stripping the wallet leak keeps the template a
+        clean source of operator defaults shared across all wallets on that
+        exchange.
 
         Returns:
-            List of ProcessConfigModel instances with executor
-            templates normalized.
+            Safe ProcessConfigModel instances with executor templates
+            normalized and reserved synthetic identities omitted.
         """
         configs = await get_process_configs(self.settings)
+        registry = get_registered_processes()
+        safe_configs: list[ProcessConfigModel] = []
         for config in configs:
-            if not is_executor_template(config.name):
-                continue
-            config.enabled = False
-            if "wallet_public_id" in config.parameters:
-                config.parameters = {
-                    key: value
-                    for key, value in config.parameters.items()
-                    if key != "wallet_public_id"
-                }
-        return configs
+            safe_config = _normalize_persisted_executor_boundary(config, registry)
+            if safe_config is not None:
+                safe_configs.append(safe_config)
+        return safe_configs
 
     def import_class(
         self,
@@ -1139,6 +1561,7 @@ class ProcessLauncherService:
             self.active_runs.get(config.name),
             self._launch_generation.get(config.name),
         )
+        self._record_launch_commit(config.name)
         logger.info(f"Process '{config.name}' started as async task")
         await asyncio.sleep(0.1)
         if not task.done():
@@ -1151,6 +1574,15 @@ class ProcessLauncherService:
         if exception is not None:
             raise exception
 
+    async def _run_sync_method_in_executor(self, method: Any) -> None:
+        """Run one synchronous process method in the default executor.
+
+        Args:
+            method: Synchronous bound process method.
+        """
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, method)
+
     async def _start_as_sync_executor(self, config: ProcessConfigModel, method: Any) -> None:
         """Start a sync method in a thread executor.
 
@@ -1158,9 +1590,86 @@ class ProcessLauncherService:
             config: Process configuration.
             method: Sync method to run.
         """
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, method)
+        task = asyncio.create_task(self._run_sync_method_in_executor(method))
+        self.process_tasks[config.name] = task
+        self._register_task_completion(
+            config.name,
+            task,
+            self.active_runs.get(config.name),
+            self._launch_generation.get(config.name),
+        )
+        self._record_launch_commit(config.name)
+        await asyncio.shield(task)
         logger.info(f"Process '{config.name}' started in thread executor")
+
+    def _record_launch_commit(self, name: str) -> None:
+        """Commit an exact launch only after its retained owner is installed.
+
+        Args:
+            name: Process name whose task or native instance now owns launch.
+        """
+        self._launch_commit_generation[name] = self._launch_generation[name]
+        self._terminal_no_restart_generation.pop(name, None)
+
+    def _has_exact_launch_commit(
+        self,
+        config: ProcessConfigModel,
+        launch_generation: int,
+    ) -> bool:
+        """Return whether an exact launch retains a live or terminal owner.
+
+        Args:
+            config: Effective launch configuration.
+            launch_generation: Exact launch counter value to attest.
+
+        Returns:
+            True when that exact generation crossed the retained-owner boundary.
+        """
+        name = config.name
+        if self._launch_commit_generation.get(name) != launch_generation:
+            return False
+        return self._launch_generation.get(name) == launch_generation
+
+    async def _start_process_across_commit(self, config: ProcessConfigModel) -> None:
+        """Start one process without misclassifying a committed tail failure.
+
+        The raw start primitive can still await summary or run-record work after
+        it installs the retained task or subprocess owner. An ordinary failure
+        in that tail is therefore a successful dispatch, not a failed spawn.
+        Cancellation and other control-flow exceptions always propagate after
+        the committed native monitor is armed.
+
+        Args:
+            config: Effective configuration to launch.
+
+        Raises:
+            BaseException: Any pre-commit failure or control-flow exception.
+        """
+        observed_launch_generation = self._launch_generation.get(config.name, 0)
+        try:
+            await self.start_process(config)
+        except BaseException as exc:
+            current_generation = self._launch_generation.get(config.name, 0)
+            committed = current_generation > observed_launch_generation and (
+                self._has_exact_launch_commit(config, current_generation)
+            )
+            if not committed:
+                raise
+            self._start_native_process_monitoring()
+            if not isinstance(exc, Exception):
+                raise
+            logger.warning(
+                "Process '{}' crossed its launch commit before post-start failure: {}",
+                config.name,
+                exc,
+            )
+            return
+        current_generation = self._launch_generation.get(config.name, 0)
+        if current_generation > observed_launch_generation and self._has_exact_launch_commit(
+            config,
+            current_generation,
+        ):
+            self._start_native_process_monitoring()
 
     def _cleanup_failed_start(self, config_name: str) -> None:
         """Remove process from all tracking dicts after a failed start.
@@ -1216,6 +1725,7 @@ class ProcessLauncherService:
         process_info.run_public_id = self.active_runs.get(config.name)
         process_info.launch_generation = self._launch_generation.get(config.name)
         self.started_processes[config.name] = process_info
+        self._record_launch_commit(config.name)
 
     async def _start_in_process(self, config: ProcessConfigModel) -> None:
         """Instantiate the class and launch as async task or thread executor.
@@ -1224,17 +1734,26 @@ class ProcessLauncherService:
             config: Process configuration.
         """
         process_class = self.import_class(config.class_path, config.name, config.template)
+        executor_runtime = is_executor_runtime_class(
+            process_class,
+            get_registered_processes(),
+        )
+        if executor_runtime != is_executor_instance(config.name):
+            detail = (
+                "cannot use a credential-backed executor runtime"
+                if executor_runtime
+                else "requires a credential-backed executor runtime"
+            )
+            raise ValueError(f"Process '{config.name}' {detail}")
         validated_params = self._validate_parameters(config)
         process_instance = process_class(**validated_params)
         self._inject_market_persist_policy(process_instance, config.name)
         method = getattr(process_instance, config.method)
+        self.started_processes[config.name] = process_instance
         if inspect.iscoroutinefunction(method):
             await self._start_as_async_task(config, method)
         else:
             await self._start_as_sync_executor(config, method)
-        self.started_processes[config.name] = process_instance
-        if config.name not in self.process_tasks:
-            await self._finalize_process_run(config.name, ProcessRunStatusEnum.SUCCEEDED)
 
     def _is_one_shot_completed(self, config: ProcessConfigModel) -> bool:
         """Check whether a one-shot process has already completed.
@@ -1342,11 +1861,12 @@ class ProcessLauncherService:
         """
         if not self._is_one_shot_completed(config):
             return
-        await self._finalize_process_run(config.name, ProcessRunStatusEnum.SUCCEEDED)
         self.started_processes.pop(config.name, None)
         self.process_lifecycles.pop(config.name, None)
         self.process_roles.pop(config.name, None)
+        self._record_terminal_no_restart(config)
         self._clear_watchdog_state(config.name)
+        await self._finalize_process_run(config.name, ProcessRunStatusEnum.SUCCEEDED)
 
     async def start_process(self, config: ProcessConfigModel) -> None:
         """Start a single process from configuration.
@@ -1406,7 +1926,13 @@ class ProcessLauncherService:
                 when a live predecessor cannot be reaped — the successor
                 must not start while the name is still live.
         """
-        if is_delegate_process(config.tags) and config.mode != ProcessModeEnum.PROCESS:
+        _validate_startable_process_config(config, get_registered_processes())
+        config = _with_effective_process_role(config)
+        if (
+            config.role is not ProcessRoleEnum.STRATEGY
+            and is_delegate_process(config.tags)
+            and config.mode != ProcessModeEnum.PROCESS
+        ):
             raise ValueError(f"Delegate process '{config.name}' requires process mode")
         await self._reap_superseded_instance(config.name)
         self._launch_generation[config.name] = self._launch_generation.get(config.name, 0) + 1
@@ -1416,6 +1942,7 @@ class ProcessLauncherService:
         self._restart_uptime_start[config.name] = _monotonic()
         started = False
         public_id: str | None = None
+        launch_generation = self._launch_generation[config.name]
         try:
             public_id = await self._try_create_run_record(config)
             logger.info(
@@ -1435,11 +1962,14 @@ class ProcessLauncherService:
                 logger.info(f"Note for '{config.name}': {config.note}")
             started = True
             self._unpark(config.name)
+            self._reconcile_start_failures.pop(config.name, None)
         except Exception as exc:
-            await self._handle_start_failure(config.name, public_id, exc)
+            if not self._has_exact_launch_commit(config, launch_generation):
+                await self._handle_start_failure(config.name, public_id, exc)
             raise
         finally:
-            if not started and config.name in self.active_runs:
+            launch_committed = self._has_exact_launch_commit(config, launch_generation)
+            if not started and not launch_committed and config.name in self.active_runs:
                 self._cleanup_failed_start(config.name)
                 await self._finalize_process_run(
                     config.name,
@@ -1471,14 +2001,13 @@ class ProcessLauncherService:
         ``STRATEGY`` selects ONLY role-STRATEGY processes — the
         dedicated strategies container's profile.
 
-        Independently of the profile, ``zmq_broker_embedded=False``
-        excludes the ``zmq_broker`` process (:func:`is_zmq_broker`) and
-        ``strategies_embedded=False`` excludes role-STRATEGY processes
-        on the API and ALL branches: a dedicated container then owns
-        them, this node must never start duplicates, and ownership
-        resolution treats them as remotely managed. Both checks use
-        ``is False`` so mocked settings fall through to the embedded
-        (permissive) behaviour.
+        After the dedicated FEED/STRATEGY/DELEGATE profiles, effective
+        STRATEGY role takes precedence over incidental publisher, delegate,
+        or broker tags. API/ALL own it exactly when
+        ``strategies_embedded`` is not false; otherwise the dedicated
+        strategies container owns it. Non-strategy broker routing then honors
+        ``zmq_broker_embedded=False``. Both flags use ``is False`` so mocked
+        settings fall through to the embedded (permissive) behaviour.
 
         Args:
             config: The process configuration under consideration.
@@ -1488,18 +2017,17 @@ class ProcessLauncherService:
         """
         profile = self.settings.process_autostart_profile
         if profile is ProcessAutostartProfileEnum.FEED:
-            return is_market_data_publisher(config.tags)
+            return config.role is not ProcessRoleEnum.STRATEGY and is_market_data_publisher(
+                config.tags
+            )
         if profile is ProcessAutostartProfileEnum.STRATEGY:
             return config.role is ProcessRoleEnum.STRATEGY
         if profile is ProcessAutostartProfileEnum.DELEGATE:
-            return is_delegate_process(config.tags)
+            return config.role is not ProcessRoleEnum.STRATEGY and is_delegate_process(config.tags)
+        if config.role is ProcessRoleEnum.STRATEGY:
+            return getattr(self.settings, "strategies_embedded", True) is not False
         if getattr(self.settings, "zmq_broker_embedded", True) is False and is_zmq_broker(
             config.tags
-        ):
-            return False
-        if (
-            getattr(self.settings, "strategies_embedded", True) is False
-            and config.role is ProcessRoleEnum.STRATEGY
         ):
             return False
         if profile is ProcessAutostartProfileEnum.API:
@@ -1509,7 +2037,10 @@ class ProcessLauncherService:
         return True
 
     async def _resolve_autostart_strategy_scope(
-        self, config: ProcessConfigModel
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None = None,
+        registry_catalog: StrategyProcessRegistryCatalog | None = None,
     ) -> ProcessConfigModel:
         """Return ``config`` with boot-time strategy wallet scope resolved.
 
@@ -1520,6 +2051,8 @@ class ProcessLauncherService:
 
         Args:
             config: Enabled process configuration selected for autostart.
+            classification: Optional classification already computed for this config.
+            registry_catalog: Optional loop-local immutable registry snapshot.
 
         Returns:
             Original or copied config with resolved strategy wallet params.
@@ -1529,14 +2062,28 @@ class ProcessLauncherService:
             WalletUnresolvedError: No wallet matched the boot lookup scope.
             WalletAmbiguousError: More than one wallet matched the boot lookup scope.
         """
-        classification = classify_strategy_process(
-            raw_role=config.role,
-            class_path=config.class_path,
-            raw_parameters=config.parameters,
-            registry_name=config.template or config.name,
-        )
+        if classification is None:
+            classification = classify_strategy_process(
+                raw_role=config.role,
+                class_path=config.class_path,
+                raw_parameters=config.parameters,
+                registry_context=StrategyProcessRegistryContext(
+                    registry_name=config.name,
+                    registry_fallback_name=config.template,
+                    registry_catalog=registry_catalog,
+                ),
+            )
         if not classification.treat_as_strategy:
             return config
+        effective_config = (
+            config
+            if config.role is ProcessRoleEnum.STRATEGY
+            else _copy_process_config_with_parameters(
+                config,
+                config.parameters,
+                role=ProcessRoleEnum.STRATEGY,
+            )
+        )
         repository = get_repository(self.settings.db_url)
         scope = await enforce_classified_strategy_scope_complete(
             repository,
@@ -1548,8 +2095,39 @@ class ProcessLauncherService:
         )
         parameters = cast(JsonObject, dict(cast(dict[str, object], scope.parameters)))
         return _copy_process_config_with_parameters(
-            config,
+            effective_config,
             parameters,
+        )
+
+    async def _apply_boot_persisted_config(
+        self,
+        persisted_config: ProcessConfigModel,
+        launch_config: ProcessConfigModel,
+        registry_catalog: StrategyProcessRegistryCatalog,
+    ) -> bool:
+        """Arm and apply one boot launch from an exact persisted source.
+
+        Args:
+            persisted_config: Configuration row loaded from durable settings.
+            launch_config: Effective scope- and mode-resolved launch config.
+            registry_catalog: Immutable registry snapshot for source identity.
+
+        Returns:
+            True when the launch committed, False when a concurrent stop won.
+        """
+        self._arm_desired_running(launch_config.name)
+        source = self._persisted_restart_source(
+            persisted_config,
+            registry_catalog=registry_catalog,
+        )
+        resolved = _PersistedRestartRefresh(
+            launch_config=launch_config,
+            persisted_config=persisted_config,
+            source=source,
+        )
+        return await self._apply_persisted_launch_transaction(
+            resolved,
+            self._stop_request_generation.get(persisted_config.name, 0),
         )
 
     async def start_all_processes(self) -> None:
@@ -1564,6 +2142,7 @@ class ProcessLauncherService:
         """
         configs = await self.get_process_configs()
         registry = get_registered_processes()
+        registry_catalog = build_strategy_process_registry_catalog(registry)
         configs_with_priority = [
             (config, registry[config.name].priority if config.name in registry else 50)
             for config in configs
@@ -1580,16 +2159,45 @@ class ProcessLauncherService:
             if not config.enabled:
                 disabled_count += 1
                 continue
-            if not self.autostart_includes(config):
-                filtered_count += 1
-                continue
+            effective_config = config
             try:
-                process_config = await self._resolve_autostart_strategy_scope(config)
-                self._arm_desired_running(process_config.name)
-                await self.start_process(process_config)
-                self._record_applied_nonce(process_config)
-                started_count += 1
-            except StrategyScopeError, WalletAmbiguousError, WalletUnresolvedError:
+                effective_config, classification = _classify_effective_process_config(
+                    config,
+                    registry_catalog,
+                )
+                if not self.autostart_includes(effective_config):
+                    filtered_count += 1
+                    continue
+                process_config = await self._resolve_autostart_strategy_scope(
+                    effective_config,
+                    classification,
+                    registry_catalog,
+                )
+                started_count += int(
+                    await self._apply_boot_persisted_config(
+                        config,
+                        process_config,
+                        registry_catalog,
+                    )
+                )
+            except StrategyScopeError as exc:
+                logger.warning(
+                    "process {} not started: strategy scope resolution failed: {}",
+                    config.name,
+                    exc.detail,
+                )
+                failed_count += 1
+                conservative_config = _with_effective_process_role_for_read(
+                    config,
+                    registry_catalog,
+                )
+                if (
+                    self.autostart_includes(conservative_config)
+                    and conservative_config.role is ProcessRoleEnum.CORE
+                    and conservative_config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
+                ):
+                    failed_core_names.append(config.name)
+            except WalletAmbiguousError, WalletUnresolvedError:
                 logger.warning(
                     "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
                     config.name,
@@ -1598,8 +2206,8 @@ class ProcessLauncherService:
             except Exception as e:
                 logger.error(f"Failed to start process '{config.name}': {e}")
                 failed_count += 1
-                is_core = config.role is ProcessRoleEnum.CORE
-                is_long_running = config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
+                is_core = effective_config.role is ProcessRoleEnum.CORE
+                is_long_running = effective_config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
                 if is_core and is_long_running:
                     failed_core_names.append(config.name)
         logger.info(
@@ -1612,19 +2220,20 @@ class ProcessLauncherService:
             raise CoreProcessStartupError(failed_core_names)
 
     async def start_feed_publishers(self) -> None:
-        """Start every enabled market-data publisher as its own OS subprocess.
+        """Start enabled non-strategy market-data publishers as OS subprocesses.
 
         The dedicated feed-container entrypoint. Loads the synced process
-        configs, keeps only enabled market-data publishers (identified by
-        :func:`is_market_data_publisher`), and starts each one with its
-        mode forced to ``PROCESS`` so it runs in a separate interpreter
+        configs, keeps enabled market-data publishers (identified by
+        :func:`is_market_data_publisher`), excludes any effective STRATEGY,
+        and starts each remaining row with its mode forced to ``PROCESS`` so it
+        runs in a separate interpreter
         with its own GIL and uvloop event loop — and therefore its own
         CPU core. This is what lifts the single event-loop ceiling: the
         publishers no longer share one loop with each other or the API.
 
         Unlike :meth:`start_all_processes` this ignores the autostart
-        profile (the feed container always wants publishers) and ignores
-        each config's registered mode (always ``PROCESS``). Native
+        profile (the feed container always wants non-strategy publishers) and
+        ignores each included config's registered mode (always ``PROCESS``). Native
         subprocess monitoring is started so a publisher that exits is
         detected, and :meth:`start_process` records the desired-state
         ``RUNNING`` marker so the watchdog supervises each publisher.
@@ -1638,10 +2247,11 @@ class ProcessLauncherService:
         failures escalate the same way as :meth:`start_all_processes`.
 
         Raises:
-            CoreProcessStartupError: If any market-data publisher (all
-                CORE, long-running) fails to spawn.
+            CoreProcessStartupError: If any included non-strategy market-data
+                publisher (normally CORE and long-running) fails to spawn.
         """
         configs = await self.get_process_configs()
+        registry_catalog = build_strategy_process_registry_catalog()
         publishers = [
             config for config in configs if config.enabled and is_market_data_publisher(config.tags)
         ]
@@ -1651,16 +2261,44 @@ class ProcessLauncherService:
         started_count = 0
         failed_core_names: list[str] = []
         for config in publishers:
-            process_config = _copy_process_config_with_mode(config, ProcessModeEnum.PROCESS)
+            effective_config = config
             try:
-                self._arm_desired_running(process_config.name)
-                await self.start_process(process_config)
-                self._record_applied_nonce(process_config)
-                started_count += 1
+                effective_config, _classification = _classify_effective_process_config(
+                    config,
+                    registry_catalog,
+                )
+                if effective_config.role is ProcessRoleEnum.STRATEGY:
+                    logger.warning(
+                        "Feed container: skipping strategy-classified publisher '{}'",
+                        config.name,
+                    )
+                    continue
+                process_config = _copy_process_config_with_mode(
+                    effective_config,
+                    ProcessModeEnum.PROCESS,
+                )
+                started_count += int(
+                    await self._apply_boot_persisted_config(
+                        config,
+                        process_config,
+                        registry_catalog,
+                    )
+                )
+            except StrategyScopeError as exc:
+                logger.error(
+                    "Feed container: publisher '{}' has invalid runtime identity: {}",
+                    config.name,
+                    exc.detail,
+                )
+                if (
+                    config.role is ProcessRoleEnum.CORE
+                    and config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
+                ):
+                    failed_core_names.append(config.name)
             except Exception as e:
                 logger.error(f"Failed to start publisher '{config.name}': {e}")
-                is_core = config.role is ProcessRoleEnum.CORE
-                is_long_running = config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
+                is_core = effective_config.role is ProcessRoleEnum.CORE
+                is_long_running = effective_config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
                 if is_core and is_long_running:
                     failed_core_names.append(config.name)
         logger.info(
@@ -1696,25 +2334,36 @@ class ProcessLauncherService:
         return task is not None and not task.done()
 
     async def _prepare_owned_config_for_start(
-        self, config: ProcessConfigModel
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None = None,
+        registry_catalog: StrategyProcessRegistryCatalog | None = None,
     ) -> ProcessConfigModel:
         """Apply the boot-equivalent scope + mode transforms before a start.
 
         Mirrors the boot start paths so a reconcile start is identical to
         autostart: strategy configs go through
         :meth:`_resolve_autostart_strategy_scope` (operator/wallet/grant,
-        fail-closed), and market-data publishers are forced to ``PROCESS``
-        mode (they default to thread) exactly as
+        fail-closed), and non-strategy market-data publishers are forced to
+        ``PROCESS`` mode (they default to thread) exactly as
         :meth:`start_feed_publishers` does. Any other config is unchanged.
 
         Args:
             config: The owned config about to be started.
+            classification: Optional classification already computed for this config.
+            registry_catalog: Optional loop-local immutable registry snapshot.
 
         Returns:
             The scope- and mode-resolved config to spawn.
         """
-        prepared = await self._resolve_autostart_strategy_scope(config)
-        if is_market_data_publisher(prepared.tags):
+        prepared = await self._resolve_autostart_strategy_scope(
+            config,
+            classification,
+            registry_catalog,
+        )
+        if prepared.role is not ProcessRoleEnum.STRATEGY and is_market_data_publisher(
+            prepared.tags
+        ):
             prepared = _copy_process_config_with_mode(prepared, ProcessModeEnum.PROCESS)
         return prepared
 
@@ -1733,11 +2382,204 @@ class ProcessLauncherService:
         Args:
             config: The config whose process was just started.
         """
-        self._terminal_no_restart_generation.pop(config.name, None)
+        if (
+            config.lifecycle is not ProcessLifecycleEnum.ONE_SHOT
+            and self._desired_state.get(config.name) is _DesiredState.RUNNING
+        ):
+            self._terminal_no_restart_generation.pop(config.name, None)
         if config.restart_nonce is not None:
             self._last_applied_restart_nonce[config.name] = config.restart_nonce
 
-    async def _reconcile_start_owned(self, config: ProcessConfigModel) -> bool:
+    def _adopt_terminal_reconcile_generation(self, config: ProcessConfigModel) -> bool:
+        """Adopt an already-completed terminal generation as reconcile baseline."""
+        name = config.name
+        if self._terminal_no_restart_generation.get(name) != self._config_generation(config):
+            return False
+        nonce = config.restart_nonce
+        if nonce is None:
+            self._last_applied_restart_nonce.pop(name, None)
+            self._reconcile_attempted_nonce.pop(name, None)
+        else:
+            self._last_applied_restart_nonce[name] = nonce
+            self._reconcile_attempted_nonce[name] = nonce
+        self._reconcile_start_failures.pop(name, None)
+        return True
+
+    def _reconcile_restart_gate(
+        self,
+        config: ProcessConfigModel,
+        observed_stop_generation: int,
+    ) -> bool | None:
+        """Classify a locked restart as rejected, already applied, or pending."""
+        name = config.name
+        if self._stop_request_generation.get(name, 0) != observed_stop_generation:
+            return False
+        if self._adopt_terminal_reconcile_generation(config):
+            return True
+        nonce = config.restart_nonce
+        if nonce is not None and self._last_applied_restart_nonce.get(name) == nonce:
+            self._reconcile_start_failures.pop(name, None)
+            return True
+        return None
+
+    async def _resolve_reconcile_start_input(
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None,
+        registry_catalog: StrategyProcessRegistryCatalog | None,
+    ) -> _PersistedRestartRefresh | None:
+        """Prepare a reconcile start from a freshly re-attested Setting.
+
+        Production reconcile calls carry their immutable registry catalog. In
+        that path the exact active Setting is reloaded before scope resolution,
+        checked for enabled local ownership and the expected effective
+        generation, then reloaded once more after the potentially awaiting
+        strategy grant validation. A queued reconcile decision therefore cannot
+        launch after the row was disabled, edited, malformed, or handed to a
+        different coordinator.
+
+        Direct trusted callers without a catalog retain the unit-level primitive
+        behaviour and prepare the supplied config without a database round trip.
+        """
+        if registry_catalog is None:
+            prepared = await self._prepare_owned_config_for_start(
+                config,
+                classification,
+                registry_catalog,
+            )
+            return _PersistedRestartRefresh(
+                launch_config=prepared,
+                persisted_config=config,
+                source=self._persisted_restart_source(config),
+            )
+        snapshot = await self._load_current_persisted_snapshot(config.name)
+        if snapshot is None or snapshot.config is None or not snapshot.config.enabled:
+            return None
+        current_config, current_classification = _classify_effective_process_config(
+            snapshot.config,
+            registry_catalog,
+        )
+        if not self.autostart_includes(current_config):
+            return None
+        if self._config_generation(current_config) != self._config_generation(config):
+            return None
+        prepared = await self._prepare_owned_config_for_start(
+            current_config,
+            current_classification,
+            registry_catalog,
+        )
+        confirmed_serialized_value = await self._load_process_setting_value_by_name(config.name)
+        if confirmed_serialized_value is None or process_configuration_digest(
+            confirmed_serialized_value
+        ) != process_configuration_digest(snapshot.serialized_value):
+            return None
+        return _PersistedRestartRefresh(
+            launch_config=prepared,
+            persisted_config=snapshot.config,
+            source=self._persisted_restart_source(
+                snapshot.config,
+                serialized_value=snapshot.serialized_value,
+                registry_catalog=registry_catalog,
+            ),
+        )
+
+    async def _attest_reconcile_restart_locked(
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None,
+        registry_catalog: StrategyProcessRegistryCatalog | None,
+        observed_stop_generation: int,
+    ) -> _PersistedRestartRefresh | bool:
+        """Re-attest one restart candidate while its per-name lock is held."""
+        decision = self._reconcile_restart_gate(config, observed_stop_generation)
+        if decision is not None:
+            return decision
+        resolved = await self._resolve_reconcile_start_input(
+            config,
+            classification,
+            registry_catalog,
+        )
+        if resolved is None:
+            return False
+        decision = self._reconcile_restart_gate(config, observed_stop_generation)
+        return resolved if decision is None else decision
+
+    async def _start_resolved_reconcile_locked(
+        self,
+        config: ProcessConfigModel,
+        resolved: _PersistedRestartRefresh,
+        observed_stop_generation: int,
+    ) -> bool:
+        """Spawn a re-attested reconcile target while its name lock is held."""
+        name = resolved.persisted_config.name
+        if self._stop_request_generation.get(name, 0) != observed_stop_generation:
+            return False
+        if self._adopt_terminal_reconcile_generation(config):
+            return False
+        self._arm_desired_running(name)
+        observed_launch_generation = self._launch_generation.get(name, 0)
+        try:
+            await self._start_process_with_persisted_source(
+                name,
+                resolved.launch_config,
+                resolved.source,
+            )
+            await self._cancel_restart_tasks_locked(name)
+            if self._restart_spawn_was_overtaken_by_stop(
+                name,
+                observed_stop_generation,
+            ):
+                await self._teardown_started_process(name)
+                self._clear_watchdog_state(name)
+                return False
+            self._record_persisted_lifecycle_outcome(
+                resolved.persisted_config,
+                resolved.source,
+            )
+            self._record_applied_nonce(resolved.persisted_config)
+        except BaseException:
+            await self._settle_interrupted_persisted_launch(
+                resolved,
+                observed_launch_generation,
+                observed_stop_generation,
+            )
+            raise
+        return True
+
+    async def _settle_interrupted_persisted_launch(
+        self,
+        resolved: _PersistedRestartRefresh,
+        observed_launch_generation: int,
+        observed_stop_generation: int,
+    ) -> bool:
+        """Settle a persisted launch interrupted after or before commit.
+
+        Args:
+            resolved: Exact persisted and effective launch configuration.
+            observed_launch_generation: Launch counter before the attempt.
+            observed_stop_generation: Stop fence captured before the attempt.
+
+        Returns:
+            True when a stop won or the exact launch had already committed.
+        """
+        name = resolved.persisted_config.name
+        if self._restart_spawn_was_overtaken_by_stop(name, observed_stop_generation):
+            await self._teardown_started_process(name)
+            self._clear_watchdog_state(name)
+            return True
+        return self._record_exact_persisted_launch_commit(
+            resolved.persisted_config,
+            resolved.source,
+            observed_launch_generation,
+        )
+
+    async def _reconcile_start_owned(
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None = None,
+        registry_catalog: StrategyProcessRegistryCatalog | None = None,
+        observed_stop_generation: int | None = None,
+    ) -> bool:
         """Start an owned config under its per-name lock (scope + mode applied).
 
         Applies scope + mode via :meth:`_prepare_owned_config_for_start`,
@@ -1759,6 +2601,10 @@ class ProcessLauncherService:
 
         Args:
             config: The owned config to start.
+            classification: Optional classification already computed for this config.
+            registry_catalog: Optional loop-local immutable registry snapshot.
+            observed_stop_generation: Stop counter captured by a wider
+                stop/start transaction. When omitted, capture it on entry.
 
         Returns:
             True when the process was actually spawned; False when an in-lock
@@ -1766,46 +2612,116 @@ class ProcessLauncherService:
             restart nonce applied on a no-op).
         """
         name = config.name
+        if observed_stop_generation is None:
+            observed_stop_generation = self._stop_request_generation.get(name, 0)
         async with self._restart_lock_for(name):
             if name in self.started_processes:
                 return False
-            if self._terminal_no_restart_generation.get(name) == self._config_generation(config):
+            if self._adopt_terminal_reconcile_generation(config):
                 return False
-            await self._cancel_restart_tasks_locked(name)
-            prepared = await self._prepare_owned_config_for_start(config)
-            self._arm_desired_running(prepared.name)
-            await self.start_process(prepared)
+            resolved = await self._resolve_reconcile_start_input(
+                config,
+                classification,
+                registry_catalog,
+            )
+            if resolved is None:
+                return False
+            if self._stop_request_generation.get(name, 0) != observed_stop_generation:
+                return False
+            if self._adopt_terminal_reconcile_generation(config):
+                return False
+            started = await self._start_resolved_reconcile_locked(
+                config,
+                resolved,
+                observed_stop_generation,
+            )
+            if not started:
+                return False
         self._start_native_process_monitoring()
-        self._record_applied_nonce(config)
         return True
 
-    async def _reconcile_restart(self, config: ProcessConfigModel) -> None:
+    async def _reconcile_restart(
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None = None,
+        registry_catalog: StrategyProcessRegistryCatalog | None = None,
+    ) -> bool:
         """Bounce a process for an operator restart (its ``restart_nonce`` moved).
 
-        Resets the restart budget and cancels any pending delayed-restart,
-        stops the process if running (which also unparks and clears the
-        watchdog state), then starts it fresh via the scope+mode path. The
-        parked marker is kept until the start succeeds (``start_process``
-        unparks only on success), so a failed explicit restart of a parked
-        process preserves the parked signal. The new nonce is marked applied
-        ONLY when the start actually spawns (inside
-        :meth:`_reconcile_start_owned`): if the stop fails and leaves the
-        process running, the start no-ops and the nonce stays unapplied, so
-        the operator restart is retried on the next tick rather than silently
-        swallowed.
+        Re-attests the exact current Setting under the per-name lock before
+        cancelling recovery or stopping a live predecessor. It re-attests
+        after every awaiting cancellation/stop boundary, then starts through
+        the lock-owned resolved primitive. A concurrent explicit stop wins by
+        advancing the stop-generation fence outside the lock. The new nonce
+        is marked applied only after a successful spawn, or when the same
+        generation already has a terminal marker.
 
         Args:
             config: The owned config to bounce.
+            classification: Optional classification already computed for this config.
+            registry_catalog: Optional loop-local immutable registry snapshot.
+
+        Returns:
+            True when the requested generation is applied; False when a stale
+            Setting or competing stop rejected it without a successor.
         """
         name = config.name
-        self._restart_attempts.pop(name, None)
-        self._total_failed_restarts.pop(name, None)
-        await self._cancel_pending_restart(name)
-        if name in self.started_processes:
-            await self.stop_process_by_name(name)
-        await self._reconcile_start_owned(config)
+        observed_stop_generation = self._stop_request_generation.get(name, 0)
+        async with self._restart_lock_for(name):
+            attested = await self._attest_reconcile_restart_locked(
+                config,
+                classification,
+                registry_catalog,
+                observed_stop_generation,
+            )
+            if isinstance(attested, bool):
+                return attested
+            self._rearm_reconcile_failure_budget_for_nonce(config)
+            self._restart_attempts.pop(name, None)
+            self._total_failed_restarts.pop(name, None)
+            await self._cancel_restart_tasks_locked(name)
+            attested = await self._attest_reconcile_restart_locked(
+                config,
+                classification,
+                registry_catalog,
+                observed_stop_generation,
+            )
+            if isinstance(attested, bool):
+                return attested
+            live_task = self.process_tasks.get(name)
+            if name in self.started_processes or (live_task is not None and not live_task.done()):
+                observed_stop_generation += 1
+                self._stop_request_generation[name] = observed_stop_generation
+                self._desired_state[name] = _DesiredState.STOPPED
+                stop_result, was_strategy = await self._stop_process_by_name_locked(name)
+                if stop_result.status is StopProcessStatusEnum.SUCCESS:
+                    await self._emit_summary_snapshot()
+                    if was_strategy:
+                        await self._emit_strategy_list_snapshot()
+                attested = await self._attest_reconcile_restart_locked(
+                    config,
+                    classification,
+                    registry_catalog,
+                    observed_stop_generation,
+                )
+                if isinstance(attested, bool):
+                    return attested
+            started = await self._start_resolved_reconcile_locked(
+                config,
+                attested,
+                observed_stop_generation,
+            )
+        if started:
+            self._start_native_process_monitoring()
+        return started
 
-    async def _register_reconcile_start_failure(self, config: ProcessConfigModel) -> None:
+    async def _register_reconcile_start_failure(
+        self,
+        config: ProcessConfigModel,
+        *,
+        skip_if_running: bool = False,
+        expected_launch_generation: int | None = None,
+    ) -> None:
         """Count one failed reconcile-driven start; park after the budget.
 
         After ``_RECONCILE_START_FAILURE_BUDGET`` consecutive failures the
@@ -1847,9 +2763,26 @@ class ProcessLauncherService:
         Args:
             config: The owned config whose reconcile convergence just
                 failed (a raised start OR a timed-out, cancelled attempt).
+            skip_if_running: Ignore a superseded start/timeout failure when a
+                newer successor is already live by the time the name lock is
+                acquired. Classification failures leave this false because an
+                invalid desired config must still be accounted while an older
+                instance runs.
+            expected_launch_generation: Ignore a stale classification failure
+                when another start advanced the name's launch generation before
+                accounting acquired the lock.
         """
         name = config.name
         async with self._restart_lock_for(name):
+            if (
+                expected_launch_generation is not None
+                and self._launch_generation.get(name, 0) != expected_launch_generation
+            ):
+                self._reconcile_start_failures.pop(name, None)
+                return
+            if skip_if_running and name in self.started_processes:
+                self._reconcile_start_failures.pop(name, None)
+                return
             failures = self._reconcile_start_failures.get(name, 0) + 1
             self._reconcile_start_failures[name] = failures
             if failures < _RECONCILE_START_FAILURE_BUDGET:
@@ -1866,7 +2799,12 @@ class ProcessLauncherService:
             failures,
         )
 
-    async def _reconcile_one(self, config: ProcessConfigModel) -> None:
+    async def _reconcile_one(
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None = None,
+        registry_catalog: StrategyProcessRegistryCatalog | None = None,
+    ) -> None:
         """Converge a single owned process to its DB desired state (§3 matrix).
 
         The restart-nonce baseline is seeded at boot (:meth:`_record_applied_nonce`
@@ -1886,6 +2824,8 @@ class ProcessLauncherService:
         Args:
             config: An owned process config (caller has already checked
                 :meth:`autostart_includes`).
+            classification: Optional classification already computed for this config.
+            registry_catalog: Optional loop-local immutable registry snapshot.
         """
         name = config.name
         running = name in self.started_processes
@@ -1901,34 +2841,281 @@ class ProcessLauncherService:
             self._reconcile_start_failures.pop(name, None)
             self._terminal_no_restart_generation.pop(name, None)
             return
+        if self._adopt_terminal_reconcile_generation(config):
+            return
         nonce = config.restart_nonce
         if nonce is not None and self._last_applied_restart_nonce.get(name) != nonce:
-            if self._reconcile_attempted_nonce.get(name) != nonce:
-                self._reconcile_attempted_nonce[name] = nonce
-                self._reconcile_start_failures.pop(name, None)
             logger.info("reconcile: bouncing '{}' (restart nonce advanced)", name)
-            self._terminal_no_restart_generation.pop(name, None)
             try:
-                await self._reconcile_restart(config)
+                applied = await self._reconcile_restart(
+                    config,
+                    classification,
+                    registry_catalog,
+                )
             except Exception:
-                await self._register_reconcile_start_failure(config)
+                await self._register_reconcile_start_failure(
+                    config,
+                    skip_if_running=True,
+                )
                 raise
+            if applied:
+                self._reconcile_start_failures.pop(name, None)
+            return
+        if running:
             self._reconcile_start_failures.pop(name, None)
             return
         if (
-            running
-            or self.is_parked(name)
+            self.is_parked(name)
             or self._has_pending_restart(name)
             or self._terminal_no_restart_generation.get(name) == self._config_generation(config)
         ):
             return
         logger.info("reconcile: starting '{}' (enabled and stopped)", name)
         try:
-            await self._reconcile_start_owned(config)
+            await self._reconcile_start_owned(
+                config,
+                classification,
+                registry_catalog,
+            )
         except Exception:
-            await self._register_reconcile_start_failure(config)
+            await self._register_reconcile_start_failure(
+                config,
+                skip_if_running=True,
+            )
             raise
         self._reconcile_start_failures.pop(name, None)
+
+    def _rearm_reconcile_failure_budget_for_nonce(self, config: ProcessConfigModel) -> None:
+        """Reset consecutive convergence failures for one fresh restart nonce."""
+        nonce = config.restart_nonce
+        if nonce is None or self._reconcile_attempted_nonce.get(config.name) == nonce:
+            return
+        self._reconcile_attempted_nonce[config.name] = nonce
+        self._reconcile_start_failures.pop(config.name, None)
+
+    def _skip_unchanged_parked_reconcile(self, config: ProcessConfigModel) -> bool:
+        """Return whether an unchanged parked config remains watchdog-owned."""
+        return (
+            config.enabled
+            and self.is_parked(config.name)
+            and (
+                config.restart_nonce is None
+                or self._last_applied_restart_nonce.get(config.name) == config.restart_nonce
+            )
+        )
+
+    def _has_local_reconcile_residue(self, name: str) -> bool:
+        """Return whether this launcher still owns runtime state for ``name``."""
+        task = self.process_tasks.get(name)
+        return (
+            name in self.started_processes
+            or (task is not None and not task.done())
+            or self._desired_state.get(name) is _DesiredState.RUNNING
+            or self._has_pending_restart(name)
+            or self.is_parked(name)
+        )
+
+    async def _handle_reconcile_scope_failure(
+        self,
+        config: ProcessConfigModel,
+        registry_catalog: StrategyProcessRegistryCatalog,
+        *,
+        reconcile_started: bool,
+        observed_launch_generation: int,
+        error: StrategyScopeError,
+    ) -> None:
+        """Account and log one fail-closed desired-state classification error."""
+        conservative_config = _with_effective_process_role_for_read(
+            config,
+            registry_catalog,
+        )
+        conservative_owner = self.autostart_includes(conservative_config)
+        has_local_residue = self._has_local_reconcile_residue(config.name)
+        if not conservative_owner:
+            await self._release_foreign_reconcile_ownership(conservative_config)
+            if has_local_residue or reconcile_started:
+                logger.error(
+                    "Reconcile of '{}' failed classification; releasing "
+                    "foreign-owned local residue: {}",
+                    config.name,
+                    error,
+                )
+                return
+            logger.debug(
+                "Reconcile ignored externally owned '{}' with invalid classification: {}",
+                config.name,
+                error,
+            )
+            return
+        if config.enabled and not reconcile_started:
+            self._rearm_reconcile_failure_budget_for_nonce(config)
+            await self._register_reconcile_start_failure(
+                conservative_config,
+                expected_launch_generation=observed_launch_generation,
+            )
+        logger.error(
+            "Reconcile of '{}' failed classification (skipped): {}",
+            config.name,
+            error,
+        )
+
+    async def _release_foreign_reconcile_ownership(
+        self,
+        config: ProcessConfigModel,
+    ) -> None:
+        """Stop local residue after an enabled config moves to another owner."""
+        name = config.name
+        try:
+            await asyncio.wait_for(
+                self._release_foreign_reconcile_ownership_if_current(name),
+                _RECONCILE_ONE_TIMEOUT_S,
+            )
+        except TimeoutError:
+            logger.error(
+                "Foreign-ownership release of '{}' timed out after {}s (cancelled, skipped)",
+                name,
+                _RECONCILE_ONE_TIMEOUT_S,
+            )
+        except Exception as exc:
+            logger.error(
+                "Foreign-ownership release of '{}' failed (skipped): {}",
+                name,
+                exc,
+            )
+
+    async def _load_current_persisted_snapshot(
+        self,
+        name: str,
+    ) -> _PersistedProcessSnapshot | None:
+        """Reload and normalize one exact active process Setting."""
+        serialized_value = await self._load_process_setting_value_by_name(name)
+        if serialized_value is None:
+            return None
+        registry = get_registered_processes()
+        config = resolve_process_config_setting(
+            name,
+            serialized_value,
+            registry.get(name),
+        )
+        if config is not None:
+            config = _normalize_persisted_executor_boundary(config, registry)
+        return _PersistedProcessSnapshot(
+            serialized_value=serialized_value,
+            config=config,
+        )
+
+    async def _current_persisted_config_is_locally_owned(self, name: str) -> bool:
+        """Return whether the latest enabled row still belongs to this launcher."""
+        snapshot = await self._load_current_persisted_snapshot(name)
+        if snapshot is None or snapshot.config is None or not snapshot.config.enabled:
+            return False
+        registry_catalog = build_strategy_process_registry_catalog()
+        try:
+            effective, _classification = _classify_effective_process_config(
+                snapshot.config,
+                registry_catalog,
+            )
+        except StrategyScopeError:
+            effective = _with_effective_process_role_for_read(
+                snapshot.config,
+                registry_catalog,
+            )
+        return self.autostart_includes(effective)
+
+    async def _release_foreign_reconcile_ownership_if_current(
+        self,
+        name: str,
+    ) -> None:
+        """Release residue only while the latest persisted row remains foreign."""
+        async with self._restart_lock_for(name):
+            if await self._current_persisted_config_is_locally_owned(name):
+                logger.info(
+                    "Foreign-ownership release of '{}' dropped: the latest config is local",
+                    name,
+                )
+                return
+            self._stop_request_generation[name] = self._stop_request_generation.get(name, 0) + 1
+            self._reconcile_start_failures.pop(name, None)
+            self._terminal_no_restart_generation.pop(name, None)
+            if not self._has_local_reconcile_residue(name):
+                return
+            logger.info(
+                "reconcile: stopping '{}' (desired config moved to another coordinator)",
+                name,
+            )
+            self._desired_state[name] = _DesiredState.STOPPED
+            result, was_strategy = await self._stop_process_by_name_locked(name)
+        if result.status is StopProcessStatusEnum.SUCCESS:
+            await self._emit_summary_snapshot()
+            if was_strategy:
+                await self._emit_strategy_list_snapshot()
+
+    async def _reconcile_desired_state_config(
+        self,
+        config: ProcessConfigModel,
+        registry_catalog: StrategyProcessRegistryCatalog,
+    ) -> None:
+        """Converge one configured row inside its timeout and fault boundary."""
+        observed_launch_generation = self._launch_generation.get(config.name, 0)
+        if self._skip_unchanged_parked_reconcile(config):
+            conservative_config = _with_effective_process_role_for_read(
+                config,
+                registry_catalog,
+            )
+            if not self.autostart_includes(conservative_config):
+                await self._release_foreign_reconcile_ownership(
+                    conservative_config,
+                )
+            return
+        effective_config = config
+        reconcile_started = False
+        try:
+            if not config.enabled:
+                reconcile_started = True
+                await asyncio.wait_for(
+                    self._reconcile_one(config, None, registry_catalog),
+                    _RECONCILE_ONE_TIMEOUT_S,
+                )
+                return
+            effective_config, classification = _classify_effective_process_config(
+                config,
+                registry_catalog,
+            )
+            if not self.autostart_includes(effective_config):
+                await self._release_foreign_reconcile_ownership(
+                    effective_config,
+                )
+                return
+            reconcile_started = True
+            await asyncio.wait_for(
+                self._reconcile_one(
+                    effective_config,
+                    classification,
+                    registry_catalog,
+                ),
+                _RECONCILE_ONE_TIMEOUT_S,
+            )
+        except TimeoutError:
+            if effective_config.enabled:
+                await self._register_reconcile_start_failure(
+                    effective_config,
+                    skip_if_running=True,
+                )
+            logger.error(
+                "Reconcile of '{}' timed out after {}s (cancelled, skipped)",
+                effective_config.name,
+                _RECONCILE_ONE_TIMEOUT_S,
+            )
+        except StrategyScopeError as exc:
+            await self._handle_reconcile_scope_failure(
+                config,
+                registry_catalog,
+                reconcile_started=reconcile_started,
+                observed_launch_generation=observed_launch_generation,
+                error=exc,
+            )
+        except Exception as exc:
+            logger.error("Reconcile of '{}' failed (skipped): {}", config.name, exc)
 
     async def reconcile_desired_state(self) -> None:
         """Converge owned processes to the DB desired-state (enabled / nonce).
@@ -1944,8 +3131,8 @@ class ProcessLauncherService:
         cancelled after ``_RECONCILE_ONE_TIMEOUT_S`` so a wedged
         ``instance.stop()`` cannot hold ``_reconcile_lock`` forever and
         silently disable both the periodic loop and the nudge listener,
-        which awaits the same lock. A timed-out convergence counts toward
-        the SAME failure budget as a raised one
+        which awaits the same lock. A timed-out enabled start/restart
+        convergence counts toward the SAME failure budget as a raised one
         (:meth:`_register_reconcile_start_failure`) — cancellation cannot
         stop work already handed to an executor thread, so a perpetually
         hanging start could otherwise orphan a copy per tick forever; the
@@ -1956,20 +3143,9 @@ class ProcessLauncherService:
         """
         async with self._reconcile_lock:
             configs = await self.get_process_configs()
+            registry_catalog = build_strategy_process_registry_catalog()
             for config in configs:
-                if not self.autostart_includes(config):
-                    continue
-                try:
-                    await asyncio.wait_for(self._reconcile_one(config), _RECONCILE_ONE_TIMEOUT_S)
-                except TimeoutError:
-                    await self._register_reconcile_start_failure(config)
-                    logger.error(
-                        "Reconcile of '{}' timed out after {}s (cancelled, skipped)",
-                        config.name,
-                        _RECONCILE_ONE_TIMEOUT_S,
-                    )
-                except Exception as exc:
-                    logger.error("Reconcile of '{}' failed (skipped): {}", config.name, exc)
+                await self._reconcile_desired_state_config(config, registry_catalog)
 
     async def wait_for_feed_publisher_failure(self) -> str:
         """Block until the watchdog escalates a feed publisher, then name it.
@@ -2222,6 +3398,7 @@ class ProcessLauncherService:
         self,
         credential: WalletCredentialRow,
         template_configs: dict[str, dict[str, Any]],
+        persisted_instance_names: set[str],
     ) -> _PerWalletSpawnOutcome | None:
         """Attempt one per-wallet spawn; return ``None`` when skipped.
 
@@ -2259,6 +3436,15 @@ class ProcessLauncherService:
         if instance_name in self.started_processes:
             logger.info(f"Per-wallet spawner: instance '{instance_name}' already running, skipping")
             return None
+        if instance_name in persisted_instance_names:
+            return _PerWalletSpawnOutcome(
+                instance_name=instance_name,
+                entry=entry,
+                error=ValueError(
+                    "synthetic executor identity conflicts with a persisted "
+                    "process configuration"
+                ),
+            )
         if exchange not in template_configs:
             template_configs[exchange] = await self._load_template_setting(template_name)
         instance_config = self._build_per_wallet_instance_config(
@@ -2270,12 +3456,30 @@ class ProcessLauncherService:
         self.instance_configs[instance_name] = instance_config
         try:
             self._arm_desired_running(instance_name)
-            await self.start_process(instance_config)
+            await self._start_process_across_commit(instance_config)
         except Exception as exc:
             self.instance_configs.pop(instance_name, None)
             return _PerWalletSpawnOutcome(instance_name=instance_name, entry=entry, error=exc)
         logger.info(f"Per-wallet spawner: started '{instance_name}' for wallet={wallet_public_id}")
         return _PerWalletSpawnOutcome(instance_name=instance_name, entry=entry, error=None)
+
+    @staticmethod
+    async def _load_persisted_executor_instance_names(repository: object) -> set[str]:
+        """Return active synthetic instance names claimed by persisted Settings."""
+        if not isinstance(repository, SQLAlchemyRepository):
+            return set()
+        async with repository.session() as session:
+            result = await session.execute(
+                select(Setting.key).where(
+                    Setting.key.startswith("process_executor_", autoescape=True),
+                    *where_active_now(Setting),
+                )
+            )
+        return {
+            key.removeprefix("process_")
+            for key in result.scalars().all()
+            if isinstance(key, str) and is_executor_instance(key.removeprefix("process_"))
+        }
 
     async def spawn_per_wallet_executors(self) -> int:
         """Spawn one executor instance per active ``wallet_credentials`` row.
@@ -2311,10 +3515,11 @@ class ProcessLauncherService:
         The spawner skips any exchange whose template class is not
         registered (e.g. an exchange-specific build that omits
         ``executor_paper`` from registry). It also catches
-        per-instance startup failures and continues with the next
-        wallet so a misconfigured credential row never aborts the
-        entire boot — failures are logged with full context for the
-        operator.
+        per-instance startup failures and continues scanning the next
+        wallet so every outcome is logged with full context. After that
+        scan, any failed LONG_RUNNING CORE instance aborts boot through
+        the aggregated :class:`CoreProcessStartupError`; non-CORE
+        failures remain fail-soft.
 
         Returns:
             Number of executor instances successfully started. Zero
@@ -2345,12 +3550,17 @@ class ProcessLauncherService:
             lambda: datetime.now(UTC),
         )
         template_configs: dict[str, dict[str, Any]] = {}
+        persisted_instance_names = await self._load_persisted_executor_instance_names(repository)
         spawned = 0
         failed_core_names: list[str] = []
         for credential in credentials:
             if self._should_skip_mint_wallet_executor(credential, topology):
                 continue
-            outcome = await self._spawn_one_per_wallet_instance(credential, template_configs)
+            outcome = await self._spawn_one_per_wallet_instance(
+                credential,
+                template_configs,
+                persisted_instance_names,
+            )
             if outcome is None:
                 continue
             spawned += self._record_per_wallet_spawn_outcome(credential, outcome, failed_core_names)
@@ -2482,11 +3692,14 @@ class ProcessLauncherService:
         self._total_failed_restarts.clear()
         self._restart_uptime_start.clear()
         self._restart_configs.clear()
+        self._persisted_restart_sources.clear()
         self._restart_tasks.clear()
         self._restart_locks.clear()
+        self._stop_request_generation.clear()
         self._terminal_no_restart_generation.clear()
         self._finalized_run_ids.clear()
         self._launch_generation.clear()
+        self._launch_commit_generation.clear()
         self._process_metrics.clear()
         self._psutil_handles.clear()
 
@@ -2793,6 +4006,7 @@ class ProcessLauncherService:
         self._restart_uptime_start.pop(name, None)
         self._restart_tasks.pop(name, None)
         self._restart_configs.pop(name, None)
+        self._persisted_restart_sources.pop(name, None)
         self._total_failed_restarts.pop(name, None)
         self._process_metrics.pop(name, None)
         self._psutil_handles.pop(name, None)
@@ -2873,15 +4087,16 @@ class ProcessLauncherService:
         while an *unchanged* config keeps a benignly-exited process at rest
         instead of being restarted every reconcile tick.
 
-        ``mode`` is included EXCEPT for market-data publishers. A publisher is
-        forced to ``PROCESS`` at start (:meth:`_prepare_owned_config_for_start`)
-        but persists as ``THREAD`` in the DB, so the config the marker is
-        recorded from (the prepared, mode-forced one in ``_restart_configs``)
-        and the config the reconcile loop compares against (the raw DB config)
-        would differ only in ``mode`` — including it there would make the
-        recorded generation never match and defeat the suppression. For a
-        non-publisher ``mode`` is NOT forced, so it is a genuine desired-state
-        field: a ``thread``↔``process`` edit must re-arm the start. Volatile run
+        ``mode`` is included EXCEPT for non-strategy market-data publishers.
+        Such a publisher is forced to ``PROCESS`` at start
+        (:meth:`_prepare_owned_config_for_start`) but persists as ``THREAD`` in
+        the DB, so the config the marker is recorded from (the prepared,
+        mode-forced one in ``_restart_configs``) and the config the reconcile
+        loop compares against (the raw DB config) would differ only in
+        ``mode`` — including it there would make the recorded generation never
+        match and defeat the suppression. For a strategy or non-publisher,
+        ``mode`` is NOT forced, so it is a genuine desired-state field: a
+        ``thread``↔``process`` edit must re-arm the start. Volatile run
         bookkeeping (``public_id`` / ``active_public_id``) is excluded for the
         do-not-perturb reason.
 
@@ -2903,12 +4118,265 @@ class ProcessLauncherService:
                 "role": str(config.role),
                 "tags": sorted(config.tags),
                 "template": config.template,
-                "mode": None if is_market_data_publisher(config.tags) else str(config.mode),
+                "mode": (
+                    None
+                    if config.role is not ProcessRoleEnum.STRATEGY
+                    and is_market_data_publisher(config.tags)
+                    else str(config.mode)
+                ),
             },
             sort_keys=True,
             default=str,
         )
         return hashlib.sha256(payload.encode()).hexdigest()
+
+    def _persisted_restart_source(
+        self,
+        config: ProcessConfigModel,
+        *,
+        serialized_value: str | None = None,
+        registry_catalog: StrategyProcessRegistryCatalog | None = None,
+    ) -> _PersistedRestartSource:
+        """Build the desired-state snapshot associated with a watchdog config."""
+        if registry_catalog is None:
+            registry_catalog = build_strategy_process_registry_catalog()
+        effective = _with_effective_process_role_for_read(
+            config,
+            registry_catalog,
+        )
+        return _PersistedRestartSource(
+            configuration_digest=(
+                process_configuration_digest(serialized_value)
+                if serialized_value is not None
+                else None
+            ),
+            effective_generation=self._config_generation(effective),
+        )
+
+    async def _start_process_with_persisted_source(
+        self,
+        name: str,
+        launch_config: ProcessConfigModel,
+        source: _PersistedRestartSource,
+    ) -> None:
+        """Expose a persisted fingerprint and keep its launch cache paired."""
+        previous_source = self._persisted_restart_sources.get(name)
+        previous_restart_config = self._restart_configs.get(name)
+        observed_launch_generation = self._launch_generation.get(name, 0)
+        self._persisted_restart_sources[name] = source
+        try:
+            await self._start_process_across_commit(launch_config)
+        except BaseException:
+            current_generation = self._launch_generation.get(name, 0)
+            if current_generation <= observed_launch_generation:
+                if previous_source is None:
+                    self._persisted_restart_sources.pop(name, None)
+                else:
+                    self._persisted_restart_sources[name] = previous_source
+                if previous_restart_config is None:
+                    self._restart_configs.pop(name, None)
+                else:
+                    self._restart_configs[name] = previous_restart_config
+            raise
+
+    async def _apply_persisted_launch_transaction(
+        self,
+        resolved: _PersistedRestartRefresh,
+        observed_stop_generation: int,
+    ) -> bool:
+        """Apply one persisted launch across post-commit await failures.
+
+        Args:
+            resolved: Exact persisted source and effective launch config.
+            observed_stop_generation: Stop fence captured before launch.
+
+        Returns:
+            True when the launch committed, False when a concurrent stop won.
+
+        Raises:
+            BaseException: A pre-commit failure or any cancellation/control flow.
+        """
+        name = resolved.persisted_config.name
+        observed_launch_generation = self._launch_generation.get(name, 0)
+        try:
+            await self._start_process_with_persisted_source(
+                name,
+                resolved.launch_config,
+                resolved.source,
+            )
+        except BaseException as exc:
+            stop_overtook = self._restart_spawn_was_overtaken_by_stop(
+                name,
+                observed_stop_generation,
+            )
+            settled = await self._settle_interrupted_persisted_launch(
+                resolved,
+                observed_launch_generation,
+                observed_stop_generation,
+            )
+            if not isinstance(exc, Exception):
+                raise
+            if stop_overtook:
+                return False
+            if not settled:
+                raise
+            logger.warning(
+                "Process '{}' crossed its launch commit before post-start failure: {}",
+                name,
+                exc,
+            )
+            return True
+        if self._restart_spawn_was_overtaken_by_stop(name, observed_stop_generation):
+            await self._teardown_started_process(name)
+            self._clear_watchdog_state(name)
+            return False
+        self._record_persisted_lifecycle_outcome(
+            resolved.persisted_config,
+            resolved.source,
+        )
+        self._record_applied_nonce(resolved.persisted_config)
+        return True
+
+    def _record_exact_persisted_launch_commit(
+        self,
+        config: ProcessConfigModel,
+        source: _PersistedRestartSource,
+        observed_launch_generation: int,
+    ) -> bool:
+        """Record persisted source and nonce after an interrupted exact launch.
+
+        Args:
+            config: Persisted configuration whose generation was requested.
+            source: Exact persisted source exposed during the launch.
+            observed_launch_generation: Launch counter before the attempt.
+
+        Returns:
+            True when a newer launch has a retained owner or terminal marker.
+        """
+        current_generation = self._launch_generation.get(config.name, 0)
+        if current_generation <= observed_launch_generation:
+            return False
+        launch_config = self._restart_configs.get(config.name, config)
+        if not self._has_exact_launch_commit(launch_config, current_generation):
+            return False
+        self._record_persisted_lifecycle_outcome(config, source)
+        self._record_applied_nonce(config)
+        return True
+
+    def _record_persisted_lifecycle_outcome(
+        self,
+        config: ProcessConfigModel,
+        source: _PersistedRestartSource,
+    ) -> None:
+        """Retain live source state or normalize a synchronous terminal marker."""
+        if self._desired_state.get(config.name) is _DesiredState.RUNNING:
+            self._persisted_restart_sources[config.name] = source
+        elif config.name in self._terminal_no_restart_generation:
+            self._terminal_no_restart_generation[config.name] = source.effective_generation
+
+    @staticmethod
+    def _persisted_restart_source_matches(
+        previous: _PersistedRestartSource,
+        current: _PersistedRestartSource,
+    ) -> bool:
+        """Return whether a cached prepared config still represents the row."""
+        if previous.configuration_digest is not None:
+            return previous.configuration_digest == current.configuration_digest
+        return previous.effective_generation == current.effective_generation
+
+    async def _refresh_persisted_restart_config(
+        self,
+        name: str,
+        cached_config: ProcessConfigModel,
+    ) -> _PersistedRestartRefresh | None:
+        """Re-attest ownership and refresh a persisted watchdog config.
+
+        Runtime-only overrides and resolved strategy wallet scope are retained
+        while the persisted source is unchanged. Any behaviourally relevant
+        Setting change is rebuilt through the normal classification/scope/mode
+        path before respawn. Missing, disabled, malformed, or newly foreign
+        rows terminate local watchdog ownership; database/read failures raise
+        so the normal retry budget remains armed instead of failing open.
+        """
+        previous_source = self._persisted_restart_sources.get(name)
+        if previous_source is None:
+            raise RuntimeError(f"Process '{name}' has no persisted restart source")
+        snapshot = await self._load_current_persisted_snapshot(name)
+        if snapshot is None or snapshot.config is None or not snapshot.config.enabled:
+            logger.info(
+                "Respawn of '{}' dropped: the latest persisted config is "
+                "missing, malformed, or disabled",
+                name,
+            )
+            self._clear_watchdog_state(name)
+            return None
+        registry_catalog = build_strategy_process_registry_catalog()
+        try:
+            effective_config, classification = _classify_effective_process_config(
+                snapshot.config,
+                registry_catalog,
+            )
+        except StrategyScopeError:
+            conservative_config = _with_effective_process_role_for_read(
+                snapshot.config,
+                registry_catalog,
+            )
+            if not self.autostart_includes(conservative_config):
+                logger.info(
+                    "Respawn of '{}' dropped: the latest persisted config is "
+                    "conservatively foreign-owned",
+                    name,
+                )
+                self._clear_watchdog_state(name)
+                return None
+            raise
+        if not self.autostart_includes(effective_config):
+            logger.info(
+                "Respawn of '{}' dropped: the latest persisted config belongs "
+                "to another coordinator",
+                name,
+            )
+            self._clear_watchdog_state(name)
+            return None
+        current_source = self._persisted_restart_source(
+            snapshot.config,
+            serialized_value=snapshot.serialized_value,
+            registry_catalog=registry_catalog,
+        )
+        launch_config = cached_config
+        source_unchanged = self._persisted_restart_source_matches(
+            previous_source,
+            current_source,
+        )
+        if not source_unchanged:
+            launch_config = await self._prepare_owned_config_for_start(
+                effective_config,
+                classification,
+                registry_catalog,
+            )
+        elif classification.treat_as_strategy:
+            cached_effective, cached_classification = _classify_effective_process_config(
+                cached_config,
+                registry_catalog,
+            )
+            launch_config = await self._prepare_owned_config_for_start(
+                cached_effective,
+                cached_classification,
+                registry_catalog,
+            )
+        if classification.treat_as_strategy:
+            confirmed_serialized_value = await self._load_process_setting_value_by_name(name)
+            if confirmed_serialized_value is None or process_configuration_digest(
+                confirmed_serialized_value
+            ) != process_configuration_digest(snapshot.serialized_value):
+                raise RuntimeError(
+                    f"Process '{name}' configuration changed during scope validation"
+                )
+        return _PersistedRestartRefresh(
+            launch_config=launch_config,
+            persisted_config=snapshot.config,
+            source=current_source,
+        )
 
     def _record_terminal_no_restart(self, config: ProcessConfigModel) -> None:
         """Tombstone a process the watchdog terminally declined to restart.
@@ -2924,7 +4392,11 @@ class ProcessLauncherService:
         Args:
             config: The config the terminal run was started from.
         """
-        self._terminal_no_restart_generation[config.name] = self._config_generation(config)
+        source = self._persisted_restart_sources.get(config.name)
+        generation = (
+            source.effective_generation if source is not None else self._config_generation(config)
+        )
+        self._terminal_no_restart_generation[config.name] = generation
 
     def _restart_config_for_status(
         self,
@@ -2957,6 +4429,23 @@ class ProcessLauncherService:
             self._clear_watchdog_state(name)
             return None
         return config
+
+    def _commit_terminal_outcome_before_finalize(
+        self,
+        name: str,
+        run_status: ProcessRunStatusEnum,
+        launch_generation: int | None,
+    ) -> None:
+        """Persist terminal restart intent before fallible run finalization.
+
+        Args:
+            name: Completing process name.
+            run_status: Resolved terminal run status.
+            launch_generation: Exact completing launch generation, when known.
+        """
+        if launch_generation is not None and self._launch_generation.get(name) != launch_generation:
+            return
+        self._restart_config_for_status(name, run_status)
 
     def _record_failed_restart_attempt(
         self,
@@ -3271,24 +4760,17 @@ class ProcessLauncherService:
     def _rearm_recovery_after_manual_start_failure(self, name: str) -> None:
         """Re-arm watchdog recovery after a failed manual start.
 
-        A manual start of a watchdog-managed name cancels the pending
-        delayed-restart task (via :meth:`_cancel_pending_restart`) before
-        calling :meth:`start_process`. When that start raises, the
-        managed-failure branch RETAINS desired=RUNNING and the respawn
-        config but would otherwise leave ``_restart_tasks`` empty,
-        so nothing would ever re-fire — :meth:`_maybe_schedule_restart`
-        only runs from a (now-spent) completion event. This schedules a
-        fresh :meth:`_delayed_restart` so the watchdog resumes its backoff
-        loop. The backoff delay uses the current consecutive-attempt count
-        so the operator's failed retry does not reset the budget.
+        Manual start preserves an existing pending delayed-restart until a
+        replacement spawn succeeds. When no live restart task remains, this
+        schedules one so the retained desired/config markers still recover.
+        The current consecutive-attempt count drives the delay, so an
+        operator's failed retry does not reset the budget.
 
-        The caller's per-name restart lock has already been released by the
-        time its ``except`` branch runs, but scheduling a task never
-        ACQUIRES that lock (the task acquires it only when its backoff
-        elapses), so this respects the no-reentrancy rule. The preceding
-        :meth:`_cancel_pending_restart` leaves ``_restart_tasks`` empty;
-        the live-task guard here additionally prevents stacking a second
-        task if one is somehow still pending.
+        A manual caller may still hold its per-name restart lock when its
+        ``except`` branch invokes this helper. Scheduling a task does not
+        acquire that lock; the task sleeps before its own later acquisition,
+        so this respects the no-reentrancy rule. The live-task guard preserves
+        the queued recovery task and prevents stacking a second.
 
         The re-arm is gated on ``desired==RUNNING``: a concurrent
         :meth:`stop_process_by_name` that set desired=STOPPED while the
@@ -3308,6 +4790,94 @@ class ProcessLauncherService:
         attempts = self._restart_attempts.get(name, 0)
         delay = _compute_backoff_delay(name, attempts)
         self._restart_tasks[name] = asyncio.create_task(self._delayed_restart(name, delay))
+
+    def _restart_was_overtaken_by_stop(
+        self,
+        name: str,
+        observed_stop_generation: int,
+    ) -> bool:
+        """Return whether a newer stop owns the watchdog lifecycle."""
+        return (
+            self._desired_state.get(name) is not _DesiredState.RUNNING
+            or self._stop_request_generation.get(name, 0) != observed_stop_generation
+        )
+
+    def _restart_spawn_was_overtaken_by_stop(
+        self,
+        name: str,
+        observed_stop_generation: int,
+    ) -> bool:
+        """Return whether a stop, rather than terminal completion, won a spawn."""
+        return (
+            self._desired_state.get(name) is _DesiredState.STOPPED
+            or self._stop_request_generation.get(name, 0) != observed_stop_generation
+        )
+
+    async def _resolve_delayed_restart_input(
+        self,
+        name: str,
+        cached_config: ProcessConfigModel,
+    ) -> tuple[ProcessConfigModel, _PersistedRestartRefresh | None] | None:
+        """Revalidate a synthetic identity or refresh a persisted source."""
+        if is_executor_instance(name):
+            if await self._load_process_setting_value_by_name(name) is not None:
+                raise ValueError(
+                    f"Respawn of '{name}' blocked by a persisted configuration; "
+                    "synthetic executor identities are reserved"
+                )
+            return cached_config, None
+        if name not in self._persisted_restart_sources:
+            return cached_config, None
+        persisted_refresh = await self._refresh_persisted_restart_config(
+            name,
+            cached_config,
+        )
+        if persisted_refresh is None:
+            return None
+        return persisted_refresh.launch_config, persisted_refresh
+
+    def _handle_delayed_restart_failure(
+        self,
+        name: str,
+        config: ProcessConfigModel,
+        observed_stop_generation: int,
+        error: Exception,
+    ) -> None:
+        """Account one failed respawn or concede to a newer stop."""
+        logger.error(f"Respawn of '{name}' failed: {error}")
+        if self._restart_was_overtaken_by_stop(name, observed_stop_generation):
+            logger.info(
+                f"Respawn of '{name}' failed but desired state is no longer "
+                f"RUNNING; a stop won, not re-arming"
+            )
+            self._clear_watchdog_state(name)
+            return
+        self._total_failed_restarts[name] = self._total_failed_restarts.get(name, 0) + 1
+        self._restart_attempts[name] = self._restart_attempts.get(name, 0) + 1
+        attempt_budget_exhausted = self._restart_attempts[name] >= _MAX_RESTART_ATTEMPTS
+        total_budget_exhausted = self._total_failed_restarts[name] >= _MAX_TOTAL_FAILED_RESTARTS
+        if attempt_budget_exhausted or total_budget_exhausted:
+            self._escalate_restart(name, config)
+            self._clear_watchdog_state(name)
+            return
+        self._restart_uptime_start[name] = _monotonic()
+        next_delay = _compute_backoff_delay(name, self._restart_attempts[name])
+        self._restart_tasks[name] = asyncio.create_task(self._delayed_restart(name, next_delay))
+
+    async def _spawn_delayed_restart(
+        self,
+        config: ProcessConfigModel,
+        persisted_refresh: _PersistedRestartRefresh | None,
+        observed_stop_generation: int,
+    ) -> bool:
+        """Publish persisted source and commit one watchdog spawn."""
+        if persisted_refresh is None:
+            await self._start_process_across_commit(config)
+            return True
+        return await self._apply_persisted_launch_transaction(
+            persisted_refresh,
+            observed_stop_generation,
+        )
 
     async def _delayed_restart(self, name: str, delay: float) -> None:
         """Respawn a process after a backoff, honouring a concurrent stop.
@@ -3336,12 +4906,20 @@ class ProcessLauncherService:
         survive a failed respawn, so the next ``_delayed_restart`` does
         not exit at its desired/config guard.
 
+        Synthetic executor respawns reload their exact reserved Setting key
+        immediately before launch. A persisted collision counts as a failed
+        recovery attempt: backoff can recover after repair, while the normal
+        budget eventually parks and alerts instead of silently abandoning the
+        executor. Automatic recovery therefore cannot contradict a manual
+        start refused on the same identity boundary.
+
         Args:
             name: Process name to respawn.
             delay: Backoff delay in seconds.
         """
         await asyncio.sleep(delay)
         async with self._restart_lock_for(name):
+            observed_stop_generation = self._stop_request_generation.get(name, 0)
             try:
                 if self._desired_state.get(name) is not _DesiredState.RUNNING:
                     return
@@ -3359,38 +4937,42 @@ class ProcessLauncherService:
                 if config is None or not config.enabled:
                     self._clear_watchdog_state(name)
                     return
+                persisted_refresh: _PersistedRestartRefresh | None = None
                 try:
-                    await self.start_process(config)
+                    resolved = await self._resolve_delayed_restart_input(name, config)
+                    if resolved is None:
+                        return
+                    config, persisted_refresh = resolved
+                    if self._restart_was_overtaken_by_stop(
+                        name,
+                        observed_stop_generation,
+                    ):
+                        return
+                    spawned = await self._spawn_delayed_restart(
+                        config,
+                        persisted_refresh,
+                        observed_stop_generation,
+                    )
+                    if not spawned:
+                        return
                 except Exception as exc:
-                    logger.error(f"Respawn of '{name}' failed: {exc}")
-                    if self._desired_state.get(name) is not _DesiredState.RUNNING:
-                        logger.info(
-                            f"Respawn of '{name}' failed but desired state is no longer "
-                            f"RUNNING; a stop won, not re-arming"
-                        )
-                        self._clear_watchdog_state(name)
-                        return
-                    self._total_failed_restarts[name] = self._total_failed_restarts.get(name, 0) + 1
-                    self._restart_attempts[name] = self._restart_attempts.get(name, 0) + 1
-                    attempt_budget_exhausted = self._restart_attempts[name] >= _MAX_RESTART_ATTEMPTS
-                    failed_restart_total = self._total_failed_restarts[name]
-                    total_budget_exhausted = failed_restart_total >= _MAX_TOTAL_FAILED_RESTARTS
-                    if attempt_budget_exhausted or total_budget_exhausted:
-                        self._escalate_restart(name, config)
-                        self._clear_watchdog_state(name)
-                        return
-                    self._restart_uptime_start[name] = _monotonic()
-                    next_delay = _compute_backoff_delay(name, self._restart_attempts[name])
-                    self._restart_tasks[name] = asyncio.create_task(
-                        self._delayed_restart(name, next_delay)
+                    self._handle_delayed_restart_failure(
+                        name,
+                        config,
+                        observed_stop_generation,
+                        exc,
                     )
                     return
-                if self._desired_state.get(name) is _DesiredState.STOPPED:
+                if self._restart_spawn_was_overtaken_by_stop(
+                    name,
+                    observed_stop_generation,
+                ):
                     logger.info(
                         f"Stop won during respawn of '{name}'; tearing down just-spawned process"
                     )
                     await self._teardown_started_process(name)
                     self._clear_watchdog_state(name)
+                    return
             finally:
                 if self._restart_tasks.get(name) is asyncio.current_task():
                     self._restart_tasks.pop(name, None)
@@ -3473,15 +5055,22 @@ class ProcessLauncherService:
                 self.spawner.cleanup(name)
             except Exception as cleanup_error:
                 logger.warning(f"Failed to cleanup process '{name}': {cleanup_error}")
-            await self._finalize_process_run(
-                name, run_status, error=error_message, exit_code=exit_code
-            )
-            await self._maybe_schedule_restart(
+            self._commit_terminal_outcome_before_finalize(
                 name,
                 run_status,
-                completed_instance=proc_info,
-                launch_generation=proc_info.launch_generation,
+                proc_info.launch_generation,
             )
+            try:
+                await self._finalize_process_run(
+                    name, run_status, error=error_message, exit_code=exit_code
+                )
+            finally:
+                await self._maybe_schedule_restart(
+                    name,
+                    run_status,
+                    completed_instance=proc_info,
+                    launch_generation=proc_info.launch_generation,
+                )
         except Exception as e:
             logger.error(f"Error handling completion of native process '{name}': {e}")
         finally:
@@ -3698,6 +5287,11 @@ class ProcessLauncherService:
                     )
                 return
             owned_instance = self.started_processes.get(name)
+            self._commit_terminal_outcome_before_finalize(
+                name,
+                run_status,
+                launch_generation,
+            )
             try:
                 if should_finalize:
                     await self._finalize_process_run(name, run_status, error=error_message)
@@ -3807,13 +5401,8 @@ class ProcessLauncherService:
             restart_nonce=config_dict.get("restart_nonce"),
         )
 
-    async def _load_config_for_start_by_name(
-        self,
-        name: str,
-        mode: ProcessMode | None,
-        parameters: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any], ProcessConfigModel] | ProcessStartResult:
-        """Load and resolve the persisted config used by ``start_process_by_name``."""
+    async def _load_process_setting_value_by_name(self, name: str) -> str | None:
+        """Return the exact serialized active Setting value for ``name``."""
         repository = get_repository(self.settings.db_url)
         config_key = f"process_{name}"
         async with repository.session() as session:
@@ -3821,15 +5410,33 @@ class ProcessLauncherService:
                 select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
             )
             setting = result.scalar_one_or_none()
-            if not setting:
-                return ProcessStartResult(
-                    status=StartProcessStatusEnum.ERROR,
-                    message=f"Process '{name}' not found in configuration",
-                )
-            config_dict = cast(dict[str, Any], json.loads(setting.value))
-            autostart_enabled = self._apply_overrides_to_config_dict(config_dict, mode, parameters)
-            config = self._build_config_for_start_by_name(name, config_dict, autostart_enabled)
-        return config_dict, config
+        return None if setting is None else setting.value
+
+    async def _load_matching_process_setting_value(
+        self,
+        name: str,
+        expected_configuration_digest: str,
+    ) -> str | None:
+        """Return the exact row only while its serialized digest still matches."""
+        serialized_value = await self._load_process_setting_value_by_name(name)
+        if serialized_value is None:
+            return None
+        if process_configuration_digest(serialized_value) != expected_configuration_digest:
+            return None
+        return serialized_value
+
+    async def _load_config_for_start_by_name(
+        self,
+        name: str,
+    ) -> str | ProcessStartResult:
+        """Load the exact serialized config used by ``start_process_by_name``."""
+        setting_value = await self._load_process_setting_value_by_name(name)
+        if setting_value is None:
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=f"Process '{name}' not found in configuration",
+            )
+        return setting_value
 
     def _reject_external_process_start(
         self,
@@ -3839,6 +5446,21 @@ class ProcessLauncherService:
     ) -> ProcessStartResult | None:
         """Reject local starts for processes owned by another container."""
         raw_tags = tuple(config_dict.get("tags") or ())
+        raw_role = str(config_dict.get("role") or "")
+        is_strategy = (
+            config.role is ProcessRoleEnum.STRATEGY or raw_role == ProcessRoleEnum.STRATEGY.value
+        )
+        if is_strategy:
+            if getattr(self.settings, "strategies_embedded", True) is not False:
+                return None
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=(
+                    f"Process '{name}' is owned by the strategies container "
+                    "(STRATEGIES_EMBEDDED=false) — starting a local duplicate would "
+                    "run the strategy twice; manage it via the strategies container"
+                ),
+            )
         if getattr(self.settings, "zmq_broker_embedded", True) is False and (
             is_zmq_broker(config.tags) or is_zmq_broker(raw_tags)
         ):
@@ -3848,18 +5470,6 @@ class ProcessLauncherService:
                     f"Process '{name}' is owned by the dedicated broker container "
                     "(ZMQ_BROKER_EMBEDDED=false) — starting a local duplicate would "
                     "bind a second bus; manage it via docker instead"
-                ),
-            )
-        raw_role = str(config_dict.get("role") or "")
-        if getattr(self.settings, "strategies_embedded", True) is False and (
-            config.role is ProcessRoleEnum.STRATEGY or raw_role == ProcessRoleEnum.STRATEGY.value
-        ):
-            return ProcessStartResult(
-                status=StartProcessStatusEnum.ERROR,
-                message=(
-                    f"Process '{name}' is owned by the strategies container "
-                    "(STRATEGIES_EMBEDDED=false) — starting a local duplicate would "
-                    "run the strategy twice; manage it via the strategies container"
                 ),
             )
         if getattr(
@@ -3891,34 +5501,113 @@ class ProcessLauncherService:
             )
         return None
 
+    async def _revalidate_manual_strategy_start_under_lock(
+        self,
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification,
+        expected_configuration_digest: str,
+        observed_stop_generation: int,
+        current_serialized_value: str,
+    ) -> tuple[ProcessConfigModel, str] | ProcessStartResult:
+        """Refresh strategy grants and the exact row immediately before spawn."""
+        name = config.name
+        if not classification.treat_as_strategy:
+            return config, current_serialized_value
+        config = await self._prepare_owned_config_for_start(
+            config,
+            classification,
+        )
+        reloaded_serialized_value = await self._load_matching_process_setting_value(
+            name,
+            expected_configuration_digest,
+        )
+        if reloaded_serialized_value is None:
+            return _configuration_changed_result(name)
+        if self._stop_request_generation.get(name, 0) != observed_stop_generation:
+            return _stopped_during_start_result(name)
+        return config, reloaded_serialized_value
+
     async def _start_loaded_process_by_name(
         self,
-        name: str,
         config: ProcessConfigModel,
+        classification: StrategyProcessClassification,
+        *,
+        expected_configuration_digest: str,
+        persisted_source_config: ProcessConfigModel,
+        observed_stop_generation: int,
     ) -> ProcessStartResult:
-        """Start a resolved process config under the per-process restart lock."""
+        """Re-attest and start a resolved config under the per-name lock."""
+        name = config.name
         was_watchdog_managed = name in self._desired_state
-        await self._cancel_pending_restart(name)
-        try:
-            async with self._restart_lock_for(name):
+        resolved: _PersistedRestartRefresh | None = None
+        observed_launch_generation = self._launch_generation.get(name, 0)
+        async with self._restart_lock_for(name):
+            try:
+                current_serialized_value = await self._load_matching_process_setting_value(
+                    name,
+                    expected_configuration_digest,
+                )
+                if current_serialized_value is None:
+                    return _configuration_changed_result(name)
+                if self._stop_request_generation.get(name, 0) != observed_stop_generation:
+                    return _stopped_during_start_result(name)
+                revalidated = await self._revalidate_manual_strategy_start_under_lock(
+                    config,
+                    classification,
+                    expected_configuration_digest,
+                    observed_stop_generation,
+                    current_serialized_value,
+                )
+                if isinstance(revalidated, ProcessStartResult):
+                    return revalidated
+                config, current_serialized_value = revalidated
                 running_result = self._already_running_start_result(name)
                 if running_result is not None:
                     return running_result
                 self._arm_desired_running(name)
-                await self.start_process(config)
-                stopped_result = await self._handle_manual_start_stop_race(name)
+                resolved = _PersistedRestartRefresh(
+                    launch_config=config,
+                    persisted_config=persisted_source_config,
+                    source=self._persisted_restart_source(
+                        persisted_source_config,
+                        serialized_value=current_serialized_value,
+                    ),
+                )
+                observed_launch_generation = self._launch_generation.get(name, 0)
+                await self._start_process_with_persisted_source(
+                    name,
+                    resolved.launch_config,
+                    resolved.source,
+                )
+                await self._cancel_restart_tasks_locked(name)
+                stopped_result = await self._handle_manual_start_stop_race(
+                    name,
+                    observed_stop_generation,
+                )
                 if stopped_result is not None:
                     return stopped_result
-        except Exception as exc:
-            if was_watchdog_managed:
-                self._rearm_recovery_after_manual_start_failure(name)
-            else:
-                self._clear_watchdog_state(name)
-            logger.error(f"Failed to start process '{name}': {exc}")
-            return ProcessStartResult(
-                status=StartProcessStatusEnum.ERROR,
-                message=f"Failed to start process '{name}': {exc}",
-            )
+                self._record_persisted_lifecycle_outcome(
+                    persisted_source_config,
+                    resolved.source,
+                )
+                self._record_applied_nonce(persisted_source_config)
+            except BaseException as exc:
+                committed = resolved is not None and (
+                    await self._settle_interrupted_persisted_launch(
+                        resolved,
+                        observed_launch_generation,
+                        observed_stop_generation,
+                    )
+                )
+                if not committed:
+                    self._handle_manual_start_failure(name, was_watchdog_managed)
+                if not isinstance(exc, Exception):
+                    raise
+                logger.error(f"Failed to start process '{name}': {exc}")
+                return ProcessStartResult(
+                    status=StartProcessStatusEnum.ERROR,
+                    message=f"Failed to start process '{name}': {exc}",
+                )
         self._start_native_process_monitoring()
         public_id = self.active_runs.get(name)
         if config.lifecycle is ProcessLifecycleEnum.ONE_SHOT:
@@ -3934,7 +5623,11 @@ class ProcessLauncherService:
             public_id=public_id,
         )
 
-    async def _handle_manual_start_stop_race(self, name: str) -> ProcessStartResult | None:
+    async def _handle_manual_start_stop_race(
+        self,
+        name: str,
+        observed_stop_generation: int | None = None,
+    ) -> ProcessStartResult | None:
         """Tear down a just-started process when a stop won the race.
 
         The manual lock-takers (:meth:`start_process_by_name`,
@@ -3956,23 +5649,26 @@ class ProcessLauncherService:
 
         Args:
             name: Process name whose start may have been raced by a stop.
+            observed_stop_generation: Stop counter captured synchronously at
+                the public start entry, or None for direct helper checks.
 
         Returns:
             A not-running ``ProcessStartResult`` when a stop won and the
             just-started process was torn down, else ``None``.
         """
-        if self._desired_state.get(name) is not _DesiredState.STOPPED:
+        stop_overtook_start = (
+            observed_stop_generation is not None
+            and self._stop_request_generation.get(name, 0) != observed_stop_generation
+        )
+        if self._desired_state.get(name) is not _DesiredState.STOPPED and not stop_overtook_start:
             return None
         logger.info(f"Stop won during manual start of '{name}'; tearing down just-started process")
         await self._teardown_started_process(name)
         self._clear_watchdog_state(name)
-        return ProcessStartResult(
-            status=StartProcessStatusEnum.ERROR,
-            message=f"Process '{name}' was stopped during start",
-        )
+        return _stopped_during_start_result(name)
 
     def _already_running_start_result(self, name: str) -> ProcessStartResult | None:
-        """Return an ALREADY_RUNNING start result when a process is live."""
+        """Return ALREADY_RUNNING while preserving any committed terminal intent."""
         if name not in self.started_processes:
             return None
         logger.warning(f"Process '{name}' is already running")
@@ -4068,33 +5764,62 @@ class ProcessLauncherService:
         self,
         name: str,
         instance_config: ProcessConfigModel,
+        observed_stop_generation: int,
     ) -> ProcessStartResult:
         """Start a resolved per-wallet instance under the per-name lock."""
         prior_instance_config = self.instance_configs.get(name)
-        self.instance_configs[name] = instance_config
         was_watchdog_managed = name in self._desired_state
-        await self._cancel_pending_restart(name)
-        try:
-            async with self._restart_lock_for(name):
+        launch_generation_before = self._launch_generation.get(name, 0)
+        async with self._restart_lock_for(name):
+            try:
+                if await self._load_process_setting_value_by_name(name) is not None:
+                    raise ValueError(
+                        f"Process '{name}' conflicts with a persisted configuration; "
+                        "synthetic executor identities are reserved"
+                    )
+                if self._stop_request_generation.get(name, 0) != observed_stop_generation:
+                    return _stopped_during_start_result(name)
+                self.instance_configs[name] = instance_config
                 running_result = self._already_running_start_result(name)
                 if running_result is not None:
                     if prior_instance_config is not None:
                         self.instance_configs[name] = prior_instance_config
                     return running_result
                 self._arm_desired_running(name)
-                await self.start_process(instance_config)
-                stopped_result = await self._handle_manual_start_stop_race(name)
+                launch_generation_before = self._launch_generation.get(name, 0)
+                await self._start_process_across_commit(instance_config)
+                await self._cancel_restart_tasks_locked(name)
+                stopped_result = await self._handle_manual_start_stop_race(
+                    name,
+                    observed_stop_generation,
+                )
                 if stopped_result is not None:
                     self.instance_configs.pop(name, None)
                     return stopped_result
-        except Exception as exc:
-            self._restore_prior_instance_config(name, prior_instance_config)
-            self._handle_manual_start_failure(name, was_watchdog_managed)
-            logger.error(f"Per-wallet start: failed to start '{name}': {exc}")
-            return ProcessStartResult(
-                status=StartProcessStatusEnum.ERROR,
-                message=f"Failed to start '{name}': {exc}",
-            )
+            except BaseException as exc:
+                current_generation = self._launch_generation.get(name, 0)
+                stop_overtook = self._restart_spawn_was_overtaken_by_stop(
+                    name,
+                    observed_stop_generation,
+                )
+                if stop_overtook:
+                    await self._teardown_started_process(name)
+                    self._clear_watchdog_state(name)
+                    self.instance_configs.pop(name, None)
+                committed = stop_overtook or (
+                    current_generation > launch_generation_before
+                    and self._has_exact_launch_commit(instance_config, current_generation)
+                )
+                if not committed:
+                    self._restore_prior_instance_config(name, prior_instance_config)
+                    self._handle_manual_start_failure(name, was_watchdog_managed)
+                if not isinstance(exc, Exception):
+                    raise
+                logger.error(f"Per-wallet start: failed to start '{name}': {exc}")
+                return ProcessStartResult(
+                    status=StartProcessStatusEnum.ERROR,
+                    message=f"Failed to start '{name}': {exc}",
+                )
         self._start_native_process_monitoring()
         public_id = self.active_runs.get(name)
         logger.info(f"Per-wallet start: '{name}' started successfully")
@@ -4108,6 +5833,34 @@ class ProcessLauncherService:
         self,
         name: str,
         mode: ProcessMode | None = None,
+    ) -> ProcessStartResult:
+        """Reload the reserved identity boundary and start one executor instance.
+
+        Args:
+            name: Per-wallet executor instance name.
+            mode: Optional runtime-only execution mode override.
+
+        Returns:
+            Typed start result after the exact persisted-Setting collision check.
+        """
+        observed_stop_generation = self._stop_request_generation.get(name, 0)
+        if not is_executor_instance(name):
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=f"'{name}' is not a per-wallet executor instance name",
+            )
+        return await self._start_executor_instance_with_attestation(
+            name,
+            mode,
+            None,
+            observed_stop_generation,
+        )
+
+    async def _start_per_wallet_instance_by_name_unchecked(
+        self,
+        name: str,
+        mode: ProcessMode | None = None,
+        observed_stop_generation: int = 0,
     ) -> ProcessStartResult:
         """Resolve a per-wallet executor instance name and start it.
 
@@ -4123,9 +5876,11 @@ class ProcessLauncherService:
         4. Apply the optional ``mode`` override on the resolved config
            so the operator's selection in the execution-mode modal
            (Thread vs Process) actually takes effect at start time.
-        5. Cancel any pending watchdog restart for the name, then call
-           :meth:`start_process` UNDER ``_restart_lock_for(name)`` with an
-           in-lock re-check of ``started_processes`` (returning
+        5. Cancel any pending watchdog restart for the name, then acquire
+           ``_restart_lock_for(name)``. Under that lock, reload the exact
+           reserved Setting key once more, refuse a raced persisted collision,
+           and call :meth:`start_process` with an in-lock re-check of
+           ``started_processes`` (returning
            ``ALREADY_RUNNING`` if a watchdog respawn won the race), and
            register the live config in ``instance_configs`` so the API
            surface keeps mirroring it. The boot-time per-wallet spawner
@@ -4149,6 +5904,8 @@ class ProcessLauncherService:
                 registry + template Setting on the resolved instance
                 config. The override is runtime-only and does not
                 persist back to the template Setting.
+            observed_stop_generation: Stop counter captured before the public
+                start path performed its first await.
 
         Returns:
             ``ProcessStartResult`` with status ``SUCCESS`` on a clean
@@ -4176,13 +5933,163 @@ class ProcessLauncherService:
         )
         if mode is not None:
             instance_config.mode = mode
-        return await self._start_prepared_per_wallet_instance(name, instance_config)
+        return await self._start_prepared_per_wallet_instance(
+            name,
+            instance_config,
+            observed_stop_generation,
+        )
+
+    async def _start_executor_instance_with_attestation(
+        self,
+        name: str,
+        mode: ProcessMode | None,
+        expected_attestation: ProcessStartAttestation | None,
+        observed_stop_generation: int,
+    ) -> ProcessStartResult:
+        """Start a synthetic executor only when no persisted row claimed it."""
+        setting_value = await self._load_process_setting_value_by_name(name)
+        if setting_value is not None:
+            if expected_attestation is not None:
+                return _configuration_changed_result(name)
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=(
+                    f"Process '{name}' conflicts with a persisted configuration; "
+                    "synthetic executor identities are reserved"
+                ),
+            )
+        synthetic_attestation = ProcessStartAttestation(
+            exists=False,
+            configuration_digest=None,
+            treat_as_strategy=False,
+            class_path=None,
+            method=None,
+            template=None,
+        )
+        if expected_attestation is not None and not _process_start_attestation_matches(
+            expected_attestation,
+            synthetic_attestation,
+        ):
+            return _configuration_changed_result(name)
+        return await self._start_per_wallet_instance_by_name_unchecked(
+            name,
+            mode=mode,
+            observed_stop_generation=observed_stop_generation,
+        )
+
+    def _prepare_configured_process_for_attested_start(
+        self,
+        name: str,
+        config_dict: dict[str, Any],
+        autostart_enabled: bool,
+    ) -> tuple[ProcessConfigModel, StrategyProcessClassification] | ProcessStartResult:
+        """Build, protect, and classify one reloaded ordinary start target."""
+        config = self._build_config_for_start_by_name(
+            name,
+            config_dict,
+            autostart_enabled,
+        )
+        if isinstance(config.template, str) and (
+            is_executor_template(config.template) or is_executor_instance(config.template)
+        ):
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=(
+                    f"Process '{name}' cannot launch from executor template "
+                    f"'{config.template}'; executor templates are reserved"
+                ),
+            )
+        if uses_executor_template_runtime(
+            config.name,
+            config.template,
+            config.class_path,
+            get_registered_processes(),
+        ):
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=(f"Process '{name}' cannot use a credential-backed executor runtime"),
+            )
+        return _classify_effective_process_config(config)
+
+    async def _start_configured_process_with_attestation(
+        self,
+        name: str,
+        mode: ProcessMode | None,
+        parameters: dict[str, Any] | None,
+        expected_attestation: ProcessStartAttestation | None,
+        observed_stop_generation: int,
+    ) -> ProcessStartResult:
+        """Reload, attest, classify, and start one ordinary configured process."""
+        loaded = await self._load_config_for_start_by_name(name)
+        if isinstance(loaded, ProcessStartResult):
+            return loaded
+        configuration_digest = process_configuration_digest(loaded)
+        if _persisted_snapshot_changed(expected_attestation, configuration_digest):
+            return _configuration_changed_result(name)
+        decoded_config = _decode_process_config(name, loaded)
+        if isinstance(decoded_config, ProcessStartResult):
+            return decoded_config
+        config_dict = decoded_config
+        persisted_source_config = _build_persisted_source_for_manual_start(
+            name,
+            config_dict,
+        )
+        if isinstance(persisted_source_config, ProcessStartResult):
+            return persisted_source_config
+        autostart_enabled = self._apply_overrides_to_config_dict(
+            config_dict,
+            mode,
+            parameters,
+        )
+        try:
+            prepared = self._prepare_configured_process_for_attested_start(
+                name,
+                config_dict,
+                autostart_enabled,
+            )
+        except StrategyScopeError as exc:
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=f"Process '{name}' has invalid runtime identity: {exc.detail}",
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            return ProcessStartResult(
+                status=StartProcessStatusEnum.ERROR,
+                message=f"Process '{name}' has invalid persisted configuration: {exc}",
+            )
+        if isinstance(prepared, ProcessStartResult):
+            return prepared
+        config, classification = prepared
+        actual_attestation = ProcessStartAttestation(
+            exists=True,
+            configuration_digest=configuration_digest,
+            treat_as_strategy=classification.treat_as_strategy,
+            class_path=config.class_path,
+            method=config.method,
+            template=config.template,
+        )
+        if expected_attestation is not None and not _process_start_attestation_matches(
+            expected_attestation,
+            actual_attestation,
+        ):
+            return _configuration_changed_result(name)
+        external_result = self._reject_external_process_start(name, config, config_dict)
+        if external_result is not None:
+            return external_result
+        return await self._start_loaded_process_by_name(
+            config,
+            classification,
+            expected_configuration_digest=configuration_digest,
+            persisted_source_config=persisted_source_config,
+            observed_stop_generation=observed_stop_generation,
+        )
 
     async def start_process_by_name(
         self,
         name: str,
         mode: ProcessMode | None = None,
         parameters: dict[str, Any] | None = None,
+        expected_attestation: ProcessStartAttestation | None = None,
     ) -> ProcessStartResult:
         """Start a process by its registered name.
 
@@ -4218,13 +6125,20 @@ class ProcessLauncherService:
             name: Process name from registry.
             mode: Execution mode override (thread/process).
             parameters: Constructor parameters override for the process.
+            expected_attestation: Identity authorized by the REST preflight,
+                or None for trusted internal callers.
 
         Returns:
             Typed result with operation status, message, and optional public_id.
         """
-        self._terminal_no_restart_generation.pop(name, None)
+        observed_stop_generation = self._stop_request_generation.get(name, 0)
         if is_executor_instance(name):
-            return await self.start_per_wallet_instance_by_name(name, mode=mode)
+            return await self._start_executor_instance_with_attestation(
+                name,
+                mode,
+                expected_attestation,
+                observed_stop_generation,
+            )
         if is_executor_template(name):
             return ProcessStartResult(
                 status=StartProcessStatusEnum.ERROR,
@@ -4233,17 +6147,17 @@ class ProcessLauncherService:
                     f"'{name}_w<wallet_short>' for a specific wallet"
                 ),
             )
-        running_result = self._already_running_start_result(name)
-        if running_result is not None:
-            return running_result
-        loaded = await self._load_config_for_start_by_name(name, mode, parameters)
-        if isinstance(loaded, ProcessStartResult):
-            return loaded
-        config_dict, config = loaded
-        external_result = self._reject_external_process_start(name, config, config_dict)
-        if external_result is not None:
-            return external_result
-        return await self._start_loaded_process_by_name(name, config)
+        if expected_attestation is None:
+            running_result = self._already_running_start_result(name)
+            if running_result is not None:
+                return running_result
+        return await self._start_configured_process_with_attestation(
+            name,
+            mode,
+            parameters,
+            expected_attestation,
+            observed_stop_generation,
+        )
 
     async def _cancel_pending_restart(self, name: str) -> None:
         """Cancel and join every pending delayed-restart task for ``name``.
@@ -4291,6 +6205,57 @@ class ProcessLauncherService:
                 await task
         del self.process_tasks[name]
 
+    async def _stop_process_by_name_locked(
+        self,
+        name: str,
+    ) -> tuple[ProcessStopResult, bool]:
+        """Stop one process while the caller owns its per-name lock.
+
+        Args:
+            name: Process name to stop.
+
+        Returns:
+            Typed stop result and whether the stopped process was a strategy.
+        """
+        await self._cancel_restart_tasks_locked(name)
+        was_strategy = self.process_roles.get(name) is ProcessRoleEnum.STRATEGY
+        live_task = self.process_tasks.get(name)
+        has_live_task = live_task is not None and not live_task.done()
+        if name not in self.started_processes and not has_live_task:
+            logger.warning(f"Process '{name}' is not running")
+            self._clear_watchdog_state(name)
+            self._unpark(name)
+            return (
+                ProcessStopResult(
+                    status=StopProcessStatusEnum.NOT_RUNNING,
+                    message=f"Process '{name}' is not running",
+                ),
+                was_strategy,
+            )
+        self.expected_terminations.add(name)
+        try:
+            await self._cancel_process_task(name)
+            instance = self.started_processes.get(name)
+            if instance is not None:
+                logger.info(f"Stopping process '{name}'")
+                await instance.stop()
+            self.started_processes.pop(name, None)
+            self.process_lifecycles.pop(name, None)
+            self.process_roles.pop(name, None)
+            logger.info(f"Process '{name}' stopped successfully")
+            await self._finalize_process_run(name, ProcessRunStatusEnum.CANCELLED)
+            self._clear_watchdog_state(name)
+            self._unpark(name)
+            return (
+                ProcessStopResult(
+                    status=StopProcessStatusEnum.SUCCESS,
+                    message=f"Process '{name}' stopped successfully",
+                ),
+                was_strategy,
+            )
+        finally:
+            self.expected_terminations.discard(name)
+
     async def stop_process_by_name(self, name: str) -> ProcessStopResult:
         """Stop a running process by name.
 
@@ -4335,47 +6300,20 @@ class ProcessLauncherService:
         Returns:
             Typed result with operation status and message.
         """
+        self._stop_request_generation[name] = self._stop_request_generation.get(name, 0) + 1
         self._desired_state[name] = _DesiredState.STOPPED
         await self._cancel_pending_restart(name)
-        was_strategy = self.process_roles.get(name) is ProcessRoleEnum.STRATEGY
         try:
             async with self._restart_lock_for(name):
-                await self._cancel_restart_tasks_locked(name)
-                live_task = self.process_tasks.get(name)
-                has_live_task = live_task is not None and not live_task.done()
-                if name not in self.started_processes and not has_live_task:
-                    logger.warning(f"Process '{name}' is not running")
-                    self._clear_watchdog_state(name)
-                    self._unpark(name)
-                    return ProcessStopResult(
-                        status=StopProcessStatusEnum.NOT_RUNNING,
-                        message=f"Process '{name}' is not running",
-                    )
-                self.expected_terminations.add(name)
-                await self._cancel_process_task(name)
-                instance = self.started_processes.get(name)
-                if instance is not None:
-                    logger.info(f"Stopping process '{name}'")
-                    await instance.stop()
-                self.started_processes.pop(name, None)
-                self.process_lifecycles.pop(name, None)
-                self.process_roles.pop(name, None)
-                logger.info(f"Process '{name}' stopped successfully")
-                await self._finalize_process_run(name, ProcessRunStatusEnum.CANCELLED)
-                self._clear_watchdog_state(name)
-                self._unpark(name)
-            await self._emit_summary_snapshot()
-            if was_strategy:
-                await self._emit_strategy_list_snapshot()
-            return ProcessStopResult(
-                status=StopProcessStatusEnum.SUCCESS,
-                message=f"Process '{name}' stopped successfully",
-            )
+                result, was_strategy = await self._stop_process_by_name_locked(name)
+            if result.status is StopProcessStatusEnum.SUCCESS:
+                await self._emit_summary_snapshot()
+                if was_strategy:
+                    await self._emit_strategy_list_snapshot()
+            return result
         except Exception as e:
             logger.error(f"Failed to stop process '{name}': {e}")
             return ProcessStopResult(status=StopProcessStatusEnum.ERROR, message=str(e))
-        finally:
-            self.expected_terminations.discard(name)
 
     async def get_process_status(self, name: str) -> ProcessStatusResult:
         """Get current status of a process.
@@ -4479,8 +6417,13 @@ class ProcessLauncherService:
         if cached is not None and (now - cached[0]) < _CORE_HEALTH_CACHE_TTL_S:
             return cached[1]
         configs = await self.get_process_configs()
+        registry_catalog = build_strategy_process_registry_catalog()
         status: HealthStatus = HealthStatusEnum.HEALTHY
-        for config in configs:
+        for persisted_config in configs:
+            config = _with_effective_process_role_for_read(
+                persisted_config,
+                registry_catalog,
+            )
             if is_executor_template(config.name):
                 continue
             terminal_clean_accepted = (

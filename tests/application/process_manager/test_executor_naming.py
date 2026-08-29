@@ -1,9 +1,25 @@
 """Coverage for executor template / per-wallet instance name classification."""
 
+from types import SimpleNamespace
+
 from snapper.application.process_manager.executor_naming import is_executor_instance
+from snapper.application.process_manager.executor_naming import is_executor_runtime_class
 from snapper.application.process_manager.executor_naming import is_executor_template
 from snapper.application.process_manager.executor_naming import parent_template_for_instance
 from snapper.application.process_manager.executor_naming import parse_executor_instance
+from snapper.application.process_manager.executor_naming import uses_executor_template_runtime
+
+
+class _ExecutorRuntime:
+    """Executor base used by identity tests."""
+
+
+class _ExecutorAlias(_ExecutorRuntime):
+    """Registered subclass is also part of the executor runtime family."""
+
+
+class _OrdinaryRuntime:
+    """Non-executor runtime used as a negative control."""
 
 
 class TestIsExecutorInstance:
@@ -116,3 +132,117 @@ class TestParentTemplateForInstance:
     def test_unrelated_name_parents_to_none(self) -> None:
         """Unrelated process names have no parent template."""
         assert parent_template_for_instance("zmq_broker") is None
+
+
+class TestExecutorRuntimeIdentity:
+    """Runtime identity mirrors name/template/dynamic resolution order."""
+
+    @staticmethod
+    def _registry() -> dict[str, object]:
+        return {
+            "executor_kraken": SimpleNamespace(
+                class_ref=_ExecutorRuntime,
+                class_path="runtime.Executor",
+            ),
+            "kraken_executor_alias": SimpleNamespace(
+                class_ref=_ExecutorAlias,
+                class_path="runtime.ExecutorAlias",
+            ),
+            "ordinary": SimpleNamespace(
+                class_ref=_OrdinaryRuntime,
+                class_path="runtime.Ordinary",
+            ),
+        }
+
+    def test_registry_without_executor_entries_is_safe(self) -> None:
+        """An empty catalogue has no executor runtime family."""
+        assert (
+            uses_executor_template_runtime(
+                "ordinary",
+                None,
+                "runtime.Executor",
+                {},
+            )
+            is False
+        )
+
+    def test_selected_primary_or_template_alias_is_reserved(self) -> None:
+        """The first registered runtime identity controls classification."""
+        registry = self._registry()
+        assert uses_executor_template_runtime(
+            "kraken_executor_alias",
+            None,
+            "ignored.Path",
+            registry,
+        )
+        assert uses_executor_template_runtime(
+            "clone",
+            "kraken_executor_alias",
+            "ignored.Path",
+            registry,
+        )
+
+    def test_selected_ordinary_runtime_ignores_raw_executor_path(self) -> None:
+        """A selected ordinary class overrides an untrusted raw class path."""
+        assert not uses_executor_template_runtime(
+            "ordinary",
+            None,
+            "runtime.Executor",
+            self._registry(),
+        )
+
+    def test_unregistered_dynamic_path_matches_only_canonical_executor_path(self) -> None:
+        """Dynamic fallback matches only a registered executor class path."""
+        registry = self._registry()
+        assert uses_executor_template_runtime(
+            "dynamic",
+            ["malformed", "template"],
+            "runtime.Executor",
+            registry,
+        )
+        assert not uses_executor_template_runtime(
+            "dynamic",
+            None,
+            "runtime.Other",
+            registry,
+        )
+        assert not uses_executor_template_runtime(
+            "dynamic",
+            None,
+            7,
+            registry,
+        )
+
+    def test_resolved_class_accepts_executor_subclasses_only(self) -> None:
+        """Runtime class checks accept an executor class and its subclasses."""
+        registry = self._registry()
+        assert is_executor_runtime_class(_ExecutorRuntime, registry)
+        assert is_executor_runtime_class(_ExecutorAlias, registry)
+        assert not is_executor_runtime_class(_OrdinaryRuntime, registry)
+        assert not is_executor_runtime_class("not-a-class", registry)
+
+    def test_selected_class_path_alias_is_reserved_without_class_inheritance(self) -> None:
+        """A selected entry sharing the canonical path remains reserved."""
+        registry = self._registry()
+        registry["path_alias"] = SimpleNamespace(
+            class_ref=_OrdinaryRuntime,
+            class_path="runtime.Executor",
+        )
+
+        assert uses_executor_template_runtime(
+            "path_alias",
+            None,
+            "ignored.Path",
+            registry,
+        )
+
+    def test_malformed_executor_class_ref_is_ignored(self) -> None:
+        """A malformed executor entry cannot classify arbitrary classes."""
+        registry = {
+            "executor_kraken": SimpleNamespace(
+                class_ref="not-a-class",
+                class_path="runtime.Executor",
+            )
+        }
+
+        assert not is_executor_runtime_class(_ExecutorRuntime, registry)

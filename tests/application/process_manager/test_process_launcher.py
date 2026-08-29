@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from types import SimpleNamespace
@@ -27,14 +28,20 @@ from snapper.application.process_manager import launcher as launcher_module
 from snapper.application.process_manager.launcher import CoreProcessStartupError
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.launcher import _DesiredState
+from snapper.application.process_manager.launcher import _PersistedProcessSnapshot
+from snapper.application.process_manager.launcher import _PersistedRestartRefresh
+from snapper.application.process_manager.launcher import _PersistedRestartSource
 from snapper.application.process_manager.launcher import is_market_data_publisher
 from snapper.application.process_manager.launcher import is_zmq_broker
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.process_manager.models import ProcessStartAttestation
 from snapper.application.process_manager.models import ProcessStartResult
+from snapper.application.process_manager.models import ProcessStopResult
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
+from snapper.application.process_manager.models import process_configuration_digest
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
@@ -48,7 +55,12 @@ from snapper.application.process_manager.strategy_scope import StrategyLabelAmbi
 from snapper.application.process_manager.strategy_scope import StrategyLabelInvalidError
 from snapper.application.process_manager.strategy_scope import StrategyLabelUnresolvedError
 from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryCatalog
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryContext
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.process_manager.strategy_scope import (
+    build_strategy_process_registry_catalog,
+)
 from snapper.application.process_manager.strategy_scope import classify_strategy_process
 from snapper.application.process_manager.strategy_scope import (
     reference_identity_params_for_registry_name,
@@ -67,6 +79,8 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
+from snapper.core.types import StartProcessStatusEnum
+from snapper.core.types import StopProcessStatusEnum
 from snapper.data.models import ProcessRun
 from snapper.data.models import Setting
 from snapper.data.repository import SQLAlchemyRepository
@@ -74,6 +88,20 @@ from snapper.data.repository_types import OperatorRow
 from snapper.data.repository_types import UserOperatorMembershipRow
 from snapper.data.repository_types import WalletCredentialRow
 from snapper.data.repository_types import WalletRow
+
+
+def _trust_supplied_reconcile_configs(factory: ProcessLauncherService) -> None:
+    """Make catalogue-only unit tests bypass the independent Setting reload."""
+    original = factory._resolve_reconcile_start_input
+
+    async def _resolve(
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None,
+        _registry_catalog: StrategyProcessRegistryCatalog | None,
+    ) -> _PersistedRestartRefresh | None:
+        return await original(config, classification, None)
+
+    factory._resolve_reconcile_start_input = AsyncMock(side_effect=_resolve)
 
 
 class TestProcessConfig:
@@ -384,6 +412,59 @@ class TestStartProcess:
 
     @pytest.mark.asyncio
     @patch("snapper.application.process_manager.launcher.ProcessLauncherService.import_class")
+    async def test_strategy_delegate_tags_do_not_force_process_mode(
+        self,
+        mock_import: MagicMock,
+    ) -> None:
+        """Effective strategy role outranks incidental delegate routing tags."""
+
+        async def long_running_task() -> None:
+            await asyncio.sleep(10)
+
+        process_class = MagicMock()
+        process_instance = MagicMock()
+        process_instance.run = long_running_task
+        process_class.return_value = process_instance
+        mock_import.return_value = process_class
+        factory = ProcessLauncherService(MagicMock())
+        config = ProcessConfigModel(
+            name="strategy_delegate_collision",
+            enabled=True,
+            mode="thread",
+            class_path="test.StrategyDelegate",
+            method="run",
+            parameters={},
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("delegate", "runner"),
+        )
+
+        await factory.start_process(config)
+
+        task = factory.process_tasks[config.name]
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    @pytest.mark.asyncio
+    async def test_core_delegate_tags_still_require_process_mode(self) -> None:
+        """The delegate runtime constraint remains active for non-strategies."""
+        factory = ProcessLauncherService(MagicMock())
+        config = ProcessConfigModel(
+            name="unregistered_delegate_runtime",
+            enabled=True,
+            mode="thread",
+            class_path="test.Delegate",
+            method="run",
+            parameters={},
+            role=ProcessRoleEnum.CORE,
+            tags=("delegate", "runner"),
+        )
+
+        with pytest.raises(ValueError, match="requires process mode"):
+            await factory.start_process(config)
+
+    @pytest.mark.asyncio
+    @patch("snapper.application.process_manager.launcher.ProcessLauncherService.import_class")
     async def test_start_async_task_cancelled_in_grace_window_raises_cancelled(
         self, mock_import: MagicMock
     ) -> None:
@@ -470,7 +551,7 @@ class TestStartProcess:
 
         Given: A process with synchronous run method,
         When: start_process is called in thread mode,
-        Then: Method is executed via event loop's run_in_executor.
+        Then: Its executor task owns completion and removes the finished instance.
         """
         mock_class = MagicMock()
         mock_instance = MagicMock()
@@ -491,7 +572,8 @@ class TestStartProcess:
         with patch("asyncio.get_event_loop") as mock_loop:
             mock_loop.return_value.run_in_executor = AsyncMock()
             await factory.start_process(config)
-        assert "sync_process" in factory.started_processes
+        assert "sync_process" not in factory.started_processes
+        assert "sync_process" not in factory.process_tasks
         mock_loop.return_value.run_in_executor.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -778,8 +860,9 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "process {} not started: strategy scope resolution failed: {}",
             "strategy",
+            "operator_public_id required for live strategy wallet resolution",
         )
 
     @pytest.mark.asyncio
@@ -809,6 +892,111 @@ class TestStartAllProcesses:
         )
 
     @pytest.mark.asyncio
+    async def test_start_all_processes_skips_registry_identity_conflict(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Autostart never arms or spawns a mode-dependent class identity.
+
+        Given: A registered strategy name whose persisted dynamic class differs.
+        When: Autostart classifies the enabled process.
+        Then: It reports the exact conflict without arming desired state or start.
+        """
+        config = _strategy_autostart_config()
+        config.class_path = "dynamic.OtherProcess"
+        registry = {
+            "strategy": ProcessRegistryEntry(
+                class_ref=type("RegisteredStrategy", (), {}),
+                class_path="registered.StrategyProcess",
+                method="start",
+                description="",
+                priority=50,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema={"type": "object"},
+                enabled=True,
+                mode="thread",
+            )
+        }
+        factory = ProcessLauncherService(_create_settings())
+        start_mock = mock.AsyncMock()
+        arm_mock = mock.MagicMock()
+        warning_mock = mock.MagicMock()
+        monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_arm_desired_running", arm_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
+        monkeypatch.setattr(launcher_module.logger, "warning", warning_mock)
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: registry)
+
+        await factory.start_all_processes()
+
+        start_mock.assert_not_awaited()
+        arm_mock.assert_not_called()
+        warning_mock.assert_called_once_with(
+            "process {} not started: strategy scope resolution failed: {}",
+            "strategy",
+            "conflicting persisted process registry identities",
+        )
+
+    @pytest.mark.asyncio
+    async def test_core_only_identity_conflict_remains_boot_and_health_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A damaged CORE identity cannot disappear into strategy ownership."""
+        config = ProcessConfigModel(
+            name="critical_core",
+            enabled=True,
+            mode="thread",
+            class_path="persisted.DifferentCore",
+            method="start",
+            parameters={},
+            role=ProcessRoleEnum.CORE,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        )
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=type("TrustedCore", (), {}),
+                class_path="trusted.Core",
+                method="start",
+                description="",
+                priority=0,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode="thread",
+            )
+        }
+        factory = ProcessLauncherService(_create_settings())
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        start_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", MagicMock())
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: registry)
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+
+        with pytest.raises(CoreProcessStartupError) as exc_info:
+            await factory.start_all_processes()
+
+        assert exc_info.value.failed_processes == [config.name]
+        start_mock.assert_not_awaited()
+        summary = await factory.build_process_summary_items()
+        assert summary[0].role == ProcessRoleEnum.CORE.value
+        assert await factory.get_core_health() == HealthStatusEnum.ERROR
+
+    @pytest.mark.asyncio
     async def test_start_all_processes_skips_live_explicit_wallet_without_operator(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -830,8 +1018,9 @@ class TestStartAllProcesses:
         assert repository.active_lookup_count == 0
         assert repository.operator_lookup_count == 0
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "process {} not started: strategy scope resolution failed: {}",
             "strategy",
+            "wallet_public_id supplied without operator_public_id",
         )
 
     @pytest.mark.asyncio
@@ -856,8 +1045,9 @@ class TestStartAllProcesses:
         start_mock.assert_not_awaited()
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "process {} not started: strategy scope resolution failed: {}",
             "strategy",
+            "Operator 'op-1' has no active scope grant on wallet 'wallet-pinned'",
         )
 
     @pytest.mark.asyncio
@@ -894,8 +1084,12 @@ class TestStartAllProcesses:
         repository.list_active_scope_grants_for_wallet.assert_awaited_once()
         repository.list_grant_covered_instrument_public_ids.assert_awaited_once()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "process {} not started: strategy scope resolution failed: {}",
             "strategy",
+            (
+                "Operator 'op-1' has no active grant covering instruments "
+                "['orders.BTC-USD'] on wallet 'wallet-live'"
+            ),
         )
 
     @pytest.mark.asyncio
@@ -1098,6 +1292,7 @@ class TestStartAllProcesses:
             return_value={"orders.BTC-USD": "instrument-btc"}
         )
         factory = ProcessLauncherService(_create_settings())
+        _trust_supplied_reconcile_configs(factory)
         factory.get_process_configs = AsyncMock(return_value=[strategy, healthy])
         factory.autostart_includes = MagicMock(return_value=True)
         factory.start_process = AsyncMock()
@@ -1195,10 +1390,7 @@ class TestStartAllProcesses:
         monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repository)
-        monkeypatch.setattr(
-            "snapper.application.process_manager.strategy_scope.get_registered_processes",
-            lambda: registry,
-        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: registry)
 
         await factory.start_all_processes()
 
@@ -1207,6 +1399,7 @@ class TestStartAllProcesses:
         assert await_args is not None
         started_config = await_args.args[0]
         assert isinstance(started_config, ProcessConfigModel)
+        assert started_config.role is ProcessRoleEnum.STRATEGY
         assert started_config.parameters["wallet_public_id"] == "wallet-live"
 
     @pytest.mark.asyncio
@@ -1254,8 +1447,9 @@ class TestStartAllProcesses:
 
         start_mock.assert_not_awaited()
         warning_mock.assert_called_once_with(
-            "strategy {} not started: wallet unresolved/ambiguous; set wallet_public_id",
+            "process {} not started: strategy scope resolution failed: {}",
             "strategy",
+            "unable to classify persisted strategy process",
         )
 
 
@@ -1410,7 +1604,7 @@ class TestStartProcessByName:
         settings = MagicMock()
         settings.db_url = "sqlite:///:memory:"
         factory = ProcessLauncherService(settings)
-        result = await factory.start_process_by_name("zmq_broker")
+        result = await factory.start_process_by_name("manual_start_success")
         assert result.status == "success"
         assert "started successfully" in result.message
         mock_start.assert_awaited_once()
@@ -1438,6 +1632,7 @@ class TestStartProcessByName:
                 "parameters": {"update_threshold_hours": 6},
                 "enabled": False,
                 "lifecycle": "one_shot",
+                "restart_nonce": "nonce-once",
             }
         )
         mock_result = MagicMock()
@@ -1451,6 +1646,12 @@ class TestStartProcessByName:
         settings = MagicMock()
         settings.db_url = "sqlite:///:memory:"
         factory = ProcessLauncherService(settings)
+
+        async def _complete_one_shot(completed: ProcessConfigModel) -> None:
+            factory._record_terminal_no_restart(completed)
+            factory._clear_watchdog_state("symbol_updater")
+
+        mock_start.side_effect = _complete_one_shot
         result = await factory.start_process_by_name("symbol_updater")
         assert result.status == "success"
         assert "executed successfully" in result.message
@@ -1458,6 +1659,11 @@ class TestStartProcessByName:
         call_config = mock_start.call_args[0][0]
         assert call_config.enabled is False
         assert call_config.lifecycle == ProcessLifecycleEnum.ONE_SHOT
+        assert factory._terminal_no_restart_generation["symbol_updater"] == (
+            factory._config_generation(call_config)
+        )
+        assert factory._last_applied_restart_nonce["symbol_updater"] == "nonce-once"
+        assert "symbol_updater" not in factory._persisted_restart_sources
 
     @pytest.mark.asyncio
     @patch("snapper.application.process_manager.launcher.ProcessLauncherService.start_process")
@@ -1542,7 +1748,7 @@ class TestStartProcessByName:
         settings.zmq_broker_embedded = True
         settings.strategies_embedded = False
         factory = ProcessLauncherService(settings)
-        result = await factory.start_process_by_name("strategy_heartbeat_consult_btc_1h")
+        result = await factory.start_process_by_name("external_strategy")
         assert result.status == "error"
         assert "strategies container" in result.message
         mock_start.assert_not_awaited()
@@ -1587,7 +1793,7 @@ class TestStartProcessByName:
         settings.db_url = "sqlite:///:memory:"
         settings.process_autostart_profile = ProcessAutostartProfileEnum.API
         factory = ProcessLauncherService(settings)
-        result = await factory.start_process_by_name("kraken_equities_feed_publisher")
+        result = await factory.start_process_by_name("external_feed_publisher")
         assert result.status == "error"
         assert "feed container" in result.message
         mock_start.assert_not_awaited()
@@ -2467,7 +2673,11 @@ def test_reference_identity_params_for_registry_name_reads_registered_metadata(
     When: looking its reference-identity params up by registry name,
     Then: the declared ``{param: kind}`` mapping is returned.
     """
-    entry = MagicMock(reference_identity_params={"ai_review_user_public_id": "user"})
+    entry = MagicMock(
+        role=ProcessRoleEnum.STRATEGY,
+        class_path="snapper.fake.StrategyProcess",
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
     monkeypatch.setattr(
         "snapper.application.process_manager.strategy_scope.get_registered_processes",
         lambda: {"scoped_strat": entry},
@@ -2499,7 +2709,11 @@ def test_classify_strategy_process_attaches_reference_identity_params(
     When: the classifier runs,
     Then: the classification carries the declared reference-identity params.
     """
-    entry = MagicMock(reference_identity_params={"ai_review_user_public_id": "user"})
+    entry = MagicMock(
+        role=ProcessRoleEnum.STRATEGY,
+        class_path="snapper.fake.StrategyProcess",
+        reference_identity_params={"ai_review_user_public_id": "user"},
+    )
     monkeypatch.setattr(
         "snapper.application.process_manager.strategy_scope.get_registered_processes",
         lambda: {"scoped_strat": entry},
@@ -2508,7 +2722,7 @@ def test_classify_strategy_process_attaches_reference_identity_params(
         raw_role="strategy",
         class_path="snapper.fake.StrategyProcess",
         raw_parameters={"inputs": ["candles.BTC-USD"], "outputs": ["orders.BTC-USD"]},
-        registry_name="scoped_strat",
+        registry_context=StrategyProcessRegistryContext(registry_name="scoped_strat"),
     )
     assert classification.reference_identity_params == {"ai_review_user_public_id": "user"}
 
@@ -3186,6 +3400,72 @@ async def test_start_process_process_mode_filters_parameters() -> None:
 
 
 @pytest.mark.asyncio
+async def test_start_process_tracks_trusted_effective_strategy_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct starts carry a registry-strengthened role through runtime state.
+
+    Given: A persisted CORE self-claim whose exact registered class is STRATEGY.
+    When: The lock-free start primitive launches it as a subprocess.
+    Then: Spawn metadata, watchdog state, and strategy snapshot selection use STRATEGY.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    _stub_run_tracking(factory)
+    spawner_mock = mock.create_autospec(ProcessSpawnerService, instance=True)
+    spawner_mock.spawn.return_value = SimpleNamespace(pid=1234)
+    factory.spawner = cast(ProcessSpawnerService, spawner_mock)
+    factory._emit_summary_snapshot = AsyncMock()
+    factory._emit_strategy_list_snapshot = AsyncMock()
+    config = ProcessConfigModel(
+        name="runtime_strategy",
+        enabled=True,
+        mode="process",
+        class_path=f"{SyncProcess.__module__}.SyncProcess",
+        method="start",
+        parameters={},
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=("strategy",),
+    )
+    registry = {
+        config.name: ProcessRegistryEntry(
+            class_ref=SyncProcess,
+            class_path=config.class_path,
+            method=config.method,
+            description="runtime role test",
+            priority=50,
+            lifecycle=config.lifecycle,
+            role=ProcessRoleEnum.STRATEGY,
+            tags=config.tags,
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=True,
+            mode=config.mode,
+        )
+    }
+    monkeypatch.setattr(
+        "snapper.application.process_manager.strategy_scope.get_registered_processes",
+        lambda: registry,
+    )
+
+    await factory.start_process(config)
+
+    assert config.role is ProcessRoleEnum.CORE
+    assert factory.process_roles[config.name] is ProcessRoleEnum.STRATEGY
+    assert factory._restart_configs[config.name].role is ProcessRoleEnum.STRATEGY
+    spawner_mock.spawn.assert_called_once_with(
+        name=config.name,
+        class_path=config.class_path,
+        method=config.method,
+        parameters={},
+        template_name=None,
+        role=ProcessRoleEnum.STRATEGY,
+    )
+    factory._emit_strategy_list_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_start_process_async_method_creates_task() -> None:
     """Verify async method creates tracked asyncio task.
 
@@ -3226,7 +3506,7 @@ async def test_start_process_sync_method_uses_executor(
 
     Given: ProcessConfig with sync start method and mode='thread'.
     When: start_process is called.
-    Then: Method run via run_in_executor, instance stored.
+    Then: Method runs via the executor and finished tracking is cleaned.
     """
     settings = _create_settings()
     factory = ProcessLauncherService(settings)
@@ -3254,7 +3534,8 @@ async def test_start_process_sync_method_uses_executor(
     await factory.start_process(config)
     assert tracker == ["sync"]
     assert dummy_loop.called
-    assert factory.started_processes["sync_proc"].tracker is tracker
+    assert "sync_proc" not in factory.started_processes
+    assert "sync_proc" not in factory.process_tasks
     assert "sync_proc" not in factory.active_runs
 
 
@@ -3310,7 +3591,17 @@ async def test_start_process_by_name_handles_missing_setting(
     monkeypatch.setattr(
         "snapper.application.process_manager.launcher.get_repository", lambda _url: repo
     )
-    result = await factory.start_process_by_name("nonexistent")
+    result = await factory.start_process_by_name(
+        "nonexistent",
+        expected_attestation=ProcessStartAttestation(
+            exists=True,
+            configuration_digest="authorized-digest",
+            treat_as_strategy=False,
+            class_path="test.Process",
+            method="start",
+            template=None,
+        ),
+    )
     assert result.status == "error"
     assert "not found" in result.message
 
@@ -3381,6 +3672,79 @@ async def test_start_process_by_name_reports_start_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("class", ""),
+        ("parameters", [["injected", 7]]),
+    ],
+)
+async def test_start_process_by_name_rejects_raw_stop_only_snapshot_before_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    invalid_value: object,
+) -> None:
+    """A damaged disabled row cannot launch through a trusted registry fallback.
+
+    Given: A disabled persisted row with a malformed launch field.
+    When: A manual start requests its trusted registry name.
+    Then: Launch is rejected without mutating lifecycle state.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    start_mock = mock.AsyncMock()
+    cancel_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    monkeypatch.setattr(factory, "_cancel_pending_restart", cancel_mock)
+    raw_config = {
+        "enabled": False,
+        "mode": "thread",
+        "class": "tests.application.process_manager.test_process_launcher.SyncProcess",
+        "method": "start",
+        "parameters": {},
+    }
+    raw_config[field] = invalid_value
+    setting = Setting(
+        key="process_registered_worker",
+        value=json.dumps(raw_config),
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    entry = ProcessRegistryEntry(
+        class_ref=SyncProcess,
+        class_path="tests.application.process_manager.test_process_launcher.SyncProcess",
+        method="start",
+        description="registered test process",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=(),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=False,
+        mode="thread",
+    )
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+    monkeypatch.setattr(
+        launcher_module,
+        "get_registered_processes",
+        lambda: {setting.key.removeprefix("process_"): entry},
+    )
+    factory._terminal_no_restart_generation["registered_worker"] = "terminal-generation"
+    factory._desired_state["registered_worker"] = _DesiredState.STOPPED
+
+    result = await factory.start_process_by_name("registered_worker", mode="process")
+
+    assert result.status == "error"
+    assert "damaged disabled configuration" in result.message
+    start_mock.assert_not_awaited()
+    cancel_mock.assert_not_awaited()
+    assert factory._terminal_no_restart_generation["registered_worker"] == "terminal-generation"
+    assert factory._desired_state["registered_worker"] is _DesiredState.STOPPED
+
+
+@pytest.mark.asyncio
 async def test_start_process_by_name_one_shot_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3410,10 +3774,614 @@ async def test_start_process_by_name_one_shot_message(
     monkeypatch.setattr(
         "snapper.application.process_manager.launcher.get_registered_processes", lambda: {}
     )
-    result = await factory.start_process_by_name("once")
+    result = await factory.start_process_by_name(
+        "once",
+        expected_attestation=ProcessStartAttestation(
+            exists=True,
+            configuration_digest=process_configuration_digest(setting.value),
+            treat_as_strategy=False,
+            class_path=raw_config["class"],
+            method="start",
+            template=None,
+        ),
+    )
     assert result.status == "success"
     assert "executed successfully" in result.message
     cast(mock.AsyncMock, factory.start_process).assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "raced_value"),
+    [
+        ("class", "test.OtherProcess"),
+        ("method", "stop"),
+        ("mode", "process"),
+        ("parameters", {"changed": True}),
+        ("role", "task"),
+        ("tags", ["market-data", "publisher"]),
+        ("template", "other-template"),
+    ],
+)
+async def test_start_process_by_name_rejects_exact_snapshot_change(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    raced_value: object,
+) -> None:
+    """Every persisted launch-field race is refused without lifecycle mutation.
+
+    Given: An authorized process snapshot and a changed persisted launch field.
+    When: The process start re-attests the exact configuration.
+    Then: It rejects the race without starting or changing lifecycle markers.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    start_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    authorized_config: dict[str, object] = {
+        "enabled": True,
+        "mode": "thread",
+        "class": "test.Process",
+        "method": "start",
+        "parameters": {},
+        "role": "core",
+        "tags": [],
+        "template": None,
+    }
+    raced_config = dict(authorized_config)
+    raced_config[field] = raced_value
+    setting = Setting(
+        key="process_worker",
+        value=json.dumps(raced_config),
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+    factory._terminal_no_restart_generation["worker"] = "terminal-generation"
+    factory._desired_state["worker"] = _DesiredState.STOPPED
+
+    result = await factory.start_process_by_name(
+        "worker",
+        expected_attestation=ProcessStartAttestation(
+            exists=True,
+            configuration_digest=process_configuration_digest(json.dumps(authorized_config)),
+            treat_as_strategy=False,
+            class_path="test.Process",
+            method="start",
+            template=None,
+        ),
+    )
+
+    assert result.status == "error"
+    assert "configuration changed after authorization" in result.message
+    start_mock.assert_not_awaited()
+    assert factory._terminal_no_restart_generation["worker"] == "terminal-generation"
+    assert factory._desired_state["worker"] is _DesiredState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_start_process_by_name_rejects_absent_snapshot_when_row_appears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An absent preflight cannot authorize a process row created before launch.
+
+    Given: Authorization for an absent row that appears before dispatch.
+    When: The manual start rechecks the persisted setting.
+    Then: It rejects the changed configuration without starting the process.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    start_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    setting = Setting(
+        key="process_worker",
+        value="{malformed-after-preflight",
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+    factory._terminal_no_restart_generation["worker"] = "terminal-generation"
+
+    result = await factory.start_process_by_name(
+        "worker",
+        expected_attestation=ProcessStartAttestation(
+            exists=False,
+            configuration_digest=None,
+            treat_as_strategy=False,
+            class_path=None,
+            method=None,
+            template=None,
+        ),
+    )
+
+    assert result.status == "error"
+    assert "configuration changed after authorization" in result.message
+    start_mock.assert_not_awaited()
+    assert factory._terminal_no_restart_generation["worker"] == "terminal-generation"
+
+
+@pytest.mark.asyncio
+async def test_executor_start_rechecks_reserved_setting_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A raced persisted executor identity blocks synthetic dispatch.
+
+    Given: An absent synthetic executor attestation and a newly persisted collision.
+    When: The executor start rechecks the reserved setting.
+    Then: It rejects dispatch without changing terminal state.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    dispatch_mock = mock.AsyncMock()
+    monkeypatch.setattr(
+        factory,
+        "_start_per_wallet_instance_by_name_unchecked",
+        dispatch_mock,
+    )
+    name = "executor_kraken_w0000000000a1"
+    setting = Setting(
+        key=f"process_{name}",
+        value='["malformed-shape"]',
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+    factory._terminal_no_restart_generation[name] = "terminal-generation"
+
+    result = await factory.start_process_by_name(
+        name,
+        expected_attestation=ProcessStartAttestation(
+            exists=False,
+            configuration_digest=None,
+            treat_as_strategy=False,
+            class_path=None,
+            method=None,
+            template=None,
+        ),
+    )
+
+    assert result.status == "error"
+    assert "configuration changed after authorization" in result.message
+    dispatch_mock.assert_not_awaited()
+    assert factory._terminal_no_restart_generation[name] == "terminal-generation"
+
+
+@pytest.mark.asyncio
+async def test_executor_start_without_attestation_rejects_persisted_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trusted internal callers cannot bypass the reserved-setting collision.
+
+    Given: A synthetic executor name with a persisted setting collision.
+    When: An internal caller starts it without an external attestation.
+    Then: The reserved identity is rejected before synthetic dispatch.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    dispatch_mock = mock.AsyncMock()
+    monkeypatch.setattr(
+        factory,
+        "_start_per_wallet_instance_by_name_unchecked",
+        dispatch_mock,
+    )
+    name = "executor_kraken_w0000000000a1"
+    setting = Setting(
+        key=f"process_{name}",
+        value="malformed persisted collision",
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+    factory.started_processes[name] = MagicMock()
+
+    result = await factory.start_process_by_name(name)
+
+    assert result.status == "error"
+    assert "synthetic executor identities are reserved" in result.message
+    dispatch_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_executor_start_dispatches_after_matching_absent_attestation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unchanged synthetic absence authorizes the per-wallet resolver.
+
+    Given: An absent synthetic executor setting and matching attestation.
+    When: The per-wallet instance is started.
+    Then: Dispatch reaches the credential-backed resolver exactly once.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    name = "executor_kraken_w0000000000a1"
+    dispatch_result = ProcessStartResult(status="success", message="started")
+    dispatch_mock = mock.AsyncMock(return_value=dispatch_result)
+    monkeypatch.setattr(
+        factory,
+        "_start_per_wallet_instance_by_name_unchecked",
+        dispatch_mock,
+    )
+    monkeypatch.setattr(
+        launcher_module,
+        "get_repository",
+        lambda _url: _DummyRepository(None),
+    )
+
+    result = await factory.start_process_by_name(
+        name,
+        expected_attestation=ProcessStartAttestation(
+            exists=False,
+            configuration_digest=None,
+            treat_as_strategy=False,
+            class_path=None,
+            method=None,
+            template=None,
+        ),
+    )
+
+    assert result is dispatch_result
+    dispatch_mock.assert_awaited_once_with(
+        name,
+        mode=None,
+        observed_stop_generation=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_executor_start_rejects_non_absent_attestation_when_row_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A persisted authorization cannot be reused for a synthetic instance.
+
+    Given: A persisted-row attestation for an absent synthetic executor name.
+    When: The instance start rechecks the setting boundary.
+    Then: It rejects the mismatched authorization without dispatch.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    name = "executor_kraken_w0000000000a1"
+    dispatch_mock = mock.AsyncMock()
+    monkeypatch.setattr(
+        factory,
+        "_start_per_wallet_instance_by_name_unchecked",
+        dispatch_mock,
+    )
+    monkeypatch.setattr(
+        launcher_module,
+        "get_repository",
+        lambda _url: _DummyRepository(None),
+    )
+
+    result = await factory.start_process_by_name(
+        name,
+        expected_attestation=ProcessStartAttestation(
+            exists=True,
+            configuration_digest="stale-digest",
+            treat_as_strategy=False,
+            class_path="test.Stale",
+            method="start",
+            template=None,
+        ),
+    )
+
+    assert result.status == "error"
+    assert "configuration changed after authorization" in result.message
+    dispatch_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting_value",
+    [
+        "not-json{",
+        '["not", "an", "object"]',
+        "{}",
+        '{"class": "test.Process", "mode": "bogus"}',
+    ],
+)
+async def test_start_process_by_name_controls_malformed_object_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    setting_value: str,
+) -> None:
+    """Missing required fields and invalid modes return ERROR instead of 500.
+
+    Given: A malformed persisted process configuration object.
+    When: The process is started by name.
+    Then: A controlled error is returned without invoking the start primitive.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    start_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    setting = Setting(
+        key="process_bad",
+        value=setting_value,
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+
+    result = await factory.start_process_by_name("bad")
+
+    assert result.status == "error"
+    assert "invalid persisted configuration" in result.message
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "executor_source",
+    ["executor_kraken", "executor_kraken_w0000000000a1"],
+)
+async def test_start_process_by_name_rejects_legacy_executor_template_clone(
+    monkeypatch: pytest.MonkeyPatch,
+    executor_source: str,
+) -> None:
+    """A pre-existing ordinary row cannot execute an executor template.
+
+    Given: An ordinary persisted row cloned from a reserved executor identity.
+    When: A manual start resolves its template.
+    Then: It is rejected before the process primitive runs.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    start_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    setting = Setting(
+        key="process_legacy_clone",
+        value=json.dumps(
+            {
+                "class": "test.Executor",
+                "mode": "thread",
+                "template": executor_source,
+                "parameters": {"wallet_public_id": "wallet-foreign"},
+            }
+        ),
+        session_id="test-session",
+        sequence_id=1,
+    )
+    repo = _DummyRepository(setting)
+    monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+
+    result = await factory.start_process_by_name("legacy_clone")
+
+    assert result.status == "error"
+    assert "executor templates are reserved" in result.message
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_start_process_by_name_rejects_executor_runtime_class_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unregistered ordinary row cannot select an executor class path.
+
+    Given: An ordinary row whose class path matches a registered executor.
+    When: A manual start validates the runtime boundary.
+    Then: It refuses the credential-backed class before launch.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    start_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    entry = ProcessRegistryEntry(
+        class_ref=SyncProcess,
+        class_path="trusted.KrakenExecutor",
+        method="start",
+        description="executor",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=("executor",),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=False,
+        mode="thread",
+    )
+    registry = {"executor_kraken": entry}
+    setting = Setting(
+        key="process_legacy_executor",
+        value=json.dumps(
+            {
+                "class": entry.class_path,
+                "mode": "thread",
+                "parameters": {"wallet_public_id": "wallet-foreign"},
+            }
+        ),
+        session_id="test-session",
+        sequence_id=1,
+    )
+    monkeypatch.setattr(
+        launcher_module,
+        "get_repository",
+        lambda _url: _DummyRepository(setting),
+    )
+    monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: registry)
+    monkeypatch.setattr(
+        "snapper.application.process_manager.strategy_scope.get_registered_processes",
+        lambda: registry,
+    )
+
+    result = await factory.start_process_by_name("legacy_executor")
+
+    assert result.status == "error"
+    assert "credential-backed executor runtime" in result.message
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_in_process_start_rejects_dynamic_executor_class_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolved re-exports and subclasses are checked at the launch boundary.
+
+    Given: An ordinary config resolving to an executor runtime alias.
+    When: The in-process launch seam imports the class.
+    Then: It rejects the runtime before registering an instance.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    entry = ProcessRegistryEntry(
+        class_ref=ProcessSpawnerService,
+        class_path="trusted.KrakenExecutor",
+        method="start",
+        description="executor",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=("executor",),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=False,
+        mode="thread",
+    )
+    monkeypatch.setattr(
+        launcher_module,
+        "get_registered_processes",
+        lambda: {"executor_kraken": entry},
+    )
+    config = ProcessConfigModel(
+        name="ordinary",
+        enabled=True,
+        mode="thread",
+        class_path="snapper.application.process_manager.spawner.ProcessSpawnerService",
+        method="start",
+        parameters={},
+    )
+
+    with pytest.raises(ValueError, match="credential-backed executor runtime"):
+        await factory._start_in_process(config)
+
+    assert factory.started_processes == {}
+
+
+@pytest.mark.asyncio
+async def test_in_process_start_rejects_synthetic_name_for_ordinary_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The innermost launch seam also rejects a synthetic ordinary runtime.
+
+    Given: A synthetic executor name backed by an ordinary class.
+    When: The in-process launch seam validates the config.
+    Then: It rejects the mismatch without registering an instance.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+    config = ProcessConfigModel(
+        name="executor_kraken_w0000000000a1",
+        enabled=True,
+        mode="thread",
+        class_path="tests.application.process_manager.test_process_launcher.SyncProcess",
+        method="start",
+        parameters={"tracker": []},
+    )
+
+    with pytest.raises(ValueError, match="requires a credential-backed executor runtime"):
+        await factory._start_in_process(config)
+
+    assert factory.started_processes == {}
+
+
+@pytest.mark.asyncio
+async def test_start_process_primitive_rejects_ordinary_executor_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock-free primitive enforces the executor boundary itself.
+
+    Given: An ordinary config using a registered executor runtime.
+    When: The low-level start primitive is called directly.
+    Then: It rejects the config without creating process or run state.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    entry = ProcessRegistryEntry(
+        class_ref=SyncProcess,
+        class_path="trusted.KrakenExecutor",
+        method="start",
+        description="executor",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=("executor",),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=False,
+        mode="thread",
+    )
+    monkeypatch.setattr(
+        launcher_module,
+        "get_registered_processes",
+        lambda: {"executor_kraken": entry},
+    )
+    config = ProcessConfigModel(
+        name="ordinary",
+        enabled=True,
+        mode="thread",
+        class_path=entry.class_path,
+        method="start",
+        parameters={},
+    )
+
+    with pytest.raises(ValueError, match="credential-backed executor runtime"):
+        await factory.start_process(config)
+
+    assert factory.started_processes == {}
+    assert factory.active_runs == {}
+
+
+@pytest.mark.asyncio
+async def test_start_process_primitive_rejects_nonexecutor_under_synthetic_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reserved instance name cannot disguise an arbitrary runtime class.
+
+    Given: A synthetic executor name backed by a non-executor class.
+    When: The low-level start primitive is called directly.
+    Then: It rejects the config without creating process or run state.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+    config = ProcessConfigModel(
+        name="executor_kraken_w0000000000a1",
+        enabled=True,
+        mode="thread",
+        class_path="tests.application.process_manager.test_process_launcher.SyncProcess",
+        method="start",
+        parameters={},
+    )
+
+    with pytest.raises(ValueError, match="requires a credential-backed executor runtime"):
+        await factory.start_process(config)
+
+    assert factory.started_processes == {}
+    assert factory.active_runs == {}
+
+
+@pytest.mark.asyncio
+async def test_start_process_primitive_rejects_bare_executor_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct internal calls cannot execute a config-only template name.
+
+    Given: A bare executor template config.
+    When: The low-level start primitive is called directly.
+    Then: It rejects the config without creating process or run state.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+    config = ProcessConfigModel(
+        name="executor_kraken",
+        enabled=True,
+        mode="thread",
+        class_path="tests.application.process_manager.test_process_launcher.SyncProcess",
+        method="start",
+        parameters={"tracker": []},
+    )
+
+    with pytest.raises(ValueError, match="config-only executor template"):
+        await factory.start_process(config)
+
+    assert factory.started_processes == {}
+    assert factory.active_runs == {}
 
 
 @pytest.mark.asyncio
@@ -4886,6 +5854,49 @@ async def test_sync_registry_creates_missing_configs(monkeypatch: pytest.MonkeyP
     create_mock.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_sync_registry_skips_synthetic_executor_instance_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Private registry sync may persist templates, never runtime instances.
+
+    Given: A registry entry using a reserved synthetic executor instance name.
+    When: The private registry sync attempts to persist the entry.
+    Then: It skips the runtime identity without opening a repository session.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    entry = ProcessRegistryEntry(
+        class_ref=_RegistryClass,
+        class_path="module.Executor",
+        method="start",
+        description="",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=("executor",),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=True,
+        mode="thread",
+    )
+    repository = _DummyRepository(None)
+    monkeypatch.setattr(
+        "snapper.application.process_manager.registry_syncer.get_registered_processes",
+        lambda: {"executor_kraken_w0000000000a1": entry},
+    )
+    monkeypatch.setattr(
+        "snapper.application.process_manager.registry_syncer.get_repository",
+        lambda _url: repository,
+    )
+    sync_mock = mock.AsyncMock()
+    monkeypatch.setattr(factory._registry_syncer, "_sync_new_process", sync_mock)
+
+    await factory.sync_registry_to_database()
+
+    sync_mock.assert_not_awaited()
+    assert repository.last_session is None
+
+
 class _SeededRegistryClass:
     """Scoped-strategy test class whose defaults carry an empty seeded id."""
 
@@ -5696,6 +6707,106 @@ async def test_create_process_config_persists_template(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "template"),
+    [
+        ("executor_kraken", None),
+        ("executor_kraken_w0000000000a1", None),
+        ("ordinary", "executor_kraken"),
+        ("ordinary", "executor_kraken_w0000000000a1"),
+    ],
+)
+async def test_create_process_config_rejects_reserved_executor_identities(
+    name: str,
+    template: str | None,
+) -> None:
+    """The persistence service enforces executor namespace ownership.
+
+    Given: A requested config using a reserved executor name or template.
+    When: The persistence service creates the process config.
+    Then: It rejects the identity before writing a Setting.
+    """
+    factory = ProcessLauncherService(_create_settings())
+
+    with pytest.raises(ValueError, match="executor.*reserved|Executor.*reserved"):
+        await factory.create_process_config(
+            name=name,
+            class_path="test.Process",
+            method="start",
+            enabled=False,
+            mode="thread",
+            parameters={},
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=(),
+            template=template,
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_process_config_rejects_executor_runtime_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The persistence boundary rejects ordinary aliases of executor classes.
+
+    Given: An ordinary process name resolving to a registered executor class.
+    When: The persistence service creates its config.
+    Then: It rejects the runtime alias before writing a Setting.
+    """
+    executor_class = type("KrakenExecutor", (), {})
+    executor_entry = ProcessRegistryEntry(
+        class_ref=executor_class,
+        class_path="trusted.KrakenExecutor",
+        method="start",
+        description="executor",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=("executor",),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=False,
+        mode="thread",
+    )
+    alias_entry = ProcessRegistryEntry(
+        class_ref=executor_class,
+        class_path="trusted.KrakenExecutorAlias",
+        method="start",
+        description="alias",
+        priority=0,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=(),
+        parameters_model=None,
+        parameters_schema=None,
+        enabled=False,
+        mode="thread",
+    )
+    monkeypatch.setattr(
+        "snapper.application.process_manager.registry_syncer.get_registered_processes",
+        lambda: {
+            "executor_kraken": executor_entry,
+            "ordinary_alias": alias_entry,
+        },
+    )
+    factory = ProcessLauncherService(_create_settings())
+
+    with pytest.raises(ValueError, match="credential-backed executor runtime"):
+        await factory.create_process_config(
+            name="ordinary",
+            class_path=alias_entry.class_path,
+            method="start",
+            enabled=False,
+            mode="thread",
+            parameters={},
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=(),
+            template="ordinary_alias",
+        )
+
+
+@pytest.mark.asyncio
 async def test_create_process_config_in_db_omits_absent_optional_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6275,6 +7386,31 @@ class TestProcessFactoryConfigLoading:
 
     @patch("snapper.application.process_manager.config_resolver.get_registered_processes")
     @patch("snapper.application.process_manager.config_resolver.get_repository")
+    async def test_get_process_configs_removes_only_the_key_prefix(
+        self,
+        mock_get_repo: MagicMock,
+        mock_get_registry: MagicMock,
+        factory: ProcessLauncherService,
+    ) -> None:
+        """Embedded ``process_`` text remains part of the canonical name."""
+        mock_get_registry.return_value = {}
+        mock_repo = MagicMock()
+        mock_session = AsyncMock()
+        mock_repo.session.return_value.__aenter__.return_value = mock_session
+        mock_get_repo.return_value = mock_repo
+        row = MagicMock()
+        row.key = "process_process_executor_shadow"
+        row.value = '{"class": "test.Shadow", "mode": "thread"}'
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = [row]
+        mock_session.execute.return_value = result
+
+        configs = await factory.get_process_configs()
+
+        assert [config.name for config in configs] == ["process_executor_shadow"]
+
+    @patch("snapper.application.process_manager.config_resolver.get_registered_processes")
+    @patch("snapper.application.process_manager.config_resolver.get_repository")
     async def test_get_process_configs_unknown_lifecycle_defaults(
         self,
         mock_get_repo: MagicMock,
@@ -6414,6 +7550,56 @@ class TestProcessFactoryConfigLoading:
         configs = await factory.get_process_configs()
         assert len(configs) == 1
         assert configs[0].name == "valid"
+
+    @patch("snapper.application.process_manager.config_resolver.get_registered_processes")
+    @patch("snapper.application.process_manager.config_resolver.get_repository")
+    async def test_get_process_configs_isolates_non_objects_and_invalid_modes(
+        self,
+        mock_get_repo: MagicMock,
+        mock_get_registry: MagicMock,
+        factory: ProcessLauncherService,
+    ) -> None:
+        """One malformed Setting cannot abort the complete process catalogue.
+
+        Given: Valid JSON rows with list/null top levels and an invalid mode,
+            followed by one healthy process object.
+        When: The shared loader builds the catalogue.
+        Then: Every malformed row is isolated and the healthy sibling remains.
+        """
+        mock_get_registry.return_value = {}
+        mock_repo = MagicMock()
+        mock_session = AsyncMock()
+        mock_repo.session.return_value.__aenter__.return_value = mock_session
+        mock_get_repo.return_value = mock_repo
+        invalid_rows = []
+        for index, value in enumerate(
+            (
+                '["not", "an", "object"]',
+                "null",
+                '{"class": "test.BadMode", "mode": "bogus"}',
+                '{"class": [], "mode": "thread"}',
+                '{"class": "test.BadMethod", "method": []}',
+                '{"class": "test.BadEnabled", "enabled": "yes"}',
+            )
+        ):
+            row = MagicMock()
+            row.key = f"process_invalid_{index}"
+            row.value = value
+            invalid_rows.append(row)
+        valid_row = MagicMock()
+        valid_row.key = "process_valid"
+        valid_row.value = (
+            '{"class": "test.Valid", "mode": "thread", "note": 123, "parameters_schema": 1}'
+        )
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [*invalid_rows, valid_row]
+        mock_session.execute.return_value = mock_result
+
+        configs = await factory.get_process_configs()
+
+        assert [config.name for config in configs] == ["valid"]
+        assert configs[0].note is None
+        assert configs[0].parameters_schema is None
 
     @patch("snapper.application.process_manager.config_resolver.get_registered_processes")
     @patch("snapper.application.process_manager.config_resolver.get_repository")
@@ -6964,10 +8150,12 @@ async def test_start_all_processes_core_failure_raises(
         lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
     )
     monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
+    monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
     monkeypatch.setattr(factory, "start_process", mock.AsyncMock(side_effect=RuntimeError("boom")))
     with pytest.raises(CoreProcessStartupError) as exc_info:
         await factory.start_all_processes()
     assert "zmq_broker" in exc_info.value.failed_processes
+    factory.start_process.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -7026,6 +8214,1704 @@ async def test_start_all_processes_one_shot_core_failure_does_not_raise(
 
 
 @pytest.mark.asyncio
+async def test_start_all_completed_one_shot_does_not_restore_persisted_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Boot bookkeeping preserves a completed thread ONE_SHOT cleanup.
+
+    Given: A thread one-shot that records its terminal generation during boot.
+    When: The boot launcher finishes bookkeeping for the completed process.
+    Then: It preserves terminal cleanup without restoring restart source state.
+    """
+    factory = ProcessLauncherService(_create_settings())
+    config = ProcessConfigModel(
+        name="init_once",
+        enabled=True,
+        mode="thread",
+        class_path="test.InitOnce",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_nonce="nonce-once",
+    )
+    monkeypatch.setattr(
+        factory,
+        "get_process_configs",
+        AsyncMock(return_value=[config]),
+    )
+
+    async def _complete_one_shot(started: ProcessConfigModel) -> None:
+        factory._record_terminal_no_restart(started)
+        factory._clear_watchdog_state(started.name)
+
+    monkeypatch.setattr(factory, "start_process", AsyncMock(side_effect=_complete_one_shot))
+    monkeypatch.setattr(factory, "_start_native_process_monitoring", MagicMock())
+
+    await factory.start_all_processes()
+
+    assert config.name not in factory._desired_state
+    assert config.name not in factory._persisted_restart_sources
+    assert factory._terminal_no_restart_generation[config.name] == (
+        factory._config_generation(config)
+    )
+    assert factory._last_applied_restart_nonce[config.name] == "nonce-once"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_completed_strategy_uses_persisted_terminal_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scoped ONE_SHOT terminal marker matches its raw persisted config.
+
+    Given: A scoped one-shot whose prepared wallet differs from persisted JSON.
+    When: Reconcile observes the completed raw generation again.
+    Then: It adopts the terminal marker and does not restart the process.
+    """
+    name = "scoped_once"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    persisted = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode="thread",
+        class_path="test.ScopedOnce",
+        method="start",
+        parameters={
+            "operator_public_id": "operator-a",
+            "wallet_public_id": "label:desk-wallet",
+        },
+        role=ProcessRoleEnum.STRATEGY,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_nonce="nonce-once",
+        tags=("strategy",),
+    )
+    prepared = replace(
+        persisted,
+        parameters={
+            "operator_public_id": "operator-a",
+            "wallet_public_id": "019f0000-0000-7000-8000-000000000001",
+        },
+    )
+    serialized = json.dumps({"revision": "persisted"})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    monkeypatch.setattr(
+        factory,
+        "_load_current_persisted_snapshot",
+        AsyncMock(return_value=_PersistedProcessSnapshot(serialized, persisted)),
+    )
+    monkeypatch.setattr(
+        factory,
+        "_load_process_setting_value_by_name",
+        AsyncMock(return_value=serialized),
+    )
+    monkeypatch.setattr(
+        factory,
+        "_prepare_owned_config_for_start",
+        AsyncMock(return_value=prepared),
+    )
+
+    async def _complete_one_shot(started_config: ProcessConfigModel) -> None:
+        factory._record_terminal_no_restart(started_config)
+        factory._clear_watchdog_state(started_config.name)
+
+    start_mock = AsyncMock(side_effect=_complete_one_shot)
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    monkeypatch.setattr(factory, "_start_native_process_monitoring", MagicMock())
+
+    started = await factory._reconcile_start_owned(
+        persisted,
+        registry_catalog=registry_catalog,
+    )
+
+    assert started is True
+    assert factory._terminal_no_restart_generation[name] == factory._config_generation(persisted)
+    assert factory._last_applied_restart_nonce[name] == "nonce-once"
+    assert name not in factory._persisted_restart_sources
+    start_mock.reset_mock()
+
+    await factory._reconcile_one(persisted)
+
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_queued_local_start_rechecks_current_foreign_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale local reconcile cannot start after a persisted ownership handoff.
+
+    Given: A queued local config whose persisted owner becomes foreign.
+    When: Reconcile re-attests ownership under the name lock.
+    Then: It refuses the stale start without arming desired state.
+    """
+    name = "ownership_handoff"
+    factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+    stale_local = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode="thread",
+        class_path="test.Worker",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+    )
+    current_foreign = replace(stale_local, role=ProcessRoleEnum.STRATEGY)
+    serialized = json.dumps({"role": "strategy"})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    monkeypatch.setattr(
+        factory,
+        "_load_current_persisted_snapshot",
+        AsyncMock(return_value=_PersistedProcessSnapshot(serialized, current_foreign)),
+    )
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    started = await factory._reconcile_start_owned(
+        stale_local,
+        registry_catalog=registry_catalog,
+    )
+
+    assert started is False
+    start_mock.assert_not_awaited()
+    assert name not in factory._desired_state
+
+
+@pytest.mark.asyncio
+async def test_reconcile_queued_start_rechecks_current_config_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale reconcile does not substitute a newly edited local config.
+
+    Given: A queued config whose persisted generation is edited before start.
+    When: Reconcile reloads the exact current snapshot.
+    Then: It rejects the stale decision rather than launching the new config.
+    """
+    name = "config_edit"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    stale = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode="thread",
+        class_path="test.Worker",
+        method="start",
+        parameters={"revision": 1},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+    )
+    current = replace(stale, parameters={"revision": 2})
+    serialized = json.dumps({"revision": 2})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    monkeypatch.setattr(
+        factory,
+        "_load_current_persisted_snapshot",
+        AsyncMock(return_value=_PersistedProcessSnapshot(serialized, current)),
+    )
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    started = await factory._reconcile_start_owned(
+        stale,
+        registry_catalog=registry_catalog,
+    )
+
+    assert started is False
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_strategy_rechecks_exact_setting_after_scope_await(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Setting edit during grant validation blocks the queued strategy start.
+
+    Given: A strategy Setting that changes while scope validation awaits.
+    When: Reconcile performs its final exact-value recheck.
+    Then: It refuses the stale launch without starting the strategy.
+    """
+    name = "scope_edit"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode="thread",
+        class_path="test.Strategy",
+        method="start",
+        parameters={
+            "operator_public_id": "operator-a",
+            "wallet_public_id": "wallet-a",
+        },
+        role=ProcessRoleEnum.STRATEGY,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        tags=("strategy",),
+    )
+    serialized = json.dumps({"revision": 1})
+    changed = json.dumps({"revision": 2})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    entered_scope = asyncio.Event()
+    release_scope = asyncio.Event()
+
+    async def _prepare(
+        pending: ProcessConfigModel,
+        _classification: StrategyProcessClassification,
+        _catalog: object,
+    ) -> ProcessConfigModel:
+        entered_scope.set()
+        await release_scope.wait()
+        return pending
+
+    monkeypatch.setattr(
+        factory,
+        "_load_current_persisted_snapshot",
+        AsyncMock(return_value=_PersistedProcessSnapshot(serialized, config)),
+    )
+    setting_loader = AsyncMock(return_value=serialized)
+    monkeypatch.setattr(factory, "_load_process_setting_value_by_name", setting_loader)
+    monkeypatch.setattr(factory, "_prepare_owned_config_for_start", _prepare)
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    start_task = asyncio.create_task(
+        factory._reconcile_start_owned(
+            config,
+            registry_catalog=registry_catalog,
+        )
+    )
+    await entered_scope.wait()
+    setting_loader.return_value = changed
+    release_scope.set()
+
+    started = await start_task
+
+    assert started is False
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_restart_attests_under_lock_before_destructive_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale restart candidate cannot stop the valid live predecessor.
+
+    Given: A nonce restart candidate superseded before its locked attestation.
+    When: Reconcile evaluates the queued restart.
+    Then: It preserves the predecessor, budgets, fence, and pending recovery.
+    """
+    name = "stale_restart_candidate"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    current = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.Worker",
+        method="start",
+        parameters={"revision": 1},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        restart_nonce="nonce-1",
+    )
+    observed = replace(current, restart_nonce="nonce-2")
+    serialized = json.dumps({"revision": 1, "restart_nonce": "nonce-1"})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    predecessor = MagicMock(spec=RegisterableProcess)
+    factory.started_processes[name] = predecessor
+    factory._desired_state[name] = _DesiredState.RUNNING
+    factory._last_applied_restart_nonce[name] = "nonce-1"
+    factory._restart_attempts[name] = 3
+    factory._total_failed_restarts[name] = 7
+    pending_restart = MagicMock()
+    pending_restart.done.return_value = False
+    factory._restart_tasks[name] = pending_restart
+    events: list[tuple[str, bool]] = []
+
+    async def _load_snapshot(process_name: str) -> _PersistedProcessSnapshot:
+        assert process_name == name
+        events.append(("attest", factory._restart_lock_for(name).locked()))
+        return _PersistedProcessSnapshot(serialized, current)
+
+    async def _destructive_public_stop(process_name: str) -> MagicMock:
+        assert process_name == name
+        events.append(("stop", factory._restart_lock_for(name).locked()))
+        factory.started_processes.pop(name, None)
+        factory._desired_state.pop(name, None)
+        return MagicMock()
+
+    snapshot_loader = AsyncMock(side_effect=_load_snapshot)
+    public_stop = AsyncMock(side_effect=_destructive_public_stop)
+    locked_stop = AsyncMock()
+    cancel_restart = AsyncMock()
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+    monkeypatch.setattr(factory, "stop_process_by_name", public_stop)
+    monkeypatch.setattr(factory, "_stop_process_by_name_locked", locked_stop)
+    monkeypatch.setattr(factory, "_cancel_restart_tasks_locked", cancel_restart)
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    await factory._reconcile_one(
+        observed,
+        registry_catalog=registry_catalog,
+    )
+
+    assert events == [("attest", True)]
+    public_stop.assert_not_awaited()
+    locked_stop.assert_not_awaited()
+    cancel_restart.assert_not_awaited()
+    start_mock.assert_not_awaited()
+    snapshot_loader.assert_awaited_once_with(name)
+    assert factory.started_processes[name] is predecessor
+    assert factory._desired_state[name] is _DesiredState.RUNNING
+    assert factory._last_applied_restart_nonce[name] == "nonce-1"
+    assert factory._stop_request_generation.get(name, 0) == 0
+    assert factory._restart_attempts[name] == 3
+    assert factory._total_failed_restarts[name] == 7
+    assert factory._restart_tasks[name] is pending_restart
+
+
+@pytest.mark.asyncio
+async def test_reconcile_restart_rechecks_setting_after_recovery_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Setting edit during recovery cancellation blocks destructive stop.
+
+    Given: A valid nonce restart whose recovery cancellation is still awaiting.
+    When: The exact Setting changes before cancellation returns.
+    Then: The second attestation preserves the live predecessor without spawning.
+    """
+    name = "setting_changed_during_cancel"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    current = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.Worker",
+        method="start",
+        parameters={"revision": 1},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        restart_nonce="nonce-1",
+    )
+    requested = replace(current, restart_nonce="nonce-2")
+    serialized_current = json.dumps({"revision": 1, "restart_nonce": "nonce-1"})
+    serialized_requested = json.dumps({"revision": 1, "restart_nonce": "nonce-2"})
+    persisted = {"serialized": serialized_requested, "config": requested}
+    predecessor = MagicMock(spec=RegisterableProcess)
+    factory.started_processes[name] = predecessor
+    factory._desired_state[name] = _DesiredState.RUNNING
+    factory._last_applied_restart_nonce[name] = "nonce-1"
+    cancel_entered = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def _load_snapshot(process_name: str) -> _PersistedProcessSnapshot:
+        assert process_name == name
+        assert factory._restart_lock_for(name).locked() is True
+        return _PersistedProcessSnapshot(
+            cast(str, persisted["serialized"]),
+            cast(ProcessConfigModel, persisted["config"]),
+        )
+
+    async def _load_exact(process_name: str) -> str:
+        assert process_name == name
+        return cast(str, persisted["serialized"])
+
+    async def _cancel_recovery(process_name: str) -> None:
+        assert process_name == name
+        cancel_entered.set()
+        await release_cancel.wait()
+
+    snapshot_loader, exact_loader, locked_stop, start_mock = (
+        AsyncMock(side_effect=_load_snapshot),
+        AsyncMock(side_effect=_load_exact),
+        AsyncMock(),
+        AsyncMock(),
+    )
+    for attribute, value in (
+        ("_load_current_persisted_snapshot", snapshot_loader),
+        ("_load_process_setting_value_by_name", exact_loader),
+        (
+            "_prepare_owned_config_for_start",
+            AsyncMock(side_effect=lambda pending, *_args: pending),
+        ),
+        ("_cancel_restart_tasks_locked", _cancel_recovery),
+        ("_stop_process_by_name_locked", locked_stop),
+        ("start_process", start_mock),
+    ):
+        monkeypatch.setattr(factory, attribute, value)
+
+    restart_task = asyncio.create_task(
+        factory._reconcile_restart(
+            requested,
+            registry_catalog=build_strategy_process_registry_catalog({}),
+        )
+    )
+    try:
+        await cancel_entered.wait()
+        persisted.update(serialized=serialized_current, config=current)
+        release_cancel.set()
+        restarted = await restart_task
+    finally:
+        release_cancel.set()
+        if not restart_task.done():
+            restart_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await restart_task
+
+    assert restarted is False
+    assert snapshot_loader.await_count == 2
+    assert exact_loader.await_count == 1
+    locked_stop.assert_not_awaited()
+    start_mock.assert_not_awaited()
+    assert factory.started_processes[name] is predecessor
+    assert factory._last_applied_restart_nonce[name] == "nonce-1"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_restart_rechecks_setting_after_destructive_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Setting that changes during stop cannot spawn the stale successor.
+
+    Given: A valid nonce restart whose Setting changes while stop is awaiting.
+    When: Reconcile re-attests after the destructive stop boundary.
+    Then: It leaves the predecessor stopped without spawning the stale successor.
+    """
+    name = "setting_changed_during_stop"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    current = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.Worker",
+        method="start",
+        parameters={"revision": 1},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        restart_nonce="nonce-1",
+    )
+    observed = replace(current, restart_nonce="nonce-2")
+    serialized_current = json.dumps({"revision": 1, "restart_nonce": "nonce-1"})
+    serialized_observed = json.dumps({"revision": 1, "restart_nonce": "nonce-2"})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    factory.started_processes[name] = MagicMock(spec=RegisterableProcess)
+    factory._desired_state[name] = _DesiredState.RUNNING
+    factory._last_applied_restart_nonce[name] = "nonce-1"
+    persisted = {"serialized": serialized_observed, "config": observed}
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def _load_snapshot(process_name: str) -> _PersistedProcessSnapshot:
+        assert process_name == name
+        assert factory._restart_lock_for(name).locked() is True
+        return _PersistedProcessSnapshot(
+            cast(str, persisted["serialized"]),
+            cast(ProcessConfigModel, persisted["config"]),
+        )
+
+    async def _load_exact(process_name: str) -> str:
+        assert process_name == name
+        assert factory._restart_lock_for(name).locked() is True
+        return cast(str, persisted["serialized"])
+
+    async def _stop_locked(process_name: str) -> tuple[ProcessStopResult, bool]:
+        assert process_name == name
+        assert factory._restart_lock_for(name).locked() is True
+        stop_entered.set()
+        await release_stop.wait()
+        factory.started_processes.pop(name, None)
+        factory._clear_watchdog_state(name)
+        return (
+            ProcessStopResult(
+                status=StopProcessStatusEnum.SUCCESS,
+                message=f"Process '{name}' stopped successfully",
+            ),
+            False,
+        )
+
+    snapshot_loader, exact_loader, prepare_mock, locked_stop, start_mock = (
+        AsyncMock(side_effect=_load_snapshot),
+        AsyncMock(side_effect=_load_exact),
+        AsyncMock(side_effect=lambda pending, *_args: pending),
+        AsyncMock(side_effect=_stop_locked),
+        AsyncMock(),
+    )
+    for attribute, value in (
+        ("_load_current_persisted_snapshot", snapshot_loader),
+        ("_load_process_setting_value_by_name", exact_loader),
+        ("_prepare_owned_config_for_start", prepare_mock),
+        ("_stop_process_by_name_locked", locked_stop),
+        ("_emit_summary_snapshot", AsyncMock()),
+        ("start_process", start_mock),
+    ):
+        monkeypatch.setattr(factory, attribute, value)
+
+    restart_task = asyncio.create_task(
+        factory._reconcile_restart(
+            observed,
+            registry_catalog=registry_catalog,
+        )
+    )
+    try:
+        await stop_entered.wait()
+        persisted.update(serialized=serialized_current, config=current)
+        release_stop.set()
+        restarted = await restart_task
+    finally:
+        release_stop.set()
+        if not restart_task.done():
+            restart_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await restart_task
+
+    assert restarted is False
+    locked_stop.assert_awaited_once_with(name)
+    start_mock.assert_not_awaited()
+    assert (
+        snapshot_loader.await_count,
+        exact_loader.await_count,
+        factory._last_applied_restart_nonce[name],
+        factory._stop_request_generation[name],
+        name in factory.started_processes,
+        factory._restart_lock_for(name).locked(),
+    ) == (3, 2, "nonce-1", 1, False, False)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_restart_commits_process_before_cancelled_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation after native spawn cannot bounce the successor again.
+
+    Given: A nonce restart whose PROCESS successor is installed successfully.
+    When: The first post-spawn summary await is cancelled.
+    Then: Cancellation propagates, the nonce is applied, and the next tick is a no-op.
+    """
+    name = "process_commit_before_summary"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    previous = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.PROCESS,
+        class_path="test.Worker",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        restart_nonce="nonce-1",
+    )
+    requested = replace(previous, restart_nonce="nonce-2")
+    serialized = json.dumps({"mode": "process", "restart_nonce": "nonce-2"})
+    predecessor = MagicMock(spec=RegisterableProcess)
+    successor = MagicMock(spec=ProcessInstanceInfo)
+    successor.pid = 4321
+    successor.launch_generation = None
+    successor.run_public_id = None
+    factory.started_processes[name] = predecessor
+    factory._desired_state[name] = _DesiredState.RUNNING
+    factory._last_applied_restart_nonce[name] = "nonce-1"
+    summary_calls = 0
+
+    async def _load_snapshot(process_name: str) -> _PersistedProcessSnapshot:
+        assert process_name == name
+        return _PersistedProcessSnapshot(serialized, requested)
+
+    async def _stop_locked(process_name: str) -> tuple[ProcessStopResult, bool]:
+        assert process_name == name
+        factory.started_processes.pop(name, None)
+        factory._clear_watchdog_state(name)
+        return (
+            ProcessStopResult(
+                status=StopProcessStatusEnum.SUCCESS,
+                message=f"Process '{name}' stopped successfully",
+            ),
+            False,
+        )
+
+    async def _summary() -> None:
+        nonlocal summary_calls
+        summary_calls += 1
+        if summary_calls == 2:
+            raise asyncio.CancelledError
+
+    snapshot_loader = AsyncMock(side_effect=_load_snapshot)
+    exact_loader = AsyncMock(return_value=serialized)
+    locked_stop = AsyncMock(side_effect=_stop_locked)
+    spawn_mock = MagicMock(return_value=successor)
+    monitor_mock = MagicMock()
+    monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+    monkeypatch.setattr(factory, "_load_process_setting_value_by_name", exact_loader)
+    monkeypatch.setattr(
+        factory,
+        "_prepare_owned_config_for_start",
+        AsyncMock(side_effect=lambda pending, *_args: pending),
+    )
+    monkeypatch.setattr(factory, "_stop_process_by_name_locked", locked_stop)
+    monkeypatch.setattr(factory, "_cancel_restart_tasks_locked", AsyncMock())
+    monkeypatch.setattr(factory, "_try_create_run_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(factory, "_emit_summary_snapshot", _summary)
+    monkeypatch.setattr(factory, "_start_native_process_monitoring", monitor_mock)
+    monkeypatch.setattr(factory.spawner, "spawn", spawn_mock)
+
+    with pytest.raises(asyncio.CancelledError):
+        await factory._reconcile_restart(
+            requested,
+            registry_catalog=build_strategy_process_registry_catalog({}),
+        )
+
+    assert factory.started_processes[name] is successor
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+    assert factory._persisted_restart_sources[name].configuration_digest == (
+        process_configuration_digest(serialized)
+    )
+
+    await factory._reconcile_one(
+        requested,
+        registry_catalog=build_strategy_process_registry_catalog({}),
+    )
+
+    locked_stop.assert_awaited_once_with(name)
+    assert spawn_mock.call_count == 1
+    assert summary_calls == 2
+    monitor_mock.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_async_task_commit_survives_cancelled_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An async retained owner survives cancellation after dispatch.
+
+    Given: A persisted async process whose task crossed the launch commit.
+    When: Its post-start summary await is cancelled.
+    Then: Source and nonce remain applied and reconcile cannot duplicate it.
+    """
+    name = "async_commit_before_summary"
+    tracker: list[str] = []
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="tests.application.process_manager.test_process_launcher.AsyncProcess",
+        method="start",
+        parameters=cast(JsonObject, {"tracker": tracker}),
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        restart_nonce="nonce-2",
+    )
+    source = factory._persisted_restart_source(config)
+    resolved = _PersistedRestartRefresh(config, config, source)
+    summary_entered = asyncio.Event()
+
+    async def _blocked_summary() -> None:
+        summary_entered.set()
+        await asyncio.Event().wait()
+
+    factory._arm_desired_running(name)
+    monkeypatch.setattr(factory, "_try_create_run_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(factory, "_emit_summary_snapshot", _blocked_summary)
+    start_task = asyncio.create_task(factory._apply_persisted_launch_transaction(resolved, 0))
+    await summary_entered.wait()
+    child_task = factory.process_tasks[name]
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    assert tracker == ["async"]
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+    assert factory._persisted_restart_sources[name] == source
+    assert factory.process_tasks[name] is child_task
+
+    reconcile_start = AsyncMock()
+    monkeypatch.setattr(factory, "_reconcile_start_owned", reconcile_start)
+    await factory._reconcile_one(config)
+    reconcile_start.assert_not_awaited()
+
+    monkeypatch.setattr(factory, "_emit_summary_snapshot", AsyncMock())
+    factory.expected_terminations.add(name)
+    child_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await child_task
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_sync_one_shot_commit_survives_cancel_and_finalize_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dispatched sync one-shot remains single-run through cancellation.
+
+    Given: A sync ONE_SHOT whose tracked executor owner is still in flight.
+    When: Reconcile is cancelled and later run finalization fails.
+    Then: The nonce and terminal generation persist and no tick executes it twice.
+    """
+    name = "sync_one_shot_commit"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.SyncOnce",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_policy=ProcessRestartPolicyEnum.NEVER,
+        restart_nonce="nonce-2",
+    )
+    source = factory._persisted_restart_source(config)
+    resolved = _PersistedRestartRefresh(
+        launch_config=config,
+        persisted_config=config,
+        source=source,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    completion = asyncio.Event()
+    run_count = 0
+
+    class SyncOnce:
+        """Synchronous one-shot used by the launch-commit regression."""
+
+        def start(self) -> None:
+            """Record exactly one body execution."""
+            nonlocal run_count
+            run_count += 1
+
+    async def _run_sync(method: object) -> None:
+        assert callable(method)
+        method()
+        entered.set()
+        await release.wait()
+
+    async def _create_run(_config: ProcessConfigModel) -> str:
+        factory.active_runs[name] = "run-sync-once"
+        factory.active_run_started_at[name] = datetime.now(UTC)
+        return "run-sync-once"
+
+    async def _start_locked() -> bool:
+        async with factory._restart_lock_for(name):
+            return bool(await factory._start_resolved_reconcile_locked(config, resolved, 0))
+
+    original_cleanup = factory._cleanup_task_tracking
+
+    def _cleanup(name_to_clean: str, task_to_clean: asyncio.Task[object]) -> None:
+        original_cleanup(name_to_clean, task_to_clean)
+        completion.set()
+
+    finalizer = AsyncMock(side_effect=RuntimeError("finalize unavailable"))
+    for attribute, value in (
+        ("import_class", lambda *_args: SyncOnce),
+        ("_run_sync_method_in_executor", _run_sync),
+        ("_try_create_run_record", _create_run),
+        ("_emit_summary_snapshot", AsyncMock()),
+        ("_cleanup_task_tracking", _cleanup),
+    ):
+        monkeypatch.setattr(factory, attribute, value)
+    monkeypatch.setattr(
+        factory._run_recorder,
+        "update_run_record",
+        finalizer,
+    )
+
+    start_task = asyncio.create_task(_start_locked())
+    await entered.wait()
+    child_task = factory.process_tasks[name]
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    assert run_count == 1
+    assert factory.started_processes[name].__class__ is SyncOnce
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+
+    await factory._reconcile_one(config)
+    assert run_count == 1
+
+    release.set()
+    await child_task
+    await asyncio.wait_for(completion.wait(), timeout=1.0)
+
+    finalizer.assert_awaited_once()
+    assert name not in factory.process_tasks
+    assert name not in factory.started_processes
+    assert name not in factory._desired_state
+    assert factory._terminal_no_restart_generation[name] == source.effective_generation
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+
+    await factory._reconcile_one(config)
+    assert run_count == 1
+
+
+def _core_process_classification() -> StrategyProcessClassification:
+    """Build the non-strategy classification used by manual-start regressions."""
+    return StrategyProcessClassification(
+        treat_as_strategy=False,
+        parameters=None,
+        row_role=ProcessRoleEnum.CORE,
+        registry_role=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_one_shot_failure_preserves_terminal_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-dispatch manual failure cannot consume a terminal generation.
+
+    Given: An unmanaged completed ONE_SHOT with an unchanged persisted marker.
+    When: A deliberate manual rerun fails before dispatch commits.
+    Then: The exact old marker and unmanaged resting state are restored.
+    """
+    name = "manual_terminal_failure"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.OneShot",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_policy=ProcessRestartPolicyEnum.NEVER,
+        restart_nonce="nonce-1",
+    )
+    serialized = json.dumps({"lifecycle": "one_shot", "restart_nonce": "nonce-1"})
+    terminal_generation = factory._config_generation(config)
+    factory._terminal_no_restart_generation[name] = terminal_generation
+    monkeypatch.setattr(
+        factory,
+        "_load_matching_process_setting_value",
+        AsyncMock(return_value=serialized),
+    )
+    monkeypatch.setattr(
+        factory,
+        "_start_in_process",
+        AsyncMock(side_effect=RuntimeError("import failed")),
+    )
+    monkeypatch.setattr(factory, "_try_create_run_record", AsyncMock(return_value=None))
+
+    result = await factory._start_loaded_process_by_name(
+        config,
+        _core_process_classification(),
+        expected_configuration_digest=process_configuration_digest(serialized),
+        persisted_source_config=config,
+        observed_stop_generation=0,
+    )
+
+    assert result.status is StartProcessStatusEnum.ERROR
+    assert factory._terminal_no_restart_generation[name] == terminal_generation
+    assert name not in factory._desired_state
+    assert name not in factory._persisted_restart_sources
+    assert name not in factory._launch_commit_generation
+
+    reconcile_start = AsyncMock()
+    monkeypatch.setattr(factory, "_reconcile_start_owned", reconcile_start)
+    await factory._reconcile_one(config)
+    reconcile_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_one_shot_cancel_preserves_terminal_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation before dispatch restores the manual terminal boundary.
+
+    Given: An unmanaged completed ONE_SHOT and a blocked pre-dispatch start.
+    When: The manual-start coroutine is cancelled before any launch commits.
+    Then: Cancellation propagates without losing the marker or arming recovery.
+    """
+    name = "manual_terminal_cancel"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.OneShot",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_policy=ProcessRestartPolicyEnum.NEVER,
+        restart_nonce="nonce-1",
+    )
+    serialized = json.dumps({"lifecycle": "one_shot", "restart_nonce": "nonce-1"})
+    terminal_generation = factory._config_generation(config)
+    factory._terminal_no_restart_generation[name] = terminal_generation
+    entered = asyncio.Event()
+
+    async def _block_before_dispatch(_config: ProcessConfigModel) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        factory,
+        "_load_matching_process_setting_value",
+        AsyncMock(return_value=serialized),
+    )
+    monkeypatch.setattr(factory, "_start_in_process", _block_before_dispatch)
+    monkeypatch.setattr(factory, "_try_create_run_record", AsyncMock(return_value=None))
+
+    start_task = asyncio.create_task(
+        factory._start_loaded_process_by_name(
+            config,
+            _core_process_classification(),
+            expected_configuration_digest=process_configuration_digest(serialized),
+            persisted_source_config=config,
+            observed_stop_generation=0,
+        )
+    )
+    await entered.wait()
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    assert factory._terminal_no_restart_generation[name] == terminal_generation
+    assert name not in factory._desired_state
+    assert name not in factory._persisted_restart_sources
+    assert name not in factory._launch_commit_generation
+
+
+@pytest.mark.asyncio
+async def test_manual_persisted_cancel_settles_commit_under_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual persisted cancellation settles its retained owner atomically.
+
+    Given: A manual persisted start whose owner has committed.
+    When: Cancellation lands in post-start work.
+    Then: It propagates after source and nonce settle under the name lock.
+    """
+    name = "manual_persisted_commit_cancel"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = replace(
+        _watchdog_config(name=name, tags=()),
+        mode=ProcessModeEnum.THREAD,
+        restart_nonce="nonce-2",
+    )
+    serialized = json.dumps({"restart_nonce": "nonce-2"})
+    successor = MagicMock(spec=RegisterableProcess)
+
+    async def _cancel_after_commit(launch_config: ProcessConfigModel) -> None:
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory._restart_configs[name] = launch_config
+        factory.started_processes[name] = successor
+        factory._record_launch_commit(name)
+        raise asyncio.CancelledError
+
+    original_settle = factory._settle_interrupted_persisted_launch
+
+    async def _locked_settle(
+        resolved: _PersistedRestartRefresh,
+        observed_launch_generation: int,
+        observed_stop_generation: int,
+    ) -> bool:
+        assert factory._restart_lock_for(name).locked()
+        settled = await original_settle(
+            resolved,
+            observed_launch_generation,
+            observed_stop_generation,
+        )
+        assert isinstance(settled, bool)
+        return settled
+
+    monkeypatch.setattr(
+        factory,
+        "_load_matching_process_setting_value",
+        AsyncMock(return_value=serialized),
+    )
+    monkeypatch.setattr(factory, "start_process", AsyncMock(side_effect=_cancel_after_commit))
+    monkeypatch.setattr(factory, "_settle_interrupted_persisted_launch", _locked_settle)
+
+    with pytest.raises(asyncio.CancelledError):
+        await factory._start_loaded_process_by_name(
+            config,
+            _core_process_classification(),
+            expected_configuration_digest=process_configuration_digest(serialized),
+            persisted_source_config=config,
+            observed_stop_generation=0,
+        )
+
+    assert factory.started_processes[name] is successor
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+    assert name in factory._persisted_restart_sources
+
+    reconcile_start = AsyncMock()
+    monkeypatch.setattr(factory, "_reconcile_start_owned", reconcile_start)
+    await factory._reconcile_one(config)
+    reconcile_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_synthetic_cancel_preserves_committed_instance_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual synthetic cancellation preserves its exact committed owner.
+
+    Given: A per-wallet executor whose launch owner has committed.
+    When: Cancellation lands before the manual response is built.
+    Then: The owner, config, and watchdog remain live under the name lock.
+    """
+    name = "executor_kraken_w0000000000a1"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = _watchdog_config(name=name)
+    successor = MagicMock(spec=RegisterableProcess)
+
+    async def _cancel_after_commit(launch_config: ProcessConfigModel) -> None:
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory._restart_configs[name] = launch_config
+        factory.started_processes[name] = successor
+        factory._record_launch_commit(name)
+        raise asyncio.CancelledError
+
+    original_stop_check = factory._restart_spawn_was_overtaken_by_stop
+
+    def _locked_stop_check(process_name: str, observed_stop_generation: int) -> bool:
+        assert factory._restart_lock_for(name).locked()
+        stop_won = original_stop_check(process_name, observed_stop_generation)
+        assert isinstance(stop_won, bool)
+        return stop_won
+
+    monkeypatch.setattr(
+        factory,
+        "_load_process_setting_value_by_name",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(factory, "start_process", AsyncMock(side_effect=_cancel_after_commit))
+    monkeypatch.setattr(factory, "_restart_spawn_was_overtaken_by_stop", _locked_stop_check)
+
+    with pytest.raises(asyncio.CancelledError):
+        await factory._start_prepared_per_wallet_instance(name, config, 0)
+
+    assert factory.started_processes[name] is successor
+    assert factory.instance_configs[name] is config
+    assert factory._restart_configs[name] is config
+    assert factory._desired_state[name] is _DesiredState.RUNNING
+
+    await factory._delayed_restart(name, 0.0)
+    cast(AsyncMock, factory.start_process).assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["persisted", "synthetic"])
+async def test_manual_cancelled_stop_cannot_teardown_queued_successor(
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+) -> None:
+    """Stale cancellation teardown cannot pop a later manual successor.
+
+    Given: A stop wins after owner A commits while manual successor B queues.
+    When: Cancellation settlement awaits A's stop.
+    Then: The name lock delays B until A is removed, so B remains installed.
+    """
+    name = (
+        "manual_persisted_stop_cancel"
+        if entrypoint == "persisted"
+        else "executor_kraken_w0000000000a1"
+    )
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = _watchdog_config(name=name, tags=())
+    serialized = json.dumps({"name": name})
+    old_owner = MagicMock(spec=RegisterableProcess)
+    new_owner = MagicMock(spec=RegisterableProcess)
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+    successor_installed = asyncio.Event()
+
+    async def _blocked_stop() -> None:
+        stop_entered.set()
+        await release_stop.wait()
+
+    old_owner.stop = AsyncMock(side_effect=_blocked_stop)
+
+    async def _cancel_after_stopped_commit(launch_config: ProcessConfigModel) -> None:
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory._restart_configs[name] = launch_config
+        factory.started_processes[name] = old_owner
+        factory._record_launch_commit(name)
+        factory._desired_state[name] = _DesiredState.STOPPED
+        factory._stop_request_generation[name] = 1
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        factory, "start_process", AsyncMock(side_effect=_cancel_after_stopped_commit)
+    )
+    if entrypoint == "persisted":
+        monkeypatch.setattr(
+            factory,
+            "_load_matching_process_setting_value",
+            AsyncMock(return_value=serialized),
+        )
+        start_task = asyncio.create_task(
+            factory._start_loaded_process_by_name(
+                config,
+                _core_process_classification(),
+                expected_configuration_digest=process_configuration_digest(serialized),
+                persisted_source_config=config,
+                observed_stop_generation=0,
+            )
+        )
+    else:
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=None),
+        )
+        start_task = asyncio.create_task(
+            factory._start_prepared_per_wallet_instance(name, config, 0)
+        )
+
+    await stop_entered.wait()
+
+    async def _install_successor() -> None:
+        async with factory._restart_lock_for(name):
+            factory.started_processes[name] = new_owner
+            factory._desired_state[name] = _DesiredState.RUNNING
+            if entrypoint == "synthetic":
+                factory.instance_configs[name] = config
+            successor_installed.set()
+
+    install_task = asyncio.create_task(_install_successor())
+    await asyncio.sleep(0)
+    assert not successor_installed.is_set()
+    release_stop.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+    await install_task
+
+    old_owner.stop.assert_awaited_once_with()
+    assert factory.started_processes[name] is new_owner
+    assert successor_installed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_direct_one_shot_marker_precedes_run_finalize_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct one-shot finalization commits terminal intent first.
+
+    Given: A completed non-native ONE_SHOT whose run finalizer will fail.
+    When: The direct post-start finalizer runs.
+    Then: Its terminal marker and cleared watchdog state survive the failure.
+    """
+    name = "direct_terminal_finalize_failure"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.OneShot",
+        method="start",
+        parameters={},
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_policy=ProcessRestartPolicyEnum.NEVER,
+    )
+    factory.started_processes[name] = MagicMock(spec=RegisterableProcess)
+    _arm_watchdog(factory, config)
+    monkeypatch.setattr(
+        factory,
+        "_finalize_process_run",
+        AsyncMock(side_effect=RuntimeError("finalize unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="finalize unavailable"):
+        await factory._finalize_one_shot(config)
+
+    assert factory._terminal_no_restart_generation[name] == factory._config_generation(config)
+    assert name not in factory._desired_state
+    assert name not in factory.started_processes
+
+    reconcile_start = AsyncMock()
+    monkeypatch.setattr(factory, "_reconcile_start_owned", reconcile_start)
+    await factory._reconcile_one(config)
+    reconcile_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_already_running_preserves_terminal_marker_during_finalize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manual start cannot erase terminal intent during task cleanup.
+
+    Given: A ONE_SHOT completion blocked after recording its terminal marker.
+    When: Manual start observes the still-tracked dead owner as already running.
+    Then: Cleanup and unchanged reconcile preserve the no-restart decision.
+    """
+    name = "terminal_finalize_manual_race"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = replace(
+        _watchdog_config(name=name, lifecycle=ProcessLifecycleEnum.ONE_SHOT, tags=()),
+        mode=ProcessModeEnum.THREAD,
+        restart_policy=ProcessRestartPolicyEnum.NEVER,
+    )
+    serialized = json.dumps({"lifecycle": "one_shot"})
+    owner = MagicMock(spec=RegisterableProcess)
+    finalizer_entered = asyncio.Event()
+    release_finalizer = asyncio.Event()
+
+    async def _completed() -> None:
+        return None
+
+    async def _blocked_finalize(*_args: object, **_kwargs: object) -> None:
+        finalizer_entered.set()
+        await release_finalizer.wait()
+
+    completed_task = asyncio.create_task(_completed())
+    await completed_task
+    factory.started_processes[name] = owner
+    factory.process_tasks[name] = completed_task
+    factory.process_lifecycles[name] = ProcessLifecycleEnum.ONE_SHOT
+    factory.process_roles[name] = ProcessRoleEnum.CORE
+    factory._launch_generation[name] = 1
+    factory._launch_commit_generation[name] = 1
+    _arm_watchdog(factory, config)
+    factory._persisted_restart_sources[name] = factory._persisted_restart_source(config)
+    monkeypatch.setattr(factory, "_finalize_process_run", _blocked_finalize)
+    monkeypatch.setattr(factory, "_emit_summary_snapshot", AsyncMock())
+    monkeypatch.setattr(
+        factory,
+        "_load_matching_process_setting_value",
+        AsyncMock(return_value=serialized),
+    )
+
+    completion = asyncio.create_task(
+        factory._handle_task_completion(name, completed_task, launch_generation=1)
+    )
+    await finalizer_entered.wait()
+    terminal_generation = factory._terminal_no_restart_generation[name]
+
+    result = await factory._start_loaded_process_by_name(
+        config,
+        _core_process_classification(),
+        expected_configuration_digest=process_configuration_digest(serialized),
+        persisted_source_config=config,
+        observed_stop_generation=0,
+    )
+    assert result.status == "already_running"
+    assert factory._terminal_no_restart_generation[name] == terminal_generation
+
+    release_finalizer.set()
+    await completion
+    assert name not in factory.started_processes
+    assert factory._terminal_no_restart_generation[name] == terminal_generation
+
+    reconcile_start = AsyncMock()
+    monkeypatch.setattr(factory, "_reconcile_start_owned", reconcile_start)
+    await factory._reconcile_one(config)
+    reconcile_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_native_terminal_marker_precedes_run_finalize_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native terminal intent survives a failed run-record finalization.
+
+    Given: A completed native ONE_SHOT whose DB run finalizer will fail.
+    When: Native completion handling resolves its clean exit.
+    Then: The terminal marker is already durable and reconcile cannot rerun it.
+    """
+    name = "native_terminal_finalize_failure"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.PROCESS,
+        class_path="test.NativeOnce",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_policy=ProcessRestartPolicyEnum.NEVER,
+    )
+    proc_info = ProcessInstanceInfo(
+        name=name,
+        pid=4321,
+        started_at=datetime.now(UTC),
+        config={},
+        process=cast(subprocess.Popen[bytes], SimpleNamespace(returncode=0)),
+        run_public_id="native-run",
+        launch_generation=1,
+    )
+    factory.started_processes[name] = proc_info
+    factory.process_lifecycles[name] = ProcessLifecycleEnum.ONE_SHOT
+    factory.process_roles[name] = ProcessRoleEnum.CORE
+    factory._restart_configs[name] = config
+    factory._arm_desired_running(name)
+    factory._launch_generation[name] = 1
+    factory._launch_commit_generation[name] = 1
+    monkeypatch.setattr(factory.spawner, "cleanup", MagicMock())
+    monkeypatch.setattr(
+        factory,
+        "_finalize_process_run",
+        AsyncMock(side_effect=RuntimeError("finalize unavailable")),
+    )
+
+    await factory._handle_process_completion(name, proc_info)
+
+    assert factory._terminal_no_restart_generation[name] == factory._config_generation(config)
+    assert name not in factory._desired_state
+    assert name not in factory.started_processes
+
+    reconcile_start = AsyncMock()
+    monkeypatch.setattr(factory, "_reconcile_start_owned", reconcile_start)
+    await factory._reconcile_one(config)
+    reconcile_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_native_restart_survives_run_finalize_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native restart scheduling survives a failed run-record finalizer.
+
+    Given: A failed native LONG_RUNNING process under ALWAYS policy.
+    When: Its run-record finalization raises.
+    Then: The watchdog still accounts the death and schedules one restart.
+    """
+    name = "native_restart_finalize_failure"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = _watchdog_config(name=name)
+    proc_info = ProcessInstanceInfo(
+        name=name,
+        pid=4322,
+        started_at=datetime.now(UTC),
+        config={},
+        process=cast(subprocess.Popen[bytes], SimpleNamespace(returncode=1)),
+        run_public_id="native-failed-run",
+        launch_generation=1,
+    )
+    factory.started_processes[name] = proc_info
+    factory.process_lifecycles[name] = ProcessLifecycleEnum.LONG_RUNNING
+    factory.process_roles[name] = ProcessRoleEnum.CORE
+    factory._launch_generation[name] = 1
+    factory._launch_commit_generation[name] = 1
+    _arm_watchdog(factory, config, uptime_start=launcher_module._monotonic())
+    schedule_restart = MagicMock()
+    monkeypatch.setattr(factory.spawner, "cleanup", MagicMock())
+    monkeypatch.setattr(factory, "_schedule_delayed_restart", schedule_restart)
+    monkeypatch.setattr(
+        factory,
+        "_finalize_process_run",
+        AsyncMock(side_effect=RuntimeError("finalize unavailable")),
+    )
+
+    await factory._handle_process_completion(name, proc_info)
+
+    schedule_restart.assert_called_once_with(name)
+    assert factory._restart_attempts[name] == 1
+    assert factory._desired_state[name] is _DesiredState.RUNNING
+    assert name not in factory._terminal_no_restart_generation
+    assert name not in factory.started_processes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["all", "feed"])
+@pytest.mark.parametrize("failure_type", [RuntimeError, asyncio.CancelledError])
+async def test_boot_entrypoint_records_nonce_after_post_commit_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    failure_type: type[BaseException],
+) -> None:
+    """Boot entrypoints preserve an exact launch across post-commit failure.
+
+    Given: An enabled persisted publisher whose launch owner is installed.
+    When: A later start await fails or is cancelled during either boot path.
+    Then: Cancellation propagates, but source and nonce prevent a duplicate.
+    """
+    name = f"{entrypoint}_post_commit"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = replace(
+        _watchdog_config(name=name, role=ProcessRoleEnum.TASK),
+        restart_nonce="nonce-2",
+    )
+    successor = MagicMock(spec=RegisterableProcess)
+
+    async def _post_commit_failure(launch_config: ProcessConfigModel) -> None:
+        assert launch_config.name == name
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory.started_processes[name] = successor
+        factory._record_launch_commit(name)
+        raise failure_type("summary unavailable")
+
+    start_mock = AsyncMock(side_effect=_post_commit_failure)
+    monkeypatch.setattr(factory, "get_process_configs", AsyncMock(return_value=[config]))
+    monkeypatch.setattr(factory, "start_process", start_mock)
+    monkeypatch.setattr(factory, "_start_native_process_monitoring", lambda: None)
+
+    async def _start_entrypoint() -> None:
+        if entrypoint == "all":
+            await factory.start_all_processes()
+        else:
+            await factory.start_feed_publishers()
+
+    if issubclass(failure_type, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await _start_entrypoint()
+    else:
+        await _start_entrypoint()
+
+    assert factory.started_processes[name] is successor
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+    assert name in factory._persisted_restart_sources
+
+    await factory._reconcile_one(config)
+    assert start_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_delayed_restart_records_nonce_after_post_commit_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Watchdog recovery cannot duplicate a committed persisted successor.
+
+    Given: A persisted delayed restart whose launch owner is installed.
+    When: Its first post-commit await raises an ordinary exception.
+    Then: Recovery treats the launch as applied without scheduling a duplicate.
+    """
+    name = "delayed_post_commit"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = replace(_watchdog_config(name=name), restart_nonce="nonce-2")
+    source = factory._persisted_restart_source(config)
+    resolved = _PersistedRestartRefresh(
+        launch_config=config,
+        persisted_config=config,
+        source=source,
+    )
+    successor = MagicMock(spec=RegisterableProcess)
+    _arm_watchdog(factory, config)
+
+    async def _post_commit_failure(launch_config: ProcessConfigModel) -> None:
+        assert launch_config.name == name
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory.started_processes[name] = successor
+        factory._record_launch_commit(name)
+        raise RuntimeError("summary unavailable")
+
+    start_mock = AsyncMock(side_effect=_post_commit_failure)
+    monkeypatch.setattr(
+        factory,
+        "_resolve_delayed_restart_input",
+        AsyncMock(return_value=(config, resolved)),
+    )
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    await factory._delayed_restart(name, 0.0)
+
+    assert factory.started_processes[name] is successor
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+    assert factory._persisted_restart_sources[name] == source
+    assert factory._restart_attempts.get(name, 0) == 0
+    assert name not in factory._restart_tasks
+
+    await factory._reconcile_one(config)
+    assert start_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_synthetic_delayed_restart_does_not_burn_budget_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A synthetic retained successor cannot be counted as failed.
+
+    Given: Executor recovery one attempt below both parking ceilings.
+    When: Its owner commits before an ordinary post-start failure.
+    Then: No budget is burned, no retry is stacked, and it stays unparked.
+    """
+    name = "executor_kraken_w0000000000a1"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = _watchdog_config(name=name)
+    successor = MagicMock(spec=RegisterableProcess)
+    _arm_watchdog(factory, config)
+    factory._restart_attempts[name] = launcher_module._MAX_RESTART_ATTEMPTS - 1
+    factory._total_failed_restarts[name] = launcher_module._MAX_TOTAL_FAILED_RESTARTS - 1
+
+    async def _post_commit_failure(launch_config: ProcessConfigModel) -> None:
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory._restart_configs[name] = launch_config
+        factory.started_processes[name] = successor
+        factory._record_launch_commit(name)
+        raise RuntimeError("summary unavailable")
+
+    start_mock = AsyncMock(side_effect=_post_commit_failure)
+    monkeypatch.setattr(
+        factory, "_load_process_setting_value_by_name", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    await factory._delayed_restart(name, 0.0)
+
+    assert factory.started_processes[name] is successor
+    assert factory._restart_attempts[name] == launcher_module._MAX_RESTART_ATTEMPTS - 1
+    assert factory._total_failed_restarts[name] == launcher_module._MAX_TOTAL_FAILED_RESTARTS - 1
+    assert name not in factory._restart_tasks
+    assert not factory.is_parked(name)
+    assert not factory._feed_failure_event.is_set()
+
+    await factory._delayed_restart(name, 0.0)
+    assert start_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_synthetic_delayed_restart_rearms_native_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful delayed PROCESS spawn always re-arms its monitor.
+
+    Given: A synthetic executor recovering after the old monitor exited.
+    When: The delayed restart installs its native owner.
+    Then: Commit-local monitoring is started before recovery returns.
+    """
+    name = "executor_kraken_w0000000000a1"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    config = _watchdog_config(name=name)
+    successor = MagicMock(spec=ProcessInstanceInfo)
+    _arm_watchdog(factory, config)
+
+    async def _successful_start(launch_config: ProcessConfigModel) -> None:
+        factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+        factory._restart_configs[name] = launch_config
+        factory.started_processes[name] = successor
+        factory._record_launch_commit(name)
+
+    monitor_mock = MagicMock()
+    monkeypatch.setattr(
+        factory, "_load_process_setting_value_by_name", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(factory, "start_process", AsyncMock(side_effect=_successful_start))
+    monkeypatch.setattr(factory, "_start_native_process_monitoring", monitor_mock)
+
+    await factory._delayed_restart(name, 0.0)
+
+    assert factory.started_processes[name] is successor
+    monitor_mock.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_restart_waiting_on_lock_preserves_manual_successor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manual successor applying the nonce wins over a queued restart.
+
+    Given: A queued nonce restart waiting behind a successful manual start.
+    When: The restart acquires the name lock after the nonce was applied.
+    Then: It preserves the successor without reading, stopping, or fencing it.
+    """
+    name = "manual_successor_wins"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    previous = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.Worker",
+        method="start",
+        parameters={"revision": 1},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        restart_nonce="nonce-1",
+    )
+    requested = replace(previous, restart_nonce="nonce-2")
+    successor = MagicMock(spec=RegisterableProcess)
+    factory._last_applied_restart_nonce[name] = "nonce-1"
+    snapshot_loader = AsyncMock()
+    exact_loader = AsyncMock()
+    locked_stop = AsyncMock()
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+    monkeypatch.setattr(factory, "_load_process_setting_value_by_name", exact_loader)
+    monkeypatch.setattr(factory, "_stop_process_by_name_locked", locked_stop)
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    name_lock = factory._restart_lock_for(name)
+    async with name_lock:
+        restart_task = asyncio.create_task(
+            factory._reconcile_restart(
+                requested,
+                registry_catalog=build_strategy_process_registry_catalog({}),
+            )
+        )
+        await asyncio.sleep(0)
+        assert restart_task.done() is False
+        factory.started_processes[name] = successor
+        factory._desired_state[name] = _DesiredState.RUNNING
+        factory._record_applied_nonce(requested)
+
+    restarted = await restart_task
+
+    assert restarted is True
+    snapshot_loader.assert_not_awaited()
+    exact_loader.assert_not_awaited()
+    locked_stop.assert_not_awaited()
+    start_mock.assert_not_awaited()
+    assert factory.started_processes[name] is successor
+    assert factory._desired_state[name] is _DesiredState.RUNNING
+    assert factory._last_applied_restart_nonce[name] == "nonce-2"
+    assert factory._stop_request_generation.get(name, 0) == 0
+    assert factory._restart_lock_for(name).locked() is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_rejected_nonce_bounce_preserves_terminal_marker_aba(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient nonce cannot resurrect a completed one-shot generation.
+
+    Given: A completed one-shot generation observed through a nonce ABA bounce.
+    When: Reconcile sees the transient and then terminal values.
+    Then: It preserves and adopts the terminal marker without restarting.
+    """
+    name = "terminal_nonce_aba"
+    factory = ProcessLauncherService(_settings_with_profile("all"))
+    terminal = ProcessConfigModel(
+        name=name,
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="test.OneShot",
+        method="start",
+        parameters={},
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        restart_nonce="nonce-1",
+    )
+    transient = replace(terminal, restart_nonce="nonce-2")
+    serialized = json.dumps({"lifecycle": "one_shot", "restart_nonce": "nonce-1"})
+    registry_catalog = build_strategy_process_registry_catalog({})
+    factory._record_terminal_no_restart(terminal)
+    factory._record_applied_nonce(terminal)
+    snapshot_loader = AsyncMock(
+        return_value=_PersistedProcessSnapshot(serialized, terminal),
+    )
+    exact_loader = AsyncMock(return_value=serialized)
+    prepare_mock = AsyncMock(return_value=terminal)
+    start_mock = AsyncMock()
+    monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+    monkeypatch.setattr(factory, "_load_process_setting_value_by_name", exact_loader)
+    monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
+    monkeypatch.setattr(factory, "start_process", start_mock)
+
+    await factory._reconcile_one(
+        transient,
+        registry_catalog=registry_catalog,
+    )
+
+    assert factory._terminal_no_restart_generation[name] == factory._config_generation(terminal)
+    assert factory._last_applied_restart_nonce[name] == "nonce-1"
+    start_mock.assert_not_awaited()
+
+    await factory._reconcile_one(
+        terminal,
+        registry_catalog=registry_catalog,
+    )
+
+    assert factory._terminal_no_restart_generation[name] == factory._config_generation(terminal)
+    assert factory._last_applied_restart_nonce[name] == "nonce-1"
+    assert factory._reconcile_attempted_nonce[name] == "nonce-1"
+    snapshot_loader.assert_awaited_once_with(name)
+    exact_loader.assert_not_awaited()
+    prepare_mock.assert_not_awaited()
+    start_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_get_core_health_all_running(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify healthy when all enabled long-running CORE running.
 
@@ -7072,6 +9958,59 @@ async def test_get_core_health_core_missing(monkeypatch: pytest.MonkeyPatch) -> 
     )
     monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
     assert await factory.get_core_health() == "error"
+
+
+@pytest.mark.asyncio
+async def test_malformed_registered_strategy_is_projected_out_of_core_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed trusted strategies never masquerade as missing CORE services.
+
+    Given: A persisted CORE self-claim whose exact registry identity is
+        STRATEGY and whose parameter container is malformed.
+    When: Launcher summary and CORE health status are built.
+    Then: The status row reports STRATEGY and the absent strategy does not
+        poison the CORE health result.
+    """
+    settings = _create_settings()
+    factory = ProcessLauncherService(settings)
+    config = ProcessConfigModel(
+        name="malformed_strategy",
+        enabled=True,
+        mode="thread",
+        class_path="test.MalformedStrategy",
+        method="start",
+        parameters=cast(JsonObject, ["not", "an", "object"]),
+        role=ProcessRoleEnum.CORE,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+    )
+    registry = {
+        config.name: ProcessRegistryEntry(
+            class_ref=type("MalformedStrategy", (), {}),
+            class_path=config.class_path,
+            method=config.method,
+            description="malformed strategy",
+            priority=50,
+            lifecycle=config.lifecycle,
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("strategy",),
+            parameters_model=None,
+            parameters_schema={"type": "object"},
+            enabled=True,
+            mode=config.mode,
+        )
+    }
+    monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[config]))
+    monkeypatch.setattr(
+        "snapper.application.process_manager.strategy_scope.get_registered_processes",
+        lambda: registry,
+    )
+
+    items = await factory.build_process_summary_items()
+
+    assert len(items) == 1
+    assert items[0].role == ProcessRoleEnum.STRATEGY.value
+    assert await factory.get_core_health() == HealthStatusEnum.HEALTHY
 
 
 @pytest.mark.asyncio
@@ -7625,6 +10564,52 @@ class TestSpawnPerWalletExecutors:
         ]
 
     @pytest.mark.asyncio
+    async def test_spawn_keeps_executor_after_post_commit_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Boot treats a retained executor as started after tail failure.
+
+        Given: A CORE per-wallet executor whose owner is installed.
+        When: Remaining post-start work raises an ordinary exception.
+        Then: Boot succeeds and retains its live config and watchdog owner.
+        """
+        wallet = "00000000-0000-7000-8000-0000000000a1"
+        name = "executor_kraken_w0000000000a1"
+        factory = self._make_factory()
+        repo = MagicMock()
+        repo.list_active_wallet_credentials = AsyncMock(
+            return_value=[_credential_row("cred-a", wallet, "kraken")]
+        )
+        successor = MagicMock(spec=RegisterableProcess)
+
+        async def _post_commit_failure(config: ProcessConfigModel) -> None:
+            factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+            factory._restart_configs[name] = config
+            factory.started_processes[name] = successor
+            factory._record_launch_commit(name)
+            raise RuntimeError("summary unavailable")
+
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_repository",
+            lambda _url: repo,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_registered_processes",
+            lambda: {"executor_kraken": self._make_entry("snapper.executors.KrakenExecutor")},
+        )
+        start_mock = AsyncMock(side_effect=_post_commit_failure)
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_load_template_setting", AsyncMock(return_value={}))
+        monkeypatch.setattr(factory, "_emit_configured_snapshot", AsyncMock())
+
+        assert await factory.spawn_per_wallet_executors() == 1
+        assert factory.started_processes[name] is successor
+        assert factory.instance_configs[name] is factory._restart_configs[name]
+        assert factory._desired_state[name] is _DesiredState.RUNNING
+        start_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_spawn_skips_pinned_mint_wallet_by_public_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -8081,6 +11066,61 @@ class TestSpawnPerWalletExecutors:
         result = await factory.spawn_per_wallet_executors()
         assert result == 0
         start_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_boot_rejects_persisted_synthetic_instance_collision(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Boot and manual starts share the persisted-instance collision rule."""
+        factory = self._make_factory()
+        wallet = "00000000-0000-7000-8000-0000000000d2"
+        instance_name = "executor_kraken_w0000000000d2"
+        repo = MagicMock()
+        repo.list_active_wallet_credentials = AsyncMock(
+            return_value=[_credential_row("cred-d2", wallet, "kraken")]
+        )
+        monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+        monkeypatch.setattr(
+            launcher_module,
+            "get_registered_processes",
+            lambda: {"executor_kraken": self._make_entry()},
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_persisted_executor_instance_names",
+            AsyncMock(return_value={instance_name}),
+        )
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        with pytest.raises(CoreProcessStartupError) as exc_info:
+            await factory.spawn_per_wallet_executors()
+
+        assert instance_name in exc_info.value.failed_processes
+        start_mock.assert_not_awaited()
+        assert factory.instance_configs == {}
+
+    @pytest.mark.asyncio
+    async def test_persisted_executor_instance_scan_filters_exact_names(self) -> None:
+        """The SQL batch scan returns only exact synthetic executor identities."""
+        repository = MagicMock(spec=SQLAlchemyRepository)
+        session = AsyncMock()
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = [
+            "process_executor_kraken_wabcdef123456",
+            "process_executor_kraken",
+            "process_unrelated",
+            7,
+        ]
+        session.execute.return_value = result
+        repository.session.return_value.__aenter__ = AsyncMock(return_value=session)
+        repository.session.return_value.__aexit__ = AsyncMock()
+
+        names = await ProcessLauncherService._load_persisted_executor_instance_names(repository)
+
+        assert names == {"executor_kraken_wabcdef123456"}
+        session.execute.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_spawn_continues_after_per_instance_failure_then_raises_for_core(
@@ -8564,16 +11604,25 @@ class TestGetProcessConfigsExecutorTemplateNormalization:
             class_path="test.KrakenExecutor",
             method="start",
             parameters={"throttle": 5},
+            note="safe template note",
+            parameters_schema={"type": "object"},
         )
         monkeypatch.setattr(
             "snapper.application.process_manager.launcher.get_process_configs",
             mock.AsyncMock(return_value=[template_config]),
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "get_registered_processes",
+            lambda: {},
         )
         configs = await factory.get_process_configs()
         assert len(configs) == 1
         assert configs[0].name == "executor_kraken"
         assert configs[0].enabled is False
         assert configs[0].parameters == {"throttle": 5}
+        assert configs[0].note == "safe template note"
+        assert configs[0].parameters_schema == {"type": "object"}
 
     @pytest.mark.asyncio
     async def test_executor_template_strips_wallet_leak(
@@ -8601,6 +11650,244 @@ class TestGetProcessConfigsExecutorTemplateNormalization:
         assert configs[0].parameters == {"throttle": 5}
 
     @pytest.mark.asyncio
+    async def test_orphan_stop_only_template_still_strips_wallet_leak(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Template sanitization precedes the generic stop-only fast path."""
+        factory = ProcessLauncherService(_create_settings())
+        template = ProcessConfigModel(
+            name="executor_legacy",
+            enabled=False,
+            mode="thread",
+            class_path="legacy.Executor",
+            method="start",
+            parameters={
+                "throttle": 5,
+                "wallet_public_id": "00000000-0000-7000-8000-000000000999",
+            },
+            stop_only=True,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[template]),
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        normalized = configs[0]
+        assert normalized is not template
+        assert normalized.enabled is False
+        assert normalized.stop_only is True
+        assert normalized.parameters == {"throttle": 5}
+        assert "wallet_public_id" in template.parameters
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "malformed_parameters",
+        [1, ["wallet_public_id"], "not-an-object"],
+    )
+    async def test_executor_template_normalizes_malformed_parameters(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        malformed_parameters: object,
+    ) -> None:
+        """Malformed legacy template parameters cannot abort the catalogue."""
+        factory = ProcessLauncherService(_create_settings())
+        template_config = ProcessConfigModel(
+            name="executor_kraken",
+            enabled=True,
+            mode="thread",
+            class_path="test.KrakenExecutor",
+            method="start",
+            parameters=cast(JsonObject, malformed_parameters),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[template_config]),
+        )
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        assert configs[0].enabled is False
+        assert configs[0].parameters == {}
+
+    @pytest.mark.asyncio
+    async def test_orphan_executor_template_drops_malformed_schema(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A template missing from registry exposes no malformed JSON schema."""
+        factory = ProcessLauncherService(_create_settings())
+        template = ProcessConfigModel(
+            name="executor_orphan",
+            enabled=True,
+            mode="thread",
+            class_path="test.OrphanExecutor",
+            method="start",
+            parameters={},
+            parameters_schema=cast(JsonObject | None, 1),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[template]),
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "get_registered_processes",
+            lambda: {},
+        )
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        assert configs[0].enabled is False
+        assert configs[0].parameters_schema is None
+
+    @pytest.mark.asyncio
+    async def test_executor_template_projects_registry_fixed_metadata(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Configured reads mirror the metadata synthetic instances execute."""
+        factory = ProcessLauncherService(_create_settings())
+        template = ProcessConfigModel(
+            name="executor_kraken",
+            enabled=True,
+            mode="process",
+            class_path="tampered.Other",
+            method="tampered",
+            parameters={},
+            note=cast(str | None, 123),
+            lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+            role=ProcessRoleEnum.STRATEGY,
+            restart_policy=ProcessRestartPolicyEnum.NEVER,
+            tags=("strategy",),
+            parameters_schema=cast(JsonObject | None, 1),
+        )
+        entry = ProcessRegistryEntry(
+            class_ref=SyncProcess,
+            class_path="trusted.KrakenExecutor",
+            method="start",
+            description="trusted executor",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            restart_policy=ProcessRestartPolicyEnum.ALWAYS,
+            tags=("executor", "kraken"),
+            parameters_model=None,
+            parameters_schema={"type": "object"},
+            enabled=False,
+            mode="thread",
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[template]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_registered_processes",
+            lambda: {template.name: entry},
+        )
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        projected = configs[0]
+        assert projected.enabled is False
+        assert projected.class_path == entry.class_path
+        assert projected.method == entry.method
+        assert projected.lifecycle is entry.lifecycle
+        assert projected.role is entry.role
+        assert projected.restart_policy is entry.restart_policy
+        assert projected.tags == entry.tags
+        assert projected.parameters_schema == entry.parameters_schema
+        assert projected.note is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("setting_value", "expected_parameters"),
+        [
+            (
+                json.dumps(
+                    {
+                        "enabled": "yes",
+                        "mode": "invalid",
+                        "class": 7,
+                        "method": [],
+                        "parameters": {"throttle": 5},
+                        "note": 123,
+                        "parameters_schema": 1,
+                    }
+                ),
+                {"throttle": 5},
+            ),
+            ("not-json", {}),
+            ("[]", {}),
+        ],
+    )
+    async def test_registered_template_repairs_invalid_raw_fixed_fields(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        setting_value: str,
+        expected_parameters: dict[str, object],
+    ) -> None:
+        """Registry-fixed executor metadata survives a malformed legacy row."""
+        factory = ProcessLauncherService(_create_settings())
+        entry = ProcessRegistryEntry(
+            class_ref=SyncProcess,
+            class_path="trusted.KrakenExecutor",
+            method="start",
+            description="trusted executor",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            restart_policy=ProcessRestartPolicyEnum.ALWAYS,
+            tags=("executor", "kraken"),
+            parameters_model=None,
+            parameters_schema={"type": "object"},
+            enabled=False,
+            mode="process",
+        )
+        setting = Setting(
+            key="process_executor_kraken",
+            value=setting_value,
+            session_id="test-session",
+            sequence_id=1,
+        )
+        registry = {"executor_kraken": entry}
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_repository",
+            lambda _url: _DummyRepository(setting),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_registered_processes",
+            lambda: registry,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_registered_processes",
+            lambda: registry,
+        )
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        projected = configs[0]
+        assert projected.enabled is False
+        assert projected.mode == entry.mode
+        assert projected.class_path == entry.class_path
+        assert projected.method == entry.method
+        assert projected.role is entry.role
+        assert projected.lifecycle is entry.lifecycle
+        assert projected.restart_policy is entry.restart_policy
+        assert projected.tags == entry.tags
+        assert projected.parameters == expected_parameters
+        assert projected.note is None
+        assert projected.parameters_schema == entry.parameters_schema
+
+    @pytest.mark.asyncio
     async def test_non_template_config_passes_through_unchanged(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -8624,15 +11911,15 @@ class TestGetProcessConfigsExecutorTemplateNormalization:
         assert configs[0].parameters == {"endpoint": "tcp://0.0.0.0:5555"}
 
     @pytest.mark.asyncio
-    async def test_executor_instance_name_in_db_passes_through(
+    async def test_executor_instance_name_in_db_is_omitted(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Per-wallet instance names (if persisted) bypass normalization.
+        """Persisted per-wallet instance names cannot enter launcher ownership.
 
-        Per-wallet instances are normally synthesized at runtime, but
-        if one ever ended up in the ``Setting`` table (e.g. legacy
-        data) the normalization should NOT strip its
-        ``wallet_public_id`` — the instance needs it.
+        Per-wallet instances are synthesized exclusively from active wallet
+        credentials. A legacy or directly inserted Setting with the same name
+        is omitted so boot/reconcile cannot start arbitrary code or stop the
+        legitimate synthetic instance.
         """
         settings = _create_settings()
         factory = ProcessLauncherService(settings)
@@ -8649,8 +11936,177 @@ class TestGetProcessConfigsExecutorTemplateNormalization:
             mock.AsyncMock(return_value=[instance_config]),
         )
         configs = await factory.get_process_configs()
-        assert configs[0].enabled is True
-        assert configs[0].parameters == {"wallet_public_id": "00000000-0000-7000-8000-0000000000a1"}
+        assert configs == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "executor_source",
+        ["executor_kraken", "executor_kraken_w0000000000a1"],
+    )
+    async def test_executor_template_clone_in_db_is_omitted(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        executor_source: str,
+    ) -> None:
+        """Legacy ordinary rows sourced from executor templates are rejected."""
+        factory = ProcessLauncherService(_create_settings())
+        clone = ProcessConfigModel(
+            name="legacy_clone",
+            enabled=True,
+            mode="thread",
+            class_path="test.KrakenExecutor",
+            method="start",
+            parameters={"wallet_public_id": "wallet-foreign"},
+            template=executor_source,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[clone]),
+        )
+
+        assert await factory.get_process_configs() == []
+
+    @pytest.mark.asyncio
+    async def test_ordinary_executor_runtime_class_path_is_omitted(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An ordinary row cannot dynamically import an executor template class."""
+        factory = ProcessLauncherService(_create_settings())
+        executor_class = type("KrakenExecutor", (), {})
+        entry = ProcessRegistryEntry(
+            class_ref=executor_class,
+            class_path="trusted.KrakenExecutor",
+            method="start",
+            description="trusted executor",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=("executor",),
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=False,
+            mode="thread",
+        )
+        clone = ProcessConfigModel(
+            name="legacy_executor",
+            enabled=True,
+            mode="thread",
+            class_path=entry.class_path,
+            method="start",
+            parameters={"wallet_public_id": "wallet-foreign"},
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[clone]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_registered_processes",
+            lambda: {"executor_kraken": entry},
+        )
+
+        assert await factory.get_process_configs() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("boundary", ["template", "runtime"])
+    async def test_disabled_executor_boundary_violation_is_stop_only(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        boundary: str,
+    ) -> None:
+        """A valid disabled ordinary row survives solely to stop a live legacy process."""
+        factory = ProcessLauncherService(_create_settings())
+        executor_class = type("KrakenExecutor", (), {})
+        entry = ProcessRegistryEntry(
+            class_ref=executor_class,
+            class_path="trusted.KrakenExecutor",
+            method="start",
+            description="trusted executor",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=("executor",),
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=False,
+            mode="thread",
+        )
+        legacy = ProcessConfigModel(
+            name=f"legacy_{boundary}",
+            enabled=False,
+            mode="thread",
+            class_path=(entry.class_path if boundary == "runtime" else "ordinary.Runtime"),
+            method="start",
+            parameters={},
+            template="executor_kraken" if boundary == "template" else None,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_process_configs",
+            mock.AsyncMock(return_value=[legacy]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_registered_processes",
+            lambda: {"executor_kraken": entry},
+        )
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        assert configs[0] is not legacy
+        assert configs[0].stop_only is True
+        assert legacy.stop_only is False
+
+    @pytest.mark.asyncio
+    async def test_stop_only_config_never_crosses_direct_start_boundary(self) -> None:
+        """The lock-free primitive refuses a stop-only model before side effects."""
+        factory = ProcessLauncherService(_create_settings())
+        config = ProcessConfigModel(
+            name="damaged_disabled",
+            enabled=False,
+            mode="thread",
+            class_path="trusted.Runtime",
+            method="start",
+            parameters={},
+            stop_only=True,
+        )
+
+        with pytest.raises(ValueError, match="retained only for stop convergence"):
+            await factory.start_process(config)
+
+        assert factory.started_processes == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("field", "invalid_value", "error"),
+        [
+            ("class_path", "", "class must be a non-blank string"),
+            ("method", "", "method must be a non-blank string"),
+            ("parameters", [["injected", 7]], "parameters must be an object"),
+        ],
+    )
+    async def test_invalid_config_never_crosses_direct_start_boundary(
+        self,
+        field: str,
+        invalid_value: object,
+        error: str,
+    ) -> None:
+        """The lock-free primitive rejects malformed executable fields fail-closed."""
+        factory = ProcessLauncherService(_create_settings())
+        config = ProcessConfigModel(
+            name="damaged_direct",
+            enabled=False,
+            mode="thread",
+            class_path="trusted.Runtime",
+            method="start",
+            parameters={},
+        )
+        setattr(config, field, invalid_value)
+
+        with pytest.raises(ValueError, match=error):
+            await factory.start_process(config)
+
+        assert factory.started_processes == {}
+        assert factory._restart_configs == {}
 
 
 class TestStartPerWalletInstanceByName:
@@ -8668,7 +12124,9 @@ class TestStartPerWalletInstanceByName:
     def _make_factory(self) -> ProcessLauncherService:
         settings = MagicMock()
         settings.db_url = "sqlite+aiosqlite:///:memory:"
-        return ProcessLauncherService(settings)
+        factory = ProcessLauncherService(settings)
+        cast(Any, factory)._load_process_setting_value_by_name = AsyncMock(return_value=None)
+        return factory
 
     def _make_entry(self, class_path: str = "test.KrakenExecutor") -> ProcessRegistryEntry:
         return ProcessRegistryEntry(
@@ -8710,10 +12168,77 @@ class TestStartPerWalletInstanceByName:
         assert result.status == "already_running"
 
     @pytest.mark.asyncio
+    async def test_persisted_collision_blocks_public_start_boundary(self) -> None:
+        """The public low-level entry point cannot bypass reserved identity reload."""
+        factory = self._make_factory()
+        collision_check = AsyncMock(return_value='{"enabled": false}')
+        resolver = AsyncMock()
+        cast(Any, factory)._load_process_setting_value_by_name = collision_check
+        cast(Any, factory)._start_per_wallet_instance_by_name_unchecked = resolver
+
+        result = await factory.start_per_wallet_instance_by_name(self._INSTANCE_NAME)
+
+        assert result.status == "error"
+        assert "synthetic executor identities are reserved" in result.message
+        collision_check.assert_awaited_once_with(self._INSTANCE_NAME)
+        resolver.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collision_created_during_resolution_blocks_final_spawn(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A final in-lock reload closes the credential/template lookup window."""
+        factory = self._make_factory()
+        collision_check = AsyncMock(side_effect=[None, '{"class": "tampered.Runtime"}'])
+        cast(Any, factory)._load_process_setting_value_by_name = collision_check
+        repository = MagicMock()
+        repository.list_active_wallet_credentials = AsyncMock(
+            return_value=[self._credential_for_wallet(self._WALLET, "kraken")]
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_repository",
+            lambda _url: repository,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.get_registered_processes",
+            lambda: {"executor_kraken": self._make_entry()},
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_template_setting",
+            AsyncMock(return_value={}),
+        )
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        result = await factory.start_per_wallet_instance_by_name(self._INSTANCE_NAME)
+
+        assert result.status == "error"
+        assert "synthetic executor identities are reserved" in result.message
+        assert collision_check.await_count == 2
+        start_mock.assert_not_awaited()
+        assert self._INSTANCE_NAME not in factory.instance_configs
+        assert self._INSTANCE_NAME not in factory._desired_state
+
+    @pytest.mark.asyncio
     async def test_invalid_instance_name_returns_error(self) -> None:
         """Names that do not match the instance pattern produce ERROR."""
         factory = self._make_factory()
+        collision_check = AsyncMock(side_effect=AssertionError("unexpected DB lookup"))
+        cast(Any, factory)._load_process_setting_value_by_name = collision_check
         result = await factory.start_per_wallet_instance_by_name("zmq_broker")
+        assert result.status == "error"
+        assert "not a per-wallet executor instance" in result.message
+        collision_check.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unchecked_resolver_still_rejects_invalid_instance_name(self) -> None:
+        """The private post-attestation resolver retains its parse guard."""
+        factory = self._make_factory()
+
+        result = await factory._start_per_wallet_instance_by_name_unchecked("zmq_broker")
+
         assert result.status == "error"
         assert "not a per-wallet executor instance" in result.message
 
@@ -8964,10 +12489,21 @@ class TestStartProcessByNameDispatch:
         resolver = AsyncMock(
             return_value=ProcessStartResult(status="success", message="ok"),
         )
-        monkeypatch.setattr(factory, "start_per_wallet_instance_by_name", resolver)
+        collision_check = AsyncMock(return_value=None)
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", collision_check)
+        monkeypatch.setattr(
+            factory,
+            "_start_per_wallet_instance_by_name_unchecked",
+            resolver,
+        )
         result = await factory.start_process_by_name("executor_kraken_w0000000000a1")
         assert result.status == "success"
-        resolver.assert_awaited_once_with("executor_kraken_w0000000000a1", mode=None)
+        collision_check.assert_awaited_once_with("executor_kraken_w0000000000a1")
+        resolver.assert_awaited_once_with(
+            "executor_kraken_w0000000000a1",
+            mode=None,
+            observed_stop_generation=0,
+        )
 
     @pytest.mark.asyncio
     async def test_executor_instance_dispatch_forwards_mode_override(
@@ -8986,14 +12522,26 @@ class TestStartProcessByNameDispatch:
         resolver = AsyncMock(
             return_value=ProcessStartResult(status="success", message="ok"),
         )
-        monkeypatch.setattr(factory, "start_per_wallet_instance_by_name", resolver)
+        collision_check = AsyncMock(return_value=None)
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", collision_check)
+        monkeypatch.setattr(
+            factory,
+            "_start_per_wallet_instance_by_name_unchecked",
+            resolver,
+        )
         await factory.start_process_by_name("executor_kraken_w0000000000a1", mode="process")
-        resolver.assert_awaited_once_with("executor_kraken_w0000000000a1", mode="process")
+        collision_check.assert_awaited_once_with("executor_kraken_w0000000000a1")
+        resolver.assert_awaited_once_with(
+            "executor_kraken_w0000000000a1",
+            mode="process",
+            observed_stop_generation=0,
+        )
 
     @pytest.mark.asyncio
     async def test_executor_template_name_returns_error(self) -> None:
         """Bare ``executor_<exchange>`` returns ERROR with template-rejected message."""
         factory = self._make_factory()
+        factory.started_processes["executor_kraken"] = MagicMock()
         result = await factory.start_process_by_name("executor_kraken")
         assert result.status == "error"
         assert "is an executor template" in result.message
@@ -9552,6 +13100,9 @@ class TestAutostartIncludes:
         factory = ProcessLauncherService(_settings_with_profile("feed"))
         assert factory.autostart_includes(_publisher_config()) is True
         assert factory.autostart_includes(_non_publisher_config()) is False
+        strategy_publisher = _publisher_config("strategy_publisher")
+        strategy_publisher.role = ProcessRoleEnum.STRATEGY
+        assert factory.autostart_includes(strategy_publisher) is False
 
     def test_external_broker_excluded_on_api_profile(self) -> None:
         """``zmq_broker_embedded=False`` drops the broker from API autostart."""
@@ -9577,6 +13128,17 @@ class TestAutostartIncludes:
         assert factory.autostart_includes(_publisher_config()) is False
         assert factory.autostart_includes(_non_publisher_config()) is False
 
+    def test_delegate_profile_excludes_effective_strategies(self) -> None:
+        """Delegate tags cannot make a strategy owned by two containers."""
+        factory = ProcessLauncherService(_settings_with_profile("delegate"))
+        delegate = _non_publisher_config("delegate_runner")
+        delegate.tags = ("delegate", "runner")
+        strategy_delegate = _strategy_config("strategy_delegate")
+        strategy_delegate.tags = ("delegate", "runner")
+
+        assert factory.autostart_includes(delegate) is True
+        assert factory.autostart_includes(strategy_delegate) is False
+
     def test_external_strategies_excluded_on_api_profile(self) -> None:
         """``strategies_embedded=False`` drops strategies from API autostart."""
         factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
@@ -9593,6 +13155,74 @@ class TestAutostartIncludes:
         """The default embedded flag keeps strategies on API/ALL nodes."""
         factory = ProcessLauncherService(_settings_with_profile("api"))
         assert factory.autostart_includes(_strategy_config()) is True
+
+    @pytest.mark.parametrize(
+        "collision_tags",
+        [
+            ("market-data", "publisher"),
+            ("delegate", "runner"),
+            ("zmq", "broker"),
+        ],
+    )
+    def test_embedded_strategy_role_outranks_incidental_routing_tags(
+        self,
+        collision_tags: tuple[str, ...],
+    ) -> None:
+        """API owns an embedded effective strategy despite infrastructure tags."""
+        config = _strategy_config("strategy_collision")
+        config.tags = collision_tags
+
+        embedded = ProcessLauncherService(_settings_with_profile("api"))
+        external = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        strategy = ProcessLauncherService(_settings_with_profile("strategy"))
+
+        assert embedded.autostart_includes(config) is True
+        assert external.autostart_includes(config) is False
+        assert strategy.autostart_includes(config) is True
+
+    def test_manual_embedded_strategy_is_not_rejected_by_publisher_tags(self) -> None:
+        """Manual API starts use the same effective-role ownership precedence."""
+        config = _strategy_config("strategy_publisher")
+        config.tags = ("market-data", "publisher")
+        raw = {"role": "strategy", "tags": list(config.tags)}
+        embedded = ProcessLauncherService(_settings_with_profile("api"))
+        external = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+
+        assert embedded._reject_external_process_start(config.name, config, raw) is None
+        rejected = external._reject_external_process_start(config.name, config, raw)
+        assert rejected is not None
+        assert "strategies container" in rejected.message
+
+    @pytest.mark.asyncio
+    async def test_reconcile_strategy_publisher_keeps_configured_thread_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Publisher tags cannot apply feed transforms to an effective strategy."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _strategy_config("strategy_publisher")
+        config.tags = ("market-data", "publisher")
+        scope_mock = AsyncMock(return_value=config)
+        monkeypatch.setattr(factory, "_resolve_autostart_strategy_scope", scope_mock)
+
+        prepared = await factory._prepare_owned_config_for_start(config)
+
+        assert prepared.mode == "thread"
+        scope_mock.assert_awaited_once_with(config, None, None)
+
+    def test_strategy_publisher_mode_remains_part_of_config_generation(self) -> None:
+        """Only non-strategy publisher mode is normalized out of fingerprints."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        strategy = _strategy_config("strategy_publisher")
+        strategy.tags = ("market-data", "publisher")
+        strategy_process = replace(strategy, mode=ProcessModeEnum.PROCESS)
+        publisher = _publisher_config("core_publisher")
+        publisher_process = replace(publisher, mode=ProcessModeEnum.PROCESS)
+
+        assert factory._config_generation(strategy) != factory._config_generation(strategy_process)
+        assert factory._config_generation(publisher) == factory._config_generation(
+            publisher_process
+        )
 
     def test_mocked_settings_falls_through_to_all(self) -> None:
         """A non-enum profile attribute (mocked settings) defaults to ALL."""
@@ -9613,6 +13243,7 @@ class TestStartAllProcessesProfileFilter:
         monkeypatch.setattr(
             factory, "get_process_configs", mock.AsyncMock(return_value=[publisher, broker])
         )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
         start_mock = mock.AsyncMock()
         monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
@@ -9628,6 +13259,7 @@ class TestStartAllProcessesProfileFilter:
         monkeypatch.setattr(
             factory, "get_process_configs", mock.AsyncMock(return_value=[publisher, broker])
         )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
         start_mock = mock.AsyncMock()
         monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
@@ -9637,6 +13269,468 @@ class TestStartAllProcessesProfileFilter:
 
 class TestReconcileProfileFilter:
     """§8 driver-not-on-API: reconcile passes honour the REAL autostart profile."""
+
+    @staticmethod
+    def _conflicting_strategy_registry(
+        config: ProcessConfigModel,
+    ) -> dict[str, ProcessRegistryEntry]:
+        """Build a strategy-primary/core-template runtime role conflict."""
+        return {
+            config.name: ProcessRegistryEntry(
+                class_ref=type("StrategyRuntime", (), {}),
+                class_path=config.class_path,
+                method=config.method,
+                description="strategy primary",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema={"type": "object"},
+                enabled=True,
+                mode=config.mode,
+            ),
+            "core-template": ProcessRegistryEntry(
+                class_ref=type("CoreRuntime", (), {}),
+                class_path=config.class_path,
+                method=config.method,
+                description="core fallback",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema={"type": "object"},
+                enabled=True,
+                mode=config.mode,
+            ),
+        }
+
+    @pytest.mark.asyncio
+    async def test_disabled_running_process_stops_before_invalid_classification(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Disable convergence remains reachable after configuration damage.
+
+        Given: A locally running process whose persisted primary/template roles
+            now conflict and whose desired state is disabled.
+        When: Reconcile runs.
+        Then: It stops the local process without classifying or consuming the
+            start-failure budget.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _non_publisher_config("damaged_disabled")
+        config.enabled = False
+        config.template = "core-template"
+        factory.started_processes[config.name] = MagicMock()
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: self._conflicting_strategy_registry(config),
+        )
+        stop_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "stop_process_by_name", stop_mock)
+
+        await factory.reconcile_desired_state()
+
+        stop_mock.assert_awaited_once_with(config.name)
+        assert factory._reconcile_start_failures == {}
+
+    @pytest.mark.asyncio
+    async def test_invalid_disabled_row_remains_actionable_for_stop(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A damaged explicit disable stops its live process without poisoning siblings."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        _trust_supplied_reconcile_configs(factory)
+        invalid = Setting(
+            key="process_damaged_disabled",
+            value=json.dumps(
+                {
+                    "enabled": False,
+                    "class": [],
+                    "method": [],
+                }
+            ),
+            session_id="test-session",
+            sequence_id=1,
+        )
+        healthy = Setting(
+            key="process_healthy",
+            value=json.dumps(
+                {
+                    "enabled": True,
+                    "mode": "thread",
+                    "class": "tests.application.process_manager.test_process_launcher.SyncProcess",
+                    "method": "start",
+                    "parameters": {"tracker": []},
+                }
+            ),
+            session_id="test-session",
+            sequence_id=2,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_repository",
+            lambda _url: _DummyRepository([invalid, healthy]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_registered_processes",
+            lambda: {},
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        factory.started_processes["damaged_disabled"] = MagicMock()
+        stop_mock = mock.AsyncMock()
+        start_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "stop_process_by_name", stop_mock)
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory.reconcile_desired_state()
+
+        stop_mock.assert_awaited_once_with("damaged_disabled")
+        start_mock.assert_awaited_once()
+        assert start_mock.await_args is not None
+        assert start_mock.await_args.args[0].name == "healthy"
+        assert factory._reconcile_start_failures == {}
+
+    @pytest.mark.asyncio
+    async def test_invalid_disabled_strategy_retains_scope_signals(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A damaged disable cannot be downgraded from desk scope to shared CORE."""
+        setting = Setting(
+            key="process_damaged_strategy",
+            value=json.dumps(
+                {
+                    "enabled": False,
+                    "mode": "invalid",
+                    "class": "unregistered.Strategy",
+                    "method": "start",
+                    "role": "strategy",
+                    "parameters": {
+                        "inputs": ["market.kraken.BTC-USD.candles.1m"],
+                        "outputs": ["BTC-USD"],
+                        "operator_public_id": "desk-b",
+                    },
+                    "template": "strategy-template",
+                }
+            ),
+            session_id="test-session",
+            sequence_id=1,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_repository",
+            lambda _url: _DummyRepository(setting),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_registered_processes",
+            lambda: {},
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        tombstone = configs[0]
+        assert tombstone.stop_only is True
+        assert tombstone.enabled is False
+        assert tombstone.role is ProcessRoleEnum.STRATEGY
+        assert tombstone.class_path == "unregistered.Strategy"
+        assert tombstone.template == "strategy-template"
+        assert tombstone.parameters["operator_public_id"] == "desk-b"
+        classification = classify_strategy_process(
+            raw_role=tombstone.role,
+            class_path=tombstone.class_path,
+            raw_parameters=tombstone.parameters,
+            registry_context=StrategyProcessRegistryContext(
+                registry_name=tombstone.name,
+                registry_fallback_name=tombstone.template,
+            ),
+            conservative_read_projection=True,
+        )
+        assert classification.treat_as_strategy is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("explicit_metadata", [False, True])
+    async def test_invalid_disabled_registered_row_uses_safe_metadata_fields(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        explicit_metadata: bool,
+    ) -> None:
+        """A registered tombstone preserves valid raw metadata and safe fallbacks."""
+        entry = ProcessRegistryEntry(
+            class_ref=SyncProcess,
+            class_path="trusted.RegisteredRuntime",
+            method="run",
+            description="registered",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.STRATEGY,
+            restart_policy=ProcessRestartPolicyEnum.ON_FAILURE,
+            tags=("registered",),
+            parameters_model=None,
+            parameters_schema={"type": "object"},
+            enabled=False,
+            mode="process",
+        )
+        raw: dict[str, object] = {
+            "enabled": False,
+            "class": [],
+            "method": [],
+            "parameters": [],
+            "note": "repair me",
+            "parameters_schema": 7,
+            "restart_nonce": "nonce-registered",
+            "template": 9,
+        }
+        if explicit_metadata:
+            raw.update(
+                {
+                    "mode": "invalid",
+                    "lifecycle": ProcessLifecycleEnum.ONE_SHOT.value,
+                    "role": ProcessRoleEnum.CORE.value,
+                    "restart_policy": ProcessRestartPolicyEnum.ALWAYS.value,
+                    "tags": ["raw"],
+                }
+            )
+        setting = Setting(
+            key="process_registered_damaged",
+            value=json.dumps(raw),
+            session_id="test-session",
+            sequence_id=1,
+        )
+        registry = {"registered_damaged": entry}
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_repository",
+            lambda _url: _DummyRepository(setting),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.config_resolver.get_registered_processes",
+            lambda: registry,
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: registry)
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+
+        configs = await factory.get_process_configs()
+
+        assert len(configs) == 1
+        tombstone = configs[0]
+        assert tombstone.stop_only is True
+        assert tombstone.mode == entry.mode
+        assert tombstone.class_path == entry.class_path
+        assert tombstone.method == entry.method
+        assert tombstone.parameters == {}
+        assert tombstone.note == "repair me"
+        assert tombstone.parameters_schema == entry.parameters_schema
+        assert tombstone.template is None
+        assert tombstone.restart_nonce == "nonce-registered"
+        if explicit_metadata:
+            assert tombstone.lifecycle is ProcessLifecycleEnum.ONE_SHOT
+            assert tombstone.role is ProcessRoleEnum.CORE
+            assert tombstone.restart_policy is ProcessRestartPolicyEnum.ALWAYS
+            assert tombstone.tags == ("raw",)
+        else:
+            assert tombstone.lifecycle is entry.lifecycle
+            assert tombstone.role is entry.role
+            assert tombstone.restart_policy is entry.restart_policy
+            assert tombstone.tags == entry.tags
+
+    @pytest.mark.asyncio
+    async def test_running_convergence_breaks_failure_sequence(self) -> None:
+        """A healthy running process clears stale consecutive-start failures."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _non_publisher_config("healthy_again")
+        factory.started_processes[config.name] = MagicMock()
+        factory._reconcile_start_failures[config.name] = (
+            launcher_module._RECONCILE_START_FAILURE_BUDGET - 1
+        )
+
+        await factory._reconcile_one(config)
+
+        assert config.name not in factory._reconcile_start_failures
+        assert factory.is_parked(config.name) is False
+
+    @pytest.mark.asyncio
+    async def test_foreign_classification_failure_never_parks_local_node(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An externally owned malformed strategy cannot poison local health.
+
+        Given: An API launcher with external strategies and an enabled row whose
+            strict registry roles conflict.
+        When: More than one full local failure budget of reconcile ticks runs.
+        Then: Conservative ownership excludes the strategy before accounting,
+            so no local failure or parked marker is created.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        config = _non_publisher_config("foreign_conflict")
+        config.template = "core-template"
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: self._conflicting_strategy_registry(config),
+        )
+        error_mock = MagicMock()
+        monkeypatch.setattr(launcher_module.logger, "error", error_mock)
+
+        for _ in range(launcher_module._RECONCILE_START_FAILURE_BUDGET + 1):
+            await factory.reconcile_desired_state()
+
+        assert factory._reconcile_start_failures == {}
+        assert factory.is_parked(config.name) is False
+        error_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_core_only_identity_conflict_stays_on_api_coordinator(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Conservative ownership does not hand malformed CORE to strategies."""
+        config = _non_publisher_config("conflicting_core")
+        config.class_path = "persisted.DifferentCore"
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=type("TrustedCore", (), {}),
+                class_path="trusted.Core",
+                method=config.method,
+                description="",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        api_factory = ProcessLauncherService(
+            _settings_with_profile("api", strategies_embedded=False)
+        )
+        strategy_factory = ProcessLauncherService(_settings_with_profile("strategy"))
+        monkeypatch.setattr(
+            api_factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            strategy_factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+
+        await api_factory.reconcile_desired_state()
+        await strategy_factory.reconcile_desired_state()
+
+        assert api_factory._reconcile_start_failures == {config.name: 1}
+        assert strategy_factory._reconcile_start_failures == {}
+        assert api_factory.is_parked(config.name) is False
+        assert strategy_factory.is_parked(config.name) is False
+
+    @pytest.mark.asyncio
+    async def test_stale_classification_failure_cannot_park_repaired_successor(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A new launch generation supersedes queued accounting from an old snapshot."""
+        config = _non_publisher_config("repaired_core")
+        config.class_path = "persisted.DifferentCore"
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=type("TrustedCore", (), {}),
+                class_path="trusted.Core",
+                method=config.method,
+                description="",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        factory._launch_generation[config.name] = 1
+        factory._reconcile_start_failures[config.name] = (
+            launcher_module._RECONCILE_START_FAILURE_BUDGET - 1
+        )
+        name_lock = factory._restart_lock_for(config.name)
+        await name_lock.acquire()
+        reconcile_task = asyncio.create_task(factory.reconcile_desired_state())
+        await asyncio.sleep(0)
+        assert reconcile_task.done() is False
+
+        successor = MagicMock()
+        factory._launch_generation[config.name] = 2
+        factory.started_processes[config.name] = successor
+        name_lock.release()
+        await reconcile_task
+
+        assert factory.started_processes[config.name] is successor
+        assert config.name not in factory._reconcile_start_failures
+        assert factory.is_parked(config.name) is False
+
+    @pytest.mark.asyncio
+    async def test_fresh_nonce_rearms_preclassification_failure_budget(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A new restart request gets a full budget even before classification."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _non_publisher_config("local_conflict")
+        config.template = "core-template"
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: self._conflicting_strategy_registry(config),
+        )
+
+        for _ in range(launcher_module._RECONCILE_START_FAILURE_BUDGET - 1):
+            await factory.reconcile_desired_state()
+        assert factory._reconcile_start_failures[config.name] == (
+            launcher_module._RECONCILE_START_FAILURE_BUDGET - 1
+        )
+
+        config.restart_nonce = "019e1a2b-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        await factory.reconcile_desired_state()
+
+        assert factory._reconcile_start_failures[config.name] == 1
+        assert factory.is_parked(config.name) is False
 
     @pytest.mark.asyncio
     async def test_api_profile_reconcile_leaves_non_owned_untouched(
@@ -9658,6 +13752,7 @@ class TestReconcileProfileFilter:
             broken gate.
         """
         factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        _trust_supplied_reconcile_configs(factory)
         publisher = _publisher_config()
         strategy = _strategy_config()
         broker = _non_publisher_config()
@@ -9666,6 +13761,10 @@ class TestReconcileProfileFilter:
             "get_process_configs",
             mock.AsyncMock(return_value=[publisher, strategy, broker]),
         )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
         start_mock = mock.AsyncMock()
         stop_mock = mock.AsyncMock()
         repository_gate = mock.MagicMock()
@@ -9673,6 +13772,13 @@ class TestReconcileProfileFilter:
         monkeypatch.setattr(factory, "stop_process_by_name", stop_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
         monkeypatch.setattr(launcher_module, "get_repository", repository_gate)
+        ownership_loader = AsyncMock(return_value=False)
+        monkeypatch.setattr(
+            factory,
+            "_current_persisted_config_is_locally_owned",
+            ownership_loader,
+        )
+        factory._reconcile_start_failures[strategy.name] = 2
 
         await factory.reconcile_desired_state()
 
@@ -9682,7 +13788,367 @@ class TestReconcileProfileFilter:
         assert publisher.name not in started
         assert strategy.name not in started
         stop_mock.assert_not_awaited()
+        assert strategy.name not in factory._reconcile_start_failures
+        assert {call.args[0] for call in ownership_loader.await_args_list} == {
+            publisher.name,
+            strategy.name,
+        }
         repository_gate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_api_reconcile_stops_local_residue_after_strategy_handoff(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A registry role change releases a live process to its new coordinator."""
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        config = _non_publisher_config("handoff_strategy")
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=config.class_path,
+                method=config.method,
+                description="effective strategy",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        instance = MagicMock()
+        instance.stop = AsyncMock()
+        factory.started_processes[config.name] = instance
+        factory._desired_state[config.name] = _DesiredState.RUNNING
+        factory._reconcile_start_failures[config.name] = 2
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        monkeypatch.setattr(factory, "_emit_summary_snapshot", AsyncMock())
+
+        await factory.reconcile_desired_state()
+
+        instance.stop.assert_awaited_once()
+        assert config.name not in factory.started_processes
+        assert config.name not in factory._desired_state
+        assert config.name not in factory._reconcile_start_failures
+
+    @pytest.mark.asyncio
+    async def test_parked_process_releases_after_foreign_strategy_handoff(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An unchanged parked row still re-evaluates conservative ownership."""
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        config = _non_publisher_config("parked_handoff")
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=config.class_path,
+                method=config.method,
+                description="effective strategy",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        factory._parked_processes.add(config.name)
+        factory._desired_state[config.name] = _DesiredState.RUNNING
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+
+        await factory.reconcile_desired_state()
+
+        assert factory.is_parked(config.name) is False
+        assert config.name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_stale_foreign_release_cannot_stop_newer_local_successor(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A final local persisted reread supersedes a queued foreign release."""
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        config = _non_publisher_config("handoff_race")
+        foreign_registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=config.class_path,
+                method=config.method,
+                description="stale effective strategy",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        local_registry = {
+            config.name: replace(
+                foreign_registry[config.name],
+                description="repaired local core",
+                role=ProcessRoleEnum.CORE,
+                tags=config.tags,
+            )
+        }
+        registry_state = [foreign_registry]
+        predecessor = MagicMock()
+        predecessor.stop = AsyncMock()
+        factory.started_processes[config.name] = predecessor
+        factory._desired_state[config.name] = _DesiredState.RUNNING
+        factory._launch_generation[config.name] = 1
+        factory._reconcile_start_failures[config.name] = 2
+        factory._terminal_no_restart_generation[config.name] = "old-terminal"
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry_state[0],
+        )
+        snapshot_loader = AsyncMock(
+            return_value=_PersistedProcessSnapshot(
+                json.dumps({"class": config.class_path, "enabled": True}),
+                config,
+            )
+        )
+        monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+        release_requested = asyncio.Event()
+        original_release = factory._release_foreign_reconcile_ownership
+
+        async def _observe_release(release_config: ProcessConfigModel) -> None:
+            release_requested.set()
+            await original_release(release_config)
+
+        monkeypatch.setattr(factory, "_release_foreign_reconcile_ownership", _observe_release)
+        name_lock = factory._restart_lock_for(config.name)
+        await name_lock.acquire()
+        reconcile_task = asyncio.create_task(factory.reconcile_desired_state())
+        await release_requested.wait()
+        assert reconcile_task.done() is False
+
+        successor = MagicMock()
+        successor.stop = AsyncMock()
+        registry_state[0] = local_registry
+        factory._launch_generation[config.name] = 2
+        factory.started_processes[config.name] = successor
+        factory._desired_state[config.name] = _DesiredState.RUNNING
+        name_lock.release()
+        await reconcile_task
+
+        assert factory.started_processes[config.name] is successor
+        assert factory._desired_state[config.name] is _DesiredState.RUNNING
+        assert factory._reconcile_start_failures[config.name] == 2
+        assert factory._terminal_no_restart_generation[config.name] == "old-terminal"
+        snapshot_loader.assert_awaited_once_with(config.name)
+        predecessor.stop.assert_not_awaited()
+        successor.stop.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_newer_launch_generation_is_stopped_when_final_owner_is_foreign(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Launch generation alone cannot protect a stale foreign successor."""
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        name = "foreign_successor"
+        successor = MagicMock()
+        successor.stop = AsyncMock()
+        factory.started_processes[name] = successor
+        factory.process_roles[name] = ProcessRoleEnum.STRATEGY
+        factory._desired_state[name] = _DesiredState.RUNNING
+        factory._launch_generation[name] = 9
+        owner_loader = AsyncMock(return_value=False)
+        monkeypatch.setattr(
+            factory,
+            "_current_persisted_config_is_locally_owned",
+            owner_loader,
+        )
+        monkeypatch.setattr(factory, "_finalize_process_run", AsyncMock())
+        summary_emitter = AsyncMock()
+        strategy_emitter = AsyncMock()
+        monkeypatch.setattr(factory, "_emit_summary_snapshot", summary_emitter)
+        monkeypatch.setattr(factory, "_emit_strategy_list_snapshot", strategy_emitter)
+
+        await factory._release_foreign_reconcile_ownership_if_current(name)
+
+        owner_loader.assert_awaited_once_with(name)
+        successor.stop.assert_awaited_once()
+        assert name not in factory.started_processes
+        assert name not in factory._desired_state
+        assert factory._stop_request_generation[name] == 1
+        summary_emitter.assert_awaited_once()
+        strategy_emitter.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_foreign_release_without_residue_still_drops_after_local_reread(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stale foreign decision cannot invalidate a queued local start."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        name = "repaired_without_residue"
+        factory._reconcile_start_failures[name] = 2
+        factory._terminal_no_restart_generation[name] = "terminal"
+        owner_loader = AsyncMock(return_value=True)
+        monkeypatch.setattr(
+            factory,
+            "_current_persisted_config_is_locally_owned",
+            owner_loader,
+        )
+
+        await factory._release_foreign_reconcile_ownership_if_current(name)
+
+        owner_loader.assert_awaited_once_with(name)
+        assert factory._stop_request_generation.get(name, 0) == 0
+        assert factory._reconcile_start_failures[name] == 2
+        assert factory._terminal_no_restart_generation[name] == "terminal"
+
+    @pytest.mark.asyncio
+    async def test_foreign_release_stop_error_does_not_block_healthy_sibling(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A malformed foreign residue remains fail-soft when its stop fails."""
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        _trust_supplied_reconcile_configs(factory)
+        foreign = _non_publisher_config("foreign_stop_failure")
+        foreign.template = "core-template"
+        healthy = _non_publisher_config("healthy_sibling")
+        healthy.class_path = "healthy.Runtime"
+        instance = MagicMock()
+        instance.stop = AsyncMock(side_effect=RuntimeError("stop wedged"))
+        factory.started_processes[foreign.name] = instance
+        factory._desired_state[foreign.name] = _DesiredState.RUNNING
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[foreign, healthy]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: self._conflicting_strategy_registry(foreign),
+        )
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", MagicMock())
+
+        await factory.reconcile_desired_state()
+
+        instance.stop.assert_awaited_once()
+        start_mock.assert_awaited_once()
+        assert start_mock.await_args is not None
+        assert start_mock.await_args.args[0].name == healthy.name
+        assert foreign.name in factory.started_processes
+
+    @pytest.mark.asyncio
+    async def test_feed_reconcile_skips_effective_strategy_publisher(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Feed reconcile never adopts a trusted strategy with publisher tags."""
+        factory = ProcessLauncherService(_settings_with_profile("feed"))
+        config = _publisher_config("strategy_publisher")
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=config.class_path,
+                method=config.method,
+                description="strategy publisher collision",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=config.tags,
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        reconcile_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "_reconcile_one", reconcile_mock)
+
+        await factory.reconcile_desired_state()
+
+        reconcile_mock.assert_not_awaited()
+        assert config.name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_delegate_reconcile_skips_effective_strategy_runner(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Delegate reconcile never adopts a trusted strategy with delegate tags."""
+        factory = ProcessLauncherService(_settings_with_profile("delegate"))
+        config = _non_publisher_config("strategy_delegate")
+        config.tags = ("delegate", "runner")
+        registry = {
+            config.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=config.class_path,
+                method=config.method,
+                description="strategy delegate collision",
+                priority=0,
+                lifecycle=config.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=config.tags,
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=config.mode,
+            )
+        }
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[config]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        reconcile_mock = mock.AsyncMock()
+        monkeypatch.setattr(factory, "_reconcile_one", reconcile_mock)
+
+        await factory.reconcile_desired_state()
+
+        reconcile_mock.assert_not_awaited()
+        assert config.name not in factory._desired_state
 
     @pytest.mark.asyncio
     async def test_api_profile_reconcile_includes_embedded_strategies(
@@ -9700,6 +14166,7 @@ class TestReconcileProfileFilter:
             ``strategies_embedded=False``, not by the profile itself.
         """
         factory = ProcessLauncherService(_settings_with_profile("api"))
+        _trust_supplied_reconcile_configs(factory)
         publisher = _publisher_config()
         strategy = _strategy_autostart_config()
         broker = _non_publisher_config()
@@ -9721,12 +14188,22 @@ class TestReconcileProfileFilter:
             "get_process_configs",
             mock.AsyncMock(return_value=[publisher, strategy, broker]),
         )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
         start_mock = mock.AsyncMock()
         stop_mock = mock.AsyncMock()
         monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "stop_process_by_name", stop_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repository)
+        ownership_loader = AsyncMock(return_value=False)
+        monkeypatch.setattr(
+            factory,
+            "_current_persisted_config_is_locally_owned",
+            ownership_loader,
+        )
 
         await factory.reconcile_desired_state()
 
@@ -9735,6 +14212,7 @@ class TestReconcileProfileFilter:
         assert started == {strategy.name, broker.name}
         assert publisher.name not in started
         stop_mock.assert_not_awaited()
+        ownership_loader.assert_awaited_once_with(publisher.name)
 
 
 @pytest.mark.asyncio
@@ -9752,6 +14230,10 @@ async def test_get_core_health_profile_filtered_publisher_ignored(
     """
     factory = ProcessLauncherService(_settings_with_profile("api"))
     publisher = _publisher_config()
+    monkeypatch.setattr(
+        "snapper.application.process_manager.strategy_scope.get_registered_processes",
+        lambda: {},
+    )
     monkeypatch.setattr(factory, "get_process_configs", mock.AsyncMock(return_value=[publisher]))
     assert await factory.get_core_health() == "healthy"
 
@@ -9887,6 +14369,10 @@ class TestStartFeedPublishers:
             "get_process_configs",
             mock.AsyncMock(return_value=[publisher, broker, disabled]),
         )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
         monkeypatch.setattr(factory, "start_process", _capture)
         monitor = mock.MagicMock()
         monkeypatch.setattr(factory, "_start_native_process_monitoring", monitor)
@@ -9909,11 +14395,15 @@ class TestStartFeedPublishers:
             factory, "get_process_configs", mock.AsyncMock(return_value=[publisher])
         )
         monkeypatch.setattr(
-            factory, "start_process", mock.AsyncMock(side_effect=RuntimeError("boom"))
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
         )
+        start_mock = mock.AsyncMock(side_effect=RuntimeError("boom"))
+        monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
         with pytest.raises(CoreProcessStartupError):
             await factory.start_feed_publishers()
+        start_mock.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_non_core_publisher_failure_does_not_escalate(
@@ -9941,10 +14431,157 @@ class TestStartFeedPublishers:
             factory, "get_process_configs", mock.AsyncMock(return_value=[task_publisher])
         )
         monkeypatch.setattr(
-            factory, "start_process", mock.AsyncMock(side_effect=RuntimeError("boom"))
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
         )
+        start_mock = mock.AsyncMock(side_effect=RuntimeError("boom"))
+        monkeypatch.setattr(factory, "start_process", start_mock)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
         await factory.start_feed_publishers()
+        start_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_non_core_registry_identity_conflict_is_fail_soft(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A TASK publisher identity conflict is skipped without escalation.
+
+        Given: A TASK publisher whose persisted class conflicts with its registry entry,
+        When: Feed bootstrap classifies the configured publishers,
+        Then: It skips the invalid publisher and still starts native monitoring.
+        """
+        factory = ProcessLauncherService(MagicMock())
+        publisher = replace(
+            _publisher_config("invalid_task_publisher"),
+            role=ProcessRoleEnum.TASK,
+        )
+        registry = {
+            publisher.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path="test.OtherPublisher",
+                method=publisher.method,
+                description="conflicting task publisher",
+                priority=0,
+                lifecycle=publisher.lifecycle,
+                role=publisher.role,
+                tags=publisher.tags,
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=publisher.mode,
+            )
+        }
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            AsyncMock(return_value=[publisher]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        start_mock = AsyncMock()
+        monitor_mock = MagicMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", monitor_mock)
+
+        await factory.start_feed_publishers()
+
+        start_mock.assert_not_awaited()
+        monitor_mock.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_effective_strategy_publisher_is_not_started(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Feed bootstrap skips a registry-strengthened strategy publisher."""
+        factory = ProcessLauncherService(MagicMock())
+        publisher = _publisher_config("strategy_publisher")
+        registry = {
+            publisher.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=publisher.class_path,
+                method=publisher.method,
+                description="strategy publisher",
+                priority=0,
+                lifecycle=publisher.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=publisher.tags,
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=publisher.mode,
+            )
+        }
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[publisher]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        start_mock = mock.AsyncMock()
+        arm_mock = mock.MagicMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_arm_desired_running", arm_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
+
+        await factory.start_feed_publishers()
+
+        start_mock.assert_not_awaited()
+        arm_mock.assert_not_called()
+        assert publisher.name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_registry_identity_conflict_is_fatal_before_feed_arm(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A conflicting long-running CORE publisher fails feed bootstrap cleanly."""
+        factory = ProcessLauncherService(MagicMock())
+        publisher = _publisher_config("conflicting_publisher")
+        registry = {
+            publisher.name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path="test.OtherPublisher",
+                method=publisher.method,
+                description="conflicting publisher",
+                priority=0,
+                lifecycle=publisher.lifecycle,
+                role=ProcessRoleEnum.CORE,
+                tags=publisher.tags,
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=publisher.mode,
+            )
+        }
+        monkeypatch.setattr(
+            factory,
+            "get_process_configs",
+            mock.AsyncMock(return_value=[publisher]),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        start_mock = mock.AsyncMock()
+        arm_mock = mock.MagicMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_arm_desired_running", arm_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
+
+        with pytest.raises(CoreProcessStartupError) as exc_info:
+            await factory.start_feed_publishers()
+
+        assert exc_info.value.failed_processes == [publisher.name]
+        start_mock.assert_not_awaited()
+        arm_mock.assert_not_called()
+        assert publisher.name not in factory._desired_state
 
     @pytest.mark.asyncio
     async def test_wait_for_feed_publisher_failure_returns_recorded_name(self) -> None:
@@ -10444,6 +15081,447 @@ class TestDelayedRestart:
         start_mock.assert_awaited_once_with(config)
 
     @pytest.mark.asyncio
+    async def test_persisted_respawn_drops_newly_foreign_owner(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A local cached process cannot respawn after ownership handoff."""
+        name = "watchdog_foreign_handoff"
+        factory = ProcessLauncherService(_settings_with_profile("api", strategies_embedded=False))
+        cached = _watchdog_config(name=name, tags=())
+        _arm_watchdog(factory, cached)
+        serialized = json.dumps(
+            {
+                "class": cached.class_path,
+                "method": cached.method,
+                "parameters": {},
+                "enabled": True,
+                "role": "core",
+            }
+        )
+        factory._persisted_restart_sources[name] = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(serialized),
+            effective_generation=factory._config_generation(cached),
+        )
+        snapshot_loader = AsyncMock(return_value=_PersistedProcessSnapshot(serialized, cached))
+        monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+        registry = {
+            name: ProcessRegistryEntry(
+                class_ref=SyncProcess,
+                class_path=cached.class_path,
+                method=cached.method,
+                description="foreign strategy",
+                priority=0,
+                lifecycle=cached.lifecycle,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode=cached.mode,
+            )
+        }
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: registry,
+        )
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(name, 0.0)
+
+        snapshot_loader.assert_awaited_once_with(name)
+        start_mock.assert_not_awaited()
+        assert name not in factory._desired_state
+        assert name not in factory._restart_configs
+        assert name not in factory._persisted_restart_sources
+
+    @pytest.mark.asyncio
+    async def test_persisted_respawn_rebuilds_changed_local_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A changed local Setting replaces the cached watchdog config."""
+        name = "watchdog_config_refresh"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(name=name, tags=())
+        cached.parameters = {"revision": 1}
+        current = _watchdog_config(name=name, tags=())
+        current.parameters = {"revision": 2}
+        current.restart_nonce = "nonce-2"
+        _arm_watchdog(factory, cached)
+        previous_serialized = json.dumps({"revision": 1})
+        current_serialized = json.dumps({"revision": 2})
+        factory._persisted_restart_sources[name] = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(previous_serialized),
+            effective_generation=factory._config_generation(cached),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(current_serialized, current)),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        started: list[ProcessConfigModel] = []
+
+        async def _start(config: ProcessConfigModel) -> None:
+            started.append(config)
+            factory._restart_configs[name] = config
+
+        monkeypatch.setattr(factory, "start_process", _start)
+
+        await factory._delayed_restart(name, 0.0)
+
+        assert started == [current]
+        assert factory._restart_configs[name] is current
+        assert factory._persisted_restart_sources[name].configuration_digest == (
+            process_configuration_digest(current_serialized)
+        )
+        assert factory._last_applied_restart_nonce[name] == "nonce-2"
+
+    @pytest.mark.asyncio
+    async def test_persisted_respawn_completed_one_shot_stays_terminal(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A lifecycle edit to ONE_SHOT runs once and remains terminal."""
+        name = "watchdog_lifecycle_refresh"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(name=name, tags=())
+        current = _watchdog_config(
+            name=name,
+            lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+            tags=(),
+        )
+        current.mode = ProcessModeEnum.THREAD
+        current.restart_nonce = "nonce-once"
+        _arm_watchdog(factory, cached)
+        previous_serialized = json.dumps({"lifecycle": "long_running"})
+        current_serialized = json.dumps({"lifecycle": "one_shot"})
+        factory._persisted_restart_sources[name] = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(previous_serialized),
+            effective_generation=factory._config_generation(cached),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(current_serialized, current)),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        started: list[ProcessConfigModel] = []
+
+        async def _complete_one_shot(config: ProcessConfigModel) -> None:
+            started.append(config)
+            factory._restart_configs[name] = config
+            factory._record_terminal_no_restart(config)
+            factory._clear_watchdog_state(name)
+
+        monkeypatch.setattr(factory, "start_process", _complete_one_shot)
+
+        await factory._delayed_restart(name, 0.0)
+
+        assert started == [current]
+        assert name not in factory._desired_state
+        assert name not in factory._persisted_restart_sources
+        assert factory._terminal_no_restart_generation[name] == factory._config_generation(current)
+        assert factory._last_applied_restart_nonce[name] == "nonce-once"
+        started.clear()
+
+        await factory._reconcile_one(current)
+
+        assert started == []
+
+    @pytest.mark.asyncio
+    async def test_failed_refreshed_respawn_retries_current_config_not_cached_old(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A failed refreshed spawn rolls source back so retry rebuilds current."""
+        name = "watchdog_refresh_failure"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(name=name, tags=())
+        cached.parameters = {"revision": 1}
+        current = _watchdog_config(name=name, tags=())
+        current.parameters = {"revision": 2}
+        _arm_watchdog(factory, cached)
+        previous_serialized = json.dumps({"revision": 1})
+        current_serialized = json.dumps({"revision": 2})
+        previous_source = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(previous_serialized),
+            effective_generation=factory._config_generation(cached),
+        )
+        factory._persisted_restart_sources[name] = previous_source
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(current_serialized, current)),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        start_mock = AsyncMock(side_effect=ValueError("current config rejected"))
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(name, 0.0)
+        first_pending = factory._restart_tasks[name]
+        first_pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first_pending
+
+        assert factory._persisted_restart_sources[name] == previous_source
+        start_mock.assert_awaited_once_with(current)
+        start_mock.reset_mock()
+
+        await factory._delayed_restart(name, 0.0)
+        second_pending = factory._restart_tasks[name]
+        second_pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await second_pending
+
+        start_mock.assert_awaited_once_with(current)
+
+    @pytest.mark.asyncio
+    async def test_failed_refreshed_respawn_keeps_cache_source_pair_aba_safe(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A post-cache B failure followed by Setting A retries A, never stale B."""
+        name = "watchdog_refresh_aba"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config_a = _watchdog_config(name=name, tags=())
+        config_a.parameters = {"revision": "A"}
+        config_b = _watchdog_config(name=name, tags=())
+        config_b.parameters = {"revision": "B"}
+        _arm_watchdog(factory, config_a)
+        serialized_a = json.dumps({"revision": "A"})
+        serialized_b = json.dumps({"revision": "B"})
+        factory._persisted_restart_sources[name] = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(serialized_a),
+            effective_generation=factory._config_generation(config_a),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(
+                side_effect=[
+                    _PersistedProcessSnapshot(serialized_b, config_b),
+                    _PersistedProcessSnapshot(serialized_a, config_a),
+                ]
+            ),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        seen_revisions: list[object] = []
+
+        async def _fail_after_cache(config: ProcessConfigModel) -> None:
+            seen_revisions.append(config.parameters["revision"])
+            factory._launch_generation[name] = factory._launch_generation.get(name, 0) + 1
+            factory._restart_configs[name] = config
+            raise ValueError("spawn failed after cache publication")
+
+        monkeypatch.setattr(factory, "start_process", _fail_after_cache)
+
+        await factory._delayed_restart(name, 0.0)
+        first_pending = factory._restart_tasks[name]
+        first_pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first_pending
+
+        assert factory._restart_configs[name] is config_b
+        assert factory._persisted_restart_sources[name].configuration_digest == (
+            process_configuration_digest(serialized_b)
+        )
+
+        await factory._delayed_restart(name, 0.0)
+        second_pending = factory._restart_tasks[name]
+        second_pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await second_pending
+
+        assert seen_revisions == ["B", "A"]
+
+    @pytest.mark.asyncio
+    async def test_persisted_strategy_respawn_rechecks_revoked_grant(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """An unchanged strategy row still revalidates grants before respawn."""
+        name = "watchdog_strategy_grant"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(
+            name=name,
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("strategy",),
+        )
+        cached.parameters = {
+            "operator_public_id": "operator-a",
+            "wallet_public_id": "wallet-a",
+        }
+        _arm_watchdog(factory, cached)
+        serialized = json.dumps({"unchanged": True})
+        factory._persisted_restart_sources[name] = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(serialized),
+            effective_generation=factory._config_generation(cached),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(serialized, cached)),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=serialized),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        prepare_mock = AsyncMock(side_effect=StrategyGrantScopeError("wallet grant was revoked"))
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(name, 0.0)
+
+        prepare_mock.assert_awaited_once()
+        start_mock.assert_not_awaited()
+        assert factory._restart_attempts[name] == 1
+        pending = factory._restart_tasks[name]
+        pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pending
+
+    @pytest.mark.asyncio
+    async def test_persisted_strategy_respawn_rechecks_setting_after_scope_await(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A strategy Setting edit during grant validation blocks respawn."""
+        name = "watchdog_strategy_setting_race"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(
+            name=name,
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("strategy",),
+        )
+        cached.parameters = {
+            "operator_public_id": "operator-a",
+            "wallet_public_id": "wallet-a",
+        }
+        _arm_watchdog(factory, cached)
+        serialized = json.dumps({"operator": "operator-a"})
+        changed = json.dumps({"operator": "operator-b"})
+        factory._persisted_restart_sources[name] = _PersistedRestartSource(
+            configuration_digest=process_configuration_digest(serialized),
+            effective_generation=factory._config_generation(cached),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(serialized, cached)),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=changed),
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_scope.get_registered_processes",
+            lambda: {},
+        )
+        prepare_mock = AsyncMock(return_value=cached)
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(name, 0.0)
+
+        prepare_mock.assert_awaited_once()
+        start_mock.assert_not_awaited()
+        assert factory._restart_attempts[name] == 1
+        pending = factory._restart_tasks[name]
+        pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pending
+
+    @pytest.mark.asyncio
+    async def test_executor_collision_blocks_respawn_and_retries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A raced persisted synthetic identity fails closed under watchdog."""
+        factory = ProcessLauncherService(MagicMock())
+        config = _watchdog_config(
+            name="executor_kraken_w0000000000a1",
+            restart_policy=ProcessRestartPolicyEnum.ALWAYS,
+        )
+        _arm_watchdog(factory, config)
+        collision_check = AsyncMock(return_value='{"enabled": false}')
+        start_mock = AsyncMock()
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            collision_check,
+        )
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(config.name, 1.0)
+
+        collision_check.assert_awaited_once_with(config.name)
+        start_mock.assert_not_awaited()
+        assert factory._restart_attempts[config.name] == 1
+        pending = factory._restart_tasks[config.name]
+        assert pending.done() is False
+        pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pending
+
+    @pytest.mark.asyncio
+    async def test_executor_respawn_proceeds_after_collision_is_absent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _no_real_sleep: None,
+    ) -> None:
+        """A clean reserved-identity reload still permits watchdog recovery."""
+        factory = ProcessLauncherService(MagicMock())
+        config = _watchdog_config(
+            name="executor_kraken_w0000000000a1",
+            restart_policy=ProcessRestartPolicyEnum.ALWAYS,
+        )
+        _arm_watchdog(factory, config)
+        collision_check = AsyncMock(return_value=None)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            collision_check,
+        )
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        await factory._delayed_restart(config.name, 1.0)
+
+        collision_check.assert_awaited_once_with(config.name)
+        start_mock.assert_awaited_once_with(config)
+
+    @pytest.mark.asyncio
     async def test_cancelled_during_backoff_cancels_task(self) -> None:
         """A cancel during the backoff sleep propagates task cancellation.
 
@@ -10886,7 +15964,16 @@ class TestStartByNameLock:
         monkeypatch.setattr(factory, "start_process", _capture)
         monkeypatch.setattr(factory, "_start_native_process_monitoring", mock.MagicMock())
 
-        setting = SimpleNamespace(value=json.dumps({"class_path": "x", "method": "start"}))
+        setting = SimpleNamespace(
+            value=json.dumps(
+                {
+                    "class": "test.Publisher",
+                    "method": "start",
+                    "parameters": {},
+                    "enabled": True,
+                }
+            )
+        )
 
         @asynccontextmanager
         async def _session() -> AsyncIterator[Any]:
@@ -10899,9 +15986,296 @@ class TestStartByNameLock:
         repo = MagicMock()
         repo.session = _session
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
         result = await factory.start_process_by_name("pub")
         assert result.status == "success"
         assert captured == [config]
+
+    @pytest.mark.asyncio
+    async def test_stop_completed_during_prelock_read_prevents_stale_manual_start(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stop completed during the final Setting read still wins."""
+        name = "manual_prelock_race"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        serialized = json.dumps(
+            {
+                "class": "test.ManualProcess",
+                "method": "start",
+                "parameters": {},
+                "enabled": True,
+            }
+        )
+        final_read_entered = asyncio.Event()
+        release_final_read = asyncio.Event()
+        read_count = 0
+
+        async def _load(_name: str) -> str:
+            nonlocal read_count
+            read_count += 1
+            if read_count == 2:
+                final_read_entered.set()
+                await release_final_read.wait()
+            return serialized
+
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", _load)
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", MagicMock())
+
+        start_task = asyncio.create_task(factory.start_process_by_name(name))
+        await final_read_entered.wait()
+        stop_task = asyncio.create_task(factory.stop_process_by_name(name))
+        await asyncio.sleep(0)
+        release_final_read.set()
+
+        start_result = await asyncio.wait_for(start_task, timeout=2.0)
+        stop_result = await asyncio.wait_for(stop_task, timeout=2.0)
+
+        assert start_result.status == "error"
+        assert "stopped during start" in start_result.message
+        assert stop_result.status == "not_running"
+        start_mock.assert_not_awaited()
+        assert name not in factory._desired_state
+        assert name not in factory._restart_configs
+        assert name not in factory._persisted_restart_sources
+
+    @pytest.mark.asyncio
+    async def test_manual_strategy_start_rechecks_grant_under_name_lock(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A revoked grant after preflight blocks the final manual spawn."""
+        name = "manual_strategy_grant"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        serialized = json.dumps(
+            {
+                "class": "test.Strategy",
+                "method": "start",
+                "parameters": {
+                    "operator_public_id": "operator-a",
+                    "wallet_public_id": "wallet-a",
+                },
+                "enabled": True,
+                "role": "strategy",
+            }
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=serialized),
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        prepare_mock = AsyncMock(side_effect=StrategyGrantScopeError("wallet grant was revoked"))
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare_mock)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        result = await factory.start_process_by_name(name)
+
+        assert result.status == "error"
+        assert "wallet grant was revoked" in result.message
+        prepare_mock.assert_awaited_once()
+        start_mock.assert_not_awaited()
+        assert name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_manual_strategy_start_rechecks_setting_after_scope_await(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A Setting edit during grant validation invalidates the launch."""
+        name = "manual_strategy_setting_race"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        serialized = json.dumps(
+            {
+                "class": "test.Strategy",
+                "method": "start",
+                "parameters": {
+                    "operator_public_id": "operator-a",
+                    "wallet_public_id": "wallet-a",
+                },
+                "enabled": True,
+                "role": "strategy",
+            }
+        )
+        changed = json.dumps(
+            {
+                "class": "test.Strategy",
+                "method": "start",
+                "parameters": {
+                    "operator_public_id": "operator-b",
+                    "wallet_public_id": "wallet-b",
+                },
+                "enabled": True,
+                "role": "strategy",
+            }
+        )
+        setting_loader = AsyncMock(side_effect=[serialized, serialized, changed])
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            setting_loader,
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+
+        async def _validated(config: ProcessConfigModel, *_args: Any) -> ProcessConfigModel:
+            await asyncio.sleep(0)
+            return config
+
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", _validated)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        result = await factory.start_process_by_name(name)
+
+        assert result.status == "error"
+        assert "configuration changed" in result.message
+        assert setting_loader.await_count == 3
+        start_mock.assert_not_awaited()
+        assert name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_stop_completed_during_executor_resolution_prevents_stale_start(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The public per-wallet path carries its pre-await stop generation."""
+        name = "executor_kraken_w0123456789ab"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        final_read_entered = asyncio.Event()
+        release_final_read = asyncio.Event()
+        read_count = 0
+
+        async def _load(_name: str) -> str | None:
+            nonlocal read_count
+            read_count += 1
+            if read_count == 2:
+                final_read_entered.set()
+                await release_final_read.wait()
+            return None
+
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", _load)
+        entry = ProcessRegistryEntry(
+            class_ref=SyncProcess,
+            class_path="test.Executor",
+            method="start",
+            description="executor template",
+            priority=0,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=("orders",),
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=True,
+            mode=ProcessModeEnum.THREAD,
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "get_registered_processes",
+            lambda: {"executor_kraken": entry},
+        )
+        repository = MagicMock()
+        repository.list_active_wallet_credentials = AsyncMock(
+            return_value=[
+                {
+                    "exchange": "kraken",
+                    "wallet_public_id": "wallet-0123456789ab",
+                }
+            ]
+        )
+        monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repository)
+        monkeypatch.setattr(factory, "_load_template_setting", AsyncMock(return_value={}))
+        monkeypatch.setattr(
+            factory,
+            "_build_per_wallet_instance_config",
+            lambda **_kwargs: _watchdog_config(name=name, tags=()),
+        )
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+
+        start_task = asyncio.create_task(factory.start_per_wallet_instance_by_name(name))
+        await final_read_entered.wait()
+        stop_task = asyncio.create_task(factory.stop_process_by_name(name))
+        await asyncio.sleep(0)
+        release_final_read.set()
+
+        start_result = await asyncio.wait_for(start_task, timeout=2.0)
+        stop_result = await asyncio.wait_for(stop_task, timeout=2.0)
+
+        assert start_result.status == "error"
+        assert "stopped during start" in start_result.message
+        assert stop_result.status == "not_running"
+        start_mock.assert_not_awaited()
+        assert name not in factory.instance_configs
+        assert name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_foreign_release_completed_before_lock_prevents_stale_manual_start(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A queued manual start cannot resurrect a just-released foreign row."""
+        name = "manual_foreign_release_race"
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        serialized = json.dumps(
+            {
+                "class": "test.ManualProcess",
+                "method": "start",
+                "parameters": {},
+                "enabled": True,
+            }
+        )
+        initial_read_entered = asyncio.Event()
+        allow_initial_read = asyncio.Event()
+        release_has_lock = asyncio.Event()
+        allow_release = asyncio.Event()
+        read_count = 0
+
+        async def _load(_name: str) -> str:
+            nonlocal read_count
+            read_count += 1
+            if read_count == 1:
+                initial_read_entered.set()
+                await allow_initial_read.wait()
+            return serialized
+
+        async def _foreign_owner(_name: str) -> bool:
+            release_has_lock.set()
+            await allow_release.wait()
+            return False
+
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", _load)
+        monkeypatch.setattr(
+            factory,
+            "_current_persisted_config_is_locally_owned",
+            _foreign_owner,
+        )
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "start_process", start_mock)
+        factory._desired_state[name] = _DesiredState.RUNNING
+
+        start_task = asyncio.create_task(factory.start_process_by_name(name))
+        await initial_read_entered.wait()
+        release_task = asyncio.create_task(
+            factory._release_foreign_reconcile_ownership_if_current(name)
+        )
+        await release_has_lock.wait()
+        allow_initial_read.set()
+        await asyncio.sleep(0)
+        allow_release.set()
+
+        await asyncio.wait_for(release_task, timeout=2.0)
+        start_result = await asyncio.wait_for(start_task, timeout=2.0)
+
+        assert start_result.status == "error"
+        assert "stopped during start" in start_result.message
+        start_mock.assert_not_awaited()
+        assert factory._stop_request_generation[name] == 1
+        assert name not in factory._desired_state
 
 
 class TestStopAllSweepsWatchdog:
@@ -11609,11 +16983,11 @@ class TestWatchdogConcurrencyRegressions:
         When: the manual start finally acquires the lock,
         Then: the in-lock re-check sees the name now running and returns
             ALREADY_RUNNING without a second start_process call — no
-            double-spawn — and the pending restart task was cancelled first
-            (before the lock was awaited).
+            double-spawn — while preserving the watchdog task that won.
         """
         factory = ProcessLauncherService(MagicMock())
-        config = _watchdog_config(name="zmq_broker", role=ProcessRoleEnum.CORE)
+        name = "manual_watchdog_process"
+        config = _watchdog_config(name=name, role=ProcessRoleEnum.CORE)
         started: list[str] = []
 
         async def _fake_start(cfg: ProcessConfigModel) -> None:
@@ -11630,8 +17004,8 @@ class TestWatchdogConcurrencyRegressions:
 
         pending = asyncio.create_task(_pending())
         await asyncio.sleep(0)
-        factory._restart_tasks["zmq_broker"] = pending
-        race_lock = _RaceLock(factory.started_processes, "zmq_broker")
+        factory._restart_tasks[name] = pending
+        race_lock = _RaceLock(factory.started_processes, name)
         monkeypatch.setattr(factory, "start_process", _fake_start)
         monkeypatch.setattr(factory, "_build_config_for_start_by_name", lambda *a, **k: config)
         monkeypatch.setattr(factory, "_apply_overrides_to_config_dict", lambda *a, **k: True)
@@ -11646,11 +17020,14 @@ class TestWatchdogConcurrencyRegressions:
         repo.session.return_value.__aenter__.return_value = session
         repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
-        result = await factory.start_process_by_name("zmq_broker")
+        result = await factory.start_process_by_name(name)
         assert result.status == "already_running"
         assert started == []
-        assert cancelled.is_set()
-        assert "zmq_broker" not in factory._restart_tasks
+        assert cancelled.is_set() is False
+        assert factory._restart_tasks[name] is pending
+        pending.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pending
 
     @pytest.mark.asyncio
     async def test_fix4_per_wallet_start_rechecks_running_inside_lock(
@@ -11671,6 +17048,11 @@ class TestWatchdogConcurrencyRegressions:
         settings = MagicMock()
         settings.db_url = "sqlite+aiosqlite:///:memory:"
         factory = ProcessLauncherService(settings)
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=None),
+        )
         prior = _watchdog_config(name=name)
         factory.instance_configs[name] = prior
         entry = ProcessRegistryEntry(
@@ -11733,6 +17115,11 @@ class TestWatchdogConcurrencyRegressions:
         settings = MagicMock()
         settings.db_url = "sqlite+aiosqlite:///:memory:"
         factory = ProcessLauncherService(settings)
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=None),
+        )
         entry = ProcessRegistryEntry(
             class_ref=cast(Any, MagicMock()),
             class_path="test.KrakenExecutor",
@@ -12134,18 +17521,18 @@ class TestWatchdogConcurrencyRegressions:
 
         Given: a watchdog-managed publisher (desired=RUNNING + config armed)
             with a pending restart during backoff; an operator triggers a
-            manual start_process_by_name which cancels the pending restart,
-            then start_process RAISES,
+            manual start_process_by_name and start_process RAISES,
         When: start_process_by_name returns ERROR,
         Then: because the name was already watchdog-managed before the manual
             start, the watchdog markers are NOT cleared — desired stays
-            RUNNING and the config is retained — and recovery is re-armed
-            with a fresh pending restart task so the publisher is not
+            RUNNING and the config is retained — and the original pending
+            restart remains armed so the publisher is not
             left permanently disarmed (it can still be recovered) rather than
             left dead with no desired/config.
         """
         factory = ProcessLauncherService(MagicMock())
-        config = _watchdog_config(name="zmq_broker", role=ProcessRoleEnum.CORE)
+        name = "manual_watchdog_process"
+        config = _watchdog_config(name=name, role=ProcessRoleEnum.CORE)
         _arm_watchdog(factory, config)
 
         async def _failing_start(_cfg: ProcessConfigModel) -> None:
@@ -12156,7 +17543,7 @@ class TestWatchdogConcurrencyRegressions:
 
         pending = asyncio.create_task(_never())
         await asyncio.sleep(0)
-        factory._restart_tasks["zmq_broker"] = pending
+        factory._restart_tasks[name] = pending
         monkeypatch.setattr(factory, "start_process", _failing_start)
         monkeypatch.setattr(factory, "_build_config_for_start_by_name", lambda *a, **k: config)
         monkeypatch.setattr(factory, "_apply_overrides_to_config_dict", lambda *a, **k: True)
@@ -12170,12 +17557,12 @@ class TestWatchdogConcurrencyRegressions:
         repo.session.return_value.__aenter__.return_value = session
         repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
-        result = await factory.start_process_by_name("zmq_broker")
+        result = await factory.start_process_by_name(name)
         assert result.status == "error"
-        assert factory._desired_state["zmq_broker"] is _DesiredState.RUNNING
-        assert factory._restart_configs["zmq_broker"] is config
-        rearmed = factory._restart_tasks["zmq_broker"]
-        assert rearmed is not pending
+        assert factory._desired_state[name] is _DesiredState.RUNNING
+        assert factory._restart_configs[name] is config
+        rearmed = factory._restart_tasks[name]
+        assert rearmed is pending
         assert not rearmed.done()
         rearmed.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -12196,7 +17583,8 @@ class TestWatchdogConcurrencyRegressions:
             desired/config leak for a never-managed name.
         """
         factory = ProcessLauncherService(MagicMock())
-        config = _watchdog_config(name="zmq_broker", role=ProcessRoleEnum.CORE)
+        name = "manual_watchdog_process"
+        config = _watchdog_config(name=name, role=ProcessRoleEnum.CORE)
 
         async def _arm_then_fail(cfg: ProcessConfigModel) -> None:
             factory._desired_state[cfg.name] = _DesiredState.RUNNING
@@ -12217,11 +17605,11 @@ class TestWatchdogConcurrencyRegressions:
         repo.session.return_value.__aenter__.return_value = session
         repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
-        result = await factory.start_process_by_name("zmq_broker")
+        result = await factory.start_process_by_name(name)
         assert result.status == "error"
-        assert "zmq_broker" not in factory._desired_state
-        assert "zmq_broker" not in factory._restart_configs
-        assert "zmq_broker" not in factory._restart_uptime_start
+        assert name not in factory._desired_state
+        assert name not in factory._restart_configs
+        assert name not in factory._restart_uptime_start
 
     @pytest.mark.asyncio
     async def test_r2_4_failed_per_wallet_start_keeps_managed_instance_recoverable(
@@ -12235,8 +17623,8 @@ class TestWatchdogConcurrencyRegressions:
         When: the per-wallet start returns ERROR,
         Then: because the instance was already watchdog-managed before the
             manual start, the markers are NOT cleared — desired stays RUNNING
-            and the config is retained — and recovery is re-armed with a
-            fresh pending restart task, so the instance is not
+            and the config is retained — and the original pending restart
+            remains armed, so the instance is not
             permanently disarmed (it can still be recovered), exercising the
             managed (re-arm) branch of the per-wallet failure path.
         """
@@ -12244,6 +17632,11 @@ class TestWatchdogConcurrencyRegressions:
         settings = MagicMock()
         settings.db_url = "sqlite+aiosqlite:///:memory:"
         factory = ProcessLauncherService(settings)
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=None),
+        )
         managed_config = _watchdog_config(name=name)
         _arm_watchdog(factory, managed_config)
         entry = ProcessRegistryEntry(
@@ -12291,7 +17684,7 @@ class TestWatchdogConcurrencyRegressions:
         assert factory._restart_configs[name] is managed_config
         assert "job" not in factory._restart_uptime_start
         rearmed = factory._restart_tasks[name]
-        assert rearmed is not pending
+        assert rearmed is pending
         assert not rearmed.done()
         rearmed.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -12304,20 +17697,19 @@ class TestWatchdogConcurrencyRegressions:
         """A failed manual start of a managed name re-arms recovery.
 
         Given: a watchdog-managed publisher with a pending restart task armed
-            during backoff; an operator's manual start_process_by_name cancels
-            that pending task (via _cancel_pending_restart) and then
-            start_process RAISES,
+            during backoff; an operator's manual start_process_by_name then
+            raises from start_process,
         When: start_process_by_name returns ERROR,
-        Then: recovery is re-armed — a NEW _restart_tasks entry (distinct from
-            the cancelled one, not done) is scheduled under the existing
-            per-name lock — and the watchdog markers are retained
+        Then: recovery remains armed through the SAME live _restart_tasks
+            entry, and the watchdog markers are retained
             (desired=RUNNING, config kept), closing the INERT-state hole where
             the watchdog would otherwise never re-fire.
         """
         factory = ProcessLauncherService(MagicMock())
-        config = _watchdog_config(name="zmq_broker", role=ProcessRoleEnum.CORE)
+        name = "manual_watchdog_process"
+        config = _watchdog_config(name=name, role=ProcessRoleEnum.CORE)
         _arm_watchdog(factory, config)
-        factory._restart_attempts["zmq_broker"] = 2
+        factory._restart_attempts[name] = 2
 
         async def _failing_start(_cfg: ProcessConfigModel) -> None:
             raise RuntimeError("manual start boom")
@@ -12327,7 +17719,7 @@ class TestWatchdogConcurrencyRegressions:
 
         pending = asyncio.create_task(_never())
         await asyncio.sleep(0)
-        factory._restart_tasks["zmq_broker"] = pending
+        factory._restart_tasks[name] = pending
         monkeypatch.setattr(factory, "start_process", _failing_start)
         monkeypatch.setattr(factory, "_build_config_for_start_by_name", lambda *a, **k: config)
         monkeypatch.setattr(factory, "_apply_overrides_to_config_dict", lambda *a, **k: True)
@@ -12341,13 +17733,13 @@ class TestWatchdogConcurrencyRegressions:
         repo.session.return_value.__aenter__.return_value = session
         repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
-        result = await factory.start_process_by_name("zmq_broker")
+        result = await factory.start_process_by_name(name)
         assert result.status == "error"
-        assert factory._desired_state["zmq_broker"] is _DesiredState.RUNNING
-        assert factory._restart_configs["zmq_broker"] is config
-        assert pending.cancelled()
-        rearmed = factory._restart_tasks["zmq_broker"]
-        assert rearmed is not pending
+        assert factory._desired_state[name] is _DesiredState.RUNNING
+        assert factory._restart_configs[name] is config
+        assert pending.cancelled() is False
+        rearmed = factory._restart_tasks[name]
+        assert rearmed is pending
         assert not rearmed.done()
         rearmed.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -12367,7 +17759,8 @@ class TestWatchdogConcurrencyRegressions:
             the re-arm is reserved for already-managed names only.
         """
         factory = ProcessLauncherService(MagicMock())
-        config = _watchdog_config(name="zmq_broker", role=ProcessRoleEnum.CORE)
+        name = "manual_watchdog_process"
+        config = _watchdog_config(name=name, role=ProcessRoleEnum.CORE)
 
         async def _arm_then_fail(cfg: ProcessConfigModel) -> None:
             factory._desired_state[cfg.name] = _DesiredState.RUNNING
@@ -12388,11 +17781,11 @@ class TestWatchdogConcurrencyRegressions:
         repo.session.return_value.__aenter__.return_value = session
         repo.session.return_value.__aexit__ = AsyncMock(return_value=False)
         monkeypatch.setattr(launcher_module, "get_repository", lambda _url: repo)
-        result = await factory.start_process_by_name("zmq_broker")
+        result = await factory.start_process_by_name(name)
         assert result.status == "error"
-        assert "zmq_broker" not in factory._desired_state
-        assert "zmq_broker" not in factory._restart_configs
-        assert "zmq_broker" not in factory._restart_tasks
+        assert name not in factory._desired_state
+        assert name not in factory._restart_configs
+        assert name not in factory._restart_tasks
 
     @pytest.mark.asyncio
     async def test_r3_1_rearm_does_not_stack_when_task_already_live(self) -> None:
@@ -12623,6 +18016,11 @@ class TestWatchdogConcurrencyRegressions:
         settings = MagicMock()
         settings.db_url = "sqlite+aiosqlite:///:memory:"
         factory = ProcessLauncherService(settings)
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=None),
+        )
         entry = ProcessRegistryEntry(
             class_ref=cast(Any, MagicMock()),
             class_path="test.KrakenExecutor",
@@ -12722,6 +18120,7 @@ class TestWatchdogConcurrencyRegressions:
                 await _suspending_start(config_for_start)
                 stopped = await factory._handle_manual_start_stop_race("pub")
                 if stopped is not None:
+                    assert isinstance(stopped.status, str)
                     return stopped.status
             return "success"
 
@@ -13096,8 +18495,8 @@ class TestParkedExecutorDetection:
         """
         factory = self._factory()
         _stub_run_tracking(factory)
-        factory._parked_processes.add("executor_kraken_wabc")
-        config = _watchdog_config(name="executor_kraken_wabc", role=ProcessRoleEnum.CORE)
+        factory._parked_processes.add("parked_process")
+        config = _watchdog_config(name="parked_process", role=ProcessRoleEnum.CORE)
         with (
             mock.patch.object(
                 factory, "_start_as_subprocess", side_effect=RuntimeError("boot poison")
@@ -13106,7 +18505,7 @@ class TestParkedExecutorDetection:
             pytest.raises(RuntimeError, match="boot poison"),
         ):
             await factory.start_process(config)
-        assert "executor_kraken_wabc" in factory._parked_processes
+        assert "parked_process" in factory._parked_processes
 
     @pytest.mark.asyncio
     async def test_failed_real_restart_keeps_reburst_task_alive(
@@ -13137,6 +18536,26 @@ class TestParkedExecutorDetection:
         )
         name = "executor_kraken_wabc123def456"
         config = _watchdog_config(name=name, role=ProcessRoleEnum.CORE, tags=("orders",))
+        executor_entry = ProcessRegistryEntry(
+            class_ref=SyncProcess,
+            class_path=config.class_path,
+            method=config.method,
+            description="watchdog executor",
+            priority=0,
+            lifecycle=config.lifecycle,
+            role=config.role,
+            restart_policy=config.restart_policy,
+            tags=config.tags,
+            parameters_model=None,
+            parameters_schema=None,
+            enabled=False,
+            mode=config.mode,
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "get_registered_processes",
+            lambda: {"executor_kraken": executor_entry},
+        )
         factory._escalate_restart(name, config)
         assert name in factory._parked_processes
         burst = factory._park_heartbeat_tasks[name]
@@ -13290,3 +18709,849 @@ class TestEmitSnapshotSurvivesShutdownRace:
         await factory._emit_summary_snapshot()
         assert publisher is not None
         publisher.send.assert_awaited_once()
+
+
+class TestPhase3RReconcileBranchContracts:
+    """Cover fail-closed reconcile branches introduced by Phase 3R."""
+
+    @pytest.mark.asyncio
+    async def test_restart_adopts_matching_terminal_generation_before_io(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A completed exact generation adopts its nonce without durable reload.
+
+        Given: A terminal marker matching the requested persisted generation,
+        When: Reconcile evaluates an operator restart nonce,
+        Then: It records the nonce and performs no configuration I/O or spawn.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = replace(
+            _watchdog_config(name="terminal_restart", tags=()),
+            restart_nonce="nonce-2",
+        )
+        factory._terminal_no_restart_generation[config.name] = factory._config_generation(config)
+        factory._last_applied_restart_nonce[config.name] = "nonce-1"
+        factory._reconcile_attempted_nonce[config.name] = "nonce-1"
+        factory._reconcile_start_failures[config.name] = 2
+        resolver = AsyncMock()
+        monkeypatch.setattr(factory, "_resolve_reconcile_start_input", resolver)
+
+        applied = await factory._reconcile_restart(
+            config,
+            registry_catalog=build_strategy_process_registry_catalog({}),
+        )
+
+        assert applied is True
+        resolver.assert_not_awaited()
+        assert factory._last_applied_restart_nonce[config.name] == "nonce-2"
+        assert factory._reconcile_attempted_nonce[config.name] == "nonce-2"
+        assert config.name not in factory._reconcile_start_failures
+
+    @pytest.mark.asyncio
+    async def test_reconcile_start_refuses_deleted_current_setting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A deleted Setting invalidates a queued locally owned start.
+
+        Given: A queued config whose exact active Setting disappeared,
+        When: Reconcile reloads it under the per-name lock,
+        Then: No desired state or process owner is created.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="deleted_before_start", tags=())
+        snapshot_loader = AsyncMock(return_value=None)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "_load_current_persisted_snapshot", snapshot_loader)
+        monkeypatch.setattr(factory, "_start_process_with_persisted_source", start_mock)
+
+        started = await factory._reconcile_start_owned(
+            config,
+            registry_catalog=build_strategy_process_registry_catalog({}),
+        )
+
+        assert started is False
+        snapshot_loader.assert_awaited_once_with(config.name)
+        start_mock.assert_not_awaited()
+        assert config.name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_resolved_start_refuses_stale_stop_fence(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A newer stop fence wins before a resolved reconcile spawn is armed."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="stale_resolved_start", tags=())
+        resolved = _PersistedRestartRefresh(
+            launch_config=config,
+            persisted_config=config,
+            source=factory._persisted_restart_source(config),
+        )
+        factory._stop_request_generation[config.name] = 1
+        arm_mock = MagicMock()
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "_arm_desired_running", arm_mock)
+        monkeypatch.setattr(factory, "_start_process_with_persisted_source", start_mock)
+
+        started = await factory._start_resolved_reconcile_locked(config, resolved, 0)
+
+        assert started is False
+        arm_mock.assert_not_called()
+        start_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_resolved_start_adopts_terminal_generation(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A terminal completion that lands before spawn prevents resurrection."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = replace(
+            _watchdog_config(name="terminal_before_resolved_start", tags=()),
+            restart_nonce="nonce-terminal",
+        )
+        resolved = _PersistedRestartRefresh(
+            launch_config=config,
+            persisted_config=config,
+            source=factory._persisted_restart_source(config),
+        )
+        factory._terminal_no_restart_generation[config.name] = factory._config_generation(config)
+        arm_mock = MagicMock()
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "_arm_desired_running", arm_mock)
+        monkeypatch.setattr(factory, "_start_process_with_persisted_source", start_mock)
+
+        started = await factory._start_resolved_reconcile_locked(config, resolved, 0)
+
+        assert started is False
+        arm_mock.assert_not_called()
+        start_mock.assert_not_awaited()
+        assert factory._last_applied_restart_nonce[config.name] == "nonce-terminal"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interleaving", ["stop", "terminal"])
+    async def test_reconcile_start_rechecks_state_after_preparation(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        interleaving: str,
+    ) -> None:
+        """Preparation cannot outlive a concurrent stop or terminal completion."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = replace(
+            _watchdog_config(name=f"prepared_{interleaving}", tags=()),
+            restart_nonce="nonce-2",
+        )
+
+        async def _prepare(
+            current: ProcessConfigModel,
+            _classification: StrategyProcessClassification | None,
+            _catalog: StrategyProcessRegistryCatalog | None,
+        ) -> ProcessConfigModel:
+            if interleaving == "stop":
+                factory._stop_request_generation[current.name] = 1
+            else:
+                factory._terminal_no_restart_generation[current.name] = factory._config_generation(
+                    current
+                )
+            return current
+
+        resolved_start = AsyncMock()
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", _prepare)
+        monkeypatch.setattr(factory, "_start_resolved_reconcile_locked", resolved_start)
+
+        started = await factory._reconcile_start_owned(
+            config,
+            observed_stop_generation=0,
+        )
+
+        assert started is False
+        resolved_start.assert_not_awaited()
+        if interleaving == "terminal":
+            assert factory._last_applied_restart_nonce[config.name] == "nonce-2"
+
+    @pytest.mark.asyncio
+    async def test_restart_with_vanished_predecessor_keeps_successor_unmonitored(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A vanished predecessor plus rejected successor remains a clean no-op.
+
+        Given: A tracked predecessor disappears during the locked stop,
+        When: The re-attested successor is then rejected by its stop fence,
+        Then: No success snapshot or native monitor is emitted.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = replace(
+            _watchdog_config(name="vanished_predecessor", tags=()),
+            restart_nonce="nonce-2",
+        )
+        factory.started_processes[config.name] = MagicMock()
+        factory._desired_state[config.name] = _DesiredState.RUNNING
+        resolved = _PersistedRestartRefresh(
+            launch_config=config,
+            persisted_config=config,
+            source=factory._persisted_restart_source(config),
+        )
+
+        async def _vanish(name: str) -> tuple[ProcessStopResult, bool]:
+            factory.started_processes.pop(name, None)
+            return (
+                ProcessStopResult(
+                    status=StopProcessStatusEnum.NOT_RUNNING,
+                    message="already gone",
+                ),
+                False,
+            )
+
+        attest = AsyncMock(return_value=resolved)
+        resolved_start = AsyncMock(return_value=False)
+        summary_emitter = AsyncMock()
+        strategy_emitter = AsyncMock()
+        monitor_mock = MagicMock()
+        monkeypatch.setattr(factory, "_attest_reconcile_restart_locked", attest)
+        monkeypatch.setattr(factory, "_stop_process_by_name_locked", _vanish)
+        monkeypatch.setattr(factory, "_start_resolved_reconcile_locked", resolved_start)
+        monkeypatch.setattr(factory, "_emit_summary_snapshot", summary_emitter)
+        monkeypatch.setattr(factory, "_emit_strategy_list_snapshot", strategy_emitter)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", monitor_mock)
+        monkeypatch.setattr(factory, "_cancel_restart_tasks_locked", AsyncMock())
+
+        started = await factory._reconcile_restart(config)
+
+        assert started is False
+        assert attest.await_count == 3
+        resolved_start.assert_awaited_once()
+        summary_emitter.assert_not_awaited()
+        strategy_emitter.assert_not_awaited()
+        monitor_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_foreign_release_timeout_is_fail_soft(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A timed-out foreign ownership release is logged and isolated."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _non_publisher_config("foreign_timeout")
+        release = AsyncMock(side_effect=TimeoutError)
+        error_log = MagicMock()
+        monkeypatch.setattr(factory, "_release_foreign_reconcile_ownership_if_current", release)
+        monkeypatch.setattr(launcher_module.logger, "error", error_log)
+
+        await factory._release_foreign_reconcile_ownership(config)
+
+        release.assert_awaited_once_with(config.name)
+        assert "timed out" in error_log.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_real_snapshot_loader_preserves_malformed_config_marker(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A serialized row that cannot resolve still returns an exact snapshot."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        name = "malformed_snapshot"
+        serialized = '{"enabled": true}'
+        value_loader = AsyncMock(return_value=serialized)
+        resolver = MagicMock(return_value=None)
+        normalizer = MagicMock()
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", value_loader)
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        monkeypatch.setattr(launcher_module, "resolve_process_config_setting", resolver)
+        monkeypatch.setattr(launcher_module, "_normalize_persisted_executor_boundary", normalizer)
+
+        snapshot = await factory._load_current_persisted_snapshot(name)
+
+        assert snapshot == _PersistedProcessSnapshot(serialized, None)
+        resolver.assert_called_once_with(name, serialized, None)
+        normalizer.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_current_owner_uses_conservative_role_after_conflict(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A strict classification conflict falls back to conservative ownership."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _non_publisher_config("conflicting_owner")
+        serialized = json.dumps({"class": config.class_path, "enabled": True})
+        value_loader = AsyncMock(return_value=serialized)
+        resolver = MagicMock(return_value=config)
+        normalizer = MagicMock(return_value=config)
+        classifier = MagicMock(side_effect=StrategyScopeError("identity conflict"))
+        conservative = MagicMock(return_value=config)
+        ownership = MagicMock(return_value=False)
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", value_loader)
+        monkeypatch.setattr(factory, "autostart_includes", ownership)
+        monkeypatch.setattr(launcher_module, "get_registered_processes", lambda: {})
+        monkeypatch.setattr(launcher_module, "resolve_process_config_setting", resolver)
+        monkeypatch.setattr(launcher_module, "_normalize_persisted_executor_boundary", normalizer)
+        monkeypatch.setattr(launcher_module, "_classify_effective_process_config", classifier)
+        monkeypatch.setattr(launcher_module, "_with_effective_process_role_for_read", conservative)
+
+        is_local = await factory._current_persisted_config_is_locally_owned(config.name)
+
+        assert is_local is False
+        normalizer.assert_called_once_with(config, {})
+        conservative.assert_called_once()
+        ownership.assert_called_once_with(config)
+
+
+class TestPhase3RPersistedRestartBranchContracts:
+    """Cover persisted launch transactions and watchdog refresh races."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_wins", [True, False])
+    async def test_interrupted_persisted_launch_is_settled_exactly(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_wins: bool,
+    ) -> None:
+        """An interrupted launch distinguishes a newer stop from an exact commit."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = replace(
+            _watchdog_config(name=f"interrupted_{stop_wins}", tags=()),
+            restart_nonce="nonce-2",
+        )
+        source = factory._persisted_restart_source(config)
+        resolved = _PersistedRestartRefresh(config, config, source)
+        successor = MagicMock(spec=RegisterableProcess)
+
+        async def _interrupt(
+            name: str,
+            launch_config: ProcessConfigModel,
+            persisted_source: _PersistedRestartSource,
+        ) -> None:
+            assert launch_config is config
+            assert persisted_source == source
+            factory.started_processes[name] = successor
+            if stop_wins:
+                factory._stop_request_generation[name] = 1
+                factory._desired_state[name] = _DesiredState.STOPPED
+            else:
+                factory._desired_state[name] = _DesiredState.RUNNING
+                factory._restart_configs[name] = config
+                factory._launch_generation[name] = 1
+                factory._record_launch_commit(name)
+            raise RuntimeError("post-start failure")
+
+        teardown = AsyncMock()
+        clear = MagicMock()
+        monkeypatch.setattr(factory, "_start_process_with_persisted_source", _interrupt)
+        monkeypatch.setattr(factory, "_teardown_started_process", teardown)
+        monkeypatch.setattr(factory, "_clear_watchdog_state", clear)
+
+        applied = await factory._apply_persisted_launch_transaction(resolved, 0)
+
+        assert applied is (not stop_wins)
+        if stop_wins:
+            teardown.assert_awaited_once_with(config.name)
+            clear.assert_called_once_with(config.name)
+            assert config.name not in factory._last_applied_restart_nonce
+        else:
+            teardown.assert_not_awaited()
+            clear.assert_not_called()
+            assert factory._persisted_restart_sources[config.name] == source
+            assert factory._last_applied_restart_nonce[config.name] == "nonce-2"
+
+    @pytest.mark.asyncio
+    async def test_persisted_delayed_restart_stop_during_spawn_returns_false(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stop during persisted respawn tears down and burns no retry budget."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="stop_during_persisted_spawn", tags=())
+        _arm_watchdog(factory, config)
+        source = factory._persisted_restart_source(config)
+        resolved = _PersistedRestartRefresh(config, config, source)
+        successor = MagicMock(spec=RegisterableProcess)
+
+        async def _spawn_then_stop(
+            name: str,
+            _launch_config: ProcessConfigModel,
+            _source: _PersistedRestartSource,
+        ) -> None:
+            factory.started_processes[name] = successor
+            factory._stop_request_generation[name] = 1
+            factory._desired_state[name] = _DesiredState.STOPPED
+
+        resolver = AsyncMock(return_value=(config, resolved))
+        teardown = AsyncMock()
+        monkeypatch.setattr(factory, "_resolve_delayed_restart_input", resolver)
+        monkeypatch.setattr(factory, "_start_process_with_persisted_source", _spawn_then_stop)
+        monkeypatch.setattr(factory, "_teardown_started_process", teardown)
+
+        await factory._delayed_restart(config.name, 0.0)
+
+        teardown.assert_awaited_once_with(config.name)
+        assert config.name not in factory._desired_state
+        assert config.name not in factory._restart_configs
+        assert factory._restart_attempts.get(config.name, 0) == 0
+        assert factory._total_failed_restarts.get(config.name, 0) == 0
+
+    def test_persisted_lifecycle_outcome_invents_no_resting_state(self) -> None:
+        """A resting unmanaged process receives neither live source nor terminal marker."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="unmanaged_outcome", tags=())
+        source = factory._persisted_restart_source(config)
+
+        factory._record_persisted_lifecycle_outcome(config, source)
+
+        assert config.name not in factory._persisted_restart_sources
+        assert config.name not in factory._terminal_no_restart_generation
+
+    @pytest.mark.parametrize("same_generation", [True, False])
+    def test_digestless_persisted_source_matches_by_generation(
+        self,
+        same_generation: bool,
+    ) -> None:
+        """Legacy digestless sources compare their effective config generation."""
+        previous = _PersistedRestartSource(None, "generation-a")
+        current = _PersistedRestartSource(
+            None,
+            "generation-a" if same_generation else "generation-b",
+        )
+
+        assert ProcessLauncherService._persisted_restart_source_matches(previous, current) is (
+            same_generation
+        )
+
+    @pytest.mark.asyncio
+    async def test_refresh_without_persisted_source_fails_closed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A watchdog config without its source fingerprint cannot be refreshed."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="missing_restart_source", tags=())
+        loader = AsyncMock()
+        monkeypatch.setattr(factory, "_load_current_persisted_snapshot", loader)
+
+        with pytest.raises(RuntimeError, match="has no persisted restart source"):
+            await factory._refresh_persisted_restart_config(config.name, config)
+
+        loader.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("snapshot_kind", ["missing", "malformed", "disabled"])
+    async def test_refresh_drops_unlaunchable_latest_setting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        snapshot_kind: str,
+    ) -> None:
+        """Missing, malformed, and disabled rows release watchdog ownership."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name=f"refresh_{snapshot_kind}", tags=())
+        _arm_watchdog(factory, config)
+        factory._persisted_restart_sources[config.name] = factory._persisted_restart_source(config)
+        if snapshot_kind == "missing":
+            snapshot: _PersistedProcessSnapshot | None = None
+        elif snapshot_kind == "malformed":
+            snapshot = _PersistedProcessSnapshot("malformed", None)
+        else:
+            disabled = replace(config, enabled=False)
+            snapshot = _PersistedProcessSnapshot('{"enabled": false}', disabled)
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=snapshot),
+        )
+
+        refreshed = await factory._refresh_persisted_restart_config(config.name, config)
+
+        assert refreshed is None
+        assert config.name not in factory._desired_state
+        assert config.name not in factory._restart_configs
+        assert config.name not in factory._persisted_restart_sources
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_local", [False, True])
+    async def test_refresh_classification_conflict_uses_conservative_ownership(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        is_local: bool,
+    ) -> None:
+        """A refresh conflict releases foreign state but preserves local failure."""
+        factory = ProcessLauncherService(_settings_with_profile("api"))
+        config = _watchdog_config(name=f"refresh_conflict_{is_local}", tags=())
+        _arm_watchdog(factory, config)
+        serialized = json.dumps({"enabled": True, "class": config.class_path})
+        factory._persisted_restart_sources[config.name] = _PersistedRestartSource(
+            process_configuration_digest(serialized),
+            factory._config_generation(config),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(serialized, config)),
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "_classify_effective_process_config",
+            MagicMock(side_effect=StrategyScopeError("identity conflict")),
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "_with_effective_process_role_for_read",
+            MagicMock(return_value=config),
+        )
+        monkeypatch.setattr(factory, "autostart_includes", MagicMock(return_value=is_local))
+
+        if is_local:
+            with pytest.raises(StrategyScopeError, match="identity conflict"):
+                await factory._refresh_persisted_restart_config(config.name, config)
+            assert factory._desired_state[config.name] is _DesiredState.RUNNING
+        else:
+            refreshed = await factory._refresh_persisted_restart_config(config.name, config)
+            assert refreshed is None
+            assert config.name not in factory._desired_state
+
+    @pytest.mark.asyncio
+    async def test_unchanged_non_strategy_refresh_retains_cached_launch_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An unchanged ordinary row avoids unnecessary launch preparation."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(name="unchanged_core_refresh", tags=())
+        current = replace(cached)
+        serialized = json.dumps({"revision": 1})
+        source = _PersistedRestartSource(
+            process_configuration_digest(serialized),
+            factory._config_generation(cached),
+        )
+        factory._persisted_restart_sources[cached.name] = source
+        classification = _core_process_classification()
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(serialized, current)),
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "_classify_effective_process_config",
+            MagicMock(return_value=(current, classification)),
+        )
+        monkeypatch.setattr(factory, "autostart_includes", MagicMock(return_value=True))
+        prepare = AsyncMock()
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare)
+
+        refreshed = await factory._refresh_persisted_restart_config(cached.name, cached)
+
+        assert refreshed is not None
+        assert refreshed.launch_config is cached
+        prepare.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unchanged_strategy_refresh_revalidates_scope_and_row(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An unchanged strategy revalidates grants and exact bytes before respawn."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        cached = _watchdog_config(
+            name="unchanged_strategy_refresh",
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("strategy",),
+        )
+        cached.parameters = {
+            "operator_public_id": "operator-a",
+            "wallet_public_id": "wallet-a",
+        }
+        current = replace(cached)
+        prepared = replace(cached, mode=ProcessModeEnum.THREAD)
+        serialized = json.dumps({"revision": 1})
+        source = _PersistedRestartSource(
+            process_configuration_digest(serialized),
+            factory._config_generation(cached),
+        )
+        factory._persisted_restart_sources[cached.name] = source
+        classification = StrategyProcessClassification(
+            treat_as_strategy=True,
+            parameters=cached.parameters,
+            row_role=ProcessRoleEnum.STRATEGY,
+            registry_role=None,
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_current_persisted_snapshot",
+            AsyncMock(return_value=_PersistedProcessSnapshot(serialized, current)),
+        )
+        monkeypatch.setattr(
+            factory,
+            "_load_process_setting_value_by_name",
+            AsyncMock(return_value=serialized),
+        )
+        monkeypatch.setattr(
+            launcher_module,
+            "_classify_effective_process_config",
+            MagicMock(return_value=(current, classification)),
+        )
+        monkeypatch.setattr(factory, "autostart_includes", MagicMock(return_value=True))
+        prepare = AsyncMock(return_value=prepared)
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", prepare)
+
+        refreshed = await factory._refresh_persisted_restart_config(cached.name, cached)
+
+        assert refreshed is not None
+        assert refreshed.launch_config is prepared
+        prepare.assert_awaited_once()
+
+
+class TestPhase3RManualStartBranchContracts:
+    """Cover watchdog re-arm and exact manual-start attestation branches."""
+
+    @pytest.mark.asyncio
+    async def test_failed_manual_start_rearms_backoff_from_current_attempt(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A managed failed start schedules one delayed retry at the current budget."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="manual_rearm", tags=())
+        _arm_watchdog(factory, config)
+        factory._restart_attempts[config.name] = 3
+        entered = asyncio.Event()
+
+        async def _blocked_restart(name: str, delay: float) -> None:
+            assert name == config.name
+            assert delay == 12.5
+            entered.set()
+            await asyncio.Event().wait()
+
+        delay = MagicMock(return_value=12.5)
+        monkeypatch.setattr(launcher_module, "_compute_backoff_delay", delay)
+        monkeypatch.setattr(factory, "_delayed_restart", _blocked_restart)
+
+        factory._rearm_recovery_after_manual_start_failure(config.name)
+        task = factory._restart_tasks[config.name]
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+        delay.assert_called_once_with(config.name, 3)
+        assert task.done() is False
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    @pytest.mark.asyncio
+    async def test_delayed_restart_stop_after_refresh_skips_spawn(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stop landing during refresh prevents the delayed spawn entirely."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="stop_after_refresh", tags=())
+        _arm_watchdog(factory, config)
+
+        async def _resolve(
+            name: str,
+            cached: ProcessConfigModel,
+        ) -> tuple[ProcessConfigModel, None]:
+            assert name == config.name
+            assert cached is config
+            factory._stop_request_generation[name] = 1
+            return cached, None
+
+        spawn = AsyncMock()
+        monkeypatch.setattr(factory, "_resolve_delayed_restart_input", _resolve)
+        monkeypatch.setattr(factory, "_spawn_delayed_restart", spawn)
+
+        await factory._delayed_restart(config.name, 0.0)
+
+        spawn.assert_not_awaited()
+        assert factory._restart_attempts.get(config.name, 0) == 0
+        assert factory._total_failed_restarts.get(config.name, 0) == 0
+
+    @pytest.mark.asyncio
+    async def test_manual_start_missing_matching_row_returns_changed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A missing exact row under the name lock aborts manual dispatch."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(name="manual_row_vanished", tags=())
+        serialized = json.dumps({"class": config.class_path, "method": config.method})
+        value_loader = AsyncMock(return_value=None)
+        start_mock = AsyncMock()
+        monkeypatch.setattr(factory, "_load_process_setting_value_by_name", value_loader)
+        monkeypatch.setattr(factory, "_start_process_with_persisted_source", start_mock)
+
+        result = await factory._start_loaded_process_by_name(
+            config,
+            _core_process_classification(),
+            expected_configuration_digest=process_configuration_digest(serialized),
+            persisted_source_config=config,
+            observed_stop_generation=0,
+        )
+
+        assert result.status is StartProcessStatusEnum.ERROR
+        assert "configuration changed after authorization" in result.message
+        value_loader.assert_awaited_once_with(config.name)
+        start_mock.assert_not_awaited()
+        assert factory._restart_lock_for(config.name).locked() is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_during_prepare", [False, True])
+    async def test_strategy_manual_revalidation_checks_post_scope_stop_fence(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_during_prepare: bool,
+    ) -> None:
+        """Strategy scope revalidation returns exact bytes unless a stop wins."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        config = _watchdog_config(
+            name=f"strategy_revalidate_{stop_during_prepare}",
+            role=ProcessRoleEnum.STRATEGY,
+            tags=("strategy",),
+        )
+        prepared = replace(config, mode=ProcessModeEnum.THREAD)
+        serialized = json.dumps({"revision": 1})
+        classification = StrategyProcessClassification(
+            treat_as_strategy=True,
+            parameters=config.parameters,
+            row_role=ProcessRoleEnum.STRATEGY,
+            registry_role=None,
+        )
+
+        async def _prepare(
+            _config: ProcessConfigModel,
+            _classification: StrategyProcessClassification,
+        ) -> ProcessConfigModel:
+            if stop_during_prepare:
+                factory._stop_request_generation[config.name] = 1
+            return prepared
+
+        monkeypatch.setattr(factory, "_prepare_owned_config_for_start", _prepare)
+        matcher = AsyncMock(return_value=serialized)
+        monkeypatch.setattr(factory, "_load_matching_process_setting_value", matcher)
+
+        async with factory._restart_lock_for(config.name):
+            result = await factory._revalidate_manual_strategy_start_under_lock(
+                config,
+                classification,
+                process_configuration_digest(serialized),
+                0,
+                serialized,
+            )
+
+        matcher.assert_awaited_once_with(
+            config.name,
+            process_configuration_digest(serialized),
+        )
+        if stop_during_prepare:
+            assert isinstance(result, ProcessStartResult)
+            assert "was stopped during start" in result.message
+        else:
+            assert result == (prepared, serialized)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "message_fragment"),
+        [
+            (StrategyScopeError("identity conflict"), "invalid runtime identity"),
+            (ValueError("bad config"), "invalid persisted configuration"),
+        ],
+    )
+    async def test_configured_start_controls_preparation_errors(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception,
+        message_fragment: str,
+    ) -> None:
+        """Preparation failures become controlled start results before dispatch."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        name = f"controlled_{error.__class__.__name__}"
+        serialized = json.dumps(
+            {
+                "class": "test.Process",
+                "method": "start",
+                "mode": "thread",
+                "enabled": True,
+                "role": "core",
+                "parameters": {},
+            }
+        )
+        dispatch = AsyncMock()
+        monkeypatch.setattr(
+            factory, "_load_config_for_start_by_name", AsyncMock(return_value=serialized)
+        )
+        monkeypatch.setattr(
+            factory,
+            "_prepare_configured_process_for_attested_start",
+            MagicMock(side_effect=error),
+        )
+        monkeypatch.setattr(factory, "_start_loaded_process_by_name", dispatch)
+
+        result = await factory._start_configured_process_with_attestation(
+            name,
+            None,
+            None,
+            None,
+            0,
+        )
+
+        assert result.status is StartProcessStatusEnum.ERROR
+        assert message_fragment in result.message
+        dispatch.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_final_start_attestation_rejects_classification_drift(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A final strategy-classification mismatch blocks an otherwise exact row."""
+        factory = ProcessLauncherService(_settings_with_profile("all"))
+        name = "classification_drift"
+        serialized = json.dumps(
+            {
+                "class": "test.Process",
+                "method": "start",
+                "mode": "thread",
+                "enabled": True,
+                "role": "core",
+                "parameters": {},
+            }
+        )
+        config = ProcessConfigModel(
+            name=name,
+            enabled=True,
+            mode=ProcessModeEnum.THREAD,
+            class_path="test.Process",
+            method="start",
+            parameters={},
+            role=ProcessRoleEnum.CORE,
+        )
+        classification = _core_process_classification()
+        expected = ProcessStartAttestation(
+            exists=True,
+            configuration_digest=process_configuration_digest(serialized),
+            treat_as_strategy=True,
+            class_path=config.class_path,
+            method=config.method,
+            template=config.template,
+        )
+        dispatch = AsyncMock()
+        monkeypatch.setattr(
+            factory, "_load_config_for_start_by_name", AsyncMock(return_value=serialized)
+        )
+        monkeypatch.setattr(
+            factory,
+            "_prepare_configured_process_for_attested_start",
+            MagicMock(return_value=(config, classification)),
+        )
+        monkeypatch.setattr(factory, "_start_loaded_process_by_name", dispatch)
+
+        result = await factory._start_configured_process_with_attestation(
+            name,
+            None,
+            None,
+            expected,
+            0,
+        )
+
+        assert result.status is StartProcessStatusEnum.ERROR
+        assert "configuration changed after authorization" in result.message
+        dispatch.assert_not_awaited()

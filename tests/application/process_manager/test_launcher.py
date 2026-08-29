@@ -22,11 +22,14 @@ from snapper.application.process_manager.config_resolver import resolve_mode
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.launcher import ProcessStopResult
 from snapper.application.process_manager.launcher import _DesiredState
+from snapper.application.process_manager.launcher import _PersistedRestartRefresh
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
+from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryCatalog
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
@@ -1729,6 +1732,76 @@ class TestSyncRegistryToDatabase:
             mock_get_repo.return_value = mock_repo
             await launcher.sync_registry_to_database()
             mock_create.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_sync_registry_skips_ordinary_executor_runtime_alias(
+        self,
+        launcher: ProcessLauncherService,
+    ) -> None:
+        """Private registry sync cannot persist an executor class under an alias."""
+
+        class ExecutorRuntime(RegisterableProcess):
+            """Executor runtime fixture."""
+
+            async def start(self) -> None:
+                """Satisfy the concrete executor runtime contract."""
+                await asyncio.sleep(0)
+
+        class ExecutorAlias(ExecutorRuntime):
+            """Ordinary-name executor subclass fixture."""
+
+        def entry(
+            class_ref: type[RegisterableProcess],
+            class_path: str,
+        ) -> ProcessRegistryEntry:
+            """Build registry metadata for one sync candidate."""
+            return ProcessRegistryEntry(
+                class_ref=class_ref,
+                class_path=class_path,
+                method="start",
+                description="test runtime",
+                priority=10,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=False,
+                mode="thread",
+            )
+
+        template = entry(ExecutorRuntime, "test.ExecutorRuntime")
+        alias = entry(ExecutorAlias, "test.ExecutorAlias")
+        mock_repo = MagicMock()
+        mock_session = AsyncMock()
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = None
+        mock_session.execute.return_value = mock_result
+        mock_repo.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_repo.session.return_value.__aexit__ = AsyncMock()
+
+        with (
+            patch(
+                "snapper.application.process_manager.registry_syncer.get_registered_processes",
+                return_value={
+                    "executor_kraken": template,
+                    "kraken_runtime_alias": alias,
+                },
+            ),
+            patch(
+                "snapper.application.process_manager.registry_syncer.get_repository",
+                return_value=mock_repo,
+            ),
+            patch.object(
+                launcher._registry_syncer,
+                "_sync_new_process",
+                new_callable=AsyncMock,
+            ) as sync_new,
+        ):
+            await launcher.sync_registry_to_database()
+
+        sync_new.assert_awaited_once_with("executor_kraken", template)
+        mock_session.execute.assert_awaited_once()
 
 
 class TestCreateProcessConfig:
@@ -3457,6 +3530,20 @@ async def test_fake_managed_process_contract() -> None:
     assert hung.stop_completed is True
 
 
+def _trust_supplied_reconcile_configs(launcher: ProcessLauncherService) -> None:
+    """Make catalogue-only unit tests bypass the independent Setting reload."""
+    original = launcher._resolve_reconcile_start_input
+
+    async def _resolve(
+        config: ProcessConfigModel,
+        classification: StrategyProcessClassification | None,
+        _registry_catalog: StrategyProcessRegistryCatalog | None,
+    ) -> _PersistedRestartRefresh | None:
+        return await original(config, classification, None)
+
+    launcher._resolve_reconcile_start_input = AsyncMock(side_effect=_resolve)
+
+
 class TestReconcileDesiredState:
     """Tests for the desired-state reconcile loop (control plane P0.3)."""
 
@@ -3548,13 +3635,33 @@ class TestReconcileDesiredState:
         Args:
             launcher: The launcher under test.
         """
+        _trust_supplied_reconcile_configs(launcher)
 
         async def _stop(name: str) -> None:
+            launcher._stop_request_generation[name] = (
+                launcher._stop_request_generation.get(name, 0) + 1
+            )
             launcher.started_processes.pop(name, None)
+
+        async def _stop_locked(name: str) -> tuple[ProcessStopResult, bool]:
+            was_strategy = launcher.process_roles.get(name) is ProcessRoleEnum.STRATEGY
+            launcher.started_processes.pop(name, None)
+            launcher._clear_watchdog_state(name)
+            launcher._unpark(name)
+            return (
+                ProcessStopResult(
+                    status=StopProcessStatusEnum.SUCCESS,
+                    message=f"Process '{name}' stopped successfully",
+                ),
+                was_strategy,
+            )
 
         launcher.start_process = AsyncMock()
         launcher.stop_process_by_name = AsyncMock(side_effect=_stop)
-        launcher._resolve_autostart_strategy_scope = AsyncMock(side_effect=lambda config: config)
+        launcher._stop_process_by_name_locked = AsyncMock(side_effect=_stop_locked)
+        launcher._resolve_autostart_strategy_scope = AsyncMock(
+            side_effect=lambda config, *_args: config
+        )
         launcher._cancel_pending_restart = AsyncMock()
         launcher._cancel_restart_tasks_locked = AsyncMock()
         launcher._start_native_process_monitoring = MagicMock()
@@ -3620,6 +3727,33 @@ class TestReconcileDesiredState:
         assert launcher._last_applied_restart_nonce["p"] == "n1"
 
     @pytest.mark.asyncio
+    async def test_start_owned_one_shot_does_not_restore_persisted_source(
+        self,
+        launcher: ProcessLauncherService,
+    ) -> None:
+        """Completed thread ONE_SHOT cleanup is not undone by reconcile."""
+        self._instrument(launcher)
+        cfg = self._policy_cfg(
+            "p",
+            lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+            restart_nonce="nonce-once",
+        )
+
+        async def _complete_one_shot(config: ProcessConfigModel) -> None:
+            launcher._record_terminal_no_restart(config)
+            launcher._clear_watchdog_state(config.name)
+
+        launcher.start_process.side_effect = _complete_one_shot
+
+        started = await launcher._reconcile_start_owned(cfg)
+
+        assert started is True
+        assert "p" not in launcher._desired_state
+        assert "p" not in launcher._persisted_restart_sources
+        assert launcher._terminal_no_restart_generation["p"] == launcher._config_generation(cfg)
+        assert launcher._last_applied_restart_nonce["p"] == "nonce-once"
+
+    @pytest.mark.asyncio
     async def test_start_owned_spawns_publisher_in_process_mode(
         self, launcher: ProcessLauncherService
     ) -> None:
@@ -3667,15 +3801,21 @@ class TestReconcileDesiredState:
         """A running restart resets budget, stops, starts, and records the nonce."""
         self._instrument(launcher)
         launcher.started_processes["p"] = MagicMock()
+        launcher.process_roles["p"] = ProcessRoleEnum.STRATEGY
+        launcher._emit_summary_snapshot = AsyncMock()
+        launcher._emit_strategy_list_snapshot = AsyncMock()
         launcher._restart_attempts["p"] = 3
         launcher._total_failed_restarts["p"] = 9
         await launcher._reconcile_restart(self._cfg("p", enabled=True, restart_nonce="n2"))
-        launcher._cancel_pending_restart.assert_awaited_once_with("p")
-        launcher.stop_process_by_name.assert_awaited_once_with("p")
+        launcher._cancel_pending_restart.assert_not_awaited()
+        launcher.stop_process_by_name.assert_not_awaited()
+        launcher._stop_process_by_name_locked.assert_awaited_once_with("p")
         launcher.start_process.assert_awaited_once()
         assert "p" not in launcher._restart_attempts
         assert "p" not in launcher._total_failed_restarts
         assert launcher._last_applied_restart_nonce["p"] == "n2"
+        launcher._emit_summary_snapshot.assert_awaited_once()
+        launcher._emit_strategy_list_snapshot.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_restart_not_recorded_when_stop_leaves_process_running(
@@ -3683,15 +3823,15 @@ class TestReconcileDesiredState:
     ) -> None:
         """A failed stop (process still running) leaves the nonce unapplied for retry.
 
-        Regression (review): stop_process_by_name returns an ERROR result
-        rather than raising, so if the stop fails the process stays running,
-        the subsequent start no-ops, and the nonce must NOT be marked applied
-        — otherwise the operator restart would be permanently swallowed.
+        A lock-owned stop failure propagates out of the restart transaction.
+        The predecessor remains tracked, no successor starts, and the nonce
+        stays unapplied so the operator request can be retried.
         """
         self._instrument(launcher)
         launcher.started_processes["p"] = MagicMock()
-        launcher.stop_process_by_name = AsyncMock()
-        await launcher._reconcile_restart(self._cfg("p", enabled=True, restart_nonce="n2"))
+        launcher._stop_process_by_name_locked = AsyncMock(side_effect=RuntimeError("stop failed"))
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await launcher._reconcile_restart(self._cfg("p", enabled=True, restart_nonce="n2"))
         launcher.start_process.assert_not_awaited()
         assert "p" not in launcher._last_applied_restart_nonce
 
@@ -3704,6 +3844,7 @@ class TestReconcileDesiredState:
         launcher._parked_processes.add("p")
         await launcher._reconcile_restart(self._cfg("p", enabled=True, restart_nonce="n2"))
         launcher.stop_process_by_name.assert_not_awaited()
+        launcher._stop_process_by_name_locked.assert_not_awaited()
         launcher.start_process.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -3903,13 +4044,15 @@ class TestReconcileDesiredState:
         assert "p" not in launcher._terminal_no_restart_generation
 
     @pytest.mark.asyncio
-    async def test_manual_start_rearms_tombstone(self, launcher: ProcessLauncherService) -> None:
-        """A deliberate start_process_by_name clears the tombstone (operator intent wins)."""
+    async def test_manual_already_running_preserves_tombstone(
+        self, launcher: ProcessLauncherService
+    ) -> None:
+        """An ALREADY_RUNNING response preserves committed terminal intent."""
         self._instrument(launcher)
         launcher._terminal_no_restart_generation["p"] = "stale-generation"
-        launcher._already_running_start_result = MagicMock(return_value=MagicMock())
+        launcher.started_processes["p"] = MagicMock()
         await launcher.start_process_by_name("p")
-        assert "p" not in launcher._terminal_no_restart_generation
+        assert launcher._terminal_no_restart_generation["p"] == "stale-generation"
 
     @pytest.mark.asyncio
     async def test_enabled_nonce_advanced_bounces(self, launcher: ProcessLauncherService) -> None:
@@ -3918,7 +4061,8 @@ class TestReconcileDesiredState:
         launcher.started_processes["p"] = MagicMock()
         launcher._last_applied_restart_nonce["p"] = "n1"
         await launcher._reconcile_one(self._cfg("p", enabled=True, restart_nonce="n2"))
-        launcher.stop_process_by_name.assert_awaited_once_with("p")
+        launcher.stop_process_by_name.assert_not_awaited()
+        launcher._stop_process_by_name_locked.assert_awaited_once_with("p")
         launcher.start_process.assert_awaited_once()
         assert launcher._last_applied_restart_nonce["p"] == "n2"
 
@@ -3952,12 +4096,13 @@ class TestReconcileDesiredState:
         self._instrument(launcher)
         launcher.started_processes["p"] = MagicMock()
         await launcher._reconcile_one(self._cfg("p", enabled=True, restart_nonce="n1"))
-        launcher.stop_process_by_name.assert_awaited_once_with("p")
+        launcher.stop_process_by_name.assert_not_awaited()
+        launcher._stop_process_by_name_locked.assert_awaited_once_with("p")
         launcher.start_process.assert_awaited_once()
         assert launcher._last_applied_restart_nonce["p"] == "n1"
         launcher.started_processes["p"] = MagicMock()
         await launcher._reconcile_one(self._cfg("p", enabled=True, restart_nonce="n1"))
-        assert launcher.stop_process_by_name.await_count == 1
+        assert launcher._stop_process_by_name_locked.await_count == 1
         assert launcher.start_process.await_count == 1
 
     @pytest.mark.asyncio
@@ -4147,6 +4292,57 @@ class TestReconcileHardening:
         assert "p" not in launcher._reconcile_start_failures
 
     @pytest.mark.asyncio
+    async def test_superseded_failure_does_not_park_live_successor(
+        self,
+        launcher: ProcessLauncherService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A queued successor wins the handoff before the old failure is counted."""
+        self._instrument(launcher)
+        cfg = self._cfg("p")
+        launcher._reconcile_start_failures["p"] = (
+            launcher_module._RECONCILE_START_FAILURE_BUDGET - 1
+        )
+        prepare_entered = asyncio.Event()
+        release_failure = asyncio.Event()
+
+        async def fail_after_handoff(
+            _config: ProcessConfigModel,
+            _classification: object = None,
+            _registry_catalog: object = None,
+        ) -> ProcessConfigModel:
+            prepare_entered.set()
+            await release_failure.wait()
+            raise RuntimeError("old start failed")
+
+        monkeypatch.setattr(
+            launcher,
+            "_prepare_owned_config_for_start",
+            fail_after_handoff,
+        )
+        reconcile_task = asyncio.create_task(launcher._reconcile_one(cfg))
+        await prepare_entered.wait()
+
+        successor = MagicMock()
+
+        async def install_successor() -> None:
+            async with launcher._restart_lock_for("p"):
+                launcher.started_processes["p"] = successor
+
+        successor_task = asyncio.create_task(install_successor())
+        await asyncio.sleep(0)
+        assert successor_task.done() is False
+        release_failure.set()
+
+        with pytest.raises(RuntimeError, match="old start failed"):
+            await reconcile_task
+        await successor_task
+
+        assert launcher.started_processes["p"] is successor
+        assert "p" not in launcher._reconcile_start_failures
+        assert launcher.is_parked("p") is False
+
+    @pytest.mark.asyncio
     async def test_failed_restart_stays_parked_and_abandons_nonce_after_budget(
         self, launcher: ProcessLauncherService
     ) -> None:
@@ -4317,7 +4513,7 @@ class TestReconcileHardening:
         await launcher._reconcile_one(cfg)
         await launcher._reconcile_one(cfg)
         assert launcher.start_process.await_count == 1
-        assert launcher.stop_process_by_name.await_count == 1
+        assert launcher._stop_process_by_name_locked.await_count == 1
 
     @pytest.mark.asyncio
     async def test_start_owned_no_self_deadlock_with_real_in_lock_cancel(
@@ -4346,13 +4542,12 @@ class TestReconcileHardening:
     async def test_reconcile_restart_real_stop_then_start_no_deadlock(
         self, launcher: ProcessLauncherService
     ) -> None:
-        """§8 deadlock-guard: a real stop releases the per-name lock so the real start re-acquires it.
+        """§8 deadlock-guard: a real stop and start share one per-name lock hold.
 
-        _reconcile_restart runs the REAL stop_process_by_name (which holds the
-        per-name lock around ``await instance.stop()``) and then the REAL
-        _reconcile_start_owned (which re-acquires that same lock). A regression
-        where the stop failed to release, or the start nested inside a held
-        lock, would deadlock — bounded here by the 2s ceiling.
+        _reconcile_restart runs the REAL locked stop and the resolved start in
+        one transaction. A regression that calls a public lifecycle entrypoint
+        and re-acquires the same non-reentrant lock would deadlock — bounded
+        here by the 2s ceiling.
         """
         fake = FakeManagedProcess()
         launcher.started_processes["p"] = fake
@@ -4376,6 +4571,7 @@ class TestReconcileHardening:
         mid-pass); serialized on _reconcile_lock, the later pass must still see
         and apply n2 through a REAL stop rather than swallow it.
         """
+        _trust_supplied_reconcile_configs(launcher)
         launcher._start_native_process_monitoring = MagicMock()
         launcher.autostart_includes = MagicMock(return_value=True)
         launcher.started_processes["p"] = FakeManagedProcess()
@@ -4439,9 +4635,9 @@ class TestReconcileRealStop:
     The §3 matrix rows all mock stop_process_by_name, so instance.stop() is
     never awaited and the per-name lock it holds around the real stop is never
     taken during a matrix row. These tests drive the REAL stop through
-    reconcile so a lock-structural regression (a stop that fails to release the
-    per-name lock, or a start that re-nests inside a held lock) is caught — the
-    blind spot the AsyncMock stub can never surface.
+    reconcile so a lock-structural regression (a stop that runs without the
+    transaction lock, or a start that re-nests inside its held lock) is caught
+    — the blind spot the AsyncMock stub can never surface.
     """
 
     @staticmethod
@@ -4494,9 +4690,11 @@ class TestReconcileRealStop:
         must be RELEASED when the cancellation unwinds (asyncio.CancelledError
         is a BaseException, so stop_process_by_name's ``except Exception`` does
         not swallow it and the ``async with`` block releases the lock). The
-        timeout charges the failure budget, and the pass still converges the
-        healthy row. An AsyncMock stop can never exercise this.
+        A disabled stop timeout does not charge the start-failure budget, and
+        the pass still converges the healthy row. An AsyncMock stop can never
+        exercise this.
         """
+        _trust_supplied_reconcile_configs(launcher)
         monkeypatch.setattr(launcher_module, "_RECONCILE_ONE_TIMEOUT_S", 0.05)
         fake = FakeManagedProcess(hang=True)
         launcher.started_processes["p"] = fake
@@ -4510,7 +4708,7 @@ class TestReconcileRealStop:
         assert fake.stop_entered is True
         assert fake.stop_completed is False
         assert launcher._restart_lock_for("p").locked() is False
-        assert launcher._reconcile_start_failures.get("p") == 1
+        assert launcher._reconcile_start_failures.get("p") is None
         started = {call.args[0].name for call in launcher.start_process.await_args_list}
         assert started == {"q"}
         fake.release.set()
@@ -4521,10 +4719,12 @@ class TestReconcileRealStop:
     ) -> None:
         """An operator restart runs a REAL stop then a REAL start without deadlocking.
 
-        The stop releases the per-name lock before the reconcile start
-        re-acquires it. A regression that held the lock across the stop→start
-        seam would hang; the 1s ceiling converts that into a failure instead.
+        The restart holds one per-name lock across the locked stop and resolved
+        start. A regression that routes either step through a public wrapper
+        and re-acquires that lock would hang; the 1s ceiling converts it into a
+        failure instead.
         """
+        _trust_supplied_reconcile_configs(launcher)
         monkeypatch.setattr(launcher_module, "_RECONCILE_ONE_TIMEOUT_S", 1.0)
         fake = FakeManagedProcess()
         launcher.started_processes["p"] = fake
@@ -4563,10 +4763,10 @@ class TestReconcileRealStop:
             refactor nesting the public stop inside a held per-name lock, or
             holding the lock across the stop-start seam, would hang here and
             fail the wait_for),
-        Then: the start won the lock and spawned (True), the queued stop then
-            found the just-registered instance and REALLY stopped it under
-            the lock (SUCCESS, not NOT_RUNNING), the final state is stopped
-            with no watchdog residue, and the per-name lock is released.
+        Then: the stop generation overtakes the in-flight start, so reconcile
+            tears its just-spawned instance down under the lock and reports no
+            successful start (False); the queued public stop then observes the
+            converged absence (NOT_RUNNING), with no watchdog residue.
         """
         spawned: list[FakeManagedProcess] = []
         spawn_started = asyncio.Event()
@@ -4593,8 +4793,8 @@ class TestReconcileRealStop:
             started, stop_result = await asyncio.wait_for(
                 asyncio.gather(start_task, stop_task), timeout=2.0
             )
-            assert started is True
-            assert stop_result.status is StopProcessStatusEnum.SUCCESS
+            assert started is False
+            assert stop_result.status is StopProcessStatusEnum.NOT_RUNNING
             fake = spawned[0]
             assert fake.stop_completed is True
             assert fake.lock_held_during_stop is True
@@ -4611,6 +4811,59 @@ class TestReconcileRealStop:
                     if task is not None:
                         await asyncio.wait_for(task, timeout=2.0)
         assert "p" not in launcher._restart_tasks
+
+    @pytest.mark.asyncio
+    async def test_external_stop_in_nonce_bounce_seam_prevents_successor(
+        self,
+        launcher: ProcessLauncherService,
+    ) -> None:
+        """A public stop waiting on the bounce lock invalidates its successor."""
+        predecessor = FakeManagedProcess(lock=launcher._restart_lock_for("p"))
+        launcher.started_processes["p"] = predecessor
+        launcher._desired_state["p"] = _DesiredState.RUNNING
+        summary_entered = asyncio.Event()
+        release_summary = asyncio.Event()
+
+        async def _block_internal_stop_summary() -> None:
+            summary_entered.set()
+            await release_summary.wait()
+
+        launcher._emit_summary_snapshot = AsyncMock(side_effect=_block_internal_stop_summary)
+        start_mock = AsyncMock()
+        launcher.start_process = start_mock
+        bounce_task = asyncio.create_task(
+            launcher._reconcile_restart(self._cfg("p", restart_nonce="nonce-2"))
+        )
+        external_stop_task: asyncio.Task[ProcessStopResult] | None = None
+        try:
+            await asyncio.wait_for(summary_entered.wait(), timeout=2.0)
+            assert launcher._restart_lock_for("p").locked() is True
+            external_stop_task = asyncio.create_task(launcher.stop_process_by_name("p"))
+            await asyncio.sleep(0)
+            assert external_stop_task.done() is False
+            assert launcher._stop_request_generation["p"] == 2
+            assert launcher._desired_state["p"] is _DesiredState.STOPPED
+            release_summary.set()
+            bounce_result, external_stop = await asyncio.wait_for(
+                asyncio.gather(bounce_task, external_stop_task),
+                timeout=2.0,
+            )
+            assert bounce_result is False
+            assert external_stop.status is StopProcessStatusEnum.NOT_RUNNING
+        finally:
+            release_summary.set()
+            for task in (bounce_task, external_stop_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    if task is not None:
+                        await asyncio.wait_for(task, timeout=2.0)
+
+        start_mock.assert_not_awaited()
+        assert predecessor.stop_completed is True
+        assert launcher._stop_request_generation["p"] == 2
+        assert "p" not in launcher.started_processes
+        assert "p" not in launcher._desired_state
 
     @pytest.mark.asyncio
     async def test_nonce_bounce_real_stop_and_real_start_spawn_live_successor(
@@ -4631,6 +4884,7 @@ class TestReconcileRealStop:
             block so even a failing assertion never strands the live
             successor task.
         """
+        _trust_supplied_reconcile_configs(launcher)
 
         class _LongRunning(RegisterableProcess):
             """Blocking successor whose start waits until cancelled."""

@@ -101,10 +101,12 @@ class BootstrapSettingsLoader(BaseSettings):
             node autostarts. ``all`` (default) starts everything; ``api``
             starts everything EXCEPT market-data publishers and delegate
             workloads (backend container); ``feed`` starts ONLY market-data
-            publishers (dedicated feed container); ``delegate`` starts ONLY
-            generic delegate workloads. Splits managed workloads onto their
-            owning coordinators. Orthogonal to ``server_api_only`` (which
-            skips ALL autostart). See
+            non-strategy publishers (dedicated feed container); ``strategy``
+            starts ONLY effective strategies; ``delegate`` starts ONLY
+            non-strategy generic delegate workloads. Effective STRATEGY role
+            takes precedence over incidental publisher, delegate, or broker
+            tags. Splits managed workloads onto their owning coordinators.
+            Orthogonal to ``server_api_only`` (which skips ALL autostart). See
             :class:`snapper.core.types.ProcessAutostartProfileEnum`.
         server_proxy_headers: Enable parsing proxy headers in uvicorn.
         server_forwarded_allow_ips: Trusted proxy source IP list for
@@ -129,7 +131,7 @@ class BootstrapSettingsLoader(BaseSettings):
             duplicate broker can start locally and the UI treats it as
             remotely managed.
         strategies_embedded: When True (default), this node's launcher
-            owns role-STRATEGY processes (single container / dev). Set
+            owns effective STRATEGY processes (single container / dev). Set
             False when a dedicated ``snapper strategies-engine``
             container runs them — the launcher then excludes strategies
             from autostart and ownership and refuses manual local

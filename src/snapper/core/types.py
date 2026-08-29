@@ -139,25 +139,25 @@ class ProcessAutostartProfileEnum(StrEnum):
     runs in its own container without sharing one asyncio event loop:
 
     - ``ALL``: start every enabled process (single-container / dev default).
-    - ``API``: start everything EXCEPT market-data publishers and delegate
-      workloads — the backend container keeps the broker, executors,
-      strategies, and API while dedicated coordinators own the excluded
-      workloads.
-    - ``FEED``: start ONLY market-data publishers — the dedicated feed
+    - ``API``: start non-strategy workloads EXCEPT market-data publishers and
+      delegate workloads, plus effective strategies only when
+      ``STRATEGIES_EMBEDDED`` is not false.
+    - ``FEED``: start ONLY non-strategy market-data publishers — the dedicated feed
       container. Used by the publishers-only feed CLI entrypoint, which
       runs each publisher as its own OS process; the FastAPI server is
       never launched with this profile.
-    - ``DELEGATE``: start ONLY generic delegate runner workloads in the
+    - ``DELEGATE``: start ONLY non-strategy generic delegate runner workloads in the
       dedicated delegate engine. The API profile excludes these workloads
       so one enabled config has exactly one owning coordinator.
 
     A market-data publisher is any registered process whose tags carry
     both ``"market-data"`` and ``"publisher"``.
 
-    ``STRATEGY`` selects ONLY role-STRATEGY processes — the dedicated
-    strategies container (``snapper strategies-engine``) runs them as
-    THREAD-mode tasks off the backend loop; the backend then sets
-    ``STRATEGIES_EMBEDDED=false`` so it stops owning them.
+    ``STRATEGY`` selects ONLY effective role-STRATEGY processes — the dedicated
+    strategies container (``snapper strategies-engine``) runs each in its
+    persisted mode; the backend then sets ``STRATEGIES_EMBEDDED=false`` so it
+    stops owning them. Effective STRATEGY role takes precedence over incidental
+    publisher, delegate, or broker tags on every profile.
     """
 
     ALL = "all"

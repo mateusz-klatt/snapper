@@ -176,8 +176,9 @@ snapper executor --exchange walutomat
 
 Starts the direct Kraken market data publisher helper via WebSocket.
 For the dedicated feed-container topology, use `snapper feed-engine`
-instead; it starts every enabled market-data publisher from the process
-registry as a supervised subprocess.
+instead; it starts every enabled non-strategy market-data publisher from
+the process registry as a supervised subprocess. Effective STRATEGY role
+takes precedence over publisher tags.
 
 ```bash
 snapper feed [OPTIONS]
@@ -199,7 +200,8 @@ snapper feed --symbols "BTC-USD,ETH-USD"
 
 Runs the dedicated feed-container entrypoint. It syncs the process
 registry, starts enabled market-data publishers as OS subprocesses,
-and exits non-zero if any supervised publisher crashes so the
+after excluding effective STRATEGY rows, and exits non-zero if any supervised
+publisher crashes so the
 orchestrator restarts the feed container. It does not start a broker;
 publisher subprocesses connect to the backend's configured
 `ZMQ_BROKER_*` endpoints. Per-process RSS/CPU summary events are emitted
@@ -213,9 +215,11 @@ snapper feed-engine
 ### `strategies-engine`
 
 Runs the dedicated strategies-container entrypoint. It syncs the process
-registry (including `STRATEGY_EXTRA_PACKAGES` mounts), then starts every
-role-`STRATEGY` process THREAD-mode inside this container exactly as they
-ran embedded in the backend (boot wallet/grant scope enforcement,
+registry (including `STRATEGY_EXTRA_PACKAGES` mounts), then attempts every
+enabled process strictly classified as `STRATEGY` from its persisted row plus
+the boot registry snapshot and whose boot scope passes. Each runs in its
+persisted mode (built-ins default to THREAD), exactly as it ran embedded in the
+backend (boot wallet/grant scope enforcement,
 watchdog, parking). Set `STRATEGIES_EMBEDDED=false` on the backend so it
 stops owning strategies, and run this container with
 `PROCESS_AUTOSTART_PROFILE=strategy` (required for the reconcile loop that

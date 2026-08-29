@@ -621,7 +621,7 @@ async def _run_feed_engine() -> str | None:
 
     Initialises a DB-backed settings service, discovers the process
     registry, syncs it to the database, then starts every enabled
-    market-data publisher as its own OS subprocess
+    non-strategy market-data publisher as its own OS subprocess
     (:meth:`ProcessLauncherService.start_feed_publishers`). Blocks until
     either a shutdown signal or an unexpected publisher crash, then stops
     all publishers and disposes the settings service. The ZMQ broker is
@@ -684,7 +684,8 @@ async def _run_feed_engine() -> str | None:
         else:
             typer.echo(
                 "Feed engine: reconcile loop disabled (PROCESS_AUTOSTART_PROFILE is not 'feed'); "
-                "the loop is only safe when this node owns exactly the publishers.",
+                "the loop is only safe when this node owns exactly the "
+                "non-strategy publishers.",
                 err=True,
             )
         typer.echo(
@@ -704,14 +705,15 @@ async def _run_feed_engine() -> str | None:
 
 @app.command(name="feed-engine")
 def feed_engine() -> None:
-    """Run the dedicated feed container: all market-data publishers as processes.
+    """Run the feed container: non-strategy market-data publishers as processes.
 
-    Each market-data publisher is launched as its own OS subprocess
+    Each non-strategy market-data publisher is launched as its own OS subprocess
     (``mode=PROCESS``) so it gets a dedicated CPU core and event loop,
     off the FastAPI backend's loop. Intended to run as a separate
     container alongside the API/trading backend; set
     ``PROCESS_AUTOSTART_PROFILE=api`` on the backend so it no longer
-    starts the publishers itself.
+    starts non-strategy publishers itself. Effective STRATEGY role takes
+    precedence over incidental publisher tags and remains strategy-owned.
 
     Exits non-zero if a supervised publisher crashes so the orchestrator
     (``restart: unless-stopped``) restarts the whole container, respawning
@@ -733,11 +735,12 @@ async def _run_strategies_engine() -> None:
     initialises the DB-backed settings service, discovers the registry
     (including ``STRATEGY_EXTRA_PACKAGES`` mounts), syncs it, then runs
     :meth:`ProcessLauncherService.start_all_processes` under the
-    ``strategy`` autostart profile — strategies start THREAD-mode with
-    the full boot scope enforcement, watchdog, and parking semantics
-    they had inside the backend. A crashed strategy is watchdog-managed
-    (parked on budget exhaustion), never container-fatal: strategies are
-    role STRATEGY, so only a CORE startup failure exits non-zero.
+    ``strategy`` autostart profile — strategies start in their persisted
+    mode (built-ins default to THREAD) with the full boot scope enforcement,
+    watchdog, and parking semantics they had inside the backend. A crashed
+    strategy is watchdog-managed (parked on budget exhaustion), never
+    container-fatal: strategies are role STRATEGY, so only a CORE startup
+    failure exits non-zero.
 
     Two engine-local services keep the container a first-class bus
     citizen:
@@ -747,9 +750,10 @@ async def _run_strategies_engine() -> None:
       instead of degrading to its DB poll; delegate-offline and
       caps-violation handling deliberately stay on the FastAPI server.
     - A periodic summary loop emitting the launcher's cross-coordinator
-      snapshot every 5s (THREAD-mode strategies have no native-process
-      monitor, and the API's RemoteSummaryCache treats snapshots stale
-      after 15s) — including the zero-strategies case.
+      snapshot every 5s, independent of the native-process monitor
+      (THREAD-mode strategies have no such monitor, and the API's
+      RemoteSummaryCache treats snapshots stale after 15s) — including
+      the zero-strategies case.
     """
     settings = get_settings()
     settings_service = await get_settings_service(settings.db_url, settings.zmq_broker_xsub)
@@ -860,10 +864,11 @@ async def _reconcile_loop(launcher: ProcessLauncherService) -> None:
 def strategies_engine() -> None:
     """Run the dedicated strategies container: role-STRATEGY processes.
 
-    Strategies run THREAD-mode inside this container exactly as they ran
-    in the backend (boot wallet/grant scope enforcement, watchdog,
-    parking), while the backend sets ``STRATEGIES_EMBEDDED=false`` so it
-    stops owning them. Requires ``PROCESS_AUTOSTART_PROFILE=strategy``.
+    Strategies run in their persisted mode (built-ins default to THREAD)
+    exactly as they ran in the backend (boot wallet/grant scope enforcement,
+    watchdog, parking), while the backend sets
+    ``STRATEGIES_EMBEDDED=false`` so it stops owning them. Requires
+    ``PROCESS_AUTOSTART_PROFILE=strategy``.
 
     Exits non-zero only when a CORE process fails to start (strategy
     crashes are watchdog-managed and, after the restart budget, parked —

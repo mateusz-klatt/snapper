@@ -885,7 +885,12 @@ def test_delegate_spawn_receives_only_allowlisted_environment(
         return DummyProcess(initial_returncode=None)
 
     def fake_registered_processes() -> dict[str, object]:
-        return {"delegate_runner": object()}
+        return {
+            "delegate_runner": types.SimpleNamespace(
+                class_ref=ProcessInstanceInfo,
+                class_path=("snapper.application.process_manager.models.ProcessInstanceInfo"),
+            )
+        }
 
     monkeypatch.setattr(spawner_module, "is_delegate_config", fake_is_delegate_config)
     monkeypatch.setattr(

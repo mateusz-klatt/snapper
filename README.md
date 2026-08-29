@@ -617,8 +617,9 @@ behind the `delegate` profile and is not part of the default stack.
   overrun PostgreSQL connection limits.
 - `snapper-strategies` — dedicated strategies container
   (`PROCESS_AUTOSTART_PROFILE=strategy`, `command: ["strategies-engine"]`).
-  Runs role-STRATEGY processes THREAD-mode with the same boot scope
-  enforcement and watchdog they had in the backend; mounts
+  Runs effective role-STRATEGY processes in their persisted mode with the same
+  boot scope enforcement and watchdog they had in the backend; effective role
+  takes precedence over incidental publisher/delegate/broker tags. It mounts
   `./proprietary` read-only and imports `STRATEGY_EXTRA_PACKAGES` so
   out-of-tree strategies register. The backend sets
   `STRATEGIES_EMBEDDED=false` so the same strategy can never run twice.

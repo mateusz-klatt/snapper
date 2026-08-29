@@ -31,8 +31,10 @@ Example:
 
 import json
 from collections.abc import Container
+from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import Annotated
@@ -60,6 +62,7 @@ from snapper.api.schemas.process import ProcessCreatedInfo
 from snapper.api.schemas.process import ProcessCreateRequest
 from snapper.api.schemas.process import ProcessCreateResponse
 from snapper.api.schemas.process import ProcessDesiredStateAction
+from snapper.api.schemas.process import ProcessDesiredStateBody
 from snapper.api.schemas.process import ProcessDesiredStateData
 from snapper.api.schemas.process import ProcessDesiredStateRequest
 from snapper.api.schemas.process import ProcessDesiredStateResponse
@@ -78,15 +81,26 @@ from snapper.application.process_manager.config_resolver import resolve_mode
 from snapper.application.process_manager.executor_naming import is_executor_instance
 from snapper.application.process_manager.executor_naming import is_executor_template
 from snapper.application.process_manager.executor_naming import parent_template_for_instance
+from snapper.application.process_manager.executor_naming import uses_executor_template_runtime
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
+from snapper.application.process_manager.models import ProcessRegistryEntry
+from snapper.application.process_manager.models import ProcessStartAttestation
 from snapper.application.process_manager.models import RegisterableProcess
+from snapper.application.process_manager.models import process_configuration_digest
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.application.process_manager.strategy_scope import StrategyGrantScopeError
+from snapper.application.process_manager.strategy_scope import StrategyOperatorCatalog
 from snapper.application.process_manager.strategy_scope import StrategyOperatorScopeError
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
 from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryCatalog
+from snapper.application.process_manager.strategy_scope import StrategyProcessRegistryContext
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.process_manager.strategy_scope import build_strategy_operator_catalog
+from snapper.application.process_manager.strategy_scope import (
+    build_strategy_process_registry_catalog,
+)
 from snapper.application.process_manager.strategy_scope import classify_strategy_process
 from snapper.application.process_manager.strategy_scope import (
     enforce_classified_strategy_scope_complete,
@@ -97,16 +111,21 @@ from snapper.application.process_manager.strategy_scope import (
 )
 from snapper.application.process_manager.strategy_scope import enforce_wallet_grant_exists
 from snapper.application.process_manager.strategy_scope import find_uncovered_outputs
+from snapper.application.process_manager.strategy_scope import has_strategy_operator_label_reference
 from snapper.application.process_manager.strategy_scope import (
     reference_identity_params_for_registry_name,
 )
 from snapper.application.process_manager.strategy_scope import resolve_role_for_class_path
+from snapper.application.process_manager.strategy_scope import (
+    resolve_strategy_operator_public_id_from_catalog,
+)
 from snapper.auth.dependencies import enforce_permission
 from snapper.auth.dependencies import enforce_permissions
 from snapper.auth.dependencies import require_any_permission
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
+from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -139,7 +158,8 @@ _PROCESS_FORBIDDEN_RESPONSE: dict[int | str, dict[str, Any]] = {
 _PROCESS_START_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"description": _PROCESS_INVALID_REQUEST_DESCRIPTION},
     403: {"description": _PROCESS_SCOPE_DENIED_DESCRIPTION},
-    422: {"description": "Bare executor template — start a per-wallet instance instead"},
+    409: {"description": "Persisted process configuration conflict"},
+    422: {"description": "Reserved executor template or runtime identity"},
 }
 _PROCESS_DESIRED_STATE_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"description": _PROCESS_INVALID_REQUEST_DESCRIPTION},
@@ -493,14 +513,14 @@ def _count_configured_process(
     is_running, _coordinator, _managed_remotely = _resolve_ownership(
         factory, cache, config, local_running=config.name in running_names
     )
-    if "feed_publisher" in config.name:
-        counters.feeds_total += 1
-        counters.feeds_running += int(is_running)
-    elif config.role is ProcessRoleEnum.STRATEGY:
+    if is_executor_template(config.name):
+        return
+    if config.role is ProcessRoleEnum.STRATEGY:
         counters.strategies_total += 1
         counters.strategies_running += int(is_running)
-    elif is_executor_template(config.name):
-        return
+    elif "feed_publisher" in config.name:
+        counters.feeds_total += 1
+        counters.feeds_running += int(is_running)
     elif config.name == "zmq_broker":
         counters.brokers_total += 1
         counters.brokers_running += int(_broker_running(config.name in running_names, cache))
@@ -574,13 +594,29 @@ def get_repository_for_processes() -> Repository:
     return get_repository(settings.db_url)
 
 
+async def _read_persisted_process_setting_value(
+    repo: Repository,
+    name: str,
+) -> str | None:
+    """Read the exact active Setting value for one configured process."""
+    if not isinstance(repo, SQLAlchemyRepository):
+        return None
+    config_key = f"process_{name}"
+    async with repo.session() as session:
+        result = await session.execute(
+            select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
+        )
+        setting = result.scalar_one_or_none()
+    return None if setting is None else setting.value
+
+
 async def _read_persisted_strategy_parameters(
     repo: Repository, name: str
 ) -> dict[str, object] | None:
-    """Read the persisted process configuration for ``name``.
+    """Read and decode the persisted process configuration for ``name``.
 
-    Returns a dict with ``class_path``, ``parameters``, ``role``, and
-    ``template`` keys when the persisted ``process_<name>`` settings row
+    Returns a dict with ``class_path``, ``method``, ``parameters``, ``role``,
+    and ``template`` keys when the persisted ``process_<name>`` settings row
     exists, otherwise None. Mirrors the launcher's ``start_process_by_name``
     DB read so the start endpoint can re-validate the same effective
     parameters the launcher will hand to the process constructor. The
@@ -588,29 +624,24 @@ async def _read_persisted_strategy_parameters(
     from) lets scope resolution look declared identity metadata up by
     registry name even when the instance name is not itself registered.
     """
-    if not isinstance(repo, SQLAlchemyRepository):
+    setting_value = await _read_persisted_process_setting_value(repo, name)
+    if setting_value is None:
         return None
-
-    config_key = f"process_{name}"
-    async with repo.session() as session:
-        result = await session.execute(
-            select(Setting).where(Setting.key == config_key, *where_active_now(Setting))
-        )
-        setting = result.scalar_one_or_none()
-        if setting is None:
-            return None
-        try:
-            config_dict = json.loads(setting.value)
-        except json.JSONDecodeError:
-            return None
+    try:
+        config_dict = json.loads(setting_value)
+    except json.JSONDecodeError:
+        return None
     if not isinstance(config_dict, dict):
         return None
     parameters = config_dict.get("parameters") or {}
     class_path = config_dict.get("class") or config_dict.get("class_path") or ""
+    method = config_dict.get("method", "start")
     role = config_dict.get("role")
     template = config_dict.get("template")
     return {
         "class_path": class_path,
+        "configuration_digest": process_configuration_digest(setting_value),
+        "method": method,
         "parameters": parameters,
         "role": role,
         "template": template,
@@ -630,26 +661,30 @@ def _reject_executor_template_start(name: str) -> None:
     )
 
 
-async def _classify_persisted_process_for_start(
-    repo: Repository, name: str
-) -> tuple[StrategyProcessClassification | None, dict[str, object] | None]:
+async def _classify_persisted_process_for_start(repo: Repository, name: str) -> tuple[
+    StrategyProcessClassification | None,
+    dict[str, object] | None,
+    ProcessStartAttestation | None,
+]:
     """Classify the persisted process row used by the start endpoint."""
     persisted = await _read_persisted_strategy_parameters(repo, name)
     if persisted is None:
-        return None, None
+        return None, None, None
     raw_role = persisted.get("role")
     raw_params = persisted.get("parameters")
     class_path = persisted.get("class_path")
+    method = persisted.get("method")
+    configuration_digest = persisted.get("configuration_digest")
     persisted_template = persisted.get("template")
-    registry_name = (
-        persisted_template if isinstance(persisted_template, str) and persisted_template else name
-    )
     try:
         classification = classify_strategy_process(
             raw_role=raw_role,
             class_path=class_path,
             raw_parameters=raw_params,
-            registry_name=registry_name,
+            registry_context=StrategyProcessRegistryContext(
+                registry_name=name,
+                registry_fallback_name=persisted_template,
+            ),
         )
     except StrategyScopeError as exc:
         raise HTTPException(
@@ -657,7 +692,17 @@ async def _classify_persisted_process_for_start(
             detail=exc.detail,
         ) from exc
     raw_params_dict = cast(dict[str, object], raw_params) if isinstance(raw_params, dict) else None
-    return classification, raw_params_dict
+    attestation = ProcessStartAttestation(
+        exists=True,
+        configuration_digest=(
+            configuration_digest if isinstance(configuration_digest, str) else None
+        ),
+        treat_as_strategy=classification.treat_as_strategy,
+        class_path=class_path,
+        method=method,
+        template=persisted_template,
+    )
+    return classification, raw_params_dict, attestation
 
 
 async def _find_configured_process(
@@ -677,16 +722,52 @@ async def _find_configured_process(
     return next((config for config in configs if config.name == name), None)
 
 
+def _classify_configured_process(
+    config: ProcessConfigModel,
+    raw_parameters: object | None = None,
+) -> StrategyProcessClassification:
+    """Strictly classify one launcher-catalogue row for a lifecycle mutation.
+
+    Args:
+        config: Configured process selected by exact name.
+        raw_parameters: Optional replacement parameters for a proposed update.
+
+    Returns:
+        Trusted effective strategy classification.
+
+    Raises:
+        HTTPException: 400 when registry identities or parameters conflict.
+    """
+    parameters = config.parameters if raw_parameters is None else raw_parameters
+    try:
+        return classify_strategy_process(
+            raw_role=config.role,
+            class_path=config.class_path,
+            raw_parameters=parameters,
+            registry_context=StrategyProcessRegistryContext(
+                registry_name=config.name,
+                registry_fallback_name=config.template,
+            ),
+        )
+    except StrategyScopeError as exc:
+        raise HTTPException(status_code=400, detail=exc.detail) from exc
+
+
 async def _classify_process_for_start(
     repo: Repository,
     factory: ProcessLauncherService,
     name: str,
-) -> tuple[StrategyProcessClassification | None, dict[str, object] | None]:
+) -> tuple[
+    StrategyProcessClassification | None,
+    dict[str, object] | None,
+    ProcessStartAttestation,
+]:
     """Classify a start target using persisted data, then launcher data.
 
-    The repository row is authoritative when available. A launcher-catalogue
-    fallback covers non-SQL repositories and live configurations. Both paths
-    use the same fail-closed strategy-shape classifier.
+    The repository row is authoritative for SQL repositories, including an
+    observed absence. A launcher-catalogue fallback covers only non-SQL
+    repositories and live configurations. Both paths use the same fail-closed
+    strategy-shape classifier.
 
     Args:
         repo: Repository used for the direct persisted-row read.
@@ -695,28 +776,120 @@ async def _classify_process_for_start(
 
     Returns:
         Strategy classification and mutable parameter copy when the target is
-        known, otherwise ``(None, None)``.
+        known, otherwise an absent-target attestation with no classification
+        or parameters.
 
     Raises:
-        HTTPException: 400 when a process has an ambiguous strategy shape.
+        HTTPException: 400 when a process has an ambiguous strategy shape, or
+            409 when a persisted row occupies a synthetic executor identity.
     """
-    classification, raw_params = await _classify_persisted_process_for_start(repo, name)
+    if is_executor_instance(name):
+        setting_value = await _read_persisted_process_setting_value(repo, name)
+        if setting_value is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Process name '{name}' is reserved for a synthetic "
+                    "per-wallet executor instance"
+                ),
+            )
+        return (
+            None,
+            None,
+            ProcessStartAttestation(
+                exists=False,
+                configuration_digest=None,
+                treat_as_strategy=False,
+                class_path=None,
+                method=None,
+                template=None,
+            ),
+        )
+    classification, raw_params, attestation = await _classify_persisted_process_for_start(
+        repo,
+        name,
+    )
     if classification is not None:
-        return classification, raw_params
+        assert attestation is not None
+        if isinstance(attestation.template, str) and (
+            is_executor_template(attestation.template) or is_executor_instance(attestation.template)
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Process '{name}' cannot launch from executor template "
+                    f"'{attestation.template}'"
+                ),
+            )
+        if uses_executor_template_runtime(
+            name,
+            attestation.template,
+            attestation.class_path,
+            get_registered_processes(),
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Process '{name}' cannot use a credential-backed executor runtime",
+            )
+        return classification, raw_params, attestation
+    if isinstance(repo, SQLAlchemyRepository):
+        return (
+            None,
+            None,
+            ProcessStartAttestation(
+                exists=False,
+                configuration_digest=None,
+                treat_as_strategy=False,
+                class_path=None,
+                method=None,
+                template=None,
+            ),
+        )
     config = await _find_configured_process(factory, name)
     if config is None:
-        return None, None
-    fallback_params: dict[str, object] = dict(config.parameters)
-    try:
-        fallback_classification = classify_strategy_process(
-            raw_role=config.role,
-            class_path=config.class_path,
-            raw_parameters=fallback_params,
-            registry_name=config.template or name,
+        return (
+            None,
+            None,
+            ProcessStartAttestation(
+                exists=False,
+                configuration_digest=None,
+                treat_as_strategy=False,
+                class_path=None,
+                method=None,
+                template=None,
+            ),
         )
-    except StrategyScopeError as exc:
-        raise HTTPException(status_code=400, detail=exc.detail) from exc
-    return fallback_classification, fallback_params
+    if isinstance(config.template, str) and (
+        is_executor_template(config.template) or is_executor_instance(config.template)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Process '{name}' cannot launch from executor template '{config.template}'",
+        )
+    if uses_executor_template_runtime(
+        config.name,
+        config.template,
+        config.class_path,
+        get_registered_processes(),
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(f"Process '{name}' cannot use a credential-backed executor runtime"),
+        )
+    fallback_classification = _classify_configured_process(config)
+    fallback_attestation = ProcessStartAttestation(
+        exists=True,
+        configuration_digest=None,
+        treat_as_strategy=fallback_classification.treat_as_strategy,
+        class_path=config.class_path,
+        method=config.method,
+        template=config.template,
+    )
+    return (
+        fallback_classification,
+        fallback_classification.parameters,
+        fallback_attestation,
+    )
 
 
 async def _resolve_process_role_for_stop(
@@ -739,10 +912,15 @@ async def _resolve_process_role_for_stop(
         Resolved process role, or ``None`` for an unknown target.
     """
     live_role = factory.process_roles.get(name)
-    if isinstance(live_role, ProcessRoleEnum):
+    if live_role is ProcessRoleEnum.STRATEGY:
         return live_role
     config = await _find_configured_process(factory, name)
-    return config.role if config is not None else None
+    if config is None:
+        return live_role if isinstance(live_role, ProcessRoleEnum) else None
+    classification = _classify_configured_process(config)
+    if classification.treat_as_strategy:
+        return ProcessRoleEnum.STRATEGY
+    return live_role if isinstance(live_role, ProcessRoleEnum) else config.role
 
 
 def _classification_treats_as_strategy(
@@ -919,6 +1097,113 @@ async def _enforce_strategy_scope(
     parameters.update(cast(dict[str, object], scope.parameters))
 
 
+def _has_global_desk_read_scope(principal: AuthPrincipal) -> bool:
+    """Return whether a read principal has explicit global desk visibility."""
+    return has_effective_permission(
+        principal.role,
+        principal.permissions,
+        principal.permission_scope_version,
+        Permission.IMPERSONATE_OPERATOR,
+    )
+
+
+def _strategy_config_visible_to_principal(
+    config: ProcessConfigModel,
+    principal: AuthPrincipal,
+    catalog: StrategyOperatorCatalog,
+) -> bool:
+    """Return whether one strategy-like row belongs in a desk-scoped read."""
+    try:
+        operator_public_id = resolve_strategy_operator_public_id_from_catalog(
+            config.parameters,
+            catalog,
+        )
+    except StrategyScopeError:
+        return False
+    return operator_public_id in principal.operator_public_ids
+
+
+def _strategy_read_scope(
+    config: ProcessConfigModel,
+    registry_catalog: StrategyProcessRegistryCatalog,
+) -> Literal["shared", "strategy", "invalid"]:
+    """Classify one row for fail-closed desk read projection."""
+    if is_executor_template(config.name) or is_executor_instance(config.name):
+        return "shared"
+    if config.role is ProcessRoleEnum.STRATEGY:
+        return "strategy"
+    try:
+        classification = classify_strategy_process(
+            raw_role=config.role,
+            class_path=config.class_path,
+            raw_parameters=config.parameters,
+            registry_context=StrategyProcessRegistryContext(
+                registry_name=config.name,
+                registry_fallback_name=config.template,
+                registry_catalog=registry_catalog,
+            ),
+            conservative_read_projection=True,
+        )
+    except StrategyScopeError:
+        return "invalid"
+    return "strategy" if classification.treat_as_strategy else "shared"
+
+
+async def _visible_process_configs(
+    configs: Sequence[ProcessConfigModel],
+    principal: AuthPrincipal,
+    repo: Repository,
+    *,
+    include_shared: bool = True,
+    registry_catalog: StrategyProcessRegistryCatalog | None = None,
+) -> list[ProcessConfigModel]:
+    """Return visible rows from one consistent registry and desk snapshot."""
+    has_global_scope = _has_global_desk_read_scope(principal)
+    if has_global_scope and include_shared:
+        return list(configs)
+    process_registry_catalog = registry_catalog or build_strategy_process_registry_catalog()
+    scoped_configs = [
+        (config, _strategy_read_scope(config, process_registry_catalog)) for config in configs
+    ]
+    if has_global_scope:
+        return [config for config, read_scope in scoped_configs if read_scope == "strategy"]
+    needs_operator_catalog = any(
+        read_scope == "strategy" and has_strategy_operator_label_reference(config.parameters)
+        for config, read_scope in scoped_configs
+    )
+    operators = (
+        await repo.list_active_operators(datetime.now(UTC)) if needs_operator_catalog else []
+    )
+    operator_catalog = build_strategy_operator_catalog(operators)
+    return [
+        config
+        for config, read_scope in scoped_configs
+        if (include_shared and read_scope == "shared")
+        or (
+            read_scope == "strategy"
+            and _strategy_config_visible_to_principal(
+                config,
+                principal,
+                operator_catalog,
+            )
+        )
+    ]
+
+
+def _configured_response_parameters(parameters: object) -> JsonObject:
+    """Return a response-safe parameter object without mutating persisted data."""
+    if not isinstance(parameters, dict):
+        return {}
+    return cast(JsonObject, parameters)
+
+
+def _configured_response_template(config: ProcessConfigModel) -> str:
+    """Return the usable registry identity exposed by the configured read."""
+    if isinstance(config.template, str) and config.template:
+        return config.template
+    return config.name
+
+
 @router.get("/available")
 async def list_available_processes(
     request: Request,
@@ -959,6 +1244,7 @@ async def list_configured_processes(
     request: Request,
     factory: Annotated[ProcessLauncherService, Depends(get_process_factory)],
     cache: Annotated[RemoteSummaryCache | None, Depends(get_remote_summary_cache)],
+    repo: Annotated[Repository, Depends(get_repository_for_processes)],
     _user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_PROCESSES))],
 ) -> ConfiguredProcessesResponse:
     """List configured processes — DB templates plus runtime per-wallet instances.
@@ -981,16 +1267,38 @@ async def list_configured_processes(
     render feed-container-owned publishers as running (via the
     cross-coordinator summary cache) and disable Start/Stop on them
     instead of spawning a duplicate publisher in the API container.
+
+    Strategy and fail-closed strategy-shaped rows are projected before runtime
+    status work. A concrete persisted operator identity must match the caller's
+    desk set; a label reference must resolve uniquely in one active catalogue
+    snapshot and then match that set. Shared infrastructure and synthetic
+    executor instances remain global. An effective ``IMPERSONATE_OPERATOR``
+    principal sees every scope row, including malformed owners, parameter
+    containers, and templates, as the explicit repair path. Structurally
+    invalid parameter containers and templates receive response-only safe
+    fallbacks; the stored configuration is unchanged.
     """
     sid, seq, pid, ts = _mint_provenance(request)
     configs = await factory.get_process_configs()
+    registry_catalog = build_strategy_process_registry_catalog()
+    visible_configs = await _visible_process_configs(
+        configs,
+        _user,
+        repo,
+        registry_catalog=registry_catalog,
+    )
     processes: list[ConfiguredProcess] = []
-    for config in configs:
+    for config in visible_configs:
+        ownership_config = (
+            replace(config, role=ProcessRoleEnum.STRATEGY)
+            if _strategy_read_scope(config, registry_catalog) != "shared"
+            else config
+        )
         is_template_row = is_executor_template(config.name)
         kind: Literal["template", "instance"] = "template" if is_template_row else "instance"
         local_running = False if is_template_row else config.name in factory.started_processes
         running, coordinator, managed_remotely = _resolve_configured_ownership(
-            factory, cache, config, local_running=local_running
+            factory, cache, ownership_config, local_running=local_running
         )
         active_public_id = None if is_template_row else factory.active_runs.get(config.name)
         processes.append(
@@ -1004,10 +1312,10 @@ async def list_configured_processes(
                 mode=config.mode,
                 class_path=config.class_path,
                 method=config.method,
-                parameters=config.parameters,
+                parameters=_configured_response_parameters(config.parameters),
                 note=config.note,
                 lifecycle=config.lifecycle,
-                role=config.role,
+                role=ownership_config.role,
                 tags=list(config.tags),
                 parameters_schema=config.parameters_schema,
                 running=running,
@@ -1016,10 +1324,14 @@ async def list_configured_processes(
                 kind=kind,
                 wallet_public_id=None,
                 parent_template=None,
-                template=config.template or config.name,
+                template=_configured_response_template(config),
                 coordinator=coordinator,
                 coordinator_label=_configured_coordinator_label(
-                    factory, cache, config, coordinator, managed_remotely=managed_remotely
+                    factory,
+                    cache,
+                    ownership_config,
+                    coordinator,
+                    managed_remotely=managed_remotely,
                 ),
                 managed_remotely=managed_remotely,
             )
@@ -1102,11 +1414,20 @@ async def get_process_summary(
         Process summary with counts per category.
     """
     configs = await factory.get_process_configs()
+    registry_catalog = build_strategy_process_registry_catalog()
+    effective_configs = [
+        (
+            replace(config, role=ProcessRoleEnum.STRATEGY)
+            if _strategy_read_scope(config, registry_catalog) != "shared"
+            else config
+        )
+        for config in configs
+    ]
     running = factory.started_processes
 
-    counters = _build_process_summary_counts(factory, cache, configs, running)
+    counters = _build_process_summary_counts(factory, cache, effective_configs, running)
     local_items = await factory.build_process_summary_items()
-    items = _union_process_summary_items(factory, cache, configs, local_items)
+    items = _union_process_summary_items(factory, cache, effective_configs, local_items)
     sid, seq, pid, ts = _mint_provenance(request)
     data = ProcessSummaryData(
         session_id=sid,
@@ -1130,6 +1451,43 @@ async def get_process_summary(
     )
 
 
+def _resolve_allowed_create_template(
+    name: str,
+    template_name: str,
+    registry: Mapping[str, ProcessRegistryEntry],
+) -> ProcessRegistryEntry:
+    """Resolve a non-executor registry template for ordinary persistence."""
+    if (
+        is_executor_instance(name)
+        or is_executor_template(name)
+        or is_executor_template(template_name)
+        or is_executor_instance(template_name)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Executor templates and synthetic per-wallet instance names "
+                "cannot be used to create ordinary process configurations"
+            ),
+        )
+    entry = registry.get(template_name)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Template '{template_name}' not found")
+    if uses_executor_template_runtime(
+        name,
+        template_name,
+        entry.class_path,
+        registry,
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Ordinary process configurations cannot use a credential-backed executor runtime"
+            ),
+        )
+    return entry
+
+
 @router.post(
     "",
     status_code=201,
@@ -1138,6 +1496,7 @@ async def get_process_summary(
         403: {"description": _PROCESS_SCOPE_DENIED_DESCRIPTION},
         404: {"description": "Template not found"},
         409: {"description": "Process name already exists"},
+        422: {"description": "Reserved executor identity"},
     },
     openapi_extra=openapi_schema(ProcessCreateRequest),
 )
@@ -1177,9 +1536,11 @@ async def create_process_configuration(
     """
     payload = body.payload
     registry = get_registered_processes()
-    entry = registry.get(payload.template)
-    if entry is None:
-        raise HTTPException(status_code=404, detail=f"Template '{payload.template}' not found")
+    entry = _resolve_allowed_create_template(
+        payload.name,
+        payload.template,
+        registry,
+    )
     cls: type[RegisterableProcess] = entry.class_ref
     try:
         base_parameters = cls.get_default_parameters(settings)
@@ -1189,10 +1550,36 @@ async def create_process_configuration(
         base_parameters.update(payload.parameters)
     final_mode = payload.mode or resolve_mode(entry.mode, payload.name)
     final_enabled = entry.enabled if payload.enabled is None else payload.enabled
-    if entry.role is ProcessRoleEnum.STRATEGY:
+    primary_entry = registry.get(payload.name)
+    if primary_entry is not None and primary_entry.role.value != entry.role.value:
+        raise HTTPException(
+            status_code=400,
+            detail="conflicting persisted process registry roles",
+        )
+    registry_catalog = build_strategy_process_registry_catalog(registry)
+    try:
+        classification = classify_strategy_process(
+            raw_role=entry.role,
+            class_path=entry.class_path,
+            raw_parameters=base_parameters,
+            registry_context=StrategyProcessRegistryContext(
+                registry_name=payload.name,
+                registry_fallback_name=payload.template,
+                registry_catalog=registry_catalog,
+            ),
+        )
+    except StrategyScopeError as exc:
+        raise HTTPException(status_code=400, detail=exc.detail) from exc
+    if classification.treat_as_strategy:
         enforce_permission(user, Permission.CONFIGURE_STRATEGIES)
         if final_enabled:
             enforce_permission(user, Permission.START_STRATEGIES)
+        await _enforce_strategy_scope(
+            base_parameters,
+            ProcessRoleEnum.STRATEGY,
+            user,
+            repo,
+        )
     else:
         enforce_permission(user, Permission.MANAGE_PROCESSES)
     try:
@@ -1332,7 +1719,11 @@ async def start_process(
     _reject_executor_template_start(name)
     payload = body.payload
     overrides = payload.parameters or {}
-    classification, raw_params = await _classify_process_for_start(repo, factory, name)
+    classification, raw_params, attestation = await _classify_process_for_start(
+        repo,
+        factory,
+        name,
+    )
     treat_as_strategy = _classification_treats_as_strategy(classification)
     enforce_permission(
         user,
@@ -1351,6 +1742,7 @@ async def start_process(
         name=name,
         mode=payload.mode,
         parameters=launch_parameters,
+        expected_attestation=attestation,
     )
     sid, seq, pid, ts = _mint_provenance(http_request)
     data = ProcessStartData(
@@ -1418,12 +1810,11 @@ async def stop_process(
 
 
 def _enforce_desired_state_permission(
-    config: ProcessConfigModel,
+    is_strategy: bool,
     action: ProcessDesiredStateAction,
     principal: AuthPrincipal,
 ) -> bool:
     """Enforce the action-specific permission and return strategy classification."""
-    is_strategy = config.role is ProcessRoleEnum.STRATEGY
     if not is_strategy:
         enforce_permission(principal, Permission.MANAGE_PROCESSES)
         return False
@@ -1440,20 +1831,62 @@ def _enforce_desired_state_permission(
     return True
 
 
+def _classify_desired_state_target(
+    config: ProcessConfigModel,
+) -> StrategyProcessClassification:
+    """Classify a desired-state target, conservatively for stop-only rows."""
+    if not config.stop_only:
+        return _classify_configured_process(config)
+    read_scope = _strategy_read_scope(
+        config,
+        build_strategy_process_registry_catalog(),
+    )
+    treat_as_strategy = read_scope != "shared"
+    return StrategyProcessClassification(
+        treat_as_strategy=treat_as_strategy,
+        parameters=(dict(config.parameters) if treat_as_strategy else None),
+        row_role=config.role,
+        registry_role=None,
+    )
+
+
 async def _desired_state_values(
     config: ProcessConfigModel,
-    action: ProcessDesiredStateAction,
-    restart_nonce: str | None,
+    classification: StrategyProcessClassification,
+    payload: ProcessDesiredStateBody,
     principal: AuthPrincipal,
     repo: Repository,
 ) -> tuple[bool | None, str | None]:
     """Resolve the persisted enabled flag and restart generation."""
+    action = payload.action
+    restart_nonce = payload.restart_nonce
     if action == "enable":
-        if config.role is ProcessRoleEnum.STRATEGY:
-            await _enforce_strategy_scope(dict(config.parameters), config.role, principal, repo)
+        if config.stop_only:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Process '{config.name}' has a damaged disabled configuration; "
+                    "repair it before enabling"
+                ),
+            )
+        if classification.treat_as_strategy:
+            await _enforce_strategy_scope(
+                dict(config.parameters),
+                ProcessRoleEnum.STRATEGY,
+                principal,
+                repo,
+            )
         return True, None
     if action == "disable":
         return False, None
+    if config.stop_only:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Process '{config.name}' has a damaged disabled configuration; "
+                "repair it before restarting"
+            ),
+        )
     if not config.enabled:
         raise HTTPException(
             status_code=409,
@@ -1506,7 +1939,10 @@ async def set_process_desired_state(
     per-wallet executor instance has no ``process_<name>`` Setting (404), and
     a bare executor template is config-only and never runnable (422). A
     ``restart`` requires the process to be enabled (409) and a client-minted
-    ``restart_nonce`` (422) so a retried request cannot double-bounce.
+    ``restart_nonce`` (422) so a retried request cannot double-bounce. A
+    damaged explicitly disabled row retained only for stop convergence rejects
+    enable/restart (409) until its configuration is repaired; disable remains
+    idempotent.
     Enabling a strategy re-runs the operator/wallet/grant scope check
     (fail-closed) before the write.
 
@@ -1542,11 +1978,16 @@ async def set_process_desired_state(
     config = next((candidate for candidate in configs if candidate.name == name), None)
     if config is None:
         raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured")
-    is_strategy = _enforce_desired_state_permission(config, action, principal)
+    classification = _classify_desired_state_target(config)
+    is_strategy = _enforce_desired_state_permission(
+        classification.treat_as_strategy,
+        action,
+        principal,
+    )
     enabled, restart_nonce = await _desired_state_values(
         config,
-        action,
-        body.payload.restart_nonce,
+        classification,
+        body.payload,
         principal,
         repo,
     )
@@ -1560,8 +2001,12 @@ async def set_process_desired_state(
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured") from exc
+    ownership_config = replace(config, role=ProcessRoleEnum.STRATEGY) if is_strategy else config
     _, coordinator, managed_remotely = _resolve_ownership(
-        factory, cache, config, local_running=name in factory.started_processes
+        factory,
+        cache,
+        ownership_config,
+        local_running=name in factory.started_processes,
     )
     message = await _nudge_owner_and_describe(
         registry,
@@ -1649,10 +2094,10 @@ async def update_process_scope_config(
     Replaces the scope-bearing parameters of the ``process_<name>`` config so an
     operator can retarget a strategy WITHOUT hand-editing the config JSON. The
     endpoint does NOT restart the process — the change applies on the next
-    (re)start — but it FULLY enforces the caller's authorization AT EDIT TIME
-    (it does NOT defer cross-tenant checks to the trusted (re)start resolver,
-    which resolves with ``principal_operator_public_ids=None``). Gated by
-    CONFIGURE_STRATEGIES + CSRF.
+    (re)start. It validates the PROPOSED scope against the caller at edit time,
+    but does not yet prove that the caller owns the existing target being
+    retargeted. Gated by CONFIGURE_STRATEGIES + CSRF; launch repeats the scope
+    checks against current grants.
 
     Enforcement, all fail-closed against the CALLER's principal:
     - Only STRATEGY-role configs are editable (executor instance 404, unknown
@@ -1660,13 +2105,12 @@ async def update_process_scope_config(
     - ``reference_identity_params`` keys are whitelisted against the strategy's
       DECLARED reference identities (400 on an undeclared key) so the endpoint
       cannot reach arbitrary runtime params.
-    - The merged parameters are run through :func:`_enforce_strategy_scope`
-      (operator membership, wallet grant, output coverage) on a throwaway copy;
-      a non-member operator or ungranted wallet raises 403/400. Because that
-      check membership-tests the LITERAL operator value, a ``label:`` operator
-      reference (which the UI resolves to a concrete public_id before sending)
-      also fails closed here — callers must supply a concrete operator/wallet
-      they are authorized for, so the persisted config carries concrete UUIDs.
+    - Top-level operator/wallet public IDs or ``label:`` references are
+      resolved within the caller's memberships, then the merged parameters are
+      run through :func:`_enforce_strategy_scope` (operator membership, wallet
+      grant, output coverage) on a throwaway copy. A non-member operator or
+      ungranted wallet raises 403/400; accepted top-level labels are
+      canonicalized to concrete public IDs before persistence.
 
     Args:
         http_request: FastAPI request (provenance).
@@ -1698,7 +2142,8 @@ async def update_process_scope_config(
     config = next((candidate for candidate in configs if candidate.name == name), None)
     if config is None:
         raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured")
-    if config.role is not ProcessRoleEnum.STRATEGY:
+    classification = _classify_configured_process(config)
+    if not classification.treat_as_strategy:
         raise HTTPException(
             status_code=400,
             detail=f"Process '{name}' is not a strategy; only strategy scope is editable",
@@ -1720,7 +2165,18 @@ async def update_process_scope_config(
         )
         nested.update(scope.reference_identity_params)
         new_parameters["params"] = nested
-    await _enforce_strategy_scope(dict(new_parameters), config.role, principal, repo)
+    updated_classification = _classify_configured_process(config, new_parameters)
+    if not updated_classification.treat_as_strategy:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Process '{name}' is not a strategy; only strategy scope is editable",
+        )
+    await _enforce_strategy_scope(
+        new_parameters,
+        ProcessRoleEnum.STRATEGY,
+        principal,
+        repo,
+    )
     try:
         persisted = await factory.update_process_config_parameters(
             name=name,

@@ -1,14 +1,18 @@
 """Shared strategy scope classification and wallet resolution."""
 
+import importlib
 from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
+from types import MappingProxyType
 from typing import Protocol
 
 from pydantic import ValidationError
 
+from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.core.types import ExchangeEnum
@@ -144,6 +148,148 @@ class StrategyWalletScope:
     mode: ExecutionModeEnum | None
 
 
+@dataclass(frozen=True)
+class StrategyOperatorCatalog:
+    """Immutable active-operator snapshot used by desk-scoped read projections."""
+
+    public_ids_by_label: Mapping[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class StrategyProcessRegistryCatalog:
+    """Immutable process-registry snapshot used for strategy classification."""
+
+    roles_by_name: Mapping[str, ProcessRoleEnum]
+    class_paths_by_name: Mapping[str, str]
+    class_refs_by_name: Mapping[str, object]
+    roles_by_class_path: Mapping[str, frozenset[ProcessRoleEnum]]
+    reference_identity_params_by_name: Mapping[str, Mapping[str, str]]
+
+
+@dataclass(frozen=True)
+class StrategyProcessRegistryContext:
+    """Registry identity and immutable catalogue for one classification."""
+
+    registry_name: object = None
+    registry_fallback_name: object = None
+    registry_catalog: StrategyProcessRegistryCatalog | None = None
+
+
+def build_strategy_process_registry_catalog(
+    registry: Mapping[str, ProcessRegistryEntry] | None = None,
+) -> StrategyProcessRegistryCatalog:
+    """Build one immutable classification view of the process registry.
+
+    Args:
+        registry: Optional already-captured registry snapshot.
+
+    Returns:
+        Roles, class paths, and class references by exact registry name;
+        every role sharing each class path; and copied nested
+        reference-identity declarations by registry name.
+    """
+    roles_by_name: dict[str, ProcessRoleEnum] = {}
+    class_paths_by_name: dict[str, str] = {}
+    class_refs_by_name: dict[str, object] = {}
+    mutable_roles_by_class_path: dict[str, set[ProcessRoleEnum]] = {}
+    reference_identity_params_by_name: dict[str, Mapping[str, str]] = {}
+    entries = get_registered_processes() if registry is None else registry
+    for name, entry in entries.items():
+        roles_by_name[name] = entry.role
+        class_paths_by_name[name] = entry.class_path
+        class_refs_by_name[name] = entry.class_ref
+        mutable_roles_by_class_path.setdefault(entry.class_path, set()).add(entry.role)
+        reference_identity_params_by_name[name] = MappingProxyType(
+            dict(entry.reference_identity_params)
+        )
+    roles_by_class_path = {
+        class_path: frozenset(roles) for class_path, roles in mutable_roles_by_class_path.items()
+    }
+    return StrategyProcessRegistryCatalog(
+        roles_by_name=MappingProxyType(roles_by_name),
+        class_paths_by_name=MappingProxyType(class_paths_by_name),
+        class_refs_by_name=MappingProxyType(class_refs_by_name),
+        roles_by_class_path=MappingProxyType(roles_by_class_path),
+        reference_identity_params_by_name=MappingProxyType(reference_identity_params_by_name),
+    )
+
+
+def build_strategy_operator_catalog(
+    operators: Sequence[OperatorRow],
+) -> StrategyOperatorCatalog:
+    """Build one immutable operator snapshot for a complete read request.
+
+    Args:
+        operators: Active operator rows read at one shared temporal anchor.
+
+    Returns:
+        Every public ID grouped by exact label.
+    """
+    mutable_ids_by_label: dict[str, list[str]] = {}
+    for operator in operators:
+        public_id = operator["public_id"]
+        mutable_ids_by_label.setdefault(operator["label"], []).append(public_id)
+    public_ids_by_label = {
+        label: tuple(label_public_ids) for label, label_public_ids in mutable_ids_by_label.items()
+    }
+    return StrategyOperatorCatalog(
+        public_ids_by_label=MappingProxyType(public_ids_by_label),
+    )
+
+
+def has_strategy_operator_label_reference(parameters: object) -> bool:
+    """Return whether a strategy owner is a non-blank ``label:`` reference.
+
+    Args:
+        parameters: Persisted strategy parameters to inspect.
+
+    Returns:
+        True when the owner uses a syntactically usable label reference.
+    """
+    if not isinstance(parameters, Mapping):
+        return False
+    raw_operator = parameters.get("operator_public_id")
+    return (
+        isinstance(raw_operator, str)
+        and raw_operator.startswith(_LABEL_REFERENCE_PREFIX)
+        and bool(raw_operator.removeprefix(_LABEL_REFERENCE_PREFIX).strip())
+    )
+
+
+def resolve_strategy_operator_public_id_from_catalog(
+    parameters: object,
+    catalog: StrategyOperatorCatalog,
+) -> str:
+    """Resolve a strategy's owning desk from one active-operator snapshot.
+
+    Concrete identifiers remain canonical and are returned unchanged. Label
+    references must resolve uniquely across the complete active catalogue
+    before caller membership is considered, so one globally ambiguous
+    configuration cannot appear owned by two different desks.
+
+    Args:
+        parameters: Persisted strategy parameters.
+        catalog: Active operator snapshot shared by the whole request.
+
+    Returns:
+        The concrete operator public ID.
+
+    Raises:
+        StrategyScopeError: The field is absent or malformed, or its label is
+            blank, unresolved, or ambiguous.
+    """
+    if not isinstance(parameters, Mapping):
+        raise StrategyScopeError("invalid persisted strategy parameters")
+    raw_operator = parameters.get("operator_public_id")
+    if not isinstance(raw_operator, str) or not raw_operator.strip():
+        raise StrategyScopeError("invalid strategy operator_public_id")
+    if raw_operator.startswith(_LABEL_REFERENCE_PREFIX):
+        label = _label_from_reference(raw_operator)
+        matches = list(catalog.public_ids_by_label.get(label, ()))
+        return _single_label_match(matches, kind="operator", label=label)
+    return raw_operator
+
+
 def parse_persisted_process_role(raw_role: object) -> ProcessRoleEnum | None:
     """Parse a persisted role value without accepting unknown roles.
 
@@ -175,20 +321,113 @@ def has_strategy_parameter_shape(raw_parameters: object) -> bool:
     return isinstance(raw_parameters, dict) and _STRATEGY_PARAMETER_KEYS.issubset(raw_parameters)
 
 
-def resolve_role_for_class_path(class_path: str) -> ProcessRoleEnum | None:
+def resolve_role_for_class_path(
+    class_path: str,
+    catalog: StrategyProcessRegistryCatalog | None = None,
+) -> ProcessRoleEnum | None:
     """Look up a registered process entry by class path.
 
     Args:
         class_path: Fully qualified class path from persisted config.
+        catalog: Optional immutable registry snapshot.
 
     Returns:
         Registered process role, or None when no registry entry matches.
     """
-    registry = get_registered_processes()
-    for entry in registry.values():
-        if entry.class_path == class_path:
-            return entry.role
+    registry_catalog = catalog or build_strategy_process_registry_catalog()
+    roles = registry_catalog.roles_by_class_path.get(class_path, frozenset())
+    if ProcessRoleEnum.STRATEGY in roles:
+        return ProcessRoleEnum.STRATEGY
+    return min(roles, key=lambda role: role.value) if roles else None
+
+
+def _reference_identity_params_from_catalog(
+    catalog: StrategyProcessRegistryCatalog,
+    registry_name: object,
+    registry_fallback_name: object,
+) -> Mapping[str, str]:
+    """Return metadata from the first runtime-resolvable registry identity."""
+    for name in (registry_name, registry_fallback_name):
+        if isinstance(name, str) and name and name in catalog.roles_by_name:
+            return dict(catalog.reference_identity_params_by_name[name])
+    return {}
+
+
+def _registry_roles_from_catalog(
+    catalog: StrategyProcessRegistryCatalog,
+    class_path: object,
+    registry_name: object,
+    registry_fallback_name: object,
+) -> tuple[ProcessRoleEnum, ...]:
+    """Return every distinct runtime registry role in resolution order."""
+    roles = [
+        catalog.roles_by_name[name]
+        for name in (registry_name, registry_fallback_name)
+        if isinstance(name, str) and name and name in catalog.roles_by_name
+    ]
+    if isinstance(class_path, str) and class_path:
+        class_role = resolve_role_for_class_path(class_path, catalog)
+        if class_role is not None:
+            roles.append(class_role)
+            class_role_value = class_role.value
+        else:
+            class_role_value = None
+        roles.extend(
+            role
+            for role in sorted(
+                catalog.roles_by_class_path.get(class_path, frozenset()),
+                key=lambda item: item.value,
+            )
+            if role.value != class_role_value
+        )
+    return tuple(dict.fromkeys(roles))
+
+
+def _registered_name(
+    catalog: StrategyProcessRegistryCatalog,
+    raw_name: object,
+) -> str | None:
+    """Return one usable registered name, or None when it does not resolve."""
+    if isinstance(raw_name, str) and raw_name and raw_name in catalog.roles_by_name:
+        return raw_name
     return None
+
+
+def _dynamically_resolved_class(class_path: str) -> type[object] | None:
+    """Resolve an importable class path without treating import failure as identity."""
+    try:
+        module_path, class_name = class_path.rsplit(".", 1)
+        resolved = getattr(importlib.import_module(module_path), class_name)
+    except AttributeError, ImportError, ValueError:
+        return None
+    return resolved if isinstance(resolved, type) else None
+
+
+def _runtime_registry_identity_conflicts(
+    catalog: StrategyProcessRegistryCatalog,
+    class_path: object,
+    registry_name: object,
+    registry_fallback_name: object,
+) -> bool:
+    """Return whether thread and subprocess modes can resolve different classes."""
+    primary_name = _registered_name(catalog, registry_name)
+    if primary_name is None:
+        return False
+    fallback_name = _registered_name(catalog, registry_fallback_name)
+    if fallback_name is not None:
+        return (
+            catalog.class_refs_by_name[primary_name]
+            is not catalog.class_refs_by_name[fallback_name]
+            or catalog.reference_identity_params_by_name[primary_name]
+            != catalog.reference_identity_params_by_name[fallback_name]
+        )
+    if not isinstance(class_path, str) or class_path != catalog.class_paths_by_name[primary_name]:
+        return True
+    dynamically_resolved = _dynamically_resolved_class(class_path)
+    return (
+        dynamically_resolved is not None
+        and dynamically_resolved is not catalog.class_refs_by_name[primary_name]
+    )
 
 
 def reference_identity_params_for_registry_name(registry_name: str | None) -> Mapping[str, str]:
@@ -206,10 +445,8 @@ def reference_identity_params_for_registry_name(registry_name: str | None) -> Ma
     Returns:
         The declared ``{param_name: kind}`` mapping, or an empty mapping.
     """
-    if not registry_name:
-        return {}
-    entry = get_registered_processes().get(registry_name)
-    return dict(entry.reference_identity_params) if entry is not None else {}
+    catalog = build_strategy_process_registry_catalog()
+    return _reference_identity_params_from_catalog(catalog, registry_name, None)
 
 
 def _copy_string_keyed_parameters(raw_parameters: object) -> dict[str, object] | None:
@@ -229,24 +466,28 @@ def classify_strategy_process(
     raw_role: object,
     class_path: object,
     raw_parameters: object,
-    registry_name: str | None = None,
+    registry_context: StrategyProcessRegistryContext | None = None,
+    conservative_read_projection: bool = False,
 ) -> StrategyProcessClassification:
     """Classify persisted process parameters for strategy scope enforcement.
 
-    A positive strategy signal from either the persisted row role or the
-    trusted registry role requires strategy enforcement. A non-strategy
-    row role is only a self-claim; strategy-shaped parameters with no
-    trusted registry classification fail closed.
+    A consistent strategy signal from the persisted row or trusted registry
+    requires strategy enforcement. Runtime classification rejects registry
+    identities whose thread and subprocess resolutions can diverge. Read
+    projection may instead treat any strategy signal conservatively so the
+    conflicting row cannot leak as shared infrastructure. A non-strategy row
+    role is only a self-claim; strategy-shaped parameters with no trusted
+    registry classification fail closed.
 
     Args:
         raw_role: Persisted row role value.
         class_path: Persisted class path value.
         raw_parameters: Persisted constructor parameters.
-        registry_name: Registered process name (``template or name`` from
-            the launch caller) used to attach the strategy's declared
-            nested reference-identity params to the classification. None
-            leaves them empty, so nested ``label:`` refs pass through
-            unresolved and fail closed at the strategy constructor.
+        registry_context: Registry names and optional immutable catalogue used
+            by runtime class resolution and nested identity metadata lookup.
+        conservative_read_projection: Treat any strategy signal as strategy
+            for read filtering. Runtime callers leave this false so conflicting
+            registry identities fail closed before permission selection.
 
     Returns:
         Strategy classification with copied parameters when enforcement applies.
@@ -254,32 +495,86 @@ def classify_strategy_process(
     Raises:
         StrategyScopeError: The shape or role cannot be handled safely.
     """
+    context = registry_context or StrategyProcessRegistryContext()
+    registry_name = context.registry_name
+    registry_fallback_name = context.registry_fallback_name
     row_role = parse_persisted_process_role(raw_role)
     raw_role_present = raw_role is not None and raw_role != ""
-    if raw_role_present and row_role is None and has_strategy_parameter_shape(raw_parameters):
-        raise StrategyScopeError("invalid persisted process role for strategy launch")
-    registry_role: ProcessRoleEnum | None = None
-    if isinstance(class_path, str) and class_path:
-        registry_role = resolve_role_for_class_path(class_path)
-    treat_as_strategy = (
-        row_role is ProcessRoleEnum.STRATEGY or registry_role is ProcessRoleEnum.STRATEGY
+    invalid_raw_role = raw_role_present and row_role is None
+    invalid_registry_identity = any(
+        name is not None and not isinstance(name, str)
+        for name in (registry_name, registry_fallback_name)
     )
-    if (
-        not treat_as_strategy
-        and registry_role is None
-        and has_strategy_parameter_shape(raw_parameters)
+    has_strategy_shape = has_strategy_parameter_shape(raw_parameters)
+    if not conservative_read_projection and invalid_raw_role and has_strategy_shape:
+        raise StrategyScopeError("invalid persisted process role for strategy launch")
+    catalog = context.registry_catalog or build_strategy_process_registry_catalog()
+    if not conservative_read_projection and invalid_registry_identity:
+        raise StrategyScopeError("invalid persisted process registry identity")
+    registry_roles = _registry_roles_from_catalog(
+        catalog,
+        class_path,
+        registry_name,
+        registry_fallback_name,
+    )
+    has_registry_strategy = ProcessRoleEnum.STRATEGY in registry_roles
+    has_registry_non_strategy = any(role is not ProcessRoleEnum.STRATEGY for role in registry_roles)
+    if not conservative_read_projection and (
+        (has_registry_strategy and has_registry_non_strategy)
+        or (
+            row_role is ProcessRoleEnum.STRATEGY
+            and bool(registry_roles)
+            and not has_registry_strategy
+        )
     ):
+        raise StrategyScopeError("conflicting persisted process registry roles")
+    registry_identity_conflicts = _runtime_registry_identity_conflicts(
+        catalog,
+        class_path,
+        registry_name,
+        registry_fallback_name,
+    )
+    if not conservative_read_projection and registry_identity_conflicts:
+        raise StrategyScopeError("conflicting persisted process registry identities")
+    registry_role = (
+        ProcessRoleEnum.STRATEGY
+        if has_registry_strategy
+        else registry_roles[0] if registry_roles else None
+    )
+    treat_as_strategy = (
+        row_role is ProcessRoleEnum.STRATEGY
+        or registry_role is ProcessRoleEnum.STRATEGY
+        or (
+            conservative_read_projection
+            and has_strategy_shape
+            and (
+                registry_role is None
+                or registry_identity_conflicts
+                or invalid_raw_role
+                or invalid_registry_identity
+            )
+        )
+    )
+    if not treat_as_strategy and registry_role is None and has_strategy_shape:
         raise StrategyScopeError("unable to classify persisted strategy process")
     parameters = _copy_string_keyed_parameters(raw_parameters)
     if treat_as_strategy and parameters is None:
-        raise StrategyScopeError("invalid persisted strategy parameters")
+        if not conservative_read_projection:
+            raise StrategyScopeError("invalid persisted strategy parameters")
+        parameters = {}
     return StrategyProcessClassification(
         treat_as_strategy=treat_as_strategy,
         parameters=parameters if treat_as_strategy else None,
         row_role=row_role,
         registry_role=registry_role,
         reference_identity_params=(
-            reference_identity_params_for_registry_name(registry_name) if treat_as_strategy else {}
+            _reference_identity_params_from_catalog(
+                catalog,
+                registry_name,
+                registry_fallback_name,
+            )
+            if treat_as_strategy
+            else {}
         ),
     )
 
@@ -792,8 +1087,7 @@ async def enforce_wallet_grant_exists(
     if matching:
         return
     raise StrategyGrantScopeError(
-        f"Operator '{operator_public_id}' has no active scope grant on "
-        f"wallet '{wallet_public_id}'"
+        f"Operator '{operator_public_id}' has no active scope grant on wallet '{wallet_public_id}'"
     )
 
 
