@@ -35,6 +35,7 @@ import psutil
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.health.burst import burst_frames
 from snapper.application.process_manager.config_resolver import VALID_PROCESS_MODES
 from snapper.application.process_manager.config_resolver import get_process_configs
 from snapper.application.process_manager.config_resolver import import_process_class
@@ -183,12 +184,6 @@ stall spanning hundreds of terminal transitions, and the worst case is
 one duplicate terminal run event on an already-closed row, never a
 tracking corruption."""
 
-_PARK_HEARTBEAT_SPACING_S: Final[float] = 2.0
-"""Spacing between synthetic park-heartbeat frames.
-
-Must exceed the bridge-side 1s throttle on ``system.heartbeats.`` —
-tighter spacing would drop frames 2-3 and the critical-system-error
-rule's 3-consecutive gate would never trip for a parked executor."""
 
 _EXECUTOR_INSTANCE_RE: Final[re.Pattern[str]] = re.compile(
     r"^executor_(?P<exchange>[a-z0-9_]+)_w(?P<wallet_short>[0-9a-f]+)$"
@@ -3228,7 +3223,7 @@ class ProcessLauncherService:
         topic = heartbeat_topic("executor", exchange, wallet_short=wallet_short)
         sequence = 0
         while True:
-            for _ in range(3):
+            async for evaluation_id in burst_frames(degraded=True):
                 if name not in self._parked_processes:
                     logger.info(
                         f"Park heartbeat burst for '{name}' ended - no longer parked "
@@ -3250,6 +3245,7 @@ class ProcessLauncherService:
                         meta={
                             "synthetic": True,
                             "origin": "launcher",
+                            "evaluation_id": evaluation_id,
                             "reason": "restart_budget_exhausted",
                             "process_name": name,
                             "consecutive_failures": consecutive_failures,
@@ -3259,7 +3255,6 @@ class ProcessLauncherService:
                     await publisher.send(topic, frame)
                 except Exception as exc:
                     logger.error(f"Park heartbeat for '{name}' failed: {exc!r}")
-                await asyncio.sleep(_PARK_HEARTBEAT_SPACING_S)
             if name not in self._parked_processes:
                 logger.info(
                     f"Park heartbeat burst for '{name}' ended - no longer parked "

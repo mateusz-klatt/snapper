@@ -70,6 +70,7 @@ from typing import Protocol
 from typing import get_args
 from uuid import uuid7
 
+from snapper.application.health.burst import burst_frames
 from snapper.core.json_types import JsonObject
 from snapper.core.market_hours import is_cme_closed
 from snapper.core.market_hours import last_cme_reopen
@@ -95,14 +96,9 @@ _CANDLE_MINUTE_SECONDS: Final = 60
 provably alive until ``open_at + 60 s``, so silence is measured from
 the minute end."""
 
-_BURST_FRAME_COUNT: Final = 3
 """The critical-system-error rule gates on 3 consecutive non-HEALTHY
 heartbeats per ``(component, name)``."""
 
-_BURST_FRAME_SPACING_S: Final = 2.0
-"""Must exceed the WS bridge's 1 s heartbeat throttle or frames 2-3
-of the burst are dropped and the rule's gate never trips (same
-spacing as the launcher's park-heartbeat burst)."""
 
 WATCHDOG_HEARTBEAT_COMPONENT: Final = "marketdata"
 """Distinct from ``feed`` on purpose: the live feed publishes HEALTHY
@@ -465,9 +461,7 @@ class MarketDataWatchdog:
         if publisher is None:
             return
         topic = heartbeat_topic(WATCHDOG_HEARTBEAT_COMPONENT, exchange)
-        for frame_index in range(_BURST_FRAME_COUNT):
-            if frame_index:
-                await asyncio.sleep(_BURST_FRAME_SPACING_S)
+        async for evaluation_id in burst_frames(degraded=True):
             try:
                 tracker = publisher.tracker
                 sequence = self._sequences.get(exchange, 0) + 1
@@ -475,6 +469,7 @@ class MarketDataWatchdog:
                 meta: JsonObject = {
                     "synthetic": True,
                     "origin": "market_data_watchdog",
+                    "evaluation_id": evaluation_id,
                     "reason": "exchange_silent",
                     "exchange": exchange,
                     "silent_seconds": silent_seconds,

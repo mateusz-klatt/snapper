@@ -6,10 +6,12 @@ from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
+from snapper.core.json_types import JsonObject
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import TickData
 
@@ -19,18 +21,54 @@ def _base_now() -> datetime:
     return datetime(2026, 4, 24, 12, 0, 0, tzinfo=UTC)
 
 
-def _heartbeat(status: str = "warning", component: str = "executor") -> bytes:
-    """Build a HeartbeatData payload matching ``system.heartbeats.*`` frames."""
+def _meta(reason: str | None, evaluation_id: str | None) -> JsonObject:
+    """Build the heartbeat meta block from the fields a caller stated.
+
+    Args:
+        reason: The measured cause, or ``None`` when the emitter states none.
+        evaluation_id: Identifier shared by every frame of one evaluation, or
+            ``None`` for an emitter that publishes one frame per evaluation.
+
+    Returns:
+        Only the keys the caller actually supplied, because an emitter that
+        states nothing must not be simulated as stating an empty string.
+    """
+    meta: JsonObject = {}
+    if reason is not None:
+        meta["reason"] = reason
+    if evaluation_id is not None:
+        meta["evaluation_id"] = evaluation_id
+    return meta
+
+
+def _heartbeat(
+    status: str = "warning",
+    component: str = "executor",
+    *,
+    market_closed: bool = False,
+    reason: str | None = None,
+    evaluation_id: str | None = None,
+) -> bytes:
+    """Build a HeartbeatData payload matching ``system.heartbeats.*`` frames.
+
+    ``public_id`` is fresh per call on purpose. It used to be a fixed constant,
+    which made three successive calls indistinguishable — a shape no publisher
+    produces, since every frame is stamped with its own uuid7. That mattered
+    once the rule began counting distinct EVALUATIONS rather than frames: the
+    fallback for an emitter that states no evaluation id is the frame's own id,
+    and a constant one collapsed three independent readings into one.
+    """
     hb = HeartbeatData(
         session_id="s1",
         sequence_id=1,
-        public_id="019dbb34-f439-77bd-afa8-ee5321d60307",
+        public_id=str(uuid7()),
         timestamp=_base_now(),
         component=component,
         sequence=1,
         status=status,
         lag_ms=0,
-        meta={},
+        market_closed=market_closed,
+        meta=_meta(reason, evaluation_id),
     )
     return hb.to_json().encode("utf-8")
 
@@ -86,6 +124,64 @@ class TestCriticalSystemErrorRule:
         assert payload["body_loc_args"] == ["executor", "kraken", "warning", 3]
 
     @pytest.mark.asyncio
+    async def test_one_evaluations_burst_does_not_satisfy_the_gate(self) -> None:
+        """A burst is one event, however many frames carry it.
+
+        Given: three frames stating the SAME ``evaluation_id``,
+        When: the rule evaluates each,
+        Then: nothing fires.
+
+        Both watchdogs emit three identical frames so a dropped frame does not
+        lose the warning, and the gate asks for three consecutive heartbeats.
+        The burst size and the threshold are both three, so counting FRAMES let
+        one reading manufacture exactly the evidence the gate demanded — and
+        the sentence the operator read was one event repeated, not three
+        independent readings.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+        rows = []
+
+        for frame in range(3):
+            rows = await rule.evaluate(
+                "system.heartbeats.executor.kraken",
+                _heartbeat(evaluation_id="one-evaluation"),
+                repo,
+                now + timedelta(seconds=frame),
+            )
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_three_distinct_evaluations_fire(self) -> None:
+        """Three independent readings are what the gate was always asking for.
+
+        Given: three frames each stating a DIFFERENT ``evaluation_id``,
+        When: the rule evaluates each,
+        Then: the third fans out.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+        rows = []
+
+        for index in range(3):
+            rows = await rule.evaluate(
+                "system.heartbeats.executor.kraken",
+                _heartbeat(evaluation_id=f"evaluation-{index}"),
+                repo,
+                now + timedelta(seconds=index * 30),
+            )
+
+        assert len(rows) == 1
+        assert rows[0]["user_public_id"] == "admin-1"
+
+    @pytest.mark.asyncio
     async def test_host_disk_nonhealthy_heartbeat_fires_fan_out(self) -> None:
         """The existing rule accepts host/disk without a component allowlist."""
         rule = CriticalSystemErrorRule()
@@ -94,11 +190,20 @@ class TestCriticalSystemErrorRule:
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         now = _base_now()
         topic = "system.heartbeats.host.disk"
-        payload = _heartbeat(status="error", component="host.disk")
 
-        await rule.evaluate(topic, payload, repo, now)
-        await rule.evaluate(topic, payload, repo, now + timedelta(seconds=30))
-        rows = await rule.evaluate(topic, payload, repo, now + timedelta(seconds=60))
+        for offset in (0, 30):
+            await rule.evaluate(
+                topic,
+                _heartbeat(status="error", component="host.disk"),
+                repo,
+                now + timedelta(seconds=offset),
+            )
+        rows = await rule.evaluate(
+            topic,
+            _heartbeat(status="error", component="host.disk"),
+            repo,
+            now + timedelta(seconds=60),
+        )
 
         assert len(rows) == 1
         assert rows[0]["payload"] is not None
@@ -111,7 +216,7 @@ class TestCriticalSystemErrorRule:
     async def test_ai_delegate_warning_burst_uses_existing_alert_path(self) -> None:
         """AI-delegate heartbeats need no dedicated alert rule or type.
 
-        Given: Three AI-delegate WARNING frames and one permitted user,
+        Given: Three DISTINCT AI-delegate WARNING frames and one permitted user,
         When: The existing critical-system-error rule evaluates them,
         Then: It emits the existing localized alert keyed to the global scope.
         """
@@ -121,11 +226,20 @@ class TestCriticalSystemErrorRule:
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         now = _base_now()
         topic = "system.heartbeats.ai_delegate.global"
-        payload = _heartbeat(component="ai_delegate.global")
 
-        await rule.evaluate(topic, payload, repo, now)
-        await rule.evaluate(topic, payload, repo, now + timedelta(seconds=2))
-        rows = await rule.evaluate(topic, payload, repo, now + timedelta(seconds=4))
+        for offset in (0, 2):
+            await rule.evaluate(
+                topic,
+                _heartbeat(component="ai_delegate.global"),
+                repo,
+                now + timedelta(seconds=offset),
+            )
+        rows = await rule.evaluate(
+            topic,
+            _heartbeat(component="ai_delegate.global"),
+            repo,
+            now + timedelta(seconds=4),
+        )
 
         assert len(rows) == 1
         assert rows[0]["alert_type"] == "critical_system_error"
@@ -248,9 +362,9 @@ class TestCriticalSystemErrorRule:
         rule = CriticalSystemErrorRule()
         repo = MagicMock()
         rule._rolling_window[("executor", "kraken")] = [
-            (_base_now(), "warning"),
-            (_base_now(), "warning"),
-            (_base_now(), "healthy"),
+            (_base_now(), "warning", "eval-1"),
+            (_base_now(), "warning", "eval-2"),
+            (_base_now(), "healthy", "eval-3"),
         ]
 
         rows = await rule.evaluate(
@@ -446,3 +560,146 @@ class TestPerWalletExecutorTopics:
             topic, _heartbeat("warning"), repo, _base_now() + timedelta(seconds=3)
         )
         assert rows == []
+
+
+class TestScheduledClosureIsNotDegradation:
+    """A venue that is closed is silent on purpose."""
+
+    @pytest.mark.asyncio
+    async def test_a_closed_market_never_opens_the_gate(self) -> None:
+        """Expected silence must not read as three degraded heartbeats.
+
+        Given: three consecutive non-healthy heartbeats that each carry
+            ``market_closed=True``,
+        When: the rule evaluates them,
+        Then: nothing fires — the venue is in a scheduled closure, which is the
+            correct state of the world rather than a fault.
+
+        MEASURED. `kraken_equities` is a session market and produced 80 of one
+        day's 340 alerts, one per hour for sixteen consecutive night hours. The
+        publisher already knew: `HeartbeatData.market_closed` is set at
+        `publishers/base.py:4685` and the console renders "Rynek zamknięty".
+        This rule simply never read it. Removing the branch restores the
+        sixteen-hour nightly page.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+
+        rows = []
+        for offset in (0, 30, 60):
+            rows = await rule.evaluate(
+                "system.heartbeats.marketdata.kraken_equities",
+                _heartbeat(market_closed=True),
+                repo,
+                now + timedelta(seconds=offset),
+            )
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_a_closure_resets_a_window_an_open_market_had_opened(self) -> None:
+        """Reopening the count is the point, not merely skipping one frame.
+
+        Given: two non-healthy heartbeats while the market is open, then one
+            carrying ``market_closed=True``, then two more while open,
+        When: the rule evaluates them in order,
+        Then: nothing fires, because the closure cleared the window and only two
+            open-market heartbeats follow it.
+
+        Without the reset, a closure frame in the middle of a burst would be
+        skipped while the two around it still summed to the threshold — which is
+        the same off-by-one that lets a single event satisfy a gate meant for
+        three.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+        topic = "system.heartbeats.marketdata.kraken_equities"
+
+        await rule.evaluate(topic, _heartbeat(), repo, now)
+        await rule.evaluate(topic, _heartbeat(), repo, now + timedelta(seconds=10))
+        await rule.evaluate(
+            topic, _heartbeat(market_closed=True), repo, now + timedelta(seconds=20)
+        )
+        await rule.evaluate(topic, _heartbeat(), repo, now + timedelta(seconds=30))
+        rows = await rule.evaluate(topic, _heartbeat(), repo, now + timedelta(seconds=40))
+
+        assert rows == []
+
+
+class TestReasonReachesTheRecipient:
+    """The one field that separates a real finding from a lagging monitor."""
+
+    @pytest.mark.asyncio
+    async def test_the_emitters_reason_is_carried_into_the_payload_and_body(self) -> None:
+        """An alert must not name a cause the emitter did not state.
+
+        Given: three non-healthy heartbeats whose meta carries
+            ``reason="monitor_lagged"``,
+        When: the gate opens,
+        Then: the payload carries that reason and the body says it.
+
+        MEASURED. `trade_integrity` produced 140 of one day's 340 alerts with
+        ZERO integrity findings — every one was the lag branch. `_reason()`
+        already computed exactly that distinction and put it in `meta`, and it
+        was dropped before delivery, so the alert said "trade_integrity
+        degraded" while the truth was "the integrity monitor is hours behind".
+        The consequence that matters is not the wording: with the reason absent,
+        a genuine `integrity_findings` arriving tomorrow is indistinguishable
+        from this noise.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+        topic = "system.heartbeats.trade_integrity.m2"
+
+        rows = []
+        for offset in (0, 30, 60):
+            rows = await rule.evaluate(
+                topic,
+                _heartbeat(reason="monitor_lagged"),
+                repo,
+                now + timedelta(seconds=offset),
+            )
+
+        payload = rows[0]["payload"]
+        assert payload is not None
+        assert payload["reason"] == "monitor_lagged"
+        assert "monitor_lagged" in rows[0]["body"]
+
+    @pytest.mark.asyncio
+    async def test_an_emitter_that_states_nothing_is_reported_as_unstated(self) -> None:
+        """A missing reason is admitted, never invented.
+
+        Given: three non-healthy heartbeats whose meta carries no reason,
+        When: the gate opens,
+        Then: the payload reports ``unstated``.
+
+        Inventing a plausible cause is the defect this whole change replaces; an
+        admitted absence is strictly better than a fabricated diagnosis.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+
+        rows = []
+        for offset in (0, 30, 60):
+            rows = await rule.evaluate(
+                "system.heartbeats.executor.kraken",
+                _heartbeat(),
+                repo,
+                now + timedelta(seconds=offset),
+            )
+
+        payload = rows[0]["payload"]
+        assert payload is not None
+        assert payload["reason"] == "unstated"

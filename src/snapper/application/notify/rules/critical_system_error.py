@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from datetime import timedelta
+from typing import Final
 
 from loguru import logger
 
@@ -28,6 +29,87 @@ cheaply; the DB check additionally probes the PREVIOUS hour's bucket
 key through the time-windowed dedup helper, so the rolling guarantee
 survives a sidecar restart that wipes this dict."""
 _PERMISSION_FOR_FAN_OUT = "read:system_status"
+
+
+_UNSTATED_REASON: Final[str] = "unstated"
+"""Reason reported when the emitter published none.
+
+Emitters that compute a reason put it in ``HeartbeatData.meta``; the two that do
+so today are the trade-integrity watchdog and the market-data watchdog. An
+emitter that states nothing is reported as ``unstated`` rather than having a
+reason invented for it, because a fabricated cause is worse than an admitted
+absence — the whole defect this replaces was an alert naming a cause it had not
+measured.
+"""
+
+
+def _reason_of(data: HeartbeatData) -> str:
+    """Extract the emitter's own stated reason from a heartbeat.
+
+    The emitter computes exactly the distinction the recipient needs — for the
+    trade-integrity watchdog, whether the monitor is LAGGED or whether it found
+    real integrity FINDINGS — and until now it was dropped between ``meta`` and
+    the delivered payload. The alert therefore said "trade_integrity degraded"
+    while the truth was "the integrity monitor is hours behind": two entirely
+    different sentences, only one of them true, and no way to tell a genuine
+    finding from the noise if one ever arrived.
+
+    Args:
+        data: The parsed heartbeat.
+
+    Returns:
+        The emitter's stated reason, or :data:`_UNSTATED_REASON`.
+    """
+    meta = data.meta or {}
+    reason = meta.get("reason")
+    return reason if isinstance(reason, str) and reason else _UNSTATED_REASON
+
+
+def _evaluation_of(data: HeartbeatData) -> str:
+    """Identify which EVALUATION a heartbeat belongs to.
+
+    Both watchdogs deliberately emit a burst of identical frames so a single
+    dropped frame does not lose the warning. A burst is one event. Counting
+    frames therefore let ONE evaluation satisfy a gate asking for three
+    consecutive heartbeats — the burst size and the threshold are both three, so
+    the rule was measuring its own echo, and the sentence the operator read on
+    his phone was one event repeated rather than three independent readings.
+
+    Emitters that publish one frame per evaluation carry no id and fall back to
+    the frame's own public id, which keeps every such frame independent. That
+    fallback is correct rather than lenient: for a non-bursting emitter, frame
+    and evaluation ARE the same thing.
+
+    Args:
+        data: The parsed heartbeat.
+
+    Returns:
+        A key equal across one evaluation's frames and distinct between them.
+    """
+    meta = data.meta or {}
+    evaluation = meta.get("evaluation_id")
+    if isinstance(evaluation, str) and evaluation:
+        return evaluation
+    return data.public_id
+
+
+def _independent_evaluations(window: list[tuple[datetime, str, str]]) -> bool:
+    """Whether the window holds enough DISTINCT non-healthy evaluations.
+
+    Args:
+        window: Recent ``(seen_at, status, evaluation)`` entries.
+
+    Returns:
+        ``True`` when the gate may open.
+    """
+    seen: list[str] = []
+    for _, status, evaluation in window:
+        if status == HealthStatusEnum.HEALTHY:
+            seen.clear()
+            continue
+        if evaluation not in seen:
+            seen.append(evaluation)
+    return len(seen) >= _CONSECUTIVE_WARNING_THRESHOLD
 
 
 class CriticalSystemErrorRule(AlertRule):
@@ -62,8 +144,44 @@ class CriticalSystemErrorRule(AlertRule):
 
     def __init__(self) -> None:
         """Start with an empty per-``(component, name)`` rolling window."""
-        self._rolling_window: dict[tuple[str, str], list[tuple[datetime, str]]] = {}
+        self._rolling_window: dict[tuple[str, str], list[tuple[datetime, str, str]]] = {}
         self._last_fired: dict[tuple[str, str], datetime] = {}
+
+    def _window_resets(self, data: HeartbeatData, component: str, name: str) -> bool:
+        """Whether this heartbeat clears the rolling window instead of extending it.
+
+        Two states reset it, and both mean the same thing: nothing is wrong right
+        now. A HEALTHY heartbeat is the obvious one. A venue in a SCHEDULED
+        CLOSURE is the one this rule missed — silence from a session market
+        outside its session is the correct state of the world, and counting it as
+        degradation produced one page per hour for sixteen consecutive night
+        hours on ``kraken_equities``.
+
+        Resetting rather than skipping is deliberate. A skipped frame would leave
+        the heartbeats on either side of it still summing to the threshold, which
+        is the same off-by-one that lets a single event satisfy a gate meant for
+        three independent ones.
+
+        Args:
+            data: The parsed heartbeat.
+            component: Emitting component, for the log line only.
+            name: Emitter instance, for the log line only.
+
+        Returns:
+            ``True`` when the window must be cleared and nothing evaluated.
+        """
+        if data.status == HealthStatusEnum.HEALTHY:
+            return True
+        if not data.market_closed:
+            return False
+        logger.debug(
+            "critical_system_error: {comp}/{nm} reported {st} while its venue is in a"
+            " scheduled closure — expected silence, not degradation",
+            comp=component,
+            nm=name,
+            st=data.status,
+        )
+        return True
 
     async def evaluate(
         self,
@@ -109,17 +227,14 @@ class CriticalSystemErrorRule(AlertRule):
         if not isinstance(data, HeartbeatData):
             return []
         state_key = (component, name)
-        if data.status == HealthStatusEnum.HEALTHY:
+        if self._window_resets(data, component, name):
             self._rolling_window.pop(state_key, None)
             return []
         window = self._rolling_window.setdefault(state_key, [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
-        window[:] = [(t, s) for t, s in window if t >= cutoff]
-        window.append((now, data.status))
-        if len(window) < _CONSECUTIVE_WARNING_THRESHOLD:
-            return []
-        recent = window[-_CONSECUTIVE_WARNING_THRESHOLD:]
-        if not all(s != HealthStatusEnum.HEALTHY for _, s in recent):
+        window[:] = [entry for entry in window if entry[0] >= cutoff]
+        window.append((now, data.status, _evaluation_of(data)))
+        if not _independent_evaluations(window):
             return []
         last_fired = self._last_fired.get(state_key)
         if last_fired is not None and (now - last_fired) < timedelta(
@@ -132,6 +247,7 @@ class CriticalSystemErrorRule(AlertRule):
             (now - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0).isoformat()
         )
         prev_dedup_key = f"sys_error.{component}.{name}.{prev_bucket}"
+        reason = _reason_of(data)
         admin_user_ids = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
         if not admin_user_ids:
             logger.info(
@@ -173,14 +289,15 @@ class CriticalSystemErrorRule(AlertRule):
                     is_safety_critical=self.is_safety_critical,
                     title=f"System degraded: {component}",
                     body=(
-                        f"{body_args[0]}/{body_args[1]} reported {body_args[2]} for"
-                        f" {body_args[3]} consecutive heartbeats"
+                        f"{body_args[0]}/{body_args[1]} reported {body_args[2]}"
+                        f" ({reason}) for {body_args[3]} consecutive heartbeats"
                     ),
                     payload={
                         "deep_link_path": "/system",
                         "component": component,
                         "name": name,
                         "status": data.status,
+                        "reason": reason,
                         "body_suppressed": False,
                         "title_loc_key": "alerts.title.critical_system_error",
                         "title_loc_args": [component],

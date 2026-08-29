@@ -1,0 +1,52 @@
+"""One identity per health-heartbeat burst, minted where the burst is written.
+
+A watchdog that finds a problem publishes the same finding several times in a
+row, spaced by a couple of seconds, so that one dropped frame does not lose the
+warning. That burst is ONE observation, and the alert rule that consumes it
+opens on three consecutive non-healthy heartbeats. Burst size and threshold are
+both three, so a receiver counting FRAMES is satisfied by a single evaluation —
+it measures its own echo, and the sentence an operator reads is one reading
+repeated rather than three independent ones.
+
+The fix is not to stamp an id in each watchdog. That was tried: two of the three
+emitters were stamped and the third was missed, so the defect survived on the
+emitter responsible for the largest measured share of the noise. Three copies of
+a burst loop had already drifted far enough to spell their own spacing constant
+two different ways.
+
+So the loop and the identity are handed out together. There is no way to iterate
+a burst here without receiving the id that makes its frames one evaluation, and
+:mod:`scripts.check_single_burst_identity` fails the build if a module spells a
+burst by hand instead of asking for one.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Final
+from uuid import uuid7
+
+BURST_FRAME_COUNT: Final[int] = 3
+"""Frames published per non-healthy observation, so one dropped frame is survivable."""
+
+BURST_FRAME_SPACING_SECONDS: Final[float] = 2.0
+"""Delay between frames of one burst."""
+
+
+async def burst_frames(*, degraded: bool) -> AsyncIterator[str]:
+    """Iterate one burst, yielding the evaluation identity shared by its frames.
+
+    Args:
+        degraded: Whether this observation is non-healthy. A healthy observation
+            is published once; only a finding is worth repeating.
+
+    Yields:
+        The SAME evaluation id for every frame of this burst, and a fresh one
+        for the next burst. A consumer counting distinct ids counts
+        observations; a consumer counting frames counts the transport.
+    """
+    evaluation_id = str(uuid7())
+    frames = BURST_FRAME_COUNT if degraded else 1
+    for frame_index in range(frames):
+        if frame_index:
+            await asyncio.sleep(BURST_FRAME_SPACING_SECONDS)
+        yield evaluation_id

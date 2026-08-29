@@ -1,0 +1,152 @@
+"""Fail the build when a health burst is spelled by hand instead of asked for.
+
+A watchdog republishes a finding a few times so a dropped frame does not lose
+it. That repetition is ONE observation, and every frame of it must carry the
+same evaluation identity, or the alert rule downstream counts frames and a
+single observation satisfies a gate asking for three independent ones.
+
+Stamping the identity inside each watchdog was tried and failed in the way
+duplicated rules always fail: two of three emitters were stamped, the third was
+missed, and the defect survived on the emitter carrying the largest measured
+share of the noise. The three copies of the loop had already drifted far enough
+to spell their own spacing constant two different ways.
+
+So the loop is handed out with the identity by
+:func:`snapper.application.health.burst.burst_frames`, and this check refuses
+any module that builds a burst itself. It looks for the two shapes that
+constitute building one: declaring a frame-count constant, and sleeping inside
+a loop that publishes heartbeats.
+"""
+
+import ast
+from pathlib import Path
+from typing import Final
+
+SCAN_ROOT: Final[str] = "src/snapper"
+HELPER_MODULE: Final[str] = "src/snapper/application/health/burst.py"
+BANNED_CONSTANT_MARKERS: Final[tuple[str, ...]] = ("BURST_FRAME_COUNT", "BURST_FRAME_SPACING")
+HEARTBEAT_MARKER: Final[str] = "heartbeat_topic"
+FRAME_TYPE: Final[str] = "HeartbeatData"
+HELPER_CALL: Final[str] = "burst_frames"
+
+Violation = tuple[str, int, str]
+
+
+def _python_files() -> list[Path]:
+    """Every Python source file in scope.
+
+    Returns:
+        Sorted paths, so the report is stable between runs.
+    """
+    return sorted(
+        path
+        for path in Path(SCAN_ROOT).rglob("*.py")
+        if "__pycache__" not in path.parts and "migrations" not in path.parts
+    )
+
+
+def _declares_burst_constant(tree: ast.Module) -> list[tuple[int, str]]:
+    """Find module-level constants that name a burst shape.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        ``(lineno, name)`` per offending declaration.
+    """
+    found: list[tuple[int, str]] = []
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if any(marker in target.id for marker in BANNED_CONSTANT_MARKERS):
+                found.append((node.lineno, target.id))
+    return found
+
+
+def _publishes_heartbeats(source: str) -> bool:
+    """Whether the module is a heartbeat emitter at all.
+
+    Args:
+        source: File text.
+
+    Returns:
+        ``True`` when the module names the heartbeat topic builder.
+    """
+    return HEARTBEAT_MARKER in source
+
+
+def _sleeps_in_a_loop(tree: ast.Module) -> list[int]:
+    """Find a loop that both SLEEPS and PUBLISHES a heartbeat — a hand-rolled burst.
+
+    Both conditions are required, and the first draft of this check demanded
+    only the sleep. It fired on four retry and backoff loops in modules that
+    merely mention the heartbeat topic, which is the kind of noise that gets a
+    gate switched off rather than obeyed. A burst is specifically a loop that
+    republishes the same observation, so the loop body has to construct the
+    frame.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        The line of each offending sleep.
+    """
+    found: list[int] = []
+    for loop in ast.walk(tree):
+        if not isinstance(loop, ast.For | ast.AsyncFor):
+            continue
+        sleeps: list[int] = []
+        builds_frame = False
+        for node in ast.walk(loop):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id == FRAME_TYPE:
+                    builds_frame = True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "sleep":
+                    sleeps.append(node.lineno)
+        if builds_frame:
+            found.extend(sleeps)
+    return found
+
+
+def main() -> int:
+    """Refuse any module that builds a heartbeat burst instead of asking for one.
+
+    Returns:
+        ``0`` when clean, ``1`` when a violation was found.
+    """
+    violations: list[Violation] = []
+    for path in _python_files():
+        if path.as_posix() == HELPER_MODULE:
+            continue
+        source = path.read_text(encoding="utf-8")
+        if not _publishes_heartbeats(source):
+            continue
+        tree = ast.parse(source, filename=str(path))
+        for lineno, name in _declares_burst_constant(tree):
+            violations.append((path.as_posix(), lineno, f"declares its own burst constant {name}"))
+        if HELPER_CALL in source:
+            continue
+        for lineno in _sleeps_in_a_loop(tree):
+            violations.append(
+                (path.as_posix(), lineno, "sleeps inside a loop without using burst_frames()")
+            )
+    if not violations:
+        return 0
+    print(f"check-single-burst-identity: {len(violations)} hand-rolled burst(s)")
+    for where, lineno, what in sorted(violations):
+        print(f"  {where}:{lineno}: {what}")
+    print("  Every frame of one burst must carry one evaluation identity. Iterate")
+    print(f"  {HELPER_CALL}() from {HELPER_MODULE}, which hands out the loop and the")
+    print("  identity together, so a burst cannot be published without one.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

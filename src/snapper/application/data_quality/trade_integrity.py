@@ -25,6 +25,7 @@ from typing import Final
 from typing import Protocol
 from uuid import uuid7
 
+from snapper.application.health.burst import burst_frames
 from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
@@ -47,8 +48,6 @@ DEFAULT_MONITOR_TIMEOUT_SECONDS: Final = 30.0
 
 WATCHDOG_HEARTBEAT_COMPONENT: Final = "trade_integrity"
 
-_BURST_FRAME_COUNT: Final = 3
-_BURST_FRAME_SPACING_SECONDS: Final = 2.0
 _INTERVAL_ENV_VAR: Final = "TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS"
 _MONITORS: Final[tuple[TradeIntegrityMonitor, ...]] = ("m1", "m2")
 
@@ -153,6 +152,24 @@ def _resolve_interval(env_value: str | None) -> float:
     if not isfinite(parsed) or parsed <= 0:
         return DEFAULT_INTERVAL_SECONDS
     return min(max(parsed, MIN_INTERVAL_SECONDS), MAX_INTERVAL_SECONDS)
+
+
+@dataclass(frozen=True)
+class _EvaluationStamp:
+    """What ONE monitor evaluation is, carried identically by all its frames.
+
+    Bundling the timestamp with the identity keeps the frame publisher inside
+    the project's five-argument limit and makes the unit of evaluation a thing
+    with a name rather than two loose parameters that a caller could pair
+    inconsistently.
+
+    Attributes:
+        at: When the evaluation ran; identical across the burst.
+        identifier: Opaque id distinguishing this evaluation from the next.
+    """
+
+    at: datetime
+    identifier: str
 
 
 class TradeIntegrityWatchdog:
@@ -317,16 +334,13 @@ class TradeIntegrityWatchdog:
             HealthStatusEnum.WARNING if has_findings or result.lagged else HealthStatusEnum.HEALTHY
         )
         topic = heartbeat_topic(WATCHDOG_HEARTBEAT_COMPONENT, result.monitor)
-        frame_count = _BURST_FRAME_COUNT if status == HealthStatusEnum.WARNING else 1
-        for frame_index in range(frame_count):
-            if frame_index:
-                await asyncio.sleep(_BURST_FRAME_SPACING_SECONDS)
+        async for evaluation_id in burst_frames(degraded=status == HealthStatusEnum.WARNING):
             await self._publish_frame(
                 publisher=publisher,
                 topic=topic,
                 result=result,
                 status=status,
-                evaluated_at=evaluated_at,
+                evaluation=_EvaluationStamp(at=evaluated_at, identifier=evaluation_id),
             )
 
     @staticmethod
@@ -355,7 +369,7 @@ class TradeIntegrityWatchdog:
         topic: str,
         result: TradeIntegrityRunResult,
         status: HealthStatusEnum,
-        evaluated_at: datetime,
+        evaluation: _EvaluationStamp,
     ) -> None:
         """Publish one frame while containing transport failures.
 
@@ -364,7 +378,11 @@ class TradeIntegrityWatchdog:
             topic: Monitor-specific heartbeat topic.
             result: Repository outcome represented by the frame.
             status: HEALTHY or WARNING.
-            evaluated_at: Shared monitor evaluation timestamp.
+            evaluation: Timestamp and identity shared by every frame of ONE
+                evaluation. The transport repeats a finding so a dropped frame
+                does not lose it, but a burst is one observation; without a
+                shared identity the receiver counts frames and a single
+                evaluation satisfies a gate asking for three.
         """
         try:
             tracker = publisher.tracker
@@ -392,7 +410,8 @@ class TradeIntegrityWatchdog:
                 "sweep_limit": self._config.sweep_limit,
                 "worklog_limit": self._config.worklog_limit,
                 "monitor_timeout_seconds": self._config.monitor_timeout_seconds,
-                "evaluated_at": evaluated_at.isoformat(),
+                "evaluated_at": evaluation.at.isoformat(),
+                "evaluation_id": evaluation.identifier,
             }
             frame = HeartbeatData(
                 public_id=str(uuid7()),

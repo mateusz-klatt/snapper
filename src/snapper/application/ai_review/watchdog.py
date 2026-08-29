@@ -35,6 +35,7 @@ from typing import Protocol
 from uuid import uuid7
 
 from snapper.application.ai_review.service import DEFAULT_HEARTBEAT_WINDOW_SECONDS
+from snapper.application.health.burst import burst_frames
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
 from snapper.data.repository import Repository
@@ -66,12 +67,7 @@ an entire trading window; the existing hourly cooldown controls noise."""
 WATCHDOG_HEARTBEAT_COMPONENT: Final = "ai_delegate"
 WATCHDOG_SCOPE: Final = "global"
 
-_BURST_FRAME_COUNT: Final = 3
 """The existing critical-system-error rule opens after three warnings."""
-
-_BURST_FRAME_SPACING_SECONDS: Final = 2.0
-"""Spacing preserves each warning frame for WebSocket observers while
-the notify sidecar receives all three directly from ZMQ."""
 
 
 class _HeartbeatSequenceTracker(Protocol):
@@ -266,16 +262,14 @@ class AiDelegateWatchdog:
         if publisher is None:
             return
         topic = heartbeat_topic(WATCHDOG_HEARTBEAT_COMPONENT, WATCHDOG_SCOPE)
-        frame_count = _BURST_FRAME_COUNT if status == HealthStatusEnum.WARNING else 1
-        for frame_index in range(frame_count):
-            if frame_index:
-                await asyncio.sleep(_BURST_FRAME_SPACING_SECONDS)
+        async for evaluation_id in burst_frames(degraded=status == HealthStatusEnum.WARNING):
             try:
                 tracker = publisher.tracker
                 self._sequence += 1
                 meta: JsonObject = {
                     "synthetic": True,
                     "origin": "ai_delegate_watchdog",
+                    "evaluation_id": evaluation_id,
                     "scope": WATCHDOG_SCOPE,
                     "reason": reason,
                     "has_live_delegate": has_live_delegate,

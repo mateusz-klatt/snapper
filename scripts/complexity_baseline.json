@@ -229,7 +229,7 @@
     },
     "src/snapper/application/notify/rules/critical_system_error.py": {
       "CriticalSystemErrorRule.evaluate": {
-        "C901": 12
+        "C901": 11
       }
     },
     "src/snapper/application/notify/sidecar.py": {
