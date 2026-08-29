@@ -50,6 +50,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import _OHLC_NOTICE
 from snapper.infrastructure.exchanges.implementations.kraken import _RESUBSCRIBE_CHUNK_DELAY_S
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import _enqueue_or_drop_oldest
+from snapper.infrastructure.exchanges.implementations.kraken import _kraken_native_txid
 
 
 class _DummyWs:
@@ -4355,6 +4356,181 @@ class TestAmbiguousSubmitClassification:
         assert order.id == "OID-native-success"
         assert order.client_order_id == "client_tax"
         log_order.assert_awaited_once()
+
+
+class TestNativeTxidNeverManufacturesAnIdentifier:
+    """``_kraken_native_txid`` answers MISSING rather than inventing a value (#103).
+
+    The converter used to build its snapshot with ``str(txid)``. For a
+    JSON-null or otherwise malformed txid that produced the literal
+    string ``"None"`` — a TRUTHY value the executor's usability gate
+    then accepted as a genuine Kraken order id. The order was published
+    ACCEPTED under an identifier the venue never issued, its durable
+    ``order_accepted`` row permanently exempted the command from the
+    unresolved-dispatched sweep, and reconciliation then asked the venue
+    about ``"None"`` forever without ever reaching a terminal.
+
+    Answering ``""`` instead routes the submit into the ambiguity path,
+    where the executor resolves it by ``cl_ord_id`` against venue truth.
+
+    MISSING means blank, not merely empty, and that is what keeps this
+    helper aligned with the executor's ``_is_usable_venue_order_id``.
+    An emptiness test let ``{"error": [...], "txid": "   "}`` slip past
+    the submit shape guard, which threw the venue's own error text away
+    and left the operator's durable row quoting the blank id back at
+    them.
+    """
+
+    def test_list_txid_yields_its_first_entry(self) -> None:
+        """A normal AddOrder answer still yields Kraken's transaction id.
+
+        Given: The documented ``{"txid": [...]}`` success shape,
+        When: _kraken_native_txid reads it,
+        Then: The first transaction id comes back unchanged.
+        """
+        assert _kraken_native_txid({"txid": ["OQCLML-BW3P3-BUCMWZ"]}) == "OQCLML-BW3P3-BUCMWZ"
+
+    def test_scalar_string_txid_passes_through(self) -> None:
+        """A scalar string txid is accepted as-is.
+
+        Given: A payload carrying ``txid`` as a bare string,
+        When: _kraken_native_txid reads it,
+        Then: The string comes back unchanged.
+        """
+        assert _kraken_native_txid({"txid": "OSCALAR-1"}) == "OSCALAR-1"
+
+    def test_empty_list_and_absent_key_read_as_missing(self) -> None:
+        """An empty or absent txid reads as missing, never as an identifier.
+
+        Given: Payloads with an empty ``txid`` list and with no ``txid``
+            key at all,
+        When: _kraken_native_txid reads them,
+        Then: Both answer the blank string.
+        """
+        assert _kraken_native_txid({"txid": []}) == ""
+        assert _kraken_native_txid({"descr": {}}) == ""
+
+    def test_null_txid_does_not_become_the_string_none(self) -> None:
+        """A JSON-null txid must not be coerced into ``"None"``.
+
+        Given: Payloads whose ``txid`` is null outright and null inside
+            the documented list shape,
+        When: _kraken_native_txid reads them,
+        Then: Both answer blank — the regression pin for the ``str()``
+            coercion that manufactured a truthy identifier out of a
+            missing one.
+        """
+        assert _kraken_native_txid({"txid": None}) == ""
+        assert _kraken_native_txid({"txid": [None]}) == ""
+
+    def test_structurally_wrong_txid_reads_as_missing(self) -> None:
+        """A txid of an unrecognised type is absent, not data.
+
+        Given: Payloads carrying a numeric and a mapping ``txid``,
+        When: _kraken_native_txid reads them,
+        Then: Both answer blank, so the submit takes the ambiguity path
+            and is resolved by client id instead of being stranded under
+            a stringified shape.
+        """
+        assert _kraken_native_txid({"txid": 12345}) == ""
+        assert _kraken_native_txid({"txid": {"OID": 1}}) == ""
+
+    def test_whitespace_only_txid_reads_as_missing(self) -> None:
+        """A blank txid is missing, in the scalar and the list shape alike.
+
+        Given: Payloads whose ``txid`` is whitespace only, directly and
+            inside the documented list shape,
+        When: _kraken_native_txid reads them,
+        Then: Both answer blank, so this helper's two callers — "is
+            there a txid?" and "which txid do we use?" — cannot disagree
+            about a value the executor's own gate already refuses.
+        """
+        assert _kraken_native_txid({"txid": "   "}) == ""
+        assert _kraken_native_txid({"txid": [" \t\n "]}) == ""
+
+    @pytest.mark.asyncio
+    async def test_blank_txid_beside_an_error_keeps_the_venue_message(self) -> None:
+        """A blank txid must not swallow Kraken's own words.
+
+        Given: The SDK returning an error envelope alongside a
+            whitespace-only ``txid`` — the shape an emptiness test let
+            fall straight through the submit guard,
+        When: _create_order_via_native is called,
+        Then: The ambiguity is raised from the guard, carrying the
+            venue's error text, so the durable evidence row an operator
+            reads at 2 AM says "EOrder:Insufficient funds" instead of
+            just quoting the blank id back at them.
+
+        The disposition was already safe without this — the executor
+        gate routes a blank id to ambiguity either way — but the value
+        of this path IS the evidence it leaves behind.
+        """
+        client = KrakenExchangeClient(
+            api_key="test_key",
+            api_secret="test_secret",
+            sandbox=False,
+        )
+        request = ExchangeOrderRequest(
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.MARKET,
+            amount=float("0.1"),
+            client_order_id="client_tax",
+        )
+        trade_client = MagicMock()
+        trade_client.create_order.return_value = {
+            "error": ["EOrder:Insufficient funds"],
+            "txid": "   ",
+        }
+        log_order = AsyncMock()
+        with (
+            patch.object(client, "_get_trade_client", return_value=trade_client),
+            patch.object(client, "_log_order_to_db", log_order),
+            pytest.raises(AmbiguousOrderSubmitError) as exc_info,
+        ):
+            await client._create_order_via_native(request)
+        assert exc_info.value.venue_answered is True
+        assert "EOrder:Insufficient funds" in str(exc_info.value)
+        log_order.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_null_txid_submit_yields_a_blank_id_not_the_string_none(self) -> None:
+        """A success-shaped answer with a null txid converts to a blank id.
+
+        Given: The SDK returning a payload whose ``txid`` is null and
+            which carries no error envelope, so the submit shape guard
+            (which requires BOTH an error list and no txid) does not
+            fire,
+        When: _create_order_via_native is called,
+        Then: The snapshot carries the blank id that the executor's
+            usability gate refuses, NOT the literal ``"None"`` that gate
+            would have accepted as a real Kraken identifier.
+
+        The disposition itself belongs to the executor, which is the one
+        gate every venue passes through; this pins only that the client
+        hands it an honest absence to act on.
+        """
+        client = KrakenExchangeClient(
+            api_key="test_key",
+            api_secret="test_secret",
+            sandbox=False,
+        )
+        request = ExchangeOrderRequest(
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.MARKET,
+            amount=float("0.1"),
+            client_order_id="client_tax",
+        )
+        trade_client = MagicMock()
+        trade_client.create_order.return_value = {"txid": None, "descr": {}}
+        with (
+            patch.object(client, "_get_trade_client", return_value=trade_client),
+            patch.object(client, "_log_order_to_db", AsyncMock(return_value=None)),
+        ):
+            order = await client._create_order_via_native(request)
+        assert order.id == ""
+        assert order.client_order_id == "client_tax"
 
 
 class TestStatusBranchInSubscriptions:

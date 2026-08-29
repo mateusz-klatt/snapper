@@ -526,6 +526,69 @@ _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
 """Wire order types that REQUIRE a trigger price on submit (#156)."""
 
 
+def _is_usable_venue_order_id(value: str | None) -> bool:
+    """Given a venue's order id, when judging it, then answer if it can address the order.
+
+    The test is BLANK, not falsy, and the difference is the whole point
+    (#103). ``""`` and ``None`` were already handled; a whitespace-only
+    id such as ``"   "`` is TRUTHY, so the old ``if not exchange_order_id``
+    waved it through as a genuine venue id. Nothing downstream can
+    recover from that: ``_finalize_accepted_submit`` keys
+    ``client_by_exchange`` on it and writes a durable ``order_accepted``
+    row, and because that row is in ``_ORDER_RESOLVING_EVENT_TYPES`` the
+    command becomes PERMANENTLY exempt from
+    ``_verify_unresolved_dispatched`` — the backstop is destroyed. The
+    pending entry then keeps an id no venue can resolve, so every
+    reconciliation cycle calls ``get_order("   ")``, fails, logs
+    "skipping this cycle" and tries again forever. The order never
+    reaches a terminal and the sweep that exists to catch it has been
+    switched off. An unusable id is strictly WORSE than an absent one,
+    which is why both must take the same door — on EVERY path that can
+    mint acceptance, not only on submit. The adoption paths share this
+    predicate through ``_snapshot_id_is_addressable``, because a venue
+    whose serializer loses the id on submit loses it on lookup too.
+
+    A blank id is placement-UNPROVEN, never proof of refusal: the venue
+    may well hold the order and merely have answered unusably. It
+    therefore routes into ``AmbiguousOrderSubmitError``, not into
+    REJECTED. That is safe to do here precisely because identity does
+    not depend on the venue's id — every submit carries our own
+    ``cl_ord_id``, so ``find_order_by_client_id`` can still ask the
+    authoritative question and the existing verifier reaches REJECTED
+    only on two consecutive authoritative absences.
+
+    NO NORMALIZATION HERE, deliberately: this predicate only DECIDES
+    usability, and the caller keeps the venue's bytes exactly as
+    received. Stripping a padded-but-non-blank id such as
+    ``" OABC-123 "`` would change the identity sent back on cancel and
+    the ``client_by_exchange`` correlation key for WS fills, and which
+    of the two forms a venue echoes is something no observation on this
+    path establishes.
+
+    That rule is scoped to the LIVE executor plane, and saying so
+    matters because the repository already answers the same identity
+    question the OTHER way: the durable P&L timeline join trims
+    ``exchange_order_id`` on both sides
+    (``_normalized_pnl_timeline_optional_fill_id`` over
+    ``_PNL_TIMELINE_IDENTITY_ASCII_WHITESPACE``). So a padded id would
+    reconcile durably while the in-memory ``client_by_exchange`` lookup
+    — a literal dict hit — missed it and routed the fill into
+    ``orphaned_executions`` to expire. The two planes can disagree about
+    a padded id, and this slice does not settle that: no venue has been
+    observed padding one, and inventing an answer on one plane only
+    would trade a detectable failure for a silent mis-correlation.
+    Whoever first sees a real padded id from a real venue should settle
+    it with that evidence and align BOTH planes in one change.
+
+    Args:
+        value: The order id the venue returned, if any.
+
+    Returns:
+        True when the id can address the order on the venue.
+    """
+    return bool(value and value.strip())
+
+
 def _exchange_order_request_from_core(
     order: OrderRequestData, wallet_public_id: str
 ) -> ExchangeOrderRequest:
@@ -1993,7 +2056,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         on no evidence could fabricate a terminal state for a live
         order, while dropping leaves the row DISPATCHED for the
         reconciler's stale WARN and the engine's timeout valve. Only
-        an AUTHORITATIVE absence rejects.
+        an AUTHORITATIVE absence rejects. A found order whose id cannot
+        address it (``_snapshot_id_is_addressable``) takes that same
+        DROP branch — the freshly-created pending entry is popped again
+        so nothing is left holding an id no venue can resolve. Still
+        not a rejection: the venue answered, the order exists, and the
+        DISPATCHED row keeps the sweep on it.
 
         REJECTED (not the expired suffix) is deliberate: the trader's
         OrderData handler clears engine intent only on ``rejected``;
@@ -2042,7 +2110,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             pending = PendingOrderState(request=order)
             self.pending_orders[order.client_order_id] = pending
-            await self._adopt_found_order(order, pending, snapshot)
+            if not await self._adopt_found_order(order, pending, snapshot):
+                self.pending_orders.pop(order.client_order_id, None)
             return True
         logger.warning(
             f"[{exchange_name}] Rejecting STALE command {order.client_order_id}: "
@@ -2755,7 +2824,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
           more than dispatching the next one into the same outage.
         - Venue answered but unclassifiable (``venue_answered`` True —
           Kraken Spot or Futures unmapped refusals, plus any successful
-          venue response carrying a falsy order id):
+          venue response carrying an unusable order id — see
+          ``_is_usable_venue_order_id``, which tests BLANK, not falsy):
           ``_AMBIGUOUS_VERIFY_DELAYS_VENUE_ANSWERED_S``, first lookup
           immediate. NEITHER rationale above transfers. The venue is
           healthy and answered synchronously, so the queued cancel
@@ -2811,8 +2881,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"[{exchange_name}] Order {order.client_order_id} VERIFIED on venue "
                     f"as {snapshot.id} (status={snapshot.status}) after ambiguous submit"
                 )
-                await self._adopt_found_order(order, pending, snapshot)
-                return True
+                if await self._adopt_found_order(order, pending, snapshot):
+                    return True
+                not_found_streak = 0
+                continue
             not_found_streak += 1
             if not_found_streak >= 2:
                 logger.warning(
@@ -2899,12 +2971,60 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             reason = f"{reason}; originating failure: {error}"
         return reason[:512]
 
+    def _snapshot_id_is_addressable(self, snapshot: ExchangeOrderSnapshot, cid: str) -> bool:
+        """Given a venue snapshot, when about to adopt it, then answer if we can address it.
+
+        The submit gate is not the only door an unusable venue order id
+        can walk through, and closing only that one would leave the
+        exact failure this work exists to kill (#103). A venue whose
+        serializer drops the order id on ``AddOrder`` very likely drops
+        it on ``OpenOrders`` too — the two answers come from the SAME
+        serializer, so they are CORRELATED, not independent. The
+        measured chain: submit answers ``"   "`` and correctly raises
+        ``AmbiguousOrderSubmitError``; ``find_order_by_client_id`` then
+        echoes the same blank id back with status OPEN; adoption
+        believes it, writes the durable ``order_accepted`` row, and the
+        command is permanently exempt from
+        ``_verify_unresolved_dispatched`` while reconciliation asks the
+        venue about ``"   "`` forever. That is the same strand the
+        submit gate refuses, reached from the other side, so it takes
+        the same door.
+
+        REFUSING IS NOT REJECTING, and must not become that. The venue
+        ANSWERED — the order demonstrably exists — so an unaddressable
+        snapshot is "cannot resolve", never "absent". The ambiguous
+        verifier therefore resets its absence streak on refusal instead
+        of counting toward the two-consecutive-absence rejection, and
+        the entry parks UNKNOWN: the engine keeps its guard, the
+        operator is alerted, and ``order_submit_unknown`` is
+        deliberately NOT in ``_ORDER_RESOLVING_EVENT_TYPES``, so the
+        dispatched sweep stays armed and re-asks every cycle. A venue
+        that starts answering usably heals the order on a later pass;
+        adoption would have foreclosed that permanently.
+
+        Args:
+            snapshot: The venue snapshot considered for adoption.
+            cid: The client order id the snapshot was found under.
+
+        Returns:
+            True when the snapshot's id can address the order.
+        """
+        if _is_usable_venue_order_id(snapshot.id):
+            return True
+        logger.critical(
+            f"[{self._get_exchange_name()}] Venue answered for {cid} with an "
+            f"UNADDRESSABLE order id ({snapshot.id!r}, status={snapshot.status}) — "
+            f"refusing adoption so the unresolved-dispatched sweep stays armed; "
+            f"the order exists on the venue and needs operator attention"
+        )
+        return False
+
     async def _adopt_found_order(
         self,
         order: OrderRequestData,
         pending: PendingOrderState,
         snapshot: ExchangeOrderSnapshot,
-    ) -> None:
+    ) -> bool:
         """Adopt an order the venue confirmed exists under our client id.
 
         Shared by the ambiguous-submit verifier and the stale-frame
@@ -2963,7 +3083,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             order: The original order request.
             pending: The pending entry tracking the order.
             snapshot: The venue's order snapshot for the client id.
+
+        Returns:
+            True when the order was adopted; False when the snapshot's
+            id cannot address the order and adoption was refused — see
+            ``_snapshot_id_is_addressable`` for why that refusal is a
+            "cannot resolve", never a rejection.
         """
+        if not self._snapshot_id_is_addressable(snapshot, order.client_order_id):
+            return False
         exchange_name = self._get_exchange_name()
         pending.submit_ambiguous = False
         pending.exchange_order_id = snapshot.id
@@ -2980,6 +3108,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not is_live:
             await self._flush_orphaned_inline(snapshot.id)
             await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
+        return True
 
     async def _handle_ambiguous_submit(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError
@@ -3312,10 +3441,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Exceptions PROPAGATE to the caller: the previous
         blanket except-return-None coerced every failure — including
         ambiguous network failures where the order may have executed —
-        into the definitive-reject path. A missing snapshot or falsy
+        into the definitive-reject path. A missing snapshot or unusable
         venue id is equally placement-unproven: a successful venue
         response without a usable identity cannot prove refusal, so it
         raises ``AmbiguousOrderSubmitError`` with ``venue_answered=True``.
+
+        "Unusable" is decided by ``_is_usable_venue_order_id``, which
+        tests BLANK rather than falsy (#103). A whitespace-only id used
+        to pass this gate as a real venue id and then stranded the order
+        forever; see that predicate for why an unusable id is worse than
+        an absent one.
 
         Args:
             order: Order request data containing order details.
@@ -3332,17 +3467,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
         exchange_client = self._require_exchange_client()
         result = await exchange_client.create_order(order_request)
-        exchange_order_id = result.id if result else None
-        if not exchange_order_id:
+        if result is None or not _is_usable_venue_order_id(result.id):
+            answered = "no order snapshot" if result is None else repr(result.id)
             raise AmbiguousOrderSubmitError(
                 client_order_id=order.client_order_id,
                 instrument=order.instrument,
                 message=(
                     f"{exchange_name} answered the submit without a usable exchange order id "
-                    "(order may exist)"
+                    f"({answered}; order may exist)"
                 ),
                 venue_answered=True,
             )
+        exchange_order_id = result.id
         pending = self.pending_orders.get(order.client_order_id)
         if pending is not None:
             pending.exchange_order_id = exchange_order_id
@@ -5194,8 +5330,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         adopted: set[str],
         exchange_name: OrderExchange,
     ) -> None:
-        """Run adoption work after a command has consumed the cycle budget."""
+        """Run adoption work after a command has consumed the cycle budget.
+
+        The addressability gate runs BEFORE ``_repair_adopted_order_row``
+        because that repair writes the venue id into a durable ``orders``
+        row; an unaddressable id must not reach the database at all.
+        """
         if cid in self.pending_orders:
+            return
+        if not self._snapshot_id_is_addressable(snapshot, cid):
             return
         order = self._reconstruct_ghost_order(cmd, cid, exchange_name)
         if order is None:
@@ -5584,9 +5727,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         cid: str,
         exchange_name: OrderExchange,
     ) -> None:
-        """Adopt an unresolved dispatched command that venue lookup found."""
+        """Adopt an unresolved dispatched command that venue lookup found.
+
+        The absence counter is cleared regardless: the venue ANSWERED
+        with a snapshot, so the command is not absent even when the id
+        it carries cannot address the order. The addressability gate
+        then runs BEFORE ``_repair_adopted_order_row`` so an
+        unaddressable id never reaches the durable ``orders`` row, and
+        the command stays unresolved for the next sweep — which is the
+        whole point of refusing here rather than adopting.
+        """
         self._dispatched_absence_counts.pop(cid, None)
         if cid in self.pending_orders:
+            return
+        if not self._snapshot_id_is_addressable(snapshot, cid):
             return
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)

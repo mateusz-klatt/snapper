@@ -522,11 +522,41 @@ is the guard working as intended, not a regression.
 ### Ambiguous submits — the UNKNOWN order state
 
 On every venue client, an otherwise-successful submit response whose
-snapshot or venue order id is missing or empty is placement-unproven
+snapshot or venue order id is missing or unusable is placement-unproven
 and enters this ambiguity path; it never directly fabricates REJECTED.
-The same applies to a submit that fails *after the request may have left
-the process* (request timeout, connection reset, gateway 5xx, or an
-unparseable success body) where the adapter can establish that timing.
+"Unusable" means blank, not merely absent: an id of `""`, `None` **or
+whitespace only** cannot address the order on the venue, and an
+unusable id is worse than an absent one — accepting it would mint a
+durable `order_accepted` row that permanently exempts the command from
+the unresolved-dispatched sweep while reconciliation asks the venue
+about an identifier it never issued, forever, with no terminal. On the
+Kraken native path a malformed, null or blank `txid` reads as absent
+for the same reason, rather than being stringified into a value the
+venue never issued.
+
+The same gate guards **adoption**, not just submit. A venue whose
+serializer loses the order id on submit very likely loses it on lookup
+too — the two answers come from the same serializer — so a blank id
+echoed back by a client-id lookup is treated as "cannot resolve", never
+as proof the order is absent: adoption is refused with a CRITICAL log,
+the entry parks UNKNOWN, and the dispatched sweep stays armed and
+re-asks on later cycles. This covers the ambiguous-submit verifier, the
+stale-frame gate and both reconciliation adoption paths.
+
+On the submit path a non-blank id is never rewritten (no trimming),
+because which form a venue echoes on its fills is not something we can
+assume. That is a **submit-path** rule, and the scope matters: the
+durable P&L timeline join deliberately trims `exchange_order_id` on both
+sides, so a padded-but-non-blank id would reconcile durably while the
+live `client_by_exchange` fill correlation — a literal dictionary lookup
+— would miss it and let the fill expire as an orphan. No venue has been
+observed padding an id; whoever observes one should align both planes in
+a single change rather than have one path guess.
+
+The ambiguity path also covers a submit that fails *after the request
+may have left the process* (request timeout, connection reset, gateway
+5xx, or an unparseable success body) where the adapter can establish
+that timing.
 On the Kraken Spot
 ccxt path the same treatment covers a submit whose placement is simply
 *unproven*: a venue error ccxt could not classify — the bare

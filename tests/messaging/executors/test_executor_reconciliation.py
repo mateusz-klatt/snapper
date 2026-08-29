@@ -1638,6 +1638,74 @@ class TestGhostAdoptionHardening:
         assert "cid-599" in ex._ghost_foreign_warned
 
 
+class TestUnaddressableSnapshotRefusal:
+    """#103: the recon adoption paths refuse an id that cannot address the order.
+
+    Both sweeps mint acceptance from a venue snapshot, so both are
+    doors the submit gate alone would have left open — and the
+    dispatched sweep is the worst of them, because adopting a blank id
+    there silences the very backstop that found the order. A venue
+    whose serializer loses the id in one answer loses it in the next:
+    the answers are correlated, not independent.
+
+    The gate runs BEFORE ``_repair_adopted_order_row`` on purpose. That
+    repair writes the venue id into a durable ``orders`` row, so a late
+    gate would still have let an unaddressable identifier reach the
+    database. ``_log_order_to_db`` is asserted un-awaited here to pin
+    that ordering, not merely the refusal.
+    """
+
+    @pytest.mark.asyncio
+    async def test_ghost_sweep_refuses_blank_snapshot_id(self) -> None:
+        """A ghost order with a blank venue id is left for the operator.
+
+        Given: an open venue order whose own-wallet command row is
+            adoptable, but whose venue id is whitespace only,
+        When: the ghost sweep runs,
+        Then: nothing adopts, no pending entry appears, the cid is not
+            counted as adopted this cycle, and no durable orders row is
+            written with the unusable id.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        adopted: set[str] = set()
+        await ex._adopt_ghost_orders([_make_order_snapshot(order_id="   ")], adopted, set())
+        ex._adopt_found_order.assert_not_awaited()
+        assert adopted == set()
+        assert "cid-1" not in ex.pending_orders
+        ex.exchange_client._log_order_to_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatched_sweep_refuses_blank_snapshot_id(self) -> None:
+        """A dispatched command found under a blank id stays unresolved.
+
+        Given: an unresolved dispatched command with one absence
+            already counted, whose venue lookup answers with an OPEN
+            order carrying a whitespace-only id,
+        When: the per-command verification runs,
+        Then: nothing adopts and no durable orders row is written, but
+            the absence counter still CLEARS — the venue answered, so
+            the command is not absent — and nothing publishes, because
+            an unreadable answer is not grounds to reject a live order.
+            The command keeps no resolving venue event, so the next
+            sweep asks again.
+        """
+        ex = _make_sweep_executor()
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            return_value=_make_order_snapshot(order_id=" \t ")
+        )
+        ex._dispatched_absence_counts["cid-1"] = 1
+        await ex._verify_one_dispatched_command(_make_cmd_row())
+        ex._adopt_found_order.assert_not_awaited()
+        assert "cid-1" not in ex.pending_orders
+        assert "cid-1" not in ex._dispatched_absence_counts
+        ex.exchange_client._log_order_to_db.assert_not_awaited()
+        ex._publish_order_status.assert_not_awaited()
+        ex._record_venue_event.assert_not_awaited()
+
+
 class TestSweepTtlGating:
     """The verification sweep derives its bounds from the dispatch TTL."""
 

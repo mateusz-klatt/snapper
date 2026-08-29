@@ -6925,6 +6925,325 @@ class TestAmbiguousSubmitHandling:
         assert order.client_order_id in ex.pending_orders
 
 
+class TestUnusableVenueOrderId:
+    """#103: a venue order id that cannot address the order is not an id.
+
+    ``""`` and ``None`` already took the ambiguity path. A
+    WHITESPACE-ONLY id did not: it is truthy, so the old
+    ``if not exchange_order_id`` gate accepted it as a genuine venue
+    identifier. What followed was unrecoverable — a durable
+    ``order_accepted`` row, and because that type is in
+    ``_ORDER_RESOLVING_EVENT_TYPES`` the command became PERMANENTLY
+    exempt from ``_verify_unresolved_dispatched``, so the backstop that
+    exists to catch exactly this was switched off. The pending entry
+    kept an id no venue can resolve, and every reconciliation cycle
+    asked ``get_order("   ")``, failed, and tried again forever. The
+    order had no terminal and nothing was looking for it.
+
+    The disposition is deliberately NOT an immediate REJECTED. A blank
+    id proves nothing about placement: the venue may hold the order and
+    merely have answered unusably, and a fabricated rejection would
+    release the engine's in-flight intent so a replacement could double
+    real exposure. It is safe to verify instead of guessing precisely
+    because identity here never depended on the venue's id — every
+    submit carries our own ``cl_ord_id``, so the venue can still be
+    asked the authoritative question.
+    """
+
+    def test_predicate_refuses_absent_and_blank_ids(self) -> None:
+        """Absent and whitespace-only ids are both unusable.
+
+        Given: None, the empty string, spaces, and mixed whitespace,
+        When: _is_usable_venue_order_id judges them,
+        Then: All are refused — the whitespace cases are the ones the
+            old falsy test let through.
+        """
+        assert base_module._is_usable_venue_order_id(None) is False
+        assert base_module._is_usable_venue_order_id("") is False
+        assert base_module._is_usable_venue_order_id("   ") is False
+        assert base_module._is_usable_venue_order_id("\t\n") is False
+
+    def test_predicate_accepts_real_venue_ids(self) -> None:
+        """A genuine venue id is accepted, padded or not.
+
+        Given: A normal Kraken transaction id and a padded one,
+        When: _is_usable_venue_order_id judges them,
+        Then: Both are usable — the predicate decides usability only and
+            never rewrites the venue's bytes, so a padded id keeps its
+            padding for cancel and WS fill correlation.
+        """
+        assert base_module._is_usable_venue_order_id("OQCLML-BW3P3-BUCMWZ") is True
+        assert base_module._is_usable_venue_order_id(" OQCLML ") is True
+
+    def _live_executor(self, monkeypatch: pytest.MonkeyPatch, venue_id: str | None) -> Any:
+        """Build an executor whose venue answers the submit with ``venue_id``."""
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        _enable_live_trading(ex)
+        ex._publish_order_status = AsyncMock(return_value=True)
+        ex._record_venue_event = AsyncMock()
+        ex._reconcile_disappeared_order = AsyncMock()
+        ex.exchange_client = MagicMock()
+        ex.exchange_client.create_order = AsyncMock(
+            return_value=SimpleNamespace(
+                id=venue_id,
+                db_order_id=None,
+                db_order_public_id=None,
+            )
+        )
+        monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: True)
+        monkeypatch.setattr(base_module.asyncio, "sleep", AsyncMock())
+        return ex
+
+    @pytest.mark.parametrize("venue_id", ["", "   ", "\t\n"])
+    @pytest.mark.asyncio
+    async def test_blank_venue_id_never_fabricates_acceptance(
+        self, monkeypatch: pytest.MonkeyPatch, venue_id: str
+    ) -> None:
+        """Every blank id shape leaves placement unproven.
+
+        Given: A venue answering the submit with an empty or
+            whitespace-only order id,
+        When: _execute_live_order runs,
+        Then: The venue-answered ambiguity surfaces instead of a usable
+            id, and the offending value is quoted in the message so the
+            durable evidence row tells an operator exactly what the
+            venue sent.
+        """
+        ex = self._live_executor(monkeypatch, venue_id)
+        with pytest.raises(AmbiguousOrderSubmitError) as exc_info:
+            await ex._execute_live_order(make_order())
+        assert exc_info.value.venue_answered is True
+        assert repr(venue_id) in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_real_venue_id_still_passes_through(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The regression pin: a normal submit is untouched.
+
+        Given: A venue answering with a genuine transaction id,
+        When: _execute_live_order runs,
+        Then: The id is returned verbatim and recorded on the pending
+            entry — this test would also pass against the old falsy
+            gate, which is exactly its job.
+        """
+        ex = self._live_executor(monkeypatch, "OQCLML-BW3P3-BUCMWZ")
+        order = make_order()
+        ex.pending_orders[order.client_order_id] = base_module.PendingOrderState(request=order)
+        assert await ex._execute_live_order(order) == "OQCLML-BW3P3-BUCMWZ"
+        assert ex.pending_orders[order.client_order_id].exchange_order_id == "OQCLML-BW3P3-BUCMWZ"
+
+    @pytest.mark.asyncio
+    async def test_whitespace_id_reaches_rejected_only_on_verified_absence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A whitespace id ends REJECTED — terminal, and out of the sweep.
+
+        Given: A venue answering the submit with ``"   "`` and then
+            authoritatively denying the client id twice,
+        When: _process_order runs the whole submit,
+        Then: REJECTED is published, a resolving ``order_rejected`` row
+            is written (which is what permanently exempts the command
+            from the unresolved-dispatched sweep), the pending entry is
+            gone so the in-memory recon loop stops revisiting it, and no
+            ``client_by_exchange`` mapping was ever minted under the
+            unusable id.
+
+        The rejection is reached through venue truth, not through the
+        blank id itself — the two absence answers are what authorize it.
+        """
+        ex = self._live_executor(monkeypatch, "   ")
+        ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+        order = make_order()
+        await ex._process_order(order)
+        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        assert statuses == ["submitted", "rejected"]
+        event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
+        assert event_types == ["order_rejected"]
+        assert order.client_order_id not in ex.pending_orders
+        assert ex.client_by_exchange == {}
+
+    @pytest.mark.asyncio
+    async def test_whitespace_id_order_the_venue_holds_is_adopted_not_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The money-safety pin: an unusable id is not proof of refusal.
+
+        Given: A venue answering the submit with ``"   "`` while
+            actually holding the order, which the client-id lookup then
+            finds OPEN under a real transaction id,
+        When: _process_order runs,
+        Then: The order is adopted as ACCEPTED under the venue's real
+            id and REJECTED is never published.
+
+        This is the case a "blank id means rejected" rule would get
+        wrong, and it is the reason this path verifies instead of
+        concluding. Rejecting here would strand a live order on the
+        exchange while the engine re-armed.
+        """
+        ex = self._live_executor(monkeypatch, "   ")
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            return_value=SimpleNamespace(
+                id="OREAL-1", status=base_module.ExchangeOrderStatusEnum.OPEN
+            )
+        )
+        order = make_order()
+        await ex._process_order(order)
+        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        assert "rejected" not in statuses
+        assert statuses == ["submitted", "accepted"]
+        assert ex.client_by_exchange == {"OREAL-1": order.client_order_id}
+        assert ex.pending_orders[order.client_order_id].exchange_order_id == "OREAL-1"
+
+
+class TestUnaddressableAdoptionRefusal:
+    """#103: adoption takes the same door as the submit gate.
+
+    Closing only the submit gate leaves the exact failure this work
+    exists to kill reachable one step further in, and the step is not
+    an unlikely one. A venue whose serializer drops the order id on
+    ``AddOrder`` drops it on ``OpenOrders`` too — both answers come
+    from the SAME serializer, so they are CORRELATED, not independent,
+    and "the second answer will probably be fine" is not an argument.
+    The measured chain: the submit answers ``"   "`` and correctly
+    raises ambiguity; ``find_order_by_client_id`` echoes ``"   "`` back
+    with status OPEN; adoption believes it and mints the durable
+    ``order_accepted`` row that permanently exempts the command from
+    ``_verify_unresolved_dispatched``. Same strand, different door.
+
+    REFUSAL IS NOT REJECTION, and these tests pin that separately. The
+    venue ANSWERED, so the order demonstrably exists; concluding
+    absence from an unreadable answer would fabricate a terminal state
+    for a live order. The entry parks UNKNOWN instead — engine guard
+    held, operator alerted — and ``order_submit_unknown`` is
+    deliberately NOT in ``_ORDER_RESOLVING_EVENT_TYPES``, so the sweep
+    keeps re-asking and a venue that starts answering usably can still
+    heal the order on a later pass. Adoption would have foreclosed
+    that permanently.
+    """
+
+    def _ambiguous_executor(self, monkeypatch: pytest.MonkeyPatch) -> Any:
+        """Build an executor whose submit answers with a whitespace-only id."""
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        _enable_live_trading(ex)
+        ex._publish_order_status = AsyncMock(return_value=True)
+        ex._record_venue_event = AsyncMock()
+        ex._reconcile_disappeared_order = AsyncMock()
+        ex.exchange_client = MagicMock()
+        ex.exchange_client.create_order = AsyncMock(
+            return_value=SimpleNamespace(id="   ", db_order_id=None, db_order_public_id=None)
+        )
+        monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: True)
+        monkeypatch.setattr(base_module.asyncio, "sleep", AsyncMock())
+        return ex
+
+    @pytest.mark.asyncio
+    async def test_lookup_echoing_a_blank_id_parks_unknown_instead_of_adopting(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The correlated-serializer chain stops at adoption.
+
+        Given: A venue that answers the submit with ``"   "`` and then
+            echoes the SAME blank id back from the client-id lookup
+            with status OPEN — one broken serializer answering twice,
+        When: _process_order runs the whole submit,
+        Then: Nothing is adopted: no ``order_accepted`` row, no
+            ``client_by_exchange`` entry under the blank id, and no
+            exchange order id on the pending entry. The order parks
+            UNKNOWN with a non-resolving ``order_submit_unknown`` row,
+            so the unresolved-dispatched sweep stays armed on it.
+
+        Without the adoption gate this exact input produced a durable
+        ``order_accepted``, a permanent sweep exemption, and a
+        reconciliation loop calling ``get_order("   ")`` forever.
+        """
+        ex = self._ambiguous_executor(monkeypatch)
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            return_value=SimpleNamespace(id="   ", status=base_module.ExchangeOrderStatusEnum.OPEN)
+        )
+        order = make_order()
+        await ex._process_order(order)
+        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        assert statuses == ["submitted", "unknown"]
+        event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
+        assert event_types == ["order_submit_unknown"]
+        assert ex.client_by_exchange == {}
+        pending = ex.pending_orders[order.client_order_id]
+        assert pending.submit_ambiguous is True
+        assert pending.exchange_order_id is None
+
+    @pytest.mark.asyncio
+    async def test_blank_snapshot_never_counts_toward_the_absence_rejection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable answer resets the absence streak, never feeds it.
+
+        Given: A venue answering the submit with ``"   "`` and then
+            three lookups in a row: absent, a blank-id snapshot, absent,
+        When: _process_order runs,
+        Then: REJECTED is never published — the middle answer PROVES
+            the order exists, so the two absences around it are not
+            consecutive and the two-answer rejection rule is not met.
+            The order parks UNKNOWN for the next cycle instead.
+
+        Letting the refusal fall through to the absence counter would
+        reject a live order on the strength of an answer that said the
+        opposite.
+        """
+        ex = self._ambiguous_executor(monkeypatch)
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            side_effect=[
+                None,
+                SimpleNamespace(id="   ", status=base_module.ExchangeOrderStatusEnum.OPEN),
+                None,
+            ]
+        )
+        order = make_order()
+        await ex._process_order(order)
+        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        assert statuses == ["submitted", "unknown"]
+        assert ex.exchange_client.find_order_by_client_id.await_count == 3
+        event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
+        assert event_types == ["order_submit_unknown"]
+
+    @pytest.mark.asyncio
+    async def test_stale_frame_with_an_unaddressable_snapshot_drops_silently(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The stale-frame gate refuses the same id and drops, never rejects.
+
+        Given: A frame far past the dispatch TTL whose client-id lookup
+            answers with an OPEN order carrying a blank venue id,
+        When: _process_order runs,
+        Then: Nothing publishes and nothing is recorded: the frame is
+            consumed without adopting (no ``client_by_exchange``, no
+            pending entry left holding an unresolvable id) and without
+            rejecting — the venue answered, the order exists, and the
+            row stays DISPATCHED for the reconciler and the sweep.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        _enable_live_trading(ex)
+        ex.settings = SimpleNamespace(trade_command_dispatch_ttl_s=30.0)
+        ex._publish_order_status = AsyncMock(return_value=True)
+        ex._record_venue_event = AsyncMock()
+        ex._execute_live_order = AsyncMock(return_value="ex-stale-1")
+        ex.exchange_client = MagicMock()
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            return_value=SimpleNamespace(id=" ", status=base_module.ExchangeOrderStatusEnum.OPEN)
+        )
+        monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: True)
+        order = make_order(signaled_at=datetime.now(tz=UTC) - timedelta(seconds=300))
+        await ex._process_order(order)
+        ex._publish_order_status.assert_not_awaited()
+        ex._record_venue_event.assert_not_awaited()
+        ex._execute_live_order.assert_not_awaited()
+        assert ex.client_by_exchange == {}
+        assert order.client_order_id not in ex.pending_orders
+
+
 class TestAmbiguousVerification:
     """Venue-truth verification of ambiguous submits."""
 

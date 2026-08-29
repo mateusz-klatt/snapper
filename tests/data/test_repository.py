@@ -11259,6 +11259,39 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_rejection_permanently_removes_a_command_from_the_sweep(tmp_path: Path) -> None:
+    """An ``order_rejected`` row is the terminal that ends sweep revisits (#103).
+
+    Given: a dispatched command old enough for the sweep, first with
+        only a non-resolving ``order_submit_unknown`` row and then with
+        the ``order_rejected`` row a verified-absent ambiguous submit
+        writes,
+    When: get_unresolved_dispatched_commands runs before and after,
+    Then: the command is queued while merely UNKNOWN and disappears
+        permanently once rejected.
+
+    This is the durable half of the #103 outcome. A blank venue order id
+    parks as UNKNOWN, and an UNKNOWN row deliberately does NOT exempt —
+    that is what keeps the order being re-verified instead of stranded.
+    Only the rejection, once venue truth authorizes it, takes the
+    command out of the queue for good, so the sweep can neither loop on
+    it forever nor reject it twice on stale absence evidence.
+    """
+    db_path = tmp_path / "cmd_rejected_exempt.db"
+    r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    await r.create_all()
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    await r.insert_trade_command(_phase_e_command("cmd-blank", "cid-blank", created_at=old))
+    await r.insert_venue_event(_phase_e_event("cid-blank", "order_submit_unknown", 1))
+    cutoff = datetime.now(UTC) - timedelta(seconds=120)
+    queued = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    assert [row["client_order_id"] for row in queued] == ["cid-blank"]
+    await r.insert_venue_event(_phase_e_event("cid-blank", "order_rejected", 2))
+    after = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    assert after == []
+
+
+@pytest.mark.asyncio
 async def test_advance_trade_command_lifecycle_clears_terminal_at(tmp_path: Path) -> None:
     """The restore path can NULL a stale terminal stamp.
 

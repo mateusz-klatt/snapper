@@ -140,11 +140,52 @@ _NATIVE_BALANCE_AGGREGATE_KEYS: Final = frozenset(
 )
 
 
-def _kraken_native_txid(payload: dict[str, Any]) -> Any:
-    """Return the first native transaction id from a raw SDK payload."""
-    txid = payload.get("txid", "")
+def _kraken_native_txid(payload: dict[str, Any]) -> str:
+    """Given a raw SDK payload, when reading its txid, then return it or blank.
+
+    Shared by ``_submit_native_order`` (is there a txid?) and
+    ``_convert_kraken_native_order`` (which txid do we use?) so the two
+    questions cannot diverge.
+
+    Anything that is not a non-BLANK string answers ``""`` — MISSING —
+    and no ``str()`` coercion happens here or at the call site (#103).
+    Blank, not merely empty, and that is what keeps this helper's two
+    callers in agreement with the executor's own
+    ``_is_usable_venue_order_id``. When ``{"error": [...], "txid":
+    "   "}`` came back, an emptiness test let the shape guard in
+    ``_submit_native_order`` fall through, so the venue's own words
+    ("EOrder:Insufficient funds") were dropped and the operator's
+    durable evidence row read only ``'   '; order may exist``. The
+    disposition was safe either way — the executor gate still routes it
+    to ambiguity — but the whole value of this path is the quality of
+    the evidence it leaves behind, so the venue text must survive.
+    The converter used to do ``str(txid)``, which turned a JSON-null or
+    otherwise malformed txid into the literal ``"None"``: a TRUTHY value
+    that every downstream usability check then accepted as a genuine
+    Kraken order id. That is the same manufacture the sibling
+    ``cl_ord_id`` docstring on ``_create_order_via_native`` refuses, for
+    the same reason — a coercion can only ever invent an identifier the
+    venue never issued, and an order carrying an invented id is stranded
+    with its backstop sweep switched off.
+
+    A non-string or blank txid therefore reads as absent, not as data.
+    That is deliberately the SAFE direction: absent routes the submit
+    into ``AmbiguousOrderSubmitError`` and the executor then resolves it
+    by ``cl_ord_id`` against venue truth, adopting the real snapshot if
+    the order exists. Treating an unrecognised shape as an id could only
+    strand it.
+
+    Args:
+        payload: Raw native SDK response payload.
+
+    Returns:
+        The first usable transaction id, or ``""`` when there is none.
+    """
+    txid = payload.get("txid")
     if isinstance(txid, list):
-        return txid[0] if txid else ""
+        txid = txid[0] if txid else ""
+    if not isinstance(txid, str) or not txid.strip():
+        return ""
     return txid
 
 
@@ -3793,7 +3834,7 @@ class KrakenExchangeClient(ExchangeClientBase):
     ) -> ExchangeOrderSnapshot:
         txid = _kraken_native_txid(kraken_response)
         return ExchangeOrderSnapshot(
-            id=str(txid),
+            id=txid,
             client_order_id=request.client_order_id,
             symbol=request.symbol,
             side=request.side,
