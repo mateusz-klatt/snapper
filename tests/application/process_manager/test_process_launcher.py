@@ -12899,7 +12899,7 @@ class TestParkedExecutorDetection:
         """
         factory = self._factory()
         monkeypatch.setattr(
-            "snapper.application.process_manager.launcher._PARK_HEARTBEAT_SPACING_S",
+            "snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS",
             0.0,
         )
         factory._restart_attempts["executor_kraken_wabc123def456"] = 6
@@ -12954,9 +12954,7 @@ class TestParkedExecutorDetection:
             and survives notify restarts; unparking ends the loop.
         """
         factory = self._factory()
-        monkeypatch.setattr(
-            "snapper.application.process_manager.launcher._PARK_HEARTBEAT_SPACING_S", 0.0
-        )
+        monkeypatch.setattr("snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS", 0.0)
         monkeypatch.setattr(
             "snapper.application.process_manager.launcher._PARK_REBURST_PERIOD_S", 0.0
         )
@@ -12987,7 +12985,7 @@ class TestParkedExecutorDetection:
         """
         factory = self._factory()
         monkeypatch.setattr(
-            "snapper.application.process_manager.launcher._PARK_HEARTBEAT_SPACING_S",
+            "snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS",
             0.0,
         )
         factory._parked_processes.add("executor_kraken_wabc")
@@ -13012,7 +13010,7 @@ class TestParkedExecutorDetection:
         """
         factory = self._factory()
         monkeypatch.setattr(
-            "snapper.application.process_manager.launcher._PARK_HEARTBEAT_SPACING_S",
+            "snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS",
             0.0,
         )
         factory._parked_processes.add("executor_kraken_wabc")
@@ -13051,7 +13049,7 @@ class TestParkedExecutorDetection:
 
         cast(Any, factory)._msg_publisher.send = mock.AsyncMock(side_effect=failing_send)
         monkeypatch.setattr(
-            "snapper.application.process_manager.launcher._PARK_HEARTBEAT_SPACING_S",
+            "snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS",
             0.0,
         )
         factory._parked_processes.add("executor_kraken_wabc")
@@ -13132,7 +13130,7 @@ class TestParkedExecutorDetection:
         factory = self._factory()
         _stub_run_tracking(factory)
         monkeypatch.setattr(
-            "snapper.application.process_manager.launcher._PARK_HEARTBEAT_SPACING_S",
+            "snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS",
             0.0,
         )
         name = "executor_kraken_wabc123def456"
