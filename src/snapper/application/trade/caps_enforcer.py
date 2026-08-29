@@ -105,6 +105,18 @@ class CapsViolationError(Exception):
           and stays so — a row whose cap columns are NULL means
           unbounded on those axes — so this refuses only the
           unbounded nobody wrote down.
+          Raised for SUBMITS ONLY. A cancel removes a resting order
+          and so can only REDUCE exposure, and the sole cap that
+          applies to it, ``max_cancels_per_minute``, is a rate limit
+          protecting the venue relationship rather than a risk
+          control. Refusing a cancel because no rate limit is
+          configured would leave a live order on the market to avoid
+          a hypothetical discourtesy to the exchange. A reviewer
+          raised this before any code was written; measuring it
+          afterwards found that EVERY server route broken by the
+          fail-closed refusal was a cancel path, twelve out of
+          twelve. A principal with no row cannot submit anything
+          either, so what it may cancel is a finite, shrinking set.
         ``price_unavailable`` — USDConverter could not resolve
           the submission's USD notional. Maps to
           ``caps_price_unavailable``.
@@ -473,17 +485,18 @@ class TradingCapsEnforcer:
         ), "guard() rejected None user before reaching evaluator"
         user_public_id = submission.user_public_id
         caps = await self._repository.get_user_trading_caps(user_public_id)
+        if submission.command_type == "cancel":
+            if caps is not None:
+                await self._check_cancels_cap(user_public_id, caps)
+            return None
         if caps is None:
             raise CapsViolationError(
                 "missing_caps_row",
                 detail=(
                     f"principal {user_public_id} has no active user_trading_caps row; "
-                    "insert one (NULL columns mean unbounded) before it may trade"
+                    "insert one (NULL columns mean unbounded) before it may submit"
                 ),
             )
-        if submission.command_type == "cancel":
-            await self._check_cancels_cap(user_public_id, caps)
-            return None
         valuation = await self._resolve_valuation(submission)
         self._check_quantity_cap(submission, caps, valuation)
         await self._check_open_orders_cap(user_public_id, caps)

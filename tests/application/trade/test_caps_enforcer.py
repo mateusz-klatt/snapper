@@ -187,6 +187,27 @@ async def test_guard_service_principal_bypasses_caps() -> None:
 
 
 @pytest.mark.asyncio
+async def test_guard_admits_a_cancel_when_the_caps_row_is_missing() -> None:
+    """A cancel can only reduce exposure, so an unconfigured principal may cancel.
+
+    Given: ``get_user_trading_caps`` returns None,
+    When: ``guard()`` evaluates a CANCEL,
+    Then: the enforcer yields :class:`Guard` and no notional is quoted.
+
+    The only cap that applies to a cancel is ``max_cancels_per_minute``, which
+    protects the venue relationship rather than the account. Refusing a cancel
+    because no rate limit is configured would leave a live order on the market
+    to avoid a hypothetical discourtesy to the exchange. Measured afterwards:
+    every server route the fail-closed refusal broke was a cancel path, twelve
+    out of twelve.
+    """
+    enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
+    async with enforcer.guard(_submission(command_type="cancel")) as guard:
+        assert isinstance(guard, Guard)
+        assert guard.submitted_notional_usd is None
+
+
+@pytest.mark.asyncio
 async def test_guard_refuses_when_the_caps_row_is_missing() -> None:
     """Absence of configuration is not a configuration of absence.
 
@@ -206,6 +227,10 @@ async def test_guard_refuses_when_the_caps_row_is_missing() -> None:
     with a caps row unconditionally, and a row whose columns are all NULL means
     unbounded on every axis. What is refused is only the unbounded that nobody
     wrote down.
+
+    Pairs with ``test_guard_admits_a_cancel_when_the_caps_row_is_missing``: the
+    same absent row refuses a SUBMIT and admits a CANCEL, because the two move
+    exposure in opposite directions.
     """
     enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
     premature_yield_error = AssertionError("guard should have refused before yield")
