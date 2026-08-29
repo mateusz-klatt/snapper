@@ -16,6 +16,14 @@ So the loop is handed out with the identity by
 any module that builds a burst itself. It looks for the two shapes that
 constitute building one: declaring a frame-count constant, and sleeping inside
 a loop that publishes heartbeats.
+
+WHAT THIS DOES NOT PROVE. Two recognised spellings are two routes closed, not a
+proof that none remains. A ``while`` loop, a comprehension or ``gather``, a
+wrapper one call away, or a repeat with no sleep between frames would each pass
+this check today. The second shape exists only because the first was
+insufficient — a constant-only search reported three emitters when there were
+four — so the honest reading of a clean run is that the two known routes are
+shut, and the count of routes is not known to be two.
 """
 
 import ast
@@ -145,6 +153,14 @@ def main() -> int:
     print("  Every frame of one burst must carry one evaluation identity. Iterate")
     print(f"  {HELPER_CALL}() from {HELPER_MODULE}, which hands out the loop and the")
     print("  identity together, so a burst cannot be published without one.")
+    print("  SCOPE, stated rather than implied: this recognises exactly TWO spellings")
+    print("  of a hand-rolled burst — a module-level frame-count constant, and a `for`")
+    print("  loop that both sleeps and builds a HeartbeatData. A `while`, a comprehension")
+    print("  or gather, a helper one call away, or a repeat with no sleep would all pass")
+    print("  it. Those are not hypothetical: the fourth emitter this check found was")
+    print("  invisible to a constant-only search, which is why a second shape exists at")
+    print("  all. Treat a clean run as two known routes closed, not as proof that a")
+    print("  burst cannot be written by hand.")
     return 1
 
 
