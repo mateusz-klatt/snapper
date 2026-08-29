@@ -457,6 +457,9 @@ snapper archive --from 2024-01-01 --to 2024-01-31 --exchange polygon
 snapper archive --table ticks --day 2024-01-15 --exchange polygon
 snapper archive --table candles-audit --day 2024-01-15 --closed-only --purge
 snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
+snapper candle-retention plan         # Plane-scoped candles retention, read-only
+snapper candle-retention sweep --apply
+snapper candle-retention free-space   # Root free-space floor; exits nonzero below it
 ```
 
 ### Backtests

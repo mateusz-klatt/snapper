@@ -138,7 +138,7 @@ def test_engine_uses_bootstrap_settings_and_the_synchronous_driver() -> None:
             return_value=engine,
         ) as create,
     ):
-        result = daily_partitions_cli._engine()
+        result = daily_partitions_cli.host_engine()
 
     assert result is engine
     get_settings.assert_called_once_with()
@@ -340,7 +340,7 @@ def test_adopt_cli_defaults_to_dry_run_and_uses_a_clean_connection() -> None:
     engine, connection = _engine_double()
     with (
         patch(
-            "snapper.cli.daily_partitions._engine",
+            "snapper.cli.daily_partitions.host_engine",
             return_value=engine,
         ),
         patch(
@@ -394,7 +394,7 @@ def test_adopt_cli_apply_flips_the_public_dry_run_flag_to_false() -> None:
     with (
         patch("snapper.cli.daily_partitions.os.cpu_count", return_value=4),
         patch("snapper.cli.daily_partitions._host_load", return_value=1.0),
-        patch("snapper.cli.daily_partitions._engine", return_value=engine),
+        patch("snapper.cli.daily_partitions.host_engine", return_value=engine),
         patch(
             "snapper.cli.daily_partitions.adopt",
             return_value=applied,
@@ -423,7 +423,7 @@ def test_adopt_cli_apply_is_refused_above_the_per_cpu_load_ceiling() -> None:
     with (
         patch("snapper.cli.daily_partitions.os.cpu_count", return_value=4),
         patch("snapper.cli.daily_partitions._host_load", return_value=6.01),
-        patch("snapper.cli.daily_partitions._engine") as engine,
+        patch("snapper.cli.daily_partitions.host_engine") as engine,
     ):
         result = runner.invoke(
             daily_partitions_app,
@@ -472,7 +472,7 @@ def test_adopt_cli_rejects_table_and_anchor_before_connecting() -> None:
     Then: It exits one and does not instantiate a database engine.
     """
     runner = CliRunner()
-    with patch("snapper.cli.daily_partitions._engine") as engine:
+    with patch("snapper.cli.daily_partitions.host_engine") as engine:
         result = runner.invoke(
             daily_partitions_app,
             ["adopt", "orders", "--anchor", "2026-08-01"],
@@ -495,7 +495,7 @@ def test_inspect_cli_renders_the_exact_catalog_report_and_disposes() -> None:
     engine, connection = _engine_double()
     report = _partitioned_inspection()
     with (
-        patch("snapper.cli.daily_partitions._engine", return_value=engine),
+        patch("snapper.cli.daily_partitions.host_engine", return_value=engine),
         patch(
             "snapper.cli.daily_partitions.inspect",
             return_value=report,
@@ -574,7 +574,7 @@ def test_lifecycle_commands_dispose_after_a_downstream_refusal(
     runner = CliRunner()
     engine, connection = _engine_double()
     with (
-        patch("snapper.cli.daily_partitions._engine", return_value=engine),
+        patch("snapper.cli.daily_partitions.host_engine", return_value=engine),
         patch(
             f"snapper.cli.daily_partitions.{operation_name}",
             side_effect=DailyPartitionError(f"{operation_name} refused"),
@@ -615,7 +615,7 @@ def test_lifecycle_commands_reject_unsafe_tables_before_engine_creation(
         or disposing an engine that never existed.
     """
     runner = CliRunner()
-    with patch("snapper.cli.daily_partitions._engine") as engine:
+    with patch("snapper.cli.daily_partitions.host_engine") as engine:
         result = runner.invoke(daily_partitions_app, arguments)
 
     assert result.exit_code == 1
@@ -645,7 +645,7 @@ def test_ensure_cli_apply_uses_the_current_anchor_and_disposes() -> None:
             "snapper.cli.daily_partitions.current_utc_anchor",
             return_value=_ANCHOR_VALUE,
         ) as current_anchor,
-        patch("snapper.cli.daily_partitions._engine", return_value=engine),
+        patch("snapper.cli.daily_partitions.host_engine", return_value=engine),
         patch(
             "snapper.cli.daily_partitions.ensure_future_leaves",
             return_value=result_value,
@@ -686,7 +686,7 @@ def test_detach_cli_apply_parses_the_day_and_preserves_the_anchor() -> None:
         future_leaf_alarm=False,
     )
     with (
-        patch("snapper.cli.daily_partitions._engine", return_value=engine),
+        patch("snapper.cli.daily_partitions.host_engine", return_value=engine),
         patch(
             "snapper.cli.daily_partitions.detach",
             return_value=result_value,

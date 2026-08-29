@@ -66,12 +66,15 @@ through that class.
 via `os.environ`. The trade-integrity watchdog reads
 `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` directly in
 `application/data_quality/trade_integrity.py`. The retention env vars
-are read in two places:
+are read in three places:
 `application/retention/scheduler.py` (`RETENTION_INTERVAL_SECONDS`,
-`RETENTION_DISABLED`, `RETENTION_OUTPUT_DIR`) and
-`application/retention/service.py` (`RETENTION_DRY_RUN`), with
-fallback resolvers defined in `application/retention/policies.py`.
-The defaults shown for those rows reflect the per-module fallbacks.
+`RETENTION_DISABLED`, `RETENTION_OUTPUT_DIR`),
+`application/retention/service.py` (`RETENTION_DRY_RUN`) — both with
+fallback resolvers defined in `application/retention/policies.py` — and
+`application/retention/candle_policies.py` (`CANDLE_RETENTION_*`), which
+is read only by the `snapper candle-retention` CLI and never inside the
+API process. The defaults shown for those rows reflect the per-module
+fallbacks.
 
 The repo-root `.env.example` intentionally ships with Docker-friendly
 overrides for two server values: `SERVER_HOST=0.0.0.0` (so the dev
@@ -170,6 +173,14 @@ underlying snapshots and the retention window math.
 | `RETENTION_DISABLED` | `false` | Disable the retention loop entirely (still allow on-demand archive via CLI) |
 | `RETENTION_DRY_RUN` | `false` | Compute the window and still export CSV archives, but skip the purge (deletion) step |
 | `RETENTION_OUTPUT_DIR` | `data` | Base directory for archive CSV writes (matches the CLI `--output-dir` default) |
+| `CANDLE_RETENTION_FLAT_FOREX_DAYS` | `120` | Residency for flat 1m bars on forex-class instruments (`snapper candle-retention`) |
+| `CANDLE_RETENTION_FLAT_OTHER_DAYS` | `7` | Residency for flat 1m bars on every other asset class; must not exceed the forex horizon |
+| `CANDLE_RETENTION_REAL_DAYS` | `730` | Residency for real bars, enforced by daily-leaf DETACH; must be at least the forex flat horizon |
+| `CANDLE_RETENTION_BATCH_ROWS` | `500` | Rows deleted per committed batch during a flat-bar sweep; also the delete's bind-parameter count, so values above 500 are refused |
+| `CANDLE_RETENTION_MAX_ROWS_PER_RUN` | `5000000` | Hard ceiling on rows one sweep run may delete |
+| `CANDLE_RETENTION_MAX_LEAVES_PER_RUN` | `32` | Hard ceiling on daily leaves one `detach-expired` run may DETACH |
+| `CANDLE_RETENTION_DISABLED` | `false` | Park every candle-retention mutation; planning stays available |
+| `CANDLE_RETENTION_MIN_ROOT_FREE_GIB` | `50` | Root-filesystem free-space floor below which `snapper candle-retention free-space` exits nonzero |
 | `DB_METRICS_INTERVAL_SECONDS` | `60` | Cadence for the per-table SCD2 row-count sampler |
 | `DB_METRICS_DISABLED` | `false` | Disable the DB stats sampler |
 | `AI_RESEARCH_TRIGGER_INTERVAL_SECONDS` | `1800` | Periodic latest-wins AI-research round cadence (floor 60) |
@@ -684,6 +695,14 @@ RETENTION_INTERVAL_SECONDS=3600
 RETENTION_DISABLED=false
 RETENTION_DRY_RUN=false
 RETENTION_OUTPUT_DIR=data
+CANDLE_RETENTION_FLAT_FOREX_DAYS=120
+CANDLE_RETENTION_FLAT_OTHER_DAYS=7
+CANDLE_RETENTION_REAL_DAYS=730
+CANDLE_RETENTION_BATCH_ROWS=500
+CANDLE_RETENTION_MAX_ROWS_PER_RUN=5000000
+CANDLE_RETENTION_MAX_LEAVES_PER_RUN=32
+CANDLE_RETENTION_DISABLED=false
+CANDLE_RETENTION_MIN_ROOT_FREE_GIB=50
 
 # DB stats sampler (per-table row-count snapshots)
 DB_METRICS_INTERVAL_SECONDS=60

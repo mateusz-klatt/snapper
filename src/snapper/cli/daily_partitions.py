@@ -60,8 +60,12 @@ def _sync_database_url(value: str) -> str:
     return value
 
 
-def _engine() -> Engine:
+def host_engine() -> Engine:
     """Build the short-lived host lifecycle engine.
+
+    Public because sibling host-run market-data operator CLIs share it
+    rather than restating the async-to-sync URL rules, so a driver change
+    lands in exactly one place.
 
     Returns:
         Synchronous SQLAlchemy engine using configured database credentials.
@@ -198,7 +202,7 @@ def inspect_command(
     try:
         selected = market_data_table(table)
         effective_anchor = _effective_anchor(anchor)
-        engine = _engine()
+        engine = host_engine()
         with engine.connect() as connection:
             report = inspect(connection, selected, effective_anchor)
         _render_inspection(report)
@@ -235,7 +239,7 @@ def adopt_command(
         effective_anchor = parse_anchor(anchor)
         if not dry_run:
             _require_safe_adoption_load()
-        engine = _engine()
+        engine = host_engine()
         with engine.connect() as connection:
             result = adopt(
                 connection,
@@ -275,7 +279,7 @@ def ensure_command(
     try:
         selected = market_data_table(table)
         effective_anchor = _effective_anchor(anchor)
-        engine = _engine()
+        engine = host_engine()
         with engine.connect() as connection:
             result = ensure_future_leaves(
                 connection,
@@ -318,7 +322,7 @@ def detach_command(
         selected = market_data_table(table)
         effective_anchor = _effective_anchor(anchor)
         selected_day = date.fromisoformat(day)
-        engine = _engine()
+        engine = host_engine()
         with engine.connect() as connection:
             result = detach(
                 connection,

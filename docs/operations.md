@@ -1229,6 +1229,208 @@ contracts (`MNQU6-CME` = Sep 26, etc.) and must be rotated before the
    read-only `@property`, so the DB Setting row is the only runtime
    override.
 
+## Candle retention (plane-scoped) and the root free-space floor
+
+`candles` had no retention rule of any kind until this command existed:
+`RETENTION_POLICIES` covers append-only event tables only, and
+`validate_policies` rejects everything outside `EVENT_TABLES`. This is the
+gate on enabling `candle_minute_completion`, which multiplies daily
+`candles` rows several-fold.
+
+### Why it is a CLI and not a scheduler policy
+
+The in-app `RetentionScheduler` runs inside the FastAPI lifespan and calls
+the archiver with `purge=not RETENTION_DRY_RUN`, which defaults to false.
+Adding `candles` to that tuple would start deleting market data on the
+first tick, from inside the API process, on every deployment that pulled
+the change. The same reasoning already keeps `trades` out of that loop.
+Candle retention therefore runs from cron, dry-run by default, with
+`--apply` required for every mutation.
+
+### The three planes
+
+| plane | what it holds | horizon | mechanism |
+| --- | --- | --- | --- |
+| `flat_forex` | minute-completion flat bars on forex-class instruments | `CANDLE_RETENTION_FLAT_FOREX_DAYS` (120) | batched row DELETE |
+| `flat_other` | minute-completion flat bars on every other asset class | `CANDLE_RETENTION_FLAT_OTHER_DAYS` (7) | batched row DELETE |
+| `real` | every bar that is not a flat 1m bar | `CANDLE_RETENTION_REAL_DAYS` (730) | daily-leaf `DETACH`, and only for days that have their own daily leaf — see the `candles_legacy` note below |
+
+A flat bar is matched by all four conjuncts —
+`timeframe='1m' AND source='synthesized' AND trades=0 AND volume=0`.
+Dropping any one of them deletes real observations: walutomat's REAL 1m
+bars carry `trades=0` and `volume=0`, and higher-timeframe rollups are
+`synthesized` too.
+
+Forex classification is "ever forex": an instrument counts as forex-class
+when ANY `symbols` version for its identity carries
+`asset_type='forex'`. A symbol whose asset class flip-flops therefore
+keeps the LONGER horizon, and a later reclassification cannot
+retro-shorten the life of bars already written.
+
+Two orderings are enforced at load, not merely documented. `flat_other`
+may not exceed `flat_forex` — the FX flat plane exists to outlive the
+generic one. `flat_forex` may not exceed `real` — a leaf detach at the
+real horizon removes every row of that day including its flat bars, so a
+longer flat horizon would be a promise the mechanism cannot keep. A
+misconfigured `.env` fails at load rather than mid-delete.
+
+### Expected physical delete volume
+
+This matters because a per-row DELETE journal on `candles` is a live
+design. With `candle_minute_completion` enabled, steady-state flat-bar
+production on Kraken spot is roughly 2.1-2.7M rows/day, so one day's worth
+falls out of the 7-day horizon every day; the forex plane adds roughly
+144k rows/day once its 120-day horizon starts expiring (about 100
+instruments x 1440 minutes). Budget for **~2.1-2.7M physically deleted
+candle rows per run** at steady state, in batches of
+`CANDLE_RETENTION_BATCH_ROWS` (default 500, so roughly 4,200-5,400
+committed transactions), bounded by `CANDLE_RETENTION_MAX_ROWS_PER_RUN`
+(default 5,000,000). With the setting OFF the sweep finds nothing: no flat
+bars are produced.
+
+Every batch commits on its own. A kill mid-run loses at most one batch,
+the run is trivially resumable, and no single transaction has to carry the
+whole day.
+
+### Index prerequisite before the first production sweep
+
+**This is not yet verified against the production cluster and must be
+before `--apply` is trusted at scale.** The sweep's predicate is
+`(timeframe, source, trades, volume, open_at)`, and `candles` carries only
+`ix_candle_instrument_open (instrument_public_id, open_at)` and
+`uq_candle_itf_open (instrument_public_id, timeframe, open_at) WHERE
+active` — neither of which leads with a column this predicate constrains.
+
+The emitted SQL is already shaped to let PostgreSQL prune: the batch
+DELETE restates `open_at < cutoff` so it can eliminate leaves rather than
+touching every child, and no `ORDER BY` is emitted, so no Merge Append or
+Sort is forced across the unpruned leaves. Pruning does not help
+`candles_legacy`, though: it spans `MINVALUE` to the adoption anchor, so
+`open_at < today-7` selects all of it and every batch scans it in full.
+
+Before enabling this on the real cluster, run
+`EXPLAIN (ANALYZE, BUFFERS)` on one batch SELECT and one batch DELETE at
+the production row count, and add a supporting index if the plan is a
+sequential scan of `candles_legacy`. A partial index on the flat
+signature is the obvious candidate, but building one on a leaf of that
+size is itself a maintenance-window operation and is deliberately left as
+an operator decision rather than shipped blind in a migration.
+
+### Lock interaction with `detach-expired`
+
+Do not run `sweep --apply` and `detach-expired --apply` concurrently. The
+sweep takes `ROW EXCLUSIVE` on every leaf its batches touch; `DETACH`
+needs `ACCESS EXCLUSIVE` on the leaf it is removing. Run them in
+sequence, sweep first.
+
+### Runbook
+
+```bash
+# 1. Look before deleting. Reports every plane's cutoff and eligible rows,
+#    plus root free space. Deletes nothing.
+snapper candle-retention plan
+
+# 2. Sweep the flat tier. Dry-run by default.
+snapper candle-retention sweep
+snapper candle-retention sweep --apply
+
+# 3. Real-bar tier: PostgreSQL only, delegates to the partition lifecycle.
+#    Leaves are DETACHED, never dropped; archival and DROP stay manual.
+snapper candle-retention detach-expired
+snapper candle-retention detach-expired --apply
+
+# 4. Root free-space floor. Exits nonzero below the floor, so a cron
+#    wrapper sees the breach instead of a line in a monthly log.
+snapper candle-retention free-space
+```
+
+Host-side invocations need the `DB_URL` host rewritten to `127.0.0.1`;
+`pg_hba.conf` whitelists loopback only, and a host process reaching in on
+the docker-bridge address is rejected at connection time. That rejection
+exits nonzero with the driver's message on stderr — it is not silent, and
+it does not look like "nothing to do".
+
+`CANDLE_RETENTION_DISABLED=true` parks every mutation while leaving `plan`
+and dry runs available.
+
+### `--today` never moves forward
+
+Every cutoff is `anchor - retain_days`, so an anchor ahead of the clock
+shortens every plane's horizon by exactly the amount it lies. A future
+`--today` is refused by all three commands. This matters most for the row
+tier, which has no second barrier behind it: `--today` a year ahead plus
+`--apply` would otherwise delete the entire flat corpus, including bars
+written minutes earlier. The leaf tier always hands the lifecycle module
+the real UTC midnight, so its own thirty-day `candles` horizon still
+applies — but that caps the damage at thirty days rather than preventing
+it, which is why the anchor itself is validated. A PAST `--today` remains
+legal: replaying an interrupted run can only retain more.
+
+### Known refusals
+
+- `detach-expired` refuses on SQLite: there are no partitions to detach.
+- `detach-expired` refuses while `candles_default` holds rows. That
+  anomaly buffer is populated by the polygon backfill window reaching
+  behind the oldest daily leaf, and draining it is an operator runbook,
+  never a cron job.
+- A detached leaf still occupies disk. Dropping it is a separate,
+  deliberate act.
+- A future `--today` is refused by every command.
+- `--batch-rows` above 500 is refused; see `docs/cli.md`.
+- `--min-free-gib` must be positive, so a flag typo cannot silence the
+  root disk alarm.
+- If a `DETACH` is refused part-way through a multi-leaf run, the error
+  names the leaves that had already been detached. Those detaches stand;
+  re-running resumes from the rest.
+
+### `candles_legacy` never expires, and the 730-day horizon does not reach it
+
+`CANDLE_RETENTION_REAL_DAYS` is enforced by detaching daily leaves named
+`candles_dYYYYMMDD`. Migration 0043 attached the entire pre-adoption
+history as a single child, `candles_legacy`, bounded
+`FOR VALUES FROM (MINVALUE) TO (<adoption anchor>)`. It carries no daily
+date, so no cutoff can ever select it and `detach-expired` will never
+propose it — the bulk of historical rows is **outside this mechanism
+entirely**. `candles_default` is excluded for the same reason.
+
+Read the 730-day figure as "the horizon for days recorded since daily
+partitioning was adopted", not as "history frees space after two years".
+`detach-expired` prints these children under `never expires by this
+command` precisely so the output cannot be misread. Reclaiming that space
+is a separate, deliberate operator project: archive `candles_legacy`,
+then detach and drop it by hand.
+
+### Physical DELETE on a temporal table
+
+`candles` carries `TemporalMixin`, and `scripts/check_temporal_mutations.py`
+states that physical DELETE is forbidden on such tables. That scanner
+matches `session.delete(` only and does not see the `sqlalchemy.delete()`
+this command issues, so **a green `make check-temporal-mutations` is not
+evidence that candle retention complies with that policy**. The exception
+is deliberate and narrow: retention is the one act whose purpose is to
+remove rows, closing a version instead would grow the table it is meant
+to shrink, and the sweep can only ever match the four-conjunct flat
+signature, which by construction carries no observation. Whether the
+scanner should learn to see `delete(Model)` and carry an explicit
+retention allowlist is an open question for the policy owner.
+
+### The root free-space alarm
+
+`retention-daily.sh` logs root free space but its `MIN_FREE_GB=50` guard
+protects the ARCHIVE disk (`/mnt/e`), not `/`. `snapper candle-retention
+free-space` is the matching root-filesystem check: it prints free space
+and exits 1 below `CANDLE_RETENTION_MIN_ROOT_FREE_GIB` (default 50), which
+is the operator's stated decision point for widening retention.
+
+This is deliberately NOT the same knob as
+`SYSTEM_METRICS_DISK_FREE_WARN_BYTES` (default 20 GiB). That threshold
+drives the host/disk heartbeat, and three consecutive WARNING heartbeats
+fire the `critical_system_error` push alert — raising its default to 50
+GiB would page every deployment with less than 50 GiB free, including
+development hosts. Moving it is an operator decision per host, taken in
+`.env`; the retention floor above is the cron-facing check that needs no
+such trade-off.
+
 ## Troubleshooting
 
 - **Zero instruments after `update-kraken-equities-symbols --force`**:

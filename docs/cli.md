@@ -373,6 +373,81 @@ rows. `detach` enforces the seven-day ticks or thirty-day candles/trades
 horizon, uses plain bounded-lock `DETACH`, and leaves the detached table
 intact; dropping or archiving it is a separate operator action.
 
+### `candle-retention`
+
+Plane-scoped retention for the `candles` table. Deliberately an operator
+command rather than a `RETENTION_POLICIES` entry: that loop runs inside the
+FastAPI lifespan with `purge=not RETENTION_DRY_RUN`, so adding `candles`
+there would start deleting market data on the first tick. Mutating
+subcommands are dry-run by default and require `--apply`.
+
+```bash
+snapper candle-retention plan
+snapper candle-retention sweep --apply
+snapper candle-retention detach-expired
+snapper candle-retention free-space
+```
+
+Three planes, two mechanisms. Flat 1m bars — the minute-completion
+assertion, matched by `timeframe='1m' AND source='synthesized' AND
+trades=0 AND volume=0` — expire by a bounded, batched physical DELETE,
+because a flat bar shares its daily PostgreSQL leaf with the real bars of
+the same day and no partition operation can remove one without the other.
+Flat bars on forex-class instruments get the long horizon
+(`CANDLE_RETENTION_FLAT_FOREX_DAYS`, default 120) so an exact-minute FX
+conversion election can still be reconstructed; every other asset class
+gets the short one (`CANDLE_RETENTION_FLAT_OTHER_DAYS`, default 7), which
+is affordable precisely because the `/api/candles` facade re-derives an
+interior hole on read. Real bars expire by whole-leaf `DETACH` at
+`CANDLE_RETENTION_REAL_DAYS` (default 730), delegated to
+`snapper daily-partitions detach`, so leaves are detached and never
+dropped.
+
+`plan` counts without deleting and prints root free space.
+`sweep` performs the flat-bar tier under `CANDLE_RETENTION_BATCH_ROWS`
+and `CANDLE_RETENTION_MAX_ROWS_PER_RUN`. `detach-expired` requires
+PostgreSQL and inherits every refusal of the partition lifecycle,
+including the non-empty `candles_default` guard. `free-space` prints root
+free space and exits nonzero below
+`CANDLE_RETENTION_MIN_ROOT_FREE_GIB` (default 50), which is the root
+filesystem's counterpart to the archive cron's own `MIN_FREE_GB` guard
+on `/mnt/e`. `CANDLE_RETENTION_DISABLED=true` parks every mutation while
+leaving planning available.
+
+#### Flags
+
+| flag | commands | meaning |
+| --- | --- | --- |
+| `--today YYYY-MM-DD` | `plan`, `sweep`, `detach-expired` | UTC anchor for every cutoff. Defaults to the current UTC date. **A future date is refused** — see below. |
+| `--batch-rows N` | `sweep` | Rows per committed batch. Overrides `CANDLE_RETENTION_BATCH_ROWS`. Must be 1..500. |
+| `--max-rows N` | `sweep` | Hard per-run delete ceiling. Overrides `CANDLE_RETENTION_MAX_ROWS_PER_RUN`. |
+| `--max-leaves N` | `detach-expired` | Hard per-run leaf DETACH ceiling. Overrides `CANDLE_RETENTION_MAX_LEAVES_PER_RUN`. |
+| `--min-free-gib N` | `plan`, `free-space` | Root free-space floor. Overrides `CANDLE_RETENTION_MIN_ROOT_FREE_GIB`. Must be positive. |
+| `--dry-run` / `--apply` | `sweep`, `detach-expired` | Dry run is the default; `--apply` is required to mutate. |
+
+`--today` is the most dangerous flag here and is validated accordingly.
+Every cutoff is `anchor - retain_days`, so an anchor ahead of the clock
+shortens every plane's horizon by exactly the amount it lies: with
+`--apply`, `--today $(date -d '+1 year' +%F)` would sweep the entire flat
+corpus including bars written minutes earlier. A future anchor is
+therefore refused outright by all three commands. A PAST anchor stays
+legal, because it can only ever retain more than the honest clock would.
+
+`--batch-rows` is capped at 500 rather than merely being positive. The
+sweep deletes by explicit primary key, so the batch size is the delete
+statement's bind-parameter count; SQLite permits only 999 variables on
+builds before 3.32, and an oversized batch would fail after earlier
+batches had already committed. The repository's own
+`delete_rows_by_id` fixes the same physical delete at 500 for the same
+reason.
+
+`detach-expired` reports two things beyond the DDL. `truncated: YES`
+means the per-run leaf ceiling stopped the pass and more expired leaves
+remain, so the command should be run again. The `never expires by this
+command` line names attached children that carry no daily date and can
+therefore never be selected by any cutoff — see the `candles_legacy`
+note in `docs/operations.md`.
+
 ### `fx-proofs backfill`
 
 Reports the exact execution-minute FX conversion requirements sealed by the

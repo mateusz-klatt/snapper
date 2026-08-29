@@ -136,6 +136,7 @@ from snapper.application.updaters.symbols.walutomat import WalutomatSymbolUpdate
 from snapper.application.updaters.underlying_updater import UnderlyingUpdater
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.user_service import UserService
+from snapper.cli.candle_retention import candle_retention_app
 from snapper.cli.daily_partitions import daily_partitions_app
 from snapper.cli.dev_pat import dev_mint_pat
 from snapper.cli.execution_annulment import annulment_app
@@ -3006,6 +3007,7 @@ def notify() -> None:
 app.command(name="dev-mint-pat")(dev_mint_pat)
 app.command(name="retire-trade-projection-checkpoints")(retire_trade_projection_checkpoints)
 app.add_typer(annulment_app, name="annulment")
+app.add_typer(candle_retention_app, name="candle-retention")
 app.add_typer(daily_partitions_app, name="daily-partitions")
 app.add_typer(fx_proofs_app, name="fx-proofs")
 app.add_typer(pnl_minimum_gate_app, name="pnl-minimum-gate")

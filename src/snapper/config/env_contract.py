@@ -51,6 +51,7 @@ from snapper.application.notify.portfolio_drift_recovery import (
 from snapper.application.portfolio.pnl_snapshotter_config import (
     ENV_VARS as PNL_SNAPSHOTTER_ENV_VARS,
 )
+from snapper.application.retention.candle_policies import ENV_VARS as CANDLE_RETENTION_ENV_VARS
 from snapper.application.retention.policies import ENV_VARS as RETENTION_ENV_VARS
 from snapper.application.system_metrics.snapshotter import ENV_VARS as SYSTEM_METRICS_ENV_VARS
 from snapper.config.delegate_profile import ENV_VARS as DELEGATE_PROFILE_ENV_VARS
@@ -120,6 +121,7 @@ KNOWN_ENV_KEYS: frozenset[str] = (
     BOOTSTRAP_ENV_VARS
     | AI_RESEARCH_TRIGGER_ENV_VARS
     | AI_REVIEW_MAINTENANCE_ENV_VARS
+    | CANDLE_RETENTION_ENV_VARS
     | TRADE_INTEGRITY_ENV_VARS
     | DELEGATE_PROFILE_ENV_VARS
     | DB_ENGINE_ENV_VARS

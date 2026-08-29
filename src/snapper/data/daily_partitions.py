@@ -397,6 +397,34 @@ def market_data_table(value: str) -> MarketDataTable:
     return cast(MarketDataTable, value)
 
 
+def daily_leaf_day(table: MarketDataTable, name: str) -> date | None:
+    """Recover the UTC event day encoded in a canonical daily leaf name.
+
+    Exact inverse of the ``{table}_dYYYYMMDD`` naming this module writes,
+    kept here so a retention caller reads the day back through the same
+    contract that produced it instead of re-deriving the convention. A
+    DEFAULT child, a ``*_legacy`` relation and any hand-created leaf that
+    does not follow the convention all return no day rather than a
+    guess.
+
+    Args:
+        table: Statically allowlisted market-data table owning the leaf.
+        name: Candidate direct-child relation name from the catalog.
+
+    Returns:
+        The leaf's UTC event day, or ``None`` when the name is not this
+        table's canonical daily leaf.
+    """
+    prefix = f"{table}_d"
+    if not name.startswith(prefix):
+        return None
+    try:
+        parsed = datetime.strptime(name[len(prefix) :], "%Y%m%d")
+    except ValueError:
+        return None
+    return parsed.date()
+
+
 def inspect(
     connection: Connection,
     table: MarketDataTable,
