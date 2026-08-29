@@ -1899,3 +1899,74 @@ class TestRetryFailuresMakeProgress:
         finally:
             await sidecar.stop()
             await asyncio.wait_for(task, timeout=10.0)
+
+    @pytest.mark.asyncio
+    async def test_a_persistent_write_failure_is_reported_on_a_decade_cadence(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An outage must stay visible without training the operator to filter it.
+
+        Given: a delivery whose attempt raises and whose charge cannot be
+            written, ticked eleven times,
+        When: the failures are counted,
+        Then: exactly two are reported — the first and the tenth.
+
+        A line every thirty seconds for the length of a database outage is how
+        a channel becomes noise, and silence after the first risks the
+        condition being missed entirely. The count rides along so a single line
+        says how long it has been going.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Raise whatever it is asked to do.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("database unreachable")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _boom)
+        reported: list[int] = []
+        monkeypatch.setattr(
+            logger, "error", lambda *_a, **kwargs: reported.append(kwargs.get("n", 0))
+        )
+
+        for _ in range(11):
+            await sidecar._run_retry_tick(_ts(1))
+
+        assert reported == [1, 10]
+
+    @pytest.mark.asyncio
+    async def test_recovery_from_a_write_outage_is_announced_once(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A count that only rises never tells anyone it stopped.
+
+        Given: a charge that failed and then succeeds,
+        When: the next tick records it,
+        Then: recovery is logged once, and the counter is back to zero.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        announced: list[int] = []
+        monkeypatch.setattr(
+            logger, "info", lambda *_a, **kwargs: announced.append(kwargs.get("n", 0))
+        )
+
+        sidecar._report_uncharged_attempt("delivery-1", RuntimeError("down"))
+        sidecar._clear_uncharged_attempts()
+        sidecar._clear_uncharged_attempts()
+
+        assert announced == [1]
+        assert sidecar._uncharged_attempts == 0

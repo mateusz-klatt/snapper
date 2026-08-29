@@ -172,6 +172,7 @@ class NotifySidecar(RegisterableProcess):
         self._publisher = publisher
         self._stop_event = asyncio.Event()
         self._retry_task: asyncio.Task[None] | None = None
+        self._uncharged_attempts = 0
         self._registry = registry or load_default_registry()
         self._scope_revalidator = scope_revalidator or ScopeRevalidator(tracker=tracker)
         self._push_beta_provider = push_beta_provider
@@ -680,6 +681,12 @@ class NotifySidecar(RegisterableProcess):
         That is contained too: a tick that cannot record progress logs and
         yields to the next one, which is the one thing that must never become
         an unbounded silent retry.
+
+        It must not become an unbounded LOUD one either. A database that stays
+        down produces one of these every tick, forever, and a line repeated
+        every thirty seconds is how an operator learns to filter the channel it
+        appears on. :meth:`_report_uncharged_attempt` bounds the cadence
+        without hiding the condition.
         """
         attempt_number = row["attempt_count"] + 1
         logger.warning(
@@ -693,12 +700,51 @@ class NotifySidecar(RegisterableProcess):
                 row["public_id"], attempt_number, f"raised: {exc}", now
             )
         except Exception as scheduling_error:
-            logger.error(
-                "sidecar: could not record the failed attempt for delivery {pid};"
-                " it stays due and will be retried next tick: {err}",
-                pid=row["public_id"],
-                err=scheduling_error,
-            )
+            self._report_uncharged_attempt(row["public_id"], scheduling_error)
+        else:
+            self._clear_uncharged_attempts()
+
+    def _report_uncharged_attempt(self, delivery_public_id: str, exc: Exception) -> None:
+        """Report a failure to record a failure, on a decade cadence.
+
+        Args:
+            delivery_public_id: The delivery whose attempt could not be charged.
+            exc: Why recording failed.
+
+        Logged on the first occurrence and then at each power of ten, so a
+        database outage lasting hours leaves a handful of lines carrying a
+        running count rather than one line every thirty seconds. Silence after
+        the first would risk the condition being missed; a line per tick
+        guarantees the channel gets filtered, which is the same outcome by a
+        different route.
+        """
+        self._uncharged_attempts += 1
+        count = self._uncharged_attempts
+        decade = count in (1, 10, 100, 1_000, 10_000, 100_000)
+        if not decade:
+            return
+        logger.error(
+            "sidecar: could not record a failed attempt for delivery {pid};"
+            " it stays due and will be retried next tick."
+            " This has now happened {n} time(s) without a successful write: {err}",
+            pid=delivery_public_id,
+            n=count,
+            err=exc,
+        )
+
+    def _clear_uncharged_attempts(self) -> None:
+        """Announce recovery once, so the outage has a visible end.
+
+        A count that only ever rises tells an operator when something started
+        and never that it stopped.
+        """
+        if not self._uncharged_attempts:
+            return
+        logger.info(
+            "sidecar: recording failed attempts is working again after {n} failure(s)",
+            n=self._uncharged_attempts,
+        )
+        self._uncharged_attempts = 0
 
     async def _load_delivery(self, delivery_public_id: str) -> AlertDeliveryRow | None:
         """Load an active delivery row by public_id, None when closed / unknown.
