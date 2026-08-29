@@ -51,6 +51,20 @@ class TradeCommandSubmission:
             "ws"``. Threaded into the inserted row.
         idempotency_key: Optional caller-supplied dedupe key.
             Required on MCP ``submit_manual_order``.
+        system_protective_close: True only for a reduce-only close the
+            SYSTEM emitted for a plan it owns — a triggered bracket leg or
+            trailing stop. Set in exactly one function,
+            ``PlanExecutorService._emit_trade_command``, from a row built by
+            the plan evaluators; no caller-facing construction site sets it,
+            and ``scripts/check_protective_close_provenance.py`` fails the
+            build if a second one appears.
+
+            It is deliberately NOT the caller's ``reduce_only`` flag. That
+            flag is an assertion of intent which the executor already refuses
+            to trust without authoritative position truth, and trusting it
+            here would reintroduce the same defect one layer up. What is
+            trusted is the provenance: this value cannot be reached from any
+            transport a caller speaks.
     """
 
     user_public_id: str | None
@@ -64,6 +78,7 @@ class TradeCommandSubmission:
     price: Decimal | None
     source_surface: str
     idempotency_key: str | None
+    system_protective_close: bool = False
     ai_review_public_id: str | None = None
     """UUID7 of the ``ai_reviews`` row that AI-approved
     this trade, or ``None`` for non-AI-mediated submissions. When set,

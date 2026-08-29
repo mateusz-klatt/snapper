@@ -489,6 +489,8 @@ class TradingCapsEnforcer:
             if caps is not None:
                 await self._check_cancels_cap(user_public_id, caps)
             return None
+        if caps is None and submission.system_protective_close:
+            return await self._quote_protective_close(submission)
         if caps is None:
             raise CapsViolationError(
                 "missing_caps_row",
@@ -506,6 +508,33 @@ class TradingCapsEnforcer:
         )
         if notional_limit is not None and quote.comparison is not None:
             await self._check_notional_cap(user_public_id, quote.comparison, float(notional_limit))
+        return quote.storage
+
+    async def _quote_protective_close(self, submission: TradeCommandSubmission) -> float | None:
+        """Admit a system-emitted protective close that has no caps row to check.
+
+        Args:
+            submission: The reduce-only close a plan evaluator emitted.
+
+        Returns:
+            The admission-time USD notional quote, or ``None`` when the
+            submission cannot be priced.
+
+        A triggered bracket leg or trailing stop exists to REDUCE an open
+        position. Refusing it because the principal has no caps row would leave
+        that position on the market to enforce a limit that governs how much
+        may be opened — a strictly worse outcome than the one the refusal
+        exists to prevent, and the exact failure a reviewer raised before any
+        of this was written.
+
+        This is not the caller's ``reduce_only`` flag being trusted. The flag
+        is an assertion; ``system_protective_close`` is provenance, reachable
+        only from the plan evaluator path. Pricing is best-effort and never
+        fail-closed here, because a missing quote must not become a reason to
+        keep a position open either.
+        """
+        valuation = await self._resolve_valuation(submission)
+        quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
         return quote.storage
 
     async def _resolve_valuation(self, submission: TradeCommandSubmission) -> _Valuation:

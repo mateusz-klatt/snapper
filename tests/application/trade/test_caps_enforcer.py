@@ -22,6 +22,7 @@ Covers:
 """
 
 import asyncio
+import dataclasses
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -184,6 +185,50 @@ async def test_guard_service_principal_bypasses_caps() -> None:
         assert isinstance(guard, Guard)
         assert guard.assigned_public_id
     cast(MagicMock, repo).get_user_trading_caps.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_guard_admits_a_system_protective_close_when_the_caps_row_is_missing() -> None:
+    """A triggered stop must not be refused for want of a limit on opening.
+
+    Given: no caps row, and a reduce-only close the SYSTEM emitted for a plan,
+    When: guard() runs,
+    Then: it yields rather than raising missing_caps_row.
+
+    Protective closes are `command_type="create"`, not cancels, so the cancel
+    carve-out never reached them: a bracket stop-loss on an unconfigured
+    principal was refused. That leaves an open position on the market to
+    enforce a cap that governs how much may be OPENED, which is strictly worse
+    than the outcome the cap exists to prevent.
+    """
+    enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
+    close = _submission(quantity=Decimal("1"))
+    protective = dataclasses.replace(close, system_protective_close=True)
+    async with enforcer.guard(protective) as guard:
+        assert isinstance(guard, Guard)
+
+
+@pytest.mark.asyncio
+async def test_a_callers_own_reduce_only_claim_does_not_admit_it() -> None:
+    """Provenance is trusted; a caller's assertion of intent is not.
+
+    Given: no caps row, and an ordinary submission that does NOT carry system
+        provenance,
+    When: guard() runs,
+    Then: missing_caps_row still fires.
+
+    The distinction is the whole design. `reduce_only` on the wire is an
+    assertion the executor already refuses to trust without authoritative
+    position truth; admitting on it here would undo that one layer up.
+    `system_protective_close` is set in exactly one function that no
+    caller-facing transport reaches, and a gate enforces the "exactly one".
+    """
+    enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
+    premature_yield_error = AssertionError("guard should have refused before yield")
+    with pytest.raises(CapsViolationError) as exc:
+        async with enforcer.guard(_submission(quantity=Decimal("1"))):
+            raise premature_yield_error
+    assert exc.value.cap_type == "missing_caps_row"
 
 
 @pytest.mark.asyncio

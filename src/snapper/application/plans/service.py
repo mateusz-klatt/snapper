@@ -596,6 +596,13 @@ class PlanExecutorService(RegisterableProcess):
     ) -> None:
         """Insert a plan-originated trade command via the caps enforcer.
 
+        THE ONLY PLACE ``system_protective_close`` IS SET. A reduce-only
+        create arriving here was built by a plan evaluator — a triggered
+        bracket leg or a trailing stop — so its reduce-only-ness is the
+        system's own statement rather than a caller's assertion. Every other
+        submission is constructed on a transport a caller speaks, and none of
+        them may claim this.
+
         Builds a :class:`TradeCommandSubmission` from the plan's
         creator. When a user is
         present, routes through :meth:`TradingCapsEnforcer.guard`
@@ -626,6 +633,7 @@ class PlanExecutorService(RegisterableProcess):
             price=None,
             source_surface="strategy",
             idempotency_key=row.get("idempotency_key"),
+            system_protective_close=command_type == "create" and bool(row.get("reduce_only")),
         )
         if user_public_id is not None:
             async with self._caps_enforcer.guard(submission) as caps_guard:
