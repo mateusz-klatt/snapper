@@ -660,6 +660,46 @@ class NotifySidecar(RegisterableProcess):
             sequence_id=seq,
         )
 
+    async def _charge_failed_attempt(
+        self, row: AlertDeliveryRow, exc: Exception, now: datetime
+    ) -> None:
+        """Make a raised attempt cost an attempt, so the row cannot repeat forever.
+
+        Args:
+            row: The delivery whose attempt raised.
+            exc: What it raised, recorded as the error reason.
+            now: The tick timestamp.
+
+        The attempt number is taken from the row the query returned rather than
+        re-read, because the raise may have happened before anything was
+        written and a re-read would hand back the same number the next tick
+        computes.
+
+        Scheduling can itself fail — the usual cause of a raise here is the
+        database being unreachable, which is exactly what the schedule needs.
+        That is contained too: a tick that cannot record progress logs and
+        yields to the next one, which is the one thing that must never become
+        an unbounded silent retry.
+        """
+        attempt_number = row["attempt_count"] + 1
+        logger.warning(
+            "sidecar: delivery {pid} raised on attempt {n}, charging the attempt: {err}",
+            pid=row["public_id"],
+            n=attempt_number,
+            err=exc,
+        )
+        try:
+            await self._schedule_retry_or_fail(
+                row["public_id"], attempt_number, f"raised: {exc}", now
+            )
+        except Exception as scheduling_error:
+            logger.error(
+                "sidecar: could not record the failed attempt for delivery {pid};"
+                " it stays due and will be retried next tick: {err}",
+                pid=row["public_id"],
+                err=scheduling_error,
+            )
+
     async def _load_delivery(self, delivery_public_id: str) -> AlertDeliveryRow | None:
         """Load an active delivery row by public_id, None when closed / unknown.
 
@@ -810,6 +850,14 @@ class NotifySidecar(RegisterableProcess):
     async def _process_retry_queue_loop(self) -> None:
         """Wake every 30s and retry deliveries whose ``next_attempt_at`` arrived.
 
+        Nothing awaits this task, so before containment one escaping exception
+        ended alert retries for the whole life of the process while the receive
+        loop went on enqueueing deliveries. It was silent twice over: the held
+        task reference suppressed the "never retrieved" warning, and
+        ``_drain_outbox`` runs at startup only, so a stopped queue read as a
+        slow one and cleared itself on the next restart. ``CancelledError``
+        derives from ``BaseException`` and so still tears the loop down.
+
         Background task spawned in ``start()``; tears down when
         ``stop()`` sets the stop event. A cancelled retry is just an
         interrupted sleep — the next startup drains any rows left
@@ -823,12 +871,36 @@ class NotifySidecar(RegisterableProcess):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=_RETRY_LOOP_INTERVAL_S)
             if self._stop_event.is_set():
                 return
-            now = datetime.now(UTC)
-            rows = await self._repo.list_deliveries_ready_for_retry(now)
-            events_cache, devices_cache, languages_cache = await self._prefetch_caches_for_rows(
-                rows
-            )
-            for row in rows:
+            try:
+                await self._run_retry_tick(datetime.now(UTC))
+            except Exception as exc:
+                logger.warning("sidecar: retry tick raised, retrying next tick: {err}", err=exc)
+
+    async def _run_retry_tick(self, now: datetime) -> None:
+        """Attempt every delivery due at ``now``, forcing progress on failure.
+
+        Args:
+            now: The tick's single timestamp, driving both the eligibility
+                SELECT and every SCD2 write performed on the batch it returns.
+
+        Containing a per-row failure is only half of what this needs, and the
+        first version had only that half. A row whose attempt raises BEFORE
+        ``_bump_attempt`` is left exactly as the query found it — same status,
+        same ``attempt_count``, and ``next_attempt_at`` still NULL, which the
+        eligibility query treats as due immediately. Swallowing the exception
+        then re-selects that row on every tick forever, logging each time and
+        never advancing: the loop no longer dies, it spins.
+
+        So every escaping failure is charged as an attempt. The row either gets
+        a backoff or, once the budget is spent, a terminal ``failed`` — the same
+        two outcomes a returned error produces, because a raise is not a
+        gentler kind of failure. One poisoned row cannot starve the rest of the
+        batch, and it cannot outlive its own retry budget either.
+        """
+        rows = await self._repo.list_deliveries_ready_for_retry(now)
+        events_cache, devices_cache, languages_cache = await self._prefetch_caches_for_rows(rows)
+        for row in rows:
+            try:
                 await self._attempt_on_queued_row(
                     row,
                     now,
@@ -836,6 +908,8 @@ class NotifySidecar(RegisterableProcess):
                     devices_cache=devices_cache,
                     languages_cache=languages_cache,
                 )
+            except Exception as exc:
+                await self._charge_failed_attempt(row, exc, now)
 
 
 def _priority_to_apns(priority: str) -> int:

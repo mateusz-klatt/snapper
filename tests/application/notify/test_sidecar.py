@@ -39,6 +39,7 @@ from snapper.data.models import User
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertDeliveryInsertRow
+from snapper.data.repository_types import AlertDeliveryRow
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import AlertEventRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
@@ -1673,3 +1674,228 @@ class TestRetryQueueLoop:
         still_queued = await repo.list_queued_deliveries_all()
         assert still_queued == []
         apns.send.assert_awaited()
+
+
+class TestRetryFailuresMakeProgress:
+    """A contained failure must cost an attempt, or the loop spins instead of dying."""
+
+    @pytest.mark.asyncio
+    async def test_a_raising_row_is_charged_an_attempt(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The row cannot come back unchanged on the next tick.
+
+        Given: a queued delivery whose attempt raises before anything is written,
+        When: the retry tick runs,
+        Then: its attempt_count has advanced and it carries a future
+            next_attempt_at.
+
+        Containment alone was not enough. _bump_attempt leaves next_attempt_at
+        NULL, which the eligibility query treats as due immediately, so a raise
+        BEFORE that bump left the row exactly as the query found it and the
+        swallowed exception re-selected it every tick forever.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Raise before any state is written.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("poisoned row")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+
+        await sidecar._run_retry_tick(_ts(1))
+
+        row = await repo.get_delivery_by_public_id(delivery_pid)
+        assert row is not None
+        assert row["attempt_count"] == 1
+        assert row["next_attempt_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_a_raising_row_is_dead_lettered_once_its_budget_is_spent(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A poisoned row must not outlive its retry budget.
+
+        Given: a delivery already at the give-up attempt count,
+        When: its attempt raises again,
+        Then: it transitions to failed rather than staying queued.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        await repo.update_delivery_retry_schedule(
+            delivery_pid,
+            attempt_count=2,
+            next_attempt_at=None,
+            error_reason=None,
+            transition_at=_ts(1),
+            session_id="t",
+            sequence_id=3,
+        )
+        sidecar, _ = _make_sidecar(repo)
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Raise every time.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("poisoned row")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+
+        await sidecar._run_retry_tick(_ts(2))
+
+        row = await repo.get_delivery_by_public_id(delivery_pid)
+        assert row is None or row["status"] == "failed"
+
+    @pytest.mark.asyncio
+    async def test_one_poisoned_row_does_not_starve_the_next(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bad row must not stop the batch.
+
+        Given: two due deliveries where attempting the first raises,
+        When: the tick runs,
+        Then: the second is still attempted.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        first = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        second = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+        attempted: list[str] = []
+
+        async def _attempt(row: AlertDeliveryRow, _now: datetime, **_caches: object) -> None:
+            """Record the row and poison the first.
+
+            Args:
+                row: The delivery being attempted.
+                _now: Tick timestamp, unused.
+                _caches: Prefetched batch caches, unused.
+
+            Raises:
+                RuntimeError: for the first delivery only.
+            """
+            attempted.append(row["public_id"])
+            if row["public_id"] == first:
+                raise RuntimeError("poisoned row")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _attempt)
+
+        await sidecar._run_retry_tick(_ts(1))
+
+        assert set(attempted) == {first, second}
+
+    @pytest.mark.asyncio
+    async def test_a_failure_to_record_the_failure_does_not_propagate(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The usual reason an attempt raises is the database, which the charge needs.
+
+        Given: an attempt that raises, and a scheduling call that also raises,
+        When: the tick runs,
+        Then: nothing propagates out of the tick.
+
+        The row stays due and is retried next tick, which is the honest
+        outcome: progress could not be recorded, so none is claimed.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Raise whatever it is asked to do.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("database unreachable")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _boom)
+
+        await sidecar._run_retry_tick(_ts(1))
+
+    @pytest.mark.asyncio
+    async def test_a_raising_tick_does_not_end_the_loop(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A transient failure costs one tick, not every future tick.
+
+        Given: the retry-eligibility SELECT raising on its first tick,
+        When: the loop keeps running,
+        Then: a later tick queries again.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr("snapper.application.notify.sidecar._RETRY_LOOP_INTERVAL_S", 0.01)
+        came_back = asyncio.Event()
+        ticks = 0
+
+        async def _list_ready(_now: datetime) -> list[AlertDeliveryRow]:
+            """Raise on the first tick, then record that the loop returned.
+
+            Args:
+                _now: Tick timestamp, unused.
+
+            Returns:
+                An empty batch once the loop has proved it survived.
+
+            Raises:
+                RuntimeError: on the first tick only.
+            """
+            nonlocal ticks
+            ticks += 1
+            if ticks == 1:
+                raise RuntimeError("transient database failure")
+            came_back.set()
+            return []
+
+        monkeypatch.setattr(repo, "list_deliveries_ready_for_retry", _list_ready)
+        task = asyncio.create_task(sidecar._process_retry_queue_loop())
+        try:
+            await asyncio.wait_for(came_back.wait(), timeout=10.0)
+        finally:
+            await sidecar.stop()
+            await asyncio.wait_for(task, timeout=10.0)
