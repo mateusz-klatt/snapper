@@ -17,6 +17,7 @@ from snapper.application.portfolio.spot_precision_evidence import (
 )
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.updaters.symbols.asset_classification import venue_declared
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.application.updaters.symbols.types import WalutomatSymbolRecord
@@ -29,6 +30,18 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceUpsertRow
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
+
+_WALUTOMAT_CLASSIFICATION = venue_declared(AssetTypeEnum.FOREX)
+"""Every Walutomat instrument is a national-currency pair, by venue scope.
+
+Walutomat is a currency-exchange marketplace and the ``marketBrief`` feed
+this updater consumes lists nothing but fiat pairs, so the venue itself
+establishes the class — there is no per-record field to read because there
+is nothing for it to distinguish. That makes the classification
+``DECLARED``, which matters because Walutomat shares ``EUR-USD`` with the
+Kraken Spot updater: a declared forex label is what stops a derived crypto
+label from reopening the pair's SCD2 history on every run.
+"""
 
 
 def _spot_metadata() -> InstrumentMetadataInput:
@@ -154,7 +167,7 @@ class WalutomatSymbolUpdaterService(SymbolUpdaterService[WalutomatExchangeClient
                     native_symbol,
                     instrument["base"],
                     instrument["quote"],
-                    AssetTypeEnum.FOREX,
+                    _WALUTOMAT_CLASSIFICATION,
                     now,
                     session_id=sid,
                     sequence_id=self._tracker.next_sequence("symbols"),

@@ -55,11 +55,19 @@ class _PolygonSymbolRequired(TypedDict):
 
 
 class PolygonSymbolRecord(_PolygonSymbolRequired, total=False):
-    """Polygon symbol record with optional currency metadata."""
+    """Polygon symbol record with optional currency and market metadata.
+
+    ``market`` is Polygon's own market classification (``stocks``,
+    ``crypto``, ``fx``, ``indices``, ``otc``) as returned by the reference
+    tickers endpoint. It is the venue's outright statement of the product
+    class and therefore outranks the ``X:``/``C:``/``I:`` ticker namespace
+    prefix, which only encodes the same thing indirectly.
+    """
 
     base_currency_symbol: str
     currency_symbol: str
     currency_name: str
+    market: str
 
 
 class _KrakenSymbolRequired(TypedDict):

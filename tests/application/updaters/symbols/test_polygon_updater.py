@@ -15,7 +15,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from urllib3.util.retry import RequestHistory
 
+from snapper.application.updaters.symbols.asset_classification import AssetTypeAuthority
+from snapper.application.updaters.symbols.asset_classification import SymbolClassification
 from snapper.application.updaters.symbols.polygon import PolygonSymbolUpdaterService
+from snapper.application.updaters.symbols.types import PolygonSymbolRecord
 from snapper.config.settings import AppSettings
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Symbol
@@ -694,9 +697,11 @@ class ExposedPolygonSymbolUpdater(PolygonSymbolUpdaterService):
         """Expose _match_polygon_to_native for testing."""
         return super()._match_polygon_to_native(ticker, symbol_data)
 
-    def determine_asset_type_public(self, ticker: str) -> str:
-        """Expose _determine_polygon_asset_type for testing."""
-        return super()._determine_polygon_asset_type(ticker)
+    def classify_symbol_public(
+        self, ticker: str, symbol_data: PolygonSymbolRecord
+    ) -> SymbolClassification:
+        """Expose _classify_polygon_symbol for testing."""
+        return super()._classify_polygon_symbol(ticker, symbol_data)
 
 
 @pytest.fixture
@@ -1217,15 +1222,63 @@ def test_create_exchange_client_raises_when_no_api_key() -> None:
         ("TSLA", "equity"),
     ],
 )
-def test_determine_polygon_asset_type(ticker: str, expected_asset_type: str) -> None:
-    """Verify asset type determination from Polygon ticker prefix.
+def test_classify_polygon_symbol_falls_back_to_ticker_prefix(
+    ticker: str, expected_asset_type: str
+) -> None:
+    """Verify prefix classification for records that carry no market field.
 
-    Given: Various ticker formats with different prefixes,
-    When: _determine_polygon_asset_type called,
-    Then: Correct asset type returned based on prefix.
+    Given: Various ticker formats with different prefixes and no ``market``,
+    When: _classify_polygon_symbol called,
+    Then: Correct asset type returned at DERIVED authority, which is not
+        strong enough to relabel a symbol another venue already declared.
     """
     updater = ExposedPolygonSymbolUpdater(update_threshold_hours=1, force=True)
-    assert updater.determine_asset_type_public(ticker) == expected_asset_type
+    classification = updater.classify_symbol_public(ticker, PolygonSymbolRecord(ticker=ticker))
+    assert classification.asset_type == expected_asset_type
+    assert classification.authority is AssetTypeAuthority.DERIVED
+
+
+@pytest.mark.parametrize(
+    "market,expected_asset_type",
+    [
+        ("crypto", "crypto"),
+        ("fx", "forex"),
+        ("indices", "index"),
+        ("stocks", "equity"),
+        ("otc", "equity"),
+        ("FX", "forex"),
+    ],
+)
+def test_classify_polygon_symbol_prefers_declared_market(
+    market: str, expected_asset_type: str
+) -> None:
+    """Verify the venue's own market field outranks the ticker prefix.
+
+    Given: A record whose ``market`` disagrees with its ticker prefix,
+    When: _classify_polygon_symbol called,
+    Then: The market field wins at DECLARED authority, so Polygon can heal a
+        row that a weaker classification mislabelled.
+    """
+    updater = ExposedPolygonSymbolUpdater(update_threshold_hours=1, force=True)
+    record = PolygonSymbolRecord(ticker="AAPL", market=market)
+    classification = updater.classify_symbol_public("AAPL", record)
+    assert classification.asset_type == expected_asset_type
+    assert classification.authority is AssetTypeAuthority.DECLARED
+
+
+def test_classify_polygon_symbol_ignores_unknown_market() -> None:
+    """Verify an unrecognized market value falls through to the prefix.
+
+    Given: A record whose ``market`` is a value this project does not map,
+    When: _classify_polygon_symbol called,
+    Then: The ticker prefix decides at DERIVED authority rather than the
+        unknown value being guessed at and used to relabel rows.
+    """
+    updater = ExposedPolygonSymbolUpdater(update_threshold_hours=1, force=True)
+    record = PolygonSymbolRecord(ticker="C:EURUSD", market="futures")
+    classification = updater.classify_symbol_public("C:EURUSD", record)
+    assert classification.asset_type == "forex"
+    assert classification.authority is AssetTypeAuthority.DERIVED
 
 
 @pytest.mark.asyncio

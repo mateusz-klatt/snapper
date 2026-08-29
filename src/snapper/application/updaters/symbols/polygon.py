@@ -13,6 +13,9 @@ from sqlalchemy import select
 
 from snapper.application.process_manager.process_parameters import PolygonSymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.updaters.symbols.asset_classification import SymbolClassification
+from snapper.application.updaters.symbols.asset_classification import venue_declared
+from snapper.application.updaters.symbols.asset_classification import venue_derived
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.types import PolygonSymbolRecord
 from snapper.config.settings import AppSettings
@@ -24,6 +27,29 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import Symbol
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonExchangeClient
+
+_POLYGON_MARKET_ASSET_TYPES: dict[str, AssetTypeEnum] = {
+    "crypto": AssetTypeEnum.CRYPTO,
+    "fx": AssetTypeEnum.FOREX,
+    "indices": AssetTypeEnum.INDEX,
+    "otc": AssetTypeEnum.EQUITY,
+    "stocks": AssetTypeEnum.EQUITY,
+}
+"""Polygon ``market`` values mapped onto this project's asset vocabulary.
+
+``otc`` and ``stocks`` are both equities here: the distinction Polygon draws
+is a venue distinction, not an asset-class one. A value outside this mapping
+is treated as no evidence at all rather than guessed at, so a new Polygon
+market lands on the ticker-prefix fallback instead of silently relabelling
+rows.
+"""
+
+_POLYGON_TICKER_PREFIX_ASSET_TYPES: tuple[tuple[str, AssetTypeEnum], ...] = (
+    ("X:", AssetTypeEnum.CRYPTO),
+    ("C:", AssetTypeEnum.FOREX),
+    ("I:", AssetTypeEnum.INDEX),
+)
+"""Polygon ticker namespace prefixes, used only when ``market`` is absent."""
 
 
 @register_process(
@@ -125,28 +151,54 @@ class PolygonSymbolUpdaterService(SymbolUpdaterService[PolygonExchangeClient]):
         quote_value: str | None = currency.upper() if currency else None
         return native_symbol, quote_value
 
-    def _determine_polygon_asset_type(self, ticker: str) -> AssetTypeEnum:
-        """Determine asset type from Polygon ticker prefix.
+    @staticmethod
+    def _classify_polygon_symbol(
+        ticker: str, symbol_data: PolygonSymbolRecord
+    ) -> SymbolClassification:
+        """Classify a Polygon ticker, preferring its declared market.
+
+        The reference tickers endpoint returns a ``market`` field naming the
+        product class outright, so it is used first and yields ``DECLARED``
+        authority. Polygon shares fiat pairs such as ``EUR-USD`` with the
+        Kraken Spot and Walutomat updaters, and only a declared
+        classification is allowed to correct a stored label, so reading this
+        field is what lets Polygon heal a row another updater mislabelled.
+
+        The ``X:``/``C:``/``I:`` namespace prefix encodes the same
+        distinction indirectly and is kept for records that carry no usable
+        ``market``. That is not hypothetical and not a legacy-cache concern:
+        ``market`` has been in ``PolygonExchangeClient._TICKER_FIELDS`` since
+        it was added, but ``_extract_ticker_fields`` drops any attribute the
+        SDK returns as None, and ``_load_symbols_from_cache`` drops any empty
+        CSV cell, so the key is simply absent whenever Polygon omits it. A
+        ``market`` value outside ``_POLYGON_MARKET_ASSET_TYPES`` — a market
+        Polygon adds later — lands here too. Because the prefix is read off
+        the ticker string rather than from a dedicated field it is only
+        ``DERIVED``, and an unprefixed ticker is an equity by Polygon's
+        namespace convention.
 
         Args:
             ticker: Polygon ticker (e.g., ``X:BTCUSD``, ``C:EURUSD``, ``I:SPX``).
+            symbol_data: Symbol metadata from the Polygon API.
 
         Returns:
-            Asset type string: crypto, forex, index, or equity.
+            Classification carrying the authority its evidence supports.
         """
-        if ticker.startswith("X:"):
-            return AssetTypeEnum.CRYPTO
-        if ticker.startswith("C:"):
-            return AssetTypeEnum.FOREX
-        if ticker.startswith("I:"):
-            return AssetTypeEnum.INDEX
-        return AssetTypeEnum.EQUITY
+        market = symbol_data.get("market")
+        if market is not None:
+            declared_type = _POLYGON_MARKET_ASSET_TYPES.get(market.lower())
+            if declared_type is not None:
+                return venue_declared(declared_type)
+        for prefix, prefix_asset_type in _POLYGON_TICKER_PREFIX_ASSET_TYPES:
+            if ticker.startswith(prefix):
+                return venue_derived(prefix_asset_type)
+        return venue_derived(AssetTypeEnum.EQUITY)
 
     def _upsert_polygon_mapping(
         self,
         session: Any,
         native_symbol: str,
-        ticker: str,
+        symbol_data: PolygonSymbolRecord,
         base: str,
         quote: str | None,
         now: datetime,
@@ -157,10 +209,15 @@ class PolygonSymbolUpdaterService(SymbolUpdaterService[PolygonExchangeClient]):
         When ``insert_new`` is False, only updates aliases for symbols that
         already have a symbol identity row. New symbols are skipped.
 
+        Takes the whole record rather than just its ticker because the
+        record's ``market`` field is the venue's declared product class and
+        outranks the ticker namespace prefix when classifying the symbol.
+
         Args:
             session: SQLAlchemy session.
             native_symbol: Native symbol string.
-            ticker: Polygon ticker string.
+            symbol_data: Polygon record, whose ``ticker`` is the alias value
+                and whose ``market`` drives classification.
             base: Base currency code.
             quote: Quote currency code or None.
             now: Current timestamp for created_at/updated_at.
@@ -179,14 +236,15 @@ class PolygonSymbolUpdaterService(SymbolUpdaterService[PolygonExchangeClient]):
         if existing_symbol is None and not self.insert_new:
             stats["skipped"] += 1
             return None
-        asset_type = self._determine_polygon_asset_type(ticker)
+        ticker = symbol_data["ticker"]
+        classification = self._classify_polygon_symbol(ticker, symbol_data)
         sid = self._tracker.session_id
         symbol_public_id = self._upsert_symbol(
             session,
             native_symbol,
             base,
             quote,
-            asset_type,
+            classification,
             now,
             session_id=sid,
             sequence_id=self._tracker.next_sequence("symbols"),
@@ -221,7 +279,8 @@ class PolygonSymbolUpdaterService(SymbolUpdaterService[PolygonExchangeClient]):
             session_id=sid,
             sequence_id=self._tracker.next_sequence("instruments"),
         )
-        kind = "spot" if asset_type in (AssetTypeEnum.CRYPTO, AssetTypeEnum.FOREX) else None
+        spot_asset_types = (AssetTypeEnum.CRYPTO, AssetTypeEnum.FOREX)
+        kind = "spot" if classification.asset_type in spot_asset_types else None
         if kind is not None:
             self._revise_instrument_spec(
                 session,
@@ -260,7 +319,7 @@ class PolygonSymbolUpdaterService(SymbolUpdaterService[PolygonExchangeClient]):
                         continue
                     base, quote = self._split_native_symbol(native_symbol, symbol_data)
                     spid = self._upsert_polygon_mapping(
-                        session, native_symbol, ticker, base, quote, now, stats
+                        session, native_symbol, symbol_data, base, quote, now, stats
                     )
                     if spid is not None:
                         processed_symbol_public_ids.add(spid)

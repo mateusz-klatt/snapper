@@ -96,7 +96,18 @@ Persistence layer with SQLAlchemy:
     - `User` — System users
     - `Setting` — Settings (encrypted)
     - `Symbol` — Symbol identity with versioned attributes (native_symbol, base, quote, asset_type) via SCD Type 2.
-      Archive symbols for filesystem paths are derived from the anchor row (first version per public_id)
+      Archive symbols for filesystem paths are derived from the anchor row (first version per public_id).
+      A row is keyed by `native_symbol` alone, so every updater that lists an instrument writes the same
+      row — Kraken Spot, Polygon and Walutomat all publish `EUR-USD`. `asset_type` is therefore classified
+      from venue metadata through the shared
+      `snapper.application.updaters.symbols.asset_classification` module, which tags each classification
+      as declared, derived, or fallback. Exactly one rule is enforced: only a venue-declared class may
+      relabel an existing row. Anything weaker may create a row but never overwrite one, so two updaters
+      that disagree converge instead of opening a new version on every run. Two consequences are worth
+      knowing before reading the table: a row that no declaring venue publishes keeps whatever label it
+      was first given — the churn stops but the label is repaired only by a backfill, and the refusal is
+      logged at WARNING so it is visible — and the guard covers `asset_type` only, so updaters that
+      disagree on `base` or `quote` still open a version per run
     - `SymbolAlias` — Exchange-specific symbol aliases (one row per (symbol_public_id, exchange, channel))
     - `SymbolExchangeCapability` — Exchange-specific symbol capabilities
     - `ProcessRun` — Background process execution records

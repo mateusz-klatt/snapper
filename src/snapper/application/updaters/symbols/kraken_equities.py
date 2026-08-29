@@ -21,6 +21,7 @@ from loguru import logger
 
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.updaters.symbols.asset_classification import venue_declared
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.config.settings import AppSettings
 from snapper.core.types import AliasChannelEnum
@@ -131,7 +132,7 @@ class KrakenEquitiesSymbolUpdaterService(SymbolUpdaterService[KrakenEquitiesExch
                         skipped_count += 1
                         continue
 
-                    asset_type = _classify_asset_type(schema)
+                    classification = venue_declared(_classify_asset_type(schema))
                     base = schema.contract_name or schema.symbol.split(".")[0]
                     quote = schema.quote or "USD"
 
@@ -140,7 +141,7 @@ class KrakenEquitiesSymbolUpdaterService(SymbolUpdaterService[KrakenEquitiesExch
                         native,
                         base,
                         quote,
-                        asset_type,
+                        classification,
                         now,
                         session_id=self._tracker.session_id,
                         sequence_id=self._tracker.next_sequence("symbols"),

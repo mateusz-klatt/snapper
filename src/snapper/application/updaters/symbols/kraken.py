@@ -25,6 +25,10 @@ from snapper.application.portfolio.spot_precision_certification import (
 )
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.updaters.symbols.asset_classification import FIAT_CURRENCY_CODES
+from snapper.application.updaters.symbols.asset_classification import SymbolClassification
+from snapper.application.updaters.symbols.asset_classification import classify_currency_pair
+from snapper.application.updaters.symbols.asset_classification import venue_declared
 from snapper.application.updaters.symbols.base import PRESERVE_EXISTING
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
@@ -563,8 +567,6 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
                 list(unverified)[:10],
             )
 
-    _FIAT_CURRENCIES: set[str] = {"USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF"}
-
     @staticmethod
     def _parse_btnl_wire_symbol(wire: str) -> tuple[str, str] | None:
         """Parse a Kraken-relayed Bitnomial spot wire symbol into (base, quote).
@@ -657,6 +659,11 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
     ) -> tuple[str, str, str, str] | None:
         """Resolve tokenized asset pair into mapping components.
 
+        A tokenized equity must settle in a national currency, so the quote
+        is validated against the shared ``FIAT_CURRENCY_CODES`` allow-list —
+        the same vocabulary ``classify_currency_pair`` uses, so a currency
+        added for one purpose can never be silently missing from the other.
+
         Args:
             kraken_rest_symbol: Kraken REST pair name.
             base: Raw base currency from exchange.
@@ -673,7 +680,7 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
             )
             return None
         quote_currency = self._normalize_currency(quote)
-        if quote_currency not in self._FIAT_CURRENCIES:
+        if quote_currency not in FIAT_CURRENCY_CODES:
             logger.warning(
                 f"Tokenized asset {kraken_rest_symbol} has "
                 f"unexpected quote '{quote_currency}' - skipping"
@@ -1209,6 +1216,41 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
                     direction,
                 )
 
+    @staticmethod
+    def _classify_spot_record(symbol_data: KrakenSymbolRecord) -> SymbolClassification:
+        """Classify one Kraken Spot record from the venue metadata it carries.
+
+        Kraken serves tokenized equities from a separate catalog, so a record
+        tagged ``tokenized_asset`` carries an outright venue declaration and
+        is classified at ``DECLARED`` authority.
+
+        Everything else is a currency pair, and Kraken states nothing about
+        whether its legs are national currencies: the pair feed reports
+        ``aclass_base`` and ``aclass_quote`` as the constant ``currency`` for
+        ``XXBT/ZUSD`` and ``ZEUR/ZUSD`` alike, and the WS-only path hardcodes
+        it to ``crypto``. Only the normalized currency codes discriminate, so
+        :func:`classify_currency_pair` decides from the shared allow-list and
+        the result is ``FALLBACK`` — deterministic, therefore churn-free, but
+        never strong enough to overwrite a label Polygon or Walutomat
+        declared.
+
+        This replaces the branch that labelled every non-tokenized pair
+        ``crypto``, which is what made Kraken's own ``EUR-USD`` fight the
+        Polygon and Walutomat updaters over one SCD2 row.
+
+        Args:
+            symbol_data: One Kraken Spot record.
+
+        Returns:
+            Classification carrying the authority its evidence supports.
+        """
+        if symbol_data.get("asset_class") == "tokenized_asset":
+            return venue_declared(AssetTypeEnum.EQUITY)
+        return classify_currency_pair(
+            symbol_data["base_currency"],
+            symbol_data["quote_currency"],
+        )
+
     async def _update_database(self, symbols: list[dict[str, Any]]) -> None:
         """Persist symbol catalog and alias rows to the database.
 
@@ -1235,17 +1277,12 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
                 now = datetime.now(UTC)
                 for symbol_data in records:
                     native_symbol = symbol_data["native_symbol"]
-                    asset_type: AssetTypeEnum = (
-                        AssetTypeEnum.EQUITY
-                        if symbol_data.get("asset_class") == "tokenized_asset"
-                        else AssetTypeEnum.CRYPTO
-                    )
                     symbol_public_id = self._upsert_symbol(
                         session,
                         native_symbol,
                         symbol_data["base_currency"],
                         symbol_data["quote_currency"],
-                        asset_type,
+                        self._classify_spot_record(symbol_data),
                         now,
                         session_id=self._tracker.session_id,
                         sequence_id=self._tracker.next_sequence("symbols"),

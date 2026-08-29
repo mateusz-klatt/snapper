@@ -14,10 +14,16 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from snapper.application.updaters.symbols.asset_classification import AssetTypeAuthority
+from snapper.application.updaters.symbols.asset_classification import SymbolClassification
+from snapper.application.updaters.symbols.asset_classification import venue_declared
+from snapper.application.updaters.symbols.asset_classification import venue_derived
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
+from snapper.core.types import AssetTypeEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
@@ -52,7 +58,7 @@ class DummySettings:
 class DummyExchangeClient:
     """Mock exchange client for symbol subscription."""
 
-    def __init__(self, symbols: list[dict[str, Any]]):
+    def __init__(self, symbols: list[dict[str, Any]]) -> None:
         """Initialize the instance."""
         self._symbols = symbols
         self.connected = False
@@ -888,7 +894,14 @@ def test_upsert_symbol_creates_new_entry(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         result = SymbolUpdaterService._upsert_symbol(
-            session, "BTC-USD", "BTC", "USD", "crypto", now, session_id="", sequence_id=0
+            session,
+            "BTC-USD",
+            "BTC",
+            "USD",
+            venue_declared(AssetTypeEnum.CRYPTO),
+            now,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
     assert isinstance(result, str)
@@ -934,7 +947,14 @@ def test_upsert_symbol_updates_base_currency(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         result = SymbolUpdaterService._upsert_symbol(
-            session, "BTC-USD", "XBT", "USD", "crypto", update_time, session_id="", sequence_id=0
+            session,
+            "BTC-USD",
+            "XBT",
+            "USD",
+            venue_declared(AssetTypeEnum.CRYPTO),
+            update_time,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
     assert isinstance(result, str)
@@ -982,7 +1002,14 @@ def test_upsert_symbol_updates_quote_currency(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         result = SymbolUpdaterService._upsert_symbol(
-            session, "BTC-USD", "BTC", "USDT", "crypto", update_time, session_id="", sequence_id=0
+            session,
+            "BTC-USD",
+            "BTC",
+            "USDT",
+            venue_declared(AssetTypeEnum.CRYPTO),
+            update_time,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
     assert isinstance(result, str)
@@ -1030,7 +1057,14 @@ def test_upsert_symbol_updates_asset_type(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         result = SymbolUpdaterService._upsert_symbol(
-            session, "EUR-USD", "EUR", "USD", "forex", update_time, session_id="", sequence_id=0
+            session,
+            "EUR-USD",
+            "EUR",
+            "USD",
+            venue_declared(AssetTypeEnum.FOREX),
+            update_time,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
     assert isinstance(result, str)
@@ -1045,6 +1079,107 @@ def test_upsert_symbol_updates_asset_type(
         ).scalar_one()
     assert active.asset_type == "forex"
     assert active.timestamp.replace(tzinfo=None) == update_time.replace(tzinfo=None)
+
+
+def test_upsert_symbol_refuses_weak_relabel(
+    updater_factory: Callable[[int, bool], DummySymbolUpdater],
+) -> None:
+    """Verify a derived classification cannot relabel a differing symbol row.
+
+    Given: An existing EUR-USD row already labelled forex,
+    When: _upsert_symbol is called with a DERIVED crypto classification,
+    Then: The row keeps forex and no second SCD2 version is opened, which is
+        the guard that stops two updaters alternating on the same row.
+    """
+    updater = updater_factory(3, False)
+    assert updater.repository is not None
+    original_time = datetime(2024, 1, 1, tzinfo=UTC)
+    with updater.repository.get_session() as session:
+        assert isinstance(session, Session)
+        session.add(
+            Symbol(
+                native_symbol="EUR-USD",
+                base="EUR",
+                quote="USD",
+                asset_type="forex",
+                created_at=original_time,
+                timestamp=original_time,
+                session_id="test-session",
+                sequence_id=1,
+            )
+        )
+        session.commit()
+    update_time = datetime(2024, 6, 1, tzinfo=UTC)
+    with updater.repository.get_session() as session:
+        assert isinstance(session, Session)
+        SymbolUpdaterService._upsert_symbol(
+            session,
+            "EUR-USD",
+            "EUR",
+            "USD",
+            venue_derived(AssetTypeEnum.CRYPTO),
+            update_time,
+            session_id="",
+            sequence_id=0,
+        )
+        session.commit()
+    with updater.repository.get_session() as session:
+        assert isinstance(session, Session)
+        versions = (
+            session.execute(select(Symbol).where(Symbol.native_symbol == "EUR-USD")).scalars().all()
+        )
+    assert len(versions) == 1
+    assert versions[0].asset_type == "forex"
+    assert versions[0].timestamp.replace(tzinfo=None) == original_time.replace(tzinfo=None)
+
+
+def test_resolve_asset_type_keeps_stored_value_for_fallback_evidence() -> None:
+    """Verify the arbitration helper suppresses a fallback-authority relabel.
+
+    Given: A stored forex label and an incoming FALLBACK crypto classification,
+    When: _resolve_asset_type is called,
+    Then: The stored label is returned, because only a venue-declared class
+        may overwrite an existing one.
+    """
+    resolved = SymbolUpdaterService._resolve_asset_type(
+        "EUR-USD",
+        "forex",
+        SymbolClassification(
+            asset_type=AssetTypeEnum.CRYPTO,
+            authority=AssetTypeAuthority.FALLBACK,
+        ),
+    )
+    assert resolved == "forex"
+
+
+def test_resolve_asset_type_warns_when_it_suppresses_a_relabel() -> None:
+    """Verify a suppressed relabel is reported at WARNING, not DEBUG.
+
+    Given: A stored crypto label and an incoming FALLBACK forex
+        classification, so the guard refuses the relabel,
+    When: _resolve_asset_type is called with a sink attached at WARNING,
+    Then: The sink receives a line naming the symbol and the authority.
+
+    The level is load-bearing rather than cosmetic. A row nothing declares
+    keeps its stored label forever and only a backfill can correct it, so at
+    DEBUG the difference between "the repair happened" and "the repair
+    silently did not happen" is invisible in production.
+    """
+    captured: list[str] = []
+    handler_id = logger.add(lambda message: captured.append(str(message)), level="WARNING")
+    try:
+        resolved = SymbolUpdaterService._resolve_asset_type(
+            "EUR-USD",
+            "crypto",
+            SymbolClassification(
+                asset_type=AssetTypeEnum.FOREX,
+                authority=AssetTypeAuthority.FALLBACK,
+            ),
+        )
+    finally:
+        logger.remove(handler_id)
+    assert resolved == "crypto"
+    assert any("EUR-USD" in message and "FALLBACK" in message for message in captured)
 
 
 def test_upsert_symbol_preserves_timestamp_when_unchanged(
@@ -1078,7 +1213,14 @@ def test_upsert_symbol_preserves_timestamp_when_unchanged(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         result = SymbolUpdaterService._upsert_symbol(
-            session, "BTC-USD", "BTC", "USD", "crypto", update_time, session_id="", sequence_id=0
+            session,
+            "BTC-USD",
+            "BTC",
+            "USD",
+            venue_declared(AssetTypeEnum.CRYPTO),
+            update_time,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
     assert isinstance(result, str)
@@ -1904,7 +2046,14 @@ def test_real_updater_catalog_reingest_same_payload_is_noop(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         SymbolUpdaterService._upsert_symbol(
-            session, "BTC-USD", "BTC", "USD", "crypto", t1, session_id="", sequence_id=0
+            session,
+            "BTC-USD",
+            "BTC",
+            "USD",
+            venue_declared(AssetTypeEnum.CRYPTO),
+            t1,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
 
@@ -1919,7 +2068,14 @@ def test_real_updater_catalog_reingest_same_payload_is_noop(
     with updater.repository.get_session() as session:
         assert isinstance(session, Session)
         SymbolUpdaterService._upsert_symbol(
-            session, "BTC-USD", "BTC", "USD", "crypto", t2, session_id="", sequence_id=0
+            session,
+            "BTC-USD",
+            "BTC",
+            "USD",
+            venue_declared(AssetTypeEnum.CRYPTO),
+            t2,
+            session_id="",
+            sequence_id=0,
         )
         session.commit()
 

@@ -30,6 +30,8 @@ from sqlalchemy.orm import Session as SyncSession
 
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.updaters.symbols.asset_classification import SymbolClassification
+from snapper.application.updaters.symbols.asset_classification import venue_declared
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.config.settings import AppSettings
@@ -241,13 +243,13 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
             logger.debug(f"Skipping unmappable instrument: {schema.symbol}")
             return None
 
-        native, base, quote, asset_type = symbol_metadata
+        native, base, quote, classification = symbol_metadata
         symbol_public_id = self._upsert_symbol(
             session,
             native,
             base,
             quote,
-            asset_type,
+            classification,
             now,
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence("symbols"),
@@ -279,8 +281,12 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
     @staticmethod
     def _resolve_symbol_metadata(
         schema: KrakenFuturesInstrumentSchema,
-    ) -> tuple[str, str, str, AssetTypeEnum] | None:
-        """Resolve the native symbol and normalized identity fields."""
+    ) -> tuple[str, str, str, SymbolClassification] | None:
+        """Resolve the native symbol, normalized identity fields and class.
+
+        The class is ``DECLARED``: ``_classify_asset_type`` reads the venue's
+        own ``tradfi`` flag and product-code namespace, not the pair string.
+        """
         native = _build_native_symbol(schema)
         if native is None:
             return None
@@ -288,7 +294,7 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
             native,
             _normalize_currency(schema.base or ""),
             _normalize_currency(schema.quote or ""),
-            _classify_asset_type(schema),
+            venue_declared(_classify_asset_type(schema)),
         )
 
     def _upsert_symbol_aliases(

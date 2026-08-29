@@ -920,6 +920,28 @@ class TestTokenizedAssetWarnings:
             result, _changed = await updater.build_verified_mappings()
         assert len(result) == 0
 
+    def test_tokenized_quote_uses_the_shared_fiat_vocabulary(
+        self, updater: KrakenSymbolUpdaterService
+    ) -> None:
+        """Verify the tokenized-quote guard reads the shared allow-list.
+
+        Given: A tokenized base quoted in PLN, a national currency on the
+            shared ``FIAT_CURRENCY_CODES`` allow-list but absent from the
+            seven-entry set this guard used to carry privately,
+        When: _resolve_tokenized_asset is called,
+        Then: The pair resolves instead of being skipped, and a crypto quote
+            is still refused.
+
+        The updater package previously held two competing answers to "what
+        is a national currency": this guard's private set of seven and the
+        classifier's allow-list. Adding a currency to one and not the other
+        was a silent divergence waiting to happen, so the guard now reads the
+        classifier's vocabulary and this test fails if it stops doing so.
+        """
+        resolved = updater._resolve_tokenized_asset("CDRxPLN", "CDRx", "PLN")
+        assert resolved == ("CDR", "CDRx/PLN", "CDR", "PLN")
+        assert updater._resolve_tokenized_asset("CDRxXBT", "CDRx", "XXBT") is None
+
     async def test_tokenized_asset_unexpected_quote(
         self, updater: KrakenSymbolUpdaterService
     ) -> None:

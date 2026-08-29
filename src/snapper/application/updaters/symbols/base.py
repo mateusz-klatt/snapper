@@ -23,12 +23,13 @@ from sqlalchemy import update
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.services.settings import get_settings_service
+from snapper.application.updaters.symbols.asset_classification import AssetTypeAuthority
+from snapper.application.updaters.symbols.asset_classification import SymbolClassification
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
 from snapper.core.types import AliasChannelEnum
-from snapper.core.types import AssetTypeEnum
 from snapper.core.types import UpsertResult
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
@@ -155,12 +156,72 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning("ZMQ publisher not available, skipping cache invalidation broadcast")
 
     @staticmethod
+    def _resolve_asset_type(
+        native_symbol: str,
+        stored_asset_type: str,
+        classification: SymbolClassification,
+    ) -> str:
+        """Decide whether an incoming classification may relabel a symbol row.
+
+        ``symbols`` is resolved by ``native_symbol`` alone, so every updater
+        that sees an instrument writes the same row. Kraken Spot, Polygon
+        and Walutomat all list ``EUR-USD``. Letting the last writer win makes
+        any disagreement oscillate: each run closes the previous SCD Type 2
+        version and opens a new one, so the version count grows without bound
+        while only two payloads ever appear. Measured on production before
+        this guard existed, 5376 of 7948 symbol versions were exactly that
+        alternation across 13 fiat pairs, and the resulting row count dragged
+        a P&L plane query from seconds to past a statement timeout.
+
+        The guard is deliberately one-directional. A venue that states the
+        product class outright always wins, so a wrong stored label still
+        heals on the next run of a declaring updater. A derived or fallback
+        classification may create a row but may never relabel one, so two
+        updaters that disagree converge after at most one further version and
+        then stay put. That is the trade the SCD2 history requires: a stable
+        wrong label costs one row, an oscillating one costs a row per run
+        forever.
+
+        The trade has a cost the caller must be able to see. A row nothing
+        declares — a pair no declaring venue lists, or one where two venues
+        describe genuinely different assets under one ``native_symbol`` —
+        keeps whatever label it was first given, forever, and only a backfill
+        can correct it. Suppression is therefore logged at WARNING, not
+        DEBUG: at DEBUG the difference between "the repair happened" and "the
+        repair silently did not happen" is invisible in production. The line
+        is not noisy by construction, because it fires only while a
+        disagreement is unresolved and stops the moment a declaring venue
+        wins the row.
+
+        Args:
+            native_symbol: Native symbol, used only for the suppression log.
+            stored_asset_type: ``asset_type`` on the currently active row.
+            classification: Incoming classification and its authority.
+
+        Returns:
+            The ``asset_type`` to write: the incoming one when it agrees with
+            the stored value or is venue-declared, the stored one otherwise.
+        """
+        if stored_asset_type == classification.asset_type:
+            return stored_asset_type
+        if classification.authority is AssetTypeAuthority.DECLARED:
+            return str(classification.asset_type)
+        logger.warning(
+            "Keeping stored asset_type {} for {}: incoming {} is only {}",
+            stored_asset_type,
+            native_symbol,
+            classification.asset_type,
+            classification.authority.name,
+        )
+        return stored_asset_type
+
+    @staticmethod
     def _upsert_symbol(
         session: Any,
         native_symbol: str,
         base: str,
         quote: str | None,
-        asset_type: AssetTypeEnum,
+        classification: SymbolClassification,
         now: datetime,
         session_id: str,
         sequence_id: int,
@@ -171,12 +232,17 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         the existing public_id. If changed, closes the old row and inserts
         a new one with the same public_id. If not found, inserts a new row.
 
+        The ``asset_type`` actually written is arbitrated by
+        :meth:`_resolve_asset_type` so that a weakly-evidenced classification
+        cannot start an alternation against a strongly-evidenced one.
+
         Args:
             session: SQLAlchemy session.
             native_symbol: Native symbol string.
             base: Base currency code.
             quote: Quote currency code, or None for equity/index.
-            asset_type: One of crypto, forex, equity, index.
+            classification: Asset type plus the strength of the venue
+                evidence behind it.
             now: Current UTC timestamp.
             session_id: Producer session identifier for provenance.
             sequence_id: Per-topic monotonic counter for provenance.
@@ -196,7 +262,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 native_symbol=native_symbol,
                 base=base,
                 quote=quote,
-                asset_type=asset_type,
+                asset_type=classification.asset_type,
                 created_at=now,
                 timestamp=now,
                 session_id=session_id,
@@ -206,6 +272,11 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
             session.flush()
             return sym.public_id
 
+        asset_type = SymbolUpdaterService._resolve_asset_type(
+            native_symbol,
+            existing.asset_type,
+            classification,
+        )
         changed = (
             existing.base != base or existing.quote != quote or existing.asset_type != asset_type
         )
