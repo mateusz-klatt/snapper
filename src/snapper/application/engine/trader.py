@@ -38,6 +38,11 @@ from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.engine.uncertified_release import RELEASE_ALERT_TIMEOUT_S
+from snapper.application.engine.uncertified_release import cancel_trace
+from snapper.application.engine.uncertified_release import emit_uncertified_release_alert
+from snapper.application.engine.uncertified_release import inert_clamp_reason
+from snapper.application.engine.uncertified_release import release_trace
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
@@ -6374,10 +6379,25 @@ class TraderCoordinator(RegisterableProcess):
           still results in a cancel that targets the correct exchange
           order id. Cancels remain admissible after recovery
           certification fails because they use durable order identity,
-          not uncertified position projections, and remove resting
-          exposure. They are part of the repair surface; blocking them
-          could trap an order at the venue while the system is unable
-          to certify its position.
+          not uncertified position projections. They are part of the
+          repair surface; blocking them could trap an order at the venue
+          while the system is unable to certify its position, and in a
+          halt the cancel is the only lever an operator has left.
+
+          That admission is not free, and the honest reading of it is
+          narrower than "cancels remove exposure". A cancel removes a
+          RESTING order: for an entry that reduces risk, but for a
+          resting ``reduce_only`` protective order it removes the
+          protection and nothing replaces it — the same asymmetry the
+          submit path has, seen from the other side. Refusing such a
+          cancel would be a strictly worse trade (it would also block
+          the operator from replacing a stale stop, and the decision
+          needs the durable order row, not the command row, to be made
+          at all), so the cancel is dispatched and the halt-state
+          dispatch is traced at ERROR instead. Note that the software
+          plans in this repository (bracket, trailing stop) hold NO
+          resting venue order, so today this can only concern an
+          explicitly submitted stop order.
 
         Args:
             cmd: TradeCommandRow dict from the outbox dispatcher.
@@ -6408,17 +6428,41 @@ class TraderCoordinator(RegisterableProcess):
                 operator_public_id=cmd.get("operator_public_id"),
                 user_public_id=cmd.get("user_public_id"),
             )
+            if self._order_execution_uncertified():
+                logger.warning(
+                    f"TraderCoordinator: dispatching {attempt} while recovery "
+                    f"certification FAILED — cancels stay admissible, but if this "
+                    f"targets a resting protective order nothing replaces it. "
+                    f"Whether it does is NOT resolved here: a cancel row carries its "
+                    f"own reduce_only=False, so only the durable create row could "
+                    f"say, and reading it would put a raising lookup on the one path "
+                    f"that must never block. {cancel_trace(cmd)}"
+                )
             await self.msg_publisher.send(topic, cancel)
             return
         topic = order_command_topic(exchange, cmd["instrument"], OrderCommandEnum.SUBMIT)
         order = order_request_from_command(cmd)
-        if self._refuse_uncertified_order_execution(attempt):
+        submitting = command_type in ("create", OrderCommandEnum.SUBMIT.value)
+        protective = submitting and cmd["reduce_only"] and self._order_execution_uncertified()
+        inert = inert_clamp_reason(exchange, cmd["leverage"]) if protective else None
+        released = protective and inert is None
+        if released:
+            logger.error(
+                f"TraderCoordinator: RELEASING {attempt} despite FAILED recovery "
+                f"certification because it is exposure-reducing and the venue clamps "
+                f"it to the real position; this system could not certify that "
+                f"position, so verify the position and the emitting plan. "
+                f"{release_trace(cmd)}"
+            )
+        elif self._refuse_uncertified_order_execution(attempt, inert_reduce_only=inert):
             raise RuntimeError("recovery certification failed; order execution refused")
-        if command_type in ("create", OrderCommandEnum.SUBMIT.value):
+        if submitting:
             self._register_order_shard_key(
                 cmd["client_order_id"], cmd["shard_key"], cmd.get("wallet_public_id") or ""
             )
         await self.msg_publisher.send(topic, order)
+        if released:
+            await self._record_uncertified_release(cmd, attempt)
 
     async def _funding_accrual_loop(self) -> None:
         """Periodically charge funding/rollover fees to open positions.
@@ -6715,28 +6759,148 @@ class TraderCoordinator(RegisterableProcess):
                     client_order_id=new_oid,
                 )
 
-    def _refuse_uncertified_order_execution(self, attempt: str) -> bool:
+    def _order_execution_uncertified(self) -> bool:
+        """Report whether recovery certification currently fails.
+
+        Returns:
+            True while the process-global certification flag is set,
+            meaning no recovered projection may be trusted.
+        """
+        return bool(getattr(self, "_recovery_certification_failed", False))
+
+    def _refuse_uncertified_order_execution(
+        self, attempt: str, *, inert_reduce_only: str | None = None
+    ) -> bool:
         """Refuse an order attempt while recovered state is uncertified.
 
         Recovery certification is currently process-global, so one
         contradiction refuses every strategy, wallet, instrument, mode,
         manual surface, plan, and command type handled by this coordinator.
 
+        This gate decides EXPOSURE-INCREASING attempts only. The one
+        exception is folded in by the caller, not here: a create/submit
+        command whose ``reduce_only`` clamp actually BINDS at its venue
+        is released and recorded by
+        :meth:`_record_uncertified_release` instead, because a halt that
+        also refuses protective closes disables stop-loss, take-profit
+        and trailing-stop plans — all three are software plans in this
+        system and emit an ordinary ``reduce_only`` market command down
+        this very path. Strategy signals keep hitting this gate
+        unchanged: a signal expresses desired units, so it can open
+        exposure and carries no ``reduce_only`` assertion to fold on.
+        So does any other command type: only create/submit can earn the
+        release, so a command type added later inherits refusal rather
+        than silently inheriting an exemption it was never reasoned about.
+
         Args:
             attempt: Human-readable description of the refused attempt.
+            inert_reduce_only: Why the attempt's ``reduce_only``
+                assertion buys no venue-side clamp and therefore cannot
+                earn the release, or ``None`` when the attempt asserted
+                no binding clamp to begin with. Supplied by
+                :func:`~snapper.application.engine.uncertified_release.inert_clamp_reason`
+                so the refusal names the ACTUAL reason: our client
+                dropping the flag and the venue having no position kind
+                to bind it to are different failures with different
+                remedies, and a message that names the wrong one sends
+                the operator after the wrong fix mid-incident.
 
         Returns:
             True when recovery certification failed and the caller must
             return or raise before creating or publishing an order.
         """
-        if not getattr(self, "_recovery_certification_failed", False):
+        if not self._order_execution_uncertified():
             return False
+        if inert_reduce_only is not None:
+            logger.error(
+                f"TraderCoordinator: refusing {attempt} because recovery certification "
+                f"failed; it asserts reduce_only, but {inert_reduce_only} — it could "
+                f"not bound the order against a position this system cannot certify, "
+                f"and an unbounded 'close' sized from a contradicted projection can "
+                f"OPEN opposite exposure. Protective closes here stay blocked until "
+                f"the halt clears; close the position at the venue if it must move now"
+            )
+            return True
         logger.error(
             "TraderCoordinator: refusing {} because recovery certification failed; "
             "global order execution remains halted",
             attempt,
         )
         return True
+
+    async def _record_uncertified_release(self, cmd: TradeCommandRow, attempt: str) -> None:
+        """Record one already-published release as a durable alert.
+
+        The fold keys on ``reduce_only`` rather than on the command's
+        ``reason`` or its plan type: a reason is a string any producer
+        can type, while ``reduce_only`` is enforced at the venue, which
+        clamps the order to the position that actually exists. Even from
+        a wrong local projection it cannot open new exposure.
+
+        That argument only holds where the clamp actually BINDS, which
+        is two conditions and not one, so the caller asks
+        :func:`~snapper.application.trade.execution_modifiers.reduce_only_binds`
+        — the same predicate the REST and MCP submit paths ask through
+        ``modifier_refusal`` — rather than re-deriving venue truth here.
+        A venue whose client drops the flag never receives it; Kraken
+        SPOT receives it but binds it to a MARGIN position, so a cash
+        close carrying no leverage is clamped by nothing. Both refuse,
+        each naming its own reason. That leaves the default Kraken spot
+        cash configuration exactly as it was before this change — a halt
+        still blocks its protective closes — which is the honest state
+        rather than a release resting on a bound that does not exist.
+
+        The binding clamp bounds the DIRECTION of the change and nothing
+        else. It does NOT make acting on uncertified state safe — the
+        quantity may be stale, the cycle may already be closed, the side
+        may come from a contradictory checkpoint. The release is the
+        lesser of two known-bad options, so it is never quiet: the
+        caller's ERROR log carrying the full command identity lands
+        FIRST and unconditionally, then this durable safety-critical
+        alert row per system-status admin.
+
+        This runs AFTER the close is on the bus, and under a timeout,
+        because both are correctness rather than tidiness. The outbox
+        publish loop is serial and applies no deadline of its own, and
+        the database is precisely the subsystem that just failed to
+        certify — so a slow or hung recipient lookup ahead of the send
+        would delay the protective close, stall every other command in
+        the batch behind it, and let ``TRADE_COMMAND_DISPATCH_TTL_S``
+        (30 s by default) expire the very closes this gate exists to
+        deliver. Emission is best-effort by design: it must never be
+        able to convert a protective close back into a refusal, so a
+        failure, a hang and an empty recipient set are all reported at
+        ERROR and none of them can unmake the send.
+
+        Args:
+            cmd: The exposure-reducing command that was released.
+            attempt: Human-readable description of the released attempt.
+        """
+        try:
+            async with asyncio.timeout(RELEASE_ALERT_TIMEOUT_S):
+                outcome = await emit_uncertified_release_alert(
+                    self.repository, cmd, self._tracker, datetime.now(UTC)
+                )
+        except Exception:
+            logger.opt(exception=True).error(
+                f"TraderCoordinator: could not record the uncertified release of "
+                f"{attempt} as an alert (failed or exceeded "
+                f"{RELEASE_ALERT_TIMEOUT_S}s); the close was already published and "
+                f"the ERROR log above is its only trace"
+            )
+            return
+        if outcome.recipients == 0:
+            logger.error(
+                f"TraderCoordinator: uncertified release of {attempt} reached NO alert "
+                f"recipient because nobody holds read:system_status; the close was "
+                f"published and the ERROR log above is its only trace"
+            )
+        elif outcome.inserted == 0:
+            logger.warning(
+                f"TraderCoordinator: uncertified release of {attempt} was already "
+                f"recorded for all {outcome.recipients} recipient(s) by an earlier "
+                f"dispatch of this same command; no duplicate alert was written"
+            )
 
     async def _grouped_signal_blocked_by_halt(self, signal: SignalData) -> bool:
         """Fast-reject a NEW grouped signal whose pair scope is durably halted.

@@ -96,6 +96,49 @@ def honoured_flags(execution_exchange: str) -> frozenset[str]:
     return HONOURED_MANUAL_ORDER_FLAGS.get(execution_exchange, frozenset())
 
 
+def reduce_only_binds(execution_exchange: str, *, leverage: int | None) -> bool:
+    """Report whether a reduce-only assertion actually clamps at the venue.
+
+    Two independent things have to be true before ``reduce_only`` means
+    anything, and conflating them is the whole reason this predicate
+    exists as one named function rather than as an inline condition:
+
+    1. OUR CLIENT has to put the flag on the wire, which is what
+       :data:`HONOURED_MANUAL_ORDER_FLAGS` records.
+    2. The VENUE has to have something to bind it to. Kraken spot binds
+       the clamp to a MARGIN position, so a cash order — one carrying no
+       ``leverage`` — reaches the venue with a flag that clamps against
+       nothing. Kraken Futures has no such precondition.
+
+    A caller that checks only (1) believes it holds a bound it does not
+    hold. That is precisely the shape of the answer the recovery-
+    certification halt needs before it may release a protective close
+    past a refusal, so the halt gate in
+    :mod:`snapper.application.engine.trader` calls this rather than
+    re-deriving venue truth for itself, and :func:`modifier_refusal`
+    calls it for the manual surfaces. One question, one authority: the
+    halt gate cannot be looser than the REST and MCP submit paths for
+    identical parameters.
+
+    Note what this deliberately does NOT answer. It says nothing about
+    any other modifier on the order: a futures command carrying an inert
+    ``leverage`` still has a binding reduce-only clamp, so the manual
+    surfaces refuse it over ``leverage`` while the halt gate releases it
+    over ``reduce_only``, and both are right about their own question.
+
+    Args:
+        execution_exchange: The resolved execution venue.
+        leverage: Requested margin leverage, or ``None`` for a cash order.
+
+    Returns:
+        True when the clamp reaches the venue AND has a position kind to
+        bind to; False when the assertion buys no bound at all.
+    """
+    if REDUCE_ONLY not in honoured_flags(execution_exchange):
+        return False
+    return not (execution_exchange == ExchangeEnum.KRAKEN and leverage is None)
+
+
 def requested_flags(*, leverage: int | None, post_only: bool, reduce_only: bool) -> tuple[str, ...]:
     """Name the execution modifiers a submit actually asked for.
 
@@ -319,6 +362,6 @@ def modifier_refusal(
         return _flags_unsupported(execution_exchange, dropped)
     if post_only and order_type not in LIMIT_POST_ONLY_TYPES.get(execution_exchange, frozenset()):
         return _post_only_order_type(execution_exchange, order_type)
-    if reduce_only and leverage is None and execution_exchange == ExchangeEnum.KRAKEN:
+    if reduce_only and not reduce_only_binds(execution_exchange, leverage=leverage):
         return _reduce_only_needs_margin(execution_exchange)
     return None

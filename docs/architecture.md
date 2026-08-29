@@ -929,7 +929,7 @@ owned by that coordinator. Executor heartbeat venue-health metadata
 can also halt known real shard keys for an exchange/wallet scope and
 drop new cold-path signals for that scope.
 
-Five order-safety layers sit on the dispatch path:
+Six order-safety layers sit on the dispatch path:
 
 - **Dispatch max-age TTL** (`TRADE_COMMAND_DISPATCH_TTL_S`, default
   30 s): the outbox CAS-expires a stale `CREATED` create/submit
@@ -987,6 +987,95 @@ Five order-safety layers sit on the dispatch path:
   path — a durable `order_interlock_blocked` terminal event, CAS the
   command row to terminal `FAILED`, then publish REJECTED — so a frame
   replayed after the mode later flips to `enabled` can never execute.
+- **Recovery-certification halt** (`_refuse_uncertified_order_execution`
+  in `application/engine/trader.py`): when a recovery pass cannot certify
+  its rebuilt projections it sets a PROCESS-GLOBAL flag, and every
+  strategy signal and every submitted command is refused with a
+  `RuntimeError` until the process restarts with a clean pass. One
+  contradicted shard therefore halts every strategy, wallet, instrument
+  and mode this coordinator serves. The refused command is not
+  terminal — the outbox reverts it to `CREATED` and retries until the
+  dispatch TTL expires it.
+
+  The halt **admits exposure-reducing commands**. Bracket (SL/TP) and
+  trailing-stop plans in this repository are SOFTWARE plans holding no
+  resting venue order: a threshold breach emits an ordinary
+  `reduce_only` market close down this same submit path, so a halt that
+  refused it would silently disable position protection while the
+  position stayed open. The fold keys on `reduce_only`, never on the
+  command's `reason` or plan type — a reason is a string any producer
+  can type, while `reduce_only` is enforced at the venue, which clamps
+  the order to the position that actually exists and so cannot open new
+  exposure even from a wrong local projection.
+
+  That argument holds only where the clamp actually **binds**, and that
+  is two questions rather than one. Our client has to put the flag on
+  the wire, which `HONOURED_MANUAL_ORDER_FLAGS`
+  (`application/trade/execution_modifiers.py`) records — Kraken spot and
+  Kraken Futures do; Walutomat, Kraken Equities and the paper venue drop
+  it. AND the venue has to have a position kind to bind it to, which
+  Kraken **spot** does not for a cash order: it binds reduce-only to a
+  MARGIN position, so a close carrying no `leverage` reaches the venue
+  with a flag that clamps against nothing and executes as an ordinary
+  market order bounded only by balance. Sized from the projection that
+  was just contradicted, that can INCREASE exposure.
+
+  Both questions are asked through one authority, `reduce_only_binds`,
+  which the REST and MCP submit paths also consult via
+  `modifier_refusal`. The halt gate must never be looser than the manual
+  submit surfaces for identical parameters — it is the same order either
+  way. What it deliberately does not borrow is the rest of
+  `modifier_refusal`: on Kraken Futures a command carrying `leverage` is
+  refused there over `leverage_not_an_order_parameter`, an answer about
+  a different modifier, while its reduce-only clamp binds perfectly, so
+  reusing that verdict wholesale would block protective closes for a
+  reason unrelated to the bound this gate depends on.
+
+  The consequence is worth stating rather than burying: a default Kraken
+  **spot cash** configuration earns no release, so a halt still blocks
+  its protective closes exactly as before this gate existed. That is the
+  honest position — the alternative was a release resting on a bound
+  that does not exist — and closing it needs a bound the system actually
+  has, such as a fresh native position read, which is a separate change.
+
+  That bounds the direction of the change and nothing else; it does not
+  make acting on uncertified state safe. Every release is therefore
+  loud: an ERROR log carrying the full command identity
+  (`application/engine/uncertified_release.py`) lands first and
+  unconditionally, then — **after** the close is on the bus, and under a
+  5 s deadline — a durable safety-critical `alert_events` row per
+  `read:system_status` admin, deduped on the command's `public_id`. That
+  ordering is correctness, not tidiness: the outbox publish loop is
+  serial and imposes no deadline of its own, and the database is exactly
+  the subsystem that just failed to certify, so a slow recipient lookup
+  ahead of the send would delay the protective close, stall every
+  command queued behind it, and let the 30 s dispatch TTL expire the
+  very closes this gate exists to deliver. Alert emission can never
+  convert the close back into a refusal; a failure, a hang and an empty
+  recipient set are all reported at ERROR, while a redispatch whose
+  trace already exists is reported at WARNING — an alert nobody can
+  receive and an alert already delivered are opposite conditions and
+  must not share one message. Strategy signals keep hitting the gate
+  unchanged: a signal expresses desired units and carries no
+  `reduce_only` assertion to fold on. So does every command type other
+  than create/submit, so a type added later inherits refusal rather than
+  an exemption nobody reasoned about.
+
+  Cancels never reach the gate. They resolve their target from durable
+  order identity rather than from uncertified projections, and in a halt
+  a cancel is the only lever an operator has left, so blocking one could
+  trap an order at the venue. The honest caveat is that a cancel aimed
+  at a resting `reduce_only` protective order removes protection with
+  nothing replacing it — the same asymmetry seen from the other side —
+  so a halt-state cancel dispatch is traced while still being published.
+  That trace is a WARNING rather than an ERROR because this path cannot
+  tell the two cases apart: a cancel row carries its own
+  `reduce_only=False` whatever it targets, so only the durable create
+  row could say, and reading it would put a lookup that raises on
+  ambiguity onto the one path that must never block. The overwhelmingly
+  common halt-state cancel withdraws a resting entry, which reduces
+  risk, so shouting on all of them would train the ERROR channel into
+  noise.
 
 The executor also gates order-type vocabulary before any venue send.
 The durable command plane (`trade_commands`, `OrderRequestData`)
