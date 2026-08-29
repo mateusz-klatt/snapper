@@ -101,14 +101,32 @@ async def _echo_pid(instrument_public_id: str) -> InstrumentSourceResolution:
     }
 
 
+_UNBOUNDED: UserTradingCapsRow = {
+    "public_id": "caps-unbounded",
+    "user_public_id": "user-1",
+    "max_order_quantity_per_instrument": None,
+    "max_open_orders": None,
+    "max_daily_notional_usd": None,
+    "max_cancels_per_minute": None,
+}
+"""An explicit row that bounds nothing, which is what most cases here mean."""
+
+
 def _stub_repo(
-    caps: UserTradingCapsRow | None = None,
+    caps: UserTradingCapsRow | None = _UNBOUNDED,
     *,
     open_commands: int = 0,
     recent_submits: list[UserRecentSubmitRow] | None = None,
     rolling_cancels: int = 0,
 ) -> Repository:
-    """Build a MagicMock Repository honoring the caps-enforcer contract."""
+    """Build a MagicMock Repository honoring the caps-enforcer contract.
+
+    The default is an EXPLICIT row with every cap column NULL, which is what
+    "no caps configured" means to the enforcer. It used to default to ``None``,
+    the absence of a row, and the two were interchangeable only while a missing
+    row read as unbounded. Passing ``None`` now means the principal was never
+    configured at all, which is a refusal.
+    """
     repo = MagicMock()
     repo.get_user_trading_caps = AsyncMock(return_value=caps)
     repo.count_user_open_commands = AsyncMock(return_value=open_commands)
@@ -169,17 +187,32 @@ async def test_guard_service_principal_bypasses_caps() -> None:
 
 
 @pytest.mark.asyncio
-async def test_guard_admits_when_caps_row_is_missing() -> None:
-    """A user with no caps row is treated as unbounded on every axis.
+async def test_guard_refuses_when_the_caps_row_is_missing() -> None:
+    """Absence of configuration is not a configuration of absence.
 
     Given: ``get_user_trading_caps`` returns None,
     When: ``guard()`` evaluates a 10-unit submit,
-    Then: the enforcer yields :class:`Guard` unchanged — missing
-        caps row = unbounded policy.
+    Then: :class:`CapsViolationError` with ``cap_type='missing_caps_row'``
+        is raised before any cap is evaluated.
+
+    This test previously asserted the opposite, in those words: "missing caps
+    row = unbounded policy". That was a stated decision rather than an
+    oversight, and it is being reversed for one reason -- this same file
+    already fails closed when the caller threads no user, calling that the
+    canonical rule that prevents silent cap bypass. Two absences cannot
+    reasonably resolve in opposite directions in one enforcer.
+
+    Nothing that was expressible stops being expressible. A delegate is created
+    with a caps row unconditionally, and a row whose columns are all NULL means
+    unbounded on every axis. What is refused is only the unbounded that nobody
+    wrote down.
     """
     enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
-    async with enforcer.guard(_submission(quantity=Decimal("10"))) as guard:
-        assert isinstance(guard, Guard)
+    premature_yield_error = AssertionError("guard should have refused before yield")
+    with pytest.raises(CapsViolationError) as exc:
+        async with enforcer.guard(_submission(quantity=Decimal("10"))):
+            raise premature_yield_error
+    assert exc.value.cap_type == "missing_caps_row"
 
 
 @pytest.mark.asyncio
@@ -946,14 +979,14 @@ class TestGuardWithAiReviewAttribution:
         When the gate yields,
         Then the wrapped ``guard()`` sees the rebuilt submission with
             ``user_public_id="user-1"`` (proven by the recorded caps
-            evaluation falling through cleanly with no caps row).
+            evaluation falling through cleanly against an unbounded row).
         """
         repo = MagicMock()
         repo.resolve_source_instrument_public_id = AsyncMock(side_effect=_echo_pid)
         repo.get_ai_review = AsyncMock(
             return_value=_ai_review_row(review_public_id="rev-strat", dispatch_version=2)
         )
-        repo.get_user_trading_caps = AsyncMock(return_value=None)
+        repo.get_user_trading_caps = AsyncMock(return_value=_caps())
         repo.count_user_open_commands = AsyncMock(return_value=0)
         repo.get_user_recent_submits = AsyncMock(return_value=[])
         repo.count_user_rolling_cancels = AsyncMock(return_value=0)
@@ -1051,7 +1084,7 @@ class TestGuardWithAiReviewAttribution:
         repo.get_ai_review = AsyncMock(
             return_value=_ai_review_row(review_public_id="rev-strat", dispatch_version=1)
         )
-        repo.get_user_trading_caps = AsyncMock(return_value=None)
+        repo.get_user_trading_caps = AsyncMock(return_value=_caps())
         repo.count_user_open_commands = AsyncMock(return_value=0)
         repo.get_user_recent_submits = AsyncMock(return_value=[])
         repo.count_user_rolling_cancels = AsyncMock(return_value=0)
@@ -1066,16 +1099,16 @@ class TestGuardWithAiReviewAttribution:
 
 
 @pytest.mark.asyncio
-async def test_guard_quotes_notional_without_caps_row() -> None:
-    """Admission notional is quoted even when the user has no caps row.
+async def test_guard_quotes_notional_without_any_cap_configured() -> None:
+    """Admission notional is quoted even when no cap bounds anything.
 
-    Given: no caps row for the user and a converter valuing the
+    Given: a caps row with every column NULL and a converter valuing the
         submission at 1000 USD,
     When: ``guard()`` yields,
     Then: ``Guard.submitted_notional_usd == 1000.0`` — the snapshot
         column populates regardless of cap configuration.
     """
-    enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
+    enforcer = TradingCapsEnforcer(_stub_repo(_caps()), _stub_pricing(), now=lambda: _NOW)
     async with enforcer.guard(_submission()) as guard:
         assert guard.submitted_notional_usd == 1000.0
 
@@ -1090,7 +1123,7 @@ async def test_guard_quote_quantizes_up_to_cents() -> None:
         accounting never under-counts admission notional.
     """
     enforcer = TradingCapsEnforcer(
-        _stub_repo(None), _stub_pricing(Decimal("3000.001")), now=lambda: _NOW
+        _stub_repo(_caps()), _stub_pricing(Decimal("3000.001")), now=lambda: _NOW
     )
     async with enforcer.guard(_submission()) as guard:
         assert guard.submitted_notional_usd == 3000.01
@@ -1124,7 +1157,7 @@ async def test_guard_cancel_yields_null_notional() -> None:
     Then: the quote is None and the converter is never invoked.
     """
     pricing = _stub_pricing()
-    enforcer = TradingCapsEnforcer(_stub_repo(None), pricing, now=lambda: _NOW)
+    enforcer = TradingCapsEnforcer(_stub_repo(_caps()), pricing, now=lambda: _NOW)
     async with enforcer.guard(_submission(command_type="cancel", quantity=None)) as guard:
         assert guard.submitted_notional_usd is None
     assert cast(MagicMock, pricing.to_usd).await_count == 0
@@ -1139,7 +1172,7 @@ async def test_service_principal_quotes_notional_best_effort() -> None:
     Then: ``Guard.submitted_notional_usd`` carries the quote while no
         cap state is consulted.
     """
-    repo = _stub_repo(None)
+    repo = _stub_repo(_caps())
     enforcer = TradingCapsEnforcer(repo, _stub_pricing(Decimal("42.5")), now=lambda: _NOW)
     async with enforcer.guard_service_principal(_submission(user=None)) as guard:
         assert guard.submitted_notional_usd == 42.5
@@ -1158,7 +1191,9 @@ async def test_service_principal_quote_failure_yields_none() -> None:
     """
     pricing = MagicMock(spec=USDConverter)
     pricing.to_usd = AsyncMock(side_effect=PriceUnavailableError("snapshot_missing", "inst-paper"))
-    enforcer = TradingCapsEnforcer(_stub_repo(None), cast(USDConverter, pricing), now=lambda: _NOW)
+    enforcer = TradingCapsEnforcer(
+        _stub_repo(_caps()), cast(USDConverter, pricing), now=lambda: _NOW
+    )
     async with enforcer.guard_service_principal(_submission(user=None)) as guard:
         assert guard.submitted_notional_usd is None
 
@@ -1296,7 +1331,7 @@ async def test_notional_quote_prices_resolved_source_identity() -> None:
     Then: ``USDConverter.to_usd`` receives the SOURCE identity — the
         snapshot only exists under the source venue.
     """
-    repo = _stub_repo(None)
+    repo = _stub_repo(_caps())
     cast(MagicMock, cast(MagicMock, repo).resolve_source_instrument_public_id).side_effect = None
     cast(MagicMock, cast(MagicMock, repo).resolve_source_instrument_public_id).return_value = {
         "valuation_public_id": "inst-src",
@@ -1352,7 +1387,7 @@ async def test_resolution_failure_fails_closed_only_with_keyed_caps() -> None:
         rejection path) — and the same failure WITH a daily-notional
         cap rejects as ``price_unavailable``.
     """
-    repo = _stub_repo(None)
+    repo = _stub_repo(_caps())
     cast(MagicMock, cast(MagicMock, repo).resolve_source_instrument_public_id).side_effect = (
         RuntimeError("db down")
     )
@@ -1396,7 +1431,7 @@ async def test_quote_survives_unrepresentable_notional() -> None:
             raise premature_yield_error
     assert exc.value.cap_type == "max_daily_notional_usd"
 
-    uncapped = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(huge), now=lambda: _NOW)
+    uncapped = TradingCapsEnforcer(_stub_repo(_caps()), _stub_pricing(huge), now=lambda: _NOW)
     async with uncapped.guard(_submission()) as guard:
         assert guard.submitted_notional_usd is None
 
@@ -1423,7 +1458,7 @@ async def test_quote_rejects_non_finite_notional_with_cap() -> None:
             raise premature_yield_error
     assert exc.value.cap_type == "price_unavailable"
 
-    uncapped = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(infinite), now=lambda: _NOW)
+    uncapped = TradingCapsEnforcer(_stub_repo(_caps()), _stub_pricing(infinite), now=lambda: _NOW)
     async with uncapped.guard(_submission()) as guard:
         assert guard.submitted_notional_usd is None
 
@@ -1459,7 +1494,7 @@ async def test_service_principal_cancel_skips_quote() -> None:
     Then: the notional snapshot is None and neither the resolver nor
         the oracle is consulted.
     """
-    repo = _stub_repo(None)
+    repo = _stub_repo(_caps())
     pricing = _stub_pricing()
     enforcer = TradingCapsEnforcer(repo, pricing, now=lambda: _NOW)
     async with enforcer.guard_service_principal(
@@ -1565,6 +1600,6 @@ async def test_quote_rejects_non_positive_notional_with_cap() -> None:
             raise premature_yield_error
     assert exc.value.cap_type == "price_unavailable"
 
-    uncapped = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(negative), now=lambda: _NOW)
+    uncapped = TradingCapsEnforcer(_stub_repo(_caps()), _stub_pricing(negative), now=lambda: _NOW)
     async with uncapped.guard(_submission()) as guard:
         assert guard.submitted_notional_usd is None

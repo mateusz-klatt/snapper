@@ -44,6 +44,7 @@ from datetime import timedelta
 from decimal import ROUND_UP
 from decimal import Decimal
 from decimal import InvalidOperation
+from typing import Final
 from uuid import uuid7
 
 from loguru import logger
@@ -71,6 +72,18 @@ AI-approved). Strategy-side hot-path submissions and unrelated
 manual REST/MCP submissions never trip this branch."""
 
 
+_NOT_DELEGATE_ACTIONABLE: Final[frozenset[str]] = frozenset(
+    {"price_unavailable", "missing_user_public_id", "missing_caps_row"}
+)
+"""Cap types that describe the deployment rather than the delegate's request.
+
+An unavailable price oracle, a caller that threaded no user, and a principal
+with no caps row are all operator configuration or infrastructure. Broadcasting
+them to the WS UI as a rejected AI-approved trade would tell a delegate to
+change something it does not control.
+"""
+
+
 class CapsViolationError(Exception):
     """Trading cap exceeded — raised inside the enforcer guard.
 
@@ -85,6 +98,13 @@ class CapsViolationError(Exception):
           :meth:`TradingCapsEnforcer.guard` without threading a
           user; fail-closed per canonical rule (prevents
           silent cap bypass).
+        ``missing_caps_row`` — the acting principal has no active
+          ``user_trading_caps`` row. Fail-closed under the SAME
+          canonical rule: absence of configuration is not a
+          configuration of absence. Unbounded is fully expressible
+          and stays so — a row whose cap columns are NULL means
+          unbounded on those axes — so this refuses only the
+          unbounded nobody wrote down.
         ``price_unavailable`` — USDConverter could not resolve
           the submission's USD notional. Maps to
           ``caps_price_unavailable``.
@@ -453,15 +473,21 @@ class TradingCapsEnforcer:
         ), "guard() rejected None user before reaching evaluator"
         user_public_id = submission.user_public_id
         caps = await self._repository.get_user_trading_caps(user_public_id)
+        if caps is None:
+            raise CapsViolationError(
+                "missing_caps_row",
+                detail=(
+                    f"principal {user_public_id} has no active user_trading_caps row; "
+                    "insert one (NULL columns mean unbounded) before it may trade"
+                ),
+            )
         if submission.command_type == "cancel":
-            if caps is not None:
-                await self._check_cancels_cap(user_public_id, caps)
+            await self._check_cancels_cap(user_public_id, caps)
             return None
         valuation = await self._resolve_valuation(submission)
-        if caps is not None:
-            self._check_quantity_cap(submission, caps, valuation)
-            await self._check_open_orders_cap(user_public_id, caps)
-        notional_limit = caps.get("max_daily_notional_usd") if caps is not None else None
+        self._check_quantity_cap(submission, caps, valuation)
+        await self._check_open_orders_cap(user_public_id, caps)
+        notional_limit = caps.get("max_daily_notional_usd")
         quote = await self._quote_submitted_notional(
             submission, valuation, fail_closed=notional_limit is not None
         )
@@ -843,10 +869,8 @@ class TradingCapsEnforcer:
         :meth:`set_msg_publisher` cannot null the slot mid-helper after
         the None-check passes (shutdown race).
 
-        Cap-type filters (early-return without log noise): pricing
-        oracle (``"price_unavailable"``) and missing-user
-        (``"missing_user_public_id"``) — neither maps to a
-        delegate-actionable rejection on the WS UI.
+        Cap-type filters (early-return without log noise): every
+        member of :data:`_NOT_DELEGATE_ACTIONABLE`.
 
         Args:
             submission: The :class:`TradeCommandSubmission` that
@@ -856,7 +880,7 @@ class TradingCapsEnforcer:
         """
         if submission.ai_review_public_id is None:
             return
-        if exc.cap_type in ("price_unavailable", "missing_user_public_id"):
+        if exc.cap_type in _NOT_DELEGATE_ACTIONABLE:
             return
         if exc.attempted is None or exc.limit is None:
             logger.warning(
