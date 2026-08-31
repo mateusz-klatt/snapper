@@ -137,6 +137,73 @@ class TestApnsClientPoolRouting:
         production.send_notification.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_the_notification_id_reaches_the_request(self) -> None:
+        """The id the caller mints must be the id APNs receives.
+
+        Given: a caller supplying a deterministic notification id,
+        When: the pool sends,
+        Then: the request carries exactly that id.
+
+        The sidecar derives a stable apns-id per delivery so a resend after an
+        unrecorded acceptance is deduplicated by APNs itself rather than merely
+        collapsed on the device. That contract is worth nothing if the pool
+        drops the value on its way into ``NotificationRequest`` — and a test
+        that only checks the sidecar's call cannot see that. This is the other
+        half of the same guarantee.
+        """
+        sandbox = MagicMock()
+        sandbox.send_notification = AsyncMock(
+            return_value=NotificationResult("apns-1", "200", "", None)
+        )
+        pool = ApnsClientPool(sandbox_client=sandbox, production_client=MagicMock())
+
+        await pool.send(
+            env="sandbox",
+            device_token="a" * 64,
+            payload={"aps": {"alert": {"title": "t", "body": "b"}}},
+            apns_topic="ie.klatt.snapper",
+            notification_id="56fbc607-918a-528d-a2a9-7c73ac3c0a2c",
+        )
+
+        request = sandbox.send_notification.await_args.args[0]
+        assert request.notification_id == "56fbc607-918a-528d-a2a9-7c73ac3c0a2c"
+
+    @pytest.mark.asyncio
+    async def test_without_a_supplied_id_every_send_is_a_different_notification(
+        self,
+    ) -> None:
+        """Leaving the id to the library is what made a resend a duplicate.
+
+        Given: two sends that supply no notification id,
+        When: the requests are compared,
+        Then: they carry DIFFERENT ids, both non-null.
+
+        ``NotificationRequest`` mints a fresh uuid when the caller passes None,
+        so the pre-fix behaviour was not "no id" — it was "a new identity per
+        attempt". APNs therefore had nothing to deduplicate against, and a
+        resend after an unrecorded acceptance was, to APNs, a second
+        notification. This test pins the reason the caller has to mint the id
+        itself; it is the negative half of the guarantee above.
+        """
+        sandbox = MagicMock()
+        sandbox.send_notification = AsyncMock(
+            return_value=NotificationResult("apns-1", "200", "", None)
+        )
+        pool = ApnsClientPool(sandbox_client=sandbox, production_client=MagicMock())
+
+        for _ in range(2):
+            await pool.send(
+                env="sandbox",
+                device_token="a" * 64,
+                payload={"aps": {"alert": {"title": "t", "body": "b"}}},
+                apns_topic="ie.klatt.snapper",
+            )
+
+        ids = [call.args[0].notification_id for call in sandbox.send_notification.await_args_list]
+        assert all(ids)
+        assert ids[0] != ids[1]
+
+    @pytest.mark.asyncio
     async def test_prod_device_routes_to_production_client(self) -> None:
         """``env='prod'`` dispatches to the production client only."""
         sandbox = MagicMock()

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid5
 
 import pytest
 from loguru import logger
@@ -28,6 +29,7 @@ from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
+from snapper.application.notify.sidecar import _APNS_ID_NAMESPACE
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.notify.sidecar import _backoff_seconds
 from snapper.application.notify.sidecar import _build_apns_payload
@@ -2272,6 +2274,229 @@ class TestRetryFailuresMakeProgress:
         assert _is_decade(10**18)
         assert not _is_decade(999_999)
         assert not _is_decade(10**18 + 1)
+
+    @pytest.mark.asyncio
+    async def test_a_resend_carries_the_same_apns_id_as_the_first_send(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A duplicate push must be the SAME notification, not a similar one.
+
+        Given: APNs accepts a push and recording the acceptance raises,
+        When: the next tick retries the still-queued row,
+        Then: both sends carry an identical, non-null apns notification id,
+            derived from the delivery rather than from the attempt.
+
+        collapse_id is not an idempotency contract. It groups what the DEVICE
+        DISPLAYS; APNs still accepts and delivers both requests. The apns-id is
+        the identifier APNs itself deduplicates on, so it is the only one that
+        makes a resend after an unrecorded acceptance a no-op rather than a
+        second notification.
+
+        It is derived with uuid5 from the delivery public_id under a FIXED
+        namespace, so it is stable across attempts, processes and restarts —
+        and a restart is exactly when the unrecorded acceptance resurfaces.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, apns = _make_sidecar(repo)
+        real_sent = repo.mark_delivery_sent
+        calls = 0
+
+        async def _flaky_sent(
+            public_id: str,
+            apns_id: str,
+            *,
+            transition_at: datetime,
+            session_id: str,
+            sequence_id: int,
+        ) -> None:
+            """Fail to record the first acceptance, then record normally.
+
+            Args:
+                public_id: The delivery being marked sent.
+                apns_id: The identifier APNs returned.
+                transition_at: SCD2 transition timestamp.
+                session_id: Writing session identity.
+                sequence_id: Writing sequence number.
+
+            Raises:
+                RuntimeError: on the first call, standing in for an outage.
+            """
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("database unreachable")
+            await real_sent(
+                public_id,
+                apns_id,
+                transition_at=transition_at,
+                session_id=session_id,
+                sequence_id=sequence_id,
+            )
+
+        monkeypatch.setattr(repo, "mark_delivery_sent", _flaky_sent)
+
+        await sidecar._run_retry_tick(_ts(1))
+        await sidecar._run_retry_tick(_ts(11))
+
+        ids = [c.kwargs["notification_id"] for c in apns.send.await_args_list]
+        assert len(ids) == 2
+        assert ids[0] == ids[1]
+        assert ids[0] == str(uuid5(_APNS_ID_NAMESPACE, delivery_pid))
+
+    @pytest.mark.asyncio
+    async def test_a_charged_attempt_never_moves_the_count_backwards(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stale snapshot must not hand a failing row free attempts.
+
+        Given: an attempt that advances the persisted count TWICE — its own
+            bump plus a concurrent worker's — and then raises, while the charge
+            still holds the pre-bump row snapshot,
+        When: the failure is charged,
+        Then: the recorded attempt number is not lower than what is persisted.
+
+        Two bumps, not one, and that is the whole point of the test. With a
+        single bump the snapshot's successor and the persisted value coincide,
+        so a charge that trusts the stale snapshot passes by luck. The defect
+        only shows once the row has moved further than the snapshot knows.
+
+        The eligibility query hands the loop a snapshot, and the attempt bumps
+        the count before it sends. Charging ``snapshot + 1`` after that bump —
+        or after a concurrent worker's bump — writes a number the row has
+        already passed, so the retry budget stops counting down and a poisoned
+        row can retry forever. The budget only means something if the count is
+        monotonic.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+        charged: list[int] = []
+        real_schedule = sidecar._schedule_retry_or_fail
+
+        async def _record(
+            public_id: str, attempt_number: int, error_reason: str, now: datetime
+        ) -> None:
+            """Capture the attempt number the charge decided on.
+
+            Args:
+                public_id: The delivery being charged.
+                attempt_number: The number under test.
+                error_reason: Why the attempt failed.
+                now: Tick timestamp.
+            """
+            charged.append(attempt_number)
+            await real_schedule(public_id, attempt_number, error_reason, now)
+
+        async def _bump_then_raise(row: AlertDeliveryRow, now: datetime, **_caches: object) -> None:
+            """Advance the persisted count, then fail like a real send would.
+
+            Args:
+                row: The due delivery row.
+                now: Tick timestamp.
+                **_caches: Prefetched caches, unused here.
+
+            Raises:
+                RuntimeError: always, after the bump has been written.
+            """
+            await sidecar._bump_attempt(row["public_id"], now)
+            await sidecar._bump_attempt(row["public_id"], now)
+            raise RuntimeError("APNs unreachable")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _bump_then_raise)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _record)
+
+        await sidecar._run_retry_tick(_ts(1))
+
+        persisted = await repo.get_delivery_by_public_id(delivery_pid)
+        assert persisted is not None
+        assert charged == [2]
+        assert persisted["attempt_count"] >= 2
+
+    @pytest.mark.asyncio
+    async def test_a_row_that_vanished_falls_back_to_the_snapshot(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A concurrent terminal transition must not stop the charge.
+
+        Given: a delivery whose attempt raises and whose row is no longer
+            loadable — cancelled or closed by another writer meanwhile,
+        When: the failure is charged,
+        Then: the snapshot's successor is used and the tick survives.
+
+        The monotonic read exists to stop the count moving backwards, not to
+        make the loop depend on the row still being there. A vanished row is an
+        ordinary concurrent outcome, and refusing to charge would leave the tick
+        raising instead of yielding to the next one.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+        charged: list[int] = []
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Fail the attempt.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("APNs unreachable")
+
+        async def _gone(_delivery_public_id: str) -> None:
+            """Report the row as no longer active.
+
+            Args:
+                _delivery_public_id: Ignored.
+
+            Returns:
+                Always ``None``, as a closed row would.
+            """
+            return None
+
+        async def _record(
+            public_id: str, attempt_number: int, error_reason: str, now: datetime
+        ) -> None:
+            """Capture the attempt number without writing.
+
+            Args:
+                public_id: The delivery being charged.
+                attempt_number: The number under test.
+                error_reason: Why the attempt failed.
+                now: Tick timestamp.
+            """
+            charged.append(attempt_number)
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+        monkeypatch.setattr(sidecar, "_load_delivery", _gone)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _record)
+
+        await sidecar._run_retry_tick(_ts(1))
+
+        assert charged == [1]
 
     @pytest.mark.asyncio
     async def test_an_unrecorded_acceptance_resends_under_one_collapse_id(

@@ -129,6 +129,7 @@ class ApnsClientPool:
         priority: int = 10,
         push_type: str = "alert",
         collapse_id: str | None = None,
+        notification_id: str | None = None,
     ) -> ApnsSendResult:
         """Send one push notification through the env-matched client.
 
@@ -158,7 +159,7 @@ class ApnsClientPool:
         request = NotificationRequest(
             device_token=device_token,
             message=payload,
-            notification_id=None,
+            notification_id=notification_id,
             time_to_live=None,
             push_type=PushType(push_type),
             priority=priority,

@@ -36,6 +36,8 @@ from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from uuid import NAMESPACE_URL
+from uuid import uuid5
 from uuid import uuid7
 
 from loguru import logger
@@ -62,6 +64,13 @@ from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import AlertEventData
+
+_APNS_ID_NAMESPACE = uuid5(NAMESPACE_URL, "https://snapper.klatt.ie/apns/delivery")
+"""Namespace for deriving one stable APNs id per delivery.
+
+Fixed and derived, so the same delivery yields the same id on every process,
+every host and every restart — a random namespace would make the id stable
+within one run and useless across the restarts that produce the duplicates."""
 
 _RETRY_LOOP_INTERVAL_S = 30.0
 _RETRY_GIVE_UP_AFTER_ATTEMPTS = 3
@@ -509,6 +518,7 @@ class NotifySidecar(RegisterableProcess):
                 priority=_priority_to_apns(event["priority"]),
                 push_type="alert",
                 collapse_id=event.get("thread_key") or delivery_public_id,
+                notification_id=str(uuid5(_APNS_ID_NAMESPACE, delivery_public_id)),
             )
         except Exception as exc:
             logger.warning(
@@ -717,8 +727,8 @@ class NotifySidecar(RegisterableProcess):
         instead, and it carries the attempt's own error, so moving the warning
         loses no information.
         """
-        attempt_number = row["attempt_count"] + 1
         delivery_public_id = row["public_id"]
+        attempt_number = await self._monotonic_attempt_number(row, delivery_public_id)
         try:
             await self._schedule_retry_or_fail(
                 delivery_public_id, attempt_number, f"raised: {exc}", now
@@ -733,6 +743,37 @@ class NotifySidecar(RegisterableProcess):
                 err=exc,
             )
             self._clear_uncharged_attempts(delivery_public_id)
+
+    async def _monotonic_attempt_number(
+        self, row: AlertDeliveryRow, delivery_public_id: str
+    ) -> int:
+        """Compute an attempt number that can never move backwards.
+
+        Args:
+            row: The delivery row as the eligibility query returned it.
+            delivery_public_id: That row's stable business key.
+
+        Returns:
+            The attempt number to record for this failure.
+
+        The snapshot alone is not safe. ``_attempt_once`` bumps the count before
+        it sends, and a concurrent worker may bump it too, so by the time an
+        exception reaches here the persisted count can already be higher than
+        ``row["attempt_count"] + 1``. Writing the snapshot's successor would then
+        DECREASE a count that the retry budget is spent against — the row would
+        get free attempts, which is the opposite of what charging is for.
+
+        Taking the max of the two is what makes it monotonic. The snapshot's
+        successor still wins when nothing was written (the raise happened before
+        the bump), which is the case the original code was built for and which a
+        plain re-read would get wrong by handing back the number the next tick
+        recomputes.
+        """
+        current = await self._load_delivery(delivery_public_id)
+        snapshot_next = row["attempt_count"] + 1
+        if current is None:
+            return snapshot_next
+        return max(snapshot_next, current["attempt_count"])
 
     def _report_uncharged_attempt(
         self, delivery_public_id: str, attempt_error: Exception, exc: Exception
