@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import gc
+import hashlib
 import json
 import unittest.mock as mock
 from collections.abc import Callable
@@ -48,6 +50,7 @@ from snapper.application.process_manager.executor_topology import MINT_WALLET_PI
 from snapper.application.process_manager.executor_topology import ExecutorTopology
 from snapper.application.services.settings import SettingsService
 from snapper.core.json_types import JsonValue
+from snapper.data.models import PnlScopeSeal
 from snapper.data.models import Setting
 from snapper.data.repository import PnlEvidenceInvalidation
 from snapper.data.repository import PnlScopePassLock
@@ -358,6 +361,21 @@ class _FakeRepo:
         self.seal_requests: list[PnlScopeSealRequest] = []
         self.seal_refusal: PnlScopeSealOutcome | None = None
         self.bound_settings: _FakeSettingsService | None = None
+        self._wire_pass_plane_logs()
+
+    def _wire_pass_plane_logs(self) -> None:
+        """Wire the fenced write plane's call logs and its durable anchor set.
+
+        Split out of ``__init__`` deliberately: the constructor sits on the
+        statement ceiling the repo's complexity ratchet enforces, and these
+        four logs form one cohesive group — every durable mutation's fence,
+        the atomic intent folds, the anchored-wallet enumeration reads, and
+        the extra anchors a multi-scope tick needs.
+        """
+        self.write_fences: list[PnlScopePassLock | None] = []
+        self.intent_folds: list[tuple[str, datetime, str]] = []
+        self.anchored_wallet_requests: list[datetime] = []
+        self.extra_anchors: dict[str, PortfolioPnlAnchorRow] = {}
 
     async def list_active_wallet_credentials(self, as_of: datetime) -> list[WalletCredentialRow]:
         """Return the canned active credentials, recording the read horizon."""
@@ -391,12 +409,15 @@ class _FakeRepo:
         self, wallet: str, mode: str, ccy: str, as_of: datetime | None
     ) -> PortfolioPnlAnchorRow | None:
         """Return the canned anchor when visible at the requested horizon."""
-        del wallet, mode, ccy
+        del mode, ccy
         self.anchor_requests.append(as_of)
         self.anchor_request_held.append(self.pass_lock_held)
-        if self._anchor is not None and as_of is not None and self._anchor["timestamp"] > as_of:
+        row = self.extra_anchors.get(wallet, self._anchor)
+        if row is not None and row["wallet_public_id"] != wallet:
             return None
-        return self._anchor
+        if row is not None and as_of is not None and row["timestamp"] > as_of:
+            return None
+        return row
 
     async def try_acquire_pnl_scope_pass_lock(
         self, wallet_public_id: str, mode: str, valuation_ccy: str
@@ -418,6 +439,62 @@ class _FakeRepo:
         """Return the canned transactional evidence epoch."""
         return self.evidence_epoch
 
+    async def list_portfolio_pnl_anchored_wallets(
+        self, mode: str, valuation_ccy: str, as_of: datetime
+    ) -> list[str]:
+        """Return every canned anchor's wallet as the durable anchored set."""
+        del mode, valuation_ccy
+        self.anchored_wallet_requests.append(as_of)
+        wallets = set(self.extra_anchors)
+        if self._anchor is not None:
+            wallets.add(self._anchor["wallet_public_id"])
+        return sorted(wallets)
+
+    async def fold_pnl_recompute_intent(
+        self,
+        intent_key: str,
+        start: datetime,
+        pass_generation: str,
+        *,
+        floor: datetime,
+        fence: PnlScopePassLock | None = None,
+        **provenance: object,
+    ) -> None:
+        """Min-fold the durable intent through the bound settings store.
+
+        Mirrors the real repository's atomic fold contract observably: the
+        stored start never RAISES, a malformed stored value folds to the
+        maximal ``floor``, and the write lands through the same fake
+        settings store the snapshotter reads back, so every existing
+        assertion on ``settings.updates`` keeps its meaning.
+
+        The bus envelope the real signature spells out — ``bus_time``,
+        ``session_id`` and ``sequence_id`` — arrives through ``provenance``
+        so the double stays inside the repo's argument-count ceiling, and
+        the exact key set is asserted here so a renamed or dropped
+        production keyword still fails loudly instead of vanishing into a
+        permissive catch-all.
+        """
+        assert set(provenance) == {"bus_time", "session_id", "sequence_id"}
+        self.intent_folds.append((intent_key, start, pass_generation))
+        self.write_fences.append(fence)
+        if self.bound_settings is None:
+            return
+        stored = self.bound_settings.values.get(intent_key)
+        earliest = start
+        if stored not in (None, ""):
+            try:
+                payload = json.loads(stored)
+                parsed = datetime.fromisoformat(str(payload.get("start")))
+            except (ValueError, AttributeError):
+                parsed = floor
+            if parsed.tzinfo is None or parsed < floor:
+                parsed = floor
+            earliest = min(parsed, start)
+        await self.bound_settings.update_setting(
+            intent_key, {"start": earliest.isoformat(), "pass": pass_generation}
+        )
+
     async def read_pnl_scope_seal(self, scope_key: str) -> PnlScopeSealState | None:
         """Return the canned persisted seal cursor for one scope."""
         return self.scope_seals.get(scope_key)
@@ -429,7 +506,9 @@ class _FakeRepo:
         self.rearm_requests.append((wallet_public_id, floor_epoch, through))
         return self.journal_invalidation
 
-    async def seal_pnl_scope_pass(self, request: PnlScopeSealRequest) -> PnlScopeSealOutcome:
+    async def seal_pnl_scope_pass(
+        self, request: PnlScopeSealRequest, *, fence: PnlScopePassLock | None = None
+    ) -> PnlScopeSealOutcome:
         """Record the seal request; refuse when canned, else clear and advance.
 
         Mirrors the real transaction's observable contract: on success the
@@ -438,6 +517,7 @@ class _FakeRepo:
         cursor advances to the request's epoch and horizon.
         """
         self.seal_requests.append(request)
+        self.write_fences.append(fence)
         if self.seal_refusal is not None:
             return self.seal_refusal
         if request.expected_pass is not None and self.bound_settings is not None:
@@ -609,10 +689,15 @@ class _FakeRepo:
         ]
 
     async def record_portfolio_pnl_samples(
-        self, rows: Sequence[PortfolioPnlSampleRow], scope: Any
+        self,
+        rows: Sequence[PortfolioPnlSampleRow],
+        scope: Any,
+        *,
+        fence: PnlScopePassLock | None = None,
     ) -> dict[str, tuple[datetime, ...]]:
         """Record inserted rows; report a conflict or raise when configured (B1)."""
         del scope
+        self.write_fences.append(fence)
         self.record_calls += 1
         if (
             self.insert_exception_after is not None
@@ -635,6 +720,7 @@ class _FakeRepo:
         *,
         derived_suffix_reconciliation: bool,
         expected_public_id: str,
+        fence: PnlScopePassLock | None = None,
     ) -> PortfolioPnlSampleRow:
         """Record a supersede; raise a CAS conflict or crash when configured (B3).
 
@@ -643,6 +729,7 @@ class _FakeRepo:
         durable state a real repository would serve after tick one.
         """
         del scope
+        self.write_fences.append(fence)
         if replacement["point_time"] in self.conflict_minutes:
             raise PortfolioPnlSampleConflictError("synthetic CAS conflict")
         if self.supersede_exception_at == replacement["point_time"]:
@@ -735,6 +822,8 @@ def _test_scope_ctx(last_minute: datetime | None = None) -> pnl_snapshotter._Sco
         durable_baseline={},
         stale_version=False,
         sealed_horizon=_minute(4),
+        journal_floor_pre=0,
+        pass_lock=PnlScopePassLock(None),
         pinned_replay_options=PnlSeriesReplayOptions(),
     )
 
@@ -1186,7 +1275,10 @@ class TestTickDiscoveryAndIsolation:
             await snap._tick_once()
             await snap._tick_once()
         assert repo.recorded == []
-        assert sum("futures-only" in r.message for r in caplog.records) == 1
+        assert (
+            sum("no spot venues under the current topology" in r.message for r in caplog.records)
+            == 1
+        )
 
     @pytest.mark.asyncio
     async def test_pinned_redundant_mint_wallet_persists_no_samples(self) -> None:
@@ -1239,6 +1331,10 @@ class TestTickDiscoveryAndIsolation:
                 _cred("kraken", wallet=_MINT_WALLET),
             ],
             anchor=_anchor(),
+        )
+        repo.extra_anchors[_MINT_WALLET] = cast(
+            PortfolioPnlAnchorRow,
+            dict(_anchor(), public_id="anchor-2", wallet_public_id=_MINT_WALLET),
         )
         repo.order_counts[_WALLET] = order_count
         if has_scope_grant:
@@ -1296,6 +1392,10 @@ class TestTickDiscoveryAndIsolation:
             ],
             anchor=_anchor(),
         )
+        repo.extra_anchors[_MINT_WALLET] = cast(
+            PortfolioPnlAnchorRow,
+            dict(_anchor(), public_id="anchor-2", wallet_public_id=_MINT_WALLET),
+        )
         snap = _snapshotter(repo, _minute(5), mint_pin=mint_pin)
         settings_service = cast(_FakeSettingsService, snap._settings_service)
         with _patched_series():
@@ -1310,13 +1410,27 @@ class TestTickDiscoveryAndIsolation:
 
     @pytest.mark.asyncio
     async def test_pin_change_is_honored_on_the_next_tick(self) -> None:
-        """A fresh setting read applies a newly declared mint identity immediately."""
+        """A fresh setting read applies a newly declared mint identity immediately.
+
+        Candidate-8 changes the second tick's shape: the newly pinned mint
+        wallet is NOT skipped — its durable anchored scope keeps passing
+        under the EMPTY venue set (the retirement path), which the
+        mint-identity notice records; the patched series double records
+        rows for both ticks, so the counts pin that the pass ran rather
+        than what a real planner would write (the real retirement
+        semantics — withheld supersedes — are pinned by the planner's
+        empty-basket test).
+        """
         repo = _FakeRepo(
             credentials=[
                 _cred("kraken"),
                 _cred("kraken", wallet=_MINT_WALLET),
             ],
             anchor=_anchor(),
+        )
+        repo.extra_anchors[_MINT_WALLET] = cast(
+            PortfolioPnlAnchorRow,
+            dict(_anchor(), public_id="anchor-2", wallet_public_id=_MINT_WALLET),
         )
         snap = _snapshotter(repo, _minute(5))
         settings_service = cast(_FakeSettingsService, snap._settings_service)
@@ -1325,8 +1439,8 @@ class TestTickDiscoveryAndIsolation:
             settings_service.pin = _MINT_WALLET
             await snap._tick_once()
         assert sum(row["wallet_public_id"] == _WALLET for row in repo.persisted) == 6
-        assert sum(row["wallet_public_id"] == _MINT_WALLET for row in repo.persisted) == 3
-        assert settings_service.requests.count(MINT_WALLET_PIN_SETTING_KEY) == 9
+        assert sum(row["wallet_public_id"] == _MINT_WALLET for row in repo.persisted) == 6
+        assert _MINT_WALLET in snap._mint_identity_logged
 
     @pytest.mark.asyncio
     async def test_mint_pin_and_futures_only_notices_are_distinct_and_once(
@@ -3177,7 +3291,9 @@ class TestDurableRecomputeIntent:
         assert repo.recorded == []
         assert any("recompute intent" in record.message for record in caplog.records)
         assert await snap._read_recompute_intent(_test_scope_ctx()) is None
-        assert not await snap._write_recompute_intent(_test_scope_ctx(), _minute(1))
+        assert not await snap._write_recompute_intent(
+            cast(Repository, repo), _test_scope_ctx(), _minute(1)
+        )
         refused = await snap._recompute_forward(
             cast(Repository, repo),
             _test_scope_ctx(last_minute=_minute(4)),
@@ -3393,15 +3509,15 @@ class TestDurableRecomputeIntent:
         settings = cast(_FakeSettingsService, snap._settings_service)
         ctx = _test_scope_ctx()
         intent_key = _test_intent_key(snap)
-        assert await snap._write_recompute_intent(ctx, _minute(2))
+        assert await snap._write_recompute_intent(cast(Repository, repo), ctx, _minute(2))
         assert _stored_intent_start(settings, intent_key) == _minute(2).isoformat()
-        assert await snap._write_recompute_intent(ctx, _minute(4))
+        assert await snap._write_recompute_intent(cast(Repository, repo), ctx, _minute(4))
         assert _stored_intent_start(settings, intent_key) == _minute(2).isoformat()
         foreign = json.dumps({"start": _minute(2).isoformat(), "pass": "foreign-writer"})
         settings.values[intent_key] = foreign
         assert await snap._seal_atomically(cast(Repository, repo), ctx, 0) is True
         assert settings.values[intent_key] == foreign
-        assert await snap._write_recompute_intent(ctx, _minute(3))
+        assert await snap._write_recompute_intent(cast(Repository, repo), ctx, _minute(3))
         assert await snap._seal_atomically(cast(Repository, repo), ctx, 0) is False
         assert settings.values[intent_key] == ""
         assert await snap._seal_atomically(cast(Repository, repo), ctx, 0) is False
@@ -3748,10 +3864,13 @@ class TestCatchupRawGridGuard:
         original_record = repo.record_portfolio_pnl_samples
 
         async def flipping_record(
-            rows: Sequence[PortfolioPnlSampleRow], scope: object
+            rows: Sequence[PortfolioPnlSampleRow],
+            scope: object,
+            *,
+            fence: PnlScopePassLock | None = None,
         ) -> dict[str, tuple[datetime, ...]]:
             repo.fill_gap = True
-            return await original_record(rows, scope)
+            return await original_record(rows, scope, fence=fence)
 
         monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", capture)
         monkeypatch.setattr(repo, "record_portfolio_pnl_samples", flipping_record)
@@ -3974,8 +4093,18 @@ class TestFencedInputMinting:
         assert series_horizons[-1] > pass_horizon
 
     @pytest.mark.asyncio
-    async def test_a_wallet_vanishing_before_the_fence_skips_cleanly(self) -> None:
-        """A wallet absent from the post-fence topology writes nothing at all."""
+    async def test_a_wallet_vanishing_before_the_fence_keeps_its_anchored_pass(self) -> None:
+        """A post-fence vanish no longer skips an ANCHORED scope (candidate-8).
+
+        Given: a wallet whose credentials drain away between the tick
+            enumeration and the fenced re-derivation, while its durable
+            USD anchor still stands,
+        When: the tick processes the wallet,
+        Then: the pass proceeds under the EMPTY venue set instead of
+            skipping — the anchor is read under the fence and the fence is
+            released — so the journal re-arm can retire sealed history
+            under the current topology rather than stranding it forever.
+        """
         repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
         snap = _snapshotter(repo, _minute(5))
         original = repo.list_active_wallet_credentials
@@ -3989,8 +4118,7 @@ class TestFencedInputMinting:
         repo.list_active_wallet_credentials = draining
         with _patched_series():
             await snap._tick_once()
-        assert repo.recorded == []
-        assert repo.anchor_requests == []
+        assert repo.anchor_requests != []
         assert repo.pass_lock_acquisitions == 1
         assert repo.pass_lock_releases == 1
 
@@ -4170,9 +4298,12 @@ class TestSealGenerationRevalidation:
         original_record = repo.record_portfolio_pnl_samples
 
         async def revoking(
-            rows: Sequence[PortfolioPnlSampleRow], scope: object
+            rows: Sequence[PortfolioPnlSampleRow],
+            scope: object,
+            *,
+            fence: PnlScopePassLock | None = None,
         ) -> dict[str, tuple[datetime, ...]]:
-            outcome = await original_record(rows, scope)
+            outcome = await original_record(rows, scope, fence=fence)
             repo._credentials = []
             return outcome
 
@@ -4268,7 +4399,7 @@ class TestTerminalFenceRelease:
         with pytest.raises(asyncio.CancelledError):
             await task
         gate.set()
-        for _ in range(3):
+        for _ in range(10):
             await asyncio.sleep(0)
         assert completed["count"] == 1
         assert snap._release_tasks == set()
@@ -4536,7 +4667,8 @@ class TestJournalRearmAndCursor:
         )
         repo.stateful_supersede = True
         scope_key = "0000face-0000-7000-8000-0000000000a1|live|USD|" + _EPOCH
-        repo.scope_seals[scope_key] = PnlScopeSealState(sealed_epoch=7, sealed_through=_minute(3))
+        durable_key = hashlib.sha256(scope_key.encode()).hexdigest()
+        repo.scope_seals[durable_key] = PnlScopeSealState(sealed_epoch=7, sealed_through=_minute(3))
         repo.journal_invalidation = PnlEvidenceInvalidation(
             entry_count=1, max_epoch=9, earliest_data_time=_minute(2)
         )
@@ -4644,7 +4776,9 @@ class TestJournalRearmAndCursor:
         foreign = json.dumps({"start": _minute(2).isoformat(), "pass": "foreign"})
         original_seal = repo.seal_pnl_scope_pass
 
-        async def racing_seal(request: PnlScopeSealRequest) -> PnlScopeSealOutcome:
+        async def racing_seal(
+            request: PnlScopeSealRequest, *, fence: PnlScopePassLock | None = None
+        ) -> PnlScopeSealOutcome:
             settings_service.values[_test_intent_key(snap)] = foreign
             return await original_seal(request)
 
@@ -4698,3 +4832,914 @@ class TestJournalRearmAndCursor:
         assert written == [_minute(1), _minute(2), _minute(3)]
         assert restarted is not None
         assert repo.seal_requests
+
+
+def _record_pass_call_order(repo: _FakeRepo, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Wrap the pass's ordered seams so ONE list captures their true sequence.
+
+    Every wrapper delegates to the fake's own implementation, so all canned
+    behaviour is preserved and only the observation is added. A shared list
+    is the only way to pin ORDER across otherwise independent call logs.
+
+    Args:
+        repo: The fake repository whose seams are wrapped in place.
+        monkeypatch: Patch handle for the module-level evidence capture.
+
+    Returns:
+        The list the wrappers append their labels to, in call order.
+    """
+    order: list[str] = []
+    acquire = repo.try_acquire_pnl_scope_pass_lock
+    read_epoch = repo.read_pnl_evidence_epoch
+    read_credentials = repo.list_active_wallet_credentials
+    read_anchor = repo.get_portfolio_pnl_anchor
+    write_rows = repo.record_portfolio_pnl_samples
+    seal_pass = repo.seal_pnl_scope_pass
+
+    async def acquiring(
+        wallet_public_id: str, mode: str, valuation_ccy: str
+    ) -> PnlScopePassLock | None:
+        """Record a successful fence acquisition."""
+        lock = await acquire(wallet_public_id, mode, valuation_ccy)
+        if lock is not None:
+            order.append("fence")
+        return lock
+
+    async def reading_epoch() -> int:
+        """Record the journal-floor read."""
+        order.append("epoch")
+        return await read_epoch()
+
+    async def reading_credentials(as_of: datetime) -> list[WalletCredentialRow]:
+        """Record every credential read, fenced or not."""
+        order.append("credentials")
+        return await read_credentials(as_of)
+
+    async def reading_anchor(
+        wallet: str, mode: str, ccy: str, as_of: datetime | None
+    ) -> PortfolioPnlAnchorRow | None:
+        """Record the anchor read."""
+        order.append("anchor")
+        return await read_anchor(wallet, mode, ccy, as_of)
+
+    async def capturing(
+        repository: Repository,
+        wallet_public_id: str,
+        mode: str,
+        anchor_row: PortfolioPnlAnchorRow,
+        valuation_ccy: str,
+    ) -> PnlSeriesReplayOptions:
+        """Record the pinned prefix-evidence capture."""
+        del repository, wallet_public_id, mode, anchor_row, valuation_ccy
+        order.append("capture")
+        return PnlSeriesReplayOptions()
+
+    async def recording(
+        rows: Sequence[PortfolioPnlSampleRow],
+        scope: Any,
+        *,
+        fence: PnlScopePassLock | None = None,
+    ) -> dict[str, tuple[datetime, ...]]:
+        """Record the first mutation of the pass."""
+        order.append("record")
+        return await write_rows(rows, scope, fence=fence)
+
+    async def sealing(
+        request: PnlScopeSealRequest, *, fence: PnlScopePassLock | None = None
+    ) -> PnlScopeSealOutcome:
+        """Record the linearizable seal."""
+        order.append("seal")
+        return await seal_pass(request, fence=fence)
+
+    repo.try_acquire_pnl_scope_pass_lock = acquiring
+    repo.read_pnl_evidence_epoch = reading_epoch
+    repo.list_active_wallet_credentials = reading_credentials
+    repo.get_portfolio_pnl_anchor = reading_anchor
+    repo.record_portfolio_pnl_samples = recording
+    repo.seal_pnl_scope_pass = sealing
+    monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", capturing)
+    return order
+
+
+def _install_journal_window_seal(repo: _FakeRepo, data_time: datetime | None) -> None:
+    """Give the fake seal the REAL transaction's journal-window refusal.
+
+    The repository's seal locks the epoch row every evidence trigger locks
+    first and refuses whenever the journal advanced past the pass's OWN
+    floor ``J_pre``. Modelling that comparison — rather than canning a
+    verdict — is what makes a mid-pass evidence mutation observable at the
+    seal, and therefore what makes the floor's read POSITION detectable:
+    a floor read after planning would carry the mutated epoch and seal.
+
+    Args:
+        repo: The fake repository whose seal is replaced in place.
+        data_time: Economic time the refusal's invalidation reports.
+    """
+    original = repo.seal_pnl_scope_pass
+
+    async def sealing(
+        request: PnlScopeSealRequest, *, fence: PnlScopePassLock | None = None
+    ) -> PnlScopeSealOutcome:
+        """Refuse when the journal moved above the request's floor."""
+        if repo.evidence_epoch > request.journal_floor_epoch:
+            repo.seal_requests.append(request)
+            repo.write_fences.append(fence)
+            return PnlScopeSealOutcome(
+                sealed=False,
+                reason="journal_hit",
+                journal_epoch=repo.evidence_epoch,
+                invalidation=PnlEvidenceInvalidation(
+                    entry_count=1,
+                    max_epoch=repo.evidence_epoch,
+                    earliest_data_time=data_time,
+                ),
+            )
+        return await original(request, fence=fence)
+
+    repo.seal_pnl_scope_pass = sealing
+
+
+def _capture_pass_fences(repo: _FakeRepo) -> list[PnlScopePassLock]:
+    """Keep every fence object the repository hands out this tick.
+
+    Args:
+        repo: The fake repository whose acquisition is wrapped in place.
+
+    Returns:
+        The list the wrapper appends each acquired fence to, in order.
+    """
+    acquired: list[PnlScopePassLock] = []
+    original = repo.try_acquire_pnl_scope_pass_lock
+
+    async def acquiring(
+        wallet_public_id: str, mode: str, valuation_ccy: str
+    ) -> PnlScopePassLock | None:
+        """Keep the fence object this pass was handed."""
+        lock = await original(wallet_public_id, mode, valuation_ccy)
+        if lock is not None:
+            acquired.append(lock)
+        return lock
+
+    repo.try_acquire_pnl_scope_pass_lock = acquiring
+    return acquired
+
+
+def _assert_refused_with_a_standing_intent(
+    repo: _FakeRepo, snap: PortfolioPnlSnapshotter, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Assert the seal refused on the journal window and the intent stands.
+
+    Args:
+        repo: The fake repository the tick ran through.
+        snap: The snapshotter instance that ran the tick.
+        caplog: The capture fixture holding the tick's warnings.
+    """
+    assert repo.seal_requests
+    assert repo.seal_requests[-1].journal_floor_epoch == 0
+    assert repo.evidence_epoch > 0
+    assert any("evidence journal recorded mutations" in record.message for record in caplog.records)
+    settings_service = cast(_FakeSettingsService, snap._settings_service)
+    stored = _stored_intent_start(settings_service, _test_intent_key(snap))
+    assert isinstance(stored, str)
+    assert stored != ""
+
+
+class TestDurableSealCursorKey:
+    """The seal cursor is addressed by a digest that FITS its column.
+
+    Candidate-8 CRITICAL: the readable scope tuple is 82 characters for
+    production UUID-shaped identifiers, so the very first production seal
+    would have overflowed ``pnl_scope_seals.scope_key`` on PostgreSQL —
+    SQLite's advisory typing and this suite's short keys hid it.
+    """
+
+    def test_the_readable_tuple_overflows_the_column_the_digest_does_not(self) -> None:
+        """The durable seal key is a digest, and only the digest fits.
+
+        Given: a scope whose identifiers are production-shaped UUIDs,
+        When: the durable seal key is derived,
+        Then: it is the full SHA-256 hex of the readable tuple, is exactly
+            64 characters, and fits the ``pnl_scope_seals`` key column that
+            the readable tuple itself overflows.
+        """
+        repo = _FakeRepo()
+        snap = _snapshotter(repo, _minute(5))
+        ctx = _test_scope_ctx()
+        readable = snap._scope_key(ctx)
+        durable = snap._seal_scope_key(ctx)
+        limit = cast(int, PnlScopeSeal.__table__.c.scope_key.type.length)
+        assert len(readable) > limit
+        assert durable == hashlib.sha256(readable.encode()).hexdigest()
+        assert len(durable) == 64
+        assert len(durable) <= limit
+
+    @pytest.mark.asyncio
+    async def test_the_cursor_reads_and_writes_address_the_digest(self) -> None:
+        """Both cursor reads and cursor writes address the digest.
+
+        Given: a clean tick that probes the journal and then seals,
+        When: the persisted cursor is read and advanced,
+        Then: both the re-arm probe's read key and the seal request's key
+            are the digest, never the readable tuple.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        seal_key_reads: list[str] = []
+        original = repo.read_pnl_scope_seal
+
+        async def recording(scope_key: str) -> PnlScopeSealState | None:
+            """Record the cursor key the pass addresses."""
+            seal_key_reads.append(scope_key)
+            return await original(scope_key)
+
+        repo.read_pnl_scope_seal = recording
+        with _patched_series():
+            await snap._tick_once()
+        readable = "|".join((_WALLET, "live", "USD", _EPOCH))
+        digest = hashlib.sha256(readable.encode()).hexdigest()
+        assert seal_key_reads == [digest]
+        assert [request.scope_key for request in repo.seal_requests] == [digest]
+        assert list(repo.scope_seals) == [digest]
+        assert readable not in seal_key_reads
+
+    def test_a_new_anchor_epoch_mints_a_new_cursor(self) -> None:
+        """A re-anchored scope gets a brand-new cursor, not an orphan.
+
+        Given: the same wallet re-anchored under a fresh epoch,
+        When: the durable seal key is derived for both epochs,
+        Then: the digests differ, so an orphaned cursor can never be
+            mistaken for the new epoch's — the first seal of a fresh epoch
+            starts from journal epoch zero and demands the maximal window.
+        """
+        repo = _FakeRepo()
+        snap = _snapshotter(repo, _minute(5))
+        first = _test_scope_ctx()
+        second = dataclass_replace(
+            first,
+            query=PortfolioPnlSampleQuery(
+                wallet_public_id=_WALLET,
+                mode="live",
+                valuation_ccy="USD",
+                epoch_public_id="00000000-0000-7000-8000-0000000009ff",
+                calc_version=PNL_SAMPLE_CALC_VERSION,
+            ),
+        )
+        assert snap._seal_scope_key(first) != snap._seal_scope_key(second)
+        assert len(snap._seal_scope_key(second)) == 64
+
+
+class TestJournalFloorIsReadOnTheFence:
+    """``J_pre`` is read IMMEDIATELY after the fence, before every input.
+
+    Candidate-8 CRITICAL: a floor read after planning left every mutation
+    of a planner input during derive/capture/plan BELOW the seal's window,
+    so an evidence change that invalidated the pass was verifiable only by
+    luck and was then permanently consumed by the advancing cursor.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_floor_read_precedes_every_pass_input(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The journal floor is the pass's FIRST read after the fence.
+
+        Given: a wallet whose pass acquires the fence and seals cleanly,
+        When: the ordered seams of the pass are recorded in one sequence,
+        Then: the evidence-epoch read is the VERY next call after the
+            fence acquisition, and every fenced input read, the prefix
+            capture, the first write and the seal all follow it.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        order = _record_pass_call_order(repo, monkeypatch)
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series():
+            await snap._tick_once()
+        assert repo.seal_requests
+        fence_at = order.index("fence")
+        assert order[fence_at + 1] == "epoch"
+        tail = order[fence_at:]
+        epoch_at = tail.index("epoch")
+        for label in ("credentials", "anchor", "capture", "record", "seal"):
+            assert label in tail
+            assert tail.index(label) > epoch_at
+
+    @pytest.mark.asyncio
+    async def test_the_floor_is_read_once_per_fenced_pass(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each fenced pass reads its own floor, not a shared tick value.
+
+        Given: a tick over two anchored scopes,
+        When: each scope acquires its own fence,
+        Then: every acquisition is followed immediately by its own floor
+            read — the floor is per-pass state, never a tick-level constant.
+        """
+        second_wallet = _MINT_WALLET
+        second_anchor = cast(PortfolioPnlAnchorRow, dict(_anchor()))
+        second_anchor["wallet_public_id"] = second_wallet
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        repo.extra_anchors = {second_wallet: second_anchor}
+        order = _record_pass_call_order(repo, monkeypatch)
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series():
+            await snap._tick_once()
+        fences = [index for index, label in enumerate(order) if label == "fence"]
+        assert len(fences) == 2
+        assert all(order[index + 1] == "epoch" for index in fences)
+
+
+class TestSealWindowRaces:
+    """An evidence mutation inside ``(J_pre, seal]`` refuses the pass.
+
+    Each pin drives a DIFFERENT class of planner input, because the floor
+    only protects what it precedes: the venue observation basket, the spot
+    position inventory, the pinned execution lineage/prefix, and — the
+    easiest one to lose — a pass that changed nothing at all.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_venue_observation_landing_mid_pass_refuses_the_seal(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A venue observation inside the window refuses the seal.
+
+        Given: a venue-observation mutation committing after ``J_pre``,
+        When: the pass reaches its seal,
+        Then: the seal refuses on the journal window and the durable
+            recompute intent is left standing for the next pass.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        _install_journal_window_seal(repo, _minute(2))
+        original = repo.get_venue_account_observation_attempts_at
+        fired = {"count": 0}
+
+        async def mutating(
+            wallet: str, exchanges: Sequence[str], mode: str, at: datetime
+        ) -> dict[str, VenueAccountObservationAttemptRow]:
+            """Commit a concurrent observation as the basket is loaded."""
+            attempts = await original(wallet, exchanges, mode, at)
+            fired["count"] += 1
+            repo.evidence_epoch = 9
+            return attempts
+
+        repo.get_venue_account_observation_attempts_at = mutating
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        assert fired["count"] > 0
+        _assert_refused_with_a_standing_intent(repo, snap, caplog)
+
+    @pytest.mark.asyncio
+    async def test_a_position_mutation_landing_mid_pass_refuses_the_seal(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A position mutation inside the window refuses the seal.
+
+        Given: a spot-inventory mutation committing after ``J_pre``,
+        When: the pass reaches its seal,
+        Then: the seal refuses on the journal window and the durable
+            recompute intent is left standing for the next pass.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        _install_journal_window_seal(repo, _minute(2))
+        original = repo.get_pnl_scope_position_inventory_window
+        fired = {"count": 0}
+
+        async def mutating(
+            wallet: str, mode: str, window_start: datetime, window_end: datetime
+        ) -> list[dict[str, Any]]:
+            """Commit a concurrent position version as the window is read."""
+            rows = await original(wallet, mode, window_start, window_end)
+            fired["count"] += 1
+            repo.evidence_epoch = 9
+            return rows
+
+        repo.get_pnl_scope_position_inventory_window = mutating
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        assert fired["count"] > 0
+        _assert_refused_with_a_standing_intent(repo, snap, caplog)
+
+    @pytest.mark.asyncio
+    async def test_an_execution_lineage_mutation_mid_pass_refuses_the_seal(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An execution-lineage mutation inside the window refuses the seal.
+
+        Given: an execution landing while the pass pins its prefix evidence,
+        When: the pass reaches its seal,
+        Then: the seal refuses on the journal window and the durable
+            recompute intent is left standing — the prefix capture is the
+            seam the 713-retraction incident ran through, and it sits
+            strictly INSIDE the floor's window.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        _install_journal_window_seal(repo, _minute(2))
+        fired = {"count": 0}
+
+        async def capturing(
+            repository: Repository,
+            wallet_public_id: str,
+            mode: str,
+            anchor_row: PortfolioPnlAnchorRow,
+            valuation_ccy: str,
+        ) -> PnlSeriesReplayOptions:
+            """Commit a concurrent execution as the prefix is materialized."""
+            del repository, wallet_public_id, mode, anchor_row, valuation_ccy
+            fired["count"] += 1
+            repo.evidence_epoch = 9
+            return PnlSeriesReplayOptions()
+
+        monkeypatch.setattr(pnl_snapshotter, "capture_wallet_pnl_series_read_evidence", capturing)
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        assert fired["count"] > 0
+        _assert_refused_with_a_standing_intent(repo, snap, caplog)
+
+    @pytest.mark.asyncio
+    async def test_a_no_op_pass_still_pays_the_seal_window(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A pass that mutated nothing still pays the seal window.
+
+        Given: a scope with nothing to catch up, recompute or heal,
+        When: an evidence mutation lands after that pass's ``J_pre``,
+        Then: the pass STILL reads a floor, still reaches the seal, is
+            refused, and raises the intent from the refusal alone — a
+            no-op path that skipped the window would consume the mutation
+            silently by advancing the cursor over it.
+        """
+        latest = _persisted_sample(_minute(3), status="complete")
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=[latest]
+        )
+        _install_journal_window_seal(repo, _minute(2))
+        original = repo.find_pnl_evidence_invalidation
+
+        async def mutating(
+            wallet_public_id: str, floor_epoch: int, through: datetime
+        ) -> PnlEvidenceInvalidation | None:
+            """Commit a concurrent restatement during the re-arm probe."""
+            result = await original(wallet_public_id, floor_epoch, through)
+            repo.evidence_epoch = 9
+            return result
+
+        repo.find_pnl_evidence_invalidation = mutating
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        assert repo.recorded == []
+        assert repo.superseded == []
+        assert snap._pass_staged == []
+        _assert_refused_with_a_standing_intent(repo, snap, caplog)
+        assert len(repo.intent_folds) == 1
+
+
+class TestReleaseLadderEscalation:
+    """A hung release is bounded, abandoned, and escalated — never awaited.
+
+    Candidate-8 blocker: ``wait_for`` alone must await the cancelled
+    attempt's completion, so a cleanup ``finally`` that keeps awaiting
+    through its own cancellation stalled the whole ladder at five times
+    the per-attempt timeout in the reviewer's repro.
+    """
+
+    @staticmethod
+    def _stubborn_release(calls: dict[str, int]) -> Callable[[], Coroutine[Any, Any, None]]:
+        """Return a release action that outlives its cancellation, then fails.
+
+        Args:
+            calls: Counter the action increments on every attempt.
+
+        Returns:
+            An awaitable factory whose coroutine swallows the ladder's
+            cancellation, keeps running past the grace window, and only
+            then fails from the background.
+        """
+
+        async def release() -> None:
+            """Ignore the cancellation, then fail late off the ladder."""
+            calls["count"] += 1
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                raise RuntimeError("driver call never returned") from None
+
+        return release
+
+    @pytest.mark.asyncio
+    async def test_an_uncancellable_attempt_is_abandoned_after_one_try(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A wedged release attempt is abandoned, not retried into a stall.
+
+        Given: a release attempt that ignores its cancellation,
+        When: the deadline and the cancel grace both expire,
+        Then: the attempt is abandoned after a SINGLE try, the ladder does
+            not spend the remaining attempts on a wedged driver, and the
+            abandonment is disclosed critically.
+        """
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_ATTEMPT_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_CANCEL_GRACE_S", 0.01)
+        calls = {"count": 0}
+        lock = PnlScopePassLock(self._stubborn_release(calls))
+        repo = _FakeRepo()
+        snap = _snapshotter(repo, _minute(5))
+        with caplog.at_level("CRITICAL", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._run_release_with_retry(lock)
+        assert calls["count"] == 1
+        assert any(
+            "ignored its cancellation past the grace window" in record.message
+            for record in caplog.records
+        )
+        assert not any("failed 3 bounded" in record.message for record in caplog.records)
+        await asyncio.sleep(0.1)
+
+    @pytest.mark.asyncio
+    async def test_a_proven_force_terminate_ends_the_ladder(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A proven driver-level terminate ends the ladder loudly.
+
+        Given: an abandoned attempt and a backend with a sync teardown,
+        When: the ladder escalates to ``force_terminate``,
+        Then: the terminate runs exactly once, reports the lock provably
+            dropped, and the ladder stops there.
+        """
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_ATTEMPT_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_CANCEL_GRACE_S", 0.01)
+        calls = {"count": 0}
+        forced = {"count": 0}
+
+        def terminate() -> bool:
+            """Report a provably dropped server-side lock."""
+            forced["count"] += 1
+            return True
+
+        lock = PnlScopePassLock(self._stubborn_release(calls), terminate)
+        repo = _FakeRepo()
+        snap = _snapshotter(repo, _minute(5))
+        with caplog.at_level("CRITICAL", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._run_release_with_retry(lock)
+        assert forced["count"] == 1
+        assert any(
+            "force-terminated at the driver level" in record.message for record in caplog.records
+        )
+        assert not any("no sync teardown exists" in record.message for record in caplog.records)
+        await asyncio.sleep(0.1)
+
+    @pytest.mark.asyncio
+    async def test_a_backend_without_a_sync_teardown_discloses_the_hold(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A backend with no sync teardown discloses its fail-closed hold.
+
+        Given: an abandoned attempt on a backend with NO sync teardown,
+        When: the ladder escalates and ``force_terminate`` returns ``False``,
+        Then: the fail-closed hold until session or process death is
+            disclosed critically instead of being silently assumed clean.
+        """
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_ATTEMPT_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_CANCEL_GRACE_S", 0.01)
+        calls = {"count": 0}
+        lock = PnlScopePassLock(self._stubborn_release(calls))
+        repo = _FakeRepo()
+        snap = _snapshotter(repo, _minute(5))
+        with caplog.at_level("CRITICAL", logger="snapper.application.portfolio.pnl_snapshotter"):
+            await snap._run_release_with_retry(lock)
+        assert lock.force_terminate() is False
+        assert any("no sync teardown exists" in record.message for record in caplog.records)
+        assert not any(
+            "force-terminated at the driver level" in record.message for record in caplog.records
+        )
+        await asyncio.sleep(0.1)
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_attempt_leaves_no_unretrieved_exception(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An abandoned attempt's late failure is retired, never leaked.
+
+        Given: an abandoned attempt that later fails in the background,
+        When: it completes and is garbage-collected,
+        Then: asyncio reports nothing — the ladder's done-callback already
+            retired the exception — while an UNCONSUMED control task
+            proves the loop handler would have reported one.
+        """
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_ATTEMPT_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(pnl_snapshotter, "_RELEASE_CANCEL_GRACE_S", 0.01)
+        loop = asyncio.get_running_loop()
+        reported: list[str] = []
+
+        def handler(running: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+            """Collect whatever asyncio reports as an unhandled condition."""
+            del running
+            reported.append(str(context.get("message", "")))
+
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(handler)
+        try:
+            calls = {"count": 0}
+            lock = PnlScopePassLock(self._stubborn_release(calls), lambda: True)
+            repo = _FakeRepo()
+            snap = _snapshotter(repo, _minute(5))
+            await snap._run_release_with_retry(lock)
+            await asyncio.sleep(0.1)
+            assert snap._release_tasks == set()
+            gc.collect()
+            await asyncio.sleep(0)
+            assert reported == []
+
+            async def unconsumed() -> None:
+                """Fail with nobody retrieving the exception."""
+                raise RuntimeError("nobody retrieves this")
+
+            control = asyncio.get_running_loop().create_task(unconsumed())
+            await asyncio.sleep(0.01)
+            del control
+            gc.collect()
+            await asyncio.sleep(0)
+            assert any("never retrieved" in message for message in reported)
+        finally:
+            loop.set_exception_handler(previous)
+
+
+class TestSealCursorRegression:
+    """A pass horizon BELOW the persisted cursor refuses without rewinding."""
+
+    @pytest.mark.asyncio
+    async def test_a_regressed_horizon_refuses_and_raises_no_intent(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A regressed horizon refuses the seal and raises no intent.
+
+        Given: a seal whose horizon sits below the persisted cursor,
+        When: the repository reports ``cursor_regression``,
+        Then: the pass is reported as a refusal with its own alarm class,
+            and NO recompute intent is raised — a host clock regression is
+            not evidence of a restatement, so marking history for rework
+            would manufacture a phantom trigger.
+        """
+        latest = _persisted_sample(_minute(3), status="complete")
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=[latest]
+        )
+        repo.seal_refusal = PnlScopeSealOutcome(
+            sealed=False, reason="cursor_regression", journal_epoch=4, invalidation=None
+        )
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        assert repo.seal_requests
+        assert any("sits BELOW the sealed" in record.message for record in caplog.records)
+        assert any("scope(s) failed this tick" in record.message for record in caplog.records)
+        assert repo.intent_folds == []
+        settings_service = cast(_FakeSettingsService, snap._settings_service)
+        assert _test_intent_key(snap) not in settings_service.values
+        assert repo.scope_seals == {}
+
+    @pytest.mark.asyncio
+    async def test_a_journal_hit_is_not_mistaken_for_a_regression(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A journal hit still raises the intent the regression must not.
+
+        Given: the same no-op scope refused for a JOURNAL hit instead,
+        When: the tick runs,
+        Then: the intent IS raised — the companion that keeps the
+            regression pin above from passing for a writer that simply
+            stopped folding intents on every refusal.
+        """
+        latest = _persisted_sample(_minute(3), status="complete")
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=[latest]
+        )
+        repo.seal_refusal = PnlScopeSealOutcome(
+            sealed=False,
+            reason="journal_hit",
+            journal_epoch=4,
+            invalidation=PnlEvidenceInvalidation(
+                entry_count=1, max_epoch=4, earliest_data_time=_minute(2)
+            ),
+        )
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("WARNING", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        assert len(repo.intent_folds) == 1
+        assert repo.intent_folds[0][1] == _minute(2)
+        assert not any("sits BELOW the sealed" in record.message for record in caplog.records)
+
+
+class TestAnchoredScopeEnumeration:
+    """Tick enumeration is the UNION of credentialed and anchored wallets.
+
+    A wallet that loses its last credential keeps a durable anchor, and its
+    sealed history must keep passing so the journal re-arm can retire it —
+    an enumeration keyed on credentials alone would strand that history
+    forever, invisible to every later pass.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_credential_less_anchored_wallet_is_still_sampled(self) -> None:
+        """The anchored half of the union keeps a credential-less scope alive.
+
+        Given: a wallet with NO active credentials but a durable anchor,
+        When: the tick enumerates its candidates,
+        Then: the anchored-wallet read supplies it, its scope is fenced,
+            passed and sealed, and the fence is released.
+        """
+        repo = _FakeRepo(credentials=[], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series():
+            await snap._tick_once()
+        assert repo.anchored_wallet_requests == [_minute(5)]
+        assert repo.pass_lock_acquisitions == 1
+        assert repo.pass_lock_releases == 1
+        assert repo.seal_requests
+        assert repo.seal_requests[0].wallet_public_id == _WALLET
+
+    @pytest.mark.asyncio
+    async def test_a_wallet_neither_credentialed_nor_anchored_is_never_fenced(self) -> None:
+        """Neither half of the union means no fence and no seal.
+
+        Given: the same credential-less wallet whose anchor read omits it,
+        When: the tick enumerates its candidates,
+        Then: nothing is fenced and nothing seals — the union's anchored
+            half is what carried the previous pin, not an unconditional
+            fallback that would fence every wallet ever seen.
+        """
+        repo = _FakeRepo(credentials=[], anchor=_anchor())
+
+        async def none_anchored(mode: str, valuation_ccy: str, as_of: datetime) -> list[str]:
+            """Report no durably anchored wallet at this horizon."""
+            del mode, valuation_ccy
+            repo.anchored_wallet_requests.append(as_of)
+            return []
+
+        repo.list_portfolio_pnl_anchored_wallets = none_anchored
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series():
+            await snap._tick_once()
+        assert repo.anchored_wallet_requests == [_minute(5)]
+        assert repo.pass_lock_acquisitions == 0
+        assert repo.seal_requests == []
+
+
+class TestEmptyBasketRetirement:
+    """An anchored scope with an EMPTY basket passes and retires honestly.
+
+    Candidate-8 blocker: skipping the scope on an empty venue set left its
+    sealed history frozen under a topology that no longer exists. The pass
+    now runs to the seal, and the planner's basket gate labels every
+    minute rather than declaring a zero basket vacuously authoritative.
+    """
+
+    @pytest.mark.asyncio
+    async def test_an_empty_basket_retires_the_scope_through_the_seal(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An empty basket retires the scope instead of skipping it.
+
+        Given: an anchored wallet whose topology resolves to no venues,
+        When: the tick samples it,
+        Then: the retirement notice is logged once with its skip reason,
+            every written minute is withheld as ``basket_missing_venue``
+            with the ``expected_basket_empty`` diagnostic, and the pass
+            reaches its seal instead of being skipped.
+        """
+        repo = _FakeRepo(credentials=[], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        with (
+            _patched_series(),
+            caplog.at_level("INFO", logger="snapper.application.portfolio.pnl_snapshotter"),
+        ):
+            await snap._tick_once()
+        notices = [
+            record
+            for record in caplog.records
+            if getattr(record, "scope_skip_reason", None)
+            == pnl_snapshotter._SCOPE_SKIP_NO_SPOT_VENUES
+        ]
+        assert len(notices) == 1
+        assert "keeps passing so history retires" in notices[0].message
+        assert repo.seal_requests
+        written = [row for rows in repo.recorded for row in rows]
+        assert written
+        assert all(row["valuation_status"] == "incomplete" for row in written)
+        audits = [json.loads(row["audit_json"]) for row in written]
+        assert all("basket_missing_venue" in audit["reason_codes"] for audit in audits)
+        assert all(
+            {
+                "stage": "basket_gate",
+                "reason_code": "basket_missing_venue",
+                "cause": "expected_basket_empty",
+            }
+            in audit["diagnostics"]
+            for audit in audits
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_populated_basket_never_reports_the_empty_gate(self) -> None:
+        """A populated basket never reports the empty-basket gate.
+
+        Given: the same scope with one live spot credential,
+        When: the tick samples it,
+        Then: no minute carries the empty-basket gate — the companion that
+            keeps the retirement pin from passing for a planner that
+            labelled every basket empty.
+        """
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series():
+            await snap._tick_once()
+        written = [row for rows in repo.recorded for row in rows]
+        assert written
+        assert all(row["valuation_status"] == "complete" for row in written)
+        audits = [json.loads(row["audit_json"]) for row in written]
+        assert all("basket_missing_venue" not in audit.get("reason_codes", []) for audit in audits)
+        assert all(audit.get("diagnostics", []) == [] for audit in audits)
+
+
+class TestWritePlaneRidesTheFence:
+    """EVERY durable mutation of a pass goes through the fence handle.
+
+    The fence is a non-reconnecting LIVE/LOST handle: a stale holder whose
+    session died must fail its writes rather than land them beside a
+    successor's. That guarantee only holds if no write plane bypasses it,
+    so the contract is pinned at every call site at once.
+    """
+
+    @pytest.mark.asyncio
+    async def test_every_pass_write_carries_the_pass_fence(self) -> None:
+        """Every durable mutation of one pass rides the same fence object.
+
+        Given: one tick that folds an intent, supersedes, records and seals,
+        When: the four write planes are exercised in a single pass,
+        Then: every write carried a fence, and each is the SAME object the
+            fence acquisition handed this pass.
+        """
+        latest = _persisted_sample(_minute(2))
+        persisted = [_persisted_sample(_minute(1)), latest]
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")], anchor=_anchor(), latest=latest, persisted=persisted
+        )
+        acquired = _capture_pass_fences(repo)
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series():
+            await snap._tick_once()
+        assert len(acquired) == 1
+        assert repo.intent_folds
+        assert repo.superseded
+        assert repo.recorded
+        assert repo.seal_requests
+        assert len(repo.write_fences) >= 4
+        assert all(fence is acquired[0] for fence in repo.write_fences)
+
+    @pytest.mark.asyncio
+    async def test_a_restored_recompute_insert_carries_the_pass_fence(self) -> None:
+        """The recompute's restored-minute insert rides the pass fence too.
+
+        Given: a stale-version epoch whose interior minute has NO persisted row,
+        When: the recompute restores that minute through the batch inserter,
+        Then: the fifth write plane — the one no catch-up exercises — also
+            rides the pass fence.
+        """
+        stale_rows = [_persisted_sample(_minute(offset), status="complete") for offset in (1, 3)]
+        for row in stale_rows:
+            row["calc_version"] = "5B.1"
+        repo = _FakeRepo(
+            credentials=[_cred("kraken")],
+            anchor=_anchor(),
+            latest=stale_rows[-1],
+            persisted=stale_rows,
+        )
+        acquired = _capture_pass_fences(repo)
+        snap = _snapshotter(repo, _minute(5))
+        with _patched_series(seq=7):
+            await snap._tick_once()
+        inserted = {row["point_time"] for chunk in repo.recorded for row in chunk}
+        assert _minute(2) in inserted
+        assert len(acquired) == 1
+        assert repo.write_fences
+        assert all(fence is acquired[0] for fence in repo.write_fences)

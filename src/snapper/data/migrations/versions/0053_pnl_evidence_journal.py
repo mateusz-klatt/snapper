@@ -13,12 +13,24 @@ The journal triggers are installed from
 :mod:`snapper.data.pnl_evidence_journal_triggers`, the SAME module the
 ``create_all`` metadata hook in :mod:`snapper.data.models` calls, so the
 emitted DDL is byte-identical between migration-built production
-databases and ``create_all``-built test fixtures. On the PostgreSQL
-daily-partitioned ``candles`` parent the row trigger is created on the
-PARENT and cloned by PostgreSQL onto every existing and future partition.
+databases and ``create_all``-built test fixtures. That module also
+installs the append-only reject walls: the journal refuses ``UPDATE`` and
+``DELETE``, and the epoch singleton can be neither deleted nor rewound,
+so sealed evidence history cannot be silently rewritten by any code path
+or ad-hoc statement. On the PostgreSQL daily-partitioned ``candles``
+parent the row trigger is created on the PARENT and cloned by PostgreSQL
+onto every existing and future partition.
 ``portfolio_pnl_points`` is deliberately NOT journaled (the snapshotter's
 own output; journaling it would flip every scope's own seal on its own
 writes — see the trigger module docstring).
+
+The registry covers eighteen source tables: the fourteen valuation
+inputs plus the four TOPOLOGY sources whose mutations change which
+venues a scope expects (``wallet_credentials``, ``wallets``,
+``wallet_operator_scope_grants``, and ``settings`` filtered at the
+trigger to the single mint-pin key). ``pnl_scope_seals.scope_key`` holds
+the 64-character SHA-256 digest of the scope tuple, which is why
+``String(64)`` is exact rather than merely generous.
 
 Offline ``--sql`` rendering is refused: the install helper branches on
 the live bind's dialect. Revises 0052.
@@ -72,7 +84,7 @@ def upgrade() -> None:
         sa.Column("epoch", sa.BigInteger(), nullable=False),
         sa.Column("source", sa.String(64), nullable=False),
         sa.Column("wallet_scope", sa.String(36), nullable=True),
-        sa.Column("dependency_key", sa.String(128), nullable=True),
+        sa.Column("dependency_key", sa.String(256), nullable=True),
         sa.Column("data_time", TZDateTime(), nullable=True),
     )
     op.create_index("ix_pnl_evidence_journal_epoch", "pnl_evidence_journal", ["epoch"])

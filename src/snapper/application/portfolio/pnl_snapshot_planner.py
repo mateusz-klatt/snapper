@@ -556,7 +556,12 @@ def evaluate_basket(
 
     Every expected venue must contribute an authoritative ``observed`` attempt;
     otherwise the minute fails closed with the union of each venue's transient or
-    terminal reason. A missing venue is ``basket_missing_venue``.
+    terminal reason. A missing venue is ``basket_missing_venue`` — and so is an
+    EMPTY expected basket (candidate-8): iterating zero venues would otherwise
+    return a vacuously authoritative zero-balance basket, fabricating a
+    complete zero valuation for a scope whose venues are simply gone; an
+    anchored scope whose topology emptied retires its minutes as withheld
+    instead.
 
     Args:
         minute: The grid instant being valued.
@@ -572,6 +577,16 @@ def evaluate_basket(
     resolved: dict[tuple[str, str], float] = {}
     margin_unrealized: list[tuple[str, str, float]] = []
     margin_unrealized_included = False
+    if not expected_venues:
+        reasons.add("basket_missing_venue")
+        diagnostics.append(
+            _diagnostic_record(
+                "basket_gate",
+                "expected_basket_empty",
+                "basket_missing_venue",
+                {},
+            )
+        )
     for exchange in sorted(expected_venues):
         attempt = attempts.get(exchange)
         if attempt is None:

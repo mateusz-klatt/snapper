@@ -85,16 +85,27 @@ async def resolve_executor_topology(
     credentials: Sequence[WalletCredentialRow],
     raw_pin: JsonValue,
     clock: Callable[[], datetime],
+    *,
+    strict: bool = False,
 ) -> ExecutorTopology:
     """Resolve the executor topology for one active credential catalogue.
 
-    Pin resolution fails open. Empty or non-string pins, invalid label pins,
-    repository errors, order history, or active scope grants all resolve to an
-    unrestricted topology. That direction is intentional: losing a trading
-    executor is more dangerous than temporarily running an executor for a mint
-    identity. The coverage belt is derived from the already-loaded complete
-    credential catalogue and is deliberately exchange-class agnostic so it
-    exactly matches process-launch behavior.
+    For the SPAWNER, pin resolution fails open. Empty or non-string pins,
+    invalid label pins, repository errors, order history, or active scope
+    grants all resolve to an unrestricted topology. That direction is
+    intentional: losing a trading executor is more dangerous than
+    temporarily running an executor for a mint identity. The coverage belt
+    is derived from the already-loaded complete credential catalogue and is
+    deliberately exchange-class agnostic so it exactly matches
+    process-launch behavior.
+
+    ``strict=True`` is the SNAPSHOTTER's variant (candidate-8 blocker): a
+    repository or settings failure during resolution RAISES instead of
+    resolving unrestricted, because a fail-open read on the valuation path
+    could write and permanently SEAL output computed under a topology that
+    was never decided — the deliberate POLICY outcomes (empty pin, invalid
+    label, trading evidence) still resolve unrestricted in both modes; only
+    genuine failures split the two callers.
 
     Args:
         repository: Repository exposing wallets, orders, and scope grants.
@@ -102,11 +113,14 @@ async def resolve_executor_topology(
         raw_pin: Parsed mint-wallet setting payload.
         clock: Current-time source sampled separately for catalogue and
             trading-evidence reads.
+        strict: Raise on resolution failures instead of failing open.
 
     Returns:
         Resolved topology used to classify every credential.
     """
-    mint_wallet_public_id = await _resolve_mint_wallet_public_id(repository, raw_pin, clock)
+    mint_wallet_public_id = await _resolve_mint_wallet_public_id(
+        repository, raw_pin, clock, strict=strict
+    )
     exchanges_with_other_wallets = frozenset(
         credential["exchange"]
         for credential in credentials
@@ -119,14 +133,19 @@ async def resolve_executor_topology(
 
 
 async def _resolve_mint_wallet_public_id(
-    repository: Repository, raw_pin: JsonValue, clock: Callable[[], datetime]
+    repository: Repository,
+    raw_pin: JsonValue,
+    clock: Callable[[], datetime],
+    *,
+    strict: bool = False,
 ) -> str:
-    """Resolve and vet the declared token-mint wallet, failing open.
+    """Resolve and vet the declared token-mint wallet.
 
     Args:
         repository: Repository exposing wallet and trading evidence reads.
         raw_pin: Parsed mint-wallet setting payload.
         clock: Current-time source for active-row reads.
+        strict: Raise on lookup failures instead of failing open.
 
     Returns:
         Vetted mint wallet public id, or an empty string for no exclusion.
@@ -135,13 +154,17 @@ async def _resolve_mint_wallet_public_id(
     if not pin:
         return ""
     if not pin.startswith(_WALLET_LABEL_PIN_PREFIX):
-        return await _reject_mint_wallet_with_trading_evidence(repository, pin, clock())
+        return await _reject_mint_wallet_with_trading_evidence(
+            repository, pin, clock(), strict=strict
+        )
     label = pin.removeprefix(_WALLET_LABEL_PIN_PREFIX)
     if not label.strip():
         return ""
     try:
         wallets = await repository.list_active_wallets(clock())
     except Exception as exc:
+        if strict:
+            raise
         logger.warning(
             f"Per-wallet spawner: wallet catalogue lookup for mint-pin label failed "
             f"({exc}); spawning executors for every wallet"
@@ -153,7 +176,9 @@ async def _resolve_mint_wallet_public_id(
         if wallet["label"] == label and not wallet["is_paper"]
     ]
     if len(matches) == 1:
-        return await _reject_mint_wallet_with_trading_evidence(repository, matches[0], clock())
+        return await _reject_mint_wallet_with_trading_evidence(
+            repository, matches[0], clock(), strict=strict
+        )
     logger.warning(
         f"Per-wallet spawner: mint-pin label {label!r} matched {len(matches)} live "
         "wallets; spawning executors for every wallet"
@@ -162,7 +187,11 @@ async def _resolve_mint_wallet_public_id(
 
 
 async def _reject_mint_wallet_with_trading_evidence(
-    repository: Repository, wallet_public_id: str, as_of: datetime
+    repository: Repository,
+    wallet_public_id: str,
+    as_of: datetime,
+    *,
+    strict: bool = False,
 ) -> str:
     """Refuse exclusion when the declared wallet has trading evidence.
 
@@ -178,6 +207,11 @@ async def _reject_mint_wallet_with_trading_evidence(
         repository: Repository exposing order and scope-grant evidence.
         wallet_public_id: Candidate mint wallet to vet.
         as_of: Temporal horizon for evidence reads.
+        strict: Raise on evidence-read failures instead of failing open.
+            The snapshotter passes ``True`` so a failed read can never be
+            mistaken for "no trading evidence", which would resolve to an
+            unrestricted topology and let a pass seal minutes computed under
+            a topology nobody decided.
 
     Returns:
         Candidate id only when both evidence sets are empty, else an empty
@@ -189,6 +223,8 @@ async def _reject_mint_wallet_with_trading_evidence(
         )
         grants = await repository.list_active_scope_grants_for_wallet(wallet_public_id, as_of)
     except Exception as exc:
+        if strict:
+            raise
         logger.warning(
             f"Per-wallet spawner: trading-evidence probe for mint-pin wallet failed "
             f"({exc}); spawning executors for every wallet"

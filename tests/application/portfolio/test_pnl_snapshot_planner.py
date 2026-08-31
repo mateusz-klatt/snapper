@@ -484,6 +484,57 @@ class TestEvaluateBasket:
         outcome = evaluate_basket(_M1, frozenset({"kraken"}), {})
         assert outcome.reason_codes == frozenset({"basket_missing_venue"})
 
+    def test_empty_expected_basket_is_missing_venue(self) -> None:
+        """An EMPTY expected venue set fails closed instead of pricing a zero basket.
+
+        The counterexample this pins (candidate-8): the gate iterates
+        ``expected_venues``, so with nothing to iterate it fell straight through
+        to the success return and reported a VACUOUSLY authoritative
+        zero-balance basket with an empty reason set. A scope whose venues had
+        simply disappeared — a wallet that lost its last credential — was then
+        priced as a genuine, complete, zero-equity portfolio and sealed as such.
+        The empty set is not a basket that happens to be empty; it is a basket
+        nobody could describe.
+        """
+        outcome = evaluate_basket(_M1, frozenset(), {})
+        assert outcome.reason_codes == frozenset({"basket_missing_venue"})
+        assert outcome.observed_balances == {}
+        assert outcome.observations == ()
+        assert outcome.margin_unrealized == ()
+        assert outcome.margin_unrealized_included is False
+        assert outcome.diagnostics == (
+            {
+                "stage": "basket_gate",
+                "cause": "expected_basket_empty",
+                "reason_code": "basket_missing_venue",
+            },
+        )
+
+    def test_empty_expected_basket_ignores_available_attempts(self) -> None:
+        """A vanished topology withholds even while venue evidence is on hand.
+
+        The expected set is the denominator of the authority gate: an
+        observation nobody expects cannot make an unknown basket authoritative,
+        so the reason survives the presence of a perfectly fresh attempt.
+        """
+        outcome = evaluate_basket(_M1, frozenset(), _attempts(_M1))
+        assert outcome.reason_codes == frozenset({"basket_missing_venue"})
+        assert outcome.observed_balances == {}
+        assert outcome.observations == ()
+
+    def test_one_expected_venue_fully_observed_stays_authoritative(self) -> None:
+        """The empty-basket guard fires ONLY on an empty expected set.
+
+        Positive control for the candidate-8 branch: widening its condition, or
+        inverting it, would withhold this fully observed single-venue basket.
+        Without this the guard could degrade into a blanket refusal and every
+        withholding test above would still pass.
+        """
+        outcome = evaluate_basket(_M1, frozenset({"kraken"}), _attempts(_M1))
+        assert outcome.reason_codes == frozenset()
+        assert outcome.diagnostics == ()
+        assert outcome.observed_balances == {("kraken", "USD"): 1000.0}
+
     def test_unobserved_attempt_is_stale(self) -> None:
         """A latest attempt that failed to observe is a stale basket."""
         attempts = {"kraken": _attempt(minute=_M1, balance_status="error")}
@@ -1040,6 +1091,55 @@ class TestAssembleMinuteSample:
         assert plan.sample is not None
         assert plan.sample.valuation_status == "incomplete"
         assert json.loads(plan.sample.audit_json)["reason_codes"] == ["valuation_overflow"]
+
+    def test_complete_point_with_empty_expected_basket_is_incomplete(self) -> None:
+        """A mark-complete minute over a VANISHED venue set never seals complete.
+
+        End-to-end counterexample for candidate-8: with zero expected venues the
+        basket gate returned authoritative, ``value_basket`` summed zero legs to
+        a finite ``0.0``, the partition summed zero legs to ``0.0``, and
+        ``resolve_drawdown`` priced the zero-equity-at-zero-peak case as a real
+        ``0.0``. The minute therefore persisted as ``complete`` — a fabricated
+        assertion that the portfolio was genuinely worth nothing, indistinguishable
+        on read from a real empty portfolio at rest, and permanently sealed. The
+        trusted cumulatives still persist; only the equity plane is withheld.
+        """
+        inputs = MinuteInputs(_complete_point(_M1), _attempts(_M1), _crypto_evidence())
+        plan = assemble_minute_sample(inputs, frozenset(), (), None)
+        assert plan.sample is not None
+        assert plan.sample.valuation_status == "incomplete"
+        assert plan.sample.realized_pnl == 1.0
+        assert plan.sample.cash_usd is None
+        assert plan.sample.position_value_usd is None
+        assert plan.sample.unrealized_pnl is None
+        assert plan.sample.drawdown is None
+        assert plan.sample.mark_source is None
+        assert plan.peak is None
+        audit = json.loads(plan.sample.audit_json)
+        assert audit["reason_codes"] == ["basket_missing_venue"]
+        assert audit["observations"] == []
+        assert audit["diagnostics"] == [
+            {
+                "stage": "basket_gate",
+                "cause": "expected_basket_empty",
+                "reason_code": "basket_missing_venue",
+            }
+        ]
+
+    def test_complete_point_with_one_expected_venue_still_completes(self) -> None:
+        """The same minute with ONE expected venue is still a complete sample.
+
+        The paired positive control for the empty-basket demotion above: it is
+        the identical point, attempts and evidence, so the only thing deciding
+        ``complete`` versus ``incomplete`` is the expected venue set itself.
+        """
+        inputs = MinuteInputs(_complete_point(_M1), _attempts(_M1), _crypto_evidence())
+        plan = assemble_minute_sample(inputs, frozenset({"kraken"}), (), None)
+        assert plan.sample is not None
+        assert plan.sample.valuation_status == "complete"
+        assert plan.sample.cash_usd == 1000.0
+        assert plan.sample.drawdown == 0.0
+        assert plan.peak == 1000.0
 
     def test_complete_point_with_stale_basket_is_incomplete(self) -> None:
         """A complete point over a stale basket demotes to a basket reason."""

@@ -3380,7 +3380,12 @@ class Repository(ABC):
         ...
 
     @abstractmethod
-    async def seal_pnl_scope_pass(self, request: PnlScopeSealRequest) -> PnlScopeSealOutcome:
+    async def seal_pnl_scope_pass(
+        self,
+        request: PnlScopeSealRequest,
+        *,
+        fence: PnlScopePassLock | None = None,
+    ) -> PnlScopeSealOutcome:
         """Atomically verify the journal window, clear the intent, advance the seal.
 
         ONE transaction (reviewer-required linearizable seal): lock the
@@ -3395,9 +3400,71 @@ class Repository(ABC):
 
         Args:
             request: The scope, window, generation, and clock binding.
+            fence: The held pass fence whose connection carries the whole
+                transaction, so a holder that lost its advisory-lock session
+                cannot seal at all.
 
         Returns:
             The outcome: sealed, or refused with the intersecting evidence.
+        """
+        ...
+
+    @abstractmethod
+    async def fold_pnl_recompute_intent(
+        self,
+        intent_key: str,
+        start: datetime,
+        pass_generation: str,
+        *,
+        floor: datetime,
+        bus_time: datetime,
+        session_id: str,
+        sequence_id: int,
+        fence: PnlScopePassLock | None = None,
+    ) -> None:
+        """Atomically min-fold the durable recompute intent (candidate-8).
+
+        ONE transaction on the pass write plane: the active intent row is
+        row-locked, the stored start is parsed with the reader's own
+        fail-closed rules (an unparseable, naive, non-UTC or sub-``floor``
+        value folds to ``floor`` — the maximal window — never trusted), the
+        new start becomes ``min(stored, start)``, and the SCD2 supersede
+        stamps ``pass_generation`` in the same transaction. This replaces
+        the raced read-then-write settings update (reviewer counterexample:
+        a stale holder's late write raised the folded minimum and silently
+        unprotected the successor's earlier minutes; on the fence handle
+        the stale fold now fails outright).
+
+        Args:
+            intent_key: The scope's durable intent setting key.
+            start: This pass's earliest affected minute.
+            pass_generation: The writing pass's clear-CAS generation.
+            floor: The scope's maximal-window start (``t0`` plus one minute).
+            bus_time: SCD2 close instant for the superseded version.
+            session_id: Writing session identity for the SCD2 row.
+            sequence_id: Writing sequence for the SCD2 row.
+            fence: The held pass fence carrying the write plane.
+        """
+        ...
+
+    @abstractmethod
+    async def list_portfolio_pnl_anchored_wallets(
+        self,
+        mode: str,
+        valuation_ccy: str,
+        as_of: datetime,
+    ) -> list[str]:
+        """List wallets holding an ACTIVE P&L anchor for one mode/currency.
+
+        The tick enumeration unions this set with the credential-derived
+        topology (candidate-8 blocker): a wallet whose last credential was
+        deleted vanishes from the venue map, yet its durable anchored scope
+        still owns sealed history — it must keep passing so the journal
+        re-arm can retire that history under the CURRENT (possibly empty)
+        basket instead of leaving stale sealed samples behind forever.
+
+        Returns:
+            Distinct wallet public ids, sorted, active at ``as_of``.
         """
         ...
 
@@ -4969,6 +5036,8 @@ class Repository(ABC):
         self,
         rows: Sequence[PortfolioPnlSampleRow],
         scope: PortfolioPnlSampleScope,
+        *,
+        fence: PnlScopePassLock | None = None,
     ) -> PortfolioPnlSampleBatchResult:
         """Persist one validated Phase-5B sample catch-up chunk atomically.
 
@@ -4990,6 +5059,7 @@ class Repository(ABC):
         *,
         derived_suffix_reconciliation: bool,
         expected_public_id: str,
+        fence: PnlScopePassLock | None = None,
     ) -> PortfolioPnlSampleRow:
         """Close the active sample for one minute and insert its replacement.
 
@@ -9361,6 +9431,17 @@ class PnlScopeSealOutcome:
     invalidation: PnlEvidenceInvalidation | None
 
 
+class PnlScopeFenceLostError(RuntimeError):
+    """A pass-plane write was refused because the whole-pass fence is LOST.
+
+    The candidate-8 write-plane contract: every output write, the durable
+    intent fold, and the seal ride ONE non-reconnecting handle — the
+    PostgreSQL fence connection. Once that session is closed, invalidated,
+    or force-terminated, every further mutation of the pass must FAIL on
+    the same handle rather than reconnect and publish as a stale holder.
+    """
+
+
 def _terminate_pass_lock_connection(connection: AsyncConnection) -> bool:
     """Terminate the fence connection at the DRIVER level, synchronously.
 
@@ -9426,9 +9507,59 @@ class PnlScopePassLock:
     transaction with the sole cleanup capability already spent.
     """
 
-    def __init__(self, release_action: Callable[[], Awaitable[None]] | None) -> None:
-        """Store the release action; ``None`` marks the trivial in-memory fence."""
+    def __init__(
+        self,
+        release_action: Callable[[], Awaitable[None]] | None,
+        force_terminate: Callable[[], bool] | None = None,
+        connection: AsyncConnection | None = None,
+    ) -> None:
+        """Store the release action; ``None`` marks the trivial in-memory fence.
+
+        Args:
+            release_action: Awaitable cleanup driving the backend release.
+            force_terminate: SYNCHRONOUS last resort for a hung or exhausted
+                release ladder (candidate-8 blocker): on PostgreSQL a
+                driver-level socket terminate that provably drops the
+                session's advisory locks server-side. ``None`` where no
+                sync teardown exists (SQLite sidecar, in-memory): an
+                abandoned sidecar keeps its ``EXCLUSIVE`` file lock until
+                process exit, which is fail-closed busy, never
+                double-written.
+            connection: The PostgreSQL connection actually holding the
+                advisory lock, carried so every pass mutation can ride the
+                same non-reconnecting handle. ``None`` for backends whose
+                fence is not a database session (the SQLite sidecar file
+                lock, the trivially exclusive in-memory fence).
+        """
         self._release_action = release_action
+        self._force_terminate = force_terminate
+        self._connection = connection
+        self._forced = False
+
+    @property
+    def connection(self) -> AsyncConnection | None:
+        """The fence-owning connection carrying the pass write plane (PG)."""
+        return self._connection
+
+    @property
+    def lost(self) -> bool:
+        """Whether the fence handle is LOST and every mutation must refuse.
+
+        A force-terminated, closed, or invalidated fence connection can no
+        longer prove exclusivity: a successor may already hold the fence.
+        The SQLite sidecar and the in-memory fence carry no connection here
+        — their liveness equals the process's own, so they are never LOST.
+        """
+        if self._forced:
+            return True
+        connection = self._connection
+        if connection is None:
+            return False
+        return bool(connection.closed or connection.invalidated)
+
+    def mark_lost(self) -> None:
+        """Latch the LOST state after an uncertain write-plane failure."""
+        self._forced = True
 
     async def release(self) -> None:
         """Run the release action to completion once; retries survive failure."""
@@ -9437,6 +9568,24 @@ class PnlScopePassLock:
             return
         await release_action()
         self._release_action = None
+
+    def force_terminate(self) -> bool:
+        """Synchronously tear the fence down as the ladder's last resort.
+
+        Returns:
+            Whether the backend lock is now PROVABLY gone server-side. A
+            ``True`` also discards the release action: any in-flight or
+            later release attempt against the terminated session becomes a
+            clean no-op through the closure's terminal state.
+        """
+        force = self._force_terminate
+        if force is None:
+            return False
+        if force():
+            self._release_action = None
+            self._forced = True
+            return True
+        return False
 
 
 class SQLAlchemyRepository(Repository):
@@ -10159,6 +10308,19 @@ class SQLAlchemyRepository(Repository):
         ``idle_in_transaction_session_timeout`` would then kill the session and
         silently drop the advisory lock while the holder keeps writing
         (reviewer-caught).
+
+        The ``commit()`` right after a confirmed acquisition is load-bearing
+        and was measured on PostgreSQL 18.6 (candidate-8 CRITICAL). Executing
+        the lock statement AUTOBEGINS a SQLAlchemy transaction even under
+        AUTOCOMMIT, and that outer transaction poisons everything after it in
+        two ways: the first attempt to switch isolation level raises
+        ``InvalidRequestError`` client-side, and — if only that symptom is
+        fixed — a session bound to this connection degrades to
+        ``rollback_only`` and NEVER commits the outer transaction, so every
+        write of the pass is discarded on close with no error and no warning.
+        Committing here severs the autobegin at its source, once, rather than
+        after each write block where a future code path could forget it.
+        The advisory lock is SESSION-level and survives the commit.
         """
         connection = await self.engine.connect()
         acquired = False
@@ -10177,17 +10339,29 @@ class SQLAlchemyRepository(Repository):
                 ).scalar_one()
             )
             refused = not acquired
+            if acquired:
+                await connection.commit()
         finally:
             if not acquired:
+                proven = refused
                 try:
                     if not refused:
                         try:
                             await connection.invalidate()
+                            proven = True
                         except BaseException:
-                            _terminate_pass_lock_connection(connection)
+                            proven = _terminate_pass_lock_connection(connection)
                             raise
                 finally:
-                    await connection.close()
+                    if proven:
+                        await connection.close()
+                    else:
+                        logger.critical(
+                            "PnlScopePassLock: quarantining the fence probe "
+                            "connection — neither invalidate nor driver terminate "
+                            "proved the session dead; a pooled return could hand a "
+                            "still-locked session to a future checkout"
+                        )
         if refused:
             return None
 
@@ -10240,10 +10414,28 @@ class SQLAlchemyRepository(Repository):
                                 release_state["released"] = True
                             raise
                 finally:
-                    await connection.close()
+                    if release_state["released"]:
+                        await connection.close()
+                    else:
+                        logger.critical(
+                            "PnlScopePassLock: quarantining the fence connection "
+                            "after a failed release — neither unlock, invalidate "
+                            "nor driver terminate proved the advisory lock gone; "
+                            "a pooled return could hand a still-locked session to "
+                            "a future checkout (candidate-8 blocker)"
+                        )
+
+        def _force_terminate() -> bool:
+            """Synchronously terminate the fence session; prove the lock gone."""
+            if release_state["released"]:
+                return True
+            if _terminate_pass_lock_connection(connection):
+                release_state["released"] = True
+                return True
+            return False
 
         release_state = {"released": False}
-        return PnlScopePassLock(_release)
+        return PnlScopePassLock(_release, _force_terminate, connection=connection)
 
     async def _try_acquire_sqlite_pass_lock(self, scope_key: str) -> PnlScopePassLock | None:
         """Hold ``BEGIN EXCLUSIVE`` on a per-scope sidecar database file.
@@ -10285,7 +10477,19 @@ class SQLAlchemyRepository(Repository):
         finally:
             if not locked:
                 try:
-                    await connection.close()
+                    try:
+                        await connection.close()
+                    except BaseException:
+                        try:
+                            await connection.invalidate()
+                        except BaseException:
+                            logger.critical(
+                                "PnlScopePassLock: sidecar probe connection could "
+                                "be neither closed nor invalidated; the EXCLUSIVE "
+                                "file lock holds until process exit (fail-closed "
+                                "busy, candidate-8 blocker)"
+                            )
+                        raise
                 finally:
                     await lock_engine.dispose()
         if refused:
@@ -10402,7 +10606,12 @@ class SQLAlchemyRepository(Repository):
                 earliest_data_time=None if null_times else earliest,
             )
 
-    async def seal_pnl_scope_pass(self, request: PnlScopeSealRequest) -> PnlScopeSealOutcome:
+    async def seal_pnl_scope_pass(
+        self,
+        request: PnlScopeSealRequest,
+        *,
+        fence: PnlScopePassLock | None = None,
+    ) -> PnlScopeSealOutcome:
         """Atomically verify the journal window, clear the intent, advance the seal.
 
         The epoch-row lock is the linearization point (reviewer-required):
@@ -10416,8 +10625,23 @@ class SQLAlchemyRepository(Repository):
         snapshotter reads the intent through ``get_setting_fresh``, which
         bypasses the settings cache, so no cache eviction or broadcast is
         owed here.
+
+        The cursor is MONOTONIC (candidate-8 blocker): a pass whose
+        ``sealed_through`` sits below the stored one is refused inside the
+        same transaction — under the ``FOR UPDATE`` row lock, so the check
+        and the advance cannot race — and the whole seal rolls back,
+        intent clear included. A host clock regression can therefore never
+        rewind the horizon, exclude a historical mutation from every later
+        journal window, and lose it forever.
+
+        With a ``fence`` the whole transaction runs on the FENCE-OWNING
+        connection (candidate-8 write-plane contract): a holder whose
+        advisory-lock session died cannot seal at all — the dead handle
+        raises before the epoch lock — and a live holder blocks any
+        successor on the fence itself, so the seal is linearized against
+        the handover instead of racing it.
         """
-        async with self.session() as session:
+        async with self._pass_write_session(fence) as session:
             if self.engine.url.get_dialect().name == "postgresql":
                 j_now = (
                     await session.execute(
@@ -10491,6 +10715,14 @@ class SQLAlchemyRepository(Repository):
                         sealed_through=request.sealed_through,
                     )
                 )
+            elif request.sealed_through < seal_row.sealed_through:
+                await session.rollback()
+                return PnlScopeSealOutcome(
+                    sealed=False,
+                    reason="cursor_regression",
+                    journal_epoch=j_now,
+                    invalidation=None,
+                )
             else:
                 seal_row.sealed_epoch = j_now
                 seal_row.sealed_through = request.sealed_through
@@ -10498,6 +10730,113 @@ class SQLAlchemyRepository(Repository):
             return PnlScopeSealOutcome(
                 sealed=True, reason=None, journal_epoch=j_now, invalidation=None
             )
+
+    async def fold_pnl_recompute_intent(
+        self,
+        intent_key: str,
+        start: datetime,
+        pass_generation: str,
+        *,
+        floor: datetime,
+        bus_time: datetime,
+        session_id: str,
+        sequence_id: int,
+        fence: PnlScopePassLock | None = None,
+    ) -> None:
+        """Atomically min-fold the durable recompute intent on the write plane.
+
+        See the abstract declaration. The stored payload keeps the
+        settings-service JSON shape ``{"start": ..., "pass": ...}`` so the
+        snapshotter's ``get_setting_fresh`` reader and the seal's
+        generation-guarded clear parse it unchanged.
+        """
+        async with self._pass_write_session(fence) as session:
+            stored = (
+                await session.execute(
+                    select(Setting)
+                    .where(Setting.key == intent_key, Setting.known_to == KNOWN_TO_MAX)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            earliest = min(self._stored_intent_start(stored, floor), start)
+            await close_and_insert(
+                session=session,
+                model=Setting,
+                match_filters=[Setting.key == intent_key],
+                new_values={
+                    "key": intent_key,
+                    "value": json.dumps({"start": earliest.isoformat(), "pass": pass_generation}),
+                    "category": "system",
+                    "description": None,
+                    "is_encrypted": False,
+                    "updated_by": None,
+                    "session_id": session_id,
+                    "sequence_id": sequence_id,
+                },
+                bus_time=bus_time,
+            )
+            await session.commit()
+
+    @staticmethod
+    def _stored_intent_start(stored: Setting | None, floor: datetime) -> datetime:
+        """Parse a stored intent's start with the reader's fail-closed rules.
+
+        An absent or cleared intent contributes nothing above the caller's
+        own start (represented as the maximal ``datetime.max`` sentinel is
+        avoided by returning the caller-side identity through ``floor``
+        comparisons): concretely, no stored intent returns a value that
+        never LOWERS the fold below the caller's start, while any stored
+        but unparseable, naive, non-UTC, misaligned or sub-``floor`` value
+        folds to ``floor`` — the maximal window — so a malformed intent can
+        never lose the protection it stood for.
+
+        Args:
+            stored: The active intent row, or ``None``.
+            floor: The scope's maximal-window start.
+
+        Returns:
+            The stored start to fold with the caller's own.
+        """
+        if stored is None or stored.value == "":
+            return datetime.max.replace(tzinfo=UTC)
+        try:
+            payload = json.loads(stored.value)
+        except ValueError:
+            return floor
+        start_raw = payload.get("start") if isinstance(payload, dict) else payload
+        try:
+            parsed = datetime.fromisoformat(str(start_raw))
+        except ValueError:
+            return floor
+        if (
+            parsed.tzinfo is None
+            or parsed.utcoffset() != timedelta(0)
+            or parsed != parsed.replace(second=0, microsecond=0)
+            or parsed < floor
+        ):
+            return floor
+        return parsed
+
+    async def list_portfolio_pnl_anchored_wallets(
+        self,
+        mode: str,
+        valuation_ccy: str,
+        as_of: datetime,
+    ) -> list[str]:
+        """List wallets holding an ACTIVE P&L anchor for one mode/currency."""
+        normalized_ccy = normalize_portfolio_pnl_valuation_ccy(valuation_ccy)
+        async with self.session() as s:
+            result = await s.execute(
+                select(distinct(PortfolioPnlPoint.wallet_public_id))
+                .where(
+                    PortfolioPnlPoint.mode == mode,
+                    PortfolioPnlPoint.valuation_ccy == normalized_ccy,
+                    PortfolioPnlPoint.point_kind == "anchor",
+                    *where_active(PortfolioPnlPoint, as_of),
+                )
+                .order_by(PortfolioPnlPoint.wallet_public_id)
+            )
+            return [row[0] for row in result.all()]
 
     async def _clear_intent_in_seal(
         self, session: AsyncSession, request: PnlScopeSealRequest
@@ -10545,6 +10884,76 @@ class SQLAlchemyRepository(Repository):
             bus_time=request.bus_time,
         )
         return True
+
+    @asynccontextmanager
+    async def _pass_write_session(
+        self, fence: PnlScopePassLock | None
+    ) -> AsyncIterator[AsyncSession]:
+        """Provide the session one pass-plane WRITE must run on.
+
+        The candidate-8 write-plane contract: with a PostgreSQL fence the
+        session binds to the FENCE-OWNING connection, so a write can only
+        succeed while the advisory-lock session itself is alive — a fence
+        lost to ``idle_session_timeout``, a socket drop, or
+        ``pg_terminate_backend`` makes every further mutation raise on the
+        same dead handle instead of reconnecting from the pool and
+        publishing as a stale holder. The connection normally idles in
+        AUTOCOMMIT (the c7 reviewer-caught idle-in-transaction hazard), so
+        the write block temporarily switches it to ``READ COMMITTED`` for
+        real transactional semantics and restores AUTOCOMMIT afterwards; a
+        failure to restore latches the fence LOST fail-closed. The SQLite
+        sidecar fence carries no data-plane connection — its OS file lock
+        lives and dies with this process, so pooled sessions already
+        satisfy the single-writer contract and only the explicit LOST
+        latch refuses.
+
+        Args:
+            fence: The held pass fence, or ``None`` for non-pass callers.
+
+        The block ALSO settles the connection on the way out (candidate-8,
+        measured on PostgreSQL 18.6): a write from a block that raised stays
+        pending on the connection's transaction and a later, unrelated commit
+        would PUBLISH it — so a fragment of an aborted pass could end up
+        inside a sealed minute. Rolling the connection back whenever it is
+        still in a transaction is the only variant that refused the fragment
+        in every measured interleaving; a ``session.rollback()`` after the
+        block has exited is a no-op on an already-closed session.
+
+        Raises:
+            PnlScopeFenceLostError: When the fence is LOST before the block.
+        """
+        if fence is not None and fence.lost:
+            raise PnlScopeFenceLostError("pnl pass fence is LOST; refusing the pass-plane write")
+        if fence is None or fence.connection is None:
+            async with self.session() as pooled:
+                yield pooled
+            return
+        connection = fence.connection
+        await connection.execution_options(isolation_level="READ COMMITTED")
+        session = AsyncSession(bind=connection, expire_on_commit=False)
+        try:
+            yield session
+        except GeneratorExit:
+            pass
+        except Exception:
+            if connection.closed or connection.invalidated:
+                fence.mark_lost()
+            await session.rollback()
+            raise
+        finally:
+            try:
+                await session.close()
+            finally:
+                try:
+                    if connection.in_transaction():
+                        await connection.rollback()
+                    await connection.execution_options(isolation_level="AUTOCOMMIT")
+                except Exception:
+                    fence.mark_lost()
+                    logger.critical(
+                        "PnlScopePassLock: could not settle the fence connection "
+                        "after a pass write; latching the fence LOST fail-closed"
+                    )
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
@@ -16793,6 +17202,8 @@ class SQLAlchemyRepository(Repository):
         self,
         rows: Sequence[PortfolioPnlSampleRow],
         scope: PortfolioPnlSampleScope,
+        *,
+        fence: PnlScopePassLock | None = None,
     ) -> PortfolioPnlSampleBatchResult:
         """Persist one validated Phase-5B sample chunk in one locked transaction.
 
@@ -16802,7 +17213,10 @@ class SQLAlchemyRepository(Repository):
         chunk rolls back and the requested minutes are re-read: a byte-identical
         active row is ``already_present`` (winner idempotency), anything else is a
         ``conflicts`` minute that must go through
-        :meth:`supersede_portfolio_pnl_sample`.
+        :meth:`supersede_portfolio_pnl_sample`. With a ``fence`` the write runs
+        on the fence-owning connection (candidate-8 write-plane contract): a
+        LOST fence refuses before any statement, closing the stale-holder
+        insert-into-an-empty-slot hole a pooled session would leave open.
         """
         canonical_scope = self._normalize_portfolio_pnl_sample_scope(scope)
         normalized = [self._normalize_portfolio_pnl_sample(row) for row in rows]
@@ -16813,7 +17227,7 @@ class SQLAlchemyRepository(Repository):
             raise ValueError("portfolio P&L sample chunk must not repeat a minute")
         if not normalized:
             return {"inserted": (), "already_present": (), "conflicts": ()}
-        async with self.session() as s:
+        async with self._pass_write_session(fence) as s:
             await self._begin_portfolio_pnl_sample_write_transaction(s, canonical_scope)
             try:
                 await self._verify_portfolio_pnl_sample_scope_anchor(s, canonical_scope)
@@ -16877,6 +17291,7 @@ class SQLAlchemyRepository(Repository):
         *,
         derived_suffix_reconciliation: bool,
         expected_public_id: str,
+        fence: PnlScopePassLock | None = None,
     ) -> PortfolioPnlSampleRow:
         """Close one active sample and insert its validated replacement (SCD2).
 
@@ -16899,7 +17314,7 @@ class SQLAlchemyRepository(Repository):
         normalized = self._normalize_portfolio_pnl_sample(replacement)
         self._validate_portfolio_pnl_sample(normalized, canonical_scope)
         point_time = normalized["point_time"]
-        async with self.session() as s:
+        async with self._pass_write_session(fence) as s:
             await self._begin_portfolio_pnl_sample_write_transaction(s, canonical_scope)
             try:
                 await self._verify_portfolio_pnl_sample_scope_anchor(s, canonical_scope)

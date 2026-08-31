@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from snapper.data.repository import PnlScopePassLock
@@ -517,13 +518,17 @@ async def test_a_released_postgres_fence_retries_as_a_no_op() -> None:
     assert connection.execute.await_count == 2
 
 
-async def test_an_unterminatable_connection_keeps_the_release_retryable() -> None:
-    """When even the driver terminate is unreachable, nothing marks released.
+async def test_an_unterminatable_connection_quarantines_and_stays_retryable() -> None:
+    """No proof of server-side death quarantines the connection (candidate-8).
 
-    The helper returns ``False`` for an unreachable driver connection, so
-    the closure keeps its non-released state and the retained action stays
-    retryable — the outcome the terminal-state contract requires when no
-    step could PROVE the server-side lock gone.
+    Given: an unlock returning ``False``, an ``invalidate`` that raises,
+        and a driver connection whose sync half is unreachable (terminate
+        returns ``False``),
+    When: the release runs,
+    Then: the connection is NOT closed — a pooled return could hand a
+        still-advisory-locked session to a future checkout — nothing marks
+        released, and the retained action stays retryable: the next
+        attempt re-runs the full unlock ladder instead of no-opping.
     """
     repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
     connection = AsyncMock()
@@ -531,7 +536,9 @@ async def test_an_unterminatable_connection_keeps_the_release_retryable() -> Non
     acquired_result.scalar_one.return_value = True
     failed_unlock = MagicMock()
     failed_unlock.scalar_one.return_value = False
-    connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock])
+    confirmed_unlock = MagicMock()
+    confirmed_unlock.scalar_one.return_value = True
+    connection.execute = AsyncMock(side_effect=[acquired_result, failed_unlock, confirmed_unlock])
     connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
     connection.sync_connection = None
     repo.engine = MagicMock()
@@ -540,6 +547,9 @@ async def test_an_unterminatable_connection_keeps_the_release_retryable() -> Non
     assert held is not None
     with pytest.raises(RuntimeError, match="invalidate failed"):
         await held.release()
+    connection.close.assert_not_awaited()
+    await held.release()
+    assert connection.execute.await_count == 3
     connection.close.assert_awaited()
 
 
@@ -598,3 +608,262 @@ async def test_the_postgres_seal_branch_locks_the_epoch_row() -> None:
     assert "FOR UPDATE" in statements[0]
     session.add.assert_called_once()
     session.commit.assert_awaited()
+
+
+async def test_a_connectionless_fence_is_never_lost() -> None:
+    """A fence with no data-plane connection is never LOST.
+
+    Given: a fence carrying no connection (SQLite sidecar, in-memory),
+    When: its LOST state is read,
+    Then: it is False. The sidecar's OS file lock and the in-memory
+        database's process privacy both live and die with THIS process, so
+        there is no dead-handle state to detect and refusing writes would
+        be a false positive that stalls every SQLite pass.
+    """
+
+    async def cleanup() -> None:
+        """Stand in for the sidecar release."""
+
+    assert PnlScopePassLock(None).lost is False
+    assert PnlScopePassLock(cleanup).lost is False
+    assert PnlScopePassLock(cleanup).connection is None
+
+
+async def test_mark_lost_latches_the_fence() -> None:
+    """An explicit latch is permanent: an uncertain write can never un-lose a fence."""
+    fence = PnlScopePassLock(None)
+    assert fence.lost is False
+    fence.mark_lost()
+    assert fence.lost is True
+    assert fence.lost is True
+
+
+async def test_a_dead_fence_connection_reads_as_lost() -> None:
+    """A dead data-plane connection makes the fence read LOST.
+
+    Given: a fence owning a PostgreSQL data-plane connection,
+    When: that connection is closed or invalidated,
+    Then: the fence reads LOST. A dead advisory-lock session can no longer
+        prove exclusivity — a successor may already hold the scope — so
+        every further pass write must refuse on this same handle rather
+        than reconnect from the pool and publish as a stale holder.
+    """
+    live = MagicMock(spec=AsyncConnection)
+    live.closed = False
+    live.invalidated = False
+    fence = PnlScopePassLock(None, None, live)
+    assert fence.connection is live
+    assert fence.lost is False
+    closed = MagicMock(spec=AsyncConnection)
+    closed.closed = True
+    closed.invalidated = False
+    assert PnlScopePassLock(None, None, closed).lost is True
+    invalidated = MagicMock(spec=AsyncConnection)
+    invalidated.closed = False
+    invalidated.invalidated = True
+    assert PnlScopePassLock(None, None, invalidated).lost is True
+
+
+async def test_a_fence_without_a_terminate_callback_cannot_force() -> None:
+    """Without a sync teardown the forced terminate changes nothing.
+
+    Given: a fence with no synchronous teardown (the SQLite sidecar),
+    When: the release ladder escalates to a forced terminate,
+    Then: it reports False and changes nothing — the fence is NOT latched
+        LOST and the release action is still retained, because an abandoned
+        sidecar keeps its EXCLUSIVE file lock until process exit, which is
+        fail-closed busy rather than double-written.
+    """
+    calls = {"count": 0}
+
+    async def cleanup() -> None:
+        """Count the terminal cleanup invocations."""
+        calls["count"] += 1
+
+    fence = PnlScopePassLock(cleanup)
+    assert fence.force_terminate() is False
+    assert fence.lost is False
+    await fence.release()
+    assert calls["count"] == 1
+
+
+async def test_a_refused_terminate_keeps_the_release_action() -> None:
+    """Without proof of death the sole cleanup capability is retained.
+
+    Given: a driver-level terminate that could NOT prove the session died,
+    When: the forced terminate is attempted,
+    Then: it reports False, the fence stays un-latched, and the release
+        action survives for a retry — discarding the sole cleanup
+        capability without proof of death would orphan the advisory lock.
+    """
+    calls = {"count": 0}
+
+    async def cleanup() -> None:
+        """Count the terminal cleanup invocations."""
+        calls["count"] += 1
+
+    fence = PnlScopePassLock(cleanup, lambda: False)
+    assert fence.force_terminate() is False
+    assert fence.lost is False
+    await fence.release()
+    assert calls["count"] == 1
+
+
+async def test_a_forced_terminate_latches_lost_and_neutralizes_release() -> None:
+    """A proven terminate latches LOST and neutralizes the release.
+
+    Given: a driver-level terminate that PROVED the session died,
+    When: the forced terminate runs and the abandoned release is retried,
+    Then: it reports True, the fence latches LOST so no later pass write
+        can ride the dead handle, and the retained release becomes a clean
+        no-op — the server-side advisory lock is already gone, so re-running
+        the unlock ladder against a terminated session would only raise.
+    """
+    calls = {"count": 0}
+
+    async def cleanup() -> None:
+        """Fail loudly if the neutralized release is ever re-run."""
+        calls["count"] += 1
+
+    fence = PnlScopePassLock(cleanup, lambda: True)
+    assert fence.force_terminate() is True
+    assert fence.lost is True
+    await fence.release()
+    await fence.release()
+    assert calls["count"] == 0
+
+
+async def test_the_postgres_probe_quarantines_when_nothing_proves_it_dead() -> None:
+    """An unprovable probe connection is quarantined, never returned to the pool.
+
+    Given: a try-lock probe that raises, an ``invalidate`` that also raises,
+        and a connection whose sync half is unreachable so the driver-level
+        terminate can prove nothing,
+    When: the probe cleanup runs,
+    Then: the connection is NOT closed and a CRITICAL line records the
+        quarantine. The probe may already have taken the advisory lock
+        before failing, so a pooled return could hand a still-locked session
+        to a future checkout — the same hazard the release ladder guards,
+        reached through the acquisition path instead.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    connection.execute = AsyncMock(side_effect=asyncio.CancelledError())
+    connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+    connection.sync_connection = None
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    messages: list[str] = []
+    sink_id = logger.add(lambda message: messages.append(str(message)), level="CRITICAL")
+    try:
+        with pytest.raises(RuntimeError, match="invalidate failed"):
+            await repo._try_acquire_postgres_pass_lock("scope-key")
+    finally:
+        logger.remove(sink_id)
+    connection.close.assert_not_awaited()
+    assert any("quarantining the fence probe connection" in message for message in messages)
+
+
+async def test_the_postgres_force_terminate_proves_then_short_circuits() -> None:
+    """The real PG teardown proves the lock gone once, then answers from state.
+
+    Given: a held PostgreSQL fence whose driver connection exposes
+        ``terminate``,
+    When: the forced teardown runs twice,
+    Then: the first call tears the socket down exactly once and latches the
+        fence LOST, and the second answers True from the closure's own
+        terminal state without a second socket teardown — the ladder may
+        escalate after an abandoned attempt has already terminated the
+        session, and re-terminating a dead handle would raise inside the
+        one path that must never raise.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    connection.execute = AsyncMock(return_value=acquired_result)
+    connection.sync_connection = MagicMock()
+    connection.closed = False
+    connection.invalidated = False
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    terminate = connection.sync_connection.connection.dbapi_connection.terminate
+    assert held.lost is False
+    assert held.force_terminate() is True
+    assert held.lost is True
+    terminate.assert_called_once_with()
+    assert held.force_terminate() is True
+    terminate.assert_called_once_with()
+    await held.release()
+    assert connection.execute.await_count == 1
+
+
+async def test_the_postgres_force_terminate_refuses_without_a_reachable_driver() -> None:
+    """No driver socket means no proof, so the teardown must report failure.
+
+    Given: a held PostgreSQL fence whose sync half is unreachable,
+    When: the forced teardown runs,
+    Then: it reports False, the fence stays un-latched, and the release
+        action survives — reporting success here would let the ladder walk
+        away from a fence whose server-side advisory lock is still held.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    connection = AsyncMock()
+    acquired_result = MagicMock()
+    acquired_result.scalar_one.return_value = True
+    confirmed_unlock = MagicMock()
+    confirmed_unlock.scalar_one.return_value = True
+    connection.execute = AsyncMock(side_effect=[acquired_result, confirmed_unlock])
+    connection.sync_connection = None
+    connection.closed = False
+    connection.invalidated = False
+    repo.engine = MagicMock()
+    repo.engine.connect = AsyncMock(return_value=connection)
+    held = await repo._try_acquire_postgres_pass_lock("scope-key")
+    assert held is not None
+    assert held.force_terminate() is False
+    assert held.lost is False
+    await held.release()
+    assert connection.execute.await_count == 2
+    connection.close.assert_awaited()
+
+
+async def test_an_unclosable_sidecar_probe_is_logged_critically(tmp_path: Path) -> None:
+    """A sidecar probe that can be neither closed nor invalidated is announced.
+
+    Given: a refused sidecar probe whose ``close`` AND ``invalidate`` both
+        raise,
+    When: the probe cleanup runs,
+    Then: the original close failure still propagates, the sidecar engine is
+        still disposed, and a CRITICAL line records that the ``EXCLUSIVE``
+        file lock now holds until process exit. That outcome is fail-closed
+        busy rather than double-written, but it is invisible without the
+        log, so the log is the contract.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'stuck.db'}")
+    try:
+        autocommit = AsyncMock()
+        autocommit.exec_driver_sql = AsyncMock(side_effect=asyncio.CancelledError())
+        connection = AsyncMock()
+        connection.execution_options = AsyncMock(return_value=autocommit)
+        connection.close = AsyncMock(side_effect=RuntimeError("close failed"))
+        connection.invalidate = AsyncMock(side_effect=RuntimeError("invalidate failed"))
+        lock_engine = MagicMock()
+        lock_engine.connect = AsyncMock(return_value=connection)
+        lock_engine.dispose = AsyncMock()
+        messages: list[str] = []
+        sink_id = logger.add(lambda message: messages.append(str(message)), level="CRITICAL")
+        try:
+            with (
+                patch("snapper.data.repository.create_async_engine", return_value=lock_engine),
+                pytest.raises(RuntimeError, match="close failed"),
+            ):
+                await repo._try_acquire_sqlite_pass_lock("scope-key")
+        finally:
+            logger.remove(sink_id)
+        lock_engine.dispose.assert_awaited()
+        assert any("neither closed nor invalidated" in message for message in messages)
+    finally:
+        await repo.engine.dispose()

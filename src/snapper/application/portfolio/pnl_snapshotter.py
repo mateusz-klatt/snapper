@@ -142,6 +142,7 @@ _MINUTE: Final[timedelta] = timedelta(minutes=1)
 _POOL_KEY_ESTIMATE: Final[int] = 1
 _RELEASE_ATTEMPTS: Final[int] = 3
 _RELEASE_ATTEMPT_TIMEOUT_S: Final[float] = 30.0
+_RELEASE_CANCEL_GRACE_S: Final[float] = 5.0
 _LATENESS_WINDOW: Final[timedelta] = timedelta(minutes=10)
 """Freshness bound of the sealed horizon ``H = floor(pass_as_of) - window``.
 
@@ -209,6 +210,10 @@ _FAILURE_MESSAGES: Final[dict[str, str]] = {
     "topology_revalidation": (
         "PortfolioPnlSnapshotter: wallet %s venue topology changed during the pass; "
         "keeping the recompute intent standing"
+    ),
+    "cursor_regression": (
+        "PortfolioPnlSnapshotter: wallet %s pass horizon sits BELOW the sealed "
+        "cursor (host clock regression?); refusing the seal without rewinding"
     ),
 }
 """Per-failure-class log-once message templates (B4/C2): the first ``%s`` is the
@@ -434,6 +439,8 @@ class _ScopeContext:
     stale_version: bool
     pinned_replay_options: PnlSeriesReplayOptions
     sealed_horizon: datetime
+    journal_floor_pre: int
+    pass_lock: PnlScopePassLock
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,6 +475,8 @@ class _FencedScopeInputs:
     pass_as_of: datetime
     expected_venues: frozenset[str]
     mint_identity_excluded: bool
+    journal_floor_pre: int
+    pass_lock: PnlScopePassLock
 
 
 def _canonical_points(value: object) -> object:
@@ -679,12 +688,16 @@ class PortfolioPnlSnapshotter:
         recompute a sibling's fresher rows back down to its stale horizon).
         """
         credentials = await repo.list_active_wallet_credentials(as_of)
-        raw_pin = await self._read_mint_wallet_pin()
-        topology = await resolve_executor_topology(repo, credentials, raw_pin, self._clock)
+        raw_pin = await self._read_mint_wallet_pin(strict=False)
+        topology = await resolve_executor_topology(
+            repo, credentials, raw_pin, self._clock, strict=True
+        )
         venues_by_wallet = resolve_spot_venues(credentials, topology)
-        self._prune_absent_scopes(set(venues_by_wallet))
+        anchored = await repo.list_portfolio_pnl_anchored_wallets(_LIVE_MODE, _USD, as_of)
+        candidate_wallets = set(venues_by_wallet) | set(anchored)
+        self._prune_absent_scopes(candidate_wallets)
         failures = 0
-        for wallet in sorted(venues_by_wallet):
+        for wallet in sorted(candidate_wallets):
             try:
                 conflicted = await self._process_wallet(repo, wallet)
             except Exception:
@@ -700,13 +713,43 @@ class PortfolioPnlSnapshotter:
                 "PortfolioPnlSnapshotter: %s scope(s) failed this tick; continuing", failures
             )
 
-    async def _read_mint_wallet_pin(self) -> JsonValue:
-        """Read the current mint pin directly from storage, failing open."""
+    async def _read_mint_wallet_pin(self, *, strict: bool) -> JsonValue:
+        """Read the current mint pin directly from storage.
+
+        ``strict`` decides what a FAILED read means, and the two callers
+        genuinely differ (candidate-8 HIGH). Tick enumeration reads the pin
+        only to decide which wallets to visit, and its candidate set is a
+        union with the durably anchored scopes, so failing open there costs
+        at most an extra visit. The FENCED derivation reads it to decide
+        which venues a valuation must cover, and failing open there resolves
+        to an unrestricted topology whose output the pass would then SEAL —
+        permanently, under a topology nobody decided, with no journal event
+        to re-arm it once the database recovers.
+
+        The strict path deliberately does not swallow the failure into an
+        empty pin either: an empty pin short-circuits the resolver before
+        any guarded branch, so returning it would defeat ``strict=True``
+        downstream without ever raising.
+
+        Args:
+            strict: Raise on a failed read instead of resolving unrestricted.
+
+        Returns:
+            The parsed mint-pin payload, or an empty value when no service
+            is wired and the caller tolerates failing open.
+
+        Raises:
+            Exception: Whatever the settings read raised, when ``strict``.
+        """
         if self._settings_service is None:
+            if strict:
+                raise RuntimeError("mint-pin lookup requires a settings service under the fence")
             return ""
         try:
             return await self._settings_service.get_setting_fresh(MINT_WALLET_PIN_SETTING_KEY)
         except Exception:
+            if strict:
+                raise
             logger.exception(
                 "PortfolioPnlSnapshotter: mint-pin lookup failed; applying unrestricted topology"
             )
@@ -803,38 +846,53 @@ class PortfolioPnlSnapshotter:
             self._log_class(wallet, "scope_pass_busy")
             return True
         try:
-            inputs = await self._derive_fenced_inputs(repo, wallet)
-            if inputs is None:
-                return False
+            journal_floor_pre = await repo.read_pnl_evidence_epoch()
+            inputs = await self._derive_fenced_inputs(repo, wallet, journal_floor_pre, pass_lock)
             return await self._process_wallet_fenced(repo, wallet, inputs)
         finally:
             await self._release_pass_lock_terminally(pass_lock)
 
     async def _derive_fenced_inputs(
-        self, repo: Repository, wallet: str
-    ) -> _FencedScopeInputs | None:
+        self,
+        repo: Repository,
+        wallet: str,
+        journal_floor_pre: int,
+        pass_lock: PnlScopePassLock,
+    ) -> _FencedScopeInputs:
         """Mint the pass horizon and venue topology UNDER the held fence.
 
         Args:
             repo: The repository the fenced reads go through.
             wallet: The wallet whose scope the held fence covers.
+            journal_floor_pre: Evidence epoch read immediately after the
+                fence was acquired, before any input of this pass.
+            pass_lock: The held fence, carried so every pass mutation can
+                ride the handle that proves exclusivity.
 
         Returns:
-            The freshly minted inputs, or ``None`` when the wallet is absent
-            from the post-fence topology (the scope vanished between the tick
-            enumeration and the fence; skipping writes nothing and is clean).
+            The freshly minted inputs, ALWAYS. A wallet absent from the
+            post-fence topology resolves to an EMPTY venue set rather than
+            to ``None`` (candidate-8 blocker): an anchored scope must keep
+            passing so the journal re-arm can retire its sealed history
+            under the current basket, and the anchor check downstream still
+            skips a wallet that never had a scope at all. The optional
+            return type this method carried while it could skip is gone —
+            keeping it left the caller with a branch no execution can
+            reach, which coverage correctly refuses to accept.
         """
         pass_as_of = self._clock()
         credentials = await repo.list_active_wallet_credentials(pass_as_of)
-        raw_pin = await self._read_mint_wallet_pin()
-        topology = await resolve_executor_topology(repo, credentials, raw_pin, self._clock)
+        raw_pin = await self._read_mint_wallet_pin(strict=True)
+        topology = await resolve_executor_topology(
+            repo, credentials, raw_pin, self._clock, strict=True
+        )
         venues_by_wallet = resolve_spot_venues(credentials, topology)
-        if wallet not in venues_by_wallet:
-            return None
         return _FencedScopeInputs(
             pass_as_of=pass_as_of,
-            expected_venues=venues_by_wallet[wallet],
+            expected_venues=venues_by_wallet.get(wallet, frozenset()),
             mint_identity_excluded=wallet in _mint_excluded_spot_wallets(credentials, topology),
+            journal_floor_pre=journal_floor_pre,
+            pass_lock=pass_lock,
         )
 
     async def _release_pass_lock_terminally(self, pass_lock: PnlScopePassLock) -> None:
@@ -864,34 +922,82 @@ class PortfolioPnlSnapshotter:
 
         :meth:`PnlScopePassLock.release` keeps its cleanup action across a
         failed attempt, so each retry re-runs the full terminal cleanup. Each
-        attempt is BOUNDED by a timeout (reviewer-caught): a hung driver call
-        would otherwise pin the ladder forever with no retry and no critical
-        log. Cancellation carries an explicit two-sided policy
-        (reviewer-required): a real cancellation OF THIS TASK — the ladder
-        itself being torn down — propagates immediately without another
-        attempt, while a ``CancelledError`` raised from INSIDE the release
-        action (a cancelled driver await) counts as a failed attempt and is
-        retried, because swallowing it as terminal would strand the held
-        lock. After the ladder is exhausted the failure is logged at critical
-        severity: the PostgreSQL session or the SQLite sidecar handle then
-        holds the fence until the session dies or the process exits, both of
-        which release it server-side — the scope stays fail-closed busy,
-        never double-written.
+        attempt runs in its OWN task and is bounded by a HARD deadline
+        (candidate-8 blocker): ``wait_for`` alone must await the cancelled
+        attempt's completion, so a cleanup ``finally`` that keeps awaiting
+        through its cancellation stalled the whole ladder at five times the
+        timeout in the reviewer's repro. Here a timed-out attempt is
+        cancelled, granted a short grace, and then ABANDONED — it keeps
+        running in the tracked task set while the ladder escalates to the
+        lock's SYNCHRONOUS driver-level force terminate, which on
+        PostgreSQL provably drops the session's advisory locks. Where no
+        sync teardown exists (the SQLite sidecar) the abandonment is
+        fail-closed: the file lock holds until process death and the scope
+        stays busy, never double-written. Cancellation keeps the explicit
+        two-sided policy (reviewer-required), but it is enforced by
+        STRUCTURE rather than by an explicit branch. A real cancellation of
+        THIS task surfaces from ``asyncio.wait`` itself, which this loop
+        does not catch, so it propagates immediately without another
+        attempt. A ``CancelledError`` retrieved from a COMPLETED attempt
+        can only be the attempt's own cancellation — the ladder cannot be
+        cancelled and still reach ``result()``, measured across seven
+        interleavings — so it counts as a failed attempt and is retried.
+        An explicit ``current_task().cancelling()`` check here would be
+        unreachable code, which is why it is absent rather than merely
+        untested.
 
         Args:
             pass_lock: The held fence to release.
         """
         for attempt in range(_RELEASE_ATTEMPTS):
-            try:
-                await asyncio.wait_for(pass_lock.release(), timeout=_RELEASE_ATTEMPT_TIMEOUT_S)
-                return
-            except asyncio.CancelledError:
-                task = asyncio.current_task()
-                if task is not None and task.cancelling():
-                    raise
+            attempt_task = asyncio.get_running_loop().create_task(pass_lock.release())
+            self._release_tasks.add(attempt_task)
+            attempt_task.add_done_callback(self._consume_release_attempt)
+            done, _pending = await asyncio.wait({attempt_task}, timeout=_RELEASE_ATTEMPT_TIMEOUT_S)
+            if attempt_task in done:
+                try:
+                    attempt_task.result()
+                    return
+                except asyncio.CancelledError, Exception:
+                    self._log_release_attempt_failure(attempt)
+                continue
+            attempt_task.cancel()
+            graced, _still = await asyncio.wait({attempt_task}, timeout=_RELEASE_CANCEL_GRACE_S)
+            if attempt_task in graced:
                 self._log_release_attempt_failure(attempt)
-            except Exception:
-                self._log_release_attempt_failure(attempt)
+                continue
+            logger.critical(
+                "PortfolioPnlSnapshotter: fence release attempt %s ignored its "
+                "cancellation past the grace window; abandoning it and escalating "
+                "to the driver-level force terminate",
+                attempt + 1,
+            )
+            break
+        if pass_lock.force_terminate():
+            logger.critical(
+                "PortfolioPnlSnapshotter: fence force-terminated at the driver "
+                "level after the release ladder failed; the server-side lock is "
+                "provably dropped"
+            )
+            return
+        logger.critical(
+            "PortfolioPnlSnapshotter: pass-fence release failed terminally and no "
+            "sync teardown exists for this backend; the fence holds until session "
+            "or process death (fail-closed busy, never double-written)"
+        )
+
+    def _consume_release_attempt(self, task: asyncio.Task[None]) -> None:
+        """Retire one release-attempt task without leaking its exception.
+
+        Abandoned attempts (a hung driver call outliving its cancellation
+        grace) finish later in the background; retrieving the exception here
+        keeps asyncio from logging 'exception was never retrieved' while the
+        ladder's own per-attempt logging stays authoritative.
+        """
+        self._release_tasks.discard(task)
+        if task.cancelled():
+            return
+        task.exception()
 
     def _log_release_attempt_failure(self, attempt: int) -> None:
         """Log a failed release attempt; the LAST one escalates to critical.
@@ -904,8 +1010,8 @@ class PortfolioPnlSnapshotter:
         """
         if attempt + 1 == _RELEASE_ATTEMPTS:
             logger.critical(
-                "PortfolioPnlSnapshotter: pass-fence release failed terminally "
-                "after %s attempts; the fence holds until session death",
+                "PortfolioPnlSnapshotter: pass-fence release failed %s bounded "
+                "attempts; escalating to the driver-level force terminate",
                 _RELEASE_ATTEMPTS,
                 exc_info=True,
             )
@@ -921,7 +1027,14 @@ class PortfolioPnlSnapshotter:
         The anchor is read at the PASS's own fenced horizon: an anchor
         recorded after this pass's instant belongs to the next pass, and
         letting it in here would pair a future anchor with this pass's
-        evidence capture.
+        evidence capture. ``journal_floor_pre`` is the evidence epoch the
+        caller read IMMEDIATELY after acquiring the fence — before this
+        read, before the capture, before planning, before any write — so
+        the seal's journal-window check covers every evidence mutation
+        that lands after the pass's very first input observation
+        (candidate-8 CRITICAL: a floor read after planning left every
+        planner-input mutation during derive/capture/plan below the
+        window, verifiable-by-luck and permanently consumable).
         """
         expected_venues = inputs.expected_venues
         as_of = inputs.pass_as_of
@@ -941,18 +1054,18 @@ class PortfolioPnlSnapshotter:
                     self._mint_identity_logged,
                     wallet,
                     "no executor-backed spot venues (pinned equities token-mint identity); "
-                    "unsupported",
+                    "retiring the anchored scope under the empty basket",
                     reason=_SCOPE_SKIP_MINT_IDENTITY,
                 )
             else:
                 self._log_once(
                     self._unsupported_logged,
                     wallet,
-                    "no spot venues (futures-only); unsupported",
+                    "no spot venues under the current topology; the anchored scope "
+                    "keeps passing so history retires to withheld honestly",
                     reason=_SCOPE_SKIP_NO_SPOT_VENUES,
                 )
-            return False
-        ctx = await self._build_scope_context(repo, wallet, anchor, expected_venues, as_of)
+        ctx = await self._build_scope_context(repo, wallet, anchor, inputs)
         return await self._sample_scope(repo, ctx)
 
     async def _build_scope_context(
@@ -960,8 +1073,7 @@ class PortfolioPnlSnapshotter:
         repo: Repository,
         wallet: str,
         anchor: PortfolioPnlAnchorRow,
-        expected_venues: frozenset[str],
-        as_of: datetime,
+        inputs: _FencedScopeInputs,
     ) -> _ScopeContext:
         """Assemble the immutable per-scope binding, reading durable progress.
 
@@ -1010,13 +1122,15 @@ class PortfolioPnlSnapshotter:
             scope=scope,
             query=query,
             t0=t0,
-            expected_venues=expected_venues,
-            as_of=as_of,
+            expected_venues=inputs.expected_venues,
+            as_of=inputs.pass_as_of,
             last_minute=last_minute,
             durable_baseline=durable_baseline,
             stale_version=stale_version,
             pinned_replay_options=pinned_replay_options,
-            sealed_horizon=as_of.replace(second=0, microsecond=0) - _LATENESS_WINDOW,
+            sealed_horizon=inputs.pass_as_of.replace(second=0, microsecond=0) - _LATENESS_WINDOW,
+            journal_floor_pre=inputs.journal_floor_pre,
+            pass_lock=inputs.pass_lock,
         )
 
     def _log_once(self, seen: set[str], wallet: str, detail: str, *, reason: str) -> None:
@@ -1034,6 +1148,21 @@ class PortfolioPnlSnapshotter:
     def _scope_key(self, ctx: _ScopeContext) -> str:
         """Return the in-memory baseline key for one scope."""
         return "|".join((ctx.wallet_public_id, _LIVE_MODE, _USD, ctx.query.epoch_public_id))
+
+    def _seal_scope_key(self, ctx: _ScopeContext) -> str:
+        """Return the DURABLE seal-cursor key: a full SHA-256 hex digest.
+
+        The human-readable scope tuple is 82 characters for production
+        UUID-shaped ids, which overflows the ``pnl_scope_seals`` key
+        column's ``VARCHAR(64)`` on PostgreSQL (candidate-8 CRITICAL:
+        SQLite's advisory typing and short test keys masked it). The
+        64-hex digest fits the column exactly, follows the intent-key
+        precedent, and a new anchor epoch yields a NEW digest — a fresh
+        cursor whose first seal starts from journal epoch zero, which
+        demands the maximal window rather than trusting an orphaned
+        cursor.
+        """
+        return hashlib.sha256(self._scope_key(ctx).encode()).hexdigest()
 
     async def _sample_scope(self, repo: Repository, ctx: _ScopeContext) -> bool:
         """Catch up and recompute-forward any late-fill or self-heal correction.
@@ -1081,7 +1210,9 @@ class PortfolioPnlSnapshotter:
         baseline = self._baselines.get(scope_key, ctx.durable_baseline)
         self._pass_baseline = dict(baseline)
         early_start = await self._early_recompute_start(repo, ctx)
-        if early_start is not None and not await self._write_recompute_intent(ctx, early_start):
+        if early_start is not None and not await self._write_recompute_intent(
+            repo, ctx, early_start
+        ):
             return True
         window = plan_catchup_window(
             ctx.as_of, ctx.last_minute, ctx.t0, finalization_lag=_LATENESS_WINDOW
@@ -1117,8 +1248,10 @@ class PortfolioPnlSnapshotter:
     async def _seal_scope_pass(self, repo: Repository, ctx: _ScopeContext) -> bool:
         """Verify every generation after the pass's LAST mutation, then seal.
 
-        The seal opens by recording the journal floor ``J_pre`` (the
-        transactional evidence epoch BEFORE any verification read), then
+        The journal floor ``J_pre`` is NOT read here: it was recorded by
+        :meth:`_process_wallet` immediately after the fence acquisition,
+        before every derive/capture/plan/write of the pass (candidate-8
+        CRITICAL), and arrives as ``ctx.journal_floor_pre``. The seal
         checks three verification generations, and finally hands the
         linearizable step to :meth:`Repository.seal_pnl_scope_pass`: ONE
         transaction that locks the epoch row every evidence writer's
@@ -1143,21 +1276,21 @@ class PortfolioPnlSnapshotter:
         Returns:
             Whether the pass was refused at the seal (the flip case).
         """
-        journal_floor = await repo.read_pnl_evidence_epoch()
+        journal_floor = ctx.journal_floor_pre
         if not await revalidate_wallet_pnl_series_read_evidence(
             repo, ctx.wallet_public_id, _LIVE_MODE, ctx.pinned_replay_options
         ):
             self._log_class(ctx.wallet_public_id, "recompute_revalidation")
-            await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
+            await self._write_recompute_intent(repo, ctx, ctx.t0 + _MINUTE)
             return True
         output_start = await self._verify_staged_outputs(repo, ctx)
         if output_start is not None:
             self._log_class(ctx.wallet_public_id, "output_revalidation", output_start)
-            await self._write_recompute_intent(ctx, max(ctx.t0 + _MINUTE, output_start))
+            await self._write_recompute_intent(repo, ctx, max(ctx.t0 + _MINUTE, output_start))
             return True
         if not await self._revalidate_fenced_topology(repo, ctx):
             self._log_class(ctx.wallet_public_id, "topology_revalidation")
-            await self._write_recompute_intent(ctx, ctx.t0 + _MINUTE)
+            await self._write_recompute_intent(repo, ctx, ctx.t0 + _MINUTE)
             return True
         return await self._seal_atomically(repo, ctx, journal_floor)
 
@@ -1177,8 +1310,9 @@ class PortfolioPnlSnapshotter:
         self._sequence += 1
         key = self._recompute_intent_key(ctx)
         outcome = await repo.seal_pnl_scope_pass(
-            PnlScopeSealRequest(
-                scope_key=self._scope_key(ctx),
+            fence=ctx.pass_lock,
+            request=PnlScopeSealRequest(
+                scope_key=self._seal_scope_key(ctx),
                 wallet_public_id=ctx.wallet_public_id,
                 intent_key=key,
                 expected_pass=self._recompute_intent_pass.get(key),
@@ -1187,10 +1321,13 @@ class PortfolioPnlSnapshotter:
                 bus_time=self._clock(),
                 session_id=self._session_id,
                 sequence_id=self._sequence,
-            )
+            ),
         )
         if outcome.sealed:
             return False
+        if outcome.reason == "cursor_regression":
+            self._log_class(ctx.wallet_public_id, "cursor_regression")
+            return True
         if outcome.reason == "journal_hit":
             invalidation = outcome.invalidation
             earliest = invalidation.earliest_data_time if invalidation is not None else None
@@ -1200,7 +1337,7 @@ class PortfolioPnlSnapshotter:
                 else ctx.t0 + _MINUTE
             )
             self._log_class(ctx.wallet_public_id, "evidence_journal", start)
-            await self._write_recompute_intent(ctx, start)
+            await self._write_recompute_intent(repo, ctx, start)
             return True
         self._log_class(ctx.wallet_public_id, "intent_generation")
         return True
@@ -1238,7 +1375,12 @@ class PortfolioPnlSnapshotter:
         A credentials or mint-pin change mid-pass alters which venues the
         planner expects, which is valuation-affecting the same way evidence
         is. Comparing the venue set suffices: the mint-exclusion flag only
-        matters on the empty-venues skip path, which never reaches a seal.
+        changes which notice is logged, never what is written.
+
+        The journal floor and the fence carried into the fresh derivation
+        are the pass's own — this call re-derives the TOPOLOGY, not a new
+        pass, so reusing them keeps the comparison about the one thing it
+        is meant to test.
 
         Args:
             repo: The repository the fresh derivation reads through.
@@ -1247,8 +1389,10 @@ class PortfolioPnlSnapshotter:
         Returns:
             ``True`` when the wallet still resolves to the same venue set.
         """
-        fresh = await self._derive_fenced_inputs(repo, ctx.wallet_public_id)
-        return fresh is not None and fresh.expected_venues == ctx.expected_venues
+        fresh = await self._derive_fenced_inputs(
+            repo, ctx.wallet_public_id, ctx.journal_floor_pre, ctx.pass_lock
+        )
+        return fresh.expected_venues == ctx.expected_venues
 
     async def _early_recompute_start(self, repo: Repository, ctx: _ScopeContext) -> datetime | None:
         """Return the earliest PERISHABLE recompute candidate, before catch-up.
@@ -1287,7 +1431,7 @@ class PortfolioPnlSnapshotter:
         no data-time demands the maximal window outright. A scope never
         sealed inspects the journal from epoch zero.
         """
-        seal_state = await repo.read_pnl_scope_seal(self._scope_key(ctx))
+        seal_state = await repo.read_pnl_scope_seal(self._seal_scope_key(ctx))
         floor_epoch = seal_state.sealed_epoch if seal_state is not None else 0
         invalidation = await repo.find_pnl_evidence_invalidation(
             ctx.wallet_public_id, floor_epoch, ctx.sealed_horizon
@@ -1470,7 +1614,7 @@ class PortfolioPnlSnapshotter:
         Returns:
             Whether the pass aborted (a blocking chunk or an apply conflict).
         """
-        if not await self._write_recompute_intent(ctx, start):
+        if not await self._write_recompute_intent(repo, ctx, start):
             return True
         rows = await repo.get_active_portfolio_pnl_samples_any_version(ctx.scope, start, tip)
         current = {row["point_time"]: row for row in rows}
@@ -1539,7 +1683,9 @@ class PortfolioPnlSnapshotter:
             return floor
         return parsed
 
-    async def _write_recompute_intent(self, ctx: _ScopeContext, start: datetime) -> bool:
+    async def _write_recompute_intent(
+        self, repo: Repository, ctx: _ScopeContext, start: datetime
+    ) -> bool:
         """Durably record the pass's start BEFORE preflight; ``False`` refuses.
 
         Ordering is the contract, twice over (both reviewer-caught): the
@@ -1549,20 +1695,31 @@ class PortfolioPnlSnapshotter:
         writes nothing while the trigger that scheduled the pass can be
         perishable (a self-heal row exactly on the lookback cutoff ages out
         one tick later; a crash or cancellation mid-preflight behaves the
-        same). Without a settings service there is nowhere durable to put it,
-        so the pass refuses fail-closed instead of running crash-unsafely —
-        the production wiring always provides the service.
+        same). Without a settings service there is nowhere durable to READ
+        it back, so the pass refuses fail-closed instead of running
+        crash-unsafely — the production wiring always provides the service.
+
+        The write itself is the repository's atomic MIN-FOLD on the pass
+        write plane (candidate-8): the fold runs row-locked in one
+        transaction ON THE FENCE HANDLE, so a stale holder that lost its
+        fence can neither raise the folded minimum nor clear another
+        writer's protection — its fold raises on the dead handle instead.
         """
         if self._settings_service is None:
             self._log_class(ctx.wallet_public_id, "recompute_intent_unavailable")
             return False
         key = self._recompute_intent_key(ctx)
-        standing = await self._read_recompute_intent(ctx)
-        earliest = start if standing is None else min(standing, start)
         generation = str(uuid7())
-        await self._settings_service.update_setting(
+        self._sequence += 1
+        await repo.fold_pnl_recompute_intent(
             key,
-            {"start": earliest.isoformat(), "pass": generation},
+            start,
+            generation,
+            floor=ctx.t0 + _MINUTE,
+            bus_time=self._clock(),
+            session_id=self._session_id,
+            sequence_id=self._sequence,
+            fence=ctx.pass_lock,
         )
         self._recompute_intent_pass[key] = generation
         return True
@@ -1713,7 +1870,7 @@ class PortfolioPnlSnapshotter:
         self, repo: Repository, ctx: _ScopeContext, rows: list[PortfolioPnlSampleRow]
     ) -> bool:
         """Insert the restored minutes via the batch writer; report any conflict (P1/B1)."""
-        outcome = await repo.record_portfolio_pnl_samples(rows, ctx.scope)
+        outcome = await repo.record_portfolio_pnl_samples(rows, ctx.scope, fence=ctx.pass_lock)
         if outcome["conflicts"]:
             self._log_class(ctx.wallet_public_id, "recompute_insert", outcome["conflicts"])
             return True
@@ -1737,6 +1894,7 @@ class PortfolioPnlSnapshotter:
                 replacement,
                 derived_suffix_reconciliation=True,
                 expected_public_id=existing["public_id"],
+                fence=ctx.pass_lock,
             )
             return False
         except PortfolioPnlSampleConflictError:
@@ -1789,10 +1947,10 @@ class PortfolioPnlSnapshotter:
             rows = [self._to_row(sample, ctx, watermarks_json) for sample in plan.samples]
             if not intent_written:
                 start = self._catchup_continuation_start(ctx, rows[0]["point_time"])
-                if not await self._write_recompute_intent(ctx, start):
+                if not await self._write_recompute_intent(repo, ctx, start):
                     return True
                 intent_written = True
-            outcome = await repo.record_portfolio_pnl_samples(rows, ctx.scope)
+            outcome = await repo.record_portfolio_pnl_samples(rows, ctx.scope, fence=ctx.pass_lock)
             if outcome["conflicts"]:
                 self._log_class(ctx.wallet_public_id, "catchup_conflict", outcome["conflicts"])
                 self._report_withheld(ctx.wallet_public_id, withheld, committed)

@@ -5901,7 +5901,7 @@ class PnlEvidenceJournal(Base):
     epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
     source: Mapped[str] = mapped_column(String(64), nullable=False)
     wallet_scope: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    dependency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dependency_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
     data_time: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
 
 
@@ -5914,6 +5914,24 @@ class PnlScopeSeal(Base):
     hits at or below ``sealed_through`` re-arm history, hits in the newly
     closing band force a recompute of that band BEFORE the cursor may
     advance.
+
+    Journal ``dependency_key`` is ``String(256)`` deliberately, not 128: the
+    widest journaled source column is ``shard_key`` at 256, and a paper-mode
+    shard key carries an unbounded strategy tag. The journal trigger runs
+    AFTER the write INSIDE the writer's transaction, so on PostgreSQL a
+    truncation would abort THE WRITER — fail-closed in the wrong place,
+    silently disabling the venue-event channel rather than protecting P&L
+    (candidate-8 HIGH; SQLite does not enforce VARCHAR width at all, so a
+    green SQLite suite proved nothing here).
+
+    ``scope_key`` is the full 64-character SHA-256 digest of the scope
+    tuple, never the readable tuple itself: production wallet and epoch
+    identifiers are UUIDs, so the readable form runs to 82 characters and
+    the first production seal would have overflowed this column on
+    PostgreSQL (candidate-8 CRITICAL; SQLite's advisory typing and short
+    test keys hid it). ``sealed_through`` only ever moves FORWARD — the
+    seal transaction refuses a request below the stored value rather than
+    rewinding a horizon a host clock regression would otherwise erase.
     """
 
     __tablename__ = "pnl_scope_seals"
@@ -5940,7 +5958,7 @@ def _install_pnl_evidence_journal_triggers_hook(
 ) -> None:
     """Install the evidence-journal triggers after a full ``create_all``.
 
-    The triggers reference fourteen source tables plus the journal and
+    The triggers reference eighteen source tables plus the journal and
     epoch tables, so a per-table hook cannot order them; the metadata-level
     hook fires once after the whole ``create_all`` pass. Guarded on the
     journal table actually existing (a partial ``create_all`` over a subset
