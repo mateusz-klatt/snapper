@@ -562,72 +562,104 @@ class TestPerWalletExecutorTopics:
         assert rows == []
 
 
-class TestScheduledClosureIsNotDegradation:
-    """A venue that is closed is silent on purpose."""
+class TestAClosedVenueStillReportsItsOwnFailures:
+    """A shut market stops the feed, not the writer."""
 
     @pytest.mark.asyncio
-    async def test_a_closed_market_never_opens_the_gate(self) -> None:
-        """Expected silence must not read as three degraded heartbeats.
+    async def test_a_write_failure_during_a_scheduled_closure_still_pages(self) -> None:
+        """Silence outside a session is expected; a failed write never is.
 
-        Given: three consecutive non-healthy heartbeats that each carry
-            ``market_closed=True``,
+        Given: three non-healthy heartbeats from a session venue, each carrying
+            ``market_closed=True`` because the exchange is shut,
         When: the rule evaluates them,
-        Then: nothing fires — the venue is in a scheduled closure, which is the
-            correct state of the world rather than a fault.
+        Then: the alert fires.
 
-        MEASURED. `kraken_equities` is a session market and produced 80 of one
-        day's 340 alerts, one per hour for sixteen consecutive night hours. The
-        publisher already knew: `HeartbeatData.market_closed` is set at
-        `publishers/base.py:4685` and the console renders "Rynek zamknięty".
-        This rule simply never read it. Removing the branch restores the
-        sixteen-hour nightly page.
+        MEASURED, and this is why the earlier suppression had to go. The
+        publisher raises WARNING for exactly two causes — ``publishers/base.py``
+        sets it when any ``_flush_errors`` counter is non-zero or when
+        ``venue_health.degraded`` — and neither is caused by the calendar.
+        ``market_closed`` is computed independently, on the same frame. So the
+        only heartbeats that could ever reach a market-closed suppression were
+        ones reporting a genuine write failure or a degraded venue during a
+        closure, and suppressing those is the one thing it must not do.
+
+        The nightly page it was written to stop came from expected SILENCE, and
+        silence never sets WARNING on this path in the first place — that gap is
+        closed at the emitter, not by making the alert rule deaf.
         """
         rule = CriticalSystemErrorRule()
         repo = MagicMock()
         repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         now = _base_now()
+        topic = "system.heartbeats.feed.kraken_equities"
 
-        rows = []
+        rows: list[object] = []
         for offset in (0, 30, 60):
             rows = await rule.evaluate(
-                "system.heartbeats.marketdata.kraken_equities",
-                _heartbeat(market_closed=True),
+                topic,
+                _heartbeat(market_closed=True, component="feed"),
                 repo,
                 now + timedelta(seconds=offset),
             )
 
-        assert rows == []
+        assert len(rows) == 1
 
     @pytest.mark.asyncio
-    async def test_a_closure_resets_a_window_an_open_market_had_opened(self) -> None:
-        """Reopening the count is the point, not merely skipping one frame.
+    async def test_a_closure_frame_no_longer_resets_a_window(self) -> None:
+        """A closure in the middle of a fault must not restart the count.
 
         Given: two non-healthy heartbeats while the market is open, then one
-            carrying ``market_closed=True``, then two more while open,
+            carrying ``market_closed=True``, then a fourth,
         When: the rule evaluates them in order,
-        Then: nothing fires, because the closure cleared the window and only two
-            open-market heartbeats follow it.
+        Then: the gate opens on the third distinct evaluation, closure included.
 
-        Without the reset, a closure frame in the middle of a burst would be
-        skipped while the two around it still summed to the threshold — which is
-        the same off-by-one that lets a single event satisfy a gate meant for
-        three.
+        The removed branch treated a closure as proof that nothing is wrong,
+        which meant a fault spanning a session boundary had its evidence thrown
+        away at exactly the moment it was about to be reported.
         """
         rule = CriticalSystemErrorRule()
         repo = MagicMock()
         repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         now = _base_now()
-        topic = "system.heartbeats.marketdata.kraken_equities"
+        topic = "system.heartbeats.feed.kraken_equities"
 
-        await rule.evaluate(topic, _heartbeat(), repo, now)
-        await rule.evaluate(topic, _heartbeat(), repo, now + timedelta(seconds=10))
-        await rule.evaluate(
-            topic, _heartbeat(market_closed=True), repo, now + timedelta(seconds=20)
+        await rule.evaluate(topic, _heartbeat(component="feed"), repo, now)
+        await rule.evaluate(topic, _heartbeat(component="feed"), repo, now + timedelta(seconds=10))
+        rows = await rule.evaluate(
+            topic,
+            _heartbeat(market_closed=True, component="feed"),
+            repo,
+            now + timedelta(seconds=20),
         )
-        await rule.evaluate(topic, _heartbeat(), repo, now + timedelta(seconds=30))
-        rows = await rule.evaluate(topic, _heartbeat(), repo, now + timedelta(seconds=40))
+
+        assert len(rows) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_healthy_heartbeat_still_resets_the_window(self) -> None:
+        """The one reset that survives is the one that means nothing is wrong.
+
+        Given: two non-healthy heartbeats, then a healthy one, then two more,
+        When: the rule evaluates them in order,
+        Then: nothing fires, because the healthy frame cleared the window.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        now = _base_now()
+        topic = "system.heartbeats.feed.kraken_equities"
+
+        await rule.evaluate(topic, _heartbeat(component="feed"), repo, now)
+        await rule.evaluate(topic, _heartbeat(component="feed"), repo, now + timedelta(seconds=10))
+        await rule.evaluate(
+            topic, _heartbeat("healthy", component="feed"), repo, now + timedelta(seconds=20)
+        )
+        await rule.evaluate(topic, _heartbeat(component="feed"), repo, now + timedelta(seconds=30))
+        rows = await rule.evaluate(
+            topic, _heartbeat(component="feed"), repo, now + timedelta(seconds=40)
+        )
 
         assert rows == []
 

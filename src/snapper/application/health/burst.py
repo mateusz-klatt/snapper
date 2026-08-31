@@ -31,6 +31,35 @@ BURST_FRAME_COUNT: Final[int] = 3
 BURST_FRAME_SPACING_SECONDS: Final[float] = 2.0
 """Delay between frames of one burst."""
 
+EVALUATION_WINDOW_SECONDS: Final[float] = 600.0
+"""How long the alert rule keeps a non-healthy observation before dropping it.
+
+The producer side of this module and the consumer that counts its evaluations
+used to own private copies of this number, and nothing connected them. They
+drifted, and the drift was invisible because each side was internally
+consistent."""
+
+INDEPENDENT_EVALUATIONS_REQUIRED: Final[int] = 3
+"""Distinct evaluations the alert gate demands before it fires."""
+
+MAX_REBURST_PERIOD_SECONDS: Final[float] = EVALUATION_WINDOW_SECONDS / (
+    INDEPENDENT_EVALUATIONS_REQUIRED - 1
+)
+"""Longest re-burst period that can ever open the gate.
+
+A LEVEL-TRIGGERED emitter — one that repeats a burst for as long as a condition
+holds — publishes ONE evaluation identity per burst, by construction of
+:func:`burst_frames`. So the gate opens only if
+``INDEPENDENT_EVALUATIONS_REQUIRED`` bursts coexist inside
+``EVALUATION_WINDOW_SECONDS``, which bounds the period at the window divided by
+one fewer than the threshold: the first and last of three bursts are two periods
+apart.
+
+Repeat more slowly than this and the earliest evaluation is pruned before the
+latest arrives, so the count never reaches the threshold and the condition can
+never page — no matter how long it lasts. That is not a tuning question. It is
+the difference between an alert that is late and an alert that does not exist."""
+
 
 async def burst_frames(*, degraded: bool) -> AsyncIterator[str]:
     """Iterate one burst, yielding the evaluation identity shared by its frames.

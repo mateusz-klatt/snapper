@@ -6,6 +6,8 @@ from typing import Final
 
 from loguru import logger
 
+from snapper.application.health.burst import EVALUATION_WINDOW_SECONDS
+from snapper.application.health.burst import INDEPENDENT_EVALUATIONS_REQUIRED
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.json_types import JsonValue
@@ -16,8 +18,13 @@ from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.schemas.messages import parse_message
 
-_CONSECUTIVE_WARNING_THRESHOLD = 3
-_ROLLING_WINDOW_SECONDS = 600
+_CONSECUTIVE_WARNING_THRESHOLD = INDEPENDENT_EVALUATIONS_REQUIRED
+_ROLLING_WINDOW_SECONDS = int(EVALUATION_WINDOW_SECONDS)
+"""The gate and its window are the producer's contract, not this rule's private
+choice. They live in :mod:`snapper.application.health.burst` beside the burst
+that has to satisfy them, so a change to either is visibly a change to both.
+The window is kept an int because it reaches every i18n catalog through the
+``%lld`` placeholder in ``body_loc_args``."""
 
 _ROLLING_COOLDOWN_SECONDS = 3600
 """In-memory minimum spacing between fires for one component instance.
@@ -147,42 +154,6 @@ class CriticalSystemErrorRule(AlertRule):
         self._rolling_window: dict[tuple[str, str], list[tuple[datetime, str, str]]] = {}
         self._last_fired: dict[tuple[str, str], datetime] = {}
 
-    def _window_resets(self, data: HeartbeatData, component: str, name: str) -> bool:
-        """Whether this heartbeat clears the rolling window instead of extending it.
-
-        Two states reset it, and both mean the same thing: nothing is wrong right
-        now. A HEALTHY heartbeat is the obvious one. A venue in a SCHEDULED
-        CLOSURE is the one this rule missed — silence from a session market
-        outside its session is the correct state of the world, and counting it as
-        degradation produced one page per hour for sixteen consecutive night
-        hours on ``kraken_equities``.
-
-        Resetting rather than skipping is deliberate. A skipped frame would leave
-        the heartbeats on either side of it still summing to the threshold, which
-        is the same off-by-one that lets a single event satisfy a gate meant for
-        three independent ones.
-
-        Args:
-            data: The parsed heartbeat.
-            component: Emitting component, for the log line only.
-            name: Emitter instance, for the log line only.
-
-        Returns:
-            ``True`` when the window must be cleared and nothing evaluated.
-        """
-        if data.status == HealthStatusEnum.HEALTHY:
-            return True
-        if not data.market_closed:
-            return False
-        logger.debug(
-            "critical_system_error: {comp}/{nm} reported {st} while its venue is in a"
-            " scheduled closure — expected silence, not degradation",
-            comp=component,
-            nm=name,
-            st=data.status,
-        )
-        return True
-
     async def evaluate(
         self,
         topic: str,
@@ -227,7 +198,7 @@ class CriticalSystemErrorRule(AlertRule):
         if not isinstance(data, HeartbeatData):
             return []
         state_key = (component, name)
-        if self._window_resets(data, component, name):
+        if data.status == HealthStatusEnum.HEALTHY:
             self._rolling_window.pop(state_key, None)
             return []
         window = self._rolling_window.setdefault(state_key, [])

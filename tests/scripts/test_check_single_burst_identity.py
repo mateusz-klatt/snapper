@@ -74,6 +74,41 @@ def test_a_module_declaring_its_own_burst_constant_is_refused(project: Path) -> 
     assert burst.main() == 1
 
 
+def test_a_helper_call_elsewhere_does_not_excuse_a_rogue_loop(project: Path) -> None:
+    """One compliant function must not vouch for the whole file.
+
+    Given: a module that iterates burst_frames in one function AND hand-rolls a
+        sleeping frame loop in another,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    The check used to test the helper's NAME against the whole file text and
+    skip the module on a hit — and every compliant emitter carries exactly that
+    text in its own import line. So the four real emitters had all disarmed
+    their own loop scan, and a module could be half compliant and pass whole.
+    """
+    (project / "mixed.py").write_text(
+        '"""Mixed."""\n\n'
+        "import asyncio\n\n"
+        "from snapper.application.health.burst import burst_frames\n"
+        "from snapper.messaging.topics.builders import heartbeat_topic\n\n\n"
+        "async def compliant() -> None:\n"
+        '    """Compliant."""\n'
+        "    topic = heartbeat_topic('a', 'b')\n"
+        "    async for evaluation_id in burst_frames(degraded=True):\n"
+        "        await send(topic, HeartbeatData(meta={'evaluation_id': evaluation_id}))\n\n\n"
+        "async def rogue() -> None:\n"
+        '    """Rogue."""\n'
+        "    topic = heartbeat_topic('a', 'b')\n"
+        "    for _ in range(3):\n"
+        "        frame = HeartbeatData(meta={})\n"
+        "        await send(topic, frame)\n"
+        "        await asyncio.sleep(2.0)\n",
+        encoding="utf-8",
+    )
+    assert burst.main() == 1
+
+
 def test_a_hand_rolled_burst_loop_is_refused(project: Path) -> None:
     """The shape that escaped a constant-only check.
 

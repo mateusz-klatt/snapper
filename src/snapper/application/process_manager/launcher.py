@@ -35,6 +35,7 @@ import psutil
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.health.burst import MAX_REBURST_PERIOD_SECONDS
 from snapper.application.health.burst import burst_frames
 from snapper.application.process_manager.config_resolver import VALID_PROCESS_MODES
 from snapper.application.process_manager.config_resolver import get_process_configs
@@ -118,16 +119,26 @@ _RESTART_HEALTHY_UPTIME_S: Final[float] = 120.0
 _TOTAL_RESET_UPTIME_S: Final[float] = 1200.0
 _MAX_RESTART_ATTEMPTS: Final[int] = 6
 
-_PARK_REBURST_PERIOD_S: Final[float] = 3600.0
+_PARK_REBURST_PERIOD_S: Final[float] = MAX_REBURST_PERIOD_SECONDS / 2
 """Pause between repeated park bursts while a name stays parked.
 
-A one-shot burst could be lost forever: the notify sidecar holds its
-3-consecutive window only in memory, so a restart that swallows even one
-burst frame would silently drop the only page a parked executor ever
-gets. Re-bursting hourly makes parked alerting level-triggered (it
-survives sidecar restarts) while the rule's dedup caps pages at about
-one per hour; an accepted parking stops the loop via the per-frame gate
-and the unpark cancellation."""
+A one-shot burst could be lost forever: the notify sidecar holds its window
+only in memory, so a restart that swallowed even one burst frame would silently
+drop the only page a parked executor ever gets. Re-bursting makes parked
+alerting level-triggered, so it survives a sidecar restart; an accepted parking
+stops the loop via the per-frame gate and the unpark cancellation.
+
+The period is DERIVED, and it was wrong when it was chosen by hand. Every frame
+of one burst carries one evaluation identity, so a re-bursting emitter
+contributes exactly one evaluation per period. At the previous hourly value the
+consumer's ten-minute window had already discarded the previous evaluation
+before the next burst arrived, so the count never passed one and a parked
+executor could NEVER page — the alert was not late, it did not exist. Half of
+:data:`MAX_REBURST_PERIOD_SECONDS` leaves margin for a late frame while keeping
+three evaluations inside one window.
+
+Paging rate is bounded by the rule's own dedup and cooldown, not by this
+period, so shortening it does not reintroduce hourly noise."""
 
 _RECONCILE_START_FAILURE_BUDGET: Final[int] = 5
 """Consecutive failed reconcile-driven starts before a config is parked.

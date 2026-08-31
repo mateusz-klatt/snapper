@@ -24,6 +24,14 @@ this check today. The second shape exists only because the first was
 insufficient — a constant-only search reported three emitters when there were
 four — so the honest reading of a clean run is that the two known routes are
 shut, and the count of routes is not known to be two.
+
+The scan is per LOOP, deliberately, not per module. An earlier version skipped a
+whole file as soon as the text ``burst_frames`` appeared anywhere in it, which
+every compliant emitter satisfies with its own import line — so a module could
+iterate the helper in one function, hand-roll a burst in another, and pass. The
+skip was also worth nothing: with it removed, no compliant emitter trips the loop
+detector, because the sleep lives inside the helper rather than in the caller's
+loop body.
 """
 
 import ast
@@ -139,8 +147,6 @@ def main() -> int:
         tree = ast.parse(source, filename=str(path))
         for lineno, name in _declares_burst_constant(tree):
             violations.append((path.as_posix(), lineno, f"declares its own burst constant {name}"))
-        if HELPER_CALL in source:
-            continue
         for lineno in _sleeps_in_a_loop(tree):
             violations.append(
                 (path.as_posix(), lineno, "sleeps inside a loop without using burst_frames()")
@@ -153,7 +159,9 @@ def main() -> int:
     print("  Every frame of one burst must carry one evaluation identity. Iterate")
     print(f"  {HELPER_CALL}() from {HELPER_MODULE}, which hands out the loop and the")
     print("  identity together, so a burst cannot be published without one.")
-    print("  SCOPE, stated rather than implied: this recognises exactly TWO spellings")
+    print("  SCOPE, stated rather than implied: the check is per LOOP, not per module —")
+    print("  a file may iterate the helper in one function and still be refused for a")
+    print("  hand-rolled loop in another. It recognises exactly TWO spellings")
     print("  of a hand-rolled burst — a module-level frame-count constant, and a `for`")
     print("  loop that both sleeps and builds a HeartbeatData. A `while`, a comprehension")
     print("  or gather, a helper one call away, or a repeat with no sleep would all pass")
