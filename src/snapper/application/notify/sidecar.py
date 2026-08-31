@@ -89,6 +89,26 @@ def _backoff_seconds(attempt_number: int) -> float:
     return min(scaled, _BACKOFF_CAP_S)
 
 
+def _is_decade(count: int) -> bool:
+    """Whether ``count`` is a power of ten, so the cadence never runs out.
+
+    Args:
+        count: Consecutive failures recorded for one delivery, 1-based.
+
+    Returns:
+        Whether this occurrence falls on a reporting boundary.
+
+    Integer-exact by construction: a decimal power of ten is the only positive
+    integer equal to ten raised to one less than its own digit count. A literal
+    table has to stop somewhere, and wherever it stops the condition goes
+    silent exactly when it has already lasted longest. ``math.log10`` is
+    avoided because its rounding would make the boundary depend on float
+    representation rather than on the integer itself.
+    """
+    boundary: int = 10 ** (len(str(count)) - 1)
+    return count == boundary
+
+
 class NotifySidecar(RegisterableProcess):
     """ZMQ ``alerts.`` consumer + APNs fanout + outbox retry loop.
 
@@ -172,7 +192,7 @@ class NotifySidecar(RegisterableProcess):
         self._publisher = publisher
         self._stop_event = asyncio.Event()
         self._retry_task: asyncio.Task[None] | None = None
-        self._uncharged_attempts = 0
+        self._uncharged_attempts: dict[str, int] = {}
         self._registry = registry or load_default_registry()
         self._scope_revalidator = scope_revalidator or ScopeRevalidator(tracker=tracker)
         self._push_beta_provider = push_beta_provider
@@ -488,7 +508,7 @@ class NotifySidecar(RegisterableProcess):
                 apns_topic=self._apns_topic,
                 priority=_priority_to_apns(event["priority"]),
                 push_type="alert",
-                collapse_id=event.get("thread_key"),
+                collapse_id=event.get("thread_key") or delivery_public_id,
             )
         except Exception as exc:
             logger.warning(
@@ -685,30 +705,45 @@ class NotifySidecar(RegisterableProcess):
         It must not become an unbounded LOUD one either. A database that stays
         down produces one of these every tick, forever, and a line repeated
         every thirty seconds is how an operator learns to filter the channel it
-        appears on. :meth:`_report_uncharged_attempt` bounds the cadence
-        without hiding the condition.
+        appears on.
+
+        The warning below therefore sits on the charged path only, where it is
+        bounded by construction: a charged row receives a backoff or a terminal
+        ``failed`` within ``_RETRY_GIVE_UP_AFTER_ATTEMPTS`` attempts and then
+        stops being selected. The uncharged path is the unbounded one — it
+        leaves ``next_attempt_at`` NULL, so the eligibility query re-selects
+        that row on every tick for as long as the outage lasts. That path is
+        reported by :meth:`_report_uncharged_attempt` on a decade cadence
+        instead, and it carries the attempt's own error, so moving the warning
+        loses no information.
         """
         attempt_number = row["attempt_count"] + 1
-        logger.warning(
-            "sidecar: delivery {pid} raised on attempt {n}, charging the attempt: {err}",
-            pid=row["public_id"],
-            n=attempt_number,
-            err=exc,
-        )
+        delivery_public_id = row["public_id"]
         try:
             await self._schedule_retry_or_fail(
-                row["public_id"], attempt_number, f"raised: {exc}", now
+                delivery_public_id, attempt_number, f"raised: {exc}", now
             )
         except Exception as scheduling_error:
-            self._report_uncharged_attempt(row["public_id"], scheduling_error)
+            self._report_uncharged_attempt(delivery_public_id, exc, scheduling_error)
         else:
-            self._clear_uncharged_attempts()
+            logger.warning(
+                "sidecar: delivery {pid} raised on attempt {n}, charging the attempt: {err}",
+                pid=delivery_public_id,
+                n=attempt_number,
+                err=exc,
+            )
+            self._clear_uncharged_attempts(delivery_public_id)
 
-    def _report_uncharged_attempt(self, delivery_public_id: str, exc: Exception) -> None:
-        """Report a failure to record a failure, on a decade cadence.
+    def _report_uncharged_attempt(
+        self, delivery_public_id: str, attempt_error: Exception, exc: Exception
+    ) -> None:
+        """Report a failure to record a failure, on a decade cadence, per row.
 
         Args:
             delivery_public_id: The delivery whose attempt could not be charged.
+            attempt_error: What the attempt itself raised — the information the
+                charged path logs as a warning and this path would otherwise
+                drop.
             exc: Why recording failed.
 
         Logged on the first occurrence and then at each power of ten, so a
@@ -717,34 +752,50 @@ class NotifySidecar(RegisterableProcess):
         the first would risk the condition being missed; a line per tick
         guarantees the channel gets filtered, which is the same outcome by a
         different route.
+
+        The count is kept per delivery, not per process. A batch in which one
+        row cannot be charged while another can is ordinary — a constraint
+        violation or a concurrent cancel fails one write while its neighbours
+        commit — and a shared counter would let the neighbour's success
+        announce a recovery the failing row never had, then reset the cadence
+        so the failing row reports on every single tick instead of on decades.
         """
-        self._uncharged_attempts += 1
-        count = self._uncharged_attempts
-        decade = count in (1, 10, 100, 1_000, 10_000, 100_000)
-        if not decade:
+        count = self._uncharged_attempts.get(delivery_public_id, 0) + 1
+        self._uncharged_attempts[delivery_public_id] = count
+        if not _is_decade(count):
             return
         logger.error(
             "sidecar: could not record a failed attempt for delivery {pid};"
             " it stays due and will be retried next tick."
+            " The attempt itself raised {attempt_err}."
             " This has now happened {n} time(s) without a successful write: {err}",
             pid=delivery_public_id,
+            attempt_err=attempt_error,
             n=count,
             err=exc,
         )
 
-    def _clear_uncharged_attempts(self) -> None:
-        """Announce recovery once, so the outage has a visible end.
+    def _clear_uncharged_attempts(self, delivery_public_id: str) -> None:
+        """Announce recovery once for one delivery, so the outage has an end.
+
+        Args:
+            delivery_public_id: The delivery just recorded successfully, by
+                either the charged path or an ordinary successful attempt.
 
         A count that only ever rises tells an operator when something started
-        and never that it stopped.
+        and never that it stopped. Popping the key also bounds the dictionary:
+        an entry exists only while that delivery is mid-outage, and the
+        ordinary success path clears it on the first healthy tick.
         """
-        if not self._uncharged_attempts:
+        count = self._uncharged_attempts.pop(delivery_public_id, 0)
+        if not count:
             return
         logger.info(
-            "sidecar: recording failed attempts is working again after {n} failure(s)",
-            n=self._uncharged_attempts,
+            "sidecar: recording failed attempts for delivery {pid}"
+            " is working again after {n} failure(s)",
+            pid=delivery_public_id,
+            n=count,
         )
-        self._uncharged_attempts = 0
 
     async def _load_delivery(self, delivery_public_id: str) -> AlertDeliveryRow | None:
         """Load an active delivery row by public_id, None when closed / unknown.
@@ -942,6 +993,12 @@ class NotifySidecar(RegisterableProcess):
         two outcomes a returned error produces, because a raise is not a
         gentler kind of failure. One poisoned row cannot starve the rest of the
         batch, and it cannot outlive its own retry budget either.
+
+        A row that simply succeeds ends that row's uncharged run. Recovery
+        cannot be left to the charged path alone: once the database returns,
+        the ordinary attempt is the one that stops raising, so the charged path
+        is precisely the path that no longer runs. Clearing here is what makes
+        the end of an outage observable.
         """
         rows = await self._repo.list_deliveries_ready_for_retry(now)
         events_cache, devices_cache, languages_cache = await self._prefetch_caches_for_rows(rows)
@@ -956,6 +1013,8 @@ class NotifySidecar(RegisterableProcess):
                 )
             except Exception as exc:
                 await self._charge_failed_attempt(row, exc, now)
+            else:
+                self._clear_uncharged_attempts(row["public_id"])
 
 
 def _priority_to_apns(priority: str) -> int:

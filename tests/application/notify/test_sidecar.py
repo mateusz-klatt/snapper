@@ -31,6 +31,7 @@ from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.notify.sidecar import _backoff_seconds
 from snapper.application.notify.sidecar import _build_apns_payload
+from snapper.application.notify.sidecar import _is_decade
 from snapper.application.notify.sidecar import _priority_to_apns
 from snapper.core.json_types import JsonObject
 from snapper.data.models import KNOWN_TO_MAX
@@ -42,6 +43,7 @@ from snapper.data.repository_types import AlertDeliveryInsertRow
 from snapper.data.repository_types import AlertDeliveryRow
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import AlertEventRow
+from snapper.data.repository_types import NotificationDeviceRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -1901,26 +1903,35 @@ class TestRetryFailuresMakeProgress:
             await asyncio.wait_for(task, timeout=10.0)
 
     @pytest.mark.asyncio
-    async def test_a_persistent_write_failure_is_reported_on_a_decade_cadence(
-        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    async def test_a_persistent_write_failure_does_not_log_once_per_tick(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """An outage must stay visible without training the operator to filter it.
 
         Given: a delivery whose attempt raises and whose charge cannot be
             written, ticked eleven times,
-        When: the failures are counted,
-        Then: exactly two are reported — the first and the tenth.
+        When: every record at WARNING or above is captured through a real sink,
+        Then: exactly two name that delivery — the first failure and the tenth.
 
         A line every thirty seconds for the length of a database outage is how
         a channel becomes noise, and silence after the first risks the
         condition being missed entirely. The count rides along so a single line
         says how long it has been going.
+
+        The capture is deliberately a real ``logger.add`` sink and not a patch
+        of ``logger.error``. Patching one level is what let the earlier version
+        of this test pass while eleven warnings were emitted beside the two
+        errors it was watching: the spam this branch exists to remove was
+        invisible to the only assertion guarding it.
         """
         user = "019dbb34-f439-77bd-afa8-ee5321d60307"
         await _seed_user(repo, user)
         device_pid = await _seed_device(repo, user)
         event = await _seed_alert_event(repo, user)
-        await _seed_queued_delivery(
+        delivery_pid = await _seed_queued_delivery(
             repo,
             event_public_id=event["public_id"],
             device_public_id=device_pid,
@@ -1938,35 +1949,398 @@ class TestRetryFailuresMakeProgress:
 
         monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
         monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _boom)
-        reported: list[int] = []
-        monkeypatch.setattr(
-            logger, "error", lambda *_a, **kwargs: reported.append(kwargs.get("n", 0))
-        )
 
-        for _ in range(11):
-            await sidecar._run_retry_tick(_ts(1))
+        handler_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+        try:
+            for _ in range(11):
+                await sidecar._run_retry_tick(_ts(1))
+        finally:
+            logger.remove(handler_id)
 
-        assert reported == [1, 10]
+        about_this_row = [r for r in caplog.records if delivery_pid in r.getMessage()]
+        assert len(about_this_row) == 2
+        assert all(r.levelname == "ERROR" for r in about_this_row)
+        assert "1 time(s)" in about_this_row[0].getMessage()
+        assert "10 time(s)" in about_this_row[1].getMessage()
+        assert "database unreachable" in about_this_row[0].getMessage()
 
     @pytest.mark.asyncio
-    async def test_recovery_from_a_write_outage_is_announced_once(
+    async def test_recovery_is_announced_by_an_ordinary_successful_tick(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The end of an outage arrives on the path that stops raising.
+
+        Given: a delivery whose first tick could not be charged,
+        When: the database returns and the next tick attempts the row normally,
+        Then: recovery is announced for that delivery and its counter is gone.
+
+        Recovery cannot be left to the charged path. Once the database is back,
+        the ordinary attempt is the one that succeeds, so the charged path is
+        precisely the path that no longer runs — an outage announced only from
+        there would never be announced at all.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+        real_attempt = sidecar._attempt_on_queued_row
+        ticks = 0
+
+        async def _flaky(
+            row: AlertDeliveryRow,
+            now: datetime,
+            *,
+            events_cache: dict[str, AlertEventRow] | None = None,
+            devices_cache: dict[str, list[NotificationDeviceRow]] | None = None,
+            languages_cache: dict[str, str | None] | None = None,
+        ) -> None:
+            """Raise on the first tick only, then defer to the real attempt.
+
+            Args:
+                row: The due delivery row.
+                now: The tick timestamp.
+                events_cache: Prefetched alert events for the batch.
+                devices_cache: Prefetched devices for the batch.
+                languages_cache: Prefetched user languages for the batch.
+
+            Raises:
+                RuntimeError: on the first tick, standing in for an outage.
+            """
+            nonlocal ticks
+            ticks += 1
+            if ticks == 1:
+                raise RuntimeError("database unreachable")
+            await real_attempt(
+                row,
+                now,
+                events_cache=events_cache,
+                devices_cache=devices_cache,
+                languages_cache=languages_cache,
+            )
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Refuse to record the charge.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("database unreachable")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _flaky)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _boom)
+
+        handler_id = logger.add(caplog.handler, format="{message}", level="INFO")
+        try:
+            await sidecar._run_retry_tick(_ts(1))
+            await sidecar._run_retry_tick(_ts(2))
+        finally:
+            logger.remove(handler_id)
+
+        announced = [r for r in caplog.records if "is working again" in r.getMessage()]
+        assert len(announced) == 1
+        assert delivery_pid in announced[0].getMessage()
+        assert "after 1 failure(s)" in announced[0].getMessage()
+        assert sidecar._uncharged_attempts == {}
+
+    @pytest.mark.asyncio
+    async def test_a_recovering_row_does_not_clear_a_still_failing_row(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """One row's success must not speak for another row's outage.
+
+        Given: two due deliveries whose attempts both raise, where only the
+            second one's charge can be written,
+        When: eleven ticks run,
+        Then: the first is reported on its own decades and is never announced
+            as recovered.
+
+        A counter shared across the batch would let the second row's successful
+        charge announce a recovery the first row never had and reset the
+        cadence with it, so the first row would report on every tick forever —
+        the exact noise the throttle exists to prevent, produced by the
+        throttle itself.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        first_event = await _seed_alert_event(repo, user)
+        second_event = await _seed_alert_event(repo, user)
+        first = await _seed_queued_delivery(
+            repo,
+            event_public_id=first_event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        second = await _seed_queued_delivery(
+            repo,
+            event_public_id=second_event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+        real_schedule = sidecar._schedule_retry_or_fail
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Fail every attempt.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("database unreachable")
+
+        async def _schedule(
+            delivery_public_id: str, attempt_number: int, error_reason: str, now: datetime
+        ) -> None:
+            """Write the charge for the second row only.
+
+            Args:
+                delivery_public_id: The delivery being charged.
+                attempt_number: The attempt this charge records.
+                error_reason: Why the attempt failed.
+                now: The tick timestamp.
+
+            Raises:
+                RuntimeError: when the first row is the one being charged.
+            """
+            if delivery_public_id == first:
+                raise RuntimeError("database unreachable")
+            await real_schedule(delivery_public_id, attempt_number, error_reason, now)
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _schedule)
+
+        handler_id = logger.add(caplog.handler, format="{message}", level="INFO")
+        try:
+            for _ in range(11):
+                await sidecar._run_retry_tick(_ts(1))
+        finally:
+            logger.remove(handler_id)
+
+        reported = [
+            r
+            for r in caplog.records
+            if first in r.getMessage() and "could not record" in r.getMessage()
+        ]
+        assert len(reported) == 2
+        assert "1 time(s)" in reported[0].getMessage()
+        assert "10 time(s)" in reported[1].getMessage()
+        assert not [
+            r
+            for r in caplog.records
+            if first in r.getMessage() and "is working again" in r.getMessage()
+        ]
+        assert second not in sidecar._uncharged_attempts
+        assert sidecar._uncharged_attempts == {first: 11}
+
+    @pytest.mark.asyncio
+    async def test_two_uncharged_rows_are_counted_independently(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Each row's outage is its own, so each reports on its own decades.
+
+        Given: two due deliveries whose attempts and charges both raise,
+        When: eleven ticks run,
+        Then: each is reported exactly twice, on its own first and tenth.
+
+        A counter shared across the batch advances once per row per tick, so
+        with two rows it steps in twos: each row lands on a decade boundary at
+        most once by coincidence and the cadence stops meaning what it says.
+        The count in the line is only honest if it counts that one delivery.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        first_event = await _seed_alert_event(repo, user)
+        second_event = await _seed_alert_event(repo, user)
+        first = await _seed_queued_delivery(
+            repo,
+            event_public_id=first_event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        second = await _seed_queued_delivery(
+            repo,
+            event_public_id=second_event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Fail every attempt and every charge.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("database unreachable")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _boom)
+
+        handler_id = logger.add(caplog.handler, format="{message}", level="ERROR")
+        try:
+            for _ in range(11):
+                await sidecar._run_retry_tick(_ts(1))
+        finally:
+            logger.remove(handler_id)
+
+        for delivery_pid in (first, second):
+            lines = [r.getMessage() for r in caplog.records if delivery_pid in r.getMessage()]
+            assert len(lines) == 2
+            assert "1 time(s)" in lines[0]
+            assert "10 time(s)" in lines[1]
+        assert sidecar._uncharged_attempts == {first: 11, second: 11}
+
+    @pytest.mark.asyncio
+    async def test_the_cadence_keeps_reporting_past_the_literal_table(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The cadence must not run out while the condition is still running.
+
+        Given: a delivery already 999,999 uncharged ticks into an outage,
+        When: one more tick runs through the real loop,
+        Then: the millionth failure is reported.
+
+        A hand-written table of decades has to stop at some largest literal,
+        and past it the condition goes permanently silent — exactly when it has
+        lasted longest and matters most.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, _ = _make_sidecar(repo)
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            """Fail both the attempt and its charge.
+
+            Raises:
+                RuntimeError: always.
+            """
+            raise RuntimeError("database unreachable")
+
+        monkeypatch.setattr(sidecar, "_attempt_on_queued_row", _boom)
+        monkeypatch.setattr(sidecar, "_schedule_retry_or_fail", _boom)
+        sidecar._uncharged_attempts[delivery_pid] = 999_999
+
+        handler_id = logger.add(caplog.handler, format="{message}", level="ERROR")
+        try:
+            await sidecar._run_retry_tick(_ts(1))
+        finally:
+            logger.remove(handler_id)
+
+        assert [r for r in caplog.records if "1000000 time(s)" in r.getMessage()]
+
+    def test_only_powers_of_ten_are_reporting_boundaries(self) -> None:
+        """The boundary predicate is integer-exact and unbounded.
+
+        Given: counts around and far past the old literal ceiling,
+        When: each is tested for being a reporting boundary,
+        Then: exactly the powers of ten answer yes.
+
+        Computed rather than tabulated, and computed from the digit count
+        rather than from ``math.log10``, so the boundary is a property of the
+        integer instead of a property of its float representation.
+        """
+        assert [n for n in range(1, 1001) if _is_decade(n)] == [1, 10, 100, 1000]
+        assert _is_decade(1_000_000)
+        assert _is_decade(10**18)
+        assert not _is_decade(999_999)
+        assert not _is_decade(10**18 + 1)
+
+    @pytest.mark.asyncio
+    async def test_an_unrecorded_acceptance_resends_under_one_collapse_id(
         self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A count that only rises never tells anyone it stopped.
+        """A resend after an unrecorded acceptance must not double-notify.
 
-        Given: a charge that failed and then succeeds,
-        When: the next tick records it,
-        Then: recovery is logged once, and the counter is back to zero.
+        Given: an alert with no thread key, whose push APNs accepts but whose
+            acceptance cannot be written,
+        When: the next tick retries the still-queued row,
+        Then: both sends carry the same collapse id, so the device shows one.
+
+        Containing the write failure inside the retry loop turned a
+        once-per-restart duplicate into one per backoff window, so the fallback
+        collapse id is what keeps that containment from being a regression for
+        the user holding the phone.
         """
-        sidecar, _ = _make_sidecar(repo)
-        announced: list[int] = []
-        monkeypatch.setattr(
-            logger, "info", lambda *_a, **kwargs: announced.append(kwargs.get("n", 0))
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        assert event["thread_key"] is None
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
         )
+        sidecar, apns = _make_sidecar(repo)
+        real_sent = repo.mark_delivery_sent
+        calls = 0
 
-        sidecar._report_uncharged_attempt("delivery-1", RuntimeError("down"))
-        sidecar._clear_uncharged_attempts()
-        sidecar._clear_uncharged_attempts()
+        async def _flaky_sent(
+            public_id: str,
+            apns_id: str,
+            *,
+            transition_at: datetime,
+            session_id: str,
+            sequence_id: int,
+        ) -> None:
+            """Fail to record the first acceptance, then record normally.
 
-        assert announced == [1]
-        assert sidecar._uncharged_attempts == 0
+            Args:
+                public_id: The delivery being marked sent.
+                apns_id: The identifier APNs returned for the accepted push.
+                transition_at: SCD2 transition timestamp.
+                session_id: Writing session identity.
+                sequence_id: Writing sequence number.
+
+            Raises:
+                RuntimeError: on the first call, standing in for an outage.
+            """
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("database unreachable")
+            await real_sent(
+                public_id,
+                apns_id,
+                transition_at=transition_at,
+                session_id=session_id,
+                sequence_id=sequence_id,
+            )
+
+        monkeypatch.setattr(repo, "mark_delivery_sent", _flaky_sent)
+
+        await sidecar._run_retry_tick(_ts(1))
+        await sidecar._run_retry_tick(_ts(11))
+
+        collapse_ids = [c.kwargs["collapse_id"] for c in apns.send.await_args_list]
+        assert len(collapse_ids) == 2
+        assert collapse_ids == [delivery_pid, delivery_pid]
