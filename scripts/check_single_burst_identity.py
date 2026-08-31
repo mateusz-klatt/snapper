@@ -32,6 +32,14 @@ iterate the helper in one function, hand-roll a burst in another, and pass. The
 skip was also worth nothing: with it removed, no compliant emitter trips the loop
 detector, because the sleep lives inside the helper rather than in the caller's
 loop body.
+
+The HELPER MODULE ITSELF is scanned for rogue loops, and only exempted from the
+constant check. It has to declare the burst constants — that is its job — but it
+has no licence to hand-roll a SECOND burst beside the sanctioned one. Exempting
+the whole file left the one module most likely to grow another burst loop as the
+only place the gate could not see. :func:`burst_frames` is not caught by that
+scan because it yields an identity rather than constructing a frame, so the
+exemption bought nothing except the blind spot.
 """
 
 import ast
@@ -139,14 +147,16 @@ def main() -> int:
     """
     violations: list[Violation] = []
     for path in _python_files():
-        if path.as_posix() == HELPER_MODULE:
-            continue
         source = path.read_text(encoding="utf-8")
         if not _publishes_heartbeats(source):
             continue
         tree = ast.parse(source, filename=str(path))
-        for lineno, name in _declares_burst_constant(tree):
-            violations.append((path.as_posix(), lineno, f"declares its own burst constant {name}"))
+        is_helper = path.as_posix() == HELPER_MODULE
+        if not is_helper:
+            for lineno, name in _declares_burst_constant(tree):
+                violations.append(
+                    (path.as_posix(), lineno, f"declares its own burst constant {name}")
+                )
         for lineno in _sleeps_in_a_loop(tree):
             violations.append(
                 (path.as_posix(), lineno, "sleeps inside a loop without using burst_frames()")

@@ -26,6 +26,7 @@ from uuid import uuid7
 import pytest
 
 from snapper.application.health.burst import BURST_FRAME_SPACING_SECONDS
+from snapper.application.health.burst import BURST_SPAN_SECONDS
 from snapper.application.health.burst import EVALUATION_WINDOW_SECONDS
 from snapper.application.health.burst import INDEPENDENT_EVALUATIONS_REQUIRED
 from snapper.application.health.burst import MAX_REBURST_PERIOD_SECONDS
@@ -66,11 +67,27 @@ class TestAParkedExecutorPages:
     """The whole point of re-bursting is that somebody eventually gets told."""
 
     @pytest.mark.asyncio
-    async def test_a_parked_executor_actually_pages(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        "period",
+        [_PARK_REBURST_PERIOD_S, MAX_REBURST_PERIOD_SECONDS],
+        ids=["shipped-period", "at-the-ceiling"],
+    )
+    async def test_a_parked_executor_actually_pages(
+        self, monkeypatch: pytest.MonkeyPatch, period: float
+    ) -> None:
         """A parked name must reach the operator, not merely be published.
 
-        Given: the real park re-burst period, the real burst helper and the
-            real alert rule,
+        The ceiling case is the one that matters. A ceiling is only ever tested
+        at its own boundary, and this one was wrong there: the park loop sleeps
+        the period AFTER iterating the whole burst, so consecutive bursts start
+        ``period + BURST_SPAN_SECONDS`` apart, not ``period``. With the ceiling
+        set to ``window / (n - 1)`` alone, a period of 300 s that the contract
+        called legal put the third burst at 608 s, and the 600 s window never
+        held three evaluations — the very defect this file exists to prevent,
+        reintroduced by the constant meant to prevent it.
+
+        Given: a park period — the shipped one AND the ceiling itself — the real
+            burst helper and the real alert rule,
         When: the park loop's bursts are replayed at the offsets those
             constants produce,
         Then: the rule fires.
@@ -107,7 +124,8 @@ class TestAParkedExecutorPages:
             frame_index = 0
             async for evaluation_id in burst_frames(degraded=True):
                 offset = (
-                    burst_index * _PARK_REBURST_PERIOD_S + frame_index * BURST_FRAME_SPACING_SECONDS
+                    burst_index * (period + BURST_SPAN_SECONDS)
+                    + frame_index * BURST_FRAME_SPACING_SECONDS
                 )
                 now = start + timedelta(seconds=offset)
                 fired.extend(
@@ -156,6 +174,43 @@ class TestAParkedExecutorPages:
 
         assert fired == []
 
+    @pytest.mark.asyncio
+    async def test_the_declared_burst_span_is_the_burst_that_actually_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The constant must describe the loop, not a plausible guess at it.
+
+        Given: a real degraded burst with every sleep recorded,
+        When: the total time it would have waited is summed,
+        Then: it equals BURST_SPAN_SECONDS exactly.
+
+        BURST_SPAN_SECONDS is subtracted from the ceiling, so an over-estimate
+        silently wastes margin and an under-estimate silently restores the
+        defect the ceiling exists to prevent. Deriving it as
+        ``frames * spacing`` rather than ``(frames - 1) * spacing`` is the
+        obvious off-by-one — the first frame is published immediately, so only
+        the gaps cost time — and nothing else in this file would notice, because
+        an over-estimate keeps every other assertion passing.
+        """
+        slept: list[float] = []
+
+        async def _record(seconds: float) -> None:
+            """Record the wait instead of performing it.
+
+            Args:
+                seconds: What the burst asked to wait.
+            """
+            slept.append(seconds)
+
+        monkeypatch.setattr(asyncio, "sleep", _record)
+
+        frames = 0
+        async for _evaluation_id in burst_frames(degraded=True):
+            frames += 1
+
+        assert frames == INDEPENDENT_EVALUATIONS_REQUIRED
+        assert sum(slept) == BURST_SPAN_SECONDS
+
     def test_the_park_period_stays_inside_the_evaluation_window(self) -> None:
         """The coupling must survive the next person who tunes one side.
 
@@ -170,6 +225,5 @@ class TestAParkedExecutorPages:
         the window raises the ceiling with it.
         """
         assert _PARK_REBURST_PERIOD_S <= MAX_REBURST_PERIOD_SECONDS
-        assert MAX_REBURST_PERIOD_SECONDS == EVALUATION_WINDOW_SECONDS / (
-            INDEPENDENT_EVALUATIONS_REQUIRED - 1
-        )
+        start_to_start = MAX_REBURST_PERIOD_SECONDS + BURST_SPAN_SECONDS
+        assert (INDEPENDENT_EVALUATIONS_REQUIRED - 1) * start_to_start <= EVALUATION_WINDOW_SECONDS

@@ -109,6 +109,37 @@ def test_a_helper_call_elsewhere_does_not_excuse_a_rogue_loop(project: Path) -> 
     assert burst.main() == 1
 
 
+def test_the_helper_module_may_not_hand_roll_a_second_burst(project: Path) -> None:
+    """The one file most likely to grow another burst was the one blind spot.
+
+    Given: the helper module itself gaining a second, hand-rolled sleeping
+        frame loop beside the sanctioned generator,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    The gate used to skip the helper module entirely, on the reasoning that it
+    must be allowed to declare the burst constants. It must — but that is an
+    argument for exempting the CONSTANT check, not the loop check. Exempting the
+    whole file left no gate at all over the module where a second burst is most
+    likely to appear. The sanctioned generator is not caught by the loop scan
+    anyway, because it yields an identity rather than constructing a frame, so
+    the blanket exemption bought nothing but the blind spot.
+    """
+    helper = project.parent / "health" / "burst.py"
+    helper.write_text(
+        helper.read_text(encoding="utf-8") + "\n\nasync def rogue() -> None:\n"
+        '    """Rogue second burst inside the helper itself."""\n'
+        "    topic = heartbeat_topic('a', 'b')\n"
+        "    for _ in range(3):\n"
+        "        frame = HeartbeatData(meta={})\n"
+        "        await send(topic, frame)\n"
+        "        await asyncio.sleep(2.0)\n",
+        encoding="utf-8",
+    )
+
+    assert burst.main() == 1
+
+
 def test_a_hand_rolled_burst_loop_is_refused(project: Path) -> None:
     """The shape that escaped a constant-only check.
 

@@ -42,8 +42,14 @@ consistent."""
 INDEPENDENT_EVALUATIONS_REQUIRED: Final[int] = 3
 """Distinct evaluations the alert gate demands before it fires."""
 
-MAX_REBURST_PERIOD_SECONDS: Final[float] = EVALUATION_WINDOW_SECONDS / (
-    INDEPENDENT_EVALUATIONS_REQUIRED - 1
+BURST_SPAN_SECONDS: Final[float] = (BURST_FRAME_COUNT - 1) * BURST_FRAME_SPACING_SECONDS
+"""Wall-clock length of one degraded burst, from its first frame to its last.
+
+Three frames spaced two seconds apart span four seconds, not six: the first
+frame is published immediately and only the gaps cost time."""
+
+MAX_REBURST_PERIOD_SECONDS: Final[float] = (
+    EVALUATION_WINDOW_SECONDS / (INDEPENDENT_EVALUATIONS_REQUIRED - 1) - BURST_SPAN_SECONDS
 )
 """Longest re-burst period that can ever open the gate.
 
@@ -51,9 +57,16 @@ A LEVEL-TRIGGERED emitter — one that repeats a burst for as long as a conditio
 holds — publishes ONE evaluation identity per burst, by construction of
 :func:`burst_frames`. So the gate opens only if
 ``INDEPENDENT_EVALUATIONS_REQUIRED`` bursts coexist inside
-``EVALUATION_WINDOW_SECONDS``, which bounds the period at the window divided by
-one fewer than the threshold: the first and last of three bursts are two periods
-apart.
+``EVALUATION_WINDOW_SECONDS``.
+
+THE PERIOD IS A GAP, NOT A CADENCE, and that distinction is the whole reason
+:data:`BURST_SPAN_SECONDS` appears here. A re-bursting emitter iterates the
+whole burst and only then sleeps, so consecutive bursts START
+``period + BURST_SPAN_SECONDS`` apart. Bounding the period at window / (n - 1)
+alone is therefore WRONG by exactly one burst span per gap: at 300 s the first
+and third bursts would start 608 s apart and the 600 s window would never hold
+three evaluations. Subtracting the span makes the ceiling true at its own
+boundary, which is the only place a ceiling is ever tested.
 
 Repeat more slowly than this and the earliest evaluation is pruned before the
 latest arrives, so the count never reaches the threshold and the condition can
