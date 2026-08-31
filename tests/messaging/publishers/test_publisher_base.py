@@ -308,6 +308,9 @@ class SpotLikePublisher(DummyPublisher):
     def _supports_forward_fill(self) -> bool:
         return True
 
+    def _supports_exact_candle_seal(self) -> bool:
+        return True
+
 
 def _ticker_update(
     *,
@@ -9213,6 +9216,112 @@ async def test_forward_fill_off_does_not_start_flush_loop(
 
 
 @pytest.mark.asyncio
+async def test_exact_scope_wires_only_own_subscribed_instrument_timeframe_and_existing_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exact scope is exchange/symbol/timeframe-bound and starts a seal loop.
+
+    Given: kraken scopes include one enabled pair, an absent instrument, and a
+        disabled timeframe plus a same-symbol scope on another exchange,
+    When: the publisher configures higher-timeframe synthesis,
+    Then: only the subscribed and enabled kraken pair is exact and its wall-clock
+        loop starts without enabling flat-fill.
+    """
+    pub: Any = SpotLikePublisher(symbols=["BTC-USD"])
+    info_messages: list[str] = []
+    monkeypatch.setattr(
+        "snapper.messaging.publishers.base.logger.info",
+        lambda message, *_args, **_kwargs: info_messages.append(str(message)),
+    )
+    _mock_start_runtime(pub, monkeypatch)
+    pub.settings.timeframes = ["1m", "1h"]
+    pub.settings.candle_forward_fill = False
+    pub.settings.candle_exact_seal_scopes = {
+        "kraken": {"BTC-USD": ["1h", "4h"], "ETH-USD": ["1h"]},
+        "walutomat": {"BTC-USD": ["1h"]},
+    }
+    pub._seed_aggregator_from_db = AsyncMock()
+    await pub.start()
+    assert pub._candle_aggregator is not None
+    assert pub._candle_aggregator._exact_scopes == frozenset({("BTC-USD", "1h")})
+    assert pub._candle_aggregator.forward_fill is False
+    assert pub._candle_aggregator.time_driven_seal is True
+    assert pub._candle_flush_loop_task is not None
+    assert "kraken: effective exact candle seal scopes=['BTC-USD/1h']" in info_messages
+    await pub.stop()
+
+
+@pytest.mark.asyncio
+async def test_exact_scope_wildcard_subscription_keeps_explicit_instrument(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subscribe-all contains each explicit exact scope instead of disabling it.
+
+    Given: the normal wildcard subscription and one explicit exact instrument,
+    When: synthesis resolves the effective live scope,
+    Then: that instrument remains exact and starts the wall-clock seal loop.
+    """
+    pub: Any = SpotLikePublisher(symbols=["*"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub.settings.timeframes = ["1m", "1h"]
+    pub.settings.candle_forward_fill = False
+    pub.settings.candle_exact_seal_scopes = {"kraken": {"BTC-USD": ["1h"]}}
+    pub._seed_aggregator_from_db = AsyncMock()
+    await pub.start()
+    assert pub._candle_aggregator is not None
+    assert pub._candle_aggregator.is_exact_scope("BTC-USD", "1h")
+    assert pub._candle_flush_loop_task is not None
+    await pub.stop()
+
+
+def test_exact_scope_is_refused_without_reconnect_resume_capability() -> None:
+    """A generic live publisher cannot opt in without a proven resume fence."""
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    pub.settings.candle_exact_seal_scopes = {"kraken": {"BTC-USD": ["1h"]}}
+    with pytest.raises(RuntimeError, match="unsupported.*clock/source model"):
+        pub._exact_candle_scopes()
+
+
+def test_exact_scope_absent_for_publisher_exchange_stays_default_off() -> None:
+    """A valid setting without this exchange does not opt the publisher in.
+
+    Given: a valid exact scope for a different exchange,
+    When: the publisher resolves its exact pairs,
+    Then: this exchange remains on the unchanged default-off path.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    pub.settings.candle_exact_seal_scopes = {"walutomat": {"BTC-USD": ["1h"]}}
+    assert pub._exact_candle_scopes() == frozenset()
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        {"kraken": {"*": ["1h"]}},
+        {"kraken": {"BTC-USD": ["*"]}},
+        {"kraken": {"BTC-USD": "1h"}},
+        {"kraken": ["BTC-USD"]},
+        {"kraken": {}},
+        {"kraken": {"BTC-USD": []}},
+        {"kraken": {"BTC-USD": ["2h"]}},
+        {"krakn": {"BTC-USD": ["1h"]}},
+        {"KRAKEN": {"BTC-USD": ["1h"]}},
+    ],
+)
+def test_exact_scope_present_but_invalid_config_aborts_startup(scopes: object) -> None:
+    """Malformed present exact scope cannot silently fall back to legacy emission.
+
+    Given: a wildcarded, empty, malformed, or unsupported present scope,
+    When: the publisher resolves exact configuration,
+    Then: resolution raises instead of enabling the unsafe legacy path.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    pub.settings.candle_exact_seal_scopes = scopes
+    with pytest.raises(RuntimeError, match="invalid candle_exact_seal_scopes"):
+        pub._exact_candle_scopes()
+
+
+@pytest.mark.asyncio
 async def test_candle_flush_loop_publishes_filled_bars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11178,6 +11287,33 @@ async def test_derive_repaired_synthesized_candle_rebuilds_from_complete_1m() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_count", "emits"),
+    [(4, False), (5, True)],
+)
+async def test_exact_derive_repair_requires_canonical_n_of_n(
+    source_count: int, emits: bool
+) -> None:
+    """Inline repair uses the same exact predicate as live event and flush seals.
+
+    Given: an exact 5m repair with either N-1 or N canonical complete persisted rows,
+    When: the existing inline repair aggregator derives the window,
+    Then: N-1 returns none while the canonical 5/5 source set returns one candle.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_aggregator = CandleAggregator(["5m"])
+    pub._candle_aggregator.configure_exact_scopes(frozenset({("BTC-USD", "5m")}))
+    rows = [
+        _persisted_candle_row(open_at=_candle_minute(10, minute), close=10.0 + minute)
+        for minute in range(source_count)
+    ]
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=rows))
+    key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
+    candle = await pub._derive_repaired_synthesized_candle(key)
+    assert (candle is not None) is emits
+
+
+@pytest.mark.asyncio
 async def test_derive_repaired_synthesized_candle_skips_unsafe_sources() -> None:
     """Repair derivation skips missing, incomplete, or unusable source planes.
 
@@ -11223,10 +11359,18 @@ async def test_derive_repaired_synthesized_candle_ignores_nonmatching_emit(
 
     class WrongWindowAggregator:
         def __init__(
-            self, _timeframes: list[str], *, live_epoch: datetime, forward_fill: bool
+            self,
+            _timeframes: list[str],
+            *,
+            live_epoch: datetime,
+            forward_fill: bool,
         ) -> None:
             self.live_epoch = live_epoch
             self.forward_fill = forward_fill
+            self.exact_scopes: frozenset[tuple[str, str]] = frozenset()
+
+        def configure_exact_scopes(self, exact_scopes: frozenset[tuple[str, str]]) -> None:
+            self.exact_scopes = exact_scopes
 
         def fold(self, _candle: CandleUpdate) -> list[tuple[str, CandleUpdate]]:
             return []

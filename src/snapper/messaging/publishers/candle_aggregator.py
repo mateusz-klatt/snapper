@@ -27,6 +27,7 @@ flag, under the same persist policy as the native 1m path; the
 ``candle_query`` single-source read cutover remains a later slice.
 """
 
+import heapq
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -50,6 +51,21 @@ SUPPORTED_SYNTHESIS_TIMEFRAMES: frozenset[str] = frozenset(_TF_SECONDS)
 _WARNED_LATE_CAP: int = 4096
 
 _FORWARD_FILL_MAX_WINDOWS: int = 2000
+
+_EXACT_SEAL_MAX_BUCKETS_PER_FLUSH: int = 2000
+
+
+@dataclass
+class _ExactSourceEvidence:
+    """Source-set evidence retained only for an opt-in exact bucket."""
+
+    canonical_slots: set[int]
+    wrong_timestamp_count: int
+    duplicate_count: int
+    incomplete_count: int
+    late_or_repeated_count: int
+    tainted_source_count: int
+    feed_break_tainted: bool = False
 
 
 @dataclass
@@ -77,6 +93,7 @@ class _HtfBucket:
     seeded: bool
     expected_minute_count: int
     counted_minutes: set[datetime]
+    exact_evidence: _ExactSourceEvidence | None
 
 
 @dataclass(frozen=True)
@@ -193,7 +210,8 @@ class CandleAggregator:
                 (which would otherwise be dropped as late and seal a stale bar).
                 Defaults to ``0.0`` (unit tests drive ``flush`` with explicit
                 boundaries); the publisher wires a small nonzero value in
-                production. Only active when forward-fill is enabled.
+                production. Active when forward-fill or an exact scope drives
+                wall-clock sealing.
         """
         self._tf_seconds: dict[str, int] = {
             tf: _TF_SECONDS[tf] for tf in timeframes if tf in _TF_SECONDS
@@ -204,6 +222,12 @@ class CandleAggregator:
         self._grace_s = grace_seconds
         self._forward_fill = forward_fill
         self._flush_grace_s = flush_grace_seconds
+        self._exact_scopes: frozenset[tuple[str, str]] = frozenset()
+        self._exact_symbols: frozenset[str] = frozenset()
+        self._exact_bucket_heaps: dict[tuple[str, str], list[int]] = {}
+        self._tainted_exact_open_minutes: set[tuple[str, int]] = set()
+        self._exact_taint_through_minute: dict[str, int] = {}
+        self._time_flushed_exact_minutes: set[tuple[str, str, int]] = set()
         self._buckets: dict[tuple[str, str, int], _HtfBucket] = {}
         self._open_minutes: dict[str, dict[int, CandleUpdate]] = {}
         self._folded_minute: dict[str, int] = {}
@@ -216,6 +240,29 @@ class CandleAggregator:
         self._late_drops: list[LateCandleDrop] = []
         self._seeded_incomplete_windows: list[SeededIncompleteWindow] = []
         self._warned_fill_overflow: set[tuple[str, str]] = set()
+
+    def configure_exact_scopes(self, exact_scopes: frozenset[tuple[str, str]]) -> None:
+        """Enable exact sealing before any source state is ingested.
+
+        Args:
+            exact_scopes: Native ``(instrument, timeframe)`` pairs whose bars
+                require an exact canonical set of complete 1m sources. The
+                publisher resolves them from an exchange-keyed setting, producing
+                exact ``(exchange, instrument, timeframe)`` rollout scopes.
+
+        Raises:
+            RuntimeError: If source or frontier state already exists.
+            ValueError: If a scope names a timeframe this aggregator does not own.
+        """
+        if self._buckets or self._open_minutes or self._closed_window:
+            raise RuntimeError("exact candle scopes must be configured before ingestion")
+        unknown = sorted(
+            {timeframe for _symbol, timeframe in exact_scopes} - self._tf_seconds.keys()
+        )
+        if unknown:
+            raise ValueError(f"exact candle scopes name unconfigured timeframes: {unknown}")
+        self._exact_scopes = exact_scopes
+        self._exact_symbols = frozenset(symbol for symbol, _timeframe in exact_scopes)
 
     @staticmethod
     def _floor(ts: datetime, tf_seconds: int) -> datetime:
@@ -253,13 +300,23 @@ class CandleAggregator:
 
     @property
     def forward_fill(self) -> bool:
-        """Return whether the time-driven forward-fill flush is enabled.
+        """Return whether flat forward-fill is enabled.
 
         Returns:
             ``True`` when :meth:`flush` synthesizes flat carried-close bars for
-            empty windows; ``False`` when it is inert (the default).
+            empty legacy windows; ``False`` otherwise.
         """
         return self._forward_fill
+
+    @property
+    def time_driven_seal(self) -> bool:
+        """Return whether wall clock must drive any seal path.
+
+        Returns:
+            ``True`` for forward-fill or at least one exact scope. Exact sealing
+            remains time-driven without enabling flat-fill for any legacy scope.
+        """
+        return self._forward_fill or bool(self._exact_scopes)
 
     def fold(self, candle_1m: CandleUpdate) -> list[tuple[str, CandleUpdate]]:
         """Ingest a 1m frame and return any higher-TF bars that just closed.
@@ -283,6 +340,12 @@ class CandleAggregator:
             self._record_late(sym, minute_ts)
             return []
         open_minutes = self._open_minutes.setdefault(sym, {})
+        if minute_ts in open_minutes and any(
+            (sym, tf, minute_ts) in self._time_flushed_exact_minutes
+            for tf in self._tf_seconds
+            if self.is_exact_scope(sym, tf)
+        ):
+            self._mark_exact_repeated_source(sym, minute_ts)
         open_minutes[minute_ts] = candle_1m
         max_seen = max(open_minutes)
         to_finalize = sorted(minute for minute in open_minutes if minute < max_seen)
@@ -311,7 +374,7 @@ class CandleAggregator:
         """
         if tf not in self._tf_seconds:
             return
-        self._fold_into_bucket(tf, candle_1m, seeded=True)
+        self._fold_into_bucket(tf, candle_1m, seeded=True, exact_tainted=False)
         sym = candle_1m.symbol
         minute_ts = int(candle_1m.interval_begin.timestamp())
         prev_minute = self._folded_minute.get(sym)
@@ -324,8 +387,11 @@ class CandleAggregator:
 
         The time-driven counterpart to :meth:`fold`, for instruments too thin for
         a later 1m to advance the watermark across a boundary. A no-op unless
-        forward-fill is enabled (the default), so the Phase-1 data path is left
-        byte-for-byte unchanged. Two steps:
+        forward-fill or an exact scope is enabled, so the default Phase-1 data
+        path is left byte-for-byte unchanged. With forward-fill disabled, only
+        exact timeframes consume ended source snapshots and seal; legacy
+        timeframes retain their event-driven state unchanged. With forward-fill
+        enabled, two steps run:
 
         1. Finalize every held minute that has GENUINELY ended
            (``minute < floor(now - flush_grace, 60s)``) and run the SAME data-path
@@ -349,21 +415,50 @@ class CandleAggregator:
         Returns:
             Closed and forward-filled bars as ``(timeframe_label, candle)`` pairs.
         """
-        if not self._forward_fill:
+        if not self.time_driven_seal:
             return []
         out: list[tuple[str, CandleUpdate]] = []
         effective = now - timedelta(seconds=self._flush_grace_s)
         minute_floor_ts = int(self._floor(effective, 60).timestamp())
+        if not self._forward_fill:
+            return self._flush_exact_only(effective, minute_floor_ts)
         for sym in self._open_minutes:
             open_minutes = self._open_minutes[sym]
             to_finalize = sorted(minute for minute in open_minutes if minute < minute_floor_ts)
             for minute in to_finalize:
                 self._finalize_minute(open_minutes.pop(minute))
             if to_finalize:
-                out += self._emit_closed(sym)
+                out += self._emit_closed(sym, include_exact=False)
         for sym in self._symbols_with_state():
             for tf, tf_seconds in self._tf_seconds.items():
+                if self.is_exact_scope(sym, tf):
+                    continue
                 out += self._flush_timeframe(sym, tf, tf_seconds, effective)
+        out += self._flush_exact_scopes(effective)
+        return out
+
+    def _flush_exact_only(
+        self, effective: datetime, minute_floor_ts: int
+    ) -> list[tuple[str, CandleUpdate]]:
+        """Finalize ended source snapshots and seal only exact timeframes."""
+        for open_minutes in self._open_minutes.values():
+            to_finalize = sorted(minute for minute in open_minutes if minute < minute_floor_ts)
+            for minute in to_finalize:
+                self._finalize_minute_for_exact_flush(open_minutes[minute])
+        return self._flush_exact_scopes(effective)
+
+    def _flush_exact_scopes(self, effective: datetime) -> list[tuple[str, CandleUpdate]]:
+        """Seal at most the global exact bucket budget across all configured scopes."""
+        remaining = _EXACT_SEAL_MAX_BUCKETS_PER_FLUSH
+        out: list[tuple[str, CandleUpdate]] = []
+        for scope in sorted(self._exact_scopes):
+            if remaining == 0:
+                break
+            if scope not in self._closed_window and not self._exact_bucket_heaps.get(scope):
+                continue
+            emitted, processed = self._flush_exact_timeframe(scope, effective, remaining)
+            out += emitted
+            remaining -= processed
         return out
 
     def window_start(self, timeframe: str, now: datetime) -> datetime | None:
@@ -421,15 +516,15 @@ class CandleAggregator:
 
         Advancing the epoch alone does not fix it, which is why this is a
         distinct method rather than a second ``set_live_epoch`` call. Three
-        pieces of state outlive a gap and each has to be dropped:
+        pieces of state outlive a gap and each has to be handled:
 
         - **Buckets that opened before the resume.** A bucket's ``complete``
           is decided once, when it is created, and never recomputed — so a
           bucket opened before the break keeps a trustworthy verdict it no
-          longer deserves. The flush walk starts at the epoch and would never
-          pop them, orphaning them exactly as an overflow jump would, so they
-          are purged outright. A straddling window is dropped, never
-          flat-filled: a missing window is honest, a fabricated one is not.
+          longer deserves. Legacy buckets are purged outright. Exact-scope
+          buckets retain their accumulated source evidence, are marked tainted,
+          and later receive one canonical N/N seal disposition; the exact flush
+          path deliberately does not clamp them behind the new epoch.
         - **The carried close.** The epoch stops windows BEFORE the resume
           from being filled, but a close observed before the gap would still
           be carried into windows AFTER it. Dropping it makes the fill wait
@@ -437,10 +532,14 @@ class CandleAggregator:
         - **The last-real-window marker**, which together with the close is
           what authorizes a fill at all.
 
-        Self-healing by construction: the first window opening after the
-        resume is fully observed and completes normally, and the first real
-        bar re-seeds the carry. The cost of a break is bounded to the windows
-        it actually spans.
+        An unfinalized minute at or before the resume epoch remains available to
+        legacy timeframes, but is sticky-tainted for every exact timeframe.
+        :class:`CandleUpdate` has no provenance proving that a post-resume frame is
+        an authoritative full-minute replacement, so an ordinary later frame for
+        that minute cannot clear the taint. Self-healing by construction: the first
+        window opening after the resume is fully observed and completes normally,
+        and the first real bar re-seeds the carry. The cost of a break is bounded
+        to the windows it actually spans.
 
         Args:
             resumed_at: When live consumption resumed. Floored to the minute
@@ -448,8 +547,23 @@ class CandleAggregator:
         """
         self.set_live_epoch(resumed_at)
         epoch = self._live_epoch_ts
-        for key in [k for k in self._buckets if k[2] < epoch]:
+        for bucket in self._buckets.values():
+            if bucket.exact_evidence is not None:
+                bucket.exact_evidence.feed_break_tainted = True
+        for key in [
+            k for k in self._buckets if k[2] < epoch and not self.is_exact_scope(k[0], k[1])
+        ]:
             del self._buckets[key]
+        for sym in self._exact_symbols:
+            self._exact_taint_through_minute[sym] = max(
+                epoch,
+                self._exact_taint_through_minute.get(sym, epoch),
+            )
+            open_minutes = self._open_minutes.get(sym)
+            if open_minutes is None:
+                continue
+            for minute_ts in [minute for minute in open_minutes if minute <= epoch]:
+                self._tainted_exact_open_minutes.add((sym, minute_ts))
         self._last_close.clear()
         self._last_real_window.clear()
 
@@ -536,12 +650,40 @@ class CandleAggregator:
             final_1m: The 1m candle whose minute can no longer change.
         """
         sym = final_1m.symbol
+        minute_ts = int(final_1m.interval_begin.timestamp())
+        exact_tainted = (sym, minute_ts) in self._tainted_exact_open_minutes or minute_ts <= (
+            self._exact_taint_through_minute.get(sym, -1)
+        )
         self._folded_minute[sym] = int(final_1m.interval_begin.timestamp())
         self._watermark[sym] = final_1m.interval_begin
         for tf in self._tf_seconds:
-            self._fold_into_bucket(tf, final_1m, seeded=False)
+            time_flushed = (sym, tf, minute_ts)
+            if time_flushed in self._time_flushed_exact_minutes:
+                self._time_flushed_exact_minutes.discard(time_flushed)
+                continue
+            self._fold_into_bucket(tf, final_1m, seeded=False, exact_tainted=exact_tainted)
+        self._tainted_exact_open_minutes.discard((sym, minute_ts))
 
-    def _fold_into_bucket(self, tf: str, candle: CandleUpdate, *, seeded: bool) -> None:
+    def _finalize_minute_for_exact_flush(self, final_1m: CandleUpdate) -> None:
+        """Fold one ended held minute into exact timeframes without touching legacy state."""
+        sym = final_1m.symbol
+        minute_ts = int(final_1m.interval_begin.timestamp())
+        exact_tainted = (sym, minute_ts) in self._tainted_exact_open_minutes or minute_ts <= (
+            self._exact_taint_through_minute.get(sym, -1)
+        )
+        for tf in self._tf_seconds:
+            if not self.is_exact_scope(sym, tf):
+                continue
+            marker = (sym, tf, minute_ts)
+            if marker in self._time_flushed_exact_minutes:
+                continue
+            self._fold_into_bucket(tf, final_1m, seeded=False, exact_tainted=exact_tainted)
+            self._time_flushed_exact_minutes.add(marker)
+        self._tainted_exact_open_minutes.discard((sym, minute_ts))
+
+    def _fold_into_bucket(
+        self, tf: str, candle: CandleUpdate, *, seeded: bool, exact_tainted: bool
+    ) -> None:
         """Create or extend the ``(symbol, tf, window)`` bucket for a 1m candle.
 
         A newly-created bucket is ``complete`` only if its first folded minute is
@@ -563,6 +705,7 @@ class CandleAggregator:
             candle: A finalized 1m candle to fold into the bucket.
             seeded: Whether this fold comes from the restart seed (durable plane)
                 rather than the live stream.
+            exact_tainted: Whether this source was held across a feed break.
         """
         tf_seconds = self._tf_seconds[tf]
         begin = self._floor(candle.interval_begin, tf_seconds)
@@ -574,8 +717,11 @@ class CandleAggregator:
                 return
         key = (candle.symbol, tf, begin_ts)
         bucket = self._buckets.get(key)
-        counted_minutes = {candle.interval_begin} if candle.complete else set()
         if bucket is None:
+            exact_evidence = self._new_exact_source_evidence(tf, begin, candle, exact_tainted)
+            counted_minutes = (
+                {candle.interval_begin} if exact_evidence is None and candle.complete else set()
+            )
             self._buckets[key] = _HtfBucket(
                 symbol=candle.symbol,
                 timeframe=tf,
@@ -593,11 +739,23 @@ class CandleAggregator:
                 seeded=seeded,
                 expected_minute_count=len(counted_minutes),
                 counted_minutes=counted_minutes,
+                exact_evidence=exact_evidence,
             )
+            if exact_evidence is not None:
+                heapq.heappush(
+                    self._exact_bucket_heaps.setdefault((candle.symbol, tf), []),
+                    begin_ts,
+                )
             return
         if seeded:
             bucket.seeded = True
-        if candle.complete and candle.interval_begin not in bucket.counted_minutes:
+        if self._record_exact_source_evidence(bucket, candle, exact_tainted):
+            return
+        if (
+            bucket.exact_evidence is None
+            and candle.complete
+            and candle.interval_begin not in bucket.counted_minutes
+        ):
             bucket.counted_minutes.add(candle.interval_begin)
             bucket.expected_minute_count += 1
         bucket.high = max(bucket.high, candle.high)
@@ -611,6 +769,154 @@ class CandleAggregator:
         if candle.interval_begin >= bucket.close_ts:
             bucket.close = candle.close
             bucket.close_ts = candle.interval_begin
+
+    def _is_exact_symbol(self, symbol: str) -> bool:
+        """Return whether ``symbol`` owns at least one exact timeframe scope.
+
+        Args:
+            symbol: Native instrument symbol.
+
+        Returns:
+            Whether exact higher-timeframe sealing is enabled for the symbol.
+        """
+        return symbol in self._exact_symbols
+
+    def is_exact_scope(self, symbol: str, timeframe: str) -> bool:
+        """Return whether one native instrument/timeframe pair is exact.
+
+        Args:
+            symbol: Native instrument symbol.
+            timeframe: Higher-timeframe label.
+
+        Returns:
+            Whether the pair uses canonical exact sealing.
+        """
+        return (symbol, timeframe) in self._exact_scopes
+
+    def _new_exact_source_evidence(
+        self,
+        tf: str,
+        begin: datetime,
+        candle: CandleUpdate,
+        exact_tainted: bool,
+    ) -> _ExactSourceEvidence | None:
+        """Build exact evidence for a first source, or none for legacy scope."""
+        if not self.is_exact_scope(candle.symbol, tf):
+            return None
+        slot = self._canonical_exact_slot(tf, begin, candle.interval_begin)
+        return _ExactSourceEvidence(
+            canonical_slots=set() if slot is None else {slot},
+            wrong_timestamp_count=int(slot is None),
+            duplicate_count=0,
+            incomplete_count=int(not candle.complete),
+            late_or_repeated_count=0,
+            tainted_source_count=int(exact_tainted),
+        )
+
+    def _record_exact_source_evidence(
+        self, bucket: _HtfBucket, candle: CandleUpdate, exact_tainted: bool
+    ) -> bool:
+        """Record bounded source evidence and return whether math must skip it."""
+        evidence = bucket.exact_evidence
+        if evidence is None:
+            return False
+        if not candle.complete:
+            evidence.incomplete_count += 1
+        if exact_tainted:
+            evidence.tainted_source_count += 1
+        slot = self._canonical_exact_slot(
+            bucket.timeframe,
+            bucket.interval_begin,
+            candle.interval_begin,
+        )
+        if slot is None:
+            evidence.wrong_timestamp_count += 1
+            return True
+        if slot in evidence.canonical_slots:
+            evidence.duplicate_count += 1
+            return True
+        evidence.canonical_slots.add(slot)
+        return False
+
+    def _canonical_exact_slot(
+        self,
+        timeframe: str,
+        begin: datetime,
+        source_begin: datetime,
+    ) -> int | None:
+        """Return a canonical bounded slot index, or none for an off-grid source."""
+        source_utc = source_begin.astimezone(UTC)
+        seconds = (source_utc - begin).total_seconds()
+        slot = int(seconds // 60)
+        minute_count = self._tf_seconds[timeframe] // 60
+        if slot < 0 or slot >= minute_count:
+            return None
+        if source_utc != begin + timedelta(minutes=slot):
+            return None
+        return slot
+
+    def _exact_rejection_reason(self, bucket: _HtfBucket) -> str | None:
+        """Return why an exact bucket is not a canonical complete 1m source set.
+
+        Args:
+            bucket: Ended exact-scope higher-timeframe bucket.
+
+        Returns:
+            A comma-separated diagnostic reason, or ``None`` for an exact N/N
+            canonical set of complete 1m sources.
+        """
+        minute_count = self._tf_seconds[bucket.timeframe] // 60
+        expected = set(range(minute_count))
+        evidence = bucket.exact_evidence
+        if evidence is None:
+            return "source_evidence_unavailable"
+        observed = evidence.canonical_slots
+        problems: list[str] = []
+        if not bucket.seeded and int(bucket.interval_begin.timestamp()) < self._live_epoch_ts:
+            problems.append("pre_epoch_unseeded")
+        if evidence.feed_break_tainted:
+            problems.append("feed_break_tainted")
+        if observed != expected:
+            problems.append(f"source_set={len(observed)}/{minute_count}")
+            missing_count = len(expected - observed)
+            if missing_count:
+                problems.append(f"missing={missing_count}")
+        counters = (
+            ("wrong_timestamp", evidence.wrong_timestamp_count),
+            ("duplicates", evidence.duplicate_count),
+            ("incomplete", evidence.incomplete_count),
+            ("late_or_repeated", evidence.late_or_repeated_count),
+            ("feed_break_tainted_minutes", evidence.tainted_source_count),
+        )
+        problems.extend(f"{label}={count}" for label, count in counters if count)
+        return ",".join(problems) or None
+
+    def _seal_bucket(self, bucket: _HtfBucket) -> CandleUpdate | None:
+        """Apply the shared event/flush seal decision to one ended bucket.
+
+        Args:
+            bucket: Ended higher-timeframe bucket.
+
+        Returns:
+            A publishable candle, or ``None`` when the bucket is withheld.
+        """
+        if not self.is_exact_scope(bucket.symbol, bucket.timeframe):
+            return self._to_candle_update(bucket) if bucket.complete else None
+        rejection = self._exact_rejection_reason(bucket)
+        if rejection is not None:
+            feed_break_tainted = (
+                bucket.exact_evidence.feed_break_tainted
+                if bucket.exact_evidence is not None
+                else False
+            )
+            logger.warning(
+                f"exact higher-timeframe seal withheld: symbol={bucket.symbol} "
+                f"timeframe={bucket.timeframe} window={bucket.interval_begin.isoformat()} "
+                f"disposition=incomplete reason={rejection} "
+                f"feed_break_tainted={feed_break_tainted}"
+            )
+            return None
+        return self._to_candle_update(bucket, complete=True)
 
     def _is_complete_on_open(self, first_minute: datetime, begin_ts: int, *, seeded: bool) -> bool:
         """Decide whether a freshly-opened bucket is a trustworthy (complete) bar.
@@ -659,7 +965,9 @@ class CandleAggregator:
             return True
         return int(first_minute.timestamp()) == begin_ts
 
-    def _emit_closed(self, sym: str) -> list[tuple[str, CandleUpdate]]:
+    def _emit_closed(
+        self, sym: str, *, include_exact: bool = True
+    ) -> list[tuple[str, CandleUpdate]]:
         """Emit and remove every closed bucket for one symbol.
 
         A bucket ``[begin, begin + tf_seconds)`` is closed when its end is at or
@@ -674,6 +982,9 @@ class CandleAggregator:
 
         Args:
             sym: Symbol whose buckets are evaluated.
+            include_exact: Whether exact scopes may close through this path.
+                Wall-clock flush passes false and drains them through its global
+                bounded disposition walk instead.
 
         Returns:
             Closed bars as ``(label, candle)`` pairs, ascending timeframe.
@@ -683,6 +994,8 @@ class CandleAggregator:
         to_remove: list[tuple[str, str, int]] = []
         for key, bucket in self._buckets.items():
             if bucket.symbol != sym:
+                continue
+            if not include_exact and self.is_exact_scope(sym, bucket.timeframe):
                 continue
             tf_seconds = self._tf_seconds[bucket.timeframe]
             end_ts = int(bucket.interval_begin.timestamp()) + tf_seconds
@@ -701,8 +1014,9 @@ class CandleAggregator:
             if frontier is not None and begin_ts <= frontier:
                 continue
             self._closed_window[fkey] = begin_ts
-            if not bucket.complete:
-                if bucket.seeded:
+            candle = self._seal_bucket(bucket)
+            if candle is None:
+                if not self.is_exact_scope(bucket.symbol, bucket.timeframe) and bucket.seeded:
                     self._seeded_incomplete_windows.append(
                         SeededIncompleteWindow(
                             bucket.symbol,
@@ -719,7 +1033,7 @@ class CandleAggregator:
                 (
                     self._tf_seconds[bucket.timeframe],
                     bucket.timeframe,
-                    self._to_candle_update(bucket),
+                    candle,
                 )
             )
         emitted.sort(key=lambda item: item[0])
@@ -829,6 +1143,53 @@ class CandleAggregator:
             w += tf_seconds
         return out
 
+    def _flush_exact_timeframe(
+        self,
+        scope: tuple[str, str],
+        now: datetime,
+        bucket_limit: int,
+    ) -> tuple[list[tuple[str, CandleUpdate]], int]:
+        """Seal every ended exact bucket without epoch clamping or flat fill.
+
+        Args:
+            scope: Exact native instrument and timeframe pair.
+            now: Grace-adjusted wall-clock seal time.
+            bucket_limit: Remaining global bucket-disposition budget.
+
+        Returns:
+            Canonical N/N bars and the number of buckets disposed.
+        """
+        sym, tf = scope
+        tf_seconds = self._tf_seconds[tf]
+        current_begin_ts = int(self._floor(now, tf_seconds).timestamp())
+        fkey = (sym, tf)
+        frontier = self._closed_window.get(fkey)
+        heap = self._exact_bucket_heaps.setdefault(fkey, [])
+        processed = 0
+        out: list[tuple[str, CandleUpdate]] = []
+        while heap and heap[0] < current_begin_ts and processed < bucket_limit:
+            begin_ts = heapq.heappop(heap)
+            processed += 1
+            bucket = self._buckets.pop((sym, tf, begin_ts), None)
+            if bucket is None:
+                continue
+            if frontier is not None and begin_ts <= frontier:
+                continue
+            candle = self._seal_bucket(bucket)
+            if candle is not None:
+                out.append((tf, candle))
+                self._last_close[fkey] = bucket.close
+                self._last_real_window[fkey] = begin_ts
+            frontier = begin_ts
+        truncated = bool(heap and heap[0] < current_begin_ts)
+        if not truncated:
+            latest_ended = current_begin_ts - tf_seconds
+            if frontier is None or frontier < latest_ended:
+                frontier = latest_ended
+        if frontier is not None:
+            self._closed_window[fkey] = frontier
+        return out, processed
+
     def _purge_buckets_below(self, sym: str, tf: str, begin_ts: int) -> None:
         """Drop ``(sym, tf)`` buckets that the overflow frontier jump skipped past.
 
@@ -898,7 +1259,9 @@ class CandleAggregator:
             f"a long-dark or delisted instrument is the likely cause)"
         )
 
-    def _to_candle_update(self, bucket: _HtfBucket) -> CandleUpdate:
+    def _to_candle_update(
+        self, bucket: _HtfBucket, *, complete: bool | None = None
+    ) -> CandleUpdate:
         """Project a bucket to a :class:`CandleUpdate`.
 
         VWAP is the volume-weighted combination of the constituent 1m VWAPs
@@ -922,6 +1285,8 @@ class CandleAggregator:
 
         Args:
             bucket: The closed bucket to project.
+            complete: Optional seal verdict override. Exact canonical buckets use
+                ``True`` even when the legacy epoch heuristic was false.
 
         Returns:
             The synthesized higher-TF :class:`CandleUpdate`.
@@ -938,7 +1303,7 @@ class CandleAggregator:
             volume=bucket.volume,
             interval_begin=bucket.interval_begin,
             interval=self._tf_seconds[bucket.timeframe],
-            complete=bucket.complete,
+            complete=bucket.complete if complete is None else complete,
         )
 
     def _record_late(self, sym: str, minute_ts: int) -> None:
@@ -956,6 +1321,7 @@ class CandleAggregator:
         self._late_rolls_after_close += 1
         marker = (sym, minute_ts)
         minute = datetime.fromtimestamp(minute_ts, UTC)
+        self._mark_exact_repeated_source(sym, minute_ts)
         self._late_drops.append(LateCandleDrop(symbol=sym, minute=minute))
         if marker in self._warned_late:
             return
@@ -968,3 +1334,15 @@ class CandleAggregator:
             f"reflected in synthesized higher-TF bars; widen grace or add "
             f"subtract-replace if this recurs; counter={self._late_rolls_after_close})"
         )
+
+    def _mark_exact_repeated_source(self, sym: str, minute_ts: int) -> None:
+        """Taint open exact buckets when one already-consumed source repeats."""
+        if not self._is_exact_symbol(sym):
+            return
+        for bucket in self._buckets.values():
+            begin_ts = int(bucket.interval_begin.timestamp())
+            end_ts = begin_ts + self._tf_seconds[bucket.timeframe]
+            if bucket.symbol == sym and begin_ts <= minute_ts < end_ts:
+                evidence = bucket.exact_evidence
+                if evidence is not None:
+                    evidence.late_or_repeated_count += 1

@@ -88,6 +88,29 @@ class TestPerSourcePaperPublisher:
         assert epoch >= before
 
     @patch("snapper.config.settings.get_settings")
+    def test_exact_candle_scope_is_structurally_refused_for_replay(
+        self, mock_get_settings: MagicMock
+    ) -> None:
+        """Paper replay cannot seal historical buckets against wall-clock time.
+
+        Given: a paper publisher and an explicit paper exact candle scope,
+        When: synthesis resolves its exact scopes,
+        Then: configuration fails instead of prematurely disposing replay windows.
+        """
+        mock_settings = MagicMock()
+        mock_settings.zmq_broker_xsub = "tcp://127.0.0.1:7500"
+        mock_settings.candle_exact_seal_scopes = {"paper": {"BTC-USD": ["1h"]}}
+        mock_get_settings.return_value = mock_settings
+        pub = PerSourcePaperPublisher(
+            source_exchange="kraken",
+            symbols=["BTC-USD"],
+            start_time=datetime(2026, 5, 1, tzinfo=UTC).timestamp(),
+        )
+        pub.settings = mock_settings
+        with pytest.raises(RuntimeError, match="unsupported.*clock/source model"):
+            pub._exact_candle_scopes()
+
+    @patch("snapper.config.settings.get_settings")
     def test_seed_aggregator_is_noop_for_replay(self, mock_get_settings: MagicMock) -> None:
         """Paper's restart seed is a no-op (full 1m replay reconstructs every window).
 

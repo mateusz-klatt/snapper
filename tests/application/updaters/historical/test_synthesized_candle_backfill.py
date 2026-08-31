@@ -57,6 +57,7 @@ class FakeRepository:
         instrument_ids: dict[str, str],
         candles_by_symbol: dict[str, list[CandleRow]],
         upsert_results: list[int] | None = None,
+        exact_scope_setting: tuple[str, bool] | None = None,
     ) -> None:
         """Initialize fake repository state.
 
@@ -65,11 +66,13 @@ class FakeRepository:
             instrument_ids: Native-symbol to instrument-public-id mapping.
             candles_by_symbol: Persisted 1m candle rows keyed by native symbol.
             upsert_results: Optional changed-row counts returned by each upsert.
+            exact_scope_setting: Optional raw active exact-scope setting.
         """
         self.active_symbols = active_symbols
         self.instrument_ids = instrument_ids
         self.candles_by_symbol = candles_by_symbol
         self.upsert_results = list(upsert_results) if upsert_results else []
+        self.exact_scope_setting = exact_scope_setting
         self.exchange_calls: list[tuple[str, datetime]] = []
         self.instrument_id_calls: list[tuple[set[str], str, datetime]] = []
         self.candle_calls: list[
@@ -86,6 +89,11 @@ class FakeRepository:
         ] = []
         self.upsert_batches: list[list[CandleUpsertRow]] = []
         self.upsert_sessions: list[object | None] = []
+
+    async def get_active_setting_value(self, key: str) -> tuple[str, bool] | None:
+        """Return the canned active exact-scope setting."""
+        assert key == "candle_exact_seal_scopes"
+        return self.exact_scope_setting
 
     async def get_exchange_instruments(self, exchange: str, as_of: datetime) -> list[str]:
         """Return configured active symbols.
@@ -361,6 +369,27 @@ async def test_empty_window_flushes_no_rows() -> None:
     service = _make_service(["BTC-USD"], False)
     await _run_service(service, repo)
     assert [call[0] for call in repo.candle_calls] == ["BTC-USD"]
+    assert repo.upsert_batches == []
+
+
+@pytest.mark.asyncio
+async def test_empty_source_hard_refuses_configured_exact_scope_overlap() -> None:
+    """Registered backfill refuses exact overlap before treating an empty plane as safe.
+
+    Given: BTC-USD/5m is exact and its persisted 1m read would be empty,
+    When: the registered backfill service starts,
+    Then: it aborts before any candle read or upsert can bypass the exact predicate.
+    """
+    repo = FakeRepository(
+        ["BTC-USD"],
+        {"BTC-USD": "inst-btc"},
+        {},
+        exact_scope_setting=('{"kraken":{"BTC-USD":["5m"]}}', False),
+    )
+    service = _make_service(["BTC-USD"], False)
+    with pytest.raises(RuntimeError, match="refuses exact scope overlap"):
+        await _run_service(service, repo)
+    assert repo.candle_calls == []
     assert repo.upsert_batches == []
 
 

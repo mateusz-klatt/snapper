@@ -77,6 +77,7 @@ class _FakeRepo:
         raise_for: tuple[str, ...] = (),
         upsert_fail_times: int = 0,
         conflict_open_ats: set[datetime] | None = None,
+        exact_scope_setting: tuple[str, bool] | None = None,
     ) -> None:
         """Store the canned instrument/candle fixtures the backfill will read."""
         self._instruments = instruments or {}
@@ -85,6 +86,7 @@ class _FakeRepo:
         self._raise_for = set(raise_for)
         self._upsert_fail_times = upsert_fail_times
         self._conflict_open_ats = conflict_open_ats or set()
+        self._exact_scope_setting = exact_scope_setting
         self.upsert_calls = 0
         self.upserts: list[list[CandleUpsertRow]] = []
         if has_engine:
@@ -93,6 +95,11 @@ class _FakeRepo:
     async def get_exchange_instruments(self, exchange: str, as_of: datetime) -> list[str]:
         """Return the canned native symbols for an exchange."""
         return self._instruments.get(exchange, [])
+
+    async def get_active_setting_value(self, key: str) -> tuple[str, bool] | None:
+        """Return the canned active exact-scope setting."""
+        assert key == "candle_exact_seal_scopes"
+        return self._exact_scope_setting
 
     async def get_instrument_public_ids_by_symbols(
         self, symbols: set[str], exchange: str, as_of: datetime
@@ -347,6 +354,31 @@ async def test_process_instrument_no_rows() -> None:
         repo, "kraken", "X", "iid", {"5m": 300}, _at(0), _at(10), 4_000_000_000, 2000, "sess", False
     )
     assert result == (0, 0, 0)
+
+
+async def test_process_instrument_hard_refuses_exact_overlap_before_empty_read() -> None:
+    """Legacy backfill cannot bypass exact sealing even with an empty source plane.
+
+    Given: an exact exchange/symbol/5m scope and no persisted 1m rows,
+    When: the legacy backfill worker receives the overlapping instrument,
+    Then: it raises before treating the overlap as a harmless empty no-op.
+    """
+    repo = _FakeRepo(candles={})
+    with pytest.raises(RuntimeError, match="refuses exact scope overlap"):
+        await backfill._process_instrument(
+            repo,
+            "kraken",
+            "X",
+            "iid",
+            {"5m": 300},
+            _at(0),
+            _at(10),
+            4_000_000_000,
+            2000,
+            "sess",
+            False,
+            frozenset({("kraken", "X", "5m")}),
+        )
 
 
 async def test_process_instrument_all_windows_open() -> None:

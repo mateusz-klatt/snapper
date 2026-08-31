@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.config.app import AppSettings
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleUpsertRow
@@ -137,11 +139,12 @@ class _ShadowClient:
             yield candle
 
 
-def _shadow_candle(symbol: str = "BTC-USD") -> CandleUpdate:
+def _shadow_candle(symbol: str = "BTC-USD", begin: datetime | None = None) -> CandleUpdate:
     """Build one completed trade-built candle update.
 
     Args:
         symbol: Native symbol for the candle.
+        begin: Optional source minute, or a stable test default.
 
     Returns:
         Candle update suitable for the shadow publisher path.
@@ -155,7 +158,7 @@ def _shadow_candle(symbol: str = "BTC-USD") -> CandleUpdate:
         vwap=100.2,
         trades=8,
         volume=12.0,
-        interval_begin=datetime(2026, 6, 20, 12, 0, tzinfo=UTC),
+        interval_begin=begin or datetime(2026, 6, 20, 12, 0, tzinfo=UTC),
         interval=60,
         complete=True,
     )
@@ -801,6 +804,9 @@ class TestKrakenReconnectWatchdog:
         pub = KrakenMarketDataPublisher(symbols=["BTC-USD"])
         assert list(pub._reconnect_timestamps) == []
         assert pub._restart_lock is not None
+        assert pub._candle_resume_fence_pending is False
+        assert pub._pending_candle_reconnect_generations == set()
+        assert pub._supports_exact_candle_seal() is True
 
     def test_liveness_threshold_is_60s(self) -> None:
         """Spec — full Given/When/Then below.
@@ -855,6 +861,60 @@ class TestKrakenReconnectWatchdog:
         pub._candle_aggregator = None
         pub._on_sdk_reconnect_attempt()
         assert len(pub._reconnect_timestamps) == 1
+
+    @pytest.mark.asyncio
+    async def test_first_1m_after_sdk_reconnect_rearms_resume_minute_before_fold(self) -> None:
+        """Detection-time taint is extended through the first resumed source.
+
+        Given: an SDK reconnect attempt whose queue still contains a buffered frame,
+        When: that frame is handled before subscription recovery and a later frame
+            is handled after the matching ready callback,
+        Then: both are tainted before fold and only the post-ready frame clears
+            the one-shot resume fence.
+        """
+        pub = KrakenMarketDataPublisher(symbols=["BTC-USD"])
+        aggregator = MagicMock()
+        aggregator.fold.return_value = []
+        aggregator.pop_late_drops.return_value = []
+        aggregator.pop_seeded_incomplete_windows.return_value = []
+        pub._candle_aggregator = aggregator
+        pub._process_candle = AsyncMock(return_value=None)
+        generation = pub._on_sdk_reconnect_attempt()
+        assert pub._candle_resume_fence_pending is True
+        buffered_begin = datetime.now(UTC) + timedelta(minutes=1)
+        handled = await pub._handle_candle_stream_item(
+            _shadow_candle(begin=buffered_begin),
+            ExchangeEnum.KRAKEN,
+            "kraken",
+            "1m",
+        )
+        assert handled is True
+        assert pub._candle_resume_fence_pending is True
+        pub._on_sdk_reconnect_ready(generation)
+        source_begin = buffered_begin + timedelta(minutes=1)
+        handled = await pub._handle_candle_stream_item(
+            _shadow_candle(begin=source_begin),
+            ExchangeEnum.KRAKEN,
+            "kraken",
+            "1m",
+        )
+        assert handled is True
+        call_names = [
+            call[0]
+            for call in aggregator.method_calls
+            if call[0] in {"suspend_across_feed_break", "fold"}
+        ]
+        assert call_names == [
+            "suspend_across_feed_break",
+            "suspend_across_feed_break",
+            "fold",
+            "suspend_across_feed_break",
+            "fold",
+        ]
+        resume_fence_at = aggregator.suspend_across_feed_break.call_args_list[2].args[0]
+        assert resume_fence_at >= source_begin
+        assert pub._candle_resume_fence_pending is False
+        assert pub._pending_candle_reconnect_generations == set()
 
     def test_storm_under_limit_does_not_schedule_restart(self) -> None:
         """Spec — full Given/When/Then below.
@@ -929,12 +989,19 @@ class TestKrakenReconnectWatchdog:
         client.disconnect_websocket = AsyncMock()
         client._ensure_ws_connected = AsyncMock()
         pub._exchange_client = client
+        aggregator = MagicMock()
+        pub._candle_aggregator = aggregator
+        pub._candle_resume_fence_pending = False
 
         with patch.object(kraken_module.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
             await pub._force_ws_restart()
         client.disconnect_websocket.assert_called_once()
         sleep_mock.assert_called_once()
         client._ensure_ws_connected.assert_called_once()
+        assert pub._candle_resume_fence_pending is True
+        pub._before_candle_synthesis_fold(_shadow_candle())
+        assert aggregator.suspend_across_feed_break.call_count == 2
+        assert pub._candle_resume_fence_pending is False
 
     @pytest.mark.asyncio
     async def test_force_ws_restart_skips_reconnect_when_stopped(self) -> None:

@@ -1063,6 +1063,38 @@ Key properties:
     than that window would see the bar set at detection expire before data
     resumed. Re-marking at confirmed recovery is what covers the
     subscription-replay window.
+- **Exact higher-timeframe seal (opt-in)** — `candle_exact_seal_scopes` is
+    default-off and selects concrete `exchange/symbol/timeframe` triples, for
+    example `{"kraken":{"BTC-USD":["1h"]}}`. Kraken Spot is currently the
+    only supported publisher: it fences both reconnect detection and the first
+    resumed 1m source; every other publisher refuses a configured scope until it
+    proves the same lifecycle. For an opted-in live scope the
+    event close, wall-clock flush, and inline repair share one fail-closed seal:
+    a bar emits only for the exact canonical set of `timeframe / 1m` complete
+    source slots. A missing, duplicate, off-grid, incomplete, late/repeated, or
+    reconnect-tainted source withholds the window; exact scopes never use flat
+    forward-fill, even when `candle_forward_fill` is enabled. The in-process
+    frontier prevents the event and flush paths from emitting the same window
+    twice, but this is only aggregator at-most-once: removal/frontier advancement
+    precedes the caller's ZMQ publish, so a process crash can lose an emission and
+    there is no end-to-end exactly-once or durable outbox claim.
+
+    This cutover is live-publisher-only and forward-only. Closed historical
+    higher-timeframe rows are not rewritten, while the rebuilt current window
+    and subsequent live windows use the exact rule; record the UTC cutover when
+    interpreting a series with mixed legacy/exact history. Legacy synthesized
+    backfill and split-repair paths refuse overlap with an active exact scope.
+    Paper/replay remains on the legacy event-time path and cannot certify parity
+    for an opted-in live scope; configuring an explicit paper exact scope is
+    structurally refused rather than sealed against wall clock.
+
+    Settings refresh has no generation fence: publishers and backfill workers
+    snapshot the scope at different lifecycle points. Roll out by quiescing all
+    affected publishers and legacy backfill/repair workers, setting the complete
+    scope map, restarting every affected process, verifying the deterministic
+    `effective exact candle seal scopes=[...]` startup log, and only then
+    resuming work. Do not change the setting while a long-running backfill is in
+    progress.
 - **Minute completion on the base `1m` plane (opt-in, default off)** — with
     `candle_minute_completion` enabled, a venue whose 1m source is trade-driven and
     whose market never closes (Kraken spot in `trade_built` mode, Kraken futures)

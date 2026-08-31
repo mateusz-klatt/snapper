@@ -63,6 +63,8 @@ from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonExchangeClient
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonSplitEvent
 from snapper.infrastructure.historical.polygon.loader import PolygonHistoricalLoader
+from snapper.messaging.publishers.candle_exact_seal import load_candle_exact_seal_scopes
+from snapper.messaging.publishers.candle_exact_seal import refuse_legacy_backfill_overlap
 
 DEFAULT_LOOKBACK_DAYS: Final = 45
 """Trailing window of split executions to inspect. Wide enough that a
@@ -342,6 +344,14 @@ class PolygonSplitRepairService:
             confirmed: Candidates with an evidenced stale basis.
             summary: Mutable run summary to fill in.
         """
+        exact_scopes = await load_candle_exact_seal_scopes(repo)
+        for candidate in confirmed:
+            refuse_legacy_backfill_overlap(
+                exact_scopes,
+                ExchangeEnum.POLYGON.value,
+                candidate.native_symbol,
+                _SYNTH_TIMEFRAMES,
+            )
         natives = sorted({c.native_symbol for c in confirmed})
         window_start = self._utc_today() - timedelta(days=self._window_days)
         logger.info(

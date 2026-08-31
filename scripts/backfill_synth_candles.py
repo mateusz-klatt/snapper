@@ -56,6 +56,8 @@ from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.security.path_validation import resolve_operator_file
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
+from snapper.messaging.publishers.candle_exact_seal import load_candle_exact_seal_scopes
+from snapper.messaging.publishers.candle_exact_seal import refuse_legacy_backfill_overlap
 
 _TF_SECONDS: dict[str, int] = {
     "5m": 300,
@@ -390,6 +392,29 @@ async def _repository_after_progress_preflight(
         raise
 
 
+async def _close_run_resources(repo: Repository, progress_handle: TextIO | None) -> None:
+    """Dispose repository and progress resources owned by one run."""
+    try:
+        engine = getattr(repo, "engine", None)
+        if engine is not None:
+            await engine.dispose()
+    finally:
+        if progress_handle is not None:
+            await asyncio.to_thread(progress_handle.close)
+
+
+async def _exact_scopes_after_repository_preflight(
+    repo: Repository,
+    progress_handle: TextIO | None,
+) -> frozenset[tuple[str, str, str]]:
+    """Load the safety setting and release preflight resources on failure."""
+    try:
+        return await load_candle_exact_seal_scopes(repo)
+    except Exception:
+        await _close_run_resources(repo, progress_handle)
+        raise
+
+
 def _fold_minute(
     buckets: dict[tuple[str, int], _Bucket],
     row: CandleRow,
@@ -596,6 +621,7 @@ async def _process_instrument(
     batch_size: int,
     session_id: str,
     dry_run: bool,
+    exact_scopes: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> tuple[int, int, int]:
     """Synthesize and persist higher-TF candles for one instrument.
 
@@ -611,10 +637,12 @@ async def _process_instrument(
         batch_size: Rows per upsert call.
         session_id: Backfill-run session id.
         dry_run: When True, compute counts but do not write.
+        exact_scopes: Configured scopes this legacy backfill must not overlap.
 
     Returns:
         ``(n_1m, n_windows, n_written)`` for this instrument.
     """
+    refuse_legacy_backfill_overlap(exact_scopes, exchange, symbol, tf_secs)
     rows = await repo.get_candles(
         symbol, "1m", cutoff, now, cast(AllExchange, exchange), now, order="asc"
     )
@@ -663,6 +691,7 @@ async def run(args: argparse.Namespace) -> _Totals:
         args.db_host_rewrite,
         progress_handle,
     )
+    exact_scopes = await _exact_scopes_after_repository_preflight(repo, progress_handle)
     semaphore = asyncio.Semaphore(max(1, args.concurrency))
     bookkeeping = asyncio.Lock()
 
@@ -682,6 +711,7 @@ async def run(args: argparse.Namespace) -> _Totals:
                     args.batch_size,
                     session_id,
                     args.dry_run,
+                    exact_scopes,
                 )
             except Exception as exc:
                 async with bookkeeping:
@@ -711,13 +741,7 @@ async def run(args: argparse.Namespace) -> _Totals:
         for exchange in exchanges:
             await scheduler.process(exchange)
     finally:
-        try:
-            engine = getattr(repo, "engine", None)
-            if engine is not None:
-                await engine.dispose()
-        finally:
-            if progress_handle is not None:
-                await asyncio.to_thread(progress_handle.close)
+        await _close_run_resources(repo, progress_handle)
     logger.info(
         f"[{mode}] DONE instruments={totals.instruments} windows={totals.windows} "
         f"wrote={totals.written} no_instrument={totals.skipped_no_instrument} "

@@ -8,6 +8,7 @@ restart seed path (including the cross-timeframe non-suppression watchpoint).
 
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 
 import pytest
 
@@ -40,6 +41,7 @@ def _candle(
     volume: float = 1.0,
     vwap: float | None = None,
     trades: int = 1,
+    complete: bool = True,
 ) -> CandleUpdate:
     """Build a 1m :class:`CandleUpdate` for the given minute boundary."""
     return CandleUpdate(
@@ -53,7 +55,64 @@ def _candle(
         volume=volume,
         interval_begin=begin,
         interval=60,
+        complete=complete,
     )
+
+
+def _seed_five_minute_window(agg: CandleAggregator, mutation: str | None = None) -> None:
+    """Seed one 5m source set, optionally injecting one exact-seal defect."""
+    for minute in range(5):
+        if mutation == "missing" and minute == 2:
+            continue
+        begin = (
+            _at_s(10, minute, 30)
+            if mutation == "wrong_timestamp" and minute == 2
+            else _at(10, minute)
+        )
+        candle = _candle(
+            "A",
+            begin,
+            complete=not (mutation == "incomplete" and minute == 2),
+        )
+        agg.seed_1m("5m", candle)
+        if mutation == "duplicate" and minute == 2:
+            agg.seed_1m(
+                "5m",
+                _candle(
+                    "A",
+                    begin,
+                    high=999.0,
+                    close=999.0,
+                    volume=100.0,
+                    vwap=999.0,
+                    trades=100,
+                ),
+            )
+
+
+def _seal_seeded_window(agg: CandleAggregator, seal_path: str) -> list[tuple[str, CandleUpdate]]:
+    """Close the seeded 5m window through the event or wall-clock path."""
+    if seal_path == "flush":
+        return agg.flush(_at_s(10, 5, 1))
+    agg.fold(_candle("A", _at(10, 5)))
+    return agg.fold(_candle("A", _at(10, 6)))
+
+
+def _exact_aggregator(
+    timeframes: list[str],
+    scopes: frozenset[tuple[str, str]],
+    *,
+    live_epoch: datetime | None = None,
+    forward_fill: bool = False,
+) -> CandleAggregator:
+    """Create an aggregator and opt into exact scopes before ingestion."""
+    aggregator = CandleAggregator(
+        timeframes,
+        live_epoch=live_epoch,
+        forward_fill=forward_fill,
+    )
+    aggregator.configure_exact_scopes(scopes)
+    return aggregator
 
 
 class TestFloor:
@@ -345,6 +404,392 @@ class TestEmitOnClose:
         assert bar.volume == 11.0
         assert agg.fold(_candle("A", _at(10, 1), volume=20.0)) == []
         assert agg.late_rolls_after_close == 1
+
+
+class TestExactSeal:
+    """Opt-in exact source-set sealing for one native instrument scope."""
+
+    def test_hourly_scope_requires_and_accepts_sixty_complete_minutes(self) -> None:
+        """The production-shaped 1h predicate derives N=3600/60 and accepts 60/60.
+
+        Given: sixty canonical complete sources for one exact hourly window,
+        When: wall clock closes the hour,
+        Then: one complete 1h bar emits.
+        """
+        agg = _exact_aggregator(
+            ["1h"],
+            frozenset({("A", "1h")}),
+        )
+        for minute in range(60):
+            agg.seed_1m("1h", _candle("A", _at(10, minute)))
+        emitted = agg.flush(_at_s(11, 0, 1))
+        assert len(emitted) == 1
+        assert emitted[0][0] == "1h"
+        assert emitted[0][1].interval_begin == _at(10, 0)
+        assert emitted[0][1].complete is True
+
+    @pytest.mark.parametrize("seal_path", ["event", "flush"])
+    def test_canonical_complete_n_of_n_emits_once(self, seal_path: str) -> None:
+        """An exact 5/5 complete canonical grid emits once through either close path.
+
+        Given: exact sealing for A with all five canonical complete 1m sources,
+        When: event time or wall clock closes the 5m window,
+        Then: one complete canonical bar emits and a repeated close emits nothing.
+        """
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m")}),
+        )
+        _seed_five_minute_window(agg)
+        emitted = _seal_seeded_window(agg, seal_path)
+        assert len(emitted) == 1
+        label, candle = emitted[0]
+        assert label == "5m"
+        assert candle.interval_begin == _at(10, 0)
+        assert candle.complete is True
+        repeated = (
+            agg.flush(_at_s(10, 5, 2))
+            if seal_path == "flush"
+            else agg.fold(_candle("A", _at(10, 7)))
+        )
+        assert repeated == []
+
+    @pytest.mark.parametrize("seal_path", ["event", "flush"])
+    @pytest.mark.parametrize(
+        "mutation",
+        ["missing", "duplicate", "wrong_timestamp", "incomplete"],
+    )
+    def test_noncanonical_source_set_is_withheld_once(self, seal_path: str, mutation: str) -> None:
+        """Every source-set defect is terminally withheld on both close paths.
+
+        Given: an exact window with one missing, duplicate, mis-timestamped,
+            or incomplete source,
+        When: either close path seals it,
+        Then: no canonical incomplete bar is emitted and the frontier prevents replay.
+        """
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m")}),
+        )
+        _seed_five_minute_window(agg, mutation)
+        assert _seal_seeded_window(agg, seal_path) == []
+        assert agg.has_closed_window("A", "5m", _at(10, 0))
+        repeated = (
+            agg.flush(_at_s(10, 5, 2))
+            if seal_path == "flush"
+            else agg.fold(_candle("A", _at(10, 7)))
+        )
+        assert repeated == []
+
+    def test_default_off_keeps_legacy_sparse_window_publishable(self) -> None:
+        """Absent exact scope preserves the legacy sparse seeded-window behaviour.
+
+        Given: the default empty exact scope and a seeded window missing an interior minute,
+        When: event time closes the window,
+        Then: the legacy complete heuristic still publishes it unchanged.
+        """
+        agg = CandleAggregator(["5m"])
+        _seed_five_minute_window(agg, "missing")
+        emitted = _seal_seeded_window(agg, "event")
+        assert len(emitted) == 1
+        assert emitted[0][1].complete is True
+
+    def test_withheld_exact_window_logs_diagnostic_disposition(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A withheld exact window names its terminal diagnostic disposition.
+
+        Given: an exact source set missing one canonical minute,
+        When: the window is sealed,
+        Then: the existing logger records scope, window, disposition, and reason.
+        """
+        messages: list[str] = []
+
+        def capture(message: str) -> None:
+            messages.append(message)
+
+        monkeypatch.setattr(
+            "snapper.messaging.publishers.candle_aggregator.logger.warning", capture
+        )
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        _seed_five_minute_window(agg, "missing")
+        assert _seal_seeded_window(agg, "flush") == []
+        assert len(messages) == 1
+        assert "symbol=A timeframe=5m" in messages[0]
+        assert "disposition=incomplete" in messages[0]
+        assert "source_set=4/5" in messages[0]
+
+    def test_conflicting_duplicate_is_withheld_without_changing_aggregate_math(self) -> None:
+        """A conflicting duplicate taints the set without double-adding its values.
+
+        Given: a complete source set whose minute 02 has a conflicting duplicate,
+        When: the exact bucket accumulates and then seals,
+        Then: its OHLCV/trades/VWAP math contains the slot once and publication fails closed.
+        """
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        _seed_five_minute_window(agg, "duplicate")
+        bucket = agg._buckets[("A", "5m", int(_at(10, 0).timestamp()))]
+        assert bucket.high == 100.0
+        assert bucket.close == 100.0
+        assert bucket.volume == 5.0
+        assert bucket.trades == 5
+        assert bucket.vwap_sum == 500.0
+        assert agg.flush(_at_s(10, 5, 1)) == []
+
+    def test_more_than_n_off_grid_sources_keep_evidence_n_bounded(self) -> None:
+        """Malformed durable sources cannot grow exact evidence with timestamps.
+
+        Given: many unique off-grid timestamps plus all five canonical slots,
+        When: they are seeded into one exact 5m bucket,
+        Then: evidence retains at most N integer slots and the terminal seal is withheld.
+        """
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        for offset in range(100):
+            agg.seed_1m(
+                "5m",
+                _candle("A", _at(10, 2) + timedelta(microseconds=offset + 1)),
+            )
+        _seed_five_minute_window(agg)
+        bucket = agg._buckets[("A", "5m", int(_at(10, 0).timestamp()))]
+        assert bucket.exact_evidence is not None
+        assert bucket.exact_evidence.canonical_slots == {0, 1, 2, 3, 4}
+        assert len(bucket.exact_evidence.canonical_slots) <= 5
+        assert bucket.exact_evidence.wrong_timestamp_count == 100
+        assert bucket.counted_minutes == set()
+        assert agg.flush(_at_s(10, 5, 1)) == []
+
+    def test_exact_time_flush_never_flat_fills_an_empty_window(self) -> None:
+        """Exact wall-clock sealing is independent from flat forward-fill.
+
+        Given: an exact canonical 5m bar followed by an empty 5m window,
+        When: wall clock seals both windows with forward-fill disabled,
+        Then: the canonical bar emits and the empty window never becomes a flat bar.
+        """
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        _seed_five_minute_window(agg)
+        assert len(agg.flush(_at_s(10, 5, 1))) == 1
+        assert agg.flush(_at_s(10, 10, 1)) == []
+
+    def test_exact_flush_caps_bucket_dispositions_and_drains_next_tick(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One exact flush tick has a hard bucket-processing bound without orphaning.
+
+        Given: three ended exact buckets and a per-tick cap of two,
+        When: two consecutive wall-clock flushes run,
+        Then: the first handles two and the second drains the remaining bucket once.
+        """
+        monkeypatch.setattr(
+            "snapper.messaging.publishers.candle_aggregator._EXACT_SEAL_MAX_BUCKETS_PER_FLUSH",
+            2,
+        )
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        for window_minute in (0, 5, 10):
+            for offset in range(5):
+                agg.seed_1m("5m", _candle("A", _at(10, window_minute + offset)))
+        first = agg.flush(_at_s(10, 15, 1))
+        second = agg.flush(_at_s(10, 15, 2))
+        assert [candle.interval_begin for _label, candle in first] == [
+            _at(10, 0),
+            _at(10, 5),
+        ]
+        assert [candle.interval_begin for _label, candle in second] == [_at(10, 10)]
+        assert agg.flush(_at_s(10, 15, 3)) == []
+
+    def test_exact_flush_bucket_cap_is_global_across_scopes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The exact disposition budget applies once per flush, not once per scope."""
+        monkeypatch.setattr(
+            "snapper.messaging.publishers.candle_aggregator._EXACT_SEAL_MAX_BUCKETS_PER_FLUSH",
+            2,
+        )
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m"), ("B", "5m")}),
+            forward_fill=True,
+        )
+        for symbol in ("A", "B"):
+            for minute in range(10):
+                agg.seed_1m("5m", _candle(symbol, _at(10, minute)))
+        first = agg.flush(_at_s(10, 10, 1))
+        second = agg.flush(_at_s(10, 10, 2))
+        assert [(candle.symbol, candle.interval_begin) for _label, candle in first] == [
+            ("A", _at(10, 0)),
+            ("A", _at(10, 5)),
+        ]
+        assert [(candle.symbol, candle.interval_begin) for _label, candle in second] == [
+            ("B", _at(10, 0)),
+            ("B", _at(10, 5)),
+        ]
+
+    def test_event_seal_then_flush_cannot_reemit_same_exact_window(self) -> None:
+        """The event frontier dominates a later wall-clock close attempt."""
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        _seed_five_minute_window(agg)
+        event_emitted = _seal_seeded_window(agg, "event")
+        assert [candle.interval_begin for _label, candle in event_emitted] == [_at(10, 0)]
+        assert agg.flush(_at_s(10, 10, 1)) == []
+
+    def test_flush_seal_then_late_event_cannot_reemit_same_exact_window(self) -> None:
+        """The wall-clock frontier dominates a later source event for that window."""
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        _seed_five_minute_window(agg)
+        flushed = agg.flush(_at_s(10, 5, 1))
+        assert [candle.interval_begin for _label, candle in flushed] == [_at(10, 0)]
+        assert agg.fold(_candle("A", _at(10, 2), close=999.0)) == []
+        assert agg.late_rolls_after_close == 1
+        assert agg.flush(_at_s(10, 5, 2)) == []
+
+    def test_exact_only_flush_does_not_finalize_legacy_timeframe_state(self) -> None:
+        """An exact-only wall-clock tick leaves a same-symbol legacy TF event-driven.
+
+        Given: A/1h exact and A/5m legacy with minute 59 still held,
+        When: wall clock closes the exact hour while forward-fill is disabled,
+        Then: 1h emits, 5m retains minute 59 until the ordinary event path finalizes it.
+        """
+        agg = _exact_aggregator(["5m", "1h"], frozenset({("A", "1h")}))
+        for minute in range(60):
+            agg.fold(_candle("A", _at(10, minute)))
+        legacy_key = ("A", "5m", int(_at(10, 55).timestamp()))
+        assert agg._buckets[legacy_key].volume == 4.0
+        emitted = agg.flush(_at_s(11, 0, 1))
+        assert [(label, candle.interval_begin) for label, candle in emitted] == [("1h", _at(10, 0))]
+        assert agg._buckets[legacy_key].volume == 4.0
+        assert int(_at(10, 59).timestamp()) in agg._open_minutes["A"]
+        assert agg.fold(_candle("A", _at(11, 0))) == []
+        legacy_emitted = agg.fold(_candle("A", _at(11, 1)))
+        assert [(label, candle.interval_begin) for label, candle in legacy_emitted] == [
+            ("5m", _at(10, 55))
+        ]
+
+    def test_late_repeated_live_minute_taints_open_exact_window(self) -> None:
+        """A repeated finalized live minute cannot hide behind distinct counting.
+
+        Given: an exact live bucket with a minute already finalized into it,
+        When: the same minute arrives again before the higher-TF window seals,
+        Then: the late signal taints the source set and the bar is withheld.
+        """
+        agg = _exact_aggregator(["5m"], frozenset({("A", "5m")}))
+        emitted: list[tuple[str, CandleUpdate]] = []
+        for minute in range(3):
+            emitted += agg.fold(_candle("A", _at(10, minute)))
+        assert agg.fold(_candle("A", _at(10, 1))) == []
+        for minute in range(3, 7):
+            emitted += agg.fold(_candle("A", _at(10, minute)))
+        assert emitted == []
+
+    def test_reconnect_taint_is_sticky_and_next_clean_window_self_heals(self) -> None:
+        """A reconnect frame cannot claim to authoritatively replace a tainted slot.
+
+        Given: exact A and legacy B both started in the same 5m window,
+        When: reconnect re-arms the epoch and another ordinary frame arrives for
+            the tainted in-progress minute,
+        Then: A's first window is withheld, B's legacy bucket is purged, and the
+            next clean exact window self-heals and emits.
+        """
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m")}),
+            live_epoch=_at(10, 0),
+            forward_fill=True,
+        )
+        for symbol in ("A", "B"):
+            for minute in range(2):
+                agg.fold(_candle(symbol, _at(10, minute)))
+        window_ts = int(_at(10, 0).timestamp())
+        agg.suspend_across_feed_break(_at_s(10, 2, 30))
+        exact_bucket = agg._buckets[("A", "5m", window_ts)]
+        assert exact_bucket.exact_evidence is not None
+        assert exact_bucket.exact_evidence.feed_break_tainted is True
+        assert ("B", "5m", window_ts) not in agg._buckets
+        emitted: list[tuple[str, CandleUpdate]] = []
+        for minute in range(1, 12):
+            emitted += agg.fold(_candle("A", _at(10, minute)))
+        assert [bar.interval_begin for _label, bar in emitted] == [_at(10, 5)]
+
+    def test_first_post_reconnect_frame_cannot_create_clean_straddling_bucket(self) -> None:
+        """A bucket first created after reconnect cannot escape epoch lineage.
+
+        Given: reconnect moves the epoch inside 10:00 before this aggregator has a bucket,
+        When: a canonical 5/5 set for that earlier window arrives after the hook,
+        Then: the pre-epoch unseeded window is withheld and the next clean window emits.
+        """
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m")}),
+            live_epoch=_at(10, 0),
+        )
+        agg.suspend_across_feed_break(_at_s(10, 2, 30))
+        emitted: list[tuple[str, CandleUpdate]] = []
+        for minute in range(12):
+            emitted += agg.fold(_candle("A", _at(10, minute)))
+        assert [bar.interval_begin for _label, bar in emitted] == [_at(10, 5)]
+
+    def test_reconnect_at_htf_boundary_taints_future_epoch_minute_inclusively(self) -> None:
+        """The first frame after a boundary reconnect cannot start a clean exact bucket.
+
+        Given: reconnect at 10:05:30 with no existing exact bucket or held minute,
+        When: the first post-hook source is 10:05 and subsequent minutes are complete,
+        Then: 10:05 is withheld and the clean 10:10 window self-heals.
+        """
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m")}),
+            live_epoch=_at(10, 0),
+        )
+        agg.suspend_across_feed_break(_at_s(10, 5, 30))
+        emitted: list[tuple[str, CandleUpdate]] = []
+        for minute in range(5, 17):
+            emitted += agg.fold(_candle("A", _at(10, minute)))
+        assert [bar.interval_begin for _label, bar in emitted] == [_at(10, 10)]
+
+    def test_reconnect_preserves_only_scoped_timeframe_for_same_symbol(self) -> None:
+        """An exact symbol does not broaden reconnect preservation to legacy TFs.
+
+        Given: A/1h is exact while A/5m remains legacy,
+        When: reconnect moves the epoch inside both started buckets,
+        Then: the exact hourly evidence remains reachable and the legacy 5m bucket is purged.
+        """
+        agg = _exact_aggregator(
+            ["5m", "1h"],
+            frozenset({("A", "1h")}),
+            live_epoch=_at(10, 0),
+            forward_fill=True,
+        )
+        for minute in range(3):
+            agg.fold(_candle("A", _at(10, minute)))
+        window_ts = int(_at(10, 0).timestamp())
+        assert ("A", "5m", window_ts) in agg._buckets
+        assert ("A", "1h", window_ts) in agg._buckets
+        agg.suspend_across_feed_break(_at_s(10, 2, 30))
+        assert ("A", "5m", window_ts) not in agg._buckets
+        exact_bucket = agg._buckets[("A", "1h", window_ts)]
+        assert exact_bucket.exact_evidence is not None
+        assert exact_bucket.exact_evidence.feed_break_tainted is True
+
+    def test_flush_disposes_preserved_missing_bucket_instead_of_orphaning_it(self) -> None:
+        """The new epoch cannot hide a preserved exact bucket from wall-clock seal.
+
+        Given: an exact bucket whose held reconnect minute never returns,
+        When: wall clock crosses the boundary after the epoch moved inside it,
+        Then: the bucket is withheld once, removed, and its frontier is closed.
+        """
+        agg = _exact_aggregator(
+            ["5m"],
+            frozenset({("A", "5m")}),
+            live_epoch=_at(10, 0),
+            forward_fill=True,
+        )
+        for minute in range(3):
+            agg.fold(_candle("A", _at(10, minute)))
+        agg.suspend_across_feed_break(_at(10, 3))
+        for minute in (3, 4):
+            agg.fold(_candle("A", _at(10, minute)))
+        assert agg.flush(_at_s(10, 5, 30)) == []
+        assert ("A", "5m", int(_at(10, 0).timestamp())) not in agg._buckets
+        assert agg.has_closed_window("A", "5m", _at(10, 0))
+        assert agg.flush(_at_s(10, 5, 31)) == []
 
 
 class TestPerSymbol:

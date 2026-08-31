@@ -83,6 +83,7 @@ from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_T
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.candle_aggregator import LateCandleDrop
 from snapper.messaging.publishers.candle_aggregator import SeededIncompleteWindow
+from snapper.messaging.publishers.candle_exact_seal import parse_candle_exact_seal_scopes
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import MinuteCompletionEmitter
 from snapper.messaging.publishers.native_candle_finalizer import NativeCandleFinalizer
@@ -1188,11 +1189,30 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 f"continuous-corpus feed — forward-fill is forced OFF (it would manufacture bars "
                 f"the strategy was never validated on)"
             )
+        configured_exact_scopes = self._exact_candle_scopes()
+        subscribed_symbols = set(symbols_to_subscribe)
+        subscribes_wildcard = "*" in subscribed_symbols
+        enabled_timeframes = set(supported_higher)
+        exact_scopes = frozenset(
+            (symbol, timeframe)
+            for symbol, timeframe in configured_exact_scopes
+            if (subscribes_wildcard or symbol in subscribed_symbols)
+            and timeframe in enabled_timeframes
+        )
+        if exact_scopes:
+            effective_scopes = [
+                f"{symbol}/{timeframe}" for symbol, timeframe in sorted(exact_scopes)
+            ]
+            logger.info(
+                f"{self._get_exchange_name()}: effective exact candle seal scopes="
+                f"{effective_scopes}"
+            )
         self._candle_aggregator = CandleAggregator(
             supported_higher,
             forward_fill=forward_fill,
             flush_grace_seconds=self._candle_flush_grace_seconds(),
         )
+        self._candle_aggregator.configure_exact_scopes(exact_scopes)
         await self._seed_aggregator_from_db(
             symbols_to_subscribe, supported_higher, datetime.now(UTC)
         )
@@ -1201,12 +1221,39 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             self._candle_repair_loop(self._get_data_exchange())
         )
         tasks.append(self._candle_repair_loop_task)
-        if self._candle_aggregator.forward_fill:
+        if self._candle_aggregator.time_driven_seal:
             self._candle_flush_loop_task = asyncio.create_task(
                 self._candle_flush_loop(self._get_data_exchange())
             )
             tasks.append(self._candle_flush_loop_task)
         return ["1m"]
+
+    def _exact_candle_scopes(self) -> frozenset[tuple[str, str]]:
+        """Return valid explicit exact-seal symbol/timeframe pairs for this exchange.
+
+        Returns:
+            Native instrument/timeframe pairs configured under this publisher's
+            exchange. Malformed values and wildcard scope fail closed to empty.
+        """
+        scopes = getattr(self.settings, "candle_exact_seal_scopes", {})
+        exchange = str(self._get_exchange_name())
+        try:
+            all_scopes = parse_candle_exact_seal_scopes(scopes)
+        except ValueError as exc:
+            raise RuntimeError(f"invalid candle_exact_seal_scopes: {exc}") from exc
+        configured = frozenset(
+            (symbol, timeframe)
+            for configured_exchange, symbol, timeframe in all_scopes
+            if configured_exchange == exchange
+        )
+        if not self._supports_exact_candle_seal():
+            if configured:
+                raise RuntimeError(
+                    f"{exchange}: exact candle sealing is unsupported for this publisher's "
+                    "clock/source model"
+                )
+            return frozenset()
+        return configured
 
     def _configure_native_candle_consumers(self, timeframes: list[str]) -> list[str]:
         """Given configured timeframes, when no synthesis runs, then select native feeds.
@@ -1816,7 +1863,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return 0
 
-    def _suspend_candle_synthesis_across_break(self) -> None:
+    def _suspend_candle_synthesis_across_break(self, resumed_at: datetime | None = None) -> None:
         """Re-arm the aggregator's live epoch around a feed break.
 
         Four call sites feed it. A break the liveness watchdog SEES drives
@@ -1835,9 +1882,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         The third is the venue SDK's own reconnect hook, and it fires for a
         break the watchdog never sees at all: the socket drops and returns on
         its own, messages resume, and no stall is ever detected — yet the gap
-        is just as real and the carried close just as stale. That path calls
-        this once, not twice, because there is no separate detection moment to
-        call it from.
+        is just as real and the carried close just as stale. A publisher that
+        supports exact sealing calls at detection and again immediately before
+        its first resumed 1m fold, because the SDK attempt callback cannot know
+        the eventual resume minute.
 
         The fourth is the forced WebSocket restart, which tears the socket down
         and rebuilds it. Detection has usually already re-armed the epoch by
@@ -1848,11 +1896,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
         A no-op when no aggregator exists (native-candle venues, or before
         synthesis is configured), so every venue can call it unconditionally.
+
+        Args:
+            resumed_at: Explicit fence instant; local wall clock when omitted.
         """
         aggregator = self._candle_aggregator
         if aggregator is None:
             return
-        aggregator.suspend_across_feed_break(datetime.now(UTC))
+        aggregator.suspend_across_feed_break(resumed_at or datetime.now(UTC))
 
     def _spawn_recovery(self, reason: str, *, require_candle_progress: bool = False) -> None:
         """Schedule a tracked liveness recovery task with deduplication.
@@ -2165,6 +2216,22 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return False
 
+    def _supports_exact_candle_seal(self) -> bool:
+        """Whether wall-clock exact higher-timeframe sealing is sound here.
+
+        Returns:
+            ``False`` unless a live publisher explicitly proves its reconnect
+            lifecycle can taint both the break and first resumed source minute.
+        """
+        return False
+
+    def _before_candle_synthesis_fold(self, candle: CandleUpdate) -> None:
+        """Run a venue-specific resume fence before one live 1m source is folded.
+
+        Args:
+            candle: The next live 1m source frame.
+        """
+
     def _supports_minute_completion(self) -> bool:
         """Whether a flat bar for a tradeless minute is TRUE on this venue.
 
@@ -2369,9 +2436,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         aggregator = self._candle_aggregator
         try:
-            synthesized: list[tuple[str, CandleUpdate]] = (
-                [] if aggregator is None else aggregator.fold(flat)
-            )
+            synthesized: list[tuple[str, CandleUpdate]] = []
+            if aggregator is not None:
+                self._before_candle_synthesis_fold(flat)
+                synthesized = aggregator.fold(flat)
             self._drain_aggregator_repair_signals()
             await self._publish_synthesized_candle(flat, exchange, "1m")
             for tf_label, synth in synthesized:
@@ -2777,6 +2845,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         synthesized: list[tuple[str, CandleUpdate]] = []
         aggregator = self._candle_aggregator
         if aggregator is not None and timeframe == "1m":
+            self._before_candle_synthesis_fold(candle_update)
             synthesized = aggregator.fold(candle_update)
             self._drain_aggregator_repair_signals()
         row = await self._process_candle(candle_update, exchange, timeframe)
@@ -2965,13 +3034,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 logger.error(f"Native candle finalize flush loop error: {e}")
 
     async def _candle_flush_loop(self, exchange: MarketDataExchange) -> None:
-        """Drive the time-driven higher-TF candle flush (Phase 1b forward-fill).
+        """Drive time-driven higher-TF sealing and optional forward-fill.
 
-        Started only when ``candle_forward_fill`` is enabled and higher
-        timeframes are synthesized. Every :data:`_CANDLE_FLUSH_INTERVAL_S` it asks
-        the aggregator to seal any wall-clock-ended higher-TF window and
-        forward-fill empty windows, then publishes each resulting bar exactly like
-        the live fold path — which means published AND persisted:
+        Started when ``candle_forward_fill`` or an explicit exact scope is enabled
+        and higher timeframes are synthesized. Every
+        :data:`_CANDLE_FLUSH_INTERVAL_S` it asks the aggregator to seal any
+        wall-clock-ended higher-TF window and forward-fill empty legacy windows.
+        Exact scopes use the same loop but never flat-fill. Each resulting bar is
+        published exactly like the live fold path — which means published AND persisted:
         :meth:`_publish_synthesized_candle` enqueues a ``source='synthesized'``
         row under the same persist gate as the native path. One bad tick is
         logged and never kills the loop, mirroring :meth:`_heartbeat_loop`.
@@ -3539,13 +3609,21 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             expected_source_minutes
         ):
             return None
+        exact_repair = aggregator.is_exact_scope(key.symbol, key.timeframe)
         repair_aggregator = CandleAggregator(
             [key.timeframe],
             live_epoch=key.window_begin,
             forward_fill=True,
         )
+        repair_aggregator.configure_exact_scopes(
+            frozenset({(key.symbol, key.timeframe)}) if exact_repair else frozenset()
+        )
         for row in rows:
-            repair_aggregator.fold(self._candle_update_from_row(row, key.symbol))
+            source = self._candle_update_from_row(row, key.symbol)
+            if exact_repair:
+                repair_aggregator.seed_1m(key.timeframe, source)
+            else:
+                repair_aggregator.fold(source)
         for timeframe, candle in repair_aggregator.flush(window_end):
             if timeframe == key.timeframe and candle.interval_begin == key.window_begin:
                 return candle

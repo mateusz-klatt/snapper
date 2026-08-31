@@ -732,6 +732,26 @@ class TestPatchedReconnect:
         assert connector.state == WSState.CLOSED
 
     @pytest.mark.asyncio
+    async def test_subscription_recovery_closes_matching_publisher_generation(self) -> None:
+        """The publisher fence becomes ready only after subscription recovery returns."""
+
+        async def _instant(event: asyncio.Event) -> None:
+            return None
+
+        connector = _make_spot_connector()
+        connector._recover_subscriptions = _instant
+        connector._ConnectSpotWebsocketBase__run = _instant
+        publisher = MagicMock()
+        publisher._on_sdk_reconnect_attempt.return_value = 7
+        _CONNECTOR_PUBLISHERS[id(connector)] = publisher
+        try:
+            await asyncio.wait_for(_patched_reconnect(connector), timeout=1.0)
+        finally:
+            _CONNECTOR_PUBLISHERS.pop(id(connector), None)
+        publisher._on_sdk_reconnect_attempt.assert_called_once_with()
+        publisher._on_sdk_reconnect_ready.assert_called_once_with(7)
+
+    @pytest.mark.asyncio
     async def test_child_exception_cancels_sibling(self) -> None:
         """Spec — a failing ``__run`` cannot strand ``_recover_subscriptions``.
 

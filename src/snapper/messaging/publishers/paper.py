@@ -173,6 +173,10 @@ class PerSourcePaperPublisher(MarketDataPublisherService[PaperExchangeClient]):
             return datetime.now(UTC)
         return datetime.fromtimestamp(self.start_time, UTC)
 
+    def _supports_exact_candle_seal(self) -> bool:
+        """Reject wall-clock exact sealing for historical replay event time."""
+        return False
+
     async def _seed_aggregator_from_db(
         self, symbols: list[str], higher: list[str], now: datetime | None = None
     ) -> None:

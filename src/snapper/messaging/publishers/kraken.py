@@ -269,6 +269,14 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """
         return True
 
+    def _supports_exact_candle_seal(self) -> bool:
+        """Kraken Spot exposes break detection plus a first-source resume fence.
+
+        Returns:
+            ``True`` because both sides of an SDK-internal reconnect are tainted.
+        """
+        return True
+
     def _supports_minute_completion(self) -> bool:
         """Spot may assert a tradeless minute only when its 1m source is trades.
 
@@ -390,6 +398,9 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._reconnect_timestamps: deque[float] = deque(maxlen=_RECONNECT_LIMIT * 2)
         self._restart_lock = asyncio.Lock()
         self._force_ws_restart_task: asyncio.Task[None] | None = None
+        self._candle_resume_fence_pending = False
+        self._candle_reconnect_generation = 0
+        self._pending_candle_reconnect_generations: set[int] = set()
 
     async def _start_extra_background_tasks(
         self, symbols_to_subscribe: list[str]
@@ -490,7 +501,21 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         finally:
             _CURRENT_PUBLISHER.reset(token)
 
-    def _on_sdk_reconnect_attempt(self) -> None:
+    def _begin_candle_reconnect_fence(self, *, supersede: bool = False) -> int:
+        """Open one reconnect generation and return its monotonic token."""
+        self._candle_reconnect_generation += 1
+        generation = self._candle_reconnect_generation
+        if supersede:
+            self._pending_candle_reconnect_generations.clear()
+        self._pending_candle_reconnect_generations.add(generation)
+        self._candle_resume_fence_pending = True
+        return generation
+
+    def _on_sdk_reconnect_ready(self, generation: int) -> None:
+        """Mark one reconnect generation ready to deliver post-recovery sources."""
+        self._pending_candle_reconnect_generations.discard(generation)
+
+    def _on_sdk_reconnect_attempt(self) -> int:
         """Hook called by the patched SDK reconnect path on every attempt.
 
         Re-arms the candle aggregator's live epoch FIRST. An SDK-internal
@@ -518,6 +543,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         the socket returns: the resulting hole in the 1m plane is the correct
         record that we were not listening.
         """
+        generation = self._begin_candle_reconnect_fence()
         self._suspend_candle_synthesis_across_break()
         self._mark_minute_feed_break()
         now = time.monotonic()
@@ -526,7 +552,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         recent = [t for t in self._reconnect_timestamps if t >= cutoff]
         if len(recent) >= _RECONNECT_LIMIT:
             if self._force_ws_restart_task is not None and not self._force_ws_restart_task.done():
-                return
+                return generation
             logger.error(
                 "kraken publisher: {} reconnects in {}s — forcing WS restart",
                 len(recent),
@@ -534,6 +560,26 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             )
             self._reconnect_timestamps.clear()
             self._force_ws_restart_task = asyncio.create_task(self._force_ws_restart())
+        return generation
+
+    def _before_candle_synthesis_fold(self, candle: CandleUpdate) -> None:
+        """Close an SDK reconnect fence at the first resumed 1m source.
+
+        The reconnect callback runs before SDK backoff and cannot know which
+        minute eventually resumes. Re-arming immediately before the first fold
+        makes that resume minute inclusively tainted; an ordinary candle frame
+        carries no provenance that could authorize replacing it.
+
+        Args:
+            candle: First post-reconnect 1m source frame (used as the hook boundary).
+        """
+        if not self._candle_resume_fence_pending:
+            return
+        resumed_at = max(datetime.now(UTC), candle.interval_begin.astimezone(UTC))
+        self._suspend_candle_synthesis_across_break(resumed_at)
+        if self._pending_candle_reconnect_generations:
+            return
+        self._candle_resume_fence_pending = False
 
     async def _force_ws_restart(self) -> None:
         """Tear down the WS client and re-establish via existing lifecycle.
@@ -555,6 +601,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             client = self._exchange_client
             if client is None:
                 return
+            generation = self._begin_candle_reconnect_fence(supersede=True)
             self._suspend_candle_synthesis_across_break()
             self._mark_minute_feed_break()
             try:
@@ -565,6 +612,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             if not self.running:
                 return
             await client._ensure_ws_connected()
+            self._on_sdk_reconnect_ready(generation)
 
     async def stop(self) -> None:
         """Cancel an in-flight forced WS restart, then stop normally.

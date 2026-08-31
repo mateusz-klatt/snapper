@@ -167,6 +167,7 @@ def _wire_common(
         return queue[0]
 
     repo.get_candles = AsyncMock(side_effect=fake_get_candles)
+    repo.get_active_setting_value = AsyncMock(return_value=None)
     repo.supersede_current_candles = AsyncMock(return_value=7)
     monkeypatch.setattr(split_repair_module, "get_repository", lambda _url: repo)
     return repo
@@ -272,6 +273,42 @@ class TestDetection:
 
 class TestRepairChain:
     """Composition and verification of the mutating pipeline."""
+
+    @pytest.mark.asyncio
+    async def test_exact_overlap_aborts_before_every_mutating_repair_stage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Split repair checks exact ownership before refetch, prune, or supersede.
+
+        Given: a confirmed NFLX split break whose Polygon 5m scope is exact,
+        When: the repair chain reaches its mutation boundary,
+        Then: it aborts before constructing or calling any mutating stage.
+        """
+        broken = _closes_rows([471.0, 470.5, 47.1, 47.3])
+        repo = _wire_common(
+            monkeypatch,
+            universe=[_universe_row("NFLX")],
+            splits=[_event()],
+            candle_rows={"NFLX": [broken]},
+        )
+        repo.get_active_setting_value = AsyncMock(
+            return_value=('{"polygon":{"NFLX":["5m"]}}', False)
+        )
+        refetch = _RecorderStub([], [])
+        loader = _RecorderStub([], [])
+        synth = _RecorderStub([], [])
+        monkeypatch.setattr(split_repair_module, "PolygonAggregatesBackfillService", refetch.make())
+        monkeypatch.setattr(split_repair_module, "PolygonCsvLoaderService", loader.make())
+        monkeypatch.setattr(split_repair_module, "SynthesizedCandleBackfillService", synth.make())
+        prune = MagicMock()
+        monkeypatch.setattr(PolygonSplitRepairService, "_prune_stale_cache", prune)
+        with pytest.raises(RuntimeError, match="refuses exact scope overlap"):
+            await PolygonSplitRepairService().start()
+        assert refetch.calls == []
+        assert loader.calls == []
+        assert synth.calls == []
+        prune.assert_not_called()
+        repo.supersede_current_candles.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_full_repair_chain_composes_and_verifies(

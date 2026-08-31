@@ -475,6 +475,26 @@ class TestAppSettingsTradingProperties:
         )
         assert enabled.candle_forward_fill is True
 
+    def test_candle_exact_seal_scopes_default_empty_and_read_exchange_map(self) -> None:
+        """Verify exact higher-TF sealing is default-off and exchange scoped.
+
+        Given: a service without and with an explicit exchange/instrument map,
+        When: accessing ``candle_exact_seal_scopes``,
+        Then: the default is empty and the configured map is returned unchanged.
+        """
+        bootstrap = BootstrapSettingsLoader(DB_URL="sqlite:///:memory:")
+        default = AppSettings(bootstrap, settings_service=MockSettingsService({}))
+        assert default.candle_exact_seal_scopes == {}
+        scopes = {
+            "kraken": {"BTC-USD": ["1h"]},
+            "walutomat": {"EUR-PLN": ["4h", "1d"]},
+        }
+        enabled = AppSettings(
+            bootstrap,
+            settings_service=MockSettingsService({"candle_exact_seal_scopes": scopes}),
+        )
+        assert enabled.candle_exact_seal_scopes == scopes
+
     def test_candle_minute_completion_defaults_false_and_reads_value(self) -> None:
         """Verify candle_minute_completion defaults to False and reads the DB value.
 

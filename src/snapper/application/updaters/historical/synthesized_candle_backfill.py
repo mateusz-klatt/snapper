@@ -28,6 +28,8 @@ from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
+from snapper.messaging.publishers.candle_exact_seal import load_candle_exact_seal_scopes
+from snapper.messaging.publishers.candle_exact_seal import refuse_legacy_backfill_overlap
 from snapper.utils.logging import set_log_context
 
 _CANDLE_STREAM = "candles"
@@ -216,12 +218,14 @@ class SynthesizedCandleBackfillService(RegisterableProcess):
         self._clock = clock
         self.settings = get_settings()
         self._db: Repository | None = None
+        self._exact_scopes: frozenset[tuple[str, str, str]] = frozenset()
         self._tracker: SequenceTracker = SequenceTracker()
 
     async def start(self) -> None:
         """Run the backfill process."""
         set_log_context("bf:synth_candles")
         self._db = get_repository(self.settings.db_url)
+        self._exact_scopes = await load_candle_exact_seal_scopes(self._db)
         as_of = _as_utc(self._clock())
         instruments = await self._resolve_instruments(as_of)
         if not instruments:
@@ -286,6 +290,12 @@ class SynthesizedCandleBackfillService(RegisterableProcess):
             as_of: Point-in-time read timestamp.
         """
         assert self._db is not None
+        refuse_legacy_backfill_overlap(
+            self._exact_scopes,
+            self._exchange.value,
+            native_symbol,
+            self._timeframes,
+        )
         aggregator = CandleAggregator(
             self._timeframes,
             live_epoch=self._start,

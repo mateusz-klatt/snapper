@@ -701,6 +701,26 @@ class AppSettings:
         return self._get_db_setting("candle_forward_fill", False)
 
     @property
+    def candle_exact_seal_scopes(self) -> dict[str, dict[str, list[str]]]:
+        """Return exchange/instrument/timeframe exact higher-TF seal scopes.
+
+        The outer keys are exchange names, inner keys are native instrument
+        symbols matching :attr:`instruments`, and values enumerate synthesized
+        higher timeframes. An absent setting returns an empty mapping, so rollout
+        is opt-in and requires a publisher restart.
+
+        Operator rollout is generation-fenced procedurally: quiesce affected
+        publishers and backfills, update this setting, restart every affected
+        process, and verify its deterministic effective-scope startup log before
+        resuming. Do not change scopes during a long-running backfill; this slice
+        deliberately does not implement dynamic scope refresh or a durable fence.
+
+        Returns:
+            Explicit exchange to native-symbol to timeframe rollout scopes.
+        """
+        return self._get_db_setting("candle_exact_seal_scopes", {})
+
+    @property
     def candle_minute_completion(self) -> bool:
         """Return whether the base 1m plane is completed with flat minute bars.
 

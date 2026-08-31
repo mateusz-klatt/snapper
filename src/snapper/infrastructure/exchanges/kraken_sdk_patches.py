@@ -849,6 +849,21 @@ async def _drive_reconnect_children(
         await _reap_reconnect_children(tasks)
 
 
+async def _recover_subscriptions_with_ready_hook(
+    connector: ConnectSpotWebsocketBase,
+    event: asyncio.Event,
+    publisher: Any,
+    generation: int | None,
+) -> None:
+    """Recover subscriptions, then close the owning publisher's generation fence."""
+    await connector._recover_subscriptions(event)
+    if publisher is None or generation is None:
+        return
+    hook = getattr(publisher, "_on_sdk_reconnect_ready", None)
+    if hook is not None:
+        hook(generation)
+
+
 async def _patched_reconnect(self: ConnectSpotWebsocketBase) -> None:
     """Hardened replacement for the Spot connector's ``__reconnect``.
 
@@ -885,10 +900,13 @@ async def _patched_reconnect(self: ConnectSpotWebsocketBase) -> None:
             stock behaviour (message included).
     """
     publisher = _CONNECTOR_PUBLISHERS.get(id(self))
+    generation: int | None = None
     if publisher is not None:
         hook = getattr(publisher, "_on_sdk_reconnect_attempt", None)
         if hook is not None:
-            hook()
+            observed_generation = hook()
+            if type(observed_generation) is int:
+                generation = observed_generation
     self.state = WSState.RECONNECTING
     _kraken_connectors.LOG.info("Websocket start connect/reconnect")
     reconnect_num = getattr(self, "_ConnectSpotWebsocketBase__reconnect_num") + 1
@@ -905,7 +923,9 @@ async def _patched_reconnect(self: ConnectSpotWebsocketBase) -> None:
     event: asyncio.Event = asyncio.Event()
     run = getattr(self, "_ConnectSpotWebsocketBase__run")
     tasks: list[asyncio.Task[None]] = [
-        asyncio.create_task(self._recover_subscriptions(event)),
+        asyncio.create_task(
+            _recover_subscriptions_with_ready_hook(self, event, publisher, generation)
+        ),
         asyncio.create_task(run(event)),
     ]
 
