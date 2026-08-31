@@ -38,8 +38,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     helper = tmp_path / "src" / "snapper" / "application" / "health"
     helper.mkdir(parents=True)
     (helper / "burst.py").write_text(
-        '"""The helper itself declares the constants and is exempt."""\n\n'
-        "from snapper.messaging.topics.builders import heartbeat_topic\n\n"
+        '"""The helper declares the constants and hands out identities."""\n\n'
         "BURST_FRAME_COUNT = 3\n",
         encoding="utf-8",
     )
@@ -124,12 +123,20 @@ def test_the_helper_module_may_not_hand_roll_a_second_burst(project: Path) -> No
     likely to appear. The sanctioned generator is not caught by the loop scan
     anyway, because it yields an identity rather than constructing a frame, so
     the blanket exemption bought nothing but the blind spot.
+
+    Neither the fixture helper nor this rogue function imports
+    ``heartbeat_topic``, and that is deliberate: the REAL helper does not import
+    it either. An earlier version of this test added the import to the fixture,
+    which meant the module passed the "does this publish heartbeats" filter for
+    a reason no real helper has — so the test passed while the real helper was
+    still skipped before the loop scan was reached. The fixture now matches what
+    it claims to model.
     """
     helper = project.parent / "health" / "burst.py"
     helper.write_text(
         helper.read_text(encoding="utf-8") + "\n\nasync def rogue() -> None:\n"
         '    """Rogue second burst inside the helper itself."""\n'
-        "    topic = heartbeat_topic('a', 'b')\n"
+        "    topic = 'system.heartbeats.watch.a'\n"
         "    for _ in range(3):\n"
         "        frame = HeartbeatData(meta={})\n"
         "        await send(topic, frame)\n"

@@ -12942,6 +12942,64 @@ class TestParkedExecutorDetection:
         assert not factory._park_heartbeat_tasks
 
     @pytest.mark.asyncio
+    async def test_send_latency_does_not_push_the_next_burst_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The cadence is start-to-start, so slow sends eat the gap, not extend it.
+
+        Given: a park loop whose three sends each take measurable time,
+        When: the loop schedules its next burst,
+        Then: it sleeps LESS than the full period, by about the time the burst
+            took, so consecutive bursts still start one period apart.
+
+        This is the assertion the ceiling depends on. The consumer keeps
+        evaluations for a fixed window and needs three of them inside it, so the
+        bound that matters is start-to-start. Sleeping the period AFTER the
+        burst made the real interval ``period + burst duration`` — its frame
+        spacing plus every awaited send, and ValidatedSubscriber documents that
+        a send may stall — which no fixed subtraction from the ceiling can
+        correct. Only a deadline set when the burst begins does.
+        """
+        factory = self._factory()
+        monkeypatch.setattr(
+            "snapper.application.health.burst.BURST_FRAME_SPACING_SECONDS",
+            0.0,
+        )
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher._PARK_REBURST_PERIOD_S",
+            0.40,
+        )
+        factory._parked_processes.add("executor_kraken_wabc")
+        publisher = cast(Any, factory)._msg_publisher
+        loop = asyncio.get_running_loop()
+        starts: list[float] = []
+        sends = 0
+
+        async def slow_send(_topic: str, _frame: Any) -> None:
+            """Take measurable time, the way a stalling socket would.
+
+            Args:
+                _topic: Ignored.
+                _frame: Ignored.
+            """
+            nonlocal sends
+            sends += 1
+            if sends % 3 == 1:
+                starts.append(loop.time())
+            await asyncio.sleep(0.05)
+            if sends == 4:
+                factory._parked_processes.discard("executor_kraken_wabc")
+
+        publisher.send = mock.AsyncMock(side_effect=slow_send)
+
+        await factory._publish_park_heartbeats("executor_kraken_wabc", "kraken", "abc", 6, 9)
+
+        assert len(starts) == 2
+        start_to_start = starts[1] - starts[0]
+        assert start_to_start < 0.40 + 0.05
+        assert start_to_start >= 0.40 - 0.05
+
+    @pytest.mark.asyncio
     async def test_parked_name_rebursts_until_unparked(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

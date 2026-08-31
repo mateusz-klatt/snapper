@@ -120,7 +120,7 @@ _TOTAL_RESET_UPTIME_S: Final[float] = 1200.0
 _MAX_RESTART_ATTEMPTS: Final[int] = 6
 
 _PARK_REBURST_PERIOD_S: Final[float] = MAX_REBURST_PERIOD_SECONDS / 2
-"""Pause between repeated park bursts while a name stays parked.
+"""START-TO-START interval between repeated park bursts while a name stays parked.
 
 A one-shot burst could be lost forever: the notify sidecar holds its window
 only in memory, so a restart that swallowed even one burst frame would silently
@@ -128,14 +128,23 @@ drop the only page a parked executor ever gets. Re-bursting makes parked
 alerting level-triggered, so it survives a sidecar restart; an accepted parking
 stops the loop via the per-frame gate and the unpark cancellation.
 
-The period is DERIVED, and it was wrong when it was chosen by hand. Every frame
+The period is DERIVED, and it was wrong twice before it was right. Every frame
 of one burst carries one evaluation identity, so a re-bursting emitter
-contributes exactly one evaluation per period. At the previous hourly value the
+contributes exactly one evaluation per period. At the original hourly value the
 consumer's ten-minute window had already discarded the previous evaluation
 before the next burst arrived, so the count never passed one and a parked
-executor could NEVER page — the alert was not late, it did not exist. Half of
-:data:`MAX_REBURST_PERIOD_SECONDS` leaves margin for a late frame while keeping
-three evaluations inside one window.
+executor could NEVER page — the alert was not late, it did not exist.
+
+The second mistake was subtler and is why this loop now schedules to a DEADLINE.
+Sleeping the period AFTER the burst makes the real interval
+``period + however long the burst took``, and the burst takes at least its own
+frame spacing plus three awaited sends — and a send may stall, which
+``ValidatedSubscriber`` documents outright. Any positive latency pushed the
+third burst past the consumer's window again, so no fixed subtraction could be
+correct. Setting ``next_start`` when the burst BEGINS and sleeping only the
+remainder makes the cadence start-to-start: send latency and frame spacing are
+absorbed by the gap instead of added to it, and the interval is exactly the
+period for as long as a burst finishes inside one.
 
 Paging rate is bounded by the rule's own dedup and cooldown, not by this
 period, so shortening it does not reintroduce hourly noise."""
@@ -3233,7 +3242,10 @@ class ProcessLauncherService:
             return
         topic = heartbeat_topic("executor", exchange, wallet_short=wallet_short)
         sequence = 0
+        loop = asyncio.get_running_loop()
+        next_start = loop.time()
         while True:
+            next_start += _PARK_REBURST_PERIOD_S
             async for evaluation_id in burst_frames(degraded=True):
                 if name not in self._parked_processes:
                     logger.info(
@@ -3272,7 +3284,7 @@ class ProcessLauncherService:
                     f"(operator stop or successful restart)"
                 )
                 return
-            await asyncio.sleep(_PARK_REBURST_PERIOD_S)
+            await asyncio.sleep(max(0.0, next_start - loop.time()))
 
     def _rearm_recovery_after_manual_start_failure(self, name: str) -> None:
         """Re-arm watchdog recovery after a failed manual start.

@@ -48,8 +48,8 @@ BURST_SPAN_SECONDS: Final[float] = (BURST_FRAME_COUNT - 1) * BURST_FRAME_SPACING
 Three frames spaced two seconds apart span four seconds, not six: the first
 frame is published immediately and only the gaps cost time."""
 
-MAX_REBURST_PERIOD_SECONDS: Final[float] = (
-    EVALUATION_WINDOW_SECONDS / (INDEPENDENT_EVALUATIONS_REQUIRED - 1) - BURST_SPAN_SECONDS
+MAX_REBURST_PERIOD_SECONDS: Final[float] = EVALUATION_WINDOW_SECONDS / (
+    INDEPENDENT_EVALUATIONS_REQUIRED - 1
 )
 """Longest re-burst period that can ever open the gate.
 
@@ -59,14 +59,18 @@ holds — publishes ONE evaluation identity per burst, by construction of
 ``INDEPENDENT_EVALUATIONS_REQUIRED`` bursts coexist inside
 ``EVALUATION_WINDOW_SECONDS``.
 
-THE PERIOD IS A GAP, NOT A CADENCE, and that distinction is the whole reason
-:data:`BURST_SPAN_SECONDS` appears here. A re-bursting emitter iterates the
-whole burst and only then sleeps, so consecutive bursts START
-``period + BURST_SPAN_SECONDS`` apart. Bounding the period at window / (n - 1)
-alone is therefore WRONG by exactly one burst span per gap: at 300 s the first
-and third bursts would start 608 s apart and the 600 s window would never hold
-three evaluations. Subtracting the span makes the ceiling true at its own
-boundary, which is the only place a ceiling is ever tested.
+THIS BOUNDS START-TO-START, so an emitter must schedule to a DEADLINE rather
+than sleep the period after its burst. Sleeping afterwards makes the real
+interval ``period + however long the burst took`` — its frame spacing plus every
+awaited send, and a send may stall — so no fixed value could be a correct
+ceiling for it. Subtracting the frame spacing was tried and is not enough: it
+accounts for the sleeps inside the burst and not for the sends. An emitter that
+sets its next start when the burst BEGINS absorbs both into the gap, and then
+this number means exactly what it says.
+
+:data:`BURST_SPAN_SECONDS` remains the floor such an emitter must clear: a
+period shorter than one burst cannot be honoured, because the next start is
+already past before the current burst ends.
 
 Repeat more slowly than this and the earliest evaluation is pruned before the
 latest arrives, so the count never reaches the threshold and the condition can

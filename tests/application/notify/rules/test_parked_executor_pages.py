@@ -77,14 +77,14 @@ class TestAParkedExecutorPages:
     ) -> None:
         """A parked name must reach the operator, not merely be published.
 
-        The ceiling case is the one that matters. A ceiling is only ever tested
-        at its own boundary, and this one was wrong there: the park loop sleeps
-        the period AFTER iterating the whole burst, so consecutive bursts start
-        ``period + BURST_SPAN_SECONDS`` apart, not ``period``. With the ceiling
-        set to ``window / (n - 1)`` alone, a period of 300 s that the contract
-        called legal put the third burst at 608 s, and the 600 s window never
-        held three evaluations — the very defect this file exists to prevent,
-        reintroduced by the constant meant to prevent it.
+        The ceiling case is the one that matters, because a ceiling is only
+        ever tested at its own boundary. It was wrong there twice. First the
+        period was an hour against a ten-minute window. Then it was bounded as
+        if it were a cadence while the loop slept it AFTER each burst, which
+        made the real interval ``period + burst duration`` — frame spacing plus
+        three awaited sends, and a send may stall. No fixed subtraction fixes
+        that, so the launcher now schedules to a deadline set when the burst
+        begins, and this test models the start-to-start cadence that produces.
 
         Given: a park period — the shipped one AND the ceiling itself — the real
             burst helper and the real alert rule,
@@ -123,10 +123,7 @@ class TestAParkedExecutorPages:
         for burst_index in range(INDEPENDENT_EVALUATIONS_REQUIRED):
             frame_index = 0
             async for evaluation_id in burst_frames(degraded=True):
-                offset = (
-                    burst_index * (period + BURST_SPAN_SECONDS)
-                    + frame_index * BURST_FRAME_SPACING_SECONDS
-                )
+                offset = burst_index * period + frame_index * BURST_FRAME_SPACING_SECONDS
                 now = start + timedelta(seconds=offset)
                 fired.extend(
                     await rule.evaluate(_TOPIC, _park_frame(evaluation_id, now), repo, now)
@@ -223,7 +220,14 @@ class TestAParkedExecutorPages:
         two constants from drifting apart again. It is deliberately stated
         against the derived ceiling rather than against a literal, so raising
         the window raises the ceiling with it.
+
+        The floor matters too, and it is the other half of what makes a
+        deadline schedule honest: a period shorter than one burst cannot be
+        met, because the next start is already past before the current burst
+        ends. Between the two assertions the period is pinned from both sides.
         """
         assert _PARK_REBURST_PERIOD_S <= MAX_REBURST_PERIOD_SECONDS
-        start_to_start = MAX_REBURST_PERIOD_SECONDS + BURST_SPAN_SECONDS
-        assert (INDEPENDENT_EVALUATIONS_REQUIRED - 1) * start_to_start <= EVALUATION_WINDOW_SECONDS
+        assert (
+            INDEPENDENT_EVALUATIONS_REQUIRED - 1
+        ) * MAX_REBURST_PERIOD_SECONDS <= EVALUATION_WINDOW_SECONDS
+        assert _PARK_REBURST_PERIOD_S > BURST_SPAN_SECONDS

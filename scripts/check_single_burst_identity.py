@@ -40,6 +40,12 @@ the whole file left the one module most likely to grow another burst loop as the
 only place the gate could not see. :func:`burst_frames` is not caught by that
 scan because it yields an identity rather than constructing a frame, so the
 exemption bought nothing except the blind spot.
+
+Its scope test is also skipped, and that is the second half of the same point.
+The helper does not import ``heartbeat_topic`` — it hands out identities, not
+topics — so the ordinary "does this module publish heartbeats" filter drops it
+before the loop scan is ever reached. Deciding ``is_helper`` BEFORE that filter
+is what makes the exemption narrow rather than total.
 """
 
 import ast
@@ -148,10 +154,10 @@ def main() -> int:
     violations: list[Violation] = []
     for path in _python_files():
         source = path.read_text(encoding="utf-8")
-        if not _publishes_heartbeats(source):
+        is_helper = path.as_posix() == HELPER_MODULE
+        if not is_helper and not _publishes_heartbeats(source):
             continue
         tree = ast.parse(source, filename=str(path))
-        is_helper = path.as_posix() == HELPER_MODULE
         if not is_helper:
             for lineno, name in _declares_burst_constant(tree):
                 violations.append(
