@@ -36,31 +36,26 @@ class SystemMessageRouter:
         """
         self.strategy = strategy
 
-    def handle_settings_update(self, envelope: SettingChangedData) -> None:
-        """Handle dynamic settings update from ZMQ.
+    async def handle_settings_update(self, envelope: SettingChangedData) -> None:
+        """Invalidate the cached setting and re-read it from the database.
 
-        A frame carrying ``deleted=True`` REMOVES the key from the
-        cache instead of assigning the placeholder value — assigning
-        would replace a typed setting with the string ``""`` until
-        restart (readers then fall back to their defaults).
+        Every ``system.settings`` frame — update AND delete — is a pure
+        invalidation signal; only the frame's ``key`` is used. The cache
+        entry is dropped and repopulated from the committed active row
+        through ``SettingsService.refresh_key``, so an out-of-order,
+        duplicated or replayed frame converges the cache on the database
+        instead of on whichever frame landed last.
 
         Args:
-            envelope: Settings change data with key and value.
+            envelope: Settings change data; only ``key`` is consumed.
         """
         try:
             settings_service = SettingsService.get_instance()
             if settings_service:
-                if envelope.deleted:
-                    settings_service._cache.pop(envelope.key, None)
-                    logger.info(
-                        f"Strategy {self.strategy.name}: Setting {envelope.key} removed "
-                        "via ZMQ delete event"
-                    )
-                    return
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
+                await settings_service.refresh_key(envelope.key)
                 logger.info(
-                    f"Strategy {self.strategy.name}: Setting {envelope.key} updated via ZMQ event"
+                    f"Strategy {self.strategy.name}: Setting {envelope.key} invalidated "
+                    "and re-read via ZMQ event"
                 )
         except (ValueError, TypeError, KeyError, RuntimeError) as e:
             logger.exception(f"Strategy {self.strategy.name}: Error handling settings update: {e}")

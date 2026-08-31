@@ -42,7 +42,8 @@ from starlette.types import ASGIApp
 from starlette.types import Scope
 
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
-from snapper.application.services.ai_integration_flag import ai_integration_flag_enabled
+from snapper.application.services.ai_integration_flag import AiIntegrationFlagUnavailableError
+from snapper.application.services.ai_integration_flag import read_ai_integration_flag
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.auth.dependencies import _extract_bearer_token
@@ -148,11 +149,12 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
     at app startup unconditionally; toggling the DB setting flips
     availability without a restart — and, because the flag is
     fresh-read from the database per request, in every Uvicorn worker
-    at once. The gate fails closed: an absent settings row, a
-    malformed stored value (the strict
-    :func:`ai_integration_flag_enabled` predicate accepts only the
-    parsed boolean ``True``), and an uninitialised settings service
-    all count as OFF. A 503 response with ``error_code="feature_disabled"``
+    at once. The gate fails closed: an absent settings row, an
+    encrypted row, any non-canonical stored string (the strict
+    :func:`ai_integration_flag_enabled` predicate accepts only the exact
+    raw ``'true'``), an uninitialised settings service, and a settings
+    read that raises or times out all count as OFF. A 503 response with
+    ``error_code="feature_disabled"``
     lets MCP clients distinguish a disabled endpoint from a networking
     outage. A bare GET on the MCP root never reaches this middleware:
     :class:`StandaloneSseGetRejectionMiddleware` sits outside it and
@@ -190,24 +192,24 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Any) -> Any:
         """Pass through only when the flag is explicitly on.
 
-        Reads the flag per-request through
-        ``SettingsService.get_setting_fresh`` — one indexed settings
-        SELECT, decrypted and parsed through ``_parse_value`` — so
-        every Uvicorn worker sees the committed DB truth immediately
-        (the per-worker cache is never consulted; the API process has
-        no ``system.settings`` subscriber, so a cached read could stay
-        stale until restart in every worker but the one that handled
-        the mutation) and every stored representation collapses to a
-        real boolean before the predicate. The per-request SELECT is
-        deliberate for a security interlock.
+        Reads the flag per-request through the shared
+        :func:`read_ai_integration_flag` helper — one indexed settings
+        SELECT of the RAW stored string, bounded by
+        ``AI_INTEGRATION_FLAG_READ_TIMEOUT_S`` — so every Uvicorn worker
+        sees the committed DB truth immediately (the per-worker cache is
+        never consulted; the API process has no ``system.settings``
+        subscriber, so a cached read could stay stale until restart in
+        every worker but the one that handled the mutation) and the
+        comparison is byte-exact rather than parsed. The per-request
+        SELECT is deliberate for a security interlock.
 
         Fails closed: an uninitialised settings service (getter
-        returns ``None``), an absent settings row (fresh read returns
-        ``None``), and a malformed or JSON-quoted stored value (parses
-        to a non-boolean) all short-circuit with the same 503
-        ``feature_disabled`` response as an explicit ``False`` flag —
-        the strict :func:`ai_integration_flag_enabled` predicate
-        accepts only the parsed boolean ``True``.
+        returns ``None``), an absent settings row, an encrypted row,
+        any non-canonical stored string (``' true '``, ``'TRUE'``,
+        ``'1'``, junk), and a settings read that raises or exceeds the
+        timeout all short-circuit with the same 503 ``feature_disabled``
+        response as an explicit ``'false'`` flag. The database being
+        down is a closed gate, never a 500 and never an open one.
 
         Args:
             request: Incoming Starlette request.
@@ -218,11 +220,10 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
             response, depending on the flag value.
         """
         settings_service = self._settings_service_getter()
-        if settings_service is None:
+        try:
+            enabled = await read_ai_integration_flag(settings_service)
+        except AiIntegrationFlagUnavailableError:
             return _feature_disabled_response()
-        enabled = ai_integration_flag_enabled(
-            await settings_service.get_setting_fresh(AI_INTEGRATION_FLAG_KEY)
-        )
         if not enabled:
             return _feature_disabled_response()
         return await call_next(request)

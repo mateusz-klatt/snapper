@@ -527,13 +527,15 @@ class BaseStrategy(ABC):
         await self._setup_publisher()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
-    def _handle_settings_update(self, envelope: SettingChangedData) -> None:
-        """Handle dynamic settings update from ZMQ.
+    async def _handle_settings_update(self, envelope: SettingChangedData) -> None:
+        """Invalidate the named setting and re-read it from the database.
 
         Args:
-            envelope: Settings change data with key and value.
+            envelope: Settings change data; only ``key`` is consumed —
+                the frame is an invalidation signal, never a value
+                carrier.
         """
-        self._system_router.handle_settings_update(envelope)
+        await self._system_router.handle_settings_update(envelope)
 
     async def stop(self) -> None:
         """Stop the strategy and clean up resources.
@@ -705,7 +707,7 @@ class BaseStrategy(ABC):
             self._handle_symbol_aliases_update()
         elif topic_str == "system.settings":
             envelope = SettingChangedData.from_json(payload_str)
-            self._handle_settings_update(envelope)
+            await self._handle_settings_update(envelope)
         elif topic_str.startswith("system.heartbeats.feed."):
             self._handle_system_heartbeat(topic_str, payload_str)
         elif topic_str == "system.replay.start":

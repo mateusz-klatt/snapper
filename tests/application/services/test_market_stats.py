@@ -47,13 +47,32 @@ def _snap(open_at_ms: int, close: float) -> CandleSnap:
 
 
 class _StubSettings:
-    """In-memory SettingsService replacement supporting ``get_setting``."""
+    """In-memory SettingsService replacement supporting ``get_setting``.
 
-    def __init__(self, values: dict[str, Any]) -> None:
-        self._values = values
+    Models both layers the real service has: ``_values`` is the
+    process-local CACHE that ``get_setting`` serves, and ``_db`` is the
+    committed database state ``refresh_key`` re-reads. Seeding them
+    differently lets a test prove the settings event actually re-reads
+    the database instead of re-reading its own stale cache.
+    """
+
+    def __init__(self, values: dict[str, Any], db: dict[str, Any] | None = None) -> None:
+        """Capture the seed cache and the committed-row mapping."""
+        self._values = dict(values)
+        self._db = dict(values) if db is None else dict(db)
+        self.refreshed: list[str] = []
 
     def get_setting(self, key: str, default: Any = None) -> Any:
+        """Return the cached value for ``key`` or ``default``."""
         return self._values.get(key, default)
+
+    async def refresh_key(self, key: str) -> Any:
+        """Evict ``key`` from the cache, then re-read the committed row."""
+        self.refreshed.append(key)
+        self._values.pop(key, None)
+        if key in self._db:
+            self._values[key] = self._db[key]
+        return self._values.get(key)
 
 
 def _stub_cache(
@@ -834,3 +853,96 @@ class TestConfiguredPairs:
         snapshot = worker.configured_pairs()
         assert snapshot == [spec]
         assert snapshot is not worker._pairs
+
+
+class _RefreshFailingSettings(_StubSettings):
+    """Stub whose invalidation always fails, simulating a DB outage."""
+
+    async def refresh_key(self, key: str) -> Any:
+        """Raise as a database read would during an outage."""
+        raise RuntimeError("database unreachable")
+
+
+class TestSettingsEventInvalidatesTheSharedCache:
+    """A ``system.settings`` frame must re-read the database, not the cache.
+
+    This worker subscribes to ``system.settings`` but never wrote the
+    change, so before the invalidation ``_reload_config`` re-read its
+    OWN unchanged ``SettingsService`` cache and the wake-up was a no-op:
+    an operator edit to ``market_stats_pairs`` silently never took
+    effect until the process restarted. These tests pin the fix by
+    seeding the stub's cache and its committed rows differently.
+    """
+
+    @pytest.mark.asyncio
+    async def test_settings_event_refreshes_the_pairs_key(self) -> None:
+        """The listener evicts + re-reads the one key it consumes."""
+        cache = _stub_cache()
+        settings = _StubSettings({})
+        worker = MarketStatsWorker(cache=cast(Any, cache), settings_service=cast(Any, settings))
+        worker._running = True
+
+        async def _recv_then_stop() -> tuple[bytes, bytes]:
+            worker._running = False
+            return (b"system.settings", b"{}")
+
+        subscriber = MagicMock()
+        subscriber.recv_multipart = AsyncMock(side_effect=_recv_then_stop)
+        worker._subscriber = subscriber
+
+        await worker._listen_loop()
+        assert settings.refreshed == ["market_stats_pairs"]
+
+    @pytest.mark.asyncio
+    async def test_operator_edit_takes_effect_without_a_restart(self) -> None:
+        """A committed pair list this process did not write is applied.
+
+        Given: a worker whose cached pair list is empty and a committed
+            row (written by another process) naming one pair,
+        When: the ``system.settings`` frame arrives,
+        Then: the worker configures that pair — proving it read the
+            database rather than its own stale cache.
+        """
+        cache = _stub_cache()
+        settings = _StubSettings(
+            {"market_stats_pairs": []},
+            db={"market_stats_pairs": ["kraken:BTC-USD|kraken:ETH-USD"]},
+        )
+        worker = MarketStatsWorker(cache=cast(Any, cache), settings_service=cast(Any, settings))
+        await worker._reload_config()
+        assert worker.configured_pairs() == []
+
+        worker._running = True
+
+        async def _recv_then_stop() -> tuple[bytes, bytes]:
+            worker._running = False
+            return (b"system.settings", b"{}")
+
+        subscriber = MagicMock()
+        subscriber.recv_multipart = AsyncMock(side_effect=_recv_then_stop)
+        worker._subscriber = subscriber
+
+        await worker._listen_loop()
+        assert [spec.left_str for spec in worker.configured_pairs()] == ["kraken:BTC-USD"]
+
+    @pytest.mark.asyncio
+    async def test_refresh_failure_does_not_unwind_the_listener(self) -> None:
+        """A database failure during invalidation is logged, not fatal.
+
+        The listener must survive a transient outage; the worker keeps
+        serving its previous pair set until the next frame.
+        """
+        cache = _stub_cache()
+        settings = _RefreshFailingSettings({})
+        worker = MarketStatsWorker(cache=cast(Any, cache), settings_service=cast(Any, settings))
+        worker._running = True
+
+        async def _recv_then_stop() -> tuple[bytes, bytes]:
+            worker._running = False
+            return (b"system.settings", b"{}")
+
+        subscriber = MagicMock()
+        subscriber.recv_multipart = AsyncMock(side_effect=_recv_then_stop)
+        worker._subscriber = subscriber
+
+        await worker._listen_loop()

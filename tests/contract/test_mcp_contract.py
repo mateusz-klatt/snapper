@@ -81,7 +81,7 @@ def _build_contract_app(settings_service: Mock) -> Starlette:
     without wrestling with the SDK's task-group lifecycle.
 
     Args:
-        settings_service: Mock exposing ``get_setting_fresh`` — the feature
+        settings_service: Mock exposing ``get_setting_raw_fresh`` — the feature
             flag middleware reads it at request time.
 
     Returns:
@@ -118,14 +118,14 @@ def _build_contract_app(settings_service: Mock) -> Starlette:
 def _flag_on_service() -> Mock:
     """Return a :class:`SettingsService` mock with the AI flag enabled."""
     svc = Mock(spec=SettingsService)
-    svc.get_setting_fresh.return_value = True
+    svc.get_setting_raw_fresh.return_value = "true"
     return svc
 
 
 def _flag_off_service() -> Mock:
     """Return a :class:`SettingsService` mock with the AI flag disabled."""
     svc = Mock(spec=SettingsService)
-    svc.get_setting_fresh.return_value = False
+    svc.get_setting_raw_fresh.return_value = "false"
     return svc
 
 

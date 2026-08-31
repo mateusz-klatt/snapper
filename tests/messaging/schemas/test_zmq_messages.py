@@ -1308,6 +1308,114 @@ class TestProcessAndStrategyEventSchemas:
         assert parsed.value == ""
         assert parsed.key == "risk_max_leverage"
 
+    def test_update_frame_omits_the_default_delete_marker_on_the_wire(self) -> None:
+        """An update frame is byte-identical to a pre-marker producer's.
+
+        Mixed-version rollout pin. Every payload schema is
+        ``extra="forbid"``, so a consumer running an older build rejects
+        ANY frame carrying a field it does not know. If the producer
+        emitted ``deleted: false`` on ordinary updates, the FIRST
+        upgraded writer would break settings propagation for every
+        not-yet-upgraded trader, executor, feed publisher and strategy
+        at once.
+
+        Given: an ordinary update frame (``deleted`` left at its
+            default),
+        When: it is serialized for the bus,
+        Then: the ``deleted`` key is absent from the JSON, and the
+            remaining keys are exactly the pre-marker field set.
+        """
+        frame = SettingChangedData(
+            session_id="s1",
+            sequence_id=9,
+            public_id="019dbb34-f439-77bd-afa8-ee5321d60318",
+            timestamp=datetime(2026, 8, 1, 12, tzinfo=UTC),
+            key="risk_max_leverage",
+            value="2.5",
+            category="risk",
+            updated_by="admin",
+        )
+
+        payload = json.loads(frame.to_json())
+
+        assert "deleted" not in payload
+        assert set(payload) == {
+            "type",
+            "sequence_id",
+            "public_id",
+            "timestamp",
+            "session_id",
+            "topic",
+            "key",
+            "value",
+            "category",
+            "updated_by",
+        }
+
+    def test_publish_to_also_omits_the_default_delete_marker(self) -> None:
+        """The ZMQ chokepoint carries the omission, not just ``to_json``.
+
+        ``publish_to`` is what every production publish call site uses,
+        so the omission has to survive the topic stamping it performs.
+        """
+        frame = SettingChangedData(
+            session_id="s1",
+            sequence_id=10,
+            public_id="019dbb34-f439-77bd-afa8-ee5321d60319",
+            timestamp=datetime(2026, 8, 1, 12, tzinfo=UTC),
+            key="risk_max_leverage",
+            value="2.5",
+            category="risk",
+        )
+
+        payload = json.loads(frame.publish_to("system.settings").decode())
+
+        assert "deleted" not in payload
+        assert payload["topic"] == "system.settings"
+
+    def test_delete_frame_still_carries_the_marker_on_the_wire(self) -> None:
+        """Only a delete frame adds the new field.
+
+        The narrow, deliberate mixed-version exposure: a delete emitted
+        by an upgraded producer is rejected by a not-yet-upgraded
+        consumer. The rollout runbook orders consumers first for exactly
+        this reason.
+        """
+        frame = SettingChangedData(
+            session_id="s1",
+            sequence_id=11,
+            public_id="019dbb34-f439-77bd-afa8-ee5321d6031a",
+            timestamp=datetime(2026, 8, 1, 12, tzinfo=UTC),
+            key="risk_max_leverage",
+            value="",
+            category="risk",
+            deleted=True,
+        )
+
+        payload = json.loads(frame.to_json())
+
+        assert payload["deleted"] is True
+
+    def test_serialization_schema_still_declares_every_field(self) -> None:
+        """The generated-type source of truth is intact.
+
+        ``scripts/generate_types.py`` reads
+        ``model_json_schema(mode="serialization")`` to emit the frontend
+        TypeScript, the Zod validators, the iOS models and the bridge
+        wire contract. A ``@model_serializer(mode="wrap")`` would have
+        collapsed that schema to a bare ``additionalProperties`` object
+        and erased this event's generated types everywhere, which is why
+        the omission lives in ``to_json`` instead.
+        """
+        schema = SettingChangedData.model_json_schema(mode="serialization")
+
+        assert schema["properties"]["deleted"] == {
+            "default": False,
+            "title": "Deleted",
+            "type": "boolean",
+        }
+        assert "deleted" not in schema.get("required", [])
+
     def test_strategy_list_event_roundtrip(self) -> None:
         """``StrategyListEventData`` carries the strategy class path roster."""
         event = StrategyListEventData(

@@ -104,7 +104,7 @@ class TestEndToEndBearerToContextVar:
             middleware unpacked from the Bearer JWT.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
         app = _build_end_to_end_app(svc)
         claims = _make_claims("ai-delegate-e2e")
         with patch("snapper.mcp.server.get_token_manager") as mock_get:
@@ -139,7 +139,7 @@ class TestEndToEndBearerToContextVar:
             into an unauthenticated code path.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
         app = _build_end_to_end_app(svc)
         claims_first = _make_claims("first-caller")
         with patch("snapper.mcp.server.get_token_manager") as mock_get:
@@ -175,7 +175,7 @@ class TestEndToEndBearerToContextVar:
             request the app processed.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
         app = _build_end_to_end_app(svc)
         with patch("snapper.mcp.server.get_token_manager") as mock_get:
             token_manager = Mock()
@@ -205,7 +205,7 @@ class TestEndToEndBearerToContextVar:
             fails closed before handler dispatch.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
 
         handler_invocations: dict[str, int] = {"count": 0}
 
@@ -232,7 +232,7 @@ class TestEndToEndBearerToContextVar:
             inner) from :func:`build_mcp_app`.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = False
+        svc.get_setting_raw_fresh.return_value = "false"
         app = _build_end_to_end_app(svc)
         client = TestClient(app)
         response = client.post(
@@ -272,7 +272,7 @@ class TestEndToEndBearerToContextVar:
         role didn't include READ_MARKET_DATA).
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
         repo = AsyncMock()
         repo.get_exchange_instruments = AsyncMock(
             return_value=["ETH-USD", "BTC-USD"],
@@ -340,7 +340,7 @@ class TestEndToEndBearerToContextVar:
             return JSONResponse({"seen": claims.username}, status_code=200)
 
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
         app = Starlette(routes=[Route("/mcp", _echo, methods=["POST"])])
 
         class _ClearingMiddleware:

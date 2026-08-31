@@ -128,6 +128,15 @@ _PERSIST_MODE_KEYS: dict[MarketDataType, str] = {
     "candles": _PERSIST_CANDLES_KEY,
 }
 
+_PERSIST_SETTING_KEYS: tuple[str, ...] = (
+    _PERSIST_TICKS_KEY,
+    _PERSIST_TRADES_KEY,
+    _PERSIST_CANDLES_KEY,
+    _PERSIST_EXTRA_KEY,
+    _PERSIST_EXCLUDE_KEY,
+)
+"""Every settings key Branch B reads; all five are invalidated per event."""
+
 
 class MarketPersistPolicy:
     """Resolves whether a publisher should persist a ``(exchange, data_type, symbol)`` write.
@@ -450,11 +459,21 @@ class MarketPersistPolicy:
         Branch A run on a settings event is handled INSIDE
         :meth:`_refresh_from_settings` under the policy lock so the
         decision cannot race a concurrent settings refresh.
+
+        Ignoring the payload is only sound because the settings branch
+        now INVALIDATES the shared ``SettingsService`` cache before
+        re-reading it. This process is the ``system.settings``
+        subscriber but was not the process that wrote the change, so
+        without the invalidation :meth:`_refresh_from_settings` re-read
+        its own unchanged cache and the wake-up was a no-op — an
+        operator edit to any ``market_persist_*`` key never took effect
+        until restart.
         """
         try:
             if topic in _ADMIN_SCOPE_TOPICS:
                 await self._refresh_from_scope_grants()
             elif topic == _SYSTEM_SETTINGS_TOPIC:
+                await self._invalidate_settings_cache()
                 await self._refresh_from_settings()
         except asyncio.CancelledError:
             raise
@@ -464,6 +483,20 @@ class MarketPersistPolicy:
                 topic,
                 exc,
             )
+
+    async def _invalidate_settings_cache(self) -> None:
+        """Evict + re-read every ``market_persist_*`` key from the database.
+
+        The invalidation half of the ``system.settings`` contract. A bus
+        frame carries no usable value for this consumer (a single frame
+        names one key, and the policy needs all five consistently), so
+        the frame is treated purely as a signal and the authoritative
+        state comes from the committed rows. That also makes the branch
+        reorder-safe: a delayed or duplicated frame just re-reads the
+        same committed state.
+        """
+        for key in _PERSIST_SETTING_KEYS:
+            await self.settings_service.refresh_key(key)
 
     async def _refresh_from_settings(self) -> None:
         """Branch B: re-read settings, optionally chain Branch A under one lock.

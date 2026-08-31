@@ -5483,13 +5483,31 @@ class Repository(ABC):
         retry re-reads the superseding active row; a second lost race
         raises rather than reporting a delete that did not happen.
 
+        An EMPTY first attempt also retries. On PostgreSQL a
+        ``SELECT ... FOR UPDATE`` that blocks on a concurrent
+        close+insert re-evaluates its predicate after the lock is
+        granted (EvaluatePlanQual): the old tuple it queued behind no
+        longer satisfies ``known_to = KNOWN_TO_MAX``, so the statement
+        returns zero rows even though a brand-new active row is
+        committed and visible. Returning ``None`` there would surface as
+        a 404 for a setting that demonstrably exists, so the first empty
+        result re-reads; only a second empty result means the key really
+        has no open version.
+
+        The close instant is clamped forward to the closed row's own
+        validity start, because ``bus_time`` is sampled before the lock
+        wait and must never stamp a successor with an end earlier than
+        its beginning.
+
         Args:
             key: Setting key whose open version to close.
-            bus_time: Bitemporal close instant.
+            bus_time: Bitemporal close instant; a lower bound, clamped
+                forward to the closed row's ``timestamp`` when a
+                later-inserted successor is what actually gets closed.
 
         Returns:
             The closed row's category, or ``None`` when no open
-            version exists.
+            version exists (confirmed by two consecutive empty locks).
 
         Raises:
             RuntimeError: When the close race is lost twice in a row.
@@ -20886,21 +20904,59 @@ class SQLAlchemyRepository(Repository):
         )
         return result.scalars().first()
 
+    async def _close_locked_setting_row(
+        self,
+        session: AsyncSession,
+        setting: Setting,
+        bus_time: datetime,
+    ) -> bool:
+        """Close one locked setting row, clamping the close time forward.
+
+        The close time is ``max(bus_time, setting.timestamp)`` rather
+        than ``bus_time`` alone. ``bus_time`` is sampled by the caller
+        BEFORE it waits on the row lock, so under contention a delete
+        can be granted the lock over a successor row that was inserted
+        after that sample. Stamping the raw ``bus_time`` would then
+        close that successor at an instant earlier than its own validity
+        start, producing an inverted ``[timestamp, known_to)`` interval
+        that every temporal query reads as a row which stopped being
+        true before it became true. Clamping keeps every interval
+        non-inverted while still honouring the caller's intent for the
+        ordinary uncontended case, where ``bus_time`` is already the
+        later of the two.
+
+        Args:
+            session: Active async session holding the row lock.
+            setting: The locked active row to close.
+            bus_time: Caller-sampled close instant (lower bound only).
+
+        Returns:
+            True when exactly one row was closed; False when a
+            concurrent writer already superseded the sentinel, in which
+            case the caller retries against the successor.
+        """
+        close_time = max(bus_time, setting.timestamp)
+        closed = await self._execute_statement_count(
+            session,
+            update(Setting)
+            .where(Setting.id == setting.id, Setting.known_to == KNOWN_TO_MAX)
+            .values(known_to=close_time),
+        )
+        return closed == 1
+
     async def close_active_setting_row(self, key: str, bus_time: datetime) -> str | None:
         """Bitemporally close the OPEN version of a setting, race-safely."""
         async with self.session() as session:
-            for _ in range(2):
+            for attempt in range(2):
+                if attempt:
+                    session.expire_all()
                 setting = await self._lock_active_setting_row(session, key)
                 if setting is None:
-                    return None
+                    if attempt:
+                        return None
+                    continue
                 category = str(setting.category)
-                closed = await self._execute_statement_count(
-                    session,
-                    update(Setting)
-                    .where(Setting.id == setting.id, Setting.known_to == KNOWN_TO_MAX)
-                    .values(known_to=bus_time),
-                )
-                if closed == 1:
+                if await self._close_locked_setting_row(session, setting, bus_time):
                     await session.commit()
                     return category
             raise RuntimeError(

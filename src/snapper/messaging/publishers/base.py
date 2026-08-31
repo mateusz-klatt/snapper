@@ -5243,7 +5243,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                         )
                         self._invalidate_symbol_cache()
                     elif topic == "system.settings":
-                        self._handle_settings_update(payload, exchange)
+                        await self._handle_settings_update(payload, exchange)
                 except TimeoutError:
                     continue
                 except Exception as e:
@@ -5412,13 +5412,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return None
         return cls._monotonic_to_wall(value, wall_now, mono_now)
 
-    def _handle_settings_update(self, payload: bytes, exchange: str) -> None:
-        """Handle settings update message and refresh cached settings.
+    async def _handle_settings_update(self, payload: bytes, exchange: str) -> None:
+        """Invalidate the cached setting and re-read it from the database.
 
-        A frame carrying ``deleted=True`` REMOVES the key from the
-        cache instead of assigning the placeholder value — assigning
-        would replace a typed setting with the string ``""`` until
-        restart (readers then fall back to their defaults).
+        Every ``system.settings`` frame — update AND delete — is a pure
+        invalidation signal; only the frame's ``key`` is used. The cache
+        entry is dropped and repopulated from the committed active row
+        through ``SettingsService.refresh_key``, so an out-of-order,
+        duplicated or replayed frame converges the cache on the database
+        instead of on whichever frame landed last.
 
         Args:
             payload: Raw bytes containing the settings change data.
@@ -5428,17 +5430,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             envelope = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
-                if envelope.deleted:
-                    settings_service._cache.pop(envelope.key, None)
-                    logger.info(
-                        f"{exchange}_feed_publisher: Setting {envelope.key} removed "
-                        "via ZMQ delete event"
-                    )
-                    return
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
+                await settings_service.refresh_key(envelope.key)
                 logger.info(
-                    f"{exchange}_feed_publisher: Setting {envelope.key} updated via ZMQ event"
+                    f"{exchange}_feed_publisher: Setting {envelope.key} invalidated "
+                    "and re-read via ZMQ event"
                 )
         except Exception as e:
             logger.error(f"{exchange}_feed_publisher: Error handling settings update: {e}")

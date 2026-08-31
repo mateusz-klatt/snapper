@@ -1139,6 +1139,19 @@ def json_type_to_zod(prop: dict[str, Any], required: bool, definitions: dict[str
 def generate_zod_object_schema(schema: dict[str, Any], definitions: dict[str, Any]) -> str:
     """Generate Zod object schema from JSON Schema.
 
+    A property carrying a non-null ``default`` is emitted as
+    ``.optional().default(<literal>)``, NOT as a required field. A
+    Pydantic field with a default is absent from the schema's
+    ``required`` list precisely because the producer may omit it from
+    the wire, and the TypeScript generator already emits those fields as
+    optional (``deleted?: boolean``). Emitting them as required Zod
+    fields made the validator reject frames the type system says are
+    valid — which is exactly what happens once a producer stops
+    serializing a default to stay compatible with older consumers (see
+    ``SettingChangedData.to_json``). Declaring the default keeps the
+    parsed output non-optional, so consumer code reads the same value it
+    read before.
+
     Args:
         schema: JSON Schema object definition.
         definitions: Schema definitions for reference resolution.
@@ -1152,9 +1165,12 @@ def generate_zod_object_schema(schema: dict[str, Any], definitions: dict[str, An
     for name, prop in properties.items():
         has_default = "default" in prop
         default_is_none = has_default and prop.get("default") is None
-        is_required = name in required_fields or (has_default and not default_is_none)
+        has_literal_default = has_default and not default_is_none
+        is_required = name in required_fields or has_literal_default
         zod_type = json_type_to_zod(prop, is_required, definitions)
-        if not is_required:
+        if has_literal_default:
+            zod_type = f"{zod_type}.optional().default({json.dumps(prop['default'])})"
+        elif not is_required:
             zod_type = f"{zod_type}.optional()"
         fields.append(f"    {name}: {zod_type},")
     fields_str = "\n".join(fields)

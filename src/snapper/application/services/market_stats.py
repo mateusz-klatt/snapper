@@ -371,6 +371,20 @@ class MarketStatsWorker:
             with contextlib.suppress(Exception):
                 context.term()
 
+    async def _invalidate_settings_cache(self) -> None:
+        """Evict + re-read ``market_stats_pairs`` from the database.
+
+        The invalidation half of the ``system.settings`` contract. The
+        bus frame is a signal, not a value: this process subscribes but
+        did not write the change, so without the eviction
+        :meth:`_reload_config` re-read its own unchanged
+        ``SettingsService`` cache and the wake-up was a no-op — an
+        operator edit to the pair list never took effect until restart.
+        Re-reading the committed row instead of trusting the payload
+        also makes the branch reorder-safe.
+        """
+        await self.settings_service.refresh_key(_STATS_PAIRS_KEY)
+
     async def _reload_config(self) -> None:
         """Re-read ``market_stats_pairs``, swap the working set under lock.
 
@@ -563,6 +577,7 @@ class MarketStatsWorker:
                 topic, _payload = frame
                 if topic == _SYSTEM_SETTINGS_TOPIC:
                     try:
+                        await self._invalidate_settings_cache()
                         await self._reload_config()
                     except Exception as exc:
                         logger.error("MarketStatsWorker config reload raised: {}", exc)

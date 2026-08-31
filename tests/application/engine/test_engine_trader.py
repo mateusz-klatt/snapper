@@ -1738,11 +1738,13 @@ async def test_listen_signals_handles_symbol_aliases_invalidation(
 async def test_listen_signals_handles_settings_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify settings update message triggers cache update.
+    """Verify a settings frame triggers an invalidating re-read.
 
-    Given a TraderCoordinator with a subscriber containing settings update message,
+    Given a TraderCoordinator with a subscriber holding one
+    ``system.settings`` frame,
     When _listen_signals processes the message,
-    Then SettingsService cache is updated with new value.
+    Then the handler asks the settings service to refresh exactly that
+    key from the database — the frame's ``value`` is never used.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -1775,16 +1777,16 @@ async def test_listen_signals_handles_settings_update(
         def get_instance() -> MockSettingsService:
             return MockSettingsService()
 
-        def _parse_value(self, value: str) -> Any:
-            cache_updates.append({"value": value})
-            return value
+        async def refresh_key(self, key: str) -> Any:
+            cache_updates.append({"key": key})
+            return None
 
     monkeypatch.setattr(trader_module, "SettingsService", MockSettingsService)
     coord_any = cast(Any, coord)
     with pytest.raises(asyncio.CancelledError):
         await coord_any._listen_signals()
     assert len(cache_updates) == 1
-    assert cache_updates[0]["value"] == "bar"
+    assert cache_updates[0]["key"] == "foo"
 
 
 @pytest.mark.asyncio
@@ -1835,8 +1837,10 @@ async def test_handle_settings_update_handles_invalid_payload(
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
-    coord._handle_settings_update(b"not-json")
-    coord._handle_settings_update(json.dumps({"type": "other_event", "key": "foo"}).encode("utf-8"))
+    await coord._handle_settings_update(b"not-json")
+    await coord._handle_settings_update(
+        json.dumps({"type": "other_event", "key": "foo"}).encode("utf-8")
+    )
 
 
 @pytest.mark.asyncio
@@ -1867,26 +1871,30 @@ async def test_handle_settings_update_skips_when_no_instance(
             "category": "test",
         }
     )
-    coord._handle_settings_update(payload.encode("utf-8"))
+    await coord._handle_settings_update(payload.encode("utf-8"))
 
 
 @pytest.mark.asyncio
-async def test_handle_settings_update_plain_frame_assigns_parsed_value(
+async def test_handle_settings_update_never_caches_the_frame_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify a plain update frame still assigns the parsed value.
+    """Verify an update frame invalidates instead of assigning.
 
-    Given a TraderCoordinator and a settings frame WITHOUT the delete
-    marker (``deleted`` defaults to False, matching legacy frames),
+    Regression pin for the reorder blocker. Caching the frame's payload
+    made the cache converge on whichever frame landed last, so a delayed
+    delete arriving after a newer update reinstated superseded state.
+    The handler now uses only the frame's KEY and re-reads the committed
+    row.
+
+    Given a TraderCoordinator and a settings frame carrying a value,
     When _handle_settings_update is called,
-    Then the parsed value is assigned into the cache exactly as before
-    the delete marker existed.
+    Then ``refresh_key`` is awaited for that key, the payload value is
+    never parsed, and nothing from the frame reaches the cache.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
-    mock_instance = MagicMock()
+    mock_instance = MagicMock(refresh_key=AsyncMock(return_value=None))
     mock_instance._cache = {}
-    mock_instance._parse_value.return_value = 2.5
     monkeypatch.setattr(
         "snapper.application.engine.trader.SettingsService.get_instance",
         lambda: mock_instance,
@@ -1903,27 +1911,30 @@ async def test_handle_settings_update_plain_frame_assigns_parsed_value(
             "category": "risk",
         }
     )
-    coord._handle_settings_update(payload.encode("utf-8"))
-    mock_instance._parse_value.assert_called_once_with("2.5")
-    assert mock_instance._cache["risk_max_leverage"] == 2.5
+    await coord._handle_settings_update(payload.encode("utf-8"))
+    mock_instance.refresh_key.assert_awaited_once_with("risk_max_leverage")
+    mock_instance._parse_value.assert_not_called()
+    assert mock_instance._cache == {}
 
 
 @pytest.mark.asyncio
-async def test_handle_settings_update_deleted_frame_pops_key(
+async def test_handle_settings_update_deleted_frame_takes_the_same_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify a delete frame evicts the key instead of assigning.
+    """Verify a delete frame is handled identically to an update.
 
-    Given a TraderCoordinator, a cached typed setting, and a frame
-    carrying ``deleted=True`` with the empty-string placeholder value,
+    Both frame kinds are pure invalidation, so the handler must not
+    branch on ``deleted`` at all: it refreshes the key from the database
+    either way. That symmetry is what makes a delayed delete harmless.
+
+    Given a TraderCoordinator and a frame carrying ``deleted=True``,
     When _handle_settings_update is called,
-    Then the key is POPPED from the cache (readers fall back to their
-    defaults — the round-2 bug assigned the string ``''`` over the
-    typed value until restart) and the placeholder is never parsed.
+    Then ``refresh_key`` is awaited for that key and the placeholder
+    value is never parsed.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
-    mock_instance = MagicMock()
+    mock_instance = MagicMock(refresh_key=AsyncMock(return_value=None))
     mock_instance._cache = {"risk_max_leverage": 1.0}
     monkeypatch.setattr(
         "snapper.application.engine.trader.SettingsService.get_instance",
@@ -1942,10 +1953,9 @@ async def test_handle_settings_update_deleted_frame_pops_key(
             "deleted": True,
         }
     )
-    coord._handle_settings_update(payload.encode("utf-8"))
+    await coord._handle_settings_update(payload.encode("utf-8"))
+    mock_instance.refresh_key.assert_awaited_once_with("risk_max_leverage")
     mock_instance._parse_value.assert_not_called()
-    assert "risk_max_leverage" not in mock_instance._cache
-    assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
 
 
 @pytest.mark.asyncio

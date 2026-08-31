@@ -4280,14 +4280,21 @@ class TraderCoordinator(RegisterableProcess):
             caps_enforcer=self._caps_enforcer,
         )
 
-    def _handle_settings_update(self, payload: bytes) -> None:
-        """Handle settings change event from ZMQ.
+    async def _handle_settings_update(self, payload: bytes) -> None:
+        """Invalidate the cached setting and re-read it from the database.
 
-        Updates local settings cache when a setting is changed elsewhere
-        in the system. A frame carrying ``deleted=True`` REMOVES the key
-        from the cache instead of assigning the placeholder value —
-        assigning would replace a typed setting with the string ``""``
-        until restart (readers then fall back to their defaults).
+        Every ``system.settings`` frame — update AND delete — is a pure
+        invalidation signal. The frame's ``value`` is never written to
+        the cache: it is only used for its ``key``. The cache entry is
+        dropped and repopulated from the committed active row through
+        ``SettingsService.refresh_key``.
+
+        This is what makes the topic reorder-safe without a monotonic
+        revision on the wire. Frames can arrive out of order (a delayed
+        delete after a newer update, a duplicate, a replay); each one
+        merely triggers another read of the same committed state, so the
+        cache converges on the database rather than on whichever frame
+        landed last.
 
         Args:
             payload: JSON-encoded settings change data.
@@ -4296,13 +4303,10 @@ class TraderCoordinator(RegisterableProcess):
             message = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
-                if message.deleted:
-                    settings_service._cache.pop(message.key, None)
-                    logger.info(f"ZMQTrader: Setting {message.key} removed via ZMQ delete event")
-                    return
-                parsed_value = settings_service._parse_value(message.value)
-                settings_service._cache[message.key] = parsed_value
-                logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")
+                await settings_service.refresh_key(message.key)
+                logger.info(
+                    f"ZMQTrader: Setting {message.key} invalidated and re-read via ZMQ event"
+                )
         except Exception as e:
             logger.error(f"ZMQTrader: Error handling settings update: {e}")
 
@@ -6628,7 +6632,7 @@ class TraderCoordinator(RegisterableProcess):
                     SymbolMapperService.get_instance().trigger_cache_invalidation(fail_fast=False)
                     continue
                 if topic_str == "system.settings":
-                    self._handle_settings_update(msg_bytes)
+                    await self._handle_settings_update(msg_bytes)
                     continue
                 if topic_str.startswith("orders.events."):
                     await self._dispatch_order_event(topic_str, msg_bytes)

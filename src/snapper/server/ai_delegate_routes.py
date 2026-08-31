@@ -41,7 +41,9 @@ from snapper.application.ai_delegates.service import DelegateProliferationError
 from snapper.application.ai_delegates.service import DelegateService
 from snapper.application.ai_delegates.service import InvalidOwnerPrincipalError
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
-from snapper.application.services.ai_integration_flag import ai_integration_flag_enabled
+from snapper.application.services.ai_integration_flag import AiIntegrationDisabledError
+from snapper.application.services.ai_integration_flag import AiIntegrationFlagUnavailableError
+from snapper.application.services.ai_integration_flag import read_ai_integration_flag
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
@@ -67,18 +69,15 @@ _INVALID_PRINCIPAL = (
 )
 
 
-class AiIntegrationDisabledError(Exception):
-    """Raised by :func:`require_ai_integration_enabled` when the flag is off.
-
-    Caught by :func:`ai_integration_disabled_handler` (registered on
-    the FastAPI app in :mod:`snapper.server.app`) and translated
-    into a 503 :class:`JSONResponse` whose body matches the MCP
-    sub-app's :class:`FeatureFlagMiddleware` envelope EXACTLY
-    (``{"error_code": "feature_disabled", "detail": "..."}``).
-    This path exists because the previous
-    ``HTTPException`` path emitted FastAPI's default
-    ``{"detail":...}`` wrapper, breaking parity.
-    """
+_FLAG_DISABLED_DETAIL = (
+    "AI integration is disabled. Enable the "
+    f"'{AI_INTEGRATION_FLAG_KEY}' setting to activate the delegate surface."
+)
+_FLAG_UNAVAILABLE_DETAIL = (
+    f"AI integration is disabled. The '{AI_INTEGRATION_FLAG_KEY}' setting could "
+    "not be read, so the delegate surface stays closed until the database is "
+    "reachable again."
+)
 
 
 async def require_ai_integration_enabled(request: Request) -> None:
@@ -90,45 +89,42 @@ async def require_ai_integration_enabled(request: Request) -> None:
     delegates + tokens while the feature is disabled, leaking a
     management surface that the rest of refuses to serve.
 
-    Async FastAPI dependency: the flag is read per-request through
-    ``SettingsService.get_setting_fresh`` — one indexed settings
-    SELECT, decrypted and parsed through ``_parse_value`` — so every
-    Uvicorn worker sees the committed DB truth immediately (the
-    per-worker cache is never consulted; a mutation handled by another
-    worker cannot leave this one serving a stale enable), and every
-    stored representation collapses to a real boolean before the
-    predicate. The per-request SELECT is deliberate for a security
-    interlock. Toggling the DB setting takes effect without a restart.
+    Async FastAPI dependency: the flag is read per-request through the
+    shared :func:`read_ai_integration_flag` helper — one indexed
+    settings SELECT of the RAW stored string, bounded by
+    ``AI_INTEGRATION_FLAG_READ_TIMEOUT_S`` — so every Uvicorn worker
+    sees the committed DB truth immediately (the per-worker cache is
+    never consulted; a mutation handled by another worker cannot leave
+    this one serving a stale enable), and the comparison is byte-exact
+    rather than parsed. The per-request SELECT is deliberate for a
+    security interlock. Toggling the DB setting takes effect without a
+    restart.
 
     Args:
         request: Active FastAPI request; settings service is pulled
             from ``app.state``.
 
     Raises:
-        AiIntegrationDisabledError: unless the fresh-read, parsed flag
-            value is the boolean ``True`` under the strict
-            :func:`ai_integration_flag_enabled` predicate. The gate
-            fails closed: an absent settings row (fresh read returns
-            ``None``), a malformed or JSON-quoted stored value (parses
-            to a non-boolean), and a not-yet-initialised settings
-            service all count as disabled, so operators must
-            explicitly enable the flag before the delegate surface
-            serves anything. Translated to a 503 JSONResponse with the
-            MCP-compatible ``{"error_code": "feature_disabled"}``
-            envelope by the app-level exception handler.
+        AiIntegrationDisabledError: unless the raw fresh-read value is
+            byte-for-byte the canonical enable under
+            :func:`ai_integration_flag_enabled`. The gate fails closed:
+            an absent settings row, an encrypted row, any non-canonical
+            stored string (``' true '``, ``'TRUE'``, ``'1'``, junk), a
+            not-yet-initialised settings service, and a settings read
+            that raises or exceeds the timeout all count as disabled.
+            Translated to a 503 JSONResponse with the MCP-compatible
+            ``{"error_code": "feature_disabled"}`` envelope by the
+            app-level exception handler — a database outage is a closed
+            gate, never a 500.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    enabled = ai_integration_flag_enabled(
-        await settings_service.get_setting_fresh(AI_INTEGRATION_FLAG_KEY)
-        if settings_service is not None
-        else False
-    )
+    try:
+        enabled = await read_ai_integration_flag(settings_service)
+    except AiIntegrationFlagUnavailableError as exc:
+        raise AiIntegrationDisabledError(_FLAG_UNAVAILABLE_DETAIL) from exc
     if enabled:
         return
-    raise AiIntegrationDisabledError(
-        "AI integration is disabled. Enable the "
-        f"'{AI_INTEGRATION_FLAG_KEY}' setting to activate the delegate surface."
-    )
+    raise AiIntegrationDisabledError(_FLAG_DISABLED_DETAIL)
 
 
 def ai_integration_disabled_handler(

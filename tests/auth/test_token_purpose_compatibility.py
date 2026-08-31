@@ -333,7 +333,7 @@ def _mcp_client(repository: SQLAlchemyRepository) -> StarletteTestClient:
         return JSONResponse({"username": claims.username, "tools": [tool.name for tool in tools]})
 
     settings_service = Mock(spec=SettingsService)
-    settings_service.get_setting_fresh.return_value = True
+    settings_service.get_setting_raw_fresh.return_value = "true"
     app = Starlette(routes=[Route("/mcp", _echo_catalogue, methods=["POST"])])
     app.add_middleware(BearerAuthMiddleware, repository_getter=lambda: repository)
     app.add_middleware(FeatureFlagMiddleware, settings_service_getter=lambda: settings_service)

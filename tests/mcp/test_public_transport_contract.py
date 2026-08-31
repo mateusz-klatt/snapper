@@ -18,7 +18,7 @@ def _build_client() -> TestClient:
     """
     app = create_app()
     settings_service = Mock(spec=SettingsService)
-    settings_service.get_setting_fresh.return_value = True
+    settings_service.get_setting_raw_fresh.return_value = "true"
     app.state.settings_service = settings_service
     return TestClient(app, follow_redirects=False)
 

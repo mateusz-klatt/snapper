@@ -3718,13 +3718,25 @@ async def test_symbol_aliases_loop_handles_settings_update(
     handle_mock.assert_called_once()
 
 
+def _never_parse(value: str) -> str:
+    """Fail loudly: a bus frame's value must never be parsed into cache."""
+    raise AssertionError("settings frames are invalidation signals, not value carriers")
+
+
 @pytest.mark.asyncio
-async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify successful settings update handling.
+async def test_handle_settings_update_invalidates_and_rereads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify an update frame invalidates instead of assigning.
+
+    Reorder pin: the frame's ``value`` must never reach the cache,
+    because bus frames carry no ordering guarantee against the
+    database. Only the KEY is used, and the committed row is re-read.
 
     Given a valid settings update payload,
     When _handle_settings_update is called,
-    Then the settings cache is updated with the new value.
+    Then ``refresh_key`` is awaited for that key and the payload value
+    is never parsed into the cache.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
     envelope = SettingChangedData(
@@ -3737,27 +3749,36 @@ async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -
         timestamp=datetime(2024, 1, 1, tzinfo=UTC),
     )
     payload = envelope.to_json().encode()
-    mock_instance = SimpleNamespace(_cache={}, _parse_value=lambda v: v)
+    refreshed: list[str] = []
+
+    async def _refresh(key: str) -> None:
+        refreshed.append(key)
+
+    mock_instance = SimpleNamespace(_cache={}, _parse_value=_never_parse, refresh_key=_refresh)
     monkeypatch.setattr(
         "snapper.messaging.publishers.base.SettingsService.get_instance",
         lambda: mock_instance,
     )
-    pub._handle_settings_update(payload, "kraken")
-    assert mock_instance._cache["test_key"] == "test_value"
+    await pub._handle_settings_update(payload, "kraken")
+    assert refreshed == ["test_key"]
+    assert mock_instance._cache == {}
 
 
 @pytest.mark.asyncio
-async def test_handle_settings_update_deleted_frame_pops_key(
+async def test_handle_settings_update_deleted_frame_takes_the_same_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify a delete frame evicts the key instead of assigning.
+    """Verify a delete frame is handled identically to an update.
+
+    Both frame kinds are pure invalidation, so the handler must not
+    branch on ``deleted``: it refreshes the key from the database
+    either way. That symmetry is what makes a delayed delete harmless.
 
     Given a cached typed setting and a frame carrying ``deleted=True``
     with the empty-string placeholder value,
     When _handle_settings_update is called,
-    Then the key is POPPED from the cache (readers fall back to their
-    defaults — the round-2 bug assigned the string ``''`` over the
-    typed value until restart) and the placeholder is never parsed.
+    Then ``refresh_key`` is awaited for that key and the placeholder is
+    never parsed.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
     envelope = SettingChangedData(
@@ -3772,17 +3793,22 @@ async def test_handle_settings_update_deleted_frame_pops_key(
     )
     payload = envelope.to_json().encode()
 
-    def _fail_parse(value: str) -> str:
-        raise AssertionError("delete frames must never be parsed")
+    refreshed: list[str] = []
 
-    mock_instance = SimpleNamespace(_cache={"risk_max_leverage": 1.0}, _parse_value=_fail_parse)
+    async def _refresh(key: str) -> None:
+        refreshed.append(key)
+
+    mock_instance = SimpleNamespace(
+        _cache={"risk_max_leverage": 1.0},
+        _parse_value=_never_parse,
+        refresh_key=_refresh,
+    )
     monkeypatch.setattr(
         "snapper.messaging.publishers.base.SettingsService.get_instance",
         lambda: mock_instance,
     )
-    pub._handle_settings_update(payload, "kraken")
-    assert "risk_max_leverage" not in mock_instance._cache
-    assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
+    await pub._handle_settings_update(payload, "kraken")
+    assert refreshed == ["risk_max_leverage"]
 
 
 @pytest.mark.asyncio
@@ -3794,7 +3820,7 @@ async def test_handle_settings_update_invalid_json() -> None:
     Then no exception is raised.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
-    pub._handle_settings_update(b"not-json", "kraken")
+    await pub._handle_settings_update(b"not-json", "kraken")
 
 
 @pytest.mark.asyncio
@@ -3820,7 +3846,7 @@ async def test_handle_settings_update_no_instance(monkeypatch: pytest.MonkeyPatc
         "snapper.messaging.publishers.base.SettingsService.get_instance",
         lambda: None,
     )
-    pub._handle_settings_update(payload, "kraken")
+    await pub._handle_settings_update(payload, "kraken")
 
 
 class TestPublisherDedup:

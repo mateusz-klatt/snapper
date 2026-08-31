@@ -3578,18 +3578,25 @@ class TestListenLoopSystemMessages:
             ]
         )
         strategy.subscriber = mock_subscriber
-        handle_mock = MagicMock()
+        handle_mock = AsyncMock()
         strategy._handle_settings_update = handle_mock
         with pytest.raises(asyncio.CancelledError):
             await strategy._listen_loop()
-        handle_mock.assert_called_once()
+        handle_mock.assert_awaited_once()
 
-    def test_handle_settings_update_success(self) -> None:
-        """Verify settings update updates cache.
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_invalidates_and_rereads(self) -> None:
+        """Verify an update frame invalidates instead of assigning.
+
+        Reorder pin: the frame's ``value`` must never reach the cache,
+        because bus frames carry no ordering guarantee against the
+        database. Only the KEY is used, and the committed row is
+        re-read.
 
         Given: Strategy and SettingsService,
-        When: _handle_settings_update called,
-        Then: Cache updated with parsed value.
+        When: _handle_settings_update called with a valued frame,
+        Then: ``refresh_key`` is awaited for that key and the payload is
+            never parsed.
         """
         config = StrategyConfig(
             name="test",
@@ -3608,23 +3615,27 @@ class TestListenLoopSystemMessages:
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
         )
         with patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service:
-            mock_instance = MagicMock()
-            mock_instance._parse_value.return_value = "test_value"
+            mock_instance = MagicMock(refresh_key=AsyncMock(return_value=None))
             mock_instance._cache = {}
             mock_service.return_value = mock_instance
-            strategy._handle_settings_update(envelope)
-            mock_instance._parse_value.assert_called_once_with("test_value")
-            assert mock_instance._cache["test_key"] == "test_value"
+            await strategy._handle_settings_update(envelope)
+            mock_instance.refresh_key.assert_awaited_once_with("test_key")
+            mock_instance._parse_value.assert_not_called()
+            assert mock_instance._cache == {}
 
-    def test_handle_settings_update_deleted_frame_pops_key(self) -> None:
-        """Verify a delete frame evicts the key instead of assigning.
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_deleted_frame_takes_the_same_path(self) -> None:
+        """Verify a delete frame is handled identically to an update.
+
+        Both frame kinds are pure invalidation, so the handler must not
+        branch on ``deleted``: it refreshes the key from the database
+        either way. That symmetry is what makes a delayed delete
+        harmless.
 
         Given: A cached typed setting and an envelope carrying
             ``deleted=True`` with the empty-string placeholder value,
         When: _handle_settings_update called,
-        Then: The key is POPPED from the cache (readers fall back to
-            their defaults — the round-2 bug assigned the string
-            ``''`` over the typed value until restart) and the
+        Then: ``refresh_key`` is awaited for that key and the
             placeholder is never parsed.
         """
         config = StrategyConfig(
@@ -3645,15 +3656,15 @@ class TestListenLoopSystemMessages:
             deleted=True,
         )
         with patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service:
-            mock_instance = MagicMock()
+            mock_instance = MagicMock(refresh_key=AsyncMock(return_value=None))
             mock_instance._cache = {"risk_max_leverage": 1.0}
             mock_service.return_value = mock_instance
-            strategy._handle_settings_update(envelope)
+            await strategy._handle_settings_update(envelope)
+            mock_instance.refresh_key.assert_awaited_once_with("risk_max_leverage")
             mock_instance._parse_value.assert_not_called()
-            assert "risk_max_leverage" not in mock_instance._cache
-            assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
 
-    def test_handle_settings_update_no_instance(self) -> None:
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_no_instance(self) -> None:
         """Verify settings update handles no service instance.
 
         Given: SettingsService.get_instance returns None,
@@ -3678,12 +3689,13 @@ class TestListenLoopSystemMessages:
         )
         with patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service:
             mock_service.return_value = None
-            strategy._handle_settings_update(envelope)
+            await strategy._handle_settings_update(envelope)
 
-    def test_handle_settings_update_exception(self) -> None:
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_exception(self) -> None:
         """Verify settings update logs exception on error.
 
-        Given: SettingsService._parse_value raises error,
+        Given: SettingsService.refresh_key raises error,
         When: _handle_settings_update called,
         Then: 'Error handling settings update' logged.
         """
@@ -3707,13 +3719,14 @@ class TestListenLoopSystemMessages:
             patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service,
             patch("snapper.strategies.system_events.logger.exception") as mock_error,
         ):
-            mock_instance = MagicMock()
-            mock_instance._parse_value.side_effect = RuntimeError("parse failed")
+            mock_instance = MagicMock(
+                refresh_key=AsyncMock(side_effect=RuntimeError("refresh failed"))
+            )
             mock_service.return_value = mock_instance
-            strategy._handle_settings_update(envelope)
+            await strategy._handle_settings_update(envelope)
         mock_error.assert_called_once()
         assert "Error handling settings update" in mock_error.call_args.args[0]
-        assert "parse failed" in mock_error.call_args.args[0]
+        assert "refresh failed" in mock_error.call_args.args[0]
 
     @pytest.mark.asyncio
     async def test_listen_loop_feed_heartbeat_tracking(self) -> None:

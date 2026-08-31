@@ -479,7 +479,7 @@ through the Settings API/UI:
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `ai_integration_enabled` | `false` | Fail-closed feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers`; unless explicitly set to `true`, `/api/mcp` returns `503 {"error_code":"feature_disabled"}` and AI integration is hidden in the frontend (an absent setting row counts as disabled) |
+| `ai_integration_enabled` | `false` | Fail-closed feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers`. The stored value must be the **exact** string `true` — the gate reads the raw row per request and compares bytes, so `TRUE`, `True`, `" true "`, `"1"` and `"yes"` all count as disabled, as do an absent row, an encrypted row and an unreadable database. Anything else returns `503 {"error_code":"feature_disabled"}` and AI integration is hidden in the frontend |
 | `feed_egress_enabled` | `false` | Route feed publishers through their own process-local egress pools at startup |
 | `kraken_equities_realtime_ws_enabled` | `false` | Use Kraken Equities authenticated realtime market-data WS when token mint succeeds; fallback remains the public delayed feed |
 | `kraken_equities_realtime_wallet_public_id` | `""` | Optional wallet pin whose `exchange='kraken'` Spot API key/secret mints Kraken Equities realtime WS tokens: a wallet public id used verbatim, or `label:<wallet-label>` resolved at runtime to the single matching live wallet (fails closed to the delayed feed on zero/multiple matches); empty auto-selects an active Kraken Spot `api_key_secret` wallet |
@@ -747,7 +747,13 @@ GET /api/settings/features
 
 This route does not require authentication. It returns the public
 feature-flag projection used by the frontend, currently
-`ai_integration_enabled`.
+`ai_integration_enabled`. It mirrors the gate exactly: the flag is
+raw-read from the database per request and judged by the same byte-exact
+predicate the gated surfaces use. A genuinely disabled flag reports
+`ai_integration_enabled: false`, while a settings read that raises or
+exceeds its deadline returns `503 {"error_code":"feature_disabled"}` —
+so a client can never mistake an unreachable database for a deliberate
+operator disable.
 
 ### List Categories
 

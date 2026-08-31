@@ -62,7 +62,9 @@ from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
 from snapper.application.notify.push_beta import serialize_push_beta_config
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
-from snapper.application.services.ai_integration_flag import ai_integration_flag_enabled
+from snapper.application.services.ai_integration_flag import AiIntegrationDisabledError
+from snapper.application.services.ai_integration_flag import AiIntegrationFlagUnavailableError
+from snapper.application.services.ai_integration_flag import read_ai_integration_flag
 from snapper.application.services.settings import get_settings_service
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
@@ -104,22 +106,34 @@ async def get_public_feature_flags(
         ``ai_integration_enabled`` public feature flag state. The
         reported value mirrors the fail-closed gate on the AI
         surface exactly: the flag is fresh-read from the database
-        through ``SettingsService.get_setting_fresh`` (one indexed
-        SELECT per request, parsed through ``_parse_value`` — the
-        same read the gates perform, so every Uvicorn worker reports
-        the committed truth) and judged by the same strict
-        boolean-only :func:`ai_integration_flag_enabled` predicate,
-        so an absent settings row, a malformed or JSON-quoted stored
-        value, and a not-yet-initialised settings service all report
-        ``False``, matching what ``/api/mcp`` and
-        ``/api/ai-delegates`` actually serve.
+        through the shared :func:`read_ai_integration_flag` helper (one
+        indexed SELECT of the RAW stored string per request — the same
+        read the gates perform, so every Uvicorn worker reports the
+        committed truth) and judged by the same byte-exact
+        :func:`ai_integration_flag_enabled` predicate, so an absent
+        settings row, an encrypted row, any non-canonical stored string
+        and a not-yet-initialised settings service all report ``False``,
+        matching what ``/api/mcp`` and ``/api/ai-delegates`` actually
+        serve.
+
+    Raises:
+        AiIntegrationDisabledError: When the settings read raises or
+            times out. The projection must not claim ``False`` on an
+            unreadable database — that would let a client conclude the
+            operator had disabled the feature. Instead this surface
+            answers with exactly the same 503 ``feature_disabled``
+            envelope the other two gates emit, via the app-level
+            handler, so all three agree during a database outage.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    ai_integration_enabled = ai_integration_flag_enabled(
-        await settings_service.get_setting_fresh(AI_INTEGRATION_FLAG_KEY)
-        if settings_service is not None
-        else False
-    )
+    try:
+        ai_integration_enabled = await read_ai_integration_flag(settings_service)
+    except AiIntegrationFlagUnavailableError as exc:
+        raise AiIntegrationDisabledError(
+            f"AI integration is disabled. The '{AI_INTEGRATION_FLAG_KEY}' setting "
+            "could not be read, so the feature-flag projection stays closed until "
+            "the database is reachable again."
+        ) from exc
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)

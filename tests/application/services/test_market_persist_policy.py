@@ -41,23 +41,37 @@ def _operator_row(public_id: str) -> OperatorRow:
 class _StubSettingsService:
     """In-memory replacement for :class:`SettingsService` driving Branch B.
 
-    Tests instantiate with a ``{key: value}`` dict; :meth:`get_setting`
-    returns the configured value or the provided default. This avoids
-    booting the real cache + ZMQ subscriber for unit tests.
+    Models the two layers the real service has: ``_values`` is the
+    process-local CACHE that :meth:`get_setting` serves, and ``_db`` is
+    the committed database state that :meth:`refresh_key` re-reads. When
+    no separate ``db`` is supplied the two start identical, so a refresh
+    is a no-op and legacy tests keep their meaning; a test that wants to
+    prove the re-read actually happens seeds them differently.
     """
 
-    def __init__(self, values: dict[str, Any]) -> None:
-        """Capture the seed values mapping."""
-        self._values = values
+    def __init__(self, values: dict[str, Any], db: dict[str, Any] | None = None) -> None:
+        """Capture the seed cache and the committed-row mapping."""
+        self._values = dict(values)
+        self._db = dict(values) if db is None else dict(db)
+        self.refreshed: list[str] = []
 
     def get_setting(self, key: str, default: Any = None) -> Any:
-        """Return the seeded value for ``key`` or ``default``."""
+        """Return the cached value for ``key`` or ``default``."""
         return self._values.get(key, default)
+
+    async def refresh_key(self, key: str) -> Any:
+        """Evict ``key`` from the cache, then re-read the committed row."""
+        self.refreshed.append(key)
+        self._values.pop(key, None)
+        if key in self._db:
+            self._values[key] = self._db[key]
+        return self._values.get(key)
 
 
 def _build_policy(
     *,
     settings: dict[str, Any] | None = None,
+    db: dict[str, Any] | None = None,
     operators: list[OperatorRow] | None = None,
     pairs: set[tuple[str, str]] | None = None,
 ) -> tuple[MarketPersistPolicy, MagicMock, _StubSettingsService]:
@@ -65,7 +79,7 @@ def _build_policy(
     repo = MagicMock()
     repo.list_active_operators = AsyncMock(return_value=operators or [])
     repo.list_scope_grant_instrument_pairs = AsyncMock(return_value=pairs or set())
-    stub_settings = _StubSettingsService(settings or {})
+    stub_settings = _StubSettingsService(settings or {}, db)
     policy = MarketPersistPolicy(
         repository=cast(Any, repo),
         settings_service=cast(Any, stub_settings),
@@ -787,3 +801,65 @@ class TestAtomicRebuildSwap:
             policy._refresh_from_scope_grants(),
         )
         assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is True
+
+
+class TestSettingsEventInvalidatesTheSharedCache:
+    """A ``system.settings`` frame must re-read the database, not the cache.
+
+    This consumer subscribes to ``system.settings`` but never wrote the
+    change, so before the invalidation it re-read its OWN unchanged
+    ``SettingsService`` cache and the wake-up was a no-op: an operator
+    edit to any ``market_persist_*`` key silently never took effect
+    until the process restarted. These tests pin the fix by seeding the
+    stub's cache and its committed rows to DIFFERENT values.
+    """
+
+    @pytest.mark.asyncio
+    async def test_dispatch_refreshes_every_persist_key_before_reparsing(self) -> None:
+        """All five ``market_persist_*`` keys are evicted and re-read.
+
+        One frame names one key, but the policy parses all five together
+        and must not apply a mix of fresh and stale values, so the
+        branch refreshes the whole set.
+        """
+        policy, _, settings = _build_policy(settings={}, db={})
+        await policy._dispatch_topic("system.settings")
+        assert settings.refreshed == [
+            "market_persist_ticks",
+            "market_persist_trades",
+            "market_persist_candles",
+            "market_persist_extra",
+            "market_persist_exclude",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_operator_edit_takes_effect_without_a_restart(self) -> None:
+        """A committed edit this process did not write is applied.
+
+        Given: a policy started with ticks explicitly persisting nothing,
+            and a committed row (written by another process) that adds
+            BTC-USD to the explicit set,
+        When: the ``system.settings`` frame arrives,
+        Then: the policy persists BTC-USD ticks — proving it read the
+            database and not its own stale cache.
+        """
+        stale = {"market_persist_ticks": {"mode": "explicit", "exchanges": {}}}
+        committed = {
+            "market_persist_ticks": {
+                "mode": "explicit",
+                "exchanges": {"kraken": ["BTC-USD"]},
+            }
+        }
+        policy, _, _ = _build_policy(settings=stale, db=committed)
+        await policy.initial_rebuild()
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is False
+
+        await policy._dispatch_topic("system.settings")
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is True
+
+    @pytest.mark.asyncio
+    async def test_admin_scope_frames_do_not_touch_the_settings_cache(self) -> None:
+        """Branch A is unrelated to settings and must not evict anything."""
+        policy, _, settings = _build_policy()
+        await policy._dispatch_topic("admin.scope_granted")
+        assert settings.refreshed == []

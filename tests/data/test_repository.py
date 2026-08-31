@@ -12246,3 +12246,195 @@ async def test_upsert_candles_round_trips_price_basis(tmp_path: Path) -> None:
     async with r.session() as s:
         stored = (await s.execute(_sa_select(Candle).order_by(Candle.open_at))).scalars().all()
     assert [row.price_basis for row in stored] == ["quote_mid", None]
+
+
+async def _seed_setting_row(
+    repo: SQLAlchemyRepository,
+    key: str,
+    value: str,
+    timestamp: datetime,
+) -> None:
+    """Insert one active settings row with an explicit validity start."""
+    async with repo.session() as session:
+        session.add(
+            Setting(
+                key=key,
+                value=value,
+                category="risk",
+                description=None,
+                is_encrypted=False,
+                updated_by="seed",
+                timestamp=timestamp,
+                session_id="seed-session",
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_close_active_setting_row_retries_an_empty_first_lock(tmp_path: Path) -> None:
+    """An empty first FOR UPDATE re-reads instead of reporting 404.
+
+    On PostgreSQL a ``SELECT ... FOR UPDATE`` that queues behind a
+    concurrent close+insert re-evaluates its predicate once the lock is
+    granted (EvaluatePlanQual). The old tuple it waited on no longer
+    satisfies ``known_to = KNOWN_TO_MAX``, so the statement returns ZERO
+    rows even though a brand-new active row is committed and visible.
+    The previous implementation returned ``None`` immediately, which the
+    REST delete route turns into a 404 for a setting that demonstrably
+    exists.
+
+    Given: a repo whose first locking SELECT yields nothing (the
+        EPQ shape) and whose second yields the real active row,
+    When: ``close_active_setting_row`` runs,
+    Then: it returns the row's category — not ``None`` — and the active
+        version is actually closed.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'epq.db'}")
+    await repo.create_all()
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    await _seed_setting_row(repo, "contended", "1.0", start)
+    original = SQLAlchemyRepository._lock_active_setting_row
+    attempts = {"n": 0}
+
+    async def empty_then_real(repo_self: Any, session: Any, key: str) -> Any:
+        """Return nothing on the first attempt, the real row afterwards."""
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return None
+        return await original(repo_self, session, key)
+
+    with patch.object(SQLAlchemyRepository, "_lock_active_setting_row", empty_then_real):
+        category = await repo.close_active_setting_row(
+            "contended", datetime(2026, 1, 2, tzinfo=UTC)
+        )
+    assert attempts["n"] == 2
+    assert category == "risk"
+    async with repo.session() as session:
+        open_rows = (
+            (
+                await session.execute(
+                    _sa_select(Setting).where(
+                        Setting.key == "contended", Setting.known_to == KNOWN_TO_MAX
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert open_rows == []
+
+
+@pytest.mark.asyncio
+async def test_close_active_setting_row_returns_none_after_two_empty_locks(
+    tmp_path: Path,
+) -> None:
+    """Two consecutive empty locks mean the key really has no open version.
+
+    The retry must not turn a genuine absence into an infinite hunt or a
+    false success: the route's 404 contract stays truthful.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'absent.db'}")
+    await repo.create_all()
+    attempts = {"n": 0}
+
+    async def always_empty(repo_self: Any, session: Any, key: str) -> Any:
+        """Never find an open row."""
+        attempts["n"] += 1
+        return None
+
+    with patch.object(SQLAlchemyRepository, "_lock_active_setting_row", always_empty):
+        assert await repo.close_active_setting_row("missing", datetime.now(UTC)) is None
+    assert attempts["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_close_active_setting_row_never_closes_a_row_before_it_began(
+    tmp_path: Path,
+) -> None:
+    """The close instant is clamped forward to the closed row's own start.
+
+    ``bus_time`` is sampled by the caller BEFORE it waits on the row
+    lock. Under contention the delete can end up closing a SUCCESSOR row
+    that was inserted after that sample, and stamping the raw
+    ``bus_time`` would give that successor a ``known_to`` earlier than
+    its own ``timestamp`` — an inverted validity interval that every
+    temporal query reads as a row which stopped being true before it
+    became true.
+
+    Given: a delete whose ``bus_time`` predates a successor inserted
+        between the lock and the close,
+    When: the retry closes that successor,
+    Then: no settings row ends up with ``known_to`` earlier than its own
+        ``timestamp``, and the successor is closed at its own start.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'clamp.db'}")
+    await repo.create_all()
+    original_start = datetime(2026, 1, 1, tzinfo=UTC)
+    delete_bus_time = datetime(2026, 1, 2, tzinfo=UTC)
+    successor_start = datetime(2026, 1, 3, tzinfo=UTC)
+    await _seed_setting_row(repo, "contended", "1.0", original_start)
+    original = SQLAlchemyRepository._lock_active_setting_row
+    interleaves = iter([True, False])
+
+    async def lock_then_supersede_once(repo_self: Any, session: Any, key: str) -> Any:
+        """Lock for real, then insert a LATER successor exactly once."""
+        row = await original(repo_self, session, key)
+        if row is not None and next(interleaves, False):
+            await repository.close_and_insert(
+                session=session,
+                model=Setting,
+                match_filters=[Setting.key == key],
+                new_values={
+                    "key": key,
+                    "value": "2.0",
+                    "category": "risk",
+                    "description": None,
+                    "is_encrypted": False,
+                    "updated_by": "racer",
+                    "session_id": "race-session",
+                    "sequence_id": 2,
+                },
+                bus_time=successor_start,
+            )
+        return row
+
+    with patch.object(SQLAlchemyRepository, "_lock_active_setting_row", lock_then_supersede_once):
+        category = await repo.close_active_setting_row("contended", delete_bus_time)
+    assert category == "risk"
+    async with repo.session() as session:
+        rows = (
+            (await session.execute(_sa_select(Setting).where(Setting.key == "contended")))
+            .scalars()
+            .all()
+        )
+    assert rows
+    for row in rows:
+        assert row.known_to >= row.timestamp, (row.value, row.timestamp, row.known_to)
+    successor = next(row for row in rows if row.value == "2.0")
+    assert successor.known_to == successor_start
+
+
+@pytest.mark.asyncio
+async def test_close_active_setting_row_uses_bus_time_when_it_is_already_later(
+    tmp_path: Path,
+) -> None:
+    """The clamp is a lower bound, not a rewrite of the caller's intent.
+
+    In the ordinary uncontended case ``bus_time`` is later than the
+    row's start, and that is exactly the instant recorded.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'plain.db'}")
+    await repo.create_all()
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    bus_time = datetime(2026, 1, 5, tzinfo=UTC)
+    await _seed_setting_row(repo, "plain", "1.0", start)
+    assert await repo.close_active_setting_row("plain", bus_time) == "risk"
+    async with repo.session() as session:
+        row = (
+            (await session.execute(_sa_select(Setting).where(Setting.key == "plain")))
+            .scalars()
+            .one()
+        )
+    assert row.known_to == bus_time

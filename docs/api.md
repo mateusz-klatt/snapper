@@ -2664,6 +2664,14 @@ navigation renders. No authentication required. Currently exposes
 `ai_integration_enabled`; disabled AI integration also makes `/api/mcp`
 and `/api/ai-delegates/*` return the shared `feature_disabled` envelope.
 
+The flag is raw-read from the database per request and judged by the
+same byte-exact predicate the gated surfaces use, so this projection
+never disagrees with what those surfaces serve. It reports
+`ai_integration_enabled: false` for a genuinely disabled flag, but
+returns `503 feature_disabled` when the settings read raises or exceeds
+its 2 s deadline — a client must not read an unreachable database as a
+deliberate operator disable.
+
 ### GET /api/settings/categories
 
 List distinct setting category names.
@@ -2846,8 +2854,8 @@ X-CSRF-Token: <csrf_token>
 ## AI Delegates
 
 AI delegate management is gated by `ai_integration_enabled`, the same feature
-flag used by `/api/mcp`. When disabled, `/api/ai-delegates/*` returns the
-shared `feature_disabled` envelope. Delegate tokens are bearer-only automation
+flag used by `/api/mcp`. When disabled — or when the flag cannot be read at
+all — `/api/ai-delegates/*` returns the shared `feature_disabled` envelope. Delegate tokens are bearer-only automation
 credentials for MCP-compatible clients and are returned exactly once, on
 creation.
 
@@ -4340,8 +4348,8 @@ Read from the in-process `RestCallTracker` snapshot. Returns
 ## AI Delegates
 
 AI delegate access is feature-gated by `ai_integration_enabled`;
-when disabled, these routes return a 503 `feature_disabled` envelope
-matching `/api/mcp`.
+when disabled — or when the flag read raises or times out — these routes
+return a 503 `feature_disabled` envelope matching `/api/mcp`.
 
 | Route | Description |
 | ----- | ----------- |

@@ -134,6 +134,7 @@ from snapper.application.portfolio.reconciliation_view import build_portfolio_re
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.retention.scheduler import RetentionScheduler
+from snapper.application.services.ai_integration_flag import AiIntegrationDisabledError
 from snapper.application.services.candle_query import (
     VALID_TIMEFRAMES as _CANDLE_QUERY_VALID_TIMEFRAMES,
 )
@@ -230,7 +231,6 @@ from snapper.messaging.schemas.data import UnderlyingInstrumentData
 from snapper.messaging.schemas.data import VenueFeeScheduleData
 from snapper.messaging.security.command_signing import command_signing_key
 from snapper.server._locale_utils import resolve_caller_default_language
-from snapper.server.ai_delegate_routes import AiIntegrationDisabledError
 from snapper.server.ai_delegate_routes import ai_integration_disabled_handler
 from snapper.server.ai_delegate_routes import router as ai_delegate_router
 from snapper.server.ai_researcher_routes import router as ai_researcher_router

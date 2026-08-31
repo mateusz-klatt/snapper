@@ -1821,15 +1821,73 @@ class TestGenerateZodObjectSchema:
         assert "name: z.string().optional()," in result
         assert ".strict()" in result
 
-    def test_handles_default_as_required(self) -> None:
-        """Treats fields with default as required."""
+    def test_non_null_default_emits_optional_with_that_default(self) -> None:
+        """A defaulted field is optional on input and defaulted on output.
+
+        A Pydantic field with a default is absent from the schema's
+        ``required`` list precisely because the producer may omit it from
+        the wire, and the TypeScript generator already emits such fields
+        as optional. Emitting them as REQUIRED Zod fields made the
+        validator reject frames the type system calls valid — which is
+        exactly what happens once a producer stops serializing a default
+        to stay compatible with older consumers (see
+        ``SettingChangedData.to_json``). Declaring the default keeps the
+        parsed output non-optional, so consumer code reads the same value
+        it read before.
+        """
         schema = {
             "properties": {
                 "count": {"type": "integer", "default": 0},
             },
         }
         result = generate_zod_object_schema(schema, {})
-        assert ".optional()" not in result or "count: z.number().int()," in result
+        assert "count: z.number().int().optional().default(0)," in result
+
+    def test_boolean_default_false_is_emitted_as_a_json_literal(self) -> None:
+        """``deleted: bool = False`` becomes ``.optional().default(false)``.
+
+        Python's ``False`` must reach the TypeScript source as ``false``,
+        not ``False`` — a capitalised literal would not even parse.
+        """
+        schema = {
+            "properties": {
+                "deleted": {"type": "boolean", "default": False},
+            },
+        }
+        result = generate_zod_object_schema(schema, {})
+        assert "deleted: z.boolean().optional().default(false)," in result
+
+    def test_null_default_stays_a_plain_optional(self) -> None:
+        """A ``None`` default emits ``.optional()`` with no default call.
+
+        ``.default(null)`` would make the parsed output non-optional with
+        an explicit ``null``, which is a different type from the
+        ``field?: T`` the TypeScript generator emits.
+        """
+        schema = {
+            "properties": {
+                "note": {"type": "string", "default": None},
+            },
+        }
+        result = generate_zod_object_schema(schema, {})
+        assert "note: z.string().optional()," in result
+        assert ".default(" not in result
+
+    def test_required_field_with_a_default_still_declares_the_default(self) -> None:
+        """A field both required AND defaulted keeps the default.
+
+        Belt and braces: the default is what a producer omitting the key
+        means, so it must be declared regardless of the ``required``
+        list.
+        """
+        schema = {
+            "properties": {
+                "origin": {"type": "string", "default": "live"},
+            },
+            "required": ["origin"],
+        }
+        result = generate_zod_object_schema(schema, {})
+        assert 'origin: z.string().optional().default("live"),' in result
 
 
 class TestGenerateZodSchemaDefinition:

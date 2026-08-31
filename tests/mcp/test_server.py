@@ -50,13 +50,13 @@ _TEST_TOKEN_PLACEHOLDER = "dummy.value.used.by.tests.only"
 def _make_settings_service(*, enabled: bool) -> Mock:
     """Build a :class:`SettingsService`-spec mock with the flag preset.
 
-    The middleware fresh-reads the flag through the async
-    ``get_setting_fresh`` (the spec'd mock auto-wraps it in an
-    AsyncMock), which returns the parsed boolean the DB row yields —
-    never the raw cached string.
+    The middleware fresh-reads the RAW stored string through the async
+    ``get_setting_raw_fresh`` (the spec'd mock auto-wraps it in an
+    AsyncMock) and compares it byte-for-byte against the canonical
+    enable — never the parsed value, and never the cached one.
     """
     svc = Mock(spec=SettingsService)
-    svc.get_setting_fresh.return_value = enabled
+    svc.get_setting_raw_fresh.return_value = "true" if enabled else "false"
     return svc
 
 
@@ -115,33 +115,33 @@ class TestFeatureFlagMiddleware:
         assert response.json()["error_code"] == "feature_disabled"
 
     def test_absent_flag_row_keeps_the_surface_closed(self) -> None:
-        """Key missing from settings → fresh read None, 503 ``feature_disabled``.
+        """Key missing from settings → raw read None, 503 ``feature_disabled``.
 
         Regression pin for the fail-closed contract: the documented
         AND-gate (env flag AND db flag) must not silently degrade to
         env-only when the settings row is missing.
 
         Given: MCP sub-app with a settings service whose
-            ``get_setting_fresh`` returns ``None`` because no active
+            ``get_setting_raw_fresh`` returns ``None`` because no active
             row exists for the key,
         When: a request arrives,
         Then: the feature-flag middleware rejects it with 503
             ``feature_disabled`` — the absent row counts as OFF, and
-            the middleware fresh-read exactly the flag key.
+            the middleware read exactly the flag key.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = None
+        svc.get_setting_raw_fresh.return_value = None
         app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
         client = TestClient(app)
         response = client.post("/mcp", json={})
         assert response.status_code == 503
         assert response.json()["error_code"] == "feature_disabled"
-        svc.get_setting_fresh.assert_awaited_with("ai_integration_enabled")
+        svc.get_setting_raw_fresh.assert_awaited_with("ai_integration_enabled")
 
     def test_flag_on_passes_through_to_auth(self) -> None:
         """Flag explicitly on → request reaches the next middleware.
 
-        Given: a settings service whose flag resolves to ``True``,
+        Given: a settings service holding the canonical raw enable,
         When: a request without an Authorization header arrives,
         Then: the feature-flag middleware admits it and the
             downstream bearer middleware rejects the missing header
@@ -155,68 +155,58 @@ class TestFeatureFlagMiddleware:
         assert response.status_code == 401
         assert response.json()["error_code"] == "missing_bearer_token"
 
-    def test_parsed_string_true_keeps_the_gate_closed(self) -> None:
-        """Fresh-parsed string ``'true'`` → 503 ``feature_disabled``.
+    def test_canonical_raw_enable_opens_the_gate(self) -> None:
+        """The stored raw ``'true'`` → gate opens (401 downstream).
 
-        Regression pin for the representation-flip blocker: a stored
-        JSON-quoted ``'"true"'`` fresh-reads (via ``_parse_value``'s
-        JSON-first parse) as the *string* ``'true'`` — not the boolean
-        a legitimate raw ``true`` row yields. The boolean-only
-        predicate must keep the gate closed on it; the previous
-        string-accepting predicate opened here.
+        The documented enable flow stores exactly this byte sequence,
+        so an enable takes effect on the very next request in every
+        worker — no cache, no broadcast dependency.
 
-        Given: a settings service whose fresh-read flag value is the
-            string ``'true'``,
-        When: a POST reaches the mount point,
-        Then: the strict predicate rejects it and the middleware
-            returns 503 ``feature_disabled``.
-        """
-        svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = "true"
-        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
-        client = TestClient(app)
-        response = client.post("/mcp", json={})
-        assert response.status_code == 503
-        assert response.json()["error_code"] == "feature_disabled"
-
-    def test_parsed_boolean_true_opens_the_gate(self) -> None:
-        """Fresh-parsed boolean ``True`` → gate opens (401 downstream).
-
-        The documented enable flow stores the raw string ``true``; the
-        fresh read parses it through ``_parse_value`` to the boolean
-        ``True`` before the predicate runs, so an enable takes effect
-        on the very next request in every worker — no cache, no
-        broadcast dependency.
-
-        Given: a settings service whose fresh-read flag value is the
-            parsed boolean ``True``,
+        Given: a settings service whose raw-read flag value is
+            ``'true'``,
         When: a POST without an Authorization header arrives,
         Then: the feature gate admits it and the downstream bearer
             middleware answers 401 ``missing_bearer_token``.
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = True
+        svc.get_setting_raw_fresh.return_value = "true"
         app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
         client = TestClient(app)
         response = client.post("/mcp", json={})
         assert response.status_code == 401
         assert response.json()["error_code"] == "missing_bearer_token"
 
-    @pytest.mark.parametrize("fresh", ["true", "false", "False", "junk", 0, 1, None])
-    def test_non_boolean_fresh_values_keep_the_gate_closed(self, fresh: object) -> None:
-        """Non-boolean fresh-read values → 503 ``feature_disabled``.
+    @pytest.mark.parametrize(
+        "raw",
+        [" true ", "TRUE", "True", '"true"', "false", "False", "junk", "0", "1", "", None],
+    )
+    def test_non_canonical_raw_values_keep_the_gate_closed(self, raw: object) -> None:
+        """Non-canonical raw values → 503 ``feature_disabled``.
 
-        Given: a settings service whose fresh-read flag value is any
-            non-boolean representation ``_parse_value`` can yield (the
-            strings ``'true'`` / ``'false'`` / ``'False'`` / junk from
-            quoted or malformed rows, the ints ``0`` / ``1``, or
-            ``None`` for an absent row),
-        When: a POST reaches the mount point,
-        Then: the gate fails closed with 503 ``feature_disabled`` —
-            only the parsed boolean ``True`` opens the surface.
+        ``' true '`` and ``'TRUE'`` are the reproduced openings: the
+        permissive ``_parse_value`` turns both into the boolean
+        ``True``, so the previous parsed predicate admitted MCP traffic
+        on a value no operator ever canonically stored. Byte comparison
+        closes them, along with junk, quoted values, an empty string
+        and the absent row (``None``).
         """
         svc = Mock(spec=SettingsService)
-        svc.get_setting_fresh.return_value = fresh
+        svc.get_setting_raw_fresh.return_value = raw
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        client = TestClient(app)
+        response = client.post("/mcp", json={})
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
+
+    def test_unreadable_database_keeps_the_gate_closed(self) -> None:
+        """A raising settings read → 503, never a 500 and never open.
+
+        The live P0 shape: PostgreSQL restarts under traffic. The MCP
+        surface must go unreachable, and the client must see the same
+        ``feature_disabled`` envelope it sees for a deliberate disable.
+        """
+        svc = Mock(spec=SettingsService)
+        svc.get_setting_raw_fresh.side_effect = OSError("connection refused")
         app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
         client = TestClient(app)
         response = client.post("/mcp", json={})

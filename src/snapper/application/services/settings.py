@@ -295,6 +295,97 @@ class SettingsService:
         value, is_encrypted = row
         return self._parse_value(decrypt_if_encrypted(value, is_encrypted))
 
+    async def get_setting_raw_fresh(self, key: str) -> str | None:
+        """Read the EXACT stored string for ``key`` from the database.
+
+        The canonical read for security interlocks. Unlike
+        :meth:`get_setting_fresh` it does NOT run the stored value
+        through :meth:`_parse_value`, because that parser is
+        deliberately permissive for ordinary configuration: ``json.loads``
+        tolerates surrounding whitespace (``' true '`` becomes the
+        boolean ``True``) and the fallback lower-cases (``'TRUE'``
+        becomes ``True``). An interlock that compares the parsed value
+        would therefore open on stored strings that were never a
+        canonical enable. This method hands the caller the bytes that
+        are actually in the active row so the caller can compare them
+        exactly.
+
+        Encrypted rows return ``None`` rather than plaintext: an
+        interlock flag has no legitimate reason to be encrypted, the
+        ciphertext can never equal a canonical marker, and returning
+        ``None`` keeps the read fail-closed without teaching this method
+        to decrypt values it must not compare.
+
+        Args:
+            key: Setting key to read.
+
+        Returns:
+            The raw stored string for the active row, or ``None`` when
+            no active row exists for ``key`` or the active row is
+            encrypted.
+
+        Raises:
+            MultipleResultsFound: If more than one active row exists for
+                ``key`` (a corruption the caller must treat as unsafe).
+        """
+        repository = get_repository(self.db_url)
+        row = await repository.get_active_setting_value(key)
+        if row is None:
+            return None
+        value, is_encrypted = row
+        if is_encrypted:
+            logger.error(
+                f"Setting '{key}' is stored encrypted; refusing to serve it as a raw "
+                "interlock value (failing closed)"
+            )
+            return None
+        return value
+
+    def invalidate_key(self, key: str) -> None:
+        """Drop ``key`` from the in-process cache.
+
+        The public entry point for the ``system.settings`` invalidation
+        contract: every bus frame — update AND delete — is a pure
+        invalidation signal, never a value carrier. Consumers that hold
+        their own derived state call this (or :meth:`refresh_key`, which
+        wraps it) so the next read cannot serve a value that predates
+        the broadcast.
+
+        Args:
+            key: Setting key to evict. Absent keys are a no-op.
+        """
+        self._cache.pop(key, None)
+
+    async def refresh_key(self, key: str) -> JsonValue:
+        """Invalidate ``key`` and repopulate it from the committed DB row.
+
+        The invalidation half of the ``system.settings`` contract paired
+        with the fresh read that makes it usable. Ordering matters and is
+        the whole point: the cache entry is dropped FIRST, then the
+        active row is read, so a concurrently-arriving stale value can
+        never be reinstated after the eviction.
+
+        Because the value comes from the database and never from a bus
+        payload, out-of-order frames are harmless — a delayed delete
+        frame that arrives after a newer update simply triggers another
+        read of the same committed state. That is why the wire needs no
+        monotonic revision number.
+
+        Args:
+            key: Setting key to invalidate and re-read.
+
+        Returns:
+            The freshly-read, decrypted, type-parsed value, or ``None``
+            when no active row exists. A ``None`` result leaves the key
+            absent from the cache so readers fall back to their
+            defaults.
+        """
+        self._cache.pop(key, None)
+        value = await self.get_setting_fresh(key)
+        if value is not None:
+            self._cache[key] = value
+        return value
+
     async def _close_and_insert_setting(
         self,
         key: str,

@@ -143,7 +143,7 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 | `system.heartbeats.host.disk` | API host disk-pressure heartbeat from `SystemMetricsSnapshotter` |
 | `system.egress.snapshot` | Read-only process-local egress pool snapshot for API aggregation |
 | `system.egress.transfer` | Read-only snapper-egress WireGuard transfer samples for API route load |
-| `system.settings` | Configuration change notifications |
+| `system.settings` | Configuration change **invalidations** — consumers re-read the DB; the frame's `value` is never cached |
 | `system.symbol_aliases` | Symbol cache invalidation |
 
 Heartbeat `component` values use dot notation matching the topic path after
@@ -214,6 +214,54 @@ stays parked. These frames are recognizable by `meta.synthetic: true`,
 they drive the existing critical-system-error alert pipeline without any
 new topic family. A successful restart or stop unparks the name and cancels
 the burst mid-flight.
+
+#### `system.settings` is an invalidation topic
+
+Every `system.settings` frame — an update **and** a delete — is a pure
+**invalidation signal**. A subscriber uses the frame's `key` and nothing
+else: it evicts that key from its process-local `SettingsService` cache
+and re-reads the committed active row
+(`SettingsService.refresh_key`, which evicts first and reads second so a
+concurrently-arriving stale value cannot be reinstated after the
+eviction).
+
+No consumer may write a frame's `value` into its cache. The bus offers no
+ordering guarantee against the database, so a frame that carries a value
+lets the cache converge on whichever frame landed last rather than on
+what is committed. The failing sequence is concrete: a delete commits and
+emits frame D; an update commits and emits frame U; U is delivered; D
+arrives late. A value-carrying (or blindly popping) consumer ends with
+the key absent and every reader silently on its default — for a risk
+limit, the wrong number. An invalidating consumer re-reads and finds the
+active row the update committed. This is why the wire needs no monotonic
+revision number: the database is the ordering authority, and frames only
+say *look again*.
+
+Subscribers implementing the contract: `ZMQTrader`
+(`snapper.application.engine.trader`), `BaseOrderExecutor`
+(`snapper.messaging.executors.base`), `BasePublisher`
+(`snapper.messaging.publishers.base`), `SystemMessageRouter`
+(`snapper.strategies.system_events`), `MarketPersistPolicy` and
+`MarketStatsWorker` (`snapper.application.services`). The last two
+ignore the payload entirely and refresh the keys they read
+(`market_persist_*`, `market_stats_pairs`) before re-parsing.
+
+`SettingChangedData` carries an explicit `deleted` marker, but it is
+**omitted from the wire when False** (`SettingChangedData.to_json`). Every
+payload schema is `extra="forbid"`, so a consumer running an older build
+rejects any frame carrying a field it does not know; emitting
+`deleted: false` on ordinary updates would make the first upgraded writer
+break settings propagation for every not-yet-upgraded consumer at once.
+With the default omitted, an update frame is byte-identical to a
+pre-marker producer's, so producer and consumer upgrades can proceed in
+either order. Only a delete frame carries `deleted: true` — see
+`proprietary/memory/ai_integration_deleted_wire_rollout.md` for the
+deploy and rollback ordering.
+
+Security interlocks do not use the cache or this topic at all. Both
+`live_trading_mode` and `ai_integration_enabled` are read fresh from the
+database per request or per submit, so a lost broadcast can never leave a
+stale kill-switch.
 
 ### Admin
 

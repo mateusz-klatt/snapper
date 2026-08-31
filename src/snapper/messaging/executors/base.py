@@ -1724,7 +1724,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         elif topic_str == "system.symbol_aliases":
             self._handle_symbol_alias_update(payload_str)
         elif topic_str == "system.settings":
-            self._handle_settings_update(payload_str)
+            await self._handle_settings_update(payload_str)
         else:
             logger.warning(f"Received message on unexpected topic: {topic_str}")
 
@@ -7679,13 +7679,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling symbol alias update: {e}")
 
-    def _handle_settings_update(self, payload: str) -> None:
-        """Handle settings update message and refresh cached settings.
+    async def _handle_settings_update(self, payload: str) -> None:
+        """Invalidate the cached setting and re-read it from the database.
 
-        A frame carrying ``deleted=True`` REMOVES the key from the
-        cache instead of assigning the placeholder value — assigning
-        would replace a typed setting with the string ``""`` until
-        restart (readers then fall back to their defaults).
+        Every ``system.settings`` frame — update AND delete — is a pure
+        invalidation signal; only the frame's ``key`` is used. The cache
+        entry is dropped and repopulated from the committed active row
+        through ``SettingsService.refresh_key``, so an out-of-order,
+        duplicated or replayed frame converges the cache on the database
+        instead of on whichever frame landed last. A kill-switch setting
+        can therefore never be reinstated by a stale payload.
 
         Args:
             payload: JSON payload string from ZMQ message.
@@ -7695,15 +7698,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             envelope = SettingChangedData.from_json(payload)
             settings_service = SettingsService.get_instance()
             if settings_service:
-                if envelope.deleted:
-                    settings_service._cache.pop(envelope.key, None)
-                    logger.info(
-                        f"[{exchange_name}] Setting {envelope.key} removed via ZMQ delete event"
-                    )
-                    return
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
-                logger.info(f"[{exchange_name}] Setting {envelope.key} updated via ZMQ event")
+                await settings_service.refresh_key(envelope.key)
+                logger.info(
+                    f"[{exchange_name}] Setting {envelope.key} invalidated and "
+                    "re-read via ZMQ event"
+                )
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling settings update: {e}")
 

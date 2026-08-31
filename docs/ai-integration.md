@@ -29,11 +29,11 @@ The `/api/mcp` sub-app is always mounted and gated by the
 `ai_integration_enabled` database setting.
 
 1. The gate **fails closed** — the flag defaults to `false`, and an
-    absent setting row or a not-yet-initialised settings service also
-    counts as disabled. A fresh install keeps the MCP endpoint and the
-    AI Integration navigation entry off until a caller with
-    `configure:system` explicitly enables the feature through the
-    Settings UI or directly:
+    absent setting row, an encrypted setting row, a not-yet-initialised
+    settings service, and an unreadable database all count as disabled. A
+    fresh install keeps the MCP endpoint and the AI Integration
+    navigation entry off until a caller with `configure:system`
+    explicitly enables the feature through the Settings UI or directly:
 
     ```bash
     curl -X POST http://localhost:8000/api/settings/ai_integration_enabled/set \
@@ -42,19 +42,37 @@ The `/api/mcp` sub-app is always mounted and gated by the
       -d '{"session_id":"cli","sequence_id":1,"public_id":"'$(uuidgen)'","timestamp":"2026-04-20T00:00:00Z","payload":{"value":"true","category":"system"}}'
     ```
 
-    Note: the REST settings write is cached verbatim as a string in the
-    serving process, and setting values are parsed to booleans only when
-    settings are loaded at startup. The gate therefore judges the cached
-    value with a strict predicate
+    The stored value must be the exact string `true`. All three gate
+    surfaces read the **raw** stored bytes per request
+    (`SettingsService.get_setting_raw_fresh` — one indexed SELECT of the
+    active settings row, with no JSON parsing and no type coercion) and
+    compare them byte-for-byte against that canonical representation
     (`ai_integration_flag_enabled` in
-    `src/snapper/application/services/ai_integration_flag.py`): exactly
-    the boolean `true` or the string `"true"` (case-insensitive) opens
-    the gate, so the REST write above takes effect immediately, without
-    a restart. Every other representation — the strings `"false"`, `"0"`,
-    or any malformed value — counts as disabled. Deleting the setting row
-    via `POST /api/settings/ai_integration_enabled/remove` also takes
-    effect immediately: the delete evicts the serving process's settings
-    cache through the same invalidation path an update uses.
+    `src/snapper/application/services/ai_integration_flag.py`). Nothing
+    else opens the gate: not `TRUE`, not `True`, not `" true "`, not
+    `"1"`, not `"yes"`, not a JSON-quoted `"true"`. The comparison is
+    deliberately stricter than the general settings parser, which is
+    permissive by design (`json.loads` tolerates surrounding whitespace
+    and the fallback branch lower-cases) and would open a security
+    interlock on values an operator never canonically stored. The
+    curl above stores exactly `true` and takes effect on the next
+    request in every worker, without a restart.
+
+    Deleting the setting row via
+    `POST /api/settings/ai_integration_enabled/remove` also takes effect
+    immediately — with no active row, the raw read returns nothing and
+    the gate closes.
+
+    The read is **bounded and fail-closed on failure**. It runs under
+    `asyncio.wait_for` with a
+    `AI_INTEGRATION_FLAG_READ_TIMEOUT_S` (2 s) deadline; a settings read
+    that raises (a PostgreSQL restart, an exhausted pool) or exceeds that
+    deadline returns `503 feature_disabled` on all three surfaces — never
+    a `500`, and never an open gate. `GET /api/settings/features`
+    participates in this too: it reports `ai_integration_enabled: false`
+    for a genuinely disabled flag, but answers `503` when the flag cannot
+    be read at all, so a client can never mistake an unreachable database
+    for a deliberate operator disable.
 
 2. The feature endpoint itself is public, but the frontend route and
     navigation entry require `read:ai_integration`. The page derives all
@@ -860,7 +878,7 @@ migrated.
 | Status | `error_code`               | When it fires                                    | Client action                                         |
 | ------ | -------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
 | 405    | `method_not_allowed`       | Bare `GET` on the MCP root — the transport layer rejects the standalone SSE stream before the feature gate, flag on or off | Use JSON-RPC over `POST`; do not open the SSE stream  |
-| 503    | `feature_disabled`         | Fail-closed gate on `POST`/`DELETE`: flag not explicitly true (explicit false, absent row, malformed value, or settings service not yet initialised) | Show "AI Integration disabled" banner                 |
+| 503    | `feature_disabled`         | Fail-closed gate on `POST`/`DELETE`: the stored raw flag is not the exact string `true` (explicit `false`, absent row, encrypted row, any non-canonical value, or settings service not yet initialised), OR the flag read raised / exceeded its 2 s deadline | Show "AI Integration disabled" banner; a settings read failure is transient, so a retry is reasonable |
 | 429    | `rate_limit_exceeded`      | Per-principal MCP middleware quota exhausted     | Back off and retry after `Retry-After` seconds        |
 | 503    | `mcp_unavailable`          | Repository dep unavailable (lifespan not ready)  | Retry with backoff                                    |
 | 401    | `missing_bearer_token`     | No `Authorization: Bearer …` header              | Prompt user to authenticate                           |

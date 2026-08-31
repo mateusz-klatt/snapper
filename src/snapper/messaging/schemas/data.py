@@ -816,20 +816,28 @@ class SettingChangedData(StrictDataSchema[Literal["setting_changed"]]):
     Published when a setting is modified in the database.
     Subscribers use this to invalidate caches or reload config.
 
+    Every frame — update AND delete — is a pure INVALIDATION signal.
+    Consumers use ``key`` only, evict it from their process-local cache
+    and re-read the committed active row
+    (``SettingsService.refresh_key``). ``value`` is retained for
+    diagnostics and wire compatibility; no consumer may cache it,
+    because a bus frame carries no ordering guarantee against the
+    database and a delayed frame would otherwise reinstate superseded
+    state.
+
     Attributes:
-        key: Setting key that changed.
-        value: New setting value. Empty string on a delete frame —
-            consumers must never parse it when ``deleted`` is True.
+        key: Setting key that changed. The only field consumers act on.
+        value: New setting value, for diagnostics only. Empty string on
+            a delete frame.
         category: Setting category for grouping.
         updated_by: User who made the change (optional).
-        deleted: Explicit delete marker. ``SettingsService.delete_setting``
-            broadcasts with ``deleted=True`` so subscribers REMOVE the key
-            from their process-local cache (``cache.pop``) instead of
-            assigning the placeholder ``value`` — assigning would replace
-            a typed setting (e.g. a float leverage limit) with the string
-            ``""`` until restart. The update path never sets it. Defaults
-            to False so frames from producers predating the marker parse
-            unchanged and behave exactly as before (backward compatible).
+        deleted: Delete marker, present on the wire ONLY when True.
+            ``SettingsService.delete_setting`` broadcasts it so an
+            operator reading the bus can tell a removal from an edit;
+            consumers behave identically either way. Defaults to False,
+            and :meth:`_omit_default_delete_marker` drops the key from
+            the serialized frame in that case — see that method for why
+            the omission is load-bearing during a mixed-version rollout.
     """
 
     type: Literal["setting_changed"] = "setting_changed"
@@ -838,6 +846,49 @@ class SettingChangedData(StrictDataSchema[Literal["setting_changed"]]):
     category: str
     updated_by: str | None = None
     deleted: bool = False
+
+    def to_json(self) -> str:
+        """Serialize for the bus, emitting ``deleted`` only when True.
+
+        Rollout-safety, not cosmetics. Every payload schema in this
+        module is ``extra="forbid"`` (``STRICT_BODY_CONFIG``), so a
+        consumer running an older build rejects ANY frame carrying a
+        field it does not know. Emitting ``deleted: false`` on ordinary
+        updates would therefore make the FIRST upgraded writer break
+        settings propagation for every not-yet-upgraded trader,
+        executor, feed publisher and strategy at once — the exact
+        failure the marker exists to prevent.
+
+        With the default omitted, an update frame is byte-identical to
+        what the pre-marker producer emitted, so producer and consumer
+        upgrades can proceed in either order. Only a delete frame
+        carries ``deleted: true``, and a delete under a stale consumer
+        is the narrow, deliberate exposure documented in
+        ``proprietary/memory/ai_integration_deleted_wire_rollout.md``
+        (deploy consumers first; roll the producer back first).
+
+        Overriding this method rather than adding a
+        ``@model_serializer(mode="wrap")`` is deliberate. A wrap
+        serializer with no declared return type collapses
+        ``model_json_schema(mode="serialization")`` to a bare
+        ``{"type": "object", "additionalProperties": true}`` — and that
+        serialization schema is exactly what ``scripts/generate_types.py``
+        reads to emit the frontend TypeScript, the Zod validators, the
+        iOS models and the bridge wire contract, so the omission would
+        have been bought at the price of erasing this event's generated
+        types everywhere. :meth:`~StrictDataSchema.to_json` is the
+        documented chokepoint every production ZMQ publish call site
+        already goes through (``publish_to`` delegates to it), so the
+        override reaches the wire without touching the schema. Using
+        ``model_dump_json``'s own ``exclude`` keeps separator and
+        datetime formatting identical to the un-overridden path.
+
+        Returns:
+            Compact JSON string for ZMQ transport.
+        """
+        if self.deleted:
+            return self.model_dump_json(by_alias=True)
+        return self.model_dump_json(by_alias=True, exclude={"deleted"})
 
 
 class UserDeactivatedData(StrictDataSchema[Literal["user_deactivated"]]):

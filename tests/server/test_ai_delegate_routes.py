@@ -1583,106 +1583,61 @@ class TestServiceEdgeCases:
 class TestAiDelegatesFeatureFlagGate:
     """`/api/ai-delegates/*` shares the MCP feature flag.
 
-    The delegate management surface must refuse every request when
-    ``ai_integration_enabled`` is off, parity with the ``/api/mcp``
-    sub-app's :class:`FeatureFlagMiddleware`. Without the gate,
-    operators could mint delegates + tokens on an instance where the
-    rest of the AI surface is disabled.
+    The delegate management surface must refuse every request unless
+    the RAW stored ``ai_integration_enabled`` value is byte-for-byte the
+    canonical enable, parity with the ``/api/mcp`` sub-app's
+    :class:`FeatureFlagMiddleware`. Without the gate, operators could
+    mint delegates + tokens on an instance where the rest of the AI
+    surface is disabled. Full three-surface coverage against a real
+    database lives in
+    ``tests/application/services/test_ai_integration_flag_surfaces.py``.
     """
 
-    @pytest.mark.asyncio
-    async def test_flag_off_raises_custom_error(self) -> None:
-        """Flag off → :class:`AiIntegrationDisabledError` raised.
-
-        Given: a settings service whose ``get_setting_fresh`` returns
-            ``False`` for ``ai_integration_enabled``,
-        When: the async dependency runs,
-        Then: it raises :class:`AiIntegrationDisabledError` so the
-            app-level handler can translate it to the structured
-            503 envelope that mirrors the MCP sub-app.
-        """
+    @staticmethod
+    def _request_reading(raw: object) -> Any:
+        """Build a request whose settings service raw-reads ``raw``."""
         settings_service = _Magic()
-        settings_service.get_setting_fresh = _AsyncMock(return_value=False)
+        settings_service.get_setting_raw_fresh = _AsyncMock(return_value=raw)
         request = _Magic()
         request.app.state.settings_service = settings_service
-        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError) as exc:
-            await ai_delegate_routes.require_ai_integration_enabled(request)
-        assert "AI integration is disabled" in str(exc.value)
+        return request
 
     @pytest.mark.asyncio
-    async def test_flag_on_returns_none(self) -> None:
-        """Flag on → the dependency passes through silently.
+    async def test_canonical_enable_returns_none(self) -> None:
+        """Canonical raw enable → the dependency passes through silently.
 
-        Given: the fresh-read setting resolves to the parsed boolean
-            ``True`` (what a stored raw ``true`` row yields),
+        Given: the raw read returns the exact stored ``'true'``,
         When: the async dependency runs,
-        Then: it returns ``None`` so the downstream route body runs.
+        Then: it returns ``None`` so the downstream route body runs, and
+            it read exactly the flag key.
         """
-        settings_service = _Magic()
-        settings_service.get_setting_fresh = _AsyncMock(return_value=True)
-        request = _Magic()
-        request.app.state.settings_service = settings_service
+        request = self._request_reading("true")
         await ai_delegate_routes.require_ai_integration_enabled(request)
+        request.app.state.settings_service.get_setting_raw_fresh.assert_awaited_once_with(
+            "ai_integration_enabled"
+        )
 
     @pytest.mark.asyncio
-    async def test_parsed_string_false_fails_closed(self) -> None:
-        """Fresh-parsed string ``'false'`` → the gate stays closed.
+    @pytest.mark.parametrize(
+        "raw",
+        ["false", "False", " true ", "TRUE", "True", '"true"', "0", "1", "yes", "junk", "", None],
+    )
+    async def test_non_canonical_raw_values_fail_closed(self, raw: object) -> None:
+        """Every non-canonical raw value keeps the surface closed.
 
-        A stored JSON-quoted ``'"false"'`` fresh-reads as the string
-        ``'false'`` — truthy under ``bool()``. The boolean-only
-        predicate must reject it.
+        ``' true '`` and ``'TRUE'`` are the reproduced openings: the
+        permissive ``_parse_value`` turns both into the boolean ``True``,
+        so the previous parsed predicate admitted delegate management on
+        a value no operator ever canonically stored. ``None`` covers the
+        absent row and the encrypted row.
 
-        Given: ``get_setting_fresh`` returns the string ``'false'``,
+        Given: the raw read returns a non-canonical value,
         When: the async dependency runs,
         Then: it raises :class:`AiIntegrationDisabledError`.
         """
-        settings_service = _Magic()
-        settings_service.get_setting_fresh = _AsyncMock(return_value="false")
-        request = _Magic()
-        request.app.state.settings_service = settings_service
-        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            await ai_delegate_routes.require_ai_integration_enabled(request)
-
-    @pytest.mark.asyncio
-    async def test_parsed_string_true_fails_closed(self) -> None:
-        """Fresh-parsed string ``'true'`` → the gate stays closed.
-
-        Representation-flip regression pin: a stored JSON-quoted
-        ``'"true"'`` fresh-reads (via ``_parse_value``'s JSON-first
-        parse) as the *string* ``'true'``, not the boolean a
-        legitimate raw ``true`` row yields. The previous
-        string-accepting predicate opened here; the boolean-only
-        predicate must not.
-
-        Given: ``get_setting_fresh`` returns the string ``'true'``,
-        When: the async dependency runs,
-        Then: it raises :class:`AiIntegrationDisabledError`.
-        """
-        settings_service = _Magic()
-        settings_service.get_setting_fresh = _AsyncMock(return_value="true")
-        request = _Magic()
-        request.app.state.settings_service = settings_service
-        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            await ai_delegate_routes.require_ai_integration_enabled(request)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("fresh", ["False", "0", "yes", "junk", 0, 1])
-    async def test_malformed_fresh_values_fail_closed(self, fresh: object) -> None:
-        """Non-boolean fresh-read values → the gate stays closed.
-
-        Given: ``get_setting_fresh`` returns a non-boolean parsed
-            value (``'False'``, ``'0'``, ``'yes'``, junk, or the ints
-            ``0`` / ``1``),
-        When: the async dependency runs,
-        Then: it raises :class:`AiIntegrationDisabledError` — only the
-            parsed boolean ``True`` opens the delegate surface.
-        """
-        settings_service = _Magic()
-        settings_service.get_setting_fresh = _AsyncMock(return_value=fresh)
-        request = _Magic()
-        request.app.state.settings_service = settings_service
-        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
-            await ai_delegate_routes.require_ai_integration_enabled(request)
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError) as exc:
+            await ai_delegate_routes.require_ai_integration_enabled(self._request_reading(raw))
+        assert "AI integration is disabled" in str(exc.value)
 
     @pytest.mark.asyncio
     async def test_settings_service_missing_fails_closed(self) -> None:
@@ -1702,27 +1657,49 @@ class TestAiDelegatesFeatureFlagGate:
             await ai_delegate_routes.require_ai_integration_enabled(request)
 
     @pytest.mark.asyncio
-    async def test_absent_flag_row_keeps_the_surface_closed(self) -> None:
-        """Fresh read of an absent row returns ``None`` → fail-closed.
+    async def test_unreadable_database_fails_closed_not_open(self) -> None:
+        """A raising settings read closes the surface with a 503 error.
 
-        Regression pin for the fail-closed contract on the delegate
-        dependency path: the row being absent from the DB must not
-        silently open the delegate management surface.
-
-        Given: ``get_setting_fresh`` returns ``None`` because no
-            active row exists for the key,
-        When: the async dependency runs,
-        Then: it raises :class:`AiIntegrationDisabledError`, the
-            downstream route never runs, and the dependency
-            fresh-read exactly the flag key.
+        The live P0 shape: PostgreSQL restarts under traffic. The
+        delegate surface must become unreachable, never accidentally
+        reachable and never a 500 stack trace.
         """
         settings_service = _Magic()
-        settings_service.get_setting_fresh = _AsyncMock(return_value=None)
+        settings_service.get_setting_raw_fresh = _AsyncMock(
+            side_effect=OSError("connection refused")
+        )
+        request = _Magic()
+        request.app.state.settings_service = settings_service
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError) as exc:
+            await ai_delegate_routes.require_ai_integration_enabled(request)
+        assert "could not be read" in str(exc.value)
+
+    @pytest.mark.asyncio
+    async def test_hanging_database_read_fails_closed_after_the_timeout(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A wedged read is bounded, then closes the surface.
+
+        The production deadline is pinned in the flag module's own
+        tests; here it is shortened so the case costs milliseconds.
+        """
+        monkeypatch.setattr(
+            "snapper.application.services.ai_integration_flag."
+            "AI_INTEGRATION_FLAG_READ_TIMEOUT_S",
+            0.01,
+        )
+
+        async def _hang(_key: str) -> str:
+            await asyncio.sleep(10)
+            return "true"
+
+        settings_service = _Magic()
+        settings_service.get_setting_raw_fresh = _hang
         request = _Magic()
         request.app.state.settings_service = settings_service
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
             await ai_delegate_routes.require_ai_integration_enabled(request)
-        settings_service.get_setting_fresh.assert_awaited_with("ai_integration_enabled")
 
     def test_handler_returns_mcp_parity_envelope(self) -> None:
         """Envelope must match MCP 503 parity.

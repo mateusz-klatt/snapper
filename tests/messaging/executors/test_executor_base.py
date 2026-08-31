@@ -1973,16 +1973,24 @@ class TestSettingsUpdate:
         mock_get_settings.return_value = mock_settings
         service = KrakenOrderExecutor()
         service_any = cast(Any, service)
-        service_any._handle_settings_update("not valid json {{{")
+        await service_any._handle_settings_update("not valid json {{{")
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
-    async def test_handle_settings_update_success(self, mock_get_settings: MagicMock) -> None:
-        """Verify settings update updates cache correctly.
+    async def test_handle_settings_update_invalidates_and_rereads(
+        self, mock_get_settings: MagicMock
+    ) -> None:
+        """Verify an update frame invalidates instead of assigning.
+
+        Reorder pin: the frame's ``value`` must never reach the cache,
+        because bus frames carry no ordering guarantee against the
+        database. A kill-switch setting must not be reinstatable by a
+        stale payload.
 
         Given: Valid settings update payload,
         When: Update is handled,
-        Then: Settings cache is updated with new value.
+        Then: ``refresh_key`` is awaited for that key and nothing from
+            the frame reaches the cache.
         """
         mock_settings = self._create_mock_settings()
         mock_get_settings.return_value = mock_settings
@@ -1999,27 +2007,30 @@ class TestSettingsUpdate:
         )
         payload = envelope.to_json()
         with patch("snapper.messaging.executors.base.SettingsService.get_instance") as mock_service:
-            mock_instance = MagicMock()
-            mock_instance._parse_value.return_value = "test_value"
+            mock_instance = MagicMock(refresh_key=AsyncMock(return_value=None))
             mock_instance._cache = {}
             mock_service.return_value = mock_instance
-            service_any._handle_settings_update(payload)
-            mock_instance._parse_value.assert_called_once_with("test_value")
-            assert mock_instance._cache["test_key"] == "test_value"
+            await service_any._handle_settings_update(payload)
+            mock_instance.refresh_key.assert_awaited_once_with("test_key")
+            mock_instance._parse_value.assert_not_called()
+            assert mock_instance._cache == {}
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
-    async def test_handle_settings_update_deleted_frame_pops_key(
+    async def test_handle_settings_update_deleted_frame_takes_the_same_path(
         self, mock_get_settings: MagicMock
     ) -> None:
-        """Verify a delete frame evicts the key instead of assigning.
+        """Verify a delete frame is handled identically to an update.
+
+        Both frame kinds are pure invalidation, so the handler must not
+        branch on ``deleted``: it refreshes the key from the database
+        either way. That symmetry is what makes a delayed delete
+        harmless.
 
         Given: A cached typed setting and a frame with ``deleted=True``
             and the empty-string placeholder value,
         When: Update is handled,
-        Then: The key is POPPED from the cache (readers fall back to
-            their defaults — the round-2 bug assigned the string
-            ``''`` over the typed value until restart) and the
+        Then: ``refresh_key`` is awaited for that key and the
             placeholder is never parsed.
         """
         mock_settings = self._create_mock_settings()
@@ -2038,13 +2049,12 @@ class TestSettingsUpdate:
         )
         payload = envelope.to_json()
         with patch("snapper.messaging.executors.base.SettingsService.get_instance") as mock_service:
-            mock_instance = MagicMock()
+            mock_instance = MagicMock(refresh_key=AsyncMock(return_value=None))
             mock_instance._cache = {"risk_max_leverage": 1.0}
             mock_service.return_value = mock_instance
-            service_any._handle_settings_update(payload)
+            await service_any._handle_settings_update(payload)
+            mock_instance.refresh_key.assert_awaited_once_with("risk_max_leverage")
             mock_instance._parse_value.assert_not_called()
-            assert "risk_max_leverage" not in mock_instance._cache
-            assert mock_instance._cache.get("risk_max_leverage", 1.5) == 1.5
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -2071,7 +2081,7 @@ class TestSettingsUpdate:
         payload = envelope.to_json()
         with patch("snapper.messaging.executors.base.SettingsService.get_instance") as mock_service:
             mock_service.return_value = None
-            service_any._handle_settings_update(payload)
+            await service_any._handle_settings_update(payload)
 
 
 class TestPublishOrderStatus:
