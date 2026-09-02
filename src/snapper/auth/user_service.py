@@ -28,6 +28,7 @@ from snapper.data.models import OAuthGrant
 from snapper.data.models import OAuthRefreshToken
 from snapper.data.models import User
 from snapper.data.models import UserLoginEvent
+from snapper.data.models import UserTradingCaps
 from snapper.data.repository import close_and_insert
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active
@@ -44,6 +45,7 @@ from snapper.messaging.schemas.data import UserDeactivatedData
 from snapper.messaging.topics.builders import admin_topic
 
 _USERS_TOPIC = "users"
+_CAPS_TOPIC = "user_trading_caps"
 _LOGIN_EVENTS_TOPIC = "login_events"
 _USER_DEACTIVATED_TOPIC = "user_deactivated"
 _MEMBERSHIP_REVOKED_TOPIC = "membership_revoked"
@@ -551,7 +553,39 @@ class UserService:
         role: UserRole = UserRole.VIEWER,
         is_active: bool = True,
     ) -> UserProfile:
-        """Create a new user.
+        """Create a new user together with its trading caps row.
+
+        The account and one active, explicitly unbounded
+        ``user_trading_caps`` row are inserted in a SINGLE transaction.
+        Atomicity is the point, not tidiness: a committed user without a
+        caps row is a principal that ``TradingCapsEnforcer`` refuses on
+        every ordinary submit, so a partial commit would mint an account
+        that cannot trade and whose repair needs a second writer.
+
+        Every cap column is NULL, which the enforcer reads as unbounded on
+        that axis. That is deliberately NOT the same state as having no
+        row: the enforcer fails closed on a missing row because absence of
+        configuration is not a configuration of absence, and this row is
+        the configuration — someone decided this principal is unbounded,
+        and the decision is on the record with a timestamp.
+
+        EVERY role is provisioned, with no carve-out for identities that
+        cannot trade. A caps row is not an authorization grant: whether a
+        principal may submit at all is decided earlier by
+        ``ROLE_PERMISSIONS``, and an account without ``CREATE_ORDERS`` is
+        refused there long before the enforcer is consulted. Giving such an
+        account an unbounded row therefore widens nothing.
+
+        An earlier revision did carve out the research and review identities,
+        reasoning that leaving them capless kept the enforcer as a second line
+        if authorization ever regressed. ``tests/contract/
+        test_permission_gating_source.py`` refused it, and correctly: the
+        carve-out was a capability decision branching on a role, which is the
+        one shape this codebase does not allow anywhere outside the canonical
+        role-to-permission mapping. Uniform provisioning also removes a
+        likelier failure than the one the carve-out guarded against — a
+        viewer promoted to operator by :meth:`update_user`, which changes the
+        role without touching caps and would otherwise strand the account.
 
         Args:
             username: Unique username.
@@ -586,9 +620,34 @@ class UserService:
                 sequence_id=self._tracker.next_sequence(_USERS_TOPIC),
             )
             session.add(db_user)
+            await session.flush()
+            self._add_unbounded_caps(session, db_user.public_id, now)
             await session.commit()
             await session.refresh(db_user)
             return self._db_user_to_auth_user(db_user)
+
+    def _add_unbounded_caps(
+        self, session: AsyncSession, user_public_id: str, now: datetime
+    ) -> None:
+        """Stage one active, explicitly unbounded caps row.
+
+        Args:
+            session: Session owning the in-flight user insert.
+            user_public_id: ``users.public_id`` the row is written against.
+            now: Timestamp shared with the user row it accompanies.
+        """
+        session.add(
+            UserTradingCaps(
+                user_public_id=user_public_id,
+                max_order_quantity_per_instrument=None,
+                max_open_orders=None,
+                max_daily_notional_usd=None,
+                max_cancels_per_minute=None,
+                timestamp=now,
+                session_id=self._tracker.session_id,
+                sequence_id=self._tracker.next_sequence(_CAPS_TOPIC),
+            )
+        )
 
     async def update_user(
         self,

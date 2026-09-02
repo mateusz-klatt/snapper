@@ -862,6 +862,53 @@ def _timestamp_value(conn: Connection) -> datetime | str:
     return now
 
 
+def _insert_unbounded_caps(
+    conn: Connection,
+    user_public_id: str,
+    now: datetime | str,
+    tracker: SequenceTracker,
+) -> None:
+    """Insert one active, explicitly unbounded ``user_trading_caps`` row.
+
+    Every cap column is left NULL, which the enforcer reads as unbounded
+    on that axis. The row exists so that "unbounded" is something a
+    principal was GIVEN rather than something nobody ever wrote down —
+    the distinction ``TradingCapsEnforcer`` fails closed on.
+
+    Called for every seeded account, whatever its role, because ``SeedUser``
+    carries no cap fields at all: a profile cannot express caps even if the
+    operator wanted to, so without this the seeded admin, operator and viewer
+    would each be refused their first ordinary submit. Selecting by role here
+    would be a capability decision branching on a role, which
+    ``tests/contract/test_permission_gating_source.py`` forbids; a row grants
+    nothing on its own, since authorization decides who may submit at all.
+
+    Args:
+        conn: Active SQLAlchemy connection, inside the caller's transaction.
+        user_public_id: ``users.public_id`` this row is written against.
+        now: Backend-shaped timestamp value from ``_timestamp_value``.
+        tracker: SequenceTracker stamping session_id and sequence_id.
+    """
+    conn.execute(
+        text(
+            "INSERT INTO user_trading_caps"
+            " (public_id, user_public_id, max_order_quantity_per_instrument,"
+            "  max_open_orders, max_daily_notional_usd, max_cancels_per_minute,"
+            "  timestamp, known_to, session_id, sequence_id)"
+            " VALUES (:public_id, :user_public_id, NULL, NULL, NULL, NULL,"
+            "  :timestamp, :known_to, :session_id, :sequence_id)"
+        ),
+        {
+            "public_id": str(uuid7()),
+            "user_public_id": user_public_id,
+            "timestamp": now,
+            "known_to": _known_to_value(conn),
+            "session_id": tracker.session_id,
+            "sequence_id": tracker.next_sequence("user_trading_caps"),
+        },
+    )
+
+
 def seed_users(conn: Connection, users: list[SeedUser], tracker: SequenceTracker) -> int:
     """Seed user accounts into the database.
 
@@ -869,6 +916,12 @@ def seed_users(conn: Connection, users: list[SeedUser], tracker: SequenceTracker
     skipped.  This prevents mixing accounts from different profiles
     (e.g. an accidental ``migrate-dev`` on a production database).
     Passwords are bcrypt-hashed before insertion.
+
+    Each seeded account also receives one active, explicitly unbounded
+    ``user_trading_caps`` row via :func:`_insert_unbounded_caps`, in the
+    same transaction as the account itself. Without it a freshly seeded
+    database produces principals that ``TradingCapsEnforcer`` refuses on
+    their first ordinary submit.
 
     Args:
         conn: Active SQLAlchemy connection.
@@ -887,6 +940,7 @@ def seed_users(conn: Connection, users: list[SeedUser], tracker: SequenceTracker
     now = _timestamp_value(conn)
     for user in users:
         password_hash = _hash_password(user.password)
+        user_public_id = str(uuid7())
         conn.execute(
             text(
                 "INSERT INTO users"
@@ -896,7 +950,7 @@ def seed_users(conn: Connection, users: list[SeedUser], tracker: SequenceTracker
                 "  :created_at, :timestamp, :known_to, :session_id, :sequence_id)"
             ),
             {
-                "public_id": str(uuid7()),
+                "public_id": user_public_id,
                 "username": user.username,
                 "email": user.email,
                 "password_hash": password_hash,
@@ -909,6 +963,7 @@ def seed_users(conn: Connection, users: list[SeedUser], tracker: SequenceTracker
                 "sequence_id": tracker.next_sequence("users"),
             },
         )
+        _insert_unbounded_caps(conn, user_public_id, now, tracker)
     logger.info(f"Seeded {len(users)} users")
     return len(users)
 

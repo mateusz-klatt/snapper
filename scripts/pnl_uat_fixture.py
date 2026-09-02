@@ -135,6 +135,7 @@ _OSS_BASELINE_TABLE_COUNTS: Final[dict[str, int]] = {
     "symbol_exchange_capabilities": 20,
     "symbols": 11,
     "user_operator_memberships": 3,
+    "user_trading_caps": 3,
     "users": 3,
     "wallet_credentials": 1,
     "wallets": 1,

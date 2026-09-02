@@ -49,6 +49,27 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 _SQLITE_KNOWN_TO_MAX = "9999-12-31 23:59:59.000000"
 
 
+_CAPS_DDL = (
+    "CREATE TABLE user_trading_caps ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, public_id TEXT,"
+    "user_public_id TEXT NOT NULL,"
+    "max_order_quantity_per_instrument TEXT,"
+    "max_open_orders INTEGER, max_daily_notional_usd NUMERIC,"
+    "max_cancels_per_minute INTEGER,"
+    "timestamp TIMESTAMP, known_to DATETIME NOT NULL,"
+    "session_id TEXT NOT NULL DEFAULT '',"
+    "sequence_id INTEGER NOT NULL DEFAULT 0)"
+)
+"""Companion DDL for the hand-rolled ``users`` fixtures in this module.
+
+``seed_users`` writes one explicitly unbounded ``user_trading_caps`` row per
+seeded account, so a fixture creating ``users`` alone no longer describes a
+database the seeder can run against. The column set mirrors the ORM model
+closely enough for the seeder's INSERT; these tests assert on seeding
+behaviour, not on schema fidelity, which the migrations own.
+"""
+
+
 class TestResolveSeedPath:
     """Tests for seed file path resolution."""
 
@@ -1121,6 +1142,7 @@ class TestSeedUsers:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.commit()
             users = [
                 SeedUser(
@@ -1161,6 +1183,7 @@ class TestSeedUsers:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.commit()
             dev_users = [
                 SeedUser(username="admin", email="a@t.com", password="P1!", role="admin"),
@@ -1208,6 +1231,7 @@ class TestSeedUsers:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.commit()
             users = [
                 SeedUser(username="admin", email="a@t.com", password="P1!", role="admin"),
@@ -1244,6 +1268,7 @@ class TestSeedUsers:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.commit()
             users = [
                 SeedUser(username="admin", email="a@t.com", password="P!", role="admin"),
@@ -1279,6 +1304,7 @@ class TestSeedUsers:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.commit()
             seed_users(
                 conn,
@@ -1485,6 +1511,7 @@ class TestRunSeed:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.execute(
                 text(
                     "CREATE TABLE settings ("
@@ -1598,6 +1625,7 @@ class TestRunSeed:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.execute(
                 text(
                     "CREATE TABLE settings ("
@@ -1719,6 +1747,7 @@ class TestRunSeed:
                     "sequence_id INTEGER NOT NULL DEFAULT 0)"
                 )
             )
+            conn.execute(text(_CAPS_DDL))
             conn.execute(
                 text(
                     "CREATE TABLE settings ("
@@ -1756,6 +1785,7 @@ class TestSeedDefaultMultiTenant:
                 " known_to DATETIME NOT NULL, session_id TEXT, sequence_id INTEGER)"
             )
         )
+        conn.execute(text(_CAPS_DDL))
         _create_multi_tenant_tables(conn)
         conn.commit()
         return engine, conn

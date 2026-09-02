@@ -1,9 +1,21 @@
 """AI researcher principal provisioning.
 
-Researcher creation intentionally persists only authentication identity
-and token inventory rows. It does not create trading caps, operator
-memberships, or AI delegate runtime state, so researcher liveness can
+Researcher creation persists authentication identity, token inventory, and
+one explicitly unbounded ``user_trading_caps`` row. It creates no operator
+memberships and no AI delegate runtime state, so researcher liveness can
 never participate in consult admission accounting.
+
+The caps row is NOT a trading grant and does not make a researcher able to
+trade: ``ROLE_PERMISSIONS`` withholds ``CREATE_ORDERS`` and ``CANCEL_ORDERS``
+from ``AI_RESEARCHER``, and that decision is taken before the caps enforcer is
+ever consulted. The row exists because the enforcer fails closed on a principal
+with NO active row, and the invariant it relies on is that every ``users`` row
+has one. All three paths that create a user now hold it: this one, the delegate
+minting that writes configured caps, and ``UserService.create_user``. An
+earlier revision left the research identities out on defence-in-depth grounds
+and was refused by ``tests/contract/test_permission_gating_source.py``, because
+selecting which principals get a row by ROLE is a capability decision branching
+on a role.
 """
 
 import asyncio
@@ -29,6 +41,7 @@ from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import hash_token
 from snapper.data.models import User
 from snapper.data.models import UserActiveToken
+from snapper.data.models import UserTradingCaps
 from snapper.data.repository import Repository
 from snapper.data.repository import where_active
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -148,6 +161,18 @@ class ResearcherService:
             )
             session.add(researcher_user)
             await session.flush()
+            session.add(
+                UserTradingCaps(
+                    user_public_id=researcher_user.public_id,
+                    max_order_quantity_per_instrument=None,
+                    max_open_orders=None,
+                    max_daily_notional_usd=None,
+                    max_cancels_per_minute=None,
+                    timestamp=now,
+                    session_id=self._tracker.session_id,
+                    sequence_id=self._tracker.next_sequence(_RESEARCHERS_TOPIC),
+                )
+            )
             researcher_principal = AuthPrincipal(
                 username=researcher_user.username,
                 role=UserRole.AI_RESEARCHER,

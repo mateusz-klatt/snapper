@@ -173,12 +173,26 @@ class TestResearcherProvisioning:
         self,
         repo: SQLAlchemyRepository,
     ) -> None:
-        """Given an owner, provisioning creates only a researcher user and PAT.
+        """Given an owner, provisioning creates a researcher user, PAT and caps.
 
         Given: An active operator and the default researcher role grant.
         When: The dedicated route provisions a researcher.
-        Then: The token has the exact role grant and no trading, membership,
-            or delegate runtime rows exist for the principal.
+        Then: The token has the exact role grant, no membership or delegate
+            runtime rows exist, and exactly one explicitly unbounded
+            ``user_trading_caps`` row does.
+
+        The caps row is not a trading grant and does not widen this principal:
+        ``ROLE_PERMISSIONS`` withholds ``CREATE_ORDERS`` and ``CANCEL_ORDERS``
+        from ``AI_RESEARCHER``, and that decision is taken before the caps
+        enforcer is reached. It exists because the enforcer fails closed on a
+        principal with NO active row, and the invariant it relies on is that
+        every ``users`` row has one. This test previously asserted the row was
+        absent, which was the contract while nothing provisioned caps for
+        anyone; selecting which roles get one would be a capability decision
+        branching on a role, which ``tests/contract/
+        test_permission_gating_source.py`` refuses. Memberships and delegate
+        rows stay empty, which is the assertion that actually keeps researcher
+        liveness out of consult admission accounting.
         """
         await _seed_owner(repo, "owner-default", "owner-default")
         manager = _fresh_manager()
@@ -259,7 +273,11 @@ class TestResearcherProvisioning:
         assert len(tokens) == 1
         assert tokens[0].token_type == "access"
         assert tokens[0].token_hash == hash_token(response.payload.access_token)
-        assert caps == []
+        assert len(caps) == 1
+        assert caps[0].max_order_quantity_per_instrument is None
+        assert caps[0].max_open_orders is None
+        assert caps[0].max_daily_notional_usd is None
+        assert caps[0].max_cancels_per_minute is None
         assert memberships == []
         assert delegate_rows == []
         assert await repo.get_ai_delegate_by_user_public_id(researcher.public_id) is None

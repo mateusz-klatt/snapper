@@ -1,9 +1,16 @@
 """Tests for the gate that keeps protective-close provenance single-sourced.
 
-``system_protective_close`` is what lets a reduce-only order proceed for a
-principal with no caps row, so it is only worth anything while exactly one
-function can set it. The gate counts the setters; these tests care about what it
-REFUSES, because a provenance rule nobody enforces is a sentence in a docstring.
+``system_protective_close`` is what lets a reduce-only order proceed against
+caps that exist to govern OPENING, so it is only worth anything while exactly
+one place can set it. The gate counts the setters; these tests care about what
+it REFUSES, because a provenance rule nobody enforces is a sentence in a
+docstring.
+
+Each refusal here corresponds to a channel that a green build once let through:
+an impostor sharing the sanctioned NAME, a positional argument, a ``**``
+unpacking, and a frozen-dataclass bypass. They are written as attacks rather
+than as unit assertions on helpers, because the helpers were not what was
+wrong — the shape of the question was.
 """
 
 from collections.abc import Iterator
@@ -13,13 +20,56 @@ import pytest
 
 import scripts.check_protective_close_provenance as provenance
 
+_SUBMISSION = '''"""Submission."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TradeCommandSubmission:
+    """Only the field ORDER matters to the gate."""
+
+    user_public_id: str
+    operator_public_id: str
+    wallet_public_id: str
+    instrument_public_id: str
+    command_type: str
+    side: str
+    order_type: str
+    quantity: int
+    price: int
+    source_surface: str
+    idempotency_key: str
+    system_protective_close: bool = False
+'''
+
 _SANCTIONED = '''"""Plans."""
 
 
-def _emit_trade_command() -> None:
-    """The one sanctioned setter."""
-    submit(system_protective_close=True)
+class PlanExecutorService:
+    """The one sanctioned holder of the provenance claim."""
+
+    def _emit_trade_command(self) -> None:
+        """The one sanctioned setter."""
+        submit(system_protective_close=True)
 '''
+
+
+def _write(root: Path, relative: str, source: str) -> Path:
+    """Write a module under a scan root, creating parents.
+
+    Args:
+        root: Directory the relative path is resolved against.
+        relative: POSIX-style path below ``root``.
+        source: File contents.
+
+    Returns:
+        The written path.
+    """
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    return path
 
 
 @pytest.fixture
@@ -30,9 +80,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         The ``src/snapper`` root the gate scans.
     """
     root = tmp_path / "src" / "snapper"
-    plans = root / "application" / "plans"
-    plans.mkdir(parents=True)
-    (plans / "service.py").write_text(_SANCTIONED, encoding="utf-8")
+    _write(root, "application/trade/submission.py", _SUBMISSION)
+    _write(root, "application/plans/service.py", _SANCTIONED)
     monkeypatch.chdir(tmp_path)
     yield root
 
@@ -40,7 +89,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 def test_a_single_sanctioned_setter_is_clean(project: Path) -> None:
     """The positive control.
 
-    Given: only the sanctioned function sets the field,
+    Given: only the sanctioned method sets the field,
     When: the gate runs,
     Then: it exits zero.
     """
@@ -54,192 +103,490 @@ def test_a_second_setter_anywhere_is_refused(project: Path) -> None:
     When: the gate runs,
     Then: it exits non-zero.
     """
-    (project / "rogue.py").write_text(
-        '"""Rogue."""\n\n\n'
-        "def build() -> None:\n"
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build() -> None:\n'
         '    """Build."""\n'
         "    submit(system_protective_close=True)\n",
-        encoding="utf-8",
     )
-
     assert provenance.main() == 1
+
+
+def test_an_impostor_sharing_the_sanctioned_name_is_refused(project: Path) -> None:
+    """A NAME is not an identity, and this is the case that proved it.
+
+    Given: the real setter is deleted and a second class in the SAME module
+        defines a method with the SAME sanctioned name that sets the field,
+    When: the gate runs,
+    Then: it exits non-zero — even though the setter COUNT is still one and
+        the bare function name still matches.
+    """
+    _write(
+        project,
+        "application/plans/service.py",
+        '"""Plans."""\n\n\n'
+        "class PlanExecutorService:\n"
+        '    """The sanctioned holder, no longer setting anything."""\n\n'
+        "    def _emit_trade_command(self) -> None:\n"
+        '        """Emit."""\n'
+        "        submit()\n\n\n"
+        "class _Impostor:\n"
+        '    """Borrows the sanctioned name from another class."""\n\n'
+        "    def _emit_trade_command(self) -> None:\n"
+        '        """Emit."""\n'
+        "        submit(system_protective_close=True)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_a_positional_twelfth_argument_is_refused(project: Path) -> None:
+    """The dataclass is not kw_only, so position reaches the field.
+
+    Given: a module constructing the submission with twelve positional
+        arguments and no keyword anywhere,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build() -> None:\n'
+        '    """Build."""\n'
+        '    TradeCommandSubmission("u", "o", "w", "i", "c", "s", "t", 1, 2, "rest", "k", True)\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_positional_arguments_short_of_the_field_are_clean(project: Path) -> None:
+    """The index is a boundary, so both sides of it are measured.
+
+    Given: a construction with exactly eleven positional arguments, one short
+        of the field,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build() -> None:\n'
+        '    """Build."""\n'
+        '    TradeCommandSubmission("u", "o", "w", "i", "c", "s", "t", 1, 2, "rest", "k")\n',
+    )
+    assert provenance.main() == 0
+
+
+def test_an_unpacking_into_the_constructor_is_refused(project: Path) -> None:
+    """A mapping hides the field NAME, so absence cannot be shown.
+
+    Given: a module constructing the submission from ``**payload``,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(payload: dict[str, object]) -> None:\n'
+        '    """Build."""\n'
+        "    TradeCommandSubmission(**payload)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_an_unpacking_inside_the_sanctioned_scope_is_still_refused(project: Path) -> None:
+    """Scope excuses a keyword; it must not excuse an unpacking.
+
+    Given: the sanctioned method itself supplies the field through
+        ``**_claim(...)`` rather than by name,
+    When: the gate runs,
+    Then: it exits non-zero — otherwise the decision moves to a helper the
+        gate never reads while the count stays at one.
+    """
+    _write(
+        project,
+        "application/plans/service.py",
+        '"""Plans."""\n\n\n'
+        "def _claim() -> dict[str, bool]:\n"
+        '    """Compute the claim out of sight."""\n'
+        '    return {"system_protective_close": True}\n\n\n'
+        "class PlanExecutorService:\n"
+        '    """The sanctioned holder."""\n\n'
+        "    def _emit_trade_command(self) -> None:\n"
+        '        """Emit."""\n'
+        "        TradeCommandSubmission(**_claim())\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_an_unpacking_into_dataclasses_replace_is_refused(project: Path) -> None:
+    """``replace`` rebuilds the same dataclass and takes the same mapping.
+
+    Given: a module that names the submission type and calls
+        ``dataclasses.replace(sub, **payload)`` on it,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\nimport dataclasses\n\n'
+        "from snapper.application.trade.submission import TradeCommandSubmission\n\n\n"
+        "def build(sub: TradeCommandSubmission, payload: dict[str, object]) -> object:\n"
+        '    """Build."""\n'
+        "    return dataclasses.replace(sub, **payload)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_a_replace_unpacking_that_never_names_the_type_is_not_reached(project: Path) -> None:
+    """The documented edge of this gate, asserted so it stays documented.
+
+    Given: a ``replace(x, **y)`` in a module mentioning neither the field nor
+        the submission class,
+    When: the gate runs,
+    Then: it exits zero.
+
+    This is a LIMIT, not a decision that the case is safe. Reaching it would
+    mean flagging every ``replace(x, **y)`` over every dataclass in the
+    codebase, since nothing here infers the runtime type of ``x``. The gate
+    therefore proves single-sourcing for code that names the submission type,
+    and this test pins where that stops so a future reader measures the edge
+    instead of assuming there is none.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\nimport dataclasses\n\n\n'
+        "def build(sub: object, payload: dict[str, object]) -> object:\n"
+        '    """Build."""\n'
+        "    return dataclasses.replace(sub, **payload)\n",
+    )
+    assert provenance.main() == 0
+
+
+def test_a_setattr_form_naming_the_field_is_refused(project: Path) -> None:
+    """``frozen=True`` is not a boundary against ``object.__setattr__``.
+
+    Given: a module setting the field by name through ``object.__setattr__``,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef promote(sub: object) -> None:\n'
+        '    """Promote."""\n'
+        '    object.__setattr__(sub, "system_protective_close", True)\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_a_setattr_naming_another_field_is_clean(project: Path) -> None:
+    """The setattr check keys on the field name, not on the call shape.
+
+    Given: a setattr form naming a different attribute,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef promote(sub: object) -> None:\n'
+        '    """Promote."""\n'
+        '    object.__setattr__(sub, "reduce_only", True)\n',
+    )
+    assert provenance.main() == 0
 
 
 def test_the_attribute_assignment_form_is_also_counted(project: Path) -> None:
-    """Constructing is not the only way to claim provenance.
+    """A plain attribute assignment is a setter too.
 
-    Given: a module that sets the field by attribute assignment rather than by
-        keyword argument,
+    Given: a module assigning the field as an attribute,
     When: the gate runs,
     Then: it exits non-zero.
-
-    A scanner that only understood the keyword form would be satisfied by
-    building the submission honestly and mutating it one line later.
     """
-    (project / "rogue.py").write_text(
-        '"""Rogue."""\n\n\n'
-        "def build(cmd) -> None:\n"
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
         '    """Build."""\n'
-        "    ignored = 1\n"
-        "    cmd.system_protective_close = True\n",
-        encoding="utf-8",
+        "    sub.system_protective_close = True\n",
     )
-
     assert provenance.main() == 1
 
 
-def test_the_sanctioned_module_but_the_wrong_function_is_refused(project: Path) -> None:
-    """The right file is not the same as the right function.
+def test_the_sanctioned_module_but_the_wrong_method_is_refused(project: Path) -> None:
+    """The sanctioned module is not a licence for the whole file.
 
-    Given: the field set inside a different function of the sanctioned module,
+    Given: a second method of the sanctioned class also sets the field,
     When: the gate runs,
     Then: it exits non-zero.
     """
-    plans = project / "application" / "plans"
-    (plans / "service.py").write_text(
+    _write(
+        project,
+        "application/plans/service.py",
+        _SANCTIONED + "\n"
+        "    def _other(self) -> None:\n"
+        '        """Another method of the sanctioned class."""\n'
+        "        submit(system_protective_close=True)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_a_nested_function_does_not_borrow_the_enclosing_scope(project: Path) -> None:
+    """The qualified path keeps a nested definition distinguishable.
+
+    Given: the setter sits in a function nested inside the sanctioned method,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "application/plans/service.py",
         '"""Plans."""\n\n\n'
-        "def _something_else() -> None:\n"
-        '    """Not sanctioned."""\n'
-        "    submit(system_protective_close=True)\n",
-        encoding="utf-8",
+        "class PlanExecutorService:\n"
+        '    """The sanctioned holder."""\n\n'
+        "    def _emit_trade_command(self) -> None:\n"
+        '        """Emit."""\n\n'
+        "        def _inner() -> None:\n"
+        '            """Nested."""\n'
+        "            submit(system_protective_close=True)\n\n"
+        "        _inner()\n",
     )
-
-    assert provenance.main() == 1
-
-
-def test_an_async_setter_is_attributed_to_its_function(project: Path) -> None:
-    """Async is the shape the emitter actually has.
-
-    Given: the field set inside an async function that is not sanctioned,
-    When: the gate runs,
-    Then: it exits non-zero.
-    """
-    (project / "rogue.py").write_text(
-        '"""Rogue."""\n\n\n'
-        "async def build() -> None:\n"
-        '    """Build."""\n'
-        "    submit(system_protective_close=True)\n",
-        encoding="utf-8",
-    )
-
-    assert provenance.main() == 1
-
-
-def test_a_nested_function_is_named_rather_than_its_parent(project: Path) -> None:
-    """The report must name the function a reader can go and delete.
-
-    Given: the field set inside a closure nested in another function,
-    When: the gate runs,
-    Then: it exits non-zero.
-
-    Naming the outer function would send the reader to the wrong place, which
-    for a provenance rule is the difference between a fix and a second setter.
-    """
-    (project / "rogue.py").write_text(
-        '"""Rogue."""\n\n\n'
-        "def outer() -> None:\n"
-        '    """Outer."""\n\n'
-        "    def inner() -> None:\n"
-        '        """Inner."""\n'
-        "        submit(system_protective_close=True)\n\n"
-        "    inner()\n",
-        encoding="utf-8",
-    )
-
     assert provenance.main() == 1
 
 
 def test_a_module_level_setter_is_reported_as_module(project: Path) -> None:
-    """Provenance claimed at import time is still provenance.
+    """A setter outside any definition still has to be named.
 
-    Given: the field set at module level, outside any function,
+    Given: a module-level setter,
     When: the gate runs,
-    Then: it exits non-zero.
+    Then: it exits non-zero and the report names ``<module>``.
     """
-    (project / "rogue.py").write_text(
-        '"""Rogue."""\n\n'
-        "cmd.system_protective_close = True\n\n\n"
-        "def unrelated() -> None:\n"
-        '    """A function that does not contain the setter."""\n'
-        "    return None\n",
-        encoding="utf-8",
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\nsubmit(system_protective_close=True)\n',
     )
-
     assert provenance.main() == 1
 
 
 def test_no_setter_at_all_is_refused(project: Path) -> None:
-    """A gate that passes when the guarded call vanished guards nothing.
+    """Zero is as wrong as two: the sanctioned path must still exist.
 
-    Given: a tree where nothing sets the field,
+    Given: nothing sets the field anywhere,
     When: the gate runs,
     Then: it exits non-zero.
-
-    Deleting or renaming the sanctioned emitter must fail the build rather than
-    quietly satisfy an "at most one" reading of the rule.
     """
-    plans = project / "application" / "plans"
-    (plans / "service.py").write_text('"""Plans."""\n', encoding="utf-8")
-
+    _write(
+        project,
+        "application/plans/service.py",
+        '"""Plans."""\n\n\n'
+        "class PlanExecutorService:\n"
+        '    """The sanctioned holder, setting nothing."""\n\n'
+        "    def _emit_trade_command(self) -> None:\n"
+        '        """Emit."""\n'
+        "        submit()\n",
+    )
     assert provenance.main() == 1
 
 
-def test_files_not_mentioning_the_field_are_skipped(project: Path) -> None:
-    """The scan must stay cheap and must not misparse unrelated code.
+def test_a_missing_sanctioned_definition_is_refused(project: Path) -> None:
+    """The sanctioned method must be a method of the sanctioned class.
 
-    Given: an unrelated module alongside the sanctioned one,
+    Given: the setter moves to a module-level function of the sanctioned name,
+        so the qualified scope no longer exists as a method,
     When: the gate runs,
-    Then: it still exits zero.
+    Then: it exits non-zero.
     """
-    (project / "unrelated.py").write_text('"""Unrelated."""\n\nVALUE = 1\n', encoding="utf-8")
+    _write(
+        project,
+        "application/plans/service.py",
+        '"""Plans."""\n\n\n'
+        "def _emit_trade_command() -> None:\n"
+        '    """Not a method of the sanctioned class."""\n'
+        "    submit(system_protective_close=True)\n",
+    )
+    assert provenance.main() == 1
 
+
+def test_a_missing_submission_dataclass_is_refused(project: Path) -> None:
+    """Without the field's position the positional channel is unguarded.
+
+    Given: the submission module is gone, so the field index cannot be read,
+    When: the gate runs,
+    Then: it exits non-zero rather than scanning with the check disabled.
+    """
+    (project / "application" / "trade" / "submission.py").unlink()
+    assert provenance.main() == 1
+
+
+def test_a_renamed_field_in_the_dataclass_is_refused(project: Path) -> None:
+    """The index is read from the dataclass, so it cannot go stale silently.
+
+    Given: the dataclass no longer declares the field,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "application/trade/submission.py",
+        _SUBMISSION.replace("    system_protective_close: bool = False\n", ""),
+    )
+    assert provenance.main() == 1
+
+
+def test_other_first_party_roots_are_scanned(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``src/snapper`` was never the whole of the first-party code.
+
+    Given: a setter in ``proprietary/src`` rather than under ``src/snapper``,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        tmp_path / "proprietary" / "src",
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build() -> None:\n'
+        '    """Build."""\n'
+        "    submit(system_protective_close=True)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_absent_roots_are_skipped_rather_than_failing(project: Path) -> None:
+    """A checkout without the proprietary submodule still scans what it has.
+
+    Given: only ``src/snapper`` exists among the declared roots,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    assert provenance.main() == 0
+
+
+def test_files_not_mentioning_the_field_are_skipped(project: Path) -> None:
+    """The cheap text filter must not change the verdict.
+
+    Given: a module mentioning neither the field nor the dataclass,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(project, "quiet.py", '"""Quiet."""\n\nVALUE = 1\n')
     assert provenance.main() == 0
 
 
 def test_generated_and_cached_trees_are_out_of_scope(project: Path) -> None:
-    """Migrations and bytecode caches are not hand-written provenance.
+    """Migrations and caches are not hand-written provenance.
 
-    Given: a setter inside a migrations package and another inside __pycache__,
+    Given: setters under ``migrations`` and ``__pycache__``,
     When: the gate runs,
-    Then: it still exits zero.
-
-    Migrations are historical records that must not be rewritten to satisfy a
-    present-day rule, and __pycache__ is not source at all.
+    Then: it exits zero.
     """
-    for folder in ("migrations", "__pycache__"):
-        directory = project / "data" / folder
-        directory.mkdir(parents=True)
-        (directory / "0001_thing.py").write_text(
-            '"""Old."""\n\n\n'
-            "def upgrade() -> None:\n"
-            '    """Upgrade."""\n'
-            "    submit(system_protective_close=True)\n",
-            encoding="utf-8",
-        )
-
+    body = (
+        '"""Generated."""\n\n\ndef build() -> None:\n'
+        '    """Build."""\n'
+        "    submit(system_protective_close=True)\n"
+    )
+    _write(project, "data/migrations/versions/0001_x.py", body)
+    _write(project, "__pycache__/x.py", body)
     assert provenance.main() == 0
 
 
-def test_the_report_names_both_the_place_and_the_count(
+def test_the_report_names_the_place_the_scope_and_the_count(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A refusal has to tell the reader where to go.
+    """A refusal has to be actionable without re-running anything.
 
-    Given: a rogue setter,
+    Given: a second setter in another module,
     When: the gate runs,
-    Then: the output names the offending file and the setter count.
+    Then: the report carries the path, the enclosing scope and the count.
     """
-    (project / "rogue.py").write_text(
-        '"""Rogue."""\n\n\n'
-        "def build() -> None:\n"
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build() -> None:\n'
         '    """Build."""\n'
         "    submit(system_protective_close=True)\n",
-        encoding="utf-8",
     )
-
-    provenance.main()
-
+    assert provenance.main() == 1
     printed = capsys.readouterr().out
     assert "rogue.py" in printed
     assert "build()" in printed
     assert "found 2" in printed
+    assert "PlanExecutorService._emit_trade_command()" in printed
+
+
+def test_a_missing_sanctioned_module_is_refused(project: Path) -> None:
+    """The gate cannot vouch for a file that is not there.
+
+    Given: the sanctioned module does not exist,
+    When: the gate runs,
+    Then: it exits non-zero rather than treating the absence as clean.
+    """
+    (project / "application" / "plans" / "service.py").unlink()
+    assert provenance.main() == 1
+
+
+def test_a_sanctioned_class_without_the_method_is_refused(project: Path) -> None:
+    """A class of the right name is not the same as the method.
+
+    Given: the sanctioned class exists but holds only an unrelated method and
+        a class attribute, while the setter moved to another class,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "application/plans/service.py",
+        '"""Plans."""\n\n\n'
+        "class PlanExecutorService:\n"
+        '    """Right name, wrong contents."""\n\n'
+        "    marker = 1\n\n"
+        "    def _other(self) -> None:\n"
+        '        """Not the sanctioned method."""\n'
+        "        submit()\n\n\n"
+        "class Elsewhere:\n"
+        '    """Holds the setter."""\n\n'
+        "    def _emit_trade_command(self) -> None:\n"
+        '        """Emit."""\n'
+        "        submit(system_protective_close=True)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_an_unrelated_attribute_assignment_is_ignored(project: Path) -> None:
+    """Only assignments to THIS field are setters.
+
+    Given: a module assigning a different attribute,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        "    sub.reduce_only = True\n"
+        "    sub.system_protective_close_note = 1\n",
+    )
+    assert provenance.main() == 0
+
+
+def test_an_annotation_that_is_not_a_plain_name_is_skipped(project: Path) -> None:
+    """Field position counts declared fields, not every annotation.
+
+    Given: the dataclass body carries an annotated ATTRIBUTE target before the
+        field, which is not a dataclass field at all,
+    When: the gate runs,
+    Then: the field's index is still read correctly and the gate exits zero.
+    """
+    _write(
+        project,
+        "application/trade/submission.py",
+        _SUBMISSION.replace(
+            "    user_public_id: str\n",
+            "    marker.value: int = 0\n    user_public_id: str\n",
+        ),
+    )
+    assert provenance.main() == 0

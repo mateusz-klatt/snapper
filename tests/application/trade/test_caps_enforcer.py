@@ -1673,3 +1673,99 @@ async def test_quote_rejects_non_positive_notional_with_cap() -> None:
     uncapped = TradingCapsEnforcer(_stub_repo(_caps()), _stub_pricing(negative), now=lambda: _NOW)
     async with uncapped.guard(_submission()) as guard:
         assert guard.submitted_notional_usd is None
+
+
+@pytest.mark.asyncio
+async def test_a_protective_close_is_admitted_past_a_restrictive_quantity_cap() -> None:
+    """The exemption cannot depend on the row being absent.
+
+    Given: an ACTIVE caps row with a per-instrument quantity cap far below the
+        close size, and a reduce-only close the SYSTEM emitted,
+    When: guard() runs,
+    Then: it yields rather than raising a quantity violation.
+
+    An earlier revision exempted the close only when the principal had NO caps
+    row. That read as sufficient while ordinary users had no rows at all — and
+    provisioning every user with an explicit unbounded row would have armed the
+    gap silently, because from then on every close would have a row and fall
+    through to the opening caps. The whole argument for the exemption is that a
+    limit on how much may be OPENED must never strand a position the system is
+    trying to CLOSE, and that argument never mentions whether a row exists.
+    """
+    caps = _caps(max_order_quantity_per_instrument=Decimal("0.0001"))
+    enforcer = TradingCapsEnforcer(_stub_repo(caps), _stub_pricing(), now=lambda: _NOW)
+    close = _submission(quantity=Decimal("5"))
+    protective = dataclasses.replace(close, system_protective_close=True)
+    async with enforcer.guard(protective) as guard:
+        assert isinstance(guard, Guard)
+
+
+@pytest.mark.asyncio
+async def test_a_protective_close_is_admitted_past_an_exhausted_open_orders_cap() -> None:
+    """A stop must fire on the very book that filled the open-order budget.
+
+    Given: an active caps row allowing two open orders and three already in
+        flight, and a system-emitted reduce-only close,
+    When: guard() runs,
+    Then: it yields.
+
+    This is the axis where the old shape bit hardest: the account most likely
+    to need a protective close is the one that has used up its open-order
+    allowance, so gating the close on that allowance refuses it exactly when
+    it matters.
+    """
+    caps = _caps(max_open_orders=2)
+    enforcer = TradingCapsEnforcer(
+        _stub_repo(caps, open_commands=3), _stub_pricing(), now=lambda: _NOW
+    )
+    close = _submission(quantity=Decimal("1"))
+    protective = dataclasses.replace(close, system_protective_close=True)
+    async with enforcer.guard(protective) as guard:
+        assert isinstance(guard, Guard)
+
+
+@pytest.mark.asyncio
+async def test_a_protective_close_is_admitted_past_a_spent_daily_notional_cap() -> None:
+    """A spent daily allowance is not a reason to keep a position open.
+
+    Given: an active caps row with a daily notional cap already consumed by
+        prior submits, and a system-emitted reduce-only close,
+    When: guard() runs,
+    Then: it yields, and pricing stays best-effort rather than fail-closed.
+    """
+    caps = _caps(max_daily_notional_usd=10.0)
+    prior: list[UserRecentSubmitRow] = [
+        {
+            "instrument": "BTC-USD",
+            "exchange": "kraken",
+            "quantity": 2.0,
+            "price": 4000.0,
+            "submitted_notional_usd": None,
+        },
+    ]
+    enforcer = TradingCapsEnforcer(
+        _stub_repo(caps, recent_submits=prior),
+        _stub_pricing(Decimal("3000")),
+        now=lambda: _NOW,
+    )
+    close = _submission(quantity=Decimal("1"))
+    protective = dataclasses.replace(close, system_protective_close=True)
+    async with enforcer.guard(protective) as guard:
+        assert isinstance(guard, Guard)
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_submit_still_obeys_a_restrictive_cap() -> None:
+    """The exemption is scoped to provenance, not widened to everyone.
+
+    Given: the same restrictive quantity cap and the same size, but WITHOUT
+        system provenance,
+    When: guard() runs,
+    Then: it raises, proving the three admissions above come from the
+        provenance flag rather than from the caps having stopped working.
+    """
+    caps = _caps(max_order_quantity_per_instrument=Decimal("0.0001"))
+    enforcer = TradingCapsEnforcer(_stub_repo(caps), _stub_pricing(), now=lambda: _NOW)
+    with pytest.raises(CapsViolationError):
+        async with enforcer.guard(_submission(quantity=Decimal("5"))):
+            pass

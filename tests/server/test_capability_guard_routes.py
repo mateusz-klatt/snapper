@@ -26,12 +26,16 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from snapper.application.trade.caps_enforcer import Guard
+from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
+from snapper.server.dependencies import get_caps_enforcer_dependency
 
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -74,6 +78,57 @@ def _make_cycle_row(exchange: str = "kraken_equities") -> dict[str, Any]:
     }
 
 
+class _AdmitCapsGuard:
+    """Async context manager that admits cap-guarded submissions.
+
+    The route resolves its enforcer through ``get_caps_enforcer_dependency``,
+    which builds one against the REAL repository rather than the mock injected
+    here — so stubbing ``get_user_trading_caps`` on the mock changes nothing.
+    Since a principal with no active caps row is now refused, a test that
+    expects a submit to reach the insert has to override the enforcer itself,
+    which is what the order-route tests already do.
+    """
+
+    async def __aenter__(self) -> Guard:
+        """Enter without rejecting the submission.
+
+        Returns:
+            The stub :class:`Guard` payload the route reads.
+        """
+        return Guard(
+            submission=TradeCommandSubmission(
+                user_public_id="test_user",
+                operator_public_id=None,
+                wallet_public_id="wallet-1",
+                instrument_public_id=None,
+                command_type="create",
+                side="buy",
+                order_type="market",
+                quantity=None,
+                price=None,
+                source_surface="rest",
+                idempotency_key=None,
+            ),
+            assigned_public_id="cmd-guard",
+            submitted_notional_usd=None,
+        )
+
+    async def __aexit__(self, *_args: object) -> None:
+        """Exit without suppressing exceptions."""
+        return None
+
+
+def _admit_caps_enforcer() -> MagicMock:
+    """Build a caps enforcer mock that admits submissions.
+
+    Returns:
+        A enforcer double whose guard always admits.
+    """
+    enforcer = MagicMock(spec=TradingCapsEnforcer)
+    enforcer.guard = MagicMock(return_value=_AdmitCapsGuard())
+    return enforcer
+
+
 def _create_client(mock_repo: Any) -> TestClient:
     """Create a TestClient with auth bypassed and mock repository injected."""
     app = create_app()
@@ -86,6 +141,7 @@ def _create_client(mock_repo: Any) -> TestClient:
     def skip_auth() -> AuthPrincipal:
         return AuthPrincipal(username="test_user", role=UserRole.ADMIN)
 
+    app.dependency_overrides[get_caps_enforcer_dependency] = _admit_caps_enforcer
     app.dependency_overrides[validate_csrf_token] = skip_csrf
     app.dependency_overrides[require_authentication] = skip_auth
     app.dependency_overrides[get_repository_dependency] = lambda: mock_repo
