@@ -655,6 +655,40 @@ def test_an_aliased_namespace_binding_is_a_documented_gap(project: Path) -> None
     assert provenance.main() == 0
 
 
+def test_a_setattr_with_a_computed_name_is_a_documented_gap(project: Path) -> None:
+    """A genuine ``setattr`` hiding only the NAME is out of scope, and priced.
+
+    Given: a module calling the real ``setattr`` with a computed field name,
+    When: the gate runs,
+    Then: it exits zero.
+
+    Like the alias case, this pins a LIMIT rather than a guarantee. Unlike the
+    alias case, nothing here needs a binding followed: the callable is the
+    genuine builtin and the whole expression is local, so the shape looks as if
+    it belongs on the closed side of the boundary. What keeps it out is the
+    price. A census of the four first-party roots found 17 ``setattr`` forms
+    naming a constant and 12 naming a computed value — ``setattr(new_row, key,
+    value)`` in the repository, four in the backtest strategy, and seven more —
+    so a blanket ban would refuse twelve correct call sites. Separating them
+    would require knowing that the target IS a ``TradeCommandSubmission``, which
+    is type inference, not parsing.
+
+    A reviewer found this shape by running the scanner over fourteen candidate
+    bypasses rather than by reading it, started writing the recommendation to
+    close it, measured the twelve, and withdrew. The recommendation that
+    survived was to document it — because a limits list a reader can trust as
+    complete is worth more than one more rule.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        '    setattr(sub, "system_" + "protective_close", True)\n',
+    )
+    assert provenance.main() == 0
+
+
 def test_the_sanctioned_module_but_the_wrong_method_is_refused(project: Path) -> None:
     """The sanctioned module is not a licence for the whole file.
 

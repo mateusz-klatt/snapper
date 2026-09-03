@@ -63,9 +63,11 @@ field, through a channel that names it", not "the decision itself cannot move".
 A source scanner cannot deliver the second one; a reviewer reading the single
 sanctioned line has to follow the expression from there.
 
-KNOWN GAPS, NAMED DELIBERATELY. Every one of these needs the scanner to follow
-a BINDING rather than read an expression, which is where a source gate stops
-being able to answer:
+KNOWN GAPS, NAMED DELIBERATELY. Each one needs the scanner to resolve something
+an AST cannot: a binding, or a type. That is where a source gate stops being
+able to answer.
+
+Needing a BINDING followed:
 
     d = vars(sub)                          # the alias
     d["system_protective_close"] = True    # the write, on an ast.Name target
@@ -77,6 +79,20 @@ being able to answer:
     Submission(..., True)                  # positional, on an unrecognised name
 
     PlanExecutorService._emit_trade_command = _impostor   # rebinding the method
+
+Needing a TYPE inferred:
+
+    setattr(sub, "system_" + "protective_close", True)    # real setattr, hidden name
+
+The last one is not an alias — the callable is the genuine builtin and the whole
+expression is local. It is listed because refusing it is what costs: a census of
+these four roots found 17 setattr forms naming a constant and 12 naming a
+computed value, among them ``setattr(new_row, key, value)`` in the repository
+and four in the backtest strategy. A blanket ban on the dynamic form would
+report twelve correct call sites, which is the same mistake this gate already
+made once against an ordinary dictionary and had to withdraw. Catching it
+without them would mean knowing that ``sub`` IS a ``TradeCommandSubmission``,
+which no AST walk can tell you.
 
 Listing them is the point. A gate whose limits are unwritten reads as complete,
 and the next person to extend it spends their effort on shapes already covered
