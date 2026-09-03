@@ -567,6 +567,94 @@ def test_a_plain_dict_key_named_like_the_field_is_clean(project: Path) -> None:
     assert provenance.main() == 0
 
 
+def test_a_wholesale_namespace_assignment_is_refused(project: Path) -> None:
+    """``sub.__dict__ |= {...}`` replaces the storage without a subscript.
+
+    Given: a module merging a mapping into the instance namespace in place,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    Neither a subscript nor an ``update`` call, so both earlier rules missed
+    it. A reviewer named it while agreeing the alias family stays out of
+    scope, which is the distinction that matters: this one needs no binding
+    followed, only the target read.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        '    sub.__dict__ |= {"system_protective_close": True}\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_a_getattr_spelling_of_the_namespace_is_refused(project: Path) -> None:
+    """``getattr(sub, "__dict__")`` names the attribute in a readable constant.
+
+    Given: a module reaching the instance namespace through ``getattr``,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    Included where the alias family is not, and the line between them is
+    whether the gate must follow a BINDING. ``getattr(sub, "__dict__")`` is an
+    expression naming its target in a constant; ``d = vars(sub)`` is a name
+    whose meaning lives in an earlier statement.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        '    getattr(sub, "__dict__")["system_protective_close"] = True\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_a_getattr_of_another_attribute_is_clean(project: Path) -> None:
+    """Only the namespace attribute counts, not every ``getattr``.
+
+    Given: a module subscripting ``getattr(sub, "params")``,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object, key: str) -> None:\n'
+        '    """Build."""\n'
+        '    getattr(sub, "params")[key] = True\n',
+    )
+    assert provenance.main() == 0
+
+
+def test_an_aliased_namespace_binding_is_a_documented_gap(project: Path) -> None:
+    """The alias family is out of scope, and that is recorded as a fact.
+
+    Given: a module binding ``vars(sub)`` to a name and writing through it,
+    When: the gate runs,
+    Then: it exits zero.
+
+    This test asserts a LIMIT, not a guarantee, and it exists so the limit
+    cannot drift into being believed as coverage. Following the binding needs
+    alias tracking, which is the boundary where a source gate stops answering
+    honestly — the module docstring names this shape and three siblings. What
+    carries the guarantee past this line is the runtime truth table over the
+    real setter, which no alias can reach around. If this test ever starts
+    failing because someone taught the scanner to follow bindings, delete it
+    and say so; do not weaken the truth table on the strength of it.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        "    namespace = vars(sub)\n"
+        '    namespace["system_protective_close"] = True\n',
+    )
+    assert provenance.main() == 0
+
+
 def test_the_sanctioned_module_but_the_wrong_method_is_refused(project: Path) -> None:
     """The sanctioned module is not a licence for the whole file.
 

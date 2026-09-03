@@ -316,14 +316,25 @@ class TradingCapsEnforcer:
         :class:`PriceUnavailableError` but not a transport error or a
         hang).
 
-        The cost is real and is the right trade. A protective close
-        stores no admission-time notional, so
-        ``trade_commands.submitted_notional_usd`` is NULL on those
-        rows. A missing valuation on a close is a gap in a snapshot; a
-        blocked close is a position left open on the market. The rule
-        that keeps producing this defect, stated once: an exemption
-        meant to hold unconditionally must depend on nothing that can
-        fail, not merely on nothing that can say no.
+        ``trade_commands.submitted_notional_usd`` is therefore NULL on
+        those rows, and that is the CORRECT value rather than a price
+        paid. The column is the admission-time snapshot; a protective
+        close does not pass through admission at all, so there is no
+        admission-time valuation for it to hold. Reviewers reached
+        this reading independently and it is the stronger one — the
+        earlier framing here defended NULL as a cheap loss, which
+        invited exactly the wrong repair.
+
+        Never backfill it. Writing a valuation measured after the fact
+        into a column that means "at admission" would make the column
+        mean two different things depending on the row, invisibly to
+        anyone reading it. If a post-mortem ever needs a notional for
+        protective closes, it needs a separate field with an honest
+        name, not this one.
+
+        The rule that keeps producing this defect, stated once: an
+        exemption meant to hold unconditionally must depend on nothing
+        that can fail, not merely on nothing that can say no.
 
         Raises:
             CapsViolationError: if any cap is exceeded, the user

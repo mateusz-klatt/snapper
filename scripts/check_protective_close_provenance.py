@@ -62,6 +62,31 @@ expression today. So the guarantee is "exactly one visible place assigns this
 field, through a channel that names it", not "the decision itself cannot move".
 A source scanner cannot deliver the second one; a reviewer reading the single
 sanctioned line has to follow the expression from there.
+
+KNOWN GAPS, NAMED DELIBERATELY. Every one of these needs the scanner to follow
+a BINDING rather than read an expression, which is where a source gate stops
+being able to answer:
+
+    d = vars(sub)                          # the alias
+    d["system_protective_close"] = True    # the write, on an ast.Name target
+
+    setter = setattr                       # the alias
+    setter(sub, "system_protective_close", True)
+
+    Submission = TradeCommandSubmission    # the alias
+    Submission(..., True)                  # positional, on an unrecognised name
+
+    PlanExecutorService._emit_trade_command = _impostor   # rebinding the method
+
+Listing them is the point. A gate whose limits are unwritten reads as complete,
+and the next person to extend it spends their effort on shapes already covered
+instead of on the boundary. What actually carries the guarantee past this
+boundary is not this file: it is the runtime truth table in
+``tests/application/trade/test_caps_wiring_coverage.py``, which asserts the
+VALUE the field takes for create/cancel/submit/replace and is indifferent to
+every alias above. This scanner is defence in depth. If that truth table is
+ever narrowed, this file stops being a second line and becomes the only one,
+and it is not strong enough to be that.
 """
 
 import ast
@@ -267,14 +292,21 @@ def _is_namespace(value: ast.expr) -> bool:
         value: The expression being subscripted.
 
     Returns:
-        True for ``vars(x)`` and for ``x.__dict__``.
+        True for ``vars(x)``, ``x.__dict__`` and ``getattr(x, "__dict__")``.
 
-    These are the two spellings that reach a frozen dataclass's storage
-    directly, without going through ``__setattr__`` and therefore without the
-    ``FrozenInstanceError`` that makes an ordinary assignment impossible.
+    These are the spellings that reach a frozen dataclass's storage directly,
+    without going through ``__setattr__`` and therefore without the
+    ``FrozenInstanceError`` that makes an ordinary assignment impossible. The
+    ``getattr`` form is included because it names the attribute in a constant a
+    reader can see — unlike a binding, it needs no alias tracking to resolve.
     """
-    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "vars":
-        return True
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+        if value.func.id == "vars":
+            return True
+        return value.func.id == "getattr" and any(
+            isinstance(argument, ast.Constant) and argument.value == "__dict__"
+            for argument in value.args
+        )
     return isinstance(value, ast.Attribute) and value.attr == "__dict__"
 
 
@@ -350,6 +382,8 @@ def _target_setters(node: AssignLike, target: ast.expr) -> list[tuple[int, str, 
         return [(node.lineno, f"{FIELD} assigned", False)]
     if isinstance(target, ast.Subscript):
         return _subscript_setters(node, target)
+    if _is_namespace(target):
+        return [(node.lineno, "an object namespace is assigned wholesale", True)]
     return []
 
 
