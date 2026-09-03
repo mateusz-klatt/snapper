@@ -487,6 +487,86 @@ def test_a_subscript_that_names_another_field_is_clean(project: Path) -> None:
     assert provenance.main() == 0
 
 
+def test_a_vars_update_is_refused(project: Path) -> None:
+    """``vars(sub).update(...)`` is the namespace bypass with a mapping.
+
+    Given: a module bulk-updating the instance namespace,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    Same storage as the subscript form and the same opacity as a ``**``
+    unpacking: the gate cannot read what the mapping carries. Closing only
+    ``vars(sub)[key] = ...`` would have closed one spelling of one channel.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object, payload: dict[str, bool]) -> None:\n'
+        '    """Build."""\n'
+        "    vars(sub).update(payload)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_a_dunder_dict_update_is_refused(project: Path) -> None:
+    """``sub.__dict__.update(...)`` is the same call on the same storage.
+
+    Given: a module bulk-updating through the instance ``__dict__``,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object, payload: dict[str, bool]) -> None:\n'
+        '    """Build."""\n'
+        "    sub.__dict__.update(payload)\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_an_ordinary_mapping_update_is_clean(project: Path) -> None:
+    """The ``update`` ban must not become a ban on dictionaries.
+
+    Given: a module calling ``update`` on a plain dict,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(target: dict[str, bool], payload: dict[str, bool]) -> None:\n'
+        '    """Build."""\n'
+        "    target.update(payload)\n",
+    )
+    assert provenance.main() == 0
+
+
+def test_a_plain_dict_key_named_like_the_field_is_clean(project: Path) -> None:
+    """Writing a dictionary is not writing the dataclass.
+
+    Given: a module assigning the field's name as a key of an ordinary dict,
+    When: the gate runs,
+    Then: it exits zero.
+
+    An earlier revision refused this, and a reviewer was right to call it a
+    false positive: ``payload["system_protective_close"] = False`` sets no
+    instance attribute. The hazard in that shape arrives when the mapping
+    reaches the constructor, and ``**`` unpacking into the submission type or
+    into ``replace`` is already an unconditional violation — so the gate loses
+    nothing by declining to guess about plain mappings, and keeps the
+    credibility it would spend refusing correct code.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(payload: dict[str, bool]) -> None:\n'
+        '    """Build."""\n'
+        '    payload["system_protective_close"] = False\n',
+    )
+    assert provenance.main() == 0
+
+
 def test_the_sanctioned_module_but_the_wrong_method_is_refused(project: Path) -> None:
     """The sanctioned module is not a licence for the whole file.
 

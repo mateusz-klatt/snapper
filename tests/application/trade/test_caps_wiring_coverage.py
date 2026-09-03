@@ -237,6 +237,105 @@ async def test_plan_executor_emit_trade_command_service_principal_path() -> None
     assert inserted["submitted_notional_usd"] == 55.5
 
 
+class _CapturingCtx:
+    """Async context that records the submission the service built."""
+
+    def __init__(self, seen: list[TradeCommandSubmission]) -> None:
+        """Store the list this context appends the observed submission to."""
+        self._seen = seen
+
+    async def __aenter__(self) -> Guard:
+        """Yield the stub guard, having already captured the submission."""
+        return _stub_plan_guard()
+
+    async def __aexit__(self, *_args: Any) -> None:
+        """No-op exit."""
+
+
+def _capturing_enforcer(seen: list[TradeCommandSubmission]) -> MagicMock:
+    """Build an enforcer stub that records every submission it is handed.
+
+    Args:
+        seen: List the stub appends each observed submission to.
+
+    Returns:
+        A :class:`TradingCapsEnforcer` stub whose two guard entry points both
+        record and then yield a placeholder guard.
+    """
+
+    def _record(submission: TradeCommandSubmission) -> _CapturingCtx:
+        seen.append(submission)
+        return _CapturingCtx(seen)
+
+    stub = MagicMock(spec=TradingCapsEnforcer)
+    stub.guard_service_principal = MagicMock(side_effect=_record)
+    stub.guard = MagicMock(side_effect=_record)
+    return stub
+
+
+@pytest.mark.parametrize(
+    ("command_type", "reduce_only", "expected"),
+    [
+        ("create", True, True),
+        ("create", False, False),
+        ("create", None, False),
+        ("cancel", True, False),
+        ("submit", True, False),
+        ("replace", True, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_plan_executor_sets_protective_provenance_only_for_a_reduce_only_create(
+    command_type: str,
+    reduce_only: bool | None,
+    expected: bool,
+) -> None:
+    """The one sanctioned setter must compute the flag, not merely own it.
+
+    Given: a plan row with a command type and a ``reduce_only`` value,
+    When: ``_emit_trade_command`` builds the submission,
+    Then: ``system_protective_close`` is True for exactly a reduce-only
+        ``create`` and False for every other combination.
+
+    A source gate proves WHERE the field is set. Until this test existed,
+    nothing anywhere proved WHAT it is set to: the expression
+    ``command_type == "create" and bool(row.get("reduce_only"))`` could have
+    been mutated to any other comparison, or lost its second conjunct
+    entirely, with the whole suite still green — and losing the conjunct is
+    the mutation that matters, because it would stamp system provenance on
+    every plan-emitted order and exempt all of them from caps. The cancel and
+    replace rows are not filler: a cancel already bypasses caps for its own
+    reason, and reading provenance off it would hide that the two exemptions
+    are separate decisions.
+    """
+    seen: list[TradeCommandSubmission] = []
+    service = PlanExecutorService(caps_enforcer=_capturing_enforcer(seen))
+    service.repository = MagicMock()
+    service.repository.insert_trade_command = AsyncMock(return_value=(1, "pid"))
+
+    row: dict[str, Any] = {"shard_key": "kraken.BTC-USD.live"}
+    if reduce_only is not None:
+        row["reduce_only"] = reduce_only
+    plan_row: dict[str, Any] = {
+        "public_id": "plan-1",
+        "created_by_user_id": None,
+        "wallet_public_id": "w1",
+        "operator_public_id": None,
+        "instrument_public_id": "inst-1",
+        "side": "buy",
+    }
+    await service._emit_trade_command(
+        row=row,
+        plan=plan_row,
+        command_type=command_type,
+        side="buy",
+        order_type="market",
+        quantity=1.0,
+    )
+    assert len(seen) == 1
+    assert seen[0].system_protective_close is expected
+
+
 @pytest.mark.asyncio
 async def test_plan_executor_emit_trade_command_direct_path_when_no_enforcer() -> None:
     """``_emit_trade_command`` calls ``insert_trade_command`` directly when enforcer is None.

@@ -321,6 +321,46 @@ async def test_a_protective_close_survives_a_caps_lookup_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_protective_close_awaits_nothing_at_all() -> None:
+    """Every dependency of the close is a way to block the close.
+
+    Given: a repository and a price oracle whose every method raises,
+    When: ``guard()`` evaluates a system-emitted protective close,
+    Then: it yields with a NULL admission notional, and neither the caps
+        lookup, nor source-identity resolution, nor the USD oracle is awaited.
+
+    Two earlier revisions each removed one dependency and reported the
+    exemption unconditional. The first left it reading the caps row; the
+    second left it below the lookup and inside the per-user lock; this test
+    exists because a reviewer then found a third layer -- source-identity
+    resolution is a repository await, and ``USDConverter.to_usd`` catches
+    :class:`PriceUnavailableError` but not a transport error or a hang. The
+    assertion is deliberately about AWAITS rather than about outcomes: an
+    outcome test passes as soon as the happy path works, while the failure
+    that matters is a dependency nobody exercised being slow or broken in
+    production. ``submitted_notional_usd`` is None by design here -- a gap in
+    a snapshot is cheaper than a position left open.
+    """
+    repo = _stub_repo(_caps(max_open_orders=0))
+    cast(MagicMock, repo).get_user_trading_caps.side_effect = RuntimeError("database is down")
+    cast(MagicMock, repo).resolve_source_instrument_public_id.side_effect = RuntimeError(
+        "identity resolution transport broke"
+    )
+    pricing = _stub_pricing()
+    cast(MagicMock, pricing).to_usd.side_effect = RuntimeError("oracle transport broke")
+    enforcer = TradingCapsEnforcer(repo, pricing, now=lambda: _NOW)
+    protective = dataclasses.replace(
+        _submission(quantity=Decimal("1")), system_protective_close=True
+    )
+    async with enforcer.guard(protective) as guard:
+        assert isinstance(guard, Guard)
+        assert guard.submitted_notional_usd is None
+    cast(MagicMock, repo).get_user_trading_caps.assert_not_awaited()
+    cast(MagicMock, repo).resolve_source_instrument_public_id.assert_not_awaited()
+    cast(MagicMock, pricing).to_usd.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_protective_close_does_not_wait_on_the_per_user_lock() -> None:
     """A close must not queue behind an ordinary submission for the same user.
 

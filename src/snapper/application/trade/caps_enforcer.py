@@ -297,18 +297,33 @@ class TradingCapsEnforcer:
             (f) releases the lock on context exit (whether the
             ``async with`` body committed or raised).
 
-        A system-emitted protective close leaves before step (a) and
-        never reaches step (b). That placement is the point, not a
-        shortcut: an earlier revision exempted the close inside the
-        evaluator, which removed its dependency on the caps row's
-        VALUE while leaving it downstream of the lookup that produces
-        that value and of the lock guarding the critical section. A
-        repository failure still refused the close, and a concurrent
-        ordinary submission for the same user still made it wait —
-        both being exactly the outcome the exemption exists to
-        prevent, since the position it would close stays open. An
-        exemption meant to be unconditional belongs at the entry of
-        the guarded region, not inside it.
+        A system-emitted protective close never reaches step (a) at
+        all, and reaches nothing that can await. It is yielded with
+        ``submitted_notional_usd=None`` after zero database reads,
+        zero oracle calls and zero lock acquisitions.
+
+        That took three attempts, and the first two are worth naming
+        because each looked finished. Revision one exempted the close
+        only when the principal had NO caps row, so provisioning every
+        principal would have armed opening limits against it. Revision
+        two made the exemption unconditional on the row's VALUE and
+        left it below the lookup that produces the row and inside the
+        per-user lock, so a repository failure still refused it and a
+        concurrent ordinary submission still made it wait. This
+        revision removes the last two dependencies: source-identity
+        resolution (a repository await) and the admission-time USD
+        quote (an oracle await, which catches
+        :class:`PriceUnavailableError` but not a transport error or a
+        hang).
+
+        The cost is real and is the right trade. A protective close
+        stores no admission-time notional, so
+        ``trade_commands.submitted_notional_usd`` is NULL on those
+        rows. A missing valuation on a close is a gap in a snapshot; a
+        blocked close is a position left open on the market. The rule
+        that keeps producing this defect, stated once: an exemption
+        meant to hold unconditionally must depend on nothing that can
+        fail, not merely on nothing that can say no.
 
         Raises:
             CapsViolationError: if any cap is exceeded, the user
@@ -327,7 +342,7 @@ class TradingCapsEnforcer:
             yield Guard(
                 submission=submission,
                 assigned_public_id=str(uuid7()),
-                submitted_notional_usd=await self._quote_protective_close(submission),
+                submitted_notional_usd=None,
             )
             return
         lock = await self._get_user_lock(submission.user_public_id)
@@ -525,44 +540,6 @@ class TradingCapsEnforcer:
         if notional_limit is not None and quote.comparison is not None:
             await self._check_notional_cap(user_public_id, quote.comparison, float(notional_limit))
         return quote.storage
-
-    async def _quote_protective_close(self, submission: TradeCommandSubmission) -> float | None:
-        """Admit a system-emitted protective close against every cap.
-
-        Args:
-            submission: The reduce-only close a plan evaluator emitted.
-
-        Returns:
-            The admission-time USD notional quote, or ``None`` when the
-            submission cannot be priced.
-
-        A triggered bracket leg or trailing stop exists to REDUCE an open
-        position. Refusing it to enforce a limit that governs how much may be
-        opened would leave that position on the market — a strictly worse
-        outcome than the one the refusal exists to prevent, and the exact
-        failure a reviewer raised before any of this was written.
-
-        That reasoning never mentions whether a caps row exists, so neither
-        does the caller. An earlier revision exempted the close only when the
-        principal had NO row, which read as sufficient while ordinary users
-        had no rows at all. Provisioning every user with an explicit
-        all-unbounded row would have silently armed the gap: with a row
-        present the close fell through to the quantity, open-orders and
-        daily-notional checks, so a restrictive cap could block the very close
-        that reduces the exposure it caps. The exemption is therefore
-        unconditional — a reduce-only close the system itself emitted is never
-        the thing a cap is protecting against — and :meth:`guard` reaches this
-        method before it looks up a caps row and before it takes the per-user
-        lock, so neither a repository failure nor a contended lock can refuse
-        or delay it either.
-
-        This is not the caller's ``reduce_only`` flag being trusted. The flag
-        is an assertion; ``system_protective_close`` is provenance, reachable
-        only from the plan evaluator path. Pricing is best-effort and never
-        fail-closed here, because a missing quote must not become a reason to
-        keep a position open either.
-        """
-        return await self._quote_uncapped(submission)
 
     async def _quote_uncapped(self, submission: TradeCommandSubmission) -> float | None:
         """Price an admission that no cap governs.

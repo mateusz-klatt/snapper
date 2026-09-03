@@ -255,6 +255,8 @@ def _call_setters(node: ast.Call, position: int) -> list[tuple[int, str, bool]]:
         found.append((node.lineno, f"** unpacking may carry {FIELD}", True))
     if _is_setattr_call(node):
         found.append((node.lineno, f"{FIELD} set through a setattr form", False))
+    if _is_namespace_update(node):
+        found.append((node.lineno, "an object namespace is bulk-updated", True))
     return found
 
 
@@ -293,15 +295,45 @@ def _subscript_setters(node: AssignLike, target: ast.Subscript) -> list[tuple[in
     computed key on a namespace hides the field name outright. Measured across
     all four first-party roots before this was added: zero legitimate uses of
     either shape, so the ban costs nothing that exists.
+
+    Only namespace targets are read. An earlier revision flagged the field's
+    name as a key in ANY container, which a reviewer correctly called a false
+    positive: ``payload["system_protective_close"] = False`` writes a
+    dictionary, not the dataclass. The real hazard in that shape is the moment
+    the dictionary reaches the constructor, and ``**`` unpacking into the
+    submission type or into ``replace`` is already an unconditional violation,
+    so nothing is lost by declining to guess about plain mappings.
     """
-    key = target.slice
-    if isinstance(key, ast.Constant):
-        if key.value == FIELD:
-            return [(node.lineno, f"{FIELD} written through a subscript", True)]
+    if not _is_namespace(target.value):
         return []
-    if _is_namespace(target.value):
-        return [(node.lineno, "an object namespace is written with a computed key", True)]
-    return []
+    key = target.slice
+    if isinstance(key, ast.Constant) and key.value != FIELD:
+        return []
+    named = isinstance(key, ast.Constant)
+    reason = (
+        f"{FIELD} written into an object namespace"
+        if named
+        else ("an object namespace is written with a computed key")
+    )
+    return [(node.lineno, reason, True)]
+
+
+def _is_namespace_update(node: ast.Call) -> bool:
+    """Say whether the call bulk-writes an object's attribute namespace.
+
+    Args:
+        node: Call node.
+
+    Returns:
+        True for ``vars(x).update(...)`` and ``x.__dict__.update(...)``.
+
+    ``update`` reaches the same storage as a subscript and carries a mapping
+    the gate cannot read, so it is the ``**``-unpacking hazard aimed straight
+    at the instance dictionary. Closing the subscript spelling alone would
+    have closed a synonym.
+    """
+    func = node.func
+    return isinstance(func, ast.Attribute) and func.attr == "update" and _is_namespace(func.value)
 
 
 def _target_setters(node: AssignLike, target: ast.expr) -> list[tuple[int, str, bool]]:
