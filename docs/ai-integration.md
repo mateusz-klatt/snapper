@@ -221,10 +221,14 @@ Create one via `POST /api/ai-researchers` with a
 
 The response returns the researcher projection and its long-lived access token
 once. Each owner may have at most two active researchers, independently of the
-five-delegate cap. Provisioning persists only `users` and
-`user_active_tokens` rows: no `user_trading_caps`, operator membership, or
-`ai_delegates` row is created, so researchers never enter consult admission
-accounting.
+five-delegate cap. Provisioning persists `users`,
+`user_active_tokens` and one all-unbounded `user_trading_caps` row: no operator
+membership and no `ai_delegates` row is created, so researchers never enter
+consult admission accounting. The caps row grants nothing — a researcher's
+permission set contains no order scope, so authorization refuses a submit long
+before caps are consulted. It exists so that every principal in the database
+has one, which is what lets a later release treat a missing row as a fault
+rather than as a normal state.
 
 ---
 

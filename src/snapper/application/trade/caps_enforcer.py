@@ -73,14 +73,14 @@ manual REST/MCP submissions never trip this branch."""
 
 
 _NOT_DELEGATE_ACTIONABLE: Final[frozenset[str]] = frozenset(
-    {"price_unavailable", "missing_user_public_id", "missing_caps_row"}
+    {"price_unavailable", "missing_user_public_id"}
 )
 """Cap types that describe the deployment rather than the delegate's request.
 
-An unavailable price oracle, a caller that threaded no user, and a principal
-with no caps row are all operator configuration or infrastructure. Broadcasting
-them to the WS UI as a rejected AI-approved trade would tell a delegate to
-change something it does not control.
+An unavailable price oracle and a caller that threaded no user are both
+operator configuration or infrastructure. Broadcasting them to the WS UI as a
+rejected AI-approved trade would tell a delegate to change something it does
+not control.
 """
 
 
@@ -98,25 +98,17 @@ class CapsViolationError(Exception):
           :meth:`TradingCapsEnforcer.guard` without threading a
           user; fail-closed per canonical rule (prevents
           silent cap bypass).
-        ``missing_caps_row`` — the acting principal has no active
-          ``user_trading_caps`` row. Fail-closed under the SAME
-          canonical rule: absence of configuration is not a
-          configuration of absence. Unbounded is fully expressible
-          and stays so — a row whose cap columns are NULL means
-          unbounded on those axes — so this refuses only the
-          unbounded nobody wrote down.
-          Raised for SUBMITS ONLY. A cancel removes a resting order
-          and so can only REDUCE exposure, and the sole cap that
-          applies to it, ``max_cancels_per_minute``, is a rate limit
-          protecting the venue relationship rather than a risk
-          control. Refusing a cancel because no rate limit is
-          configured would leave a live order on the market to avoid
-          a hypothetical discourtesy to the exchange. A reviewer
-          raised this before any code was written; measuring it
-          afterwards found that EVERY server route broken by the
-          fail-closed refusal was a cancel path, twelve out of
-          twelve. A principal with no row cannot submit anything
-          either, so what it may cancel is a finite, shrinking set.
+        A principal with NO ``user_trading_caps`` row is admitted, not
+        refused, so there is no cap type for it. An earlier revision
+        refused, reasoning that absence of configuration is not a
+        configuration of absence. That rule is right about what a row
+        MEANS and wrong about what absence PROVES while writers that
+        predate the provisioning change may still be running: the
+        refusal would land on principals nobody chose to restrict.
+        Measuring the earlier attempt found that every server route it
+        broke was a cancel path, twelve out of twelve. Refusal becomes
+        correct after a backfill AND proof the old writers are retired;
+        that release adds the cap type back.
         ``price_unavailable`` — USDConverter could not resolve
           the submission's USD notional. Maps to
           ``caps_price_unavailable``.
@@ -305,6 +297,19 @@ class TradingCapsEnforcer:
             (f) releases the lock on context exit (whether the
             ``async with`` body committed or raised).
 
+        A system-emitted protective close leaves before step (a) and
+        never reaches step (b). That placement is the point, not a
+        shortcut: an earlier revision exempted the close inside the
+        evaluator, which removed its dependency on the caps row's
+        VALUE while leaving it downstream of the lookup that produces
+        that value and of the lock guarding the critical section. A
+        repository failure still refused the close, and a concurrent
+        ordinary submission for the same user still made it wait —
+        both being exactly the outcome the exemption exists to
+        prevent, since the position it would close stays open. An
+        exemption meant to be unconditional belongs at the entry of
+        the guarded region, not inside it.
+
         Raises:
             CapsViolationError: if any cap is exceeded, the user
                 is missing, or the USD price oracle is
@@ -318,6 +323,13 @@ class TradingCapsEnforcer:
                     "service principals must call guard_service_principal()"
                 ),
             )
+        if submission.system_protective_close:
+            yield Guard(
+                submission=submission,
+                assigned_public_id=str(uuid7()),
+                submitted_notional_usd=await self._quote_protective_close(submission),
+            )
+            return
         lock = await self._get_user_lock(submission.user_public_id)
         async with lock:
             try:
@@ -479,6 +491,18 @@ class TradingCapsEnforcer:
             computed exactly once regardless of whether a
             daily-notional cap is configured; only a configured cap
             makes an oracle failure fail-closed.
+
+        A principal with no active caps row is ADMITTED, not refused.
+        Every writer that creates a principal now provisions an
+        explicit all-unbounded row, so absence means one of two
+        things: a principal created by a binary that predates this
+        release, or a row that never arrived. Refusing on absence
+        would turn either into a silent loss of the ability to
+        trade, and the live population of such principals was
+        measured at two. Refusal becomes correct only once a
+        backfill has run AND the old writers are provably retired;
+        that is a separate release with its own migration, not a
+        flag flipped here.
         """
         assert (
             submission.user_public_id is not None
@@ -489,16 +513,8 @@ class TradingCapsEnforcer:
             if caps is not None:
                 await self._check_cancels_cap(user_public_id, caps)
             return None
-        if submission.system_protective_close:
-            return await self._quote_protective_close(submission)
         if caps is None:
-            raise CapsViolationError(
-                "missing_caps_row",
-                detail=(
-                    f"principal {user_public_id} has no active user_trading_caps row; "
-                    "insert one (NULL columns mean unbounded) before it may submit"
-                ),
-            )
+            return await self._quote_uncapped(submission)
         valuation = await self._resolve_valuation(submission)
         self._check_quantity_cap(submission, caps, valuation)
         await self._check_open_orders_cap(user_public_id, caps)
@@ -527,21 +543,44 @@ class TradingCapsEnforcer:
         failure a reviewer raised before any of this was written.
 
         That reasoning never mentions whether a caps row exists, so neither
-        does the branch. An earlier revision exempted the close only when the
+        does the caller. An earlier revision exempted the close only when the
         principal had NO row, which read as sufficient while ordinary users
         had no rows at all. Provisioning every user with an explicit
-        all-unbounded row (migration ``0053``) would have silently armed the
-        gap: with a row present the close fell through to the quantity,
-        open-orders and daily-notional checks, so a restrictive cap could
-        block the very close that reduces the exposure it caps. The exemption
-        is therefore unconditional — a reduce-only close the system itself
-        emitted is never the thing a cap is protecting against.
+        all-unbounded row would have silently armed the gap: with a row
+        present the close fell through to the quantity, open-orders and
+        daily-notional checks, so a restrictive cap could block the very close
+        that reduces the exposure it caps. The exemption is therefore
+        unconditional — a reduce-only close the system itself emitted is never
+        the thing a cap is protecting against — and :meth:`guard` reaches this
+        method before it looks up a caps row and before it takes the per-user
+        lock, so neither a repository failure nor a contended lock can refuse
+        or delay it either.
 
         This is not the caller's ``reduce_only`` flag being trusted. The flag
         is an assertion; ``system_protective_close`` is provenance, reachable
         only from the plan evaluator path. Pricing is best-effort and never
         fail-closed here, because a missing quote must not become a reason to
         keep a position open either.
+        """
+        return await self._quote_uncapped(submission)
+
+    async def _quote_uncapped(self, submission: TradeCommandSubmission) -> float | None:
+        """Price an admission that no cap governs.
+
+        Args:
+            submission: The admitted submission to value.
+
+        Returns:
+            The admission-time USD notional quote, or ``None`` when the
+            submission cannot be priced.
+
+        Two callers reach here and they mean different things — a
+        system-emitted protective close, exempt by provenance, and a principal
+        with no caps row, admitted because absence is not yet proof of
+        anything. What they share is the pricing contract: the quote is
+        best-effort and NEVER fail-closed, because an unreachable price oracle
+        must not become a second reason to refuse a submission that no cap was
+        going to limit anyway.
         """
         valuation = await self._resolve_valuation(submission)
         quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)

@@ -8,9 +8,10 @@ docstring.
 
 Each refusal here corresponds to a channel that a green build once let through:
 an impostor sharing the sanctioned NAME, a positional argument, a ``**``
-unpacking, and a frozen-dataclass bypass. They are written as attacks rather
-than as unit assertions on helpers, because the helpers were not what was
-wrong — the shape of the question was.
+unpacking, a frozen-dataclass bypass through ``setattr``, and the namespace
+bypasses that reach the same storage without going through ``__setattr__`` at
+all. They are written as attacks rather than as unit assertions on helpers,
+because the helpers were not what was wrong — the shape of the question was.
 """
 
 from collections.abc import Iterator
@@ -238,20 +239,24 @@ def test_an_unpacking_into_dataclasses_replace_is_refused(project: Path) -> None
     assert provenance.main() == 1
 
 
-def test_a_replace_unpacking_that_never_names_the_type_is_not_reached(project: Path) -> None:
-    """The documented edge of this gate, asserted so it stays documented.
+def test_a_replace_unpacking_that_never_names_the_type_is_refused(project: Path) -> None:
+    """A ``replace(**payload)`` is opaque whether or not the type is named.
 
-    Given: a ``replace(x, **y)`` in a module mentioning neither the field nor
-        the submission class,
+    Given: a module calling ``replace(sub, **payload)`` without ever naming
+        the submission dataclass,
     When: the gate runs,
-    Then: it exits zero.
+    Then: it exits non-zero.
 
-    This is a LIMIT, not a decision that the case is safe. Reaching it would
-    mean flagging every ``replace(x, **y)`` over every dataclass in the
-    codebase, since nothing here infers the runtime type of ``x``. The gate
-    therefore proves single-sourcing for code that names the submission type,
-    and this test pins where that stops so a future reader measures the edge
-    instead of assuming there is none.
+    This test asserted the opposite one revision ago, and said so plainly: the
+    call was "not reached" because the gate skipped any file mentioning
+    neither the field nor the dataclass. That filter is gone, because the one
+    channel it could never see is the one designed to name nothing. With the
+    filter gone this call is reachable, and reachable it is a violation for
+    the same reason an in-scope ``**`` unpacking is: the gate cannot read what
+    the mapping carries, so it cannot claim the field has one setter. A census
+    of all four first-party roots finds zero such calls, so the stricter
+    reading costs nothing that exists — and if one appears later, the gate
+    complaining is the outcome to prefer.
     """
     _write(
         project,
@@ -261,7 +266,7 @@ def test_a_replace_unpacking_that_never_names_the_type_is_not_reached(project: P
         '    """Build."""\n'
         "    return dataclasses.replace(sub, **payload)\n",
     )
-    assert provenance.main() == 0
+    assert provenance.main() == 1
 
 
 def test_a_setattr_form_naming_the_field_is_refused(project: Path) -> None:
@@ -313,6 +318,173 @@ def test_the_attribute_assignment_form_is_also_counted(project: Path) -> None:
         "    sub.system_protective_close = True\n",
     )
     assert provenance.main() == 1
+
+
+def test_a_vars_subscript_naming_the_field_is_refused(project: Path) -> None:
+    """``vars(sub)[FIELD] = True`` writes the field without ``__setattr__``.
+
+    Given: a module writing the field through ``vars()`` on the instance,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    This is the channel that survived the first fix. The gate read keyword
+    arguments, attribute assignments, ``setattr`` forms and ``**`` unpackings —
+    every spelling that goes through the attribute protocol — while
+    ``vars(sub)`` hands back the instance ``__dict__`` and writes straight into
+    it, which a frozen dataclass does not defend. A reviewer supplied it as a
+    working bypass against a green gate.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        '    vars(sub)["system_protective_close"] = True\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_a_dunder_dict_subscript_naming_the_field_is_refused(project: Path) -> None:
+    """``sub.__dict__[FIELD]`` is the same bypass spelled differently.
+
+    Given: a module writing the field through the instance ``__dict__``,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    Closing only the ``vars`` spelling would be closing a synonym, not a
+    channel.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        '    sub.__dict__["system_protective_close"] = True\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_a_namespace_write_inside_the_sanctioned_scope_is_still_refused(project: Path) -> None:
+    """Scope excuses a keyword; it must not excuse a namespace write.
+
+    Given: the sanctioned method itself writes the field through ``vars()``,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    The sanctioned channel is the constructor keyword, which a reviewer
+    reading that one line can see. A namespace write in the same method is
+    invisible to that reading, so the scope that excuses the keyword must not
+    extend to it — the same reasoning that already makes an in-scope ``**``
+    unpacking a violation.
+    """
+    _write(
+        project,
+        "application/plans/service.py",
+        '"""Plans."""\n\n\nclass PlanExecutorService:\n'
+        '    """The sanctioned holder."""\n\n'
+        "    def _emit_trade_command(self, sub: object) -> None:\n"
+        '        """Emit."""\n'
+        '        vars(sub)["system_protective_close"] = True\n',
+    )
+    assert provenance.main() == 1
+
+
+def test_a_computed_key_into_a_namespace_is_refused(project: Path) -> None:
+    """A computed key hides the field name, so no scope may excuse it.
+
+    Given: a module writing an instance namespace under a variable key,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    Reported for the same reason a ``**`` unpacking is: the gate cannot read
+    what name is written, so it cannot claim the field has one setter. The ban
+    is narrow on purpose — it applies to ``vars(x)`` and ``x.__dict__``, not to
+    ordinary dictionaries — and a census across all four first-party roots
+    found zero existing uses of either shape before it was added.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object, key: str) -> None:\n'
+        '    """Build."""\n'
+        "    vars(sub)[key] = True\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_a_computed_key_into_an_ordinary_mapping_is_clean(project: Path) -> None:
+    """The namespace ban must not become a ban on dictionaries.
+
+    Given: a module writing an ordinary dict under a variable key,
+    When: the gate runs,
+    Then: it exits zero.
+
+    Without this the previous test would pass for a gate that flagged every
+    computed subscript in the codebase, which would be a different rule and an
+    unusable one.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(payload: dict[str, bool], key: str) -> None:\n'
+        '    """Build."""\n'
+        "    payload[key] = True\n",
+    )
+    assert provenance.main() == 0
+
+
+def test_an_annotated_assignment_of_the_field_is_refused(project: Path) -> None:
+    """An annotation on the target does not make it a different statement.
+
+    Given: a module assigning the field with an inline annotation,
+    When: the gate runs,
+    Then: it exits non-zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        "    sub.system_protective_close: bool = True\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_an_augmented_assignment_of_the_field_is_refused(project: Path) -> None:
+    """``|=`` on the field is still a write of the field.
+
+    Given: a module augmenting the field in place,
+    When: the gate runs,
+    Then: it exits non-zero.
+
+    Reading only ``Assign`` and leaving ``AugAssign`` out would invite the one
+    the gate does not read.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        "    sub.system_protective_close |= True\n",
+    )
+    assert provenance.main() == 1
+
+
+def test_a_subscript_that_names_another_field_is_clean(project: Path) -> None:
+    """Only the guarded field's name matters.
+
+    Given: a module writing a differently-named key,
+    When: the gate runs,
+    Then: it exits zero.
+    """
+    _write(
+        project,
+        "rogue.py",
+        '"""Rogue."""\n\n\ndef build(sub: object) -> None:\n'
+        '    """Build."""\n'
+        '    sub.__dict__["reduce_only"] = True\n',
+    )
+    assert provenance.main() == 0
 
 
 def test_the_sanctioned_module_but_the_wrong_method_is_refused(project: Path) -> None:

@@ -6394,12 +6394,16 @@ class Repository(ABC):
         Consumed by
         :class:`~snapper.application.trade.caps_enforcer.TradingCapsEnforcer`
         before every user-bound insert. Returns ``None`` when the user has
-        no active caps row, which the enforcer treats as a REFUSAL on
-        submit, not as unbounded. Unbounded is expressed by a row whose
-        cap columns are NULL, so that "no limits" is a decision on the
-        record rather than the absence of one. Cancels and system-emitted
-        protective closes are admitted regardless, because both can only
-        reduce exposure.
+        no active caps row, which the enforcer currently ADMITS: every
+        writer that creates a principal provisions an explicit row, so
+        absence means a principal from an older binary or a row that never
+        arrived, and refusing either would silently remove the ability to
+        trade. Unbounded is expressed by a row whose cap columns are NULL,
+        so that "no limits" is a decision on the record rather than the
+        absence of one — the distinction a later release will need before
+        it can refuse on absence. A system-emitted protective close never
+        reaches this call at all; it leaves :meth:`guard` before the
+        lookup, so no failure here can refuse or delay it.
 
         Args:
             user_public_id: UUID of the user to look up.

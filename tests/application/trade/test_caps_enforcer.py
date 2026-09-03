@@ -212,23 +212,31 @@ async def test_guard_admits_a_system_protective_close_when_the_caps_row_is_missi
 async def test_a_callers_own_reduce_only_claim_does_not_admit_it() -> None:
     """Provenance is trusted; a caller's assertion of intent is not.
 
-    Given: no caps row, and an ordinary submission that does NOT carry system
-        provenance,
+    Given: a caps row admitting at most one open order, one already open, and
+        an ordinary submission that does NOT carry system provenance,
     When: guard() runs,
-    Then: missing_caps_row still fires.
+    Then: the open-orders cap refuses it.
 
     The distinction is the whole design. `reduce_only` on the wire is an
     assertion the executor already refuses to trust without authoritative
     position truth; admitting on it here would undo that one layer up.
     `system_protective_close` is set in exactly one function that no
     caller-facing transport reaches, and a gate enforces the "exactly one".
+
+    The cap has to BITE for this test to mean anything. An earlier version ran
+    against an absent caps row and read as a provenance test while actually
+    measuring the fail-closed refusal; when absence began admitting, it failed
+    for a reason unrelated to provenance. A restrictive row keeps the question
+    on trust, where it belongs.
     """
-    enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
+    repo = _stub_repo(_caps(max_open_orders=1), open_commands=1)
+    enforcer = TradingCapsEnforcer(repo, _stub_pricing(), now=lambda: _NOW)
     premature_yield_error = AssertionError("guard should have refused before yield")
+    claimed = _submission(quantity=Decimal("1"))
     with pytest.raises(CapsViolationError) as exc:
-        async with enforcer.guard(_submission(quantity=Decimal("1"))):
+        async with enforcer.guard(claimed):
             raise premature_yield_error
-    assert exc.value.cap_type == "missing_caps_row"
+    assert exc.value.cap_type == "max_open_orders"
 
 
 @pytest.mark.asyncio
@@ -253,36 +261,100 @@ async def test_guard_admits_a_cancel_when_the_caps_row_is_missing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_guard_refuses_when_the_caps_row_is_missing() -> None:
-    """Absence of configuration is not a configuration of absence.
+async def test_guard_admits_a_submit_when_the_caps_row_is_missing() -> None:
+    """R1 admits an unprovisioned principal; it does not refuse it.
 
     Given: ``get_user_trading_caps`` returns None,
     When: ``guard()`` evaluates a 10-unit submit,
-    Then: :class:`CapsViolationError` with ``cap_type='missing_caps_row'``
-        is raised before any cap is evaluated.
+    Then: the enforcer yields and quotes the notional best-effort.
 
-    This test previously asserted the opposite, in those words: "missing caps
-    row = unbounded policy". That was a stated decision rather than an
-    oversight, and it is being reversed for one reason -- this same file
-    already fails closed when the caller threads no user, calling that the
-    canonical rule that prevents silent cap bypass. Two absences cannot
-    reasonably resolve in opposite directions in one enforcer.
+    This reverses a decision taken one revision earlier, and the reversal is
+    the point of this release rather than a retreat from it. The earlier rule
+    -- "absence of configuration is not a configuration of absence" -- is right
+    about what a row MEANS. It is wrong about what absence PROVES while writers
+    that predate the provisioning change may still be running: every principal
+    they created has no row and chose nothing, so the refusal lands on accounts
+    nobody restricted. A measurement on the live database found two such
+    principals.
 
-    Nothing that was expressible stops being expressible. A delegate is created
-    with a caps row unconditionally, and a row whose columns are all NULL means
-    unbounded on every axis. What is refused is only the unbounded that nobody
-    wrote down.
+    So the ordering is: first make every writer provision a row (this release),
+    then backfill and prove the old writers are retired, and only then refuse
+    on absence. Refusing first is the step that cannot be taken safely, because
+    its blast radius is exactly the population the backfill has not reached.
 
-    Pairs with ``test_guard_admits_a_cancel_when_the_caps_row_is_missing``: the
-    same absent row refuses a SUBMIT and admits a CANCEL, because the two move
-    exposure in opposite directions.
+    Pairs with ``test_guard_admits_a_cancel_when_the_caps_row_is_missing``: in
+    R1 both directions admit, and the cancel case will keep admitting even
+    after the submit case starts refusing.
     """
     enforcer = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(), now=lambda: _NOW)
-    premature_yield_error = AssertionError("guard should have refused before yield")
-    with pytest.raises(CapsViolationError) as exc:
-        async with enforcer.guard(_submission(quantity=Decimal("10"))):
-            raise premature_yield_error
-    assert exc.value.cap_type == "missing_caps_row"
+    async with enforcer.guard(_submission(quantity=Decimal("10"))) as guard:
+        assert isinstance(guard, Guard)
+        assert guard.assigned_public_id
+
+
+@pytest.mark.asyncio
+async def test_a_protective_close_survives_a_caps_lookup_failure() -> None:
+    """A database fault must not refuse the close that reduces exposure.
+
+    Given: a repository whose ``get_user_trading_caps`` raises,
+    When: ``guard()`` evaluates a system-emitted protective close,
+    Then: it yields anyway, and the lookup is never even attempted.
+
+    This is the killer for the defect this release exists to fix. A previous
+    revision moved the exemption so it no longer READ the caps row, and
+    reported that as making the exemption unconditional. It sat two lines below
+    the await that fetches the row, so a repository failure still refused the
+    close -- leaving the position the close would have reduced open, which is
+    the precise outcome the exemption was written to prevent. Asserting the
+    lookup was never awaited is what stops the exemption drifting back
+    downstream of it.
+    """
+    repo = _stub_repo(None)
+    cast(MagicMock, repo).get_user_trading_caps.side_effect = RuntimeError("database is down")
+    enforcer = TradingCapsEnforcer(repo, _stub_pricing(), now=lambda: _NOW)
+    protective = dataclasses.replace(
+        _submission(quantity=Decimal("1")), system_protective_close=True
+    )
+    async with enforcer.guard(protective) as guard:
+        assert isinstance(guard, Guard)
+    cast(MagicMock, repo).get_user_trading_caps.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_protective_close_does_not_wait_on_the_per_user_lock() -> None:
+    """A close must not queue behind an ordinary submission for the same user.
+
+    Given: an ordinary submission holding the per-user lock and not releasing,
+    When: a system-emitted protective close for the SAME user is guarded,
+    Then: it completes without waiting for the first to finish.
+
+    The lock is upstream of cap evaluation, so an exemption placed inside the
+    evaluator inherits the wait even when it inherits no cap. A stop-loss that
+    fires while another order for the same account is mid-flight would be held
+    behind it for as long as that order's insert takes -- unbounded, in the
+    case a caller holds the guard open across a slow commit. Placing the
+    exemption at the entry of :meth:`guard` is what removes the dependency, and
+    only a contended lock can show that it is gone.
+    """
+    enforcer = TradingCapsEnforcer(_stub_repo(), _stub_pricing(), now=lambda: _NOW)
+    holder_entered = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def _hold_the_lock() -> None:
+        async with enforcer.guard(_submission(quantity=Decimal("1"))):
+            holder_entered.set()
+            await release_holder.wait()
+
+    holder = asyncio.create_task(_hold_the_lock())
+    await holder_entered.wait()
+    protective = dataclasses.replace(
+        _submission(quantity=Decimal("1")), system_protective_close=True
+    )
+    async with asyncio.timeout(1):
+        async with enforcer.guard(protective) as guard:
+            assert isinstance(guard, Guard)
+    release_holder.set()
+    await holder
 
 
 @pytest.mark.asyncio

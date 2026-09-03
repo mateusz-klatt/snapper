@@ -872,13 +872,18 @@ def _insert_unbounded_caps(
 
     Every cap column is left NULL, which the enforcer reads as unbounded
     on that axis. The row exists so that "unbounded" is something a
-    principal was GIVEN rather than something nobody ever wrote down —
-    the distinction ``TradingCapsEnforcer`` fails closed on.
+    principal was GIVEN rather than something nobody ever wrote down.
+    ``TradingCapsEnforcer`` currently admits a principal with no row at
+    all, so this is not what keeps a seeded account able to trade today —
+    it is what makes the seeded population uniform, so a later release can
+    refuse on absence without that refusal landing on accounts this seed
+    created.
 
     Called for every seeded account, whatever its role, because ``SeedUser``
     carries no cap fields at all: a profile cannot express caps even if the
     operator wanted to, so without this the seeded admin, operator and viewer
-    would each be refused their first ordinary submit. Selecting by role here
+    would each be left in the state a later release is meant to refuse.
+    Selecting by role here
     would be a capability decision branching on a role, which
     ``tests/contract/test_permission_gating_source.py`` forbids; a row grants
     nothing on its own, since authorization decides who may submit at all.

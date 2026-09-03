@@ -1279,6 +1279,52 @@ class TestMain:
                 ).scalar()
                 assert row_count == 7, f"expected 7 alerts for role {role}, got {row_count}"
 
+    def test_demo_delegate_is_provisioned_with_an_unbounded_caps_row(
+        self,
+        migrated_db: tuple[sa.Engine, str],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The demo delegate is a principal, so it gets a caps row like any other.
+
+        Given: an empty migrated DB with the demo prerequisites seeded,
+        When: ``main()`` runs,
+        Then: the ``ai_demo`` user owns exactly one active
+            ``user_trading_caps`` row and every cap column on it is NULL.
+
+        This writer was missed when the other four were changed, and nothing
+        caught it: the enforcer admits a principal with no row, so a demo
+        database seeded without caps behaves identically until the release that
+        starts refusing on absence — at which point the demo delegate stops
+        being able to submit and the seed looks broken. Asserting the row is
+        ACTIVE and that its four cap columns are NULL is what makes deleting
+        the provisioning call, or writing a bounded row instead, fail here.
+        """
+        engine, db_url = migrated_db
+        with engine.begin() as conn:
+            _seed_paper_wallet(conn)
+            operator = _seed_default_operator(conn)
+            _seed_required_instruments(conn)
+            _seed_optional_commodity_instruments(conn)
+            _seed_demo_users(conn, operator)
+        monkeypatch.setenv("DB_URL", db_url)
+        assert seed_demo.main() == 0
+        capsys.readouterr()
+
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT c.max_order_quantity_per_instrument, c.max_open_orders,"
+                    "       c.max_daily_notional_usd, c.max_cancels_per_minute"
+                    "  FROM user_trading_caps c"
+                    "  JOIN users u ON u.public_id = c.user_public_id"
+                    " WHERE u.username = 'ai_demo' AND c.known_to = :ka"
+                ),
+                {"ka": KNOWN_TO_MAX_STR},
+            ).fetchall()
+        assert len(rows) == 1
+        assert list(rows[0]) == [None, None, None, None]
+
     def test_alert_columns_carry_their_declared_fields(
         self,
         migrated_db: tuple[sa.Engine, str],

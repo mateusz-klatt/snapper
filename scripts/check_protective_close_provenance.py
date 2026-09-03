@@ -84,6 +84,7 @@ SANCTIONED_SCOPE: Final[str] = f"{SANCTIONED_CLASS}.{SANCTIONED_FUNCTION}"
 REPLACE_FUNCTIONS: Final[frozenset[str]] = frozenset({"replace"})
 SETATTR_FUNCTIONS: Final[frozenset[str]] = frozenset({"setattr", "__setattr__"})
 
+AssignLike = ast.Assign | ast.AnnAssign | ast.AugAssign
 Violation = tuple[str, int, str]
 Setter = tuple[str, int, str, str, bool]
 
@@ -257,6 +258,87 @@ def _call_setters(node: ast.Call, position: int) -> list[tuple[int, str, bool]]:
     return found
 
 
+def _is_namespace(value: ast.expr) -> bool:
+    """Say whether the expression evaluates to an object's attribute namespace.
+
+    Args:
+        value: The expression being subscripted.
+
+    Returns:
+        True for ``vars(x)`` and for ``x.__dict__``.
+
+    These are the two spellings that reach a frozen dataclass's storage
+    directly, without going through ``__setattr__`` and therefore without the
+    ``FrozenInstanceError`` that makes an ordinary assignment impossible.
+    """
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "vars":
+        return True
+    return isinstance(value, ast.Attribute) and value.attr == "__dict__"
+
+
+def _subscript_setters(node: AssignLike, target: ast.Subscript) -> list[tuple[int, str, bool]]:
+    """Report the ways one subscript target can reach the field.
+
+    Args:
+        node: The assignment statement, for its line number.
+        target: The subscript being assigned to.
+
+    Returns:
+        ``(lineno, reason, opaque)`` for each way this target reaches the field.
+
+    Both cases are reported as opaque, meaning no scope excuses them. A write
+    through a namespace is a bypass of the frozen dataclass whether or not it
+    happens in the sanctioned method: the sanctioned channel is the constructor
+    keyword, and a reviewer reading that one line would not see this. A
+    computed key on a namespace hides the field name outright. Measured across
+    all four first-party roots before this was added: zero legitimate uses of
+    either shape, so the ban costs nothing that exists.
+    """
+    key = target.slice
+    if isinstance(key, ast.Constant):
+        if key.value == FIELD:
+            return [(node.lineno, f"{FIELD} written through a subscript", True)]
+        return []
+    if _is_namespace(target.value):
+        return [(node.lineno, "an object namespace is written with a computed key", True)]
+    return []
+
+
+def _target_setters(node: AssignLike, target: ast.expr) -> list[tuple[int, str, bool]]:
+    """Report the ways one assignment target names the field.
+
+    Args:
+        node: The assignment statement, for its line number.
+        target: One target of that statement.
+
+    Returns:
+        ``(lineno, reason, opaque)`` for each way this target reaches the field.
+    """
+    if isinstance(target, ast.Attribute) and target.attr == FIELD:
+        return [(node.lineno, f"{FIELD} assigned", False)]
+    if isinstance(target, ast.Subscript):
+        return _subscript_setters(node, target)
+    return []
+
+
+def _assign_targets(node: AssignLike) -> list[ast.expr]:
+    """List the targets of one assignment-shaped statement.
+
+    Args:
+        node: The assignment statement.
+
+    Returns:
+        Every target expression the statement writes to.
+
+    ``AnnAssign`` and ``AugAssign`` are handled alongside ``Assign`` because
+    both name the field just as plainly, and a gate that reads only one of the
+    three invites the other two.
+    """
+    if isinstance(node, ast.Assign):
+        return list(node.targets)
+    return [node.target]
+
+
 def _assignments(tree: ast.Module, position: int) -> list[tuple[int, str, str, bool]]:
     """Find every place the field is given a value.
 
@@ -273,10 +355,10 @@ def _assignments(tree: ast.Module, position: int) -> list[tuple[int, str, str, b
         if isinstance(node, ast.keyword) and node.arg == FIELD:
             line = node.value.lineno
             found.append((line, _scope(links, node), f"{FIELD} set by keyword", False))
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and target.attr == FIELD:
-                    found.append((node.lineno, _scope(links, node), f"{FIELD} assigned", False))
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            for target in _assign_targets(node):
+                for line, reason, opaque in _target_setters(node, target):
+                    found.append((line, _scope(links, node), reason, opaque))
         if isinstance(node, ast.Call):
             for line, reason, opaque in _call_setters(node, position):
                 found.append((line, _scope(links, node), reason, opaque))
@@ -315,12 +397,19 @@ def _collect(position: int) -> list[Setter]:
 
     Returns:
         ``(path, lineno, scope, reason, opaque)`` per setter, in scan order.
+
+    Every file is parsed. An earlier revision skipped any source mentioning
+    neither the field nor the dataclass, which is a sound filter for every
+    channel that spells the field out and a useless one for the channel that
+    exists to avoid spelling it — a computed key into an object namespace
+    names nothing, so the file it lives in would have been dropped before the
+    AST was ever built. Measured cost of removing the filter: 0.95s to parse
+    all 537 first-party files, against 0.01s to grep them. A gate whose reach
+    depends on the bypass announcing itself is not a gate.
     """
     setters: list[Setter] = []
     for path in _python_files():
         source = path.read_text(encoding="utf-8")
-        if FIELD not in source and SUBMISSION_CLASS not in source:
-            continue
         tree = ast.parse(source, filename=str(path))
         for lineno, scope, reason, opaque in _assignments(tree, position):
             setters.append((path.as_posix(), lineno, scope, reason, opaque))

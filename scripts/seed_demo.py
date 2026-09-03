@@ -1258,6 +1258,45 @@ def _insert_backtest_run(
     return public_id
 
 
+def _insert_unbounded_caps(
+    conn: Connection,
+    tracker: SequenceTracker,
+    user_public_id: str,
+    now: datetime,
+) -> None:
+    """Insert one active, explicitly unbounded ``user_trading_caps`` row.
+
+    Args:
+        conn: Active connection inside the caller's transaction.
+        tracker: SequenceTracker stamping session_id and sequence_id.
+        user_public_id: ``users.public_id`` this row is written against.
+        now: Wall clock shared with the rest of the demo transaction.
+
+    Every cap column is NULL, which the enforcer reads as unbounded on that
+    axis. The demo delegate needs this for the same reason every other writer
+    of a principal does: a population where some accounts have a caps row and
+    some do not cannot be told apart from a population where a row failed to
+    arrive, and a later release wants to refuse the second case.
+    """
+    conn.execute(
+        text(
+            "INSERT INTO user_trading_caps "
+            "(public_id, user_public_id, max_order_quantity_per_instrument, "
+            " max_open_orders, max_daily_notional_usd, max_cancels_per_minute, "
+            " timestamp, known_to, session_id, sequence_id) "
+            "VALUES (:pid, :uid, NULL, NULL, NULL, NULL, :now, :ka, :sid, :seq)"
+        ),
+        {
+            "pid": str(uuid7()),
+            "uid": user_public_id,
+            "now": str(now),
+            "ka": KNOWN_TO_MAX_STR,
+            "sid": tracker.session_id,
+            "seq": tracker.next_sequence("user_trading_caps"),
+        },
+    )
+
+
 def _seed_ai_delegate_review(
     conn: Connection,
     tracker: SequenceTracker,
@@ -1298,6 +1337,7 @@ def _seed_ai_delegate_review(
             "seq": tracker.next_sequence("users"),
         },
     )
+    _insert_unbounded_caps(conn, tracker, delegate_user_pid, now)
     delegate_pid = str(uuid7())
     conn.execute(
         text(

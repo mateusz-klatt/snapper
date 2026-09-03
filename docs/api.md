@@ -4381,9 +4381,12 @@ payload contains `label` and an optional narrower `permissions` list. The
 that set returns 422.
 
 At most two active researchers may be provisioned per owner. Researcher
-creation writes only the user identity and access-token inventory: it creates
-no trading caps, operator membership, or `ai_delegates` runtime row, and
-therefore cannot consume a delegate slot or enter consult admission accounting.
+creation writes the user identity, the access-token inventory and one
+all-unbounded `user_trading_caps` row; it creates no operator membership and no
+`ai_delegates` runtime row, and therefore cannot consume a delegate slot or
+enter consult admission accounting. The caps row is not a trading grant — a
+researcher holds no order permission — it keeps the principal population
+uniform so a missing row can later be read as a fault.
 
 ## Paired Execution (operator surface)
 

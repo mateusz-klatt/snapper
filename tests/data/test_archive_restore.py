@@ -20,12 +20,14 @@ from typer.testing import CliRunner
 
 from snapper.cli.app import app
 from snapper.data.archiver import EVENT_TABLES
+from snapper.data.archiver import STATE_TABLES
 from snapper.data.archiver import ArchiveRestorer
 from snapper.data.archiver import CandleAuditArchiver
 from snapper.data.archiver import EventArchiver
 from snapper.data.archiver import ExecutionRestoreUnsupportedError
 from snapper.data.archiver import RestoreResult
 from snapper.data.archiver import StateArchiver
+from snapper.data.archiver import UserRestoreUnsupportedError
 from snapper.data.archiver import _build_column_parsers
 from snapper.data.archiver import _get_model_archive_columns
 from snapper.data.archiver import _parse_bool_csv
@@ -405,6 +407,49 @@ def test_restore_executions_is_refused_loudly() -> None:
         restorer.restore(table="executions", paths=[])
     repo.bulk_insert_from_archive.assert_not_called()
     repo.get_existing_archive_keys.assert_not_called()
+
+
+def test_restore_users_is_refused_because_caps_are_not_archived() -> None:
+    """A principal cannot be restored while half of it was never archived.
+
+    Given: A restorer over a mocked repository,
+    When: restore targets the ``users`` table,
+    Then: ``UserRestoreUnsupportedError`` names the missing paired protocol
+        and the repository is untouched.
+
+    ``users`` is a restorable state table; ``user_trading_caps`` is in neither
+    ``EVENT_TABLES`` nor ``STATE_TABLES``, so it is never written to an archive
+    and cannot come back. Restoring users alone therefore reintroduces
+    principals with no caps row — indistinguishable from a principal whose row
+    failed to arrive, which is exactly the state the provisioning work exists
+    to eliminate. Inventing an all-unbounded row on restore would be worse: a
+    principal that had been capped would return uncapped.
+    """
+    repo = MagicMock()
+    restorer = ArchiveRestorer(repo)
+    with pytest.raises(
+        UserRestoreUnsupportedError,
+        match="paired users\\+caps archive protocol",
+    ):
+        restorer.restore(table="users", paths=[])
+    repo.bulk_insert_from_archive.assert_not_called()
+    repo.get_existing_archive_keys.assert_not_called()
+
+
+def test_user_trading_caps_is_not_an_archived_table() -> None:
+    """The refusal above is only correct while caps stay unarchived.
+
+    Given: the archiver's table registries,
+    When: they are searched for ``user_trading_caps``,
+    Then: it is absent from both, while ``users`` is present.
+
+    This pins the premise rather than the conclusion. If someone later adds
+    caps to ``STATE_TABLES``, the users refusal becomes wrong rather than
+    merely redundant, and this test fails first and says why.
+    """
+    assert "users" in STATE_TABLES
+    assert "user_trading_caps" not in STATE_TABLES
+    assert "user_trading_caps" not in EVENT_TABLES
 
 
 def test_restore_refuses_transposed_trade_header(tmp_path: Path) -> None:

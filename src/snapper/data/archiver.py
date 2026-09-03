@@ -1746,6 +1746,26 @@ class ExecutionRestoreUnsupportedError(RuntimeError):
     """
 
 
+class UserRestoreUnsupportedError(RuntimeError):
+    """Raised when an archive restore targets the ``users`` table.
+
+    A principal is not one row. Every principal also owns an active
+    ``user_trading_caps`` row saying what it may trade, and that table is in
+    neither ``EVENT_TABLES`` nor ``STATE_TABLES`` — it is never archived, so a
+    restore cannot bring it back. Restoring ``users`` alone therefore
+    reintroduces principals whose caps are gone: silently unbounded while the
+    enforcer admits an absent row, and silently unable to submit the moment a
+    later release refuses on absence. Neither outcome is what the operator who
+    restored a backup asked for, and inventing an all-unbounded row on their
+    behalf would be worse still — a principal that had a restrictive cap would
+    come back without it.
+
+    Restoring users requires a paired protocol that archives and restores caps
+    with them. Until that exists, restore fails closed with this error, the
+    same way ``executions`` does for its own unreconstructable invariant.
+    """
+
+
 @dataclass(slots=True)
 class RestoreResult:
     """Result of an archive restore operation.
@@ -1765,9 +1785,12 @@ class ArchiveRestorer:
     """Restore archived CSV data back into the database.
 
     Supports audit restore (full history with temporal metadata) for
-    all table types EXCEPT ``executions``, which fails closed with
+    all table types EXCEPT two that fail closed. ``executions`` raises
     :class:`ExecutionRestoreUnsupportedError` (the direct insert would
-    bypass the execution fence and the scope counter protocol).
+    bypass the execution fence and the scope counter protocol), and
+    ``users`` raises :class:`UserRestoreUnsupportedError` (the paired
+    ``user_trading_caps`` row is not archived, so the principal would
+    come back incomplete).
     Deduplicates against existing rows by
     ``(public_id, timestamp, known_to)`` to prevent double-inserts.
 
@@ -1815,6 +1838,9 @@ class ArchiveRestorer:
 
         Raises:
             ValueError: If table unknown or source not supported.
+            UserRestoreUnsupportedError: If the table is ``users`` —
+                ``user_trading_caps`` is not archived, so the restored
+                principals would come back without their caps.
             ExecutionRestoreUnsupportedError: If the table is
                 ``executions`` — the direct insert would bypass the
                 execution fence and the scope counter protocol.
@@ -1822,6 +1848,13 @@ class ArchiveRestorer:
         model = _ALL_TABLE_SPECS.get(table)
         if model is None:
             raise ValueError(f"Unknown table for restore: {table}")
+        if model is User:
+            raise UserRestoreUnsupportedError(
+                "user archive restore is refused: user_trading_caps is not an "
+                "archived table, so the restore would reintroduce principals "
+                "without the caps row that says what they may trade; a paired "
+                "users+caps archive protocol is required first"
+            )
         if model is Execution:
             raise ExecutionRestoreUnsupportedError(
                 "execution archive restore is refused: the audit restore's "
