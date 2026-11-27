@@ -15,9 +15,10 @@ retained for future-opened bars). This keeps historical backfills and repairs
 from refreshing old bars.
 
 Non-USD quotes require an independently evidenced current direct or inverse
-forex plane against USD. The newest usable plane supplies the rate. Disagreeing
-normalized rates at the newest timestamp cause ``fx_plane_conflict``. FX evidence
-is reread on every conversion. Contract notional measures exposure.
+forex plane against USD. At the newest usable candle timestamp, planes with
+disagreeing rates are excluded and the position-display venue order ranks the
+remaining planes. FX evidence is reread on every conversion. Contract notional
+measures exposure.
 
 Cache + staleness:
 In-process TTL cache (60s) keyed by ``instrument_public_id`` stores
@@ -36,6 +37,7 @@ from datetime import datetime
 from decimal import Decimal
 from decimal import DecimalException
 
+from snapper.application.portfolio.pnl_timeline_service import _fx_plane_tiebreak
 from snapper.core import candle_price
 from snapper.core.contract_valuation import ContractValuation
 from snapper.core.contract_valuation import InverseContractValuation
@@ -67,7 +69,8 @@ class PriceUnavailableError(Exception):
         ``fx_snapshot_missing``: no eligible active forex 1m candle exists against USD (legacy code).
         ``fx_price_stale``: no FX rate satisfies the age and clock-skew bounds.
         ``fx_price_invalid``: no positive finite FX rate or final USD value.
-        ``fx_plane_conflict``: newest FX planes disagree after normalization.
+        ``fx_plane_conflict``: every FX plane at the newest usable timestamp
+          has disagreeing normalized rates.
         ``last_price_invalid``: candle close is null, nonpositive or nonfinite.
         ``invalid_quantity``: quantity is not a nonnegative finite Decimal.
         ``contract_valuation_unavailable``: payoff, currency or unit evidence
@@ -103,7 +106,7 @@ class _CacheEntry:
 class _FxRate:
     """Normalized USD-per-quote rate retaining raw price and orientation evidence."""
 
-    candle_public_id: str
+    candidate: UsdFxCandleCandidateRow
     timestamp: datetime
     rate: Decimal
 
@@ -152,7 +155,7 @@ def _normalized_fx_rate(candidate: UsdFxCandleCandidateRow, now: datetime) -> _F
         if not rate.is_finite() or rate <= 0:
             return None
         return _FxRate(
-            candidate["candle_public_id"],
+            candidate,
             candle_price.candle_evidence_timestamp(candidate["open_at"], now),
             rate,
         )
@@ -189,7 +192,26 @@ def _select_fx_rate(
     instrument_public_id: str,
     currency: str,
 ) -> _FxRate:
-    """Select the newest usable plane, refusing disagreeing normalized rates."""
+    """Select the newest usable FX rate from active 1m candles.
+
+    Discard planes with disagreeing rates at the newest usable timestamp.
+    Rank the remaining planes by the position-display fiat venue order. For PLN,
+    Walutomat comes first. Other venues sort lexically. Within a venue, direct
+    currency-to-USD orientation comes first, followed by instrument and candle IDs.
+
+    Args:
+        rows: Latest active 1m candles for the eligible USD FX instruments.
+        now: Final evaluation time for evidence freshness.
+        instrument_public_id: Submitted instrument identity for error context.
+        currency: Non-USD quote currency to convert.
+
+    Returns:
+        The elected USD-per-quote rate with its source evidence.
+
+    Raises:
+        PriceUnavailableError: If no usable rate exists or every plane at the
+            newest usable timestamp carries disagreeing rates.
+    """
     if not rows:
         raise PriceUnavailableError(
             "fx_snapshot_missing", instrument_public_id, f"quote={currency}"
@@ -207,10 +229,38 @@ def _select_fx_rate(
     if not fresh:
         raise PriceUnavailableError("fx_price_stale", instrument_public_id)
     newest = max(rate.timestamp for rate in fresh)
-    planes = [rate for rate in fresh if rate.timestamp == newest]
-    if len({rate.rate for rate in planes}) != 1:
+    agreeing = _drop_conflicting_planes([rate for rate in fresh if rate.timestamp == newest])
+    if not agreeing:
         raise PriceUnavailableError("fx_plane_conflict", instrument_public_id)
-    return min(planes, key=lambda rate: rate.candle_public_id)
+    return min(
+        agreeing,
+        key=lambda rate: (
+            _fx_plane_tiebreak(_plane(rate), "USD", prefer_walutomat=currency == "PLN"),
+            rate.candidate["instrument_public_id"],
+            rate.candidate["candle_public_id"],
+        ),
+    )
+
+
+def _plane(rate: _FxRate) -> tuple[str, str, str]:
+    """Return the oriented venue key used by the position display."""
+    candidate = rate.candidate
+    return candidate["base"], candidate["quote"], candidate["exchange"]
+
+
+def _drop_conflicting_planes(rates: list[_FxRate]) -> list[_FxRate]:
+    """Remove every oriented venue plane whose equally recent rows disagree.
+
+    Args:
+        rates: Normalized rates that share the newest usable timestamp.
+
+    Returns:
+        The rates whose plane carries a single agreeing rate.
+    """
+    plane_rates: dict[tuple[str, str, str], set[Decimal]] = {}
+    for rate in rates:
+        plane_rates.setdefault(_plane(rate), set()).add(rate.rate)
+    return [rate for rate in rates if len(plane_rates[_plane(rate)]) == 1]
 
 
 def _require_contract_evidence(

@@ -130,10 +130,14 @@ price. Instruments without a usable live candle are refused. The
 `market_snapshots` table is reserved for research.
 
 Non-USD quote exposure uses current market-data-enabled, non-paper forex
-planes against USD. The oracle normalizes direct and inverse rates and chooses
-the newest usable plane from the current 1m candle evidence.
-Equally recent planes with conflicting normalized rates refuse admission
-with `fx_plane_conflict`. USD quotes need no FX lookup. The oracle excludes
+planes against USD. The oracle normalizes direct and inverse rates from the
+latest active 1m candle per instrument. At the newest usable timestamp, it
+discards each plane (base, quote, exchange) with disagreeing rates. The
+remaining planes follow the position-display venue order. Walutomat comes
+first for PLN in either orientation, with other venues in lexical order.
+Other pairs use lexical venue order. Within a venue, a direct currency-to-USD
+plane comes first, followed by instrument public ID and candle public ID.
+USD quotes need no FX lookup. The oracle excludes
 historical and carried P&L conversion rates. General commodity, option, margin
 and collateral valuation remain outside this profile.
 
@@ -145,8 +149,9 @@ certification and contract expiry are checked again after all awaited reads,
 including cached and USD-only calls. Missing or unsafe evidence reports
 `caps_price_unavailable`, retaining structured reason codes (`snapshot_missing`
 for a missing instrument candle, `price_stale`, `fx_snapshot_missing` for a
-missing USD FX candle, `fx_price_stale`, `fx_plane_conflict`,
-etc.).
+missing USD FX candle, `fx_price_stale`, etc.). The reason `fx_plane_conflict`
+applies when every FX plane at the newest usable timestamp has disagreeing
+normalized rates.
 
 Admission stores the converted value in `submitted_notional_usd`, rounded up to
 whole cents by the existing cap enforcer. The rolling 24-hour cap uses that

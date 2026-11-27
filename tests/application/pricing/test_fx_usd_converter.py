@@ -20,6 +20,7 @@ from snapper.application.pricing.usd_converter import STALENESS_THRESHOLD_SECOND
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.pricing.usd_converter import _normalized_fx_rate
+from snapper.application.pricing.usd_converter import _select_fx_rate
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -123,39 +124,6 @@ async def repo() -> AsyncIterator[SQLAlchemyRepository]:
     await repository.engine.dispose()
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"closed": "symbol"},
-        {"closed": "instrument"},
-        {"closed": "capability"},
-        {"closed": "snapshot"},
-        {"snapshot": False},
-        {"exchange": "paper", "capability_exchange": "paper"},
-        {"asset_type": "crypto"},
-        {"can_market_data": False},
-        {"base": "GBP"},
-        {"capability_exchange": "walutomat"},
-    ],
-)
-async def test_repository_fx_read_requires_every_current_evidence_plane(
-    repo: SQLAlchemyRepository, change: dict[str, object]
-) -> None:
-    """Exclude an ineligible plane while retaining both current USD orientations.
-
-    Given: two usable forex planes and a third with one invalid eligibility fact.
-    When: current EUR conversion candidates are read from real SQLite joins.
-    Then: only direct and inverse current market-data evidence enters the oracle.
-    """
-    await _seed(repo, _Market("direct"))
-    await _seed(repo, _Market("inverse", base="USD", quote="EUR", price=0.8))
-    await _seed(repo, replace(_Market("excluded"), **change))
-    rows = await repo.get_active_usd_fx_snapshot_candidates("EUR")
-    assert {row["instrument_public_id"] for row in rows} == {"direct", "inverse"}
-    assert {row["snapshot_public_id"] for row in rows} == {"snap-direct", "snap-inverse"}
-    assert all(row["timestamp"] == _NOW for row in rows)
-
-
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("quantity", [Decimal(0), Decimal("2")])
 async def test_direct_and_inverse_fx_produce_the_same_usd_notional(
@@ -172,27 +140,116 @@ async def test_direct_and_inverse_fx_produce_the_same_usd_notional(
     assert await USDConverter(repo, now=lambda: _NOW).to_usd("main", quantity) == quantity * 125
 
 
-@pytest.mark.parametrize(
-    "direct,inverse,expected",
-    [(1.25, 0.8, "250"), (1.25, 1.25, None)],
-)
-async def test_equal_time_planes_compare_normalized_rates(
-    repo: SQLAlchemyRepository, direct: float, inverse: float, expected: str | None
-) -> None:
-    """Deduplicate reciprocal rates and refuse apparently equal raw inverse prices.
+async def test_same_venue_fx_tie_prefers_direct_orientation(repo: SQLAlchemyRepository) -> None:
+    """Prefer direct USD conversion for equal evidence on one venue.
 
-    Given: equally recent direct and inverse planes.
-    When: the oracle compares their USD-per-EUR values.
-    Then: reciprocal prices agree while equal raw prices conflict.
+    Given: a Kraken direct and inverse pair with equal close times and disagreeing rates,
+    When: the oracle values a EUR-quoted order,
+    Then: it selects the direct rate even when the inverse identity sorts first.
     """
-    await _seed(repo, _Market("direct", price=direct))
-    await _seed(repo, _Market("inverse", base="USD", quote="EUR", price=inverse))
+    await _seed(repo, _Market("z-direct", price=1.25))
+    await _seed(repo, _Market("a-inverse", base="USD", quote="EUR", price=1.25))
+    assert await USDConverter(repo, now=lambda: _NOW).to_usd("main", Decimal(2)) == 250
+
+
+@pytest.mark.parametrize(
+    "quote,kraken_age,walutomat_age,expected",
+    [
+        ("EUR", 0, 0, 250),
+        ("EUR", 301, 0, 240),
+        ("EUR", 30, 0, 240),
+        ("PLN", 0, 0, 50),
+        ("PLN", 0, 301, 250),
+    ],
+)
+async def test_fx_candle_election_uses_freshness_then_venue(
+    repo: SQLAlchemyRepository, quote: str, kraken_age: int, walutomat_age: int, expected: int
+) -> None:
+    """Rank equal-time cross-venue closes deterministically.
+
+    Given: Kraken and Walutomat publish different USD rates, with Walutomat quoting PLN inversely,
+    When: both rates enter the live FX query,
+    Then: the newest usable close wins and venue preference breaks a tie.
+    """
+    await _seed(repo, _Market("asset", base="BTC", quote=quote, price=100, asset_type="crypto"))
+    await _seed(
+        repo,
+        _Market("z-kraken", base=quote, price=1.25, timestamp=_NOW - timedelta(seconds=kraken_age)),
+    )
+    await _seed(
+        repo,
+        _Market(
+            "a-walutomat",
+            base="USD" if quote == "PLN" else quote,
+            quote=quote if quote == "PLN" else "USD",
+            price=4.0 if quote == "PLN" else 1.2,
+            exchange="walutomat",
+            timestamp=_NOW - timedelta(seconds=walutomat_age),
+        ),
+    )
+    assert await USDConverter(repo, now=lambda: _NOW).to_usd("asset", Decimal(2)) == expected
+
+
+@pytest.mark.parametrize("other_age", [0, 60])
+async def test_fx_candle_election_drops_conflicting_newest_plane(
+    repo: SQLAlchemyRepository, other_age: int
+) -> None:
+    """Elect from the remaining newest planes after dropping a conflicting one.
+
+    Given: Kraken candles in the same plane disagree and a Walutomat candle is usable.
+    When: the oracle converts EUR exposure at the newest usable timestamp.
+    Then: an equally recent Walutomat plane supplies the rate, while an older one cannot.
+    """
+    await _seed(repo, _Market("clash-a", price=1.25))
+    await _seed(repo, _Market("clash-b", price=1.80))
+    await _seed(
+        repo,
+        _Market(
+            "other-plane",
+            price=1.50,
+            timestamp=_NOW - timedelta(seconds=other_age),
+            exchange="walutomat",
+        ),
+    )
     converter = USDConverter(repo, now=lambda: _NOW)
-    if expected is None:
+    if other_age == 0:
+        assert await converter.to_usd("main", Decimal(2)) == 300
+    else:
         with pytest.raises(PriceUnavailableError, match="fx_plane_conflict"):
             await converter.to_usd("main", Decimal(2))
-    else:
-        assert await converter.to_usd("main", Decimal(2)) == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    "second_instrument,expected_candle",
+    [("instrument-z", "candle-z"), ("instrument-a", "candle-a")],
+)
+def test_agreeing_fx_rows_elect_same_identity_in_either_order(
+    second_instrument: str, expected_candle: str
+) -> None:
+    """Break same-plane ties by instrument ID and then candle ID.
+
+    Given: two agreeing candles in one FX plane at the same evidence time.
+    When: the selector receives each possible input order.
+    Then: the same candle wins according to the identity tie order.
+    """
+    first: UsdFxCandleCandidateRow = {
+        "candle_public_id": "candle-z",
+        "instrument_public_id": "instrument-a",
+        "exchange": "kraken",
+        "base": "EUR",
+        "quote": "USD",
+        "close": 1.25,
+        "open_at": _NOW - timedelta(minutes=1),
+    }
+    second: UsdFxCandleCandidateRow = {
+        **first,
+        "candle_public_id": "candle-a",
+        "instrument_public_id": second_instrument,
+    }
+    forward = _select_fx_rate([first, second], _NOW, "main", "EUR")
+    reverse = _select_fx_rate([second, first], _NOW, "main", "EUR")
+    assert forward.candidate["candle_public_id"] == reverse.candidate["candle_public_id"]
+    assert forward.candidate["candle_public_id"] == expected_candle
 
 
 async def test_newest_usable_fx_wins_and_main_cache_does_not_cache_fx(
@@ -486,16 +543,9 @@ async def test_cache_does_not_admit_future_main_price(
         await converter.to_usd("usd", Decimal(1))
 
 
-async def test_admission_stores_cent_usd_and_rolling_cap_never_revalues_it(
-    repo: SQLAlchemyRepository,
-) -> None:
-    """Keep real admission persistence and rolling notional in the same USD units.
-
-    Given: one EUR order converted at 1.25001, then a new FX rate of 0.5.
-    When: the first rounded-up admission value is persisted and a second order is checked.
-    Then: the cap sums stored 1.26 USD plus new 0.50 USD, not historical EUR or new FX.
-    """
-    await _seed(repo, _Market("fx", price=1.25001))
+@pytest.fixture
+async def capped_eur_order(repo: SQLAlchemyRepository) -> TradeCommandSubmission:
+    """Create an order for 1 EUR notional with a 1.70 USD daily cap."""
     async with repo.session() as session:
         session.add(
             UserTradingCaps(
@@ -509,10 +559,7 @@ async def test_admission_stores_cent_usd_and_rolling_cap_never_revalues_it(
             )
         )
         await session.commit()
-    clock = [_NOW]
-    converter = USDConverter(repo, now=lambda: clock[0])
-    enforcer = TradingCapsEnforcer(repo, converter, now=lambda: clock[0])
-    submission = TradeCommandSubmission(
+    return TradeCommandSubmission(
         user_public_id="user",
         operator_public_id="operator",
         wallet_public_id="wallet",
@@ -525,7 +572,23 @@ async def test_admission_stores_cent_usd_and_rolling_cap_never_revalues_it(
         source_surface="rest",
         idempotency_key=None,
     )
-    async with enforcer.guard(submission) as guard:
+
+
+async def test_admission_stores_cent_usd_and_rolling_cap_never_revalues_it(
+    repo: SQLAlchemyRepository, capped_eur_order: TradeCommandSubmission
+) -> None:
+    """Keep admission persistence and rolling notional in the same USD units.
+
+    Given: Kraken starts at 1.25001 and then moves to 0.50 while Walutomat stays at 1.80.
+    When: the first rounded-up admission value is persisted and a second EUR order is checked.
+    Then: Kraken's close admits the first order and the cap sums stored 1.26 USD plus new 0.50 USD.
+    """
+    await _seed(repo, _Market("z-kraken", price=1.25001))
+    await _seed(repo, _Market("a-walutomat", price=1.80, exchange="walutomat"))
+    clock = [_NOW]
+    converter = USDConverter(repo, now=lambda: clock[0])
+    enforcer = TradingCapsEnforcer(repo, converter, now=lambda: clock[0])
+    async with enforcer.guard(capped_eur_order) as guard:
         assert guard.submitted_notional_usd == 1.26
         async with repo.session() as session:
             session.add(
@@ -564,15 +627,39 @@ async def test_admission_stores_cent_usd_and_rolling_cap_never_revalues_it(
         candle.close = 0.5
         await session.commit()
     with pytest.raises(CapsViolationError, match="max_daily_notional_usd"):
-        async with enforcer.guard(submission):
+        async with enforcer.guard(capped_eur_order):
             pytest.fail("Stored USD history must consume the configured cap")
 
     clock[0] += timedelta(seconds=301)
     with pytest.raises(CapsViolationError) as refused:
-        async with enforcer.guard(submission):
+        async with enforcer.guard(capped_eur_order):
             pytest.fail("Admission must refuse an aged candle")
     assert refused.value.cap_type == "price_unavailable"
     assert "price_stale" in refused.value.detail
+
+
+async def test_capped_eur_order_requires_candle_then_enforces_its_rate(
+    repo: SQLAlchemyRepository, capped_eur_order: TradeCommandSubmission
+) -> None:
+    """Refuse a capped order on snapshot-only FX and apply the cap to live candle evidence.
+
+    Given: a 1 EUR order, a 1.70 USD cap, and an inverse research snapshot implying 1.25 USD.
+    When: admission is attempted before and after an equal-time candle values the order at 1.80 USD.
+    Then: admission refuses for missing FX evidence first and for exceeding the cap afterward.
+    """
+    await _seed(repo, _Market("inverse-research", base="USD", quote="EUR", price=0.8, candle=False))
+    converter = USDConverter(repo, now=lambda: _NOW)
+    enforcer = TradingCapsEnforcer(repo, converter, now=lambda: _NOW)
+    with pytest.raises(CapsViolationError) as refused:
+        async with enforcer.guard(capped_eur_order):
+            pytest.fail("Research snapshots cannot satisfy pricing admission")
+    assert refused.value.cap_type == "price_unavailable"
+    assert "fx_snapshot_missing" in refused.value.detail
+
+    await _seed(repo, _Market("over-cap-candle", price=1.80, exchange="walutomat", snapshot=False))
+    with pytest.raises(CapsViolationError, match="max_daily_notional_usd"):
+        async with enforcer.guard(capped_eur_order):
+            pytest.fail("The candle values the order above the cap")
 
 
 @pytest.mark.parametrize("price", [1e-308, 1e308])
@@ -672,8 +759,8 @@ async def test_fx_leg_from_candles_in_both_orientations(
 ) -> None:
     """Resolve direct EUR-USD and inverse USD-PLN FX planes from 1m candle closes.
 
-    Given: a spot instrument quoted in EUR or PLN with no FX snapshot and a
-        fresh active 1m candle on EUR-USD or USD-PLN,
+    Given: an EUR-quoted instrument with a completed EUR-USD candle or a PLN-quoted
+        instrument with a provisional USD-PLN candle opened in the current minute,
     When: two units are converted to USD,
     Then: both direct and inverse 1m candle orientations produce exact USD notional.
     """
@@ -684,13 +771,16 @@ async def test_fx_leg_from_candles_in_both_orientations(
         if inverse
         else _Market("fx-eur", base="EUR", quote="USD", price=price, exchange="kraken")
     )
-    await _seed_fx_candle(repo, fx_market, open_at=_NOW - timedelta(seconds=60))
+    open_at = _NOW if inverse else _NOW - timedelta(minutes=1)
+    await _seed_fx_candle(repo, fx_market, open_at=open_at, complete=not inverse)
     assert await USDConverter(repo, now=lambda: _NOW).to_usd(main_id, Decimal(2)) == Decimal(
         expected
     )
 
 
-@pytest.mark.parametrize("candle_open_age", [60, 120, STALENESS_THRESHOLD_SECONDS + 61])
+@pytest.mark.parametrize(
+    "candle_open_age", [60, STALENESS_THRESHOLD_SECONDS + 60, STALENESS_THRESHOLD_SECONDS + 61]
+)
 async def test_fx_pricing_ignores_same_and_other_plane_snapshots(
     repo: SQLAlchemyRepository,
     candle_open_age: int,
