@@ -198,10 +198,9 @@ async def test_actual_delivery_insert_refusal_redelivers_original_uuid_without_r
     When: The observer refreshes successfully but the subsequent receipt transaction fails.
     Then: Recovery delivers the same UUID and the observer's durable financial journal stays identical.
 
-    ``fast_real_sqlite`` keeps that real SQLite file and the refusing trigger. A
-    committed immutable row owned by the calling session is read once and reused
-    until the session writes. A row from another open session is not reused.
-    SQLite runs on the calling task so the worker hop stays inside the suite timeout.
+    ``fast_real_sqlite`` keeps that real SQLite file and the refusing trigger.
+    SQLite runs on the calling task so the aiosqlite worker hop stays inside the
+    suite timeout.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)

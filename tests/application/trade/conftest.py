@@ -12,7 +12,7 @@ def fast_real_sqlite(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Keep a real SQLite publication test inside the suite timeout.
 
     Args:
-        monkeypatch: Restores readers and the aiosqlite worker after the test.
+        monkeypatch: Restores the aiosqlite worker after the test.
 
     Yields:
         None. The test still uses its real SQLite file and publication path.

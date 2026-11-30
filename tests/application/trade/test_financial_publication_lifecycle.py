@@ -13,6 +13,7 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
+from typing import Unpack
 from typing import cast
 from uuid import uuid7
 
@@ -272,25 +273,33 @@ async def test_actual_native_v3_publication_is_consumed_without_legacy_execution
     When: Its original intent is drained and consumed by the real lifecycle and full projection.
     Then: The exact native position hydrates, its unchanged journal is not booked again, and neither that consumption nor an idempotent second hydration dispatches a legacy execution.
 
-    ``fast_real_sqlite`` keeps that real SQLite file. A committed immutable row owned
-    by the calling session is read once and reused until the session writes. A row
-    from another open session is not reused. SQLite runs on the calling task.
+    ``fast_real_sqlite`` keeps that real SQLite file. SQLite runs on the calling
+    task so the aiosqlite worker hop stays inside the suite timeout.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
         assert recorded.created
         intent = recorded.publication
         repository = scenario.source.repository
-        dispatches: list[ExecutionInsertRow] = []
-        original_insert = repository.insert_execution_in_transaction
+        dispatches: list[str] = []
+        original_insert = repository.insert_execution
+        original_append = repository.insert_execution_in_transaction
+
+        async def _observe_legacy_execution_insert(
+            row: ExecutionInsertRow | None = None, **kwargs: Unpack[ExecutionInsertRow]
+        ) -> int:
+            """Count a standalone legacy execution insert that consumption must not perform."""
+            dispatches.append("insert_execution")
+            return await original_insert(row, **kwargs)
 
         async def _observe_legacy_execution_dispatch(
             session: AsyncSession, row: ExecutionInsertRow
         ) -> Execution:
             """Count a legacy execution append that publication consumption must not perform."""
-            dispatches.append(row)
-            return await original_insert(session, row)
+            dispatches.append("insert_execution_in_transaction")
+            return await original_append(session, row)
 
+        monkeypatch.setattr(repository, "insert_execution", _observe_legacy_execution_insert)
         monkeypatch.setattr(
             repository, "insert_execution_in_transaction", _observe_legacy_execution_dispatch
         )
