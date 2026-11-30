@@ -17,7 +17,8 @@ operator + Compose healthcheck observability:
   NOT block snapper-api startup).
 * ``GET /tunnels`` — JSON ``{tunnel_id: {status, reason}}`` for the
   operator dashboard.
-* ``GET /ready-public`` — 200 when a running tunnel has a recent WireGuard handshake.
+* ``GET /ready-public`` — 200 when a running tunnel's SOCKS port matches
+  exactly one enabled public route and that peer has a recent handshake.
 * ``GET /readyz``  — 200 only when EVERY declared tunnel is up; 503
   with a ``failed`` array otherwise. Available for stricter Compose
   configs that prefer hard-fail semantics.
@@ -30,12 +31,14 @@ and surfaced on ``/tunnels``; they do NOT crash the orchestrator.
 
 import asyncio
 import signal
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Final
 
 import zmq.asyncio
@@ -44,6 +47,8 @@ from loguru import logger
 
 from snapper.application.services.settings import SettingsService
 from snapper.infrastructure.network import wg_control
+from snapper.infrastructure.network.egress_models import RouteConfig
+from snapper.infrastructure.network.egress_pool import _extract_proxy_port
 from snapper.infrastructure.network.egress_pool import load_egress_pool_config
 from snapper.infrastructure.network.egress_transfer_observability import EgressTransferPublisher
 from snapper.infrastructure.network.egress_transfer_stats import EgressTransferSampler
@@ -85,6 +90,24 @@ _MIN_TRANSFER_INTERVAL_SECONDS: Final[float] = 0.001
 _PUBLIC_HANDSHAKE_MAX_AGE = timedelta(seconds=180)
 """Maximum age of a WireGuard handshake used as a public readiness signal."""
 
+_NO_AMBIGUOUS_PORTS: Mapping[int, tuple[str, ...]] = MappingProxyType(dict[int, tuple[str, ...]]())
+"""Ambiguous-port map used when no pool routes share a SOCKS port."""
+
+
+@dataclass(frozen=True)
+class _PublicSocksJoin:
+    """SOCKS-port join from tunnel listeners to enabled public pool routes.
+
+    A port is admitted when exactly one pool route claims it and that route
+    is an enabled SOCKS5 route other than the private fallback. Ports claimed
+    by two or more routes are ambiguous and are never admitted. Descriptor
+    ids are not a join key. Production tunnel ids and pool route ids differ,
+    and the health snapshot joins transfer samples by unambiguous SOCKS port.
+    """
+
+    admitted_ports: frozenset[int] = frozenset()
+    ambiguous_ports: Mapping[int, tuple[str, ...]] = _NO_AMBIGUOUS_PORTS
+
 
 @dataclass
 class _RunningTunnel:
@@ -116,7 +139,7 @@ class _SidecarState:
 
     running: list[_RunningTunnel] = field(default_factory=list)
     failed: list[_FailedTunnel] = field(default_factory=list)
-    public_route_ids: frozenset[str] = frozenset()
+    public_socks_join: _PublicSocksJoin = field(default_factory=_PublicSocksJoin)
 
 
 @dataclass
@@ -183,7 +206,7 @@ async def run_sidecar(
         ``0`` for a clean shutdown. A non-zero return is reserved
         for future fail-closed configurations.
     """
-    state = _SidecarState(public_route_ids=_public_route_ids(settings_service))
+    state = _SidecarState(public_socks_join=_public_socks_join(settings_service))
     load_result = await _load_declared_tunnels_after_kernel_probe(settings_service)
     runner: web.AppRunner | None = None
     transfer_resources: _TransferPublisherResources | None = None
@@ -205,15 +228,76 @@ async def run_sidecar(
     return 0
 
 
-def _public_route_ids(settings_service: SettingsService) -> frozenset[str]:
-    """Read enabled public SOCKS route IDs from the same config as publishers."""
+def _route_socks_port(route: RouteConfig) -> int | None:
+    """Return the SOCKS listen port declared by one pool route.
+
+    Args:
+        route: One route from the startup egress pool configuration.
+
+    Returns:
+        The proxy port for a SOCKS5 route, or None for direct routes,
+        missing proxy URLs, and URLs that do not name a port.
+    """
+    if route.kind != "socks5":
+        return None
+    proxy_url = route.proxy_url
+    if proxy_url is None:
+        return None
+    return _extract_proxy_port(proxy_url)
+
+
+def _is_enabled_public_route(route: RouteConfig, private_fallback_route_id: str | None) -> bool:
+    """Return whether one route may admit its SOCKS port.
+
+    Args:
+        route: Pool route being indexed.
+        private_fallback_route_id: Route reserved for private traffic, if set.
+
+    Returns:
+        True when the route is enabled and is not the private fallback.
+        The caller still requires the port to belong to exactly one route.
+    """
+    return route.enabled and route.id != private_fallback_route_id
+
+
+def _public_socks_join(settings_service: SettingsService) -> _PublicSocksJoin:
+    """Index pool routes by SOCKS port for public tunnel readiness.
+
+    Descriptor ids are ignored. A port is admitted only when exactly one
+    route claims it and that route is an enabled public SOCKS route. Two
+    routes that share a port make it ambiguous. A disabled pool or a missing
+    configuration admits nothing.
+
+    Args:
+        settings_service: Service holding the cached ``egress_pool`` setting.
+
+    Returns:
+        Admitted ports and ambiguous port claims. The claims name route ids
+        and ports only.
+    """
     config = load_egress_pool_config(settings_service)
     if config is None or not config.enabled:
-        return frozenset()
-    return frozenset(
-        route.id
-        for route in config.routes
-        if route.enabled and route.kind == "socks5" and route.id != config.private_fallback_route_id
+        return _PublicSocksJoin()
+    claims: dict[int, list[str]] = {}
+    eligible: set[int] = set()
+    for route in config.routes:
+        port = _route_socks_port(route)
+        if port is None:
+            continue
+        claims.setdefault(port, []).append(route.id)
+        if _is_enabled_public_route(route, config.private_fallback_route_id):
+            eligible.add(port)
+    admitted: set[int] = set()
+    ambiguous: dict[int, tuple[str, ...]] = {}
+    for port, route_ids in claims.items():
+        if len(route_ids) != 1:
+            ambiguous[port] = tuple(route_ids)
+            continue
+        if port in eligible:
+            admitted.add(port)
+    return _PublicSocksJoin(
+        admitted_ports=frozenset(admitted),
+        ambiguous_ports=MappingProxyType(ambiguous),
     )
 
 
@@ -459,14 +543,60 @@ async def _handle_ready(request: web.Request) -> web.Response:
     )
 
 
+def _is_public_ready_candidate(running: _RunningTunnel, join: _PublicSocksJoin) -> bool:
+    """Return whether a running tunnel may satisfy public readiness.
+
+    The tunnel's SOCKS listen port must equal the proxy port of exactly one
+    enabled public SOCKS route, and its listener must be running. An
+    ambiguous port is logged and rejected. Matching the descriptor id to a
+    pool route id is not enough.
+
+    Args:
+        running: A tunnel the sidecar brought up.
+        join: Startup port join for the egress pool.
+
+    Returns:
+        True when the listener is up and its port is an unambiguous public
+        SOCKS route.
+    """
+    descriptor = running.loaded.descriptor
+    ambiguous = join.ambiguous_ports.get(descriptor.socks5_listen_port)
+    if ambiguous is not None:
+        logger.warning(
+            "sidecar: tunnel {} interface {} port {} matches multiple pool routes: {}",
+            descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            ",".join(ambiguous),
+        )
+        return False
+    if not running.server.is_running():
+        return False
+    return descriptor.socks5_listen_port in join.admitted_ports
+
+
 async def _handle_ready_public(request: web.Request) -> web.Response:
-    """Report a public-eligible SOCKS listener with a recent WireGuard handshake."""
+    """Report one public SOCKS listener with a recent WireGuard handshake.
+
+    A running tunnel qualifies when its ``socks5_listen_port`` equals the
+    proxy port of exactly one enabled public SOCKS route and that peer's
+    latest handshake is within ``_PUBLIC_HANDSHAKE_MAX_AGE``. Pool route ids
+    are not compared to descriptor ids. One tunnel that has never handshaked
+    does not block another fresh public tunnel.
+
+    Args:
+        request: The incoming ``/ready-public`` request.
+
+    Returns:
+        HTTP 200 with the qualifying descriptor id, or HTTP 503 when no
+        running public tunnel has a fresh handshake.
+    """
     state = request.app[_STATE_KEY]
     cutoff = datetime.now(UTC) - _PUBLIC_HANDSHAKE_MAX_AGE
     for running in state.running:
-        descriptor = running.loaded.descriptor
-        if descriptor.id not in state.public_route_ids or not running.server.is_running():
+        if not _is_public_ready_candidate(running, state.public_socks_join):
             continue
+        descriptor = running.loaded.descriptor
         try:
             counters = await asyncio.to_thread(read_wg_transfer_counters, descriptor.interface)
         except OSError:

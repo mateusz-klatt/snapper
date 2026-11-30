@@ -8,6 +8,7 @@ real ip routes.
 """
 
 import asyncio
+import json
 import signal
 from datetime import UTC
 from datetime import datetime
@@ -21,6 +22,7 @@ from aiohttp import web
 from yarl import URL
 
 from snapper.infrastructure.network import egress_sidecar
+from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_sidecar import _bring_down_safe
 from snapper.infrastructure.network.egress_sidecar import _bring_up_one
 from snapper.infrastructure.network.egress_sidecar import _bring_up_tunnels
@@ -65,12 +67,71 @@ def _make_descriptor(
     )
 
 
-def _make_loaded(tunnel_id: str = "wg-de-1") -> LoadedTunnel:
+def _make_loaded(
+    tunnel_id: str = "wg-de-1",
+    *,
+    socks5_listen_port: int = 1081,
+    interface: str = "wg-uk-1",
+) -> LoadedTunnel:
     """Helper — wrap a descriptor with placeholder secrets."""
     return LoadedTunnel(
-        descriptor=_make_descriptor(tunnel_id=tunnel_id),
+        descriptor=_make_descriptor(
+            tunnel_id=tunnel_id,
+            interface=interface,
+            socks5_listen_port=socks5_listen_port,
+        ),
         private_key="PRIVKEY",
         preshared_key=None,
+    )
+
+
+def _direct_route() -> dict[str, object]:
+    """Return the enabled direct route an enabled pool requires."""
+    return {"id": "default", "kind": "direct", "enabled": True}
+
+
+def _socks_route(route_id: str, port: int, *, enabled: bool = True) -> dict[str, object]:
+    """Return one SOCKS pool route bound to ``port``."""
+    return {
+        "id": route_id,
+        "kind": "socks5",
+        "proxy_url": f"socks5h://snapper-egress:{port}",
+        "enabled": enabled,
+    }
+
+
+def _pool_service(
+    routes: list[dict[str, object]],
+    *,
+    enabled: bool = True,
+    private_fallback_route_id: str | None = None,
+) -> MagicMock:
+    """Return a settings service whose cached pool is the given payload."""
+    service = MagicMock()
+    service.get_setting.return_value = {
+        "enabled": enabled,
+        "private_fallback_route_id": private_fallback_route_id,
+        "routes": routes,
+    }
+    return service
+
+
+def _running_tunnel(
+    tunnel_id: str,
+    port: int,
+    *,
+    server_running: bool = True,
+    interface: str = "wg-uk-1",
+) -> _RunningTunnel:
+    """Return one brought-up tunnel listening on ``port``."""
+    return _RunningTunnel(
+        loaded=_make_loaded(
+            tunnel_id,
+            socks5_listen_port=port,
+            interface=interface,
+        ),
+        server=MagicMock(is_running=MagicMock(return_value=server_running)),
+        tunnel_index=0,
     )
 
 
@@ -904,7 +965,9 @@ async def test_ready_public_requires_a_recent_handshake_on_a_running_tunnel(
             _make_request(
                 _SidecarState(
                     running=running,
-                    public_route_ids=frozenset(tunnel.loaded.descriptor.id for tunnel in running),
+                    public_socks_join=egress_sidecar._PublicSocksJoin(
+                        admitted_ports=frozenset({1081}),
+                    ),
                 )
             )
         )
@@ -945,10 +1008,260 @@ async def test_ready_public_excludes_ineligible_tunnels(reason: str) -> None:
         tunnel_index=0,
     )
     state = _SidecarState(
-        running=[running], public_route_ids=egress_sidecar._public_route_ids(service)
+        running=[running],
+        public_socks_join=egress_sidecar._public_socks_join(service),
     )
     handshake = WireGuardTransferCounters(tunnel_id, 0, 0, datetime.now(UTC))
     with patch.object(egress_sidecar, "read_wg_transfer_counters", return_value=handshake) as read:
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == 503
+    read.assert_not_called()
+
+
+def test_route_socks_port_ignores_routes_without_a_listen_port() -> None:
+    """SOCKS port extraction ignores routes that cannot name a listener.
+
+    Given: A direct route, a SOCKS route with no proxy URL, and a SOCKS URL
+        that does not include a port,
+    When: Each route is asked for its listen port,
+    Then: None of them yields a port, while a normal SOCKS URL does.
+    """
+    direct = RouteConfig(id="default", kind="direct")
+    missing_proxy = RouteConfig.model_construct(
+        id="broken",
+        kind="socks5",
+        proxy_url=None,
+        region=None,
+        exit_ip=None,
+        provider=None,
+        priority=0,
+        enabled=True,
+        allowed_exchanges=(),
+    )
+    portless = RouteConfig(
+        id="noport",
+        kind="socks5",
+        proxy_url="socks5h://snapper-egress",
+    )
+    present = RouteConfig(
+        id="vpn-de",
+        kind="socks5",
+        proxy_url="socks5h://snapper-egress:1082",
+    )
+    assert egress_sidecar._route_socks_port(direct) is None
+    assert egress_sidecar._route_socks_port(missing_proxy) is None
+    assert egress_sidecar._route_socks_port(portless) is None
+    assert egress_sidecar._route_socks_port(present) == 1082
+
+
+def test_public_socks_join_is_empty_without_an_enabled_pool() -> None:
+    """A missing or disabled pool admits no public SOCKS port.
+
+    Given: No egress pool setting, and a separate disabled pool,
+    When: The sidecar indexes public SOCKS ports,
+    Then: Both joins are empty.
+    """
+    absent = MagicMock()
+    absent.get_setting.return_value = None
+    disabled = _pool_service([_direct_route()], enabled=False)
+    empty = egress_sidecar._PublicSocksJoin()
+    assert egress_sidecar._public_socks_join(absent) == empty
+    assert egress_sidecar._public_socks_join(disabled) == empty
+
+
+def test_public_socks_join_admits_only_an_unambiguous_public_port() -> None:
+    """Only a unique enabled public SOCKS port is admitted.
+
+    Given: Route ids that do not match tunnel ids, one unique public port,
+        one private port, one disabled port, one portless SOCKS URL, and two
+        routes that share a port,
+    When: The sidecar indexes the pool,
+    Then: The unique public port is admitted and the shared port is ambiguous.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("vpn-de", 1082),
+            _socks_route("vpn-uk", 1081),
+            _socks_route("eset-off", 1083, enabled=False),
+            {
+                "id": "eset-noport",
+                "kind": "socks5",
+                "proxy_url": "socks5h://snapper-egress",
+                "enabled": True,
+            },
+            _socks_route("vpn-shared", 1084),
+            _socks_route("eset-shared", 1084),
+        ],
+        private_fallback_route_id="vpn-uk",
+    )
+    join = egress_sidecar._public_socks_join(service)
+    assert join.admitted_ports == frozenset({1082})
+    assert join.ambiguous_ports == {1084: ("vpn-shared", "eset-shared")}
+    assert 1081 not in join.admitted_ports
+    assert 1083 not in join.admitted_ports
+
+
+async def test_ready_public_accepts_fresh_port_match_beside_unhandshaked_tunnel() -> None:
+    """Differing ids still qualify a fresh port, and a silent peer does not block it.
+
+    Given: mullvad-uk1 has never handshaked on port 1082, and eset-ie1 on
+        interface wg-ie1 and port 1081 handshaked just now, while the pool
+        routes are vpn-uk and vpn-ie,
+    When: Public readiness is requested,
+    Then: HTTP 200 names eset-ie1.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("vpn-uk", 1082),
+            _socks_route("vpn-ie", 1081),
+        ]
+    )
+    state = _SidecarState(
+        running=[
+            _running_tunnel("mullvad-uk1", 1082, interface="wg-uk1"),
+            _running_tunnel("eset-ie1", 1081, interface="wg-ie1"),
+        ],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    now = datetime.now(UTC)
+    outcomes = [
+        WireGuardTransferCounters("wg-uk1", 0, 0, None),
+        WireGuardTransferCounters("wg-ie1", 0, 0, now),
+    ]
+    with patch.object(egress_sidecar, "read_wg_transfer_counters", side_effect=outcomes) as read:
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == 200
+    assert json.loads(response.text) == {"ready": True, "tunnel_id": "eset-ie1"}
+    assert read.call_count == 2
+
+
+async def test_ready_public_rejects_when_every_public_handshake_is_stale() -> None:
+    """Every stale public handshake leaves the sidecar unready.
+
+    Given: Two public tunnels whose ports match enabled routes and whose
+        handshakes are older than 180 seconds,
+    When: Public readiness is requested,
+    Then: The response is HTTP 503.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("vpn-uk", 1081),
+            _socks_route("eset-de", 1082),
+        ]
+    )
+    state = _SidecarState(
+        running=[
+            _running_tunnel("wg-uk-1", 1081, interface="wg-uk1"),
+            _running_tunnel("wg-de-1", 1082, interface="wg-de1"),
+        ],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    stale = datetime.now(UTC) - timedelta(seconds=181)
+    outcomes = [
+        WireGuardTransferCounters("wg-uk1", 0, 0, stale),
+        WireGuardTransferCounters("wg-de1", 0, 0, stale),
+    ]
+    with patch.object(egress_sidecar, "read_wg_transfer_counters", side_effect=outcomes) as read:
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == 503
+    assert json.loads(response.text) == {"ready": False}
+    assert read.call_count == 2
+
+
+@pytest.mark.parametrize("owner", ["private", "disabled"])
+async def test_ready_public_rejects_port_owned_only_by_private_or_disabled_route(
+    owner: str,
+) -> None:
+    """A port owned only by a private or disabled route is not public.
+
+    Given: A fresh tunnel whose listen port matches one SOCKS route, and that
+        route is either the private fallback or disabled,
+    When: Public readiness is requested,
+    Then: The response is HTTP 503 and the handshake is not read.
+    """
+    route_id = "vpn-uk" if owner == "private" else "eset-uk"
+    service = _pool_service(
+        [_direct_route(), _socks_route(route_id, 1081, enabled=owner != "disabled")],
+        private_fallback_route_id=route_id if owner == "private" else None,
+    )
+    state = _SidecarState(
+        running=[_running_tunnel("wg-uk-1", 1081, interface="wg-uk1")],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    fresh = WireGuardTransferCounters("wg-uk1", 0, 0, datetime.now(UTC))
+    with (
+        patch.object(egress_sidecar, "read_wg_transfer_counters", return_value=fresh) as read,
+        patch.object(egress_sidecar.logger, "warning") as warning,
+    ):
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == 503
+    read.assert_not_called()
+    warning.assert_not_called()
+
+
+async def test_ready_public_rejects_and_logs_an_ambiguous_port() -> None:
+    """Two routes that share a port cannot make that listener public.
+
+    Given: A fresh tunnel on port 1081 and two enabled public routes that both
+        use that port,
+    When: Public readiness is requested,
+    Then: The response is HTTP 503, the handshake is not read, and the log
+        names the tunnel id, interface, port, and route ids.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("vpn-uk", 1081),
+            _socks_route("eset-uk", 1081),
+        ]
+    )
+    state = _SidecarState(
+        running=[_running_tunnel("wg-uk-1", 1081, interface="wg-uk1")],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    fresh = WireGuardTransferCounters("wg-uk1", 0, 0, datetime.now(UTC))
+    with (
+        patch.object(egress_sidecar, "read_wg_transfer_counters", return_value=fresh) as read,
+        patch.object(egress_sidecar.logger, "warning") as warning,
+    ):
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == 503
+    read.assert_not_called()
+    assert warning.call_args.args == (
+        "sidecar: tunnel {} interface {} port {} matches multiple pool routes: {}",
+        "wg-uk-1",
+        "wg-uk1",
+        1081,
+        "vpn-uk,eset-uk",
+    )
+    logged = " ".join(str(part) for part in warning.call_args.args)
+    assert "PRIVKEY" not in logged
+    assert "A" * 44 not in logged
+
+
+async def test_ready_public_rejects_an_id_match_whose_port_differs() -> None:
+    """A shared id does not admit a tunnel whose SOCKS port differs.
+
+    Given: The pool route id equals the tunnel id, but the route proxy port
+        is 1099 while the tunnel listens on 1081,
+    When: Public readiness is requested for a fresh handshake,
+    Then: The response is HTTP 503 and the handshake is not read.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("wg-uk-1", 1099),
+        ]
+    )
+    state = _SidecarState(
+        running=[_running_tunnel("wg-uk-1", 1081, interface="wg-uk1")],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    fresh = WireGuardTransferCounters("wg-uk1", 0, 0, datetime.now(UTC))
+    with patch.object(egress_sidecar, "read_wg_transfer_counters", return_value=fresh) as read:
         response = await egress_sidecar._handle_ready_public(_make_request(state))
     assert response.status == 503
     read.assert_not_called()
