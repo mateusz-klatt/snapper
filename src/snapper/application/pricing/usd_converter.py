@@ -6,19 +6,19 @@ base-denominated multiplier; inverse contracts use quote-denominated value per
 contract independently of the current underlying price. Missing derivative
 semantics never fall back to spot arithmetic.
 
-The live candle pipeline supplies the primary price for the main instrument
+The live candle pipeline supplies the price for the main instrument
 and each FX plane. The newest active 1m candle supplies the sole evidence for
 its instrument, including ``calculated``, ``native``, ``synthesized``, and
 provisional ``complete=False`` bars. Freshness uses the bar's close time
 (``open_at + 60s``, capped at ``now`` for the current minute, with ``open_at``
 retained for future-opened bars). This keeps historical backfills and repairs
-from refreshing old bars. The active ``market_snapshots`` row is a deprecated,
-transitional fallback available only for instruments without active 1m candles.
+from refreshing old bars.
 
 Non-USD quotes require an independently evidenced current direct or inverse
-forex plane against USD. The newest usable plane supplies the rate. Disagreeing
-normalized rates at the newest timestamp cause ``fx_plane_conflict``. FX evidence
-is reread on every conversion. Contract notional measures exposure.
+forex plane against USD. At the newest usable candle timestamp, planes with
+disagreeing rates are excluded and the position-display venue order ranks the
+remaining planes. FX evidence is reread on every conversion. Contract notional
+measures exposure.
 
 Cache + staleness:
 In-process TTL cache (60s) keyed by ``instrument_public_id`` stores
@@ -34,10 +34,11 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
-from datetime import timedelta
 from decimal import Decimal
 from decimal import DecimalException
 
+from snapper.application.portfolio.pnl_timeline_service import _fx_plane_tiebreak
+from snapper.core import candle_price
 from snapper.core.contract_valuation import ContractValuation
 from snapper.core.contract_valuation import InverseContractValuation
 from snapper.core.contract_valuation import LinearContractValuation
@@ -48,13 +49,11 @@ from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import UsdFxCandleCandidateRow
-from snapper.data.repository_types import UsdFxSnapshotCandidateRow
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_ETL_VERSION
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_SOURCE
 
 CACHE_TTL_SECONDS = 60
-CANDLE_INTERVAL_SECONDS = 60
-STALENESS_THRESHOLD_SECONDS = 300
+STALENESS_THRESHOLD_SECONDS = candle_price.STALENESS_THRESHOLD_SECONDS
 MAX_FUTURE_SKEW_SECONDS = 5
 
 
@@ -65,16 +64,14 @@ class PriceUnavailableError(Exception):
     error_code ``caps_price_unavailable`` with appropriate context.
     Reasons
         ``instrument_not_found``: no active Instrument row.
-        ``snapshot_missing``: Instrument exists but neither an active
-          1m candle nor an active MarketSnapshot row exists.
-        ``last_price_null``: the applicable snapshot fallback has NULL ``last_price``.
+        ``snapshot_missing``: Instrument exists but has no active 1m candle (legacy code).
         ``price_stale``: the selected price violates the 300s age or 5s future-skew bounds.
-        ``fx_snapshot_missing``: no eligible active forex 1m candle or
-          snapshot exists against USD.
+        ``fx_snapshot_missing``: no eligible active forex 1m candle exists against USD (legacy code).
         ``fx_price_stale``: no FX rate satisfies the age and clock-skew bounds.
         ``fx_price_invalid``: no positive finite FX rate or final USD value.
-        ``fx_plane_conflict``: newest FX planes disagree after normalization.
-        ``last_price_invalid``: price is nonpositive or nonfinite.
+        ``fx_plane_conflict``: every FX plane at the newest usable timestamp
+          has disagreeing normalized rates.
+        ``last_price_invalid``: candle close is null, nonpositive or nonfinite.
         ``invalid_quantity``: quantity is not a nonnegative finite Decimal.
         ``contract_valuation_unavailable``: payoff, currency or unit evidence
           is missing, superseded or uncertified.
@@ -109,41 +106,9 @@ class _CacheEntry:
 class _FxRate:
     """Normalized USD-per-quote rate retaining raw price and orientation evidence."""
 
-    candidate: UsdFxSnapshotCandidateRow
+    candidate: UsdFxCandleCandidateRow
+    timestamp: datetime
     rate: Decimal
-
-
-@dataclass(frozen=True)
-class _MainPriceCandidate:
-    """Parsed main-instrument price with its raw timestamp and source kind."""
-
-    price: Decimal
-    raw_timestamp: datetime
-    is_candle: bool
-
-
-def _candle_evidence_timestamp(open_at: datetime, now: datetime) -> datetime:
-    """Return the freshness reference for a 1m candle opened at ``open_at``.
-
-    A 1m candle opened at ``T`` covers market activity through ``T + 60s``.
-    For completed bars (``T + 60s <= now``) the effective time is ``T + 60s``.
-    For an in-progress current-minute bar (``T <= now < T + 60s``), capping at
-    ``now`` prevents the unelapsed portion of the minute from tripping
-    :data:`MAX_FUTURE_SKEW_SECONDS`. Future-opened bars (``T > now``) retain
-    ``open_at`` so excessive clock skew fails closed. Naive datetimes pass
-    through unchanged so :func:`_assert_timestamp_fresh` rejects them.
-
-    Args:
-        open_at: Candle interval start timestamp.
-        now: Evaluation wall-clock timestamp (UTC-aware).
-
-    Returns:
-        Effective UTC timestamp for freshness checks and FX plane comparison.
-    """
-    if open_at.utcoffset() is None:
-        return open_at
-    close_at = open_at + timedelta(seconds=CANDLE_INTERVAL_SECONDS)
-    return max(open_at, min(close_at, now))
 
 
 def _parse_positive_decimal(raw_price: object) -> Decimal | None:
@@ -169,156 +134,133 @@ def _parse_positive_decimal(raw_price: object) -> Decimal | None:
 def _assert_timestamp_fresh(
     timestamp: datetime, now: datetime, instrument_public_id: str, reason: str
 ) -> None:
-    """Refuse naive, expired and excessively future-dated snapshot evidence."""
+    """Refuse naive, expired and excessively future-dated candle evidence."""
     try:
         if timestamp.utcoffset() is None:
-            raise ValueError("Snapshot timestamp must be timezone-aware")
+            raise ValueError("Candle timestamp must be timezone-aware")
         age = (now - timestamp).total_seconds()
     except (TypeError, ValueError, OverflowError) as exc:
         raise PriceUnavailableError(reason, instrument_public_id, "invalid timestamp") from exc
     if not -MAX_FUTURE_SKEW_SECONDS <= age <= STALENESS_THRESHOLD_SECONDS:
-        raise PriceUnavailableError(reason, instrument_public_id, f"snapshot age={age}s")
+        raise PriceUnavailableError(reason, instrument_public_id, f"candle age={age}s")
 
 
-def _normalized_fx_rate(candidate: UsdFxSnapshotCandidateRow) -> _FxRate | None:
+def _normalized_fx_rate(candidate: UsdFxCandleCandidateRow, now: datetime) -> _FxRate | None:
     """Normalize a positive raw FX price before comparison across orientations."""
-    raw = _parse_positive_decimal(candidate["last_price"])
+    raw = _parse_positive_decimal(candidate["close"])
     if raw is None:
         return None
     try:
         rate = Decimal(1) / raw if candidate["base"] == "USD" else raw
         if not rate.is_finite() or rate <= 0:
             return None
-        return _FxRate(candidate, rate)
+        return _FxRate(
+            candidate,
+            candle_price.candle_evidence_timestamp(candidate["open_at"], now),
+            rate,
+        )
     except DecimalException:
         return None
 
 
-def _merge_fx_candidates(
-    snapshot_rows: list[UsdFxSnapshotCandidateRow],
-    candle_rows: list[UsdFxCandleCandidateRow],
-    now: datetime,
-) -> list[UsdFxSnapshotCandidateRow]:
-    """Keep candles and deprecated transitional snapshots for candleless FX planes.
-
-    Args:
-        snapshot_rows: Active FX rows from ``market_snapshots``.
-        candle_rows: Newest active 1m candle FX rows from ``candles``.
-        now: Evaluation wall-clock timestamp (UTC-aware).
-
-    Returns:
-        One candidate per eligible instrument, before price and freshness checks.
-    """
-    candle_planes = {row["instrument_public_id"] for row in candle_rows}
-    snapshot_fallbacks = [
-        row for row in snapshot_rows if row["instrument_public_id"] not in candle_planes
-    ]
-    candle_candidates: list[UsdFxSnapshotCandidateRow] = [
-        {
-            "snapshot_public_id": f"candle:{row['candle_public_id']}",
-            "instrument_public_id": row["instrument_public_id"],
-            "exchange": row["exchange"],
-            "base": row["base"],
-            "quote": row["quote"],
-            "last_price": row["close"],
-            "timestamp": _candle_evidence_timestamp(row["open_at"], now),
-        }
-        for row in candle_rows
-    ]
-    return [*snapshot_fallbacks, *candle_candidates]
-
-
 def _collect_main_candidate(
-    snapshot_row: tuple[float | None, datetime] | None,
-    candle_row: ActiveCandlePriceRow | None,
-    instrument_public_id: str,
-) -> _MainPriceCandidate:
-    """Validate the candle or use the deprecated transitional snapshot fallback.
+    candle_row: ActiveCandlePriceRow | None, instrument_public_id: str
+) -> tuple[Decimal, datetime]:
+    """Extract the newest candle's positive close and interval start.
 
     Args:
-        snapshot_row: Active ``(last_price, timestamp)`` tuple, or ``None``.
-        candle_row: Newest active 1m candle row, or ``None``.
+        candle_row: Newest active 1m candle, if present.
         instrument_public_id: Identity attached to any refusal.
 
     Returns:
-        The primary or fallback price before its freshness check.
+        Parsed close and interval start.
 
     Raises:
-        PriceUnavailableError: If the selected price is missing, null, or invalid.
+        PriceUnavailableError: If the candle is missing or the close is invalid.
     """
-    is_candle = candle_row is not None
-    raw_price: float | None
-    if candle_row is not None:
-        raw_price, raw_timestamp = candle_row["close"], candle_row["open_at"]
-    else:
-        if snapshot_row is None:
-            raise PriceUnavailableError("snapshot_missing", instrument_public_id)
-        raw_price, raw_timestamp = snapshot_row
-        if raw_price is None:
-            raise PriceUnavailableError("last_price_null", instrument_public_id)
-    price = _parse_positive_decimal(raw_price)
+    if candle_row is None:
+        raise PriceUnavailableError("snapshot_missing", instrument_public_id)
+    price = _parse_positive_decimal(candle_row["close"])
     if price is None:
         raise PriceUnavailableError("last_price_invalid", instrument_public_id)
-    return _MainPriceCandidate(price, raw_timestamp, is_candle)
-
-
-def _select_main_candidate(
-    candidate: _MainPriceCandidate,
-    now: datetime,
-    instrument_public_id: str,
-) -> tuple[Decimal, datetime]:
-    """Check the freshness of the selected main-leg price.
-
-    Args:
-        candidate: Positive finite price from the chosen main-leg source.
-        now: Wall-clock evaluation time after all repository awaits.
-        instrument_public_id: Identity attached to any refusal.
-
-    Returns:
-        The validated price and its evidence timestamp.
-
-    Raises:
-        PriceUnavailableError: If the evidence violates the age or skew bounds.
-    """
-    evidence_ts = (
-        _candle_evidence_timestamp(candidate.raw_timestamp, now)
-        if candidate.is_candle
-        else candidate.raw_timestamp
-    )
-    _assert_timestamp_fresh(evidence_ts, now, instrument_public_id, "price_stale")
-    return candidate.price, evidence_ts
+    return price, candle_row["open_at"]
 
 
 def _select_fx_rate(
-    rows: list[UsdFxSnapshotCandidateRow],
+    rows: list[UsdFxCandleCandidateRow],
     now: datetime,
     instrument_public_id: str,
     currency: str,
 ) -> _FxRate:
-    """Select the newest usable plane, refusing disagreeing normalized rates."""
+    """Select the newest usable FX rate from active 1m candles.
+
+    Discard planes with disagreeing rates at the newest usable timestamp.
+    Rank the remaining planes by the position-display fiat venue order. For PLN,
+    Walutomat comes first. Other venues sort lexically. Within a venue, direct
+    currency-to-USD orientation comes first, followed by instrument and candle IDs.
+
+    Args:
+        rows: Latest active 1m candles for the eligible USD FX instruments.
+        now: Final evaluation time for evidence freshness.
+        instrument_public_id: Submitted instrument identity for error context.
+        currency: Non-USD quote currency to convert.
+
+    Returns:
+        The elected USD-per-quote rate with its source evidence.
+
+    Raises:
+        PriceUnavailableError: If no usable rate exists or every plane at the
+            newest usable timestamp carries disagreeing rates.
+    """
     if not rows:
         raise PriceUnavailableError(
             "fx_snapshot_missing", instrument_public_id, f"quote={currency}"
         )
-    normalized = [rate for row in rows if (rate := _normalized_fx_rate(row)) is not None]
+    normalized = [rate for row in rows if (rate := _normalized_fx_rate(row, now)) is not None]
     if not normalized:
         raise PriceUnavailableError("fx_price_invalid", instrument_public_id)
     fresh: list[_FxRate] = []
     for rate in normalized:
         try:
-            _assert_timestamp_fresh(
-                rate.candidate["timestamp"], now, instrument_public_id, "fx_price_stale"
-            )
+            _assert_timestamp_fresh(rate.timestamp, now, instrument_public_id, "fx_price_stale")
         except PriceUnavailableError:
             continue
         fresh.append(rate)
     if not fresh:
         raise PriceUnavailableError("fx_price_stale", instrument_public_id)
-    newest = max(rate.candidate["timestamp"] for rate in fresh)
-    planes = [rate for rate in fresh if rate.candidate["timestamp"] == newest]
-    if len({rate.rate for rate in planes}) != 1:
+    newest = max(rate.timestamp for rate in fresh)
+    agreeing = _drop_conflicting_planes([rate for rate in fresh if rate.timestamp == newest])
+    if not agreeing:
         raise PriceUnavailableError("fx_plane_conflict", instrument_public_id)
-    return min(planes, key=lambda rate: rate.candidate["snapshot_public_id"])
+    return min(
+        agreeing,
+        key=lambda rate: (
+            _fx_plane_tiebreak(_plane(rate), "USD", prefer_walutomat=currency == "PLN"),
+            rate.candidate["instrument_public_id"],
+            rate.candidate["candle_public_id"],
+        ),
+    )
+
+
+def _plane(rate: _FxRate) -> tuple[str, str, str]:
+    """Return the oriented venue key used by the position display."""
+    candidate = rate.candidate
+    return candidate["base"], candidate["quote"], candidate["exchange"]
+
+
+def _drop_conflicting_planes(rates: list[_FxRate]) -> list[_FxRate]:
+    """Remove every oriented venue plane whose equally recent rows disagree.
+
+    Args:
+        rates: Normalized rates that share the newest usable timestamp.
+
+    Returns:
+        The rates whose plane carries a single agreeing rate.
+    """
+    plane_rates: dict[tuple[str, str, str], set[Decimal]] = {}
+    for rate in rates:
+        plane_rates.setdefault(_plane(rate), set()).add(rate.rate)
+    return [rate for rate in rates if len(plane_rates[_plane(rate)]) == 1]
 
 
 def _require_contract_evidence(
@@ -467,19 +409,16 @@ class USDConverter:
         """
         entry = await self._price_entry(instrument_public_id)
         currency = entry.valuation_metadata["quote"]
-        fx_snapshots: list[UsdFxSnapshotCandidateRow] = []
         fx_candles: list[UsdFxCandleCandidateRow] = []
         if currency != "USD":
-            fx_snapshots = await self._repository.get_active_usd_fx_snapshot_candidates(currency)
             fx_candles = await self._repository.get_active_usd_fx_candle_candidates(currency)
         now = self._now()
         self._assert_fresh(entry, now, instrument_public_id)
         notional = self._notional(entry, quantity, now, instrument_public_id)
         if currency == "USD":
             return notional
-        rows = _merge_fx_candidates(fx_snapshots, fx_candles, now)
         try:
-            rate = _select_fx_rate(rows, now, instrument_public_id, currency)
+            rate = _select_fx_rate(fx_candles, now, instrument_public_id, currency)
             result = notional * rate.rate
             if not result.is_finite():
                 raise ValueError("USD notional must be finite")
@@ -577,31 +516,26 @@ class USDConverter:
         sentinel filter) — a caller-clock temporal read here could
         miss a freshly-written active row when this process's clock
         lags the writer's bus time (the Phase-0 kill-switch clock-skew
-        class of bug). The deprecated transitional snapshot fallback is read
-        only when no active 1m candle exists. Freshness is checked against
-        ``self._now()`` after the repository reads finish.
+        class of bug). Freshness is checked after the repository reads finish.
         """
         quote = await self._repository.get_active_instrument_quote_currency(instrument_public_id)
         if quote is None:
             raise PriceUnavailableError("instrument_not_found", instrument_public_id)
         candle_row = await self._repository.get_active_latest_1m_candle_price(instrument_public_id)
-        snapshot_row = (
-            await self._repository.get_active_market_snapshot_price(instrument_public_id)
-            if candle_row is None
-            else None
-        )
-        candidate = _collect_main_candidate(snapshot_row, candle_row, instrument_public_id)
+        price, open_at = _collect_main_candidate(candle_row, instrument_public_id)
         metadata = await self._repository.get_active_instrument_valuation_metadata(
             instrument_public_id
         )
         if metadata is None or metadata["quote"] != quote:
             raise PriceUnavailableError("instrument_not_found", instrument_public_id)
-        chosen_price, chosen_ts = _select_main_candidate(
-            candidate, self._now(), instrument_public_id
+        evaluated_at = self._now()
+        evidence_timestamp = candle_price.candle_evidence_timestamp(open_at, evaluated_at)
+        _assert_timestamp_fresh(
+            evidence_timestamp, evaluated_at, instrument_public_id, "price_stale"
         )
         entry = _CacheEntry(
-            last_price=chosen_price,
-            evidence_timestamp=chosen_ts,
+            last_price=price,
+            evidence_timestamp=evidence_timestamp,
             cached_at=now,
             valuation_metadata=metadata,
         )

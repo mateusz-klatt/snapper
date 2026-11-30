@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.core.types import ExchangeEnum
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
@@ -20,6 +21,10 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
+from snapper.infrastructure.network import egress_pool
+from snapper.infrastructure.network.egress_models import EgressPoolConfig
+from snapper.infrastructure.network.egress_models import RouteConfig
+from snapper.infrastructure.network.egress_pool import EgressPool
 
 
 def _trade(at: datetime, symbol: str = "BTC-USD") -> TradeUpdate:
@@ -28,8 +33,13 @@ def _trade(at: datetime, symbol: str = "BTC-USD") -> TradeUpdate:
 
 
 def _client() -> KrakenExchangeClient:
-    """Prepare only the transport and candle state used by these isolated unit paths."""
+    """Build a Kraken client fixture with isolated transport and candle state.
+
+    Returns:
+        The client with empty candle buffers and no live connections.
+    """
     client = KrakenExchangeClient.__new__(KrakenExchangeClient)
+    client.exchange_name = ExchangeEnum.KRAKEN
     client.api_key = ""
     client.api_secret = ""
     client._subscription_cache = {}
@@ -303,12 +313,18 @@ async def test_new_sdk_connection_resets_candle_trust_before_start(
 ) -> None:
     """A new SDK client starts without prior-generation candle state.
 
-    Given: The previous generation retains trusted and queued candles,
+    Given: A healthy public VPN and trusted, queued candles from the last generation,
     When: A new actual SDK client starts,
     Then: Its start callback sees neither retained nor queued old-generation data.
     """
     client = _client()
     _seed_old_generation(client)
+    pool = EgressPool(
+        EgressPoolConfig(
+            routes=[RouteConfig(id="vpn", kind="socks5", proxy_url="socks5h://egress:1081")]
+        )
+    )
+    monkeypatch.setattr(egress_pool, "_POOL_HOLDER", [pool])
 
     async def start() -> None:
         assert client._trade_built_candle_queue.empty()
