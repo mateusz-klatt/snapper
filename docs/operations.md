@@ -1396,8 +1396,11 @@ contracts (`MNQU6-CME` = Sep 26, etc.) and must be rotated before the
   The application command loads the public egress pool and refuses with
   `AllRoutesQuarantinedError` when none is available; it does not fall
   back to the host address. The curl below is an operator probe of the
-  upstream payload, not the application path. Verify
-  `curl -H 'Origin: https://pro.kraken.com' -H 'Referer: https://pro.kraken.com/' \
+  upstream payload, not the application path. Run it from inside the
+  compose network, so that it leaves through a public tunnel's SOCKS port
+  (see [snapper-egress.md](snapper-egress.md)) and never from the host
+  address. Verify
+  `curl --socks5-hostname snapper-egress:1081 -H 'Origin: https://pro.kraken.com' -H 'Referer: https://pro.kraken.com/' \
    'https://iapi.kraken.com/api/internal/markets/all/futures-contracts?delayed=true' | head -c 200`
   returns JSON with `result.data[...]`, not `result:null,errors:[...]`.
 - **WS disconnect loops on `ws-equities.kraken.com`**: inspect Kraken
