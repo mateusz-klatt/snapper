@@ -50,7 +50,7 @@ class StrategyFactory:
         return sorted(
             name
             for name, strategy_class in cls.STRATEGY_CLASSES.items()
-            if not getattr(strategy_class, "EXCLUDED_FROM_BACKTEST", False)
+            if getattr(strategy_class, "EXCLUDED_FROM_BACKTEST", False) is not True
         )
 
     @classmethod
@@ -72,7 +72,7 @@ class StrategyFactory:
                 f"Unknown strategy class '{name}'. Available: {available or 'none registered'}"
             )
         marker = getattr(cls.STRATEGY_CLASSES[name], "EXCLUDED_FROM_BACKTEST", False)
-        if marker:
+        if marker is True:
             raise ValueError(f"Strategy class '{name}' is not available for backtests")
         return name
 
