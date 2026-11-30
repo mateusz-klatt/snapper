@@ -255,6 +255,7 @@ __all__ = [
     "Execution",
     "Position",
     "Signal",
+    "OneshotRoundtripJournal",
     "User",
     "UserLoginEvent",
     "Setting",
@@ -6579,6 +6580,61 @@ class ContractAccountingEvent(TemporalMixin, Base):
     unit_snapshot_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
     content_digest: Mapped[str] = mapped_column(String(64))
     canonical_payload: Mapped[str] = mapped_column(Text)
+
+
+CK_ONESHOT_ROUNDTRIP_PHASE = "phase IN ('buy_sent', 'buy_filled', 'sell_sent', 'done')"
+CK_ONESHOT_ROUNDTRIP_OUTCOME = (
+    "(phase = 'done' AND outcome IN ('success', 'incident')) OR "
+    "(phase != 'done' AND outcome IS NULL)"
+)
+CK_ONESHOT_ROUNDTRIP_SELL_SIGNAL = "(phase != 'sell_sent' OR sell_signal_public_id IS NOT NULL)"
+CK_ONESHOT_ROUNDTRIP_EXIT_DEADLINE = (
+    "(phase NOT IN ('buy_filled', 'sell_sent') OR exit_deadline IS NOT NULL)"
+)
+
+
+class OneshotRoundtripJournal(Base):
+    """Durable one-shot round trip for a single strategy name.
+
+    Absence of a row means the round trip has not started. The unique
+    strategy name is the claim. A fresh configured name is required for
+    each approved run. Terminal ``done`` rows keep ``success`` or
+    ``incident`` so an operator can reconcile exposure after the process
+    goes idle.
+    """
+
+    __tablename__ = "oneshot_roundtrip_journal"
+    __table_args__ = (
+        UniqueConstraint("strategy_name", name="uq_oneshot_roundtrip_strategy_name"),
+        CheckConstraint(CK_ONESHOT_ROUNDTRIP_PHASE, name="ck_oneshot_roundtrip_phase"),
+        CheckConstraint(CK_ONESHOT_ROUNDTRIP_OUTCOME, name="ck_oneshot_roundtrip_outcome"),
+        CheckConstraint(CK_ONESHOT_ROUNDTRIP_SELL_SIGNAL, name="ck_oneshot_roundtrip_sell_signal"),
+        CheckConstraint(
+            CK_ONESHOT_ROUNDTRIP_EXIT_DEADLINE, name="ck_oneshot_roundtrip_exit_deadline"
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    strategy_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    phase: Mapped[str] = mapped_column(String(16), nullable=False)
+    outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    incident_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    exchange: Mapped[str] = mapped_column(String(32), nullable=False)
+    instrument: Mapped[str] = mapped_column(String(64), nullable=False)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    operator_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    quantity_text: Mapped[str] = mapped_column(String(64), nullable=False)
+    max_order_base_qty_text: Mapped[str] = mapped_column(String(64), nullable=False)
+    buy_signal_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    buy_deadline: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    buy_command_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    sell_signal_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    exit_deadline: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    sell_command_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    proven_long_text: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
 
 
 @event.listens_for(AccountingRawReceipt.__table__, "after_create")
