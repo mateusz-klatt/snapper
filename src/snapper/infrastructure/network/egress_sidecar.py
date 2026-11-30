@@ -48,6 +48,7 @@ from loguru import logger
 from snapper.application.services.settings import SettingsService
 from snapper.infrastructure.network import wg_control
 from snapper.infrastructure.network.egress_models import RouteConfig
+from snapper.infrastructure.network.egress_pool import _extract_proxy_host
 from snapper.infrastructure.network.egress_pool import _extract_proxy_port
 from snapper.infrastructure.network.egress_pool import load_egress_pool_config
 from snapper.infrastructure.network.egress_transfer_observability import EgressTransferPublisher
@@ -88,7 +89,11 @@ _MIN_TRANSFER_INTERVAL_SECONDS: Final[float] = 0.001
 
 
 _PUBLIC_HANDSHAKE_MAX_AGE = timedelta(seconds=180)
-"""Maximum age of a WireGuard handshake used as a public readiness signal."""
+"""Exclusive upper bound for a public WireGuard handshake age.
+
+A handshake is fresh only while its age is strictly below this limit.
+An age of exactly 180 seconds is not fresh.
+"""
 
 _NO_AMBIGUOUS_PORTS: Mapping[int, tuple[str, ...]] = MappingProxyType(dict[int, tuple[str, ...]]())
 """Ambiguous-port map used when no pool routes share a SOCKS port."""
@@ -228,20 +233,44 @@ async def run_sidecar(
     return 0
 
 
-def _route_socks_port(route: RouteConfig) -> int | None:
-    """Return the SOCKS listen port declared by one pool route.
+def _effective_pool_routes(routes: list[RouteConfig]) -> tuple[RouteConfig, ...]:
+    """Keep the last row for each route id, matching ``EgressPool``.
+
+    ``EgressPool`` builds ``route.id`` to state with a dict comprehension,
+    so a later row replaces an earlier row with the same id before enabled
+    state is read.
 
     Args:
-        route: One route from the startup egress pool configuration.
+        routes: Declared pool routes in setting order.
 
     Returns:
-        The proxy port for a SOCKS5 route, or None for direct routes,
-        missing proxy URLs, and URLs that do not name a port.
+        One route per id, in first-seen order, using each id's last row.
+    """
+    by_id: dict[str, RouteConfig] = {}
+    for route in routes:
+        by_id[route.id] = route
+    return tuple(by_id.values())
+
+
+def _usable_socks_port(route: RouteConfig) -> int | None:
+    """Return the listen port when the pool would keep the proxy URL.
+
+    This mirrors the static half of SOCKS preflight: a route is unusable
+    unless it is SOCKS5 and its proxy URL has both a host and a port. A
+    hostless URL such as ``socks5h://:1081`` is auto-disabled by the pool.
+
+    Args:
+        route: One effective pool route.
+
+    Returns:
+        The listen port, or None when the pool would reject the URL.
     """
     if route.kind != "socks5":
         return None
     proxy_url = route.proxy_url
     if proxy_url is None:
+        return None
+    if _extract_proxy_host(proxy_url) is None:
         return None
     return _extract_proxy_port(proxy_url)
 
@@ -263,10 +292,12 @@ def _is_enabled_public_route(route: RouteConfig, private_fallback_route_id: str 
 def _public_socks_join(settings_service: SettingsService) -> _PublicSocksJoin:
     """Index pool routes by SOCKS port for public tunnel readiness.
 
-    Descriptor ids are ignored. A port is admitted only when exactly one
-    route claims it and that route is an enabled public SOCKS route. Two
-    routes that share a port make it ambiguous. A disabled pool or a missing
-    configuration admits nothing.
+    Rows are resolved like ``EgressPool``: the last row for an id wins,
+    before enabled state is considered. A port is admitted only when exactly
+    one resolved route has a host and port the pool would keep, and that
+    route is an enabled public SOCKS route. Two such routes that share a
+    port make it ambiguous. A disabled pool or a missing configuration
+    admits nothing.
 
     Args:
         settings_service: Service holding the cached ``egress_pool`` setting.
@@ -280,8 +311,8 @@ def _public_socks_join(settings_service: SettingsService) -> _PublicSocksJoin:
         return _PublicSocksJoin()
     claims: dict[int, list[str]] = {}
     eligible: set[int] = set()
-    for route in config.routes:
-        port = _route_socks_port(route)
+    for route in _effective_pool_routes(config.routes):
+        port = _usable_socks_port(route)
         if port is None:
             continue
         claims.setdefault(port, []).append(route.id)
@@ -543,6 +574,20 @@ async def _handle_ready(request: web.Request) -> web.Response:
     )
 
 
+def _handshake_age_is_fresh(handshake_at: datetime, now: datetime) -> bool:
+    """Return whether one handshake is strictly younger than the public limit.
+
+    Args:
+        handshake_at: Latest WireGuard handshake timestamp.
+        now: Instant captured once for every tunnel in the request.
+
+    Returns:
+        True when ``now - handshake_at`` is strictly below
+        ``_PUBLIC_HANDSHAKE_MAX_AGE``. An age of exactly 180 seconds is stale.
+    """
+    return now - handshake_at < _PUBLIC_HANDSHAKE_MAX_AGE
+
+
 def _is_public_ready_candidate(running: _RunningTunnel, join: _PublicSocksJoin) -> bool:
     """Return whether a running tunnel may satisfy public readiness.
 
@@ -580,9 +625,10 @@ async def _handle_ready_public(request: web.Request) -> web.Response:
 
     A running tunnel qualifies when its ``socks5_listen_port`` equals the
     proxy port of exactly one enabled public SOCKS route and that peer's
-    latest handshake is within ``_PUBLIC_HANDSHAKE_MAX_AGE``. Pool route ids
-    are not compared to descriptor ids. One tunnel that has never handshaked
-    does not block another fresh public tunnel.
+    handshake age is strictly below ``_PUBLIC_HANDSHAKE_MAX_AGE``. One
+    ``now`` is captured for every tunnel. Pool route ids are not compared
+    to descriptor ids. One tunnel that has never handshaked does not block
+    another fresh public tunnel.
 
     Args:
         request: The incoming ``/ready-public`` request.
@@ -592,7 +638,7 @@ async def _handle_ready_public(request: web.Request) -> web.Response:
         running public tunnel has a fresh handshake.
     """
     state = request.app[_STATE_KEY]
-    cutoff = datetime.now(UTC) - _PUBLIC_HANDSHAKE_MAX_AGE
+    now = datetime.now(UTC)
     for running in state.running:
         if not _is_public_ready_candidate(running, state.public_socks_join):
             continue
@@ -603,7 +649,7 @@ async def _handle_ready_public(request: web.Request) -> web.Response:
             logger.warning("sidecar: could not read public handshake for {}", descriptor.id)
             continue
         handshake = counters.latest_handshake_at if counters is not None else None
-        if handshake is not None and handshake >= cutoff:
+        if handshake is not None and _handshake_age_is_fresh(handshake, now):
             return web.json_response({"ready": True, "tunnel_id": descriptor.id})
     return web.json_response({"ready": False}, status=503)
 

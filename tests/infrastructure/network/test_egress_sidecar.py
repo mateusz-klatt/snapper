@@ -1018,13 +1018,13 @@ async def test_ready_public_excludes_ineligible_tunnels(reason: str) -> None:
     read.assert_not_called()
 
 
-def test_route_socks_port_ignores_routes_without_a_listen_port() -> None:
-    """SOCKS port extraction ignores routes that cannot name a listener.
+def test_usable_socks_port_requires_the_host_and_port_preflight_keeps() -> None:
+    """Only a SOCKS URL with a host and a port can join a tunnel.
 
-    Given: A direct route, a SOCKS route with no proxy URL, and a SOCKS URL
-        that does not include a port,
-    When: Each route is asked for its listen port,
-    Then: None of them yields a port, while a normal SOCKS URL does.
+    Given: A direct route, a SOCKS route with no proxy URL, a URL with no
+        port, and a hostless URL such as socks5h://:1081,
+    When: Each route is asked for the port the pool would keep,
+    Then: None of those URLs yields a port, while a normal SOCKS URL does.
     """
     direct = RouteConfig(id="default", kind="direct")
     missing_proxy = RouteConfig.model_construct(
@@ -1043,15 +1043,21 @@ def test_route_socks_port_ignores_routes_without_a_listen_port() -> None:
         kind="socks5",
         proxy_url="socks5h://snapper-egress",
     )
+    hostless = RouteConfig(
+        id="vpn-bare",
+        kind="socks5",
+        proxy_url="socks5h://:1081",
+    )
     present = RouteConfig(
         id="vpn-de",
         kind="socks5",
         proxy_url="socks5h://snapper-egress:1082",
     )
-    assert egress_sidecar._route_socks_port(direct) is None
-    assert egress_sidecar._route_socks_port(missing_proxy) is None
-    assert egress_sidecar._route_socks_port(portless) is None
-    assert egress_sidecar._route_socks_port(present) == 1082
+    assert egress_sidecar._usable_socks_port(direct) is None
+    assert egress_sidecar._usable_socks_port(missing_proxy) is None
+    assert egress_sidecar._usable_socks_port(portless) is None
+    assert egress_sidecar._usable_socks_port(hostless) is None
+    assert egress_sidecar._usable_socks_port(present) == 1082
 
 
 def test_public_socks_join_is_empty_without_an_enabled_pool() -> None:
@@ -1265,3 +1271,120 @@ async def test_ready_public_rejects_an_id_match_whose_port_differs() -> None:
         response = await egress_sidecar._handle_ready_public(_make_request(state))
     assert response.status == 503
     read.assert_not_called()
+
+
+async def test_ready_public_rejects_a_hostless_proxy_url() -> None:
+    """A hostless SOCKS URL cannot make the sidecar publicly ready.
+
+    Given: An enabled public route whose proxy URL is socks5h://:1081 and a
+        fresh tunnel listening on port 1081,
+    When: Public readiness is requested,
+    Then: The response is HTTP 503 and the handshake is not read.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            {
+                "id": "vpn-ie",
+                "kind": "socks5",
+                "proxy_url": "socks5h://:1081",
+                "enabled": True,
+            },
+        ]
+    )
+    state = _SidecarState(
+        running=[_running_tunnel("eset-ie1", 1081, interface="wg-ie1")],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    fresh = WireGuardTransferCounters("wg-ie1", 0, 0, datetime(2026, 6, 22, 12, 0, tzinfo=UTC))
+    with patch.object(egress_sidecar, "read_wg_transfer_counters", return_value=fresh) as read:
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert state.public_socks_join.admitted_ports == frozenset()
+    assert response.status == 503
+    read.assert_not_called()
+
+
+async def test_ready_public_rejects_when_a_later_disabled_row_replaces_the_route() -> None:
+    """The last row for a route id wins before the enabled check.
+
+    Given: An enabled vpn-ie row on port 1081 followed by a disabled vpn-ie
+        row on that same port, and a fresh tunnel on port 1081,
+    When: Public readiness is requested,
+    Then: The response is HTTP 503, the port is not ambiguous, and the
+        handshake is not read.
+    """
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("vpn-ie", 1081, enabled=True),
+            _socks_route("vpn-ie", 1081, enabled=False),
+        ]
+    )
+    join = egress_sidecar._public_socks_join(service)
+    state = _SidecarState(
+        running=[_running_tunnel("eset-ie1", 1081, interface="wg-ie1")],
+        public_socks_join=join,
+    )
+    fresh = WireGuardTransferCounters("wg-ie1", 0, 0, datetime(2026, 6, 22, 12, 0, tzinfo=UTC))
+    with (
+        patch.object(egress_sidecar, "read_wg_transfer_counters", return_value=fresh) as read,
+        patch.object(egress_sidecar.logger, "warning") as warning,
+    ):
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert join.admitted_ports == frozenset()
+    assert dict(join.ambiguous_ports) == {}
+    assert response.status == 503
+    read.assert_not_called()
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("age", "expected_status"),
+    [
+        (timedelta(milliseconds=179_900), 200),
+        (timedelta(seconds=180), 503),
+    ],
+)
+async def test_ready_public_handshake_boundary_uses_one_clock(
+    age: timedelta,
+    expected_status: int,
+) -> None:
+    """Handshake age is strict and every tunnel shares the request clock.
+
+    Given: One never-handshaked public tunnel and one whose handshake is
+        either 179.9 seconds or exactly 180 seconds before a frozen now,
+        and a later clock reading that would make 179.9 seconds stale,
+    When: Public readiness is requested,
+    Then: 179.9 seconds returns HTTP 200, exactly 180 seconds returns HTTP
+        503, and the clock is read once.
+    """
+    now = datetime(2026, 6, 22, 12, 0, tzinfo=UTC)
+    clock = MagicMock()
+    clock.now.side_effect = [now, now + timedelta(minutes=5)]
+    service = _pool_service(
+        [
+            _direct_route(),
+            _socks_route("vpn-uk", 1082),
+            _socks_route("vpn-ie", 1081),
+        ]
+    )
+    state = _SidecarState(
+        running=[
+            _running_tunnel("mullvad-uk1", 1082, interface="wg-uk1"),
+            _running_tunnel("eset-ie1", 1081, interface="wg-ie1"),
+        ],
+        public_socks_join=egress_sidecar._public_socks_join(service),
+    )
+    outcomes = [
+        WireGuardTransferCounters("wg-uk1", 0, 0, None),
+        WireGuardTransferCounters("wg-ie1", 0, 0, now - age),
+    ]
+    with (
+        patch.object(egress_sidecar, "datetime", clock),
+        patch.object(egress_sidecar, "read_wg_transfer_counters", side_effect=outcomes),
+    ):
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == expected_status
+    if expected_status == 200:
+        assert json.loads(response.text) == {"ready": True, "tunnel_id": "eset-ie1"}
+    clock.now.assert_called_once()
