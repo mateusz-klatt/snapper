@@ -2422,16 +2422,16 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Returns:
             True when any open order matches the instrument, including orders
-            entered outside Snapper, or when an open order has an unknown pair.
+            entered outside Snapper, or when an open order cannot be classified.
 
         Raises:
-            RuntimeError: When the native response or an open order is malformed.
+            RuntimeError: When the native response lacks an open-order mapping.
         """
         result = await self._read_oneshot_private_result("OpenOrders", {})
         orders = self._native_order_set(result, "open", instrument)
         for order_id, order in orders.items():
             if not isinstance(order_id, str) or not order_id or not isinstance(order, dict):
-                raise RuntimeError("Kraken returned a malformed open order entry")
+                return True
             pair = _mapping_string_value(_kraken_user_order_descr(order), "pair")
             try:
                 native = kraken_rest_to_native(pair)

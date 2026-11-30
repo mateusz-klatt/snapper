@@ -142,12 +142,12 @@ async def test_scope_read_is_private_and_unfiltered(
 
 @pytest.mark.parametrize(
     "orders",
-    [{}, {"open": {1: {}}}, {"open": {"": {}}}, {"open": {"O1": None}}],
+    [{}, {"open": []}],
 )
 async def test_malformed_open_orders_cannot_prove_absence(orders: dict[str, object]) -> None:
     """A malformed OpenOrders response cannot certify an empty scope.
 
-    Given an invalid native envelope or individual order entry,
+    Given an invalid native envelope,
     When the client queries the full scope,
     Then the read fails closed.
     """
@@ -157,6 +157,22 @@ async def test_malformed_open_orders_cannot_prove_absence(orders: dict[str, obje
         pytest.raises(RuntimeError, match="malformed open"),
     ):
         await client.has_oneshot_open_orders("BTC-EUR")
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [{"open": {1: {}}}, {"open": {"": {}}}, {"open": {"O1": None}}],
+)
+async def test_malformed_open_order_counts_as_unsafe(orders: dict[str, object]) -> None:
+    """Keep positively observed unknown orders in scope.
+
+    Given: The authenticated open-order mapping contains an unclassifiable row.
+    When: The client scans the account's open orders.
+    Then: The row triggers the same incident as an identified open order.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    with patch.object(client, "_read_oneshot_private_result", return_value=orders):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is True
 
 
 async def test_unmapped_open_order_cannot_prove_absence() -> None:
