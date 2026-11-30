@@ -418,7 +418,8 @@ async def test_publish_crash_is_not_retried(
     row = await journal(repo)
     assert row is not None and row.phase == "buy_sent"
     sent: list[SignalData] = []
-    strategy.msg_publisher.send = _record(sent)
+    assert strategy.msg_publisher is not None
+    monkeypatch.setattr(strategy.msg_publisher, "send", _record(sent))
     await strategy._poll_once()
     assert sent == []
     assert await _commands(repo) == 0
@@ -750,7 +751,8 @@ async def test_executor_submit_uses_the_loaded_revision(
     created = AsyncMock(
         return_value=SimpleNamespace(id="venue-1", db_order_id=None, db_order_public_id=None)
     )
-    executor.exchange_client.create_order = created
+    assert executor.exchange_client is not None
+    monkeypatch.setattr(executor.exchange_client, "create_order", created)
 
     async def allow(order: object) -> None:
         del order
