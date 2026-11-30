@@ -160,11 +160,11 @@ async def test_malformed_open_orders_cannot_prove_absence(orders: dict[str, obje
 
 
 async def test_unmapped_open_order_cannot_prove_absence() -> None:
-    """An open order with an unresolvable symbol fails the scope read.
+    """An open order with an unresolvable symbol is unsafe for the exit.
 
     Given a native open order on an unknown pair,
     When the client scans the account's open orders,
-    Then the undecodable pair prevents proof of absence.
+    Then the undecodable pair counts as an open-order incident.
     """
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
     orders = {"open": {"O1": {"descr": {"pair": "unmapped"}}}}
@@ -173,9 +173,8 @@ async def test_unmapped_open_order_cannot_prove_absence() -> None:
         patch.object(
             kraken_module, "kraken_rest_to_native", side_effect=ValueError("unknown pair")
         ),
-        pytest.raises(ValueError, match="unknown pair"),
     ):
-        await client.has_oneshot_open_orders("BTC-EUR")
+        assert await client.has_oneshot_open_orders("BTC-EUR") is True
 
 
 async def test_ledger_verifier_uses_private_executor_client() -> None:

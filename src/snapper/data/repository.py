@@ -46019,7 +46019,9 @@ async def oneshot_live_venue_count(
         The number of other unresolved venue identities.
     """
     identity = func.coalesce(
-        VenueEvent.command_public_id, VenueEvent.client_order_id, VenueEvent.public_id
+        VenueEvent.command_public_id.cast(Text),
+        VenueEvent.client_order_id,
+        VenueEvent.public_id.cast(Text),
     )
     latest_rows = select(
         identity.label("identity"),
@@ -46030,6 +46032,7 @@ async def oneshot_live_venue_count(
         VenueEvent.instrument == scope.instrument,
         VenueEvent.mode == "live",
         VenueEvent.known_to == KNOWN_TO_MAX,
+        ~_oneshot_superseded_acceptance(),
     )
     owned = []
     if exclude_command_id is not None:
@@ -46214,10 +46217,48 @@ async def oneshot_leg_fill_events(
     )
 
 
+def _oneshot_superseded_acceptance() -> ColumnElement[bool]:
+    """Recognize a healed acceptance already covered by its terminal fill.
+
+    Require the same wallet, shard, side, and both order identities. The
+    earlier fill stays in the scope watermark until the checkpoint consumes it.
+    """
+    fill = aliased(VenueEvent)
+    terminal_fill = (
+        select(1)
+        .where(
+            fill.id < VenueEvent.id,
+            fill.wallet_public_id == VenueEvent.wallet_public_id,
+            fill.shard_key == VenueEvent.shard_key,
+            fill.exchange == VenueEvent.exchange,
+            fill.instrument == VenueEvent.instrument,
+            fill.mode == VenueEvent.mode,
+            fill.side == VenueEvent.side,
+            fill.client_order_id == VenueEvent.client_order_id,
+            fill.client_order_id != "",
+            fill.exchange_order_id == VenueEvent.exchange_order_id,
+            fill.exchange_order_id != "",
+            or_(
+                fill.command_public_id.is_(None),
+                VenueEvent.command_public_id.is_(None),
+                fill.command_public_id == VenueEvent.command_public_id,
+            ),
+            fill.known_to == KNOWN_TO_MAX,
+            fill.event_type.in_(("fill_observed", "fill")),
+            fill.status == "filled",
+            fill.exec_id != "",
+            fill.fill_size > 0,
+        )
+        .correlate(VenueEvent)
+        .exists()
+    )
+    return and_(VenueEvent.event_type == "order_accepted", terminal_fill)
+
+
 async def oneshot_scope_venue_max_id(
     session: AsyncSession, wallet_public_id: str, exchange: str, instrument: str
 ) -> int | None:
-    """Return the newest open venue-event id in one full scope.
+    """Return the newest event requiring coverage by the scope checkpoint.
 
     Args:
         session: Caller-owned transaction.
@@ -46235,6 +46276,7 @@ async def oneshot_scope_venue_max_id(
             VenueEvent.instrument == instrument,
             VenueEvent.mode == "live",
             VenueEvent.known_to == KNOWN_TO_MAX,
+            ~_oneshot_superseded_acceptance(),
         )
     )
     if value is None:
