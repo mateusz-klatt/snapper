@@ -198,7 +198,7 @@ UI_DIR := frontend
 # reach the snapper-egress VPN pool; on the default bridge they fail closed.
 # Set DOCKER_NETWORK= to opt out, or to another name for a different compose project.
 DOCKER_NETWORK ?= snapper_snapper-internal
-DOCKER_NETWORK_ARG = $(if $(DOCKER_NETWORK),$(if $(shell docker network inspect "$(DOCKER_NETWORK)" >/dev/null 2>&1 && echo yes),--network "$(DOCKER_NETWORK)",$(warning docker network $(DOCKER_NETWORK) not found; one-shot containers use the default bridge and public market-data calls will fail closed)))
+DOCKER_NETWORK_ARG = $(if $(DOCKER_NETWORK),$(if $(shell docker network inspect "$(DOCKER_NETWORK)" >$(DEVNULL) 2>&1 && echo yes),--network "$(DOCKER_NETWORK)",$(warning docker network $(DOCKER_NETWORK) not found; one-shot containers use the default bridge and public market-data calls will fail closed)))
 DOCKER_BASE = docker run --env-file "$(CURDIR)/.env" -v "$(CURDIR)/data":/app/data $(DOCKER_NETWORK_ARG)
 DOCKER_RUN = $(DOCKER_BASE) --rm $(IMAGE_NAME):$(IMAGE_TAG)
 GENSCRIPT := @$(VENV_PY) scripts/generate_types.py
