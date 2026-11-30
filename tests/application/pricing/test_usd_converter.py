@@ -416,15 +416,15 @@ async def test_price_unavailable_error_carries_context(
 ) -> None:
     """Error exposes ``reason``, ``instrument_public_id``, ``detail``.
 
-    Given: an EUR-quoted instrument,
-    When: ``to_usd`` raises,
+    Given: a euro-quoted instrument with a fresh candle and missing FX evidence,
+    When: ``to_usd`` refuses the conversion,
     Then: the exception carries a meaningful ``str()`` plus the
         structured fields the HTTP layer uses to build the
         ``caps_price_unavailable`` response.
     """
     inst_id = "inst-error-context"
     await _seed_instrument(repo, instrument_public_id=inst_id, quote="EUR")
-    await _seed_snapshot(repo, instrument_public_id=inst_id, last_price=100.0)
+    await _seed_candle(repo, instrument_public_id=inst_id, close=100.0, open_at=_seed_time())
     conv = USDConverter(repo, now=_seed_time)
     one_unit = Decimal("1")
     with pytest.raises(PriceUnavailableError) as exc:
@@ -599,10 +599,10 @@ async def test_candle_future_skew_naive_and_invalid_price_fail_closed(
     repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Future-skewed, naive, and nonpositive candle rows obey fail-closed guards.
+    """Future-skewed, naive, and null-close candle rows obey fail-closed guards.
 
     Given: a USD-quoted instrument with candle prices at the skew boundary,
-        beyond future skew, with a naive open_at, or with a zero close,
+        beyond future skew, with a naive open_at, or with a null close,
     When: ``to_usd`` runs,
     Then: exact skew is accepted while excessive skew, naive timestamp, and
         invalid close fail closed independently of the NULL snapshot.
@@ -645,9 +645,9 @@ async def test_candle_future_skew_naive_and_invalid_price_fail_closed(
         await USDConverter(repo, now=_seed_time).to_usd(inst_id, Decimal("1"))
 
     invalid_row: ActiveCandlePriceRow = {
-        "candle_public_id": "c-zero",
+        "candle_public_id": "c-null",
         "instrument_public_id": inst_id,
-        "close": 0.0,
+        "close": None,
         "open_at": _seed_time(),
         "timestamp": _seed_time(),
     }
