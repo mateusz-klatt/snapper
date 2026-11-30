@@ -1,15 +1,21 @@
 """Clock-free durable evidence for one one-shot round trip."""
 
 import json
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
+from uuid import uuid7
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.constants import LIVE_TRADING_MODE_KEY
 from snapper.application.oneshot_roundtrip.constants import OPEN_ORDER_STATUSES
+from snapper.application.oneshot_roundtrip.constants import OUTCOME_INCIDENT
+from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_COMMAND_STATUSES
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_ORDER_STATUSES
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_VENUE_STATUSES
+from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.data.models import Execution
 from snapper.data.models import InstrumentSpec
@@ -17,23 +23,29 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
-from snapper.data.models import WalletCredential
+from snapper.data.models import VenueEvent
 from snapper.data.repository import OneshotScope
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import oneshot_anchor_statuses
 from snapper.data.repository import oneshot_halt_count
 from snapper.data.repository import oneshot_instrument_ids
+from snapper.data.repository import oneshot_journal_for_command
+from snapper.data.repository import oneshot_leg_fill_events
 from snapper.data.repository import oneshot_live_command_count
 from snapper.data.repository import oneshot_live_order_count
 from snapper.data.repository import oneshot_live_venue_count
 from snapper.data.repository import oneshot_margin_count
-from snapper.data.repository import oneshot_max_venue_event_id
+from snapper.data.repository import oneshot_open_anchors
 from snapper.data.repository import oneshot_open_checkpoints
 from snapper.data.repository import oneshot_open_commands
-from snapper.data.repository import oneshot_open_credentials
 from snapper.data.repository import oneshot_open_executions
 from snapper.data.repository import oneshot_open_orders
 from snapper.data.repository import oneshot_open_specs
+from snapper.data.repository import oneshot_scope_venue_max_id
 from snapper.data.repository import oneshot_setting_values
+from snapper.data.repository import open_trade_command_by_client
+from snapper.data.repository import read_loaded_credential_witness
 
 _COMMAND_TERMINAL = tuple(sorted(TERMINAL_COMMAND_STATUSES))
 _ORDER_TERMINAL = tuple(sorted(TERMINAL_ORDER_STATUSES))
@@ -49,10 +61,40 @@ def quote_asset(instrument: str) -> str | None:
     Returns:
         The quote asset, or None when the symbol is not a pair.
     """
+    pair = _pair_assets(instrument)
+    if pair is None:
+        return None
+    return pair[1]
+
+
+def base_asset(instrument: str) -> str | None:
+    """Return the base asset of a two-token native symbol.
+
+    Args:
+        instrument: Native symbol such as ``BTC-EUR``.
+
+    Returns:
+        The base asset, or None when the symbol is not a pair.
+    """
+    pair = _pair_assets(instrument)
+    if pair is None:
+        return None
+    return pair[0]
+
+
+def _pair_assets(instrument: str) -> tuple[str, str] | None:
+    """Return the base and quote of a two-token native symbol.
+
+    Args:
+        instrument: Native symbol such as ``BTC-EUR``.
+
+    Returns:
+        The base and quote, or None when the symbol is not a pair.
+    """
     base, separator, quote = instrument.partition("-")
     if separator != "-" or not base or not quote or "-" in quote:
         return None
-    return quote
+    return base, quote
 
 
 def execution_size(execution: Execution) -> Decimal:
@@ -204,25 +246,6 @@ def _spec_accepts(spec: InstrumentSpec, quantity: Decimal) -> bool:
     return quantity >= minimum and quantity % lot == 0
 
 
-async def active_credential(
-    session: AsyncSession, wallet_public_id: str, exchange: str
-) -> WalletCredential | None:
-    """Return the one open credential for a wallet and exchange.
-
-    Args:
-        session: Caller-owned transaction.
-        wallet_public_id: Full wallet id.
-        exchange: Exchange name.
-
-    Returns:
-        The open credential, or None when the revision is missing or ambiguous.
-    """
-    rows = await oneshot_open_credentials(session, wallet_public_id, exchange)
-    if len(rows) != 1:
-        return None
-    return rows[0]
-
-
 async def open_checkpoints(
     session: AsyncSession, shard_key: str, wallet_public_id: str
 ) -> list[TradeProjectionCheckpoint]:
@@ -265,7 +288,10 @@ async def scope_has_foreign_live(
     )
     if orders:
         return True
-    return bool(await oneshot_live_venue_count(session, scope, exclude_command_id, _VENUE_TERMINAL))
+    venues = await oneshot_live_venue_count(
+        session, scope, exclude_command_id, client_id, _VENUE_TERMINAL
+    )
+    return bool(venues)
 
 
 async def _client_order_id(session: AsyncSession, command_public_id: str | None) -> str | None:
@@ -295,9 +321,63 @@ async def scope_is_busy(session: AsyncSession, request: RoundtripRequest) -> boo
         True when a flat cash entry is not proven.
     """
     checkpoints = await open_checkpoints(session, request.shard_key, request.wallet_public_id)
+    if not checkpoints and await _untouched_scope(session, request):
+        await _bootstrap_flat_checkpoint(session, request)
+        checkpoints = await open_checkpoints(session, request.shard_key, request.wallet_public_id)
     if len(checkpoints) != 1 or not _checkpoint_is_flat(checkpoints[0]):
         return True
     return await scope_has_foreign_live(session, request, None)
+
+
+async def _untouched_scope(session: AsyncSession, request: RoundtripRequest) -> bool:
+    """Return whether a scope has never traded and is proven flat in cash.
+
+    Args:
+        session: Caller-owned transaction.
+        request: Configured round trip.
+
+    Returns:
+        True when wallet and venue evidence show a flat, funded cash scope.
+    """
+    if await oneshot_scope_venue_max_id(
+        session, request.wallet_public_id, request.exchange, request.instrument
+    ):
+        return False
+    if await scope_has_foreign_live(session, request, None):
+        return False
+    revision = await read_loaded_credential_witness(
+        session, request.wallet_public_id, request.exchange
+    )
+    if revision is None:
+        return False
+    return await positive_cash_proof(
+        session, request.wallet_public_id, request.exchange, request.instrument, revision
+    )
+
+
+async def _bootstrap_flat_checkpoint(session: AsyncSession, request: RoundtripRequest) -> None:
+    """Insert one verified flat checkpoint for an untouched scope.
+
+    Args:
+        session: Caller-owned transaction.
+        request: Configured round trip.
+    """
+    session.add(
+        TradeProjectionCheckpoint(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=request.now,
+            shard_key=request.shard_key,
+            wallet_public_id=request.wallet_public_id,
+            cash=0.0,
+            peak_equity=0.0,
+            position_qty=0.0,
+            open_command_ids="[]",
+            checkpoint_at=request.now,
+        )
+    )
+    await session.flush()
 
 
 def _checkpoint_is_flat(checkpoint: TradeProjectionCheckpoint) -> bool:
@@ -408,7 +488,10 @@ def command_in_scope(command: TradeCommand, row: OneshotRoundtripJournal, side: 
 
 
 def fills_are_exact(executions: list[Execution], quantity: Decimal, quote: str, side: str) -> str:
-    """Classify exact quote-fee fills for one terminal command.
+    """Classify the summed deltas of one terminal leg.
+
+    An intermediate fill may be partial. The order status is judged
+    separately. Every non-zero fee on the execution rows must be quote.
 
     Args:
         executions: Fills attributed to the command.
@@ -419,10 +502,7 @@ def fills_are_exact(executions: list[Execution], quantity: Decimal, quote: str, 
     Returns:
         ``ready`` or an incident reason.
     """
-    mismatched = any(
-        execution.status != "filled" or execution.side != side for execution in executions
-    )
-    if not executions or mismatched:
+    if not executions or any(execution.side != side for execution in executions):
         return "partial-fill"
     expected = quote.casefold()
     if any(execution.fee_asset.casefold() != expected for execution in executions):
@@ -433,48 +513,306 @@ def fills_are_exact(executions: list[Execution], quantity: Decimal, quote: str, 
     return "ready"
 
 
-async def watermark_ready(
-    session: AsyncSession, command_public_id: str, checkpoint: TradeProjectionCheckpoint | None
+def fill_event_total(events: list[VenueEvent], quantity: Decimal) -> str:
+    """Classify the summed venue fill deltas for one leg.
+
+    Args:
+        events: Fill events matched to the leg.
+        quantity: Requested base quantity.
+
+    Returns:
+        ``ready`` or an incident reason.
+    """
+    if not events:
+        return "partial-fill"
+    total = Decimal(0)
+    for event in events:
+        if event.fill_size is None:
+            return "partial-fill"
+        size = Decimal(str(event.fill_size))
+        if size <= 0:
+            return "partial-fill"
+        total += size
+    if total != quantity:
+        return "quantity-mismatch" if total > quantity else "partial-fill"
+    return "ready"
+
+
+def native_fees_are_quote(events: list[VenueEvent], instrument: str) -> str:
+    """Require the preserved per-asset fee list to be quote-only.
+
+    Args:
+        events: Fill events matched to the leg.
+        instrument: Native symbol whose base fee is forbidden.
+
+    Returns:
+        ``ready``, ``spec``, or ``fee-asset``.
+    """
+    base = base_asset(instrument)
+    quote = quote_asset(instrument)
+    if base is None or quote is None or not events:
+        return "spec" if base is None or quote is None else "fee-asset"
+    for event in events:
+        assets = _fee_assets(event.payload_json)
+        if assets is None:
+            return "fee-asset"
+        for asset in assets:
+            folded = asset.casefold()
+            if folded == base.casefold() or folded != quote.casefold():
+                return "fee-asset"
+    return "ready"
+
+
+def _fee_assets(payload: str | None) -> list[str] | None:
+    """Return non-zero fee assets from a preserved breakdown.
+
+    Args:
+        payload: JSON list of ``asset`` and ``quantity`` objects.
+
+    Returns:
+        The assets, an empty list when no fee was charged, or None when
+        the breakdown is missing or unreadable.
+    """
+    if payload is None or not payload.strip():
+        return None
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    assets: list[str] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            return None
+        asset = item.get("asset")
+        quantity = item.get("quantity")
+        if not isinstance(asset, str) or not asset.strip() or not isinstance(quantity, str):
+            return None
+        try:
+            amount = Decimal(quantity)
+        except ArithmeticError:
+            return None
+        if not amount.is_finite():
+            return None
+        if amount != 0:
+            assets.append(asset)
+    return assets
+
+
+def consumed_watermark(checkpoint: TradeProjectionCheckpoint | None, event_ids: list[int]) -> bool:
+    """Return whether one checkpoint row has consumed every listed event.
+
+    Args:
+        checkpoint: The same open row used to judge position.
+        event_ids: Fill event ids that must already be applied.
+
+    Returns:
+        True when the watermark is present and at least the newest id.
+    """
+    if checkpoint is None or checkpoint.last_venue_event_id is None or not event_ids:
+        return False
+    return int(checkpoint.last_venue_event_id) >= max(event_ids)
+
+
+def scope_evidence_current(
+    checkpoint: TradeProjectionCheckpoint | None, newest_event_id: int | None
 ) -> bool:
-    """Return whether the checkpoint has consumed the command's events.
+    """Return whether one checkpoint has consumed the whole scope.
+
+    Args:
+        checkpoint: Open checkpoint for the scope.
+        newest_event_id: Newest venue event in the scope, if any.
+
+    Returns:
+        True when there is nothing to consume, or the watermark covers it.
+    """
+    if checkpoint is None:
+        return False
+    if newest_event_id is None:
+        return True
+    if checkpoint.last_venue_event_id is None:
+        return False
+    return int(checkpoint.last_venue_event_id) >= newest_event_id
+
+
+async def watermark_ready(
+    session: AsyncSession,
+    identity: tuple[str, str, str, str],
+    checkpoint: TradeProjectionCheckpoint | None,
+) -> bool:
+    """Return whether the checkpoint has consumed the leg's fill events.
 
     Args:
         session: Caller-owned transaction.
-        command_public_id: Command whose events must be consumed.
+        identity: Wallet, shard, client order id, and command id.
         checkpoint: Open checkpoint for the scope.
 
     Returns:
-        True when the watermark is present and at least the newest event id.
+        True when every matched fill event is at or below the watermark.
     """
-    if checkpoint is None or checkpoint.last_venue_event_id is None:
+    wallet_public_id, shard_key, client_order_id, command_public_id = identity
+    events = await oneshot_leg_fill_events(
+        session, wallet_public_id, shard_key, client_order_id, command_public_id
+    )
+    return consumed_watermark(checkpoint, [int(event.id) for event in events])
+
+
+async def require_unrotated_submit(
+    repository: SQLAlchemyRepository,
+    client_order_id: str,
+    loaded: tuple[str, datetime] | None,
+) -> None:
+    """Incident a journal when venue submit no longer uses its pinned revision.
+
+    The comparison uses the revision the executor loaded and the witness that
+    revision published. It does not read the latest credential row.
+
+    Args:
+        repository: Repository that owns the command and the journal.
+        client_order_id: Client order id about to be sent to the venue.
+        loaded: Public id and timestamp loaded by this executor, or None.
+
+    Raises:
+        OneshotCredentialRotationError: The command belongs to an open
+            one-shot leg and the loaded revision does not match the pin.
+    """
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        command = await open_trade_command_by_client(session, client_order_id)
+        if command is None:
+            return
+        row = await oneshot_journal_for_command(session, command.public_id)
+        if row is None or row.phase == PHASE_DONE:
+            return
+        witness = await read_loaded_credential_witness(session, row.wallet_public_id, row.exchange)
+        pinned = (row.credential_public_id, row.credential_timestamp)
+        if loaded == pinned and witness == pinned:
+            return
+        row.phase = PHASE_DONE
+        row.outcome = OUTCOME_INCIDENT
+        row.incident_reason = "credential"
+        row.updated_at = datetime.now(UTC)
+        await session.commit()
+    raise OneshotCredentialRotationError(
+        "loaded credential revision does not match the one-shot journal"
+    )
+
+
+async def loaded_revision(
+    session: AsyncSession, wallet_public_id: str, exchange: str
+) -> tuple[str, datetime] | None:
+    """Return the executor's loaded credential revision.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        The witnessed public id and timestamp, or None when the executor
+        has not published the revision it loaded.
+    """
+    return await read_loaded_credential_witness(session, wallet_public_id, exchange)
+
+
+async def positive_cash_proof(
+    session: AsyncSession,
+    wallet_public_id: str,
+    exchange: str,
+    instrument: str,
+    revision: tuple[str, datetime],
+) -> bool:
+    """Return whether cash-only funds are proven for the loaded revision.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+        instrument: Native symbol whose quote must be positive and whose
+            base must be flat.
+        revision: Loaded credential public id and timestamp.
+
+    Returns:
+        True when the witness, the cash anchor, and the balances agree.
+    """
+    if not await _cash_revision(session, wallet_public_id, exchange, revision):
         return False
-    newest = await oneshot_max_venue_event_id(session, command_public_id)
-    return newest is not None and int(checkpoint.last_venue_event_id) >= newest
+    anchors = await oneshot_open_anchors(session, wallet_public_id, exchange)
+    if len(anchors) != 1:
+        return False
+    return _flat_funded_balances(anchors[0].balances_json, instrument)
 
 
 async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
-    """Return whether margin and borrow are proven disabled for this credential.
+    """Return whether margin and borrow are proven disabled for the loaded revision.
 
     Args:
         session: Caller-owned transaction.
         row: Journal row pinning the credential revision.
 
     Returns:
-        True when the open anchor is cash and no leverage or borrow evidence exists.
+        True when the executor's loaded revision still matches the pin,
+        the open anchor is cash, and no leverage or borrow evidence exists.
     """
-    credential = await active_credential(session, row.wallet_public_id, row.exchange)
-    if credential is None:
+    revision = (row.credential_public_id, row.credential_timestamp)
+    return await _cash_revision(session, row.wallet_public_id, row.exchange, revision)
+
+
+async def _cash_revision(
+    session: AsyncSession,
+    wallet_public_id: str,
+    exchange: str,
+    revision: tuple[str, datetime],
+) -> bool:
+    """Return whether the loaded revision is still the pinned cash revision.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+        revision: Public id and timestamp pinned by the journal.
+
+    Returns:
+        True when the witness matches and the anchor is cash without margin.
+    """
+    witness = await read_loaded_credential_witness(session, wallet_public_id, exchange)
+    if witness != revision:
         return False
-    same_revision = (
-        credential.public_id == row.credential_public_id
-        and credential.timestamp == row.credential_timestamp
-    )
-    if not same_revision:
+    if await oneshot_margin_count(session, wallet_public_id, exchange):
         return False
-    if await oneshot_margin_count(session, row.wallet_public_id, row.exchange):
-        return False
-    anchors = await oneshot_anchor_statuses(session, row.wallet_public_id, row.exchange)
+    anchors = await oneshot_anchor_statuses(session, wallet_public_id, exchange)
     return len(anchors) == 1 and anchors[0] == "cash"
+
+
+def _flat_funded_balances(raw: str, instrument: str) -> bool:
+    """Return whether the anchor shows positive quote cash and a zero base.
+
+    Args:
+        raw: Anchor balance JSON.
+        instrument: Native symbol.
+
+    Returns:
+        True when the quote is positive and the base is exactly zero.
+    """
+    base = base_asset(instrument)
+    quote = quote_asset(instrument)
+    if base is None or quote is None:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    try:
+        quote_value = Decimal(str(parsed.get(quote, "0")))
+        base_value = Decimal(str(parsed.get(base, "0")))
+    except ArithmeticError:
+        return False
+    return (
+        quote_value.is_finite() and base_value.is_finite() and quote_value > 0 and base_value == 0
+    )
 
 
 async def signed_execution_total(

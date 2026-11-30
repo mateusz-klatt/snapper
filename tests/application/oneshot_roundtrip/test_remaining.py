@@ -19,12 +19,14 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
 from snapper.data.models import Execution
 from snapper.data.models import Order
+from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import WalletCredential
 from snapper.data.repository import OneshotScope
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import loaded_credential_setting_key
 from snapper.data.repository import oneshot_margin_count
 from snapper.data.repository import oneshot_max_venue_event_id
 from tests.application.oneshot_roundtrip.support import EXCHANGE
@@ -42,6 +44,7 @@ from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
+from tests.application.oneshot_roundtrip.support import shard_key
 from tests.application.oneshot_roundtrip.test_edges import _halt
 from tests.application.oneshot_roundtrip.test_lifecycle import _buy
 from tests.application.oneshot_roundtrip.test_lifecycle import _claim_sell
@@ -94,9 +97,11 @@ async def test_sell_cash_drift_while_working(repo: SQLAlchemyRepository) -> None
     """
     await _claim_sell(repo)
     async with repo.session() as session:
-        credential = await session.scalar(select(WalletCredential))
-        assert credential is not None
-        credential.timestamp = NOW + timedelta(seconds=2)
+        witness = await session.scalar(
+            select(Setting).where(Setting.key == loaded_credential_setting_key(WALLET))
+        )
+        assert witness is not None
+        witness.value = "{}"
         await session.commit()
     drifted = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=8))))
     assert (await _row(repo)).incident_reason == "cash-proof"
@@ -278,7 +283,10 @@ async def test_command_without_a_venue_event_has_no_watermark(
         assert checkpoint is not None
         checkpoint.last_venue_event_id = 1
         assert await oneshot_max_venue_event_id(session, missing) is None
-        assert await watermark_ready(session, missing, checkpoint) is False
+        assert (
+            await watermark_ready(session, (WALLET, shard_key(), "missing", missing), checkpoint)
+            is False
+        )
 
 
 async def test_evidence_readers_cover_absent_and_margin_rows(
@@ -297,7 +305,10 @@ async def test_evidence_readers_cover_absent_and_margin_rows(
         assert await active_spec(session, foreign) is None
         assert await scope_has_foreign_live(session, foreign, None) is True
         assert await command_by_public_id(session, str(uuid7())) is None
-        assert await watermark_ready(session, str(uuid7()), None) is False
+        assert (
+            await watermark_ready(session, (WALLET, shard_key(), "missing", str(uuid7())), None)
+            is False
+        )
         row = await _row(repo)
         assert await signed_execution_total(session, row) is None
         assert await oneshot_margin_count(session, WALLET, EXCHANGE) == 0
@@ -452,9 +463,11 @@ async def test_sell_admission_requires_cash_proof(repo: SQLAlchemyRepository) ->
     sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     assert sell.envelope is not None
     async with repo.session() as session:
-        credential = await session.scalar(select(WalletCredential))
-        assert credential is not None
-        credential.timestamp = NOW + timedelta(seconds=3)
+        witness = await session.scalar(
+            select(Setting).where(Setting.key == loaded_credential_setting_key(WALLET))
+        )
+        assert witness is not None
+        witness.value = "{}"
         await session.commit()
     blocked = await admit_oneshot(
         repo,
@@ -469,7 +482,7 @@ async def test_sell_admission_requires_cash_proof(repo: SQLAlchemyRepository) ->
         ),
     )
     assert blocked.client_order_id is None
-    assert (await _row(repo)).incident_reason == "cash-proof"
+    assert (await _row(repo)).incident_reason == "credential"
 
 
 async def test_margin_order_and_borrow_and_bad_fill_side(repo: SQLAlchemyRepository) -> None:

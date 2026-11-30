@@ -34,6 +34,8 @@ import zmq.asyncio
 from loguru import logger
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
+from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
@@ -120,6 +122,7 @@ from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
+from snapper.data.repository import write_loaded_credential_witness
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
@@ -834,6 +837,25 @@ def _position_evidence_fields(position: OpenPositionSnapshot) -> dict[str, float
     return fields
 
 
+def _fee_breakdown_payload(execution: ExecutionUpdate) -> str:
+    """Preserve the venue's per-asset fee list without collapsing it.
+
+    Args:
+        execution: Execution update from the venue.
+
+    Returns:
+        A JSON list of asset and exact quantity. An empty list means the
+        venue charged no fee. The scalar fee on the execution row is unchanged.
+    """
+    rows: list[dict[str, str]] = []
+    for item in execution.fees or []:
+        quantity = item.quantity_decimal
+        if not quantity:
+            quantity = format(Decimal(str(item.quantity)), "f")
+        rows.append({"asset": item.asset, "quantity": quantity})
+    return json.dumps(rows, sort_keys=True)
+
+
 class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     """Base service for executing orders on exchanges via ZMQ messaging."""
 
@@ -1086,9 +1108,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             wallet_public_id=self.wallet_public_id,
         )
         self._credential_version = resolver.selected_version
+        await self._publish_loaded_credential()
         logger.info(
             f"ExchangeExecutorService[{exchange_name}]: Resolved credentials "
             f"for wallet={self.wallet_public_id}"
+        )
+
+    def loaded_credential_revision(self) -> CredentialVersion | None:
+        """Return the credential revision loaded at startup.
+
+        Returns:
+            The loaded revision, or None when startup did not select a real
+            credential version. A missing value is not replaced with the
+            latest database row.
+        """
+        version = self._credential_version
+        if isinstance(version, CredentialVersion):
+            return version
+        return None
+
+    async def _publish_loaded_credential(self) -> None:
+        """Persist the revision this process loaded so admission can pin it."""
+        version = self.loaded_credential_revision()
+        if version is None or not isinstance(self.repository, SQLAlchemyRepository):
+            return
+        await write_loaded_credential_witness(
+            self.repository,
+            version.wallet_public_id,
+            version.exchange,
+            version.public_id,
+            version.timestamp,
         )
 
     def _is_for_my_wallet(self, msg: Any) -> bool:
@@ -2482,6 +2531,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         return True
 
+    async def _refuse_before_live_submit(self, order: OrderRequestData) -> bool:
+        """Hold or reject a command before any venue submit.
+
+        Args:
+            order: Order request that has not yet been sent.
+
+        Returns:
+            True when the command must not be sent.
+        """
+        exchange_name = self._get_exchange_name()
+        if await self._hold_duplicate_or_inconsistent_submit(order):
+            return True
+        if await self._reject_if_replay_origin(order):
+            return True
+        if await self._reject_if_stale(order):
+            return True
+        if not is_tradeable(order.instrument, exchange_name):
+            logger.warning(
+                f"[{exchange_name}] Rejecting order {order.client_order_id}: "
+                f"instrument {order.instrument} not tradeable"
+            )
+            self._forget_pending_order(order.client_order_id)
+            await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            return True
+        return await self._is_live_trading_interlocked(order, exchange_name)
+
     async def _process_order(self, order: OrderRequestData) -> None:
         """Submit an order to the exchange and handle the response.
 
@@ -2509,21 +2584,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             order: Order request data containing order details.
         """
         exchange_name = self._get_exchange_name()
-        if await self._hold_duplicate_or_inconsistent_submit(order):
-            return
-        if await self._reject_if_replay_origin(order):
-            return
-        if await self._reject_if_stale(order):
-            return
-        if not is_tradeable(order.instrument, exchange_name):
-            logger.warning(
-                f"[{exchange_name}] Rejecting order {order.client_order_id}: "
-                f"instrument {order.instrument} not tradeable"
-            )
-            self._forget_pending_order(order.client_order_id)
-            await self._publish_order_status(order, OrderEventEnum.REJECTED)
-            return
-        if await self._is_live_trading_interlocked(order, exchange_name):
+        if await self._refuse_before_live_submit(order):
             return
         try:
             self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
@@ -2534,6 +2595,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.critical(
                 "[{}] CREATE refused because durable request material is unproven: {}. "
                 "No venue rejection or retry CREATE is inferred.",
+                exchange_name,
+                exc,
+            )
+            return
+        except OneshotCredentialRotationError as exc:
+            self._forget_pending_order(order.client_order_id)
+            logger.critical(
+                "[{}] CREATE refused because the loaded credential no longer matches "
+                "the one-shot journal: {}. No venue order is sent.",
                 exchange_name,
                 exc,
             )
@@ -4154,6 +4224,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if refusal is not None:
             raise ValueError(f"{refusal.error_code}: {refusal.message}")
         await self._require_consistent_command_material(order)
+        if isinstance(self.repository, SQLAlchemyRepository):
+            version = self.loaded_credential_revision()
+            loaded = None if version is None else (version.public_id, version.timestamp)
+            await require_unrotated_submit(self.repository, order.client_order_id, loaded)
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
         exchange_client = self._require_exchange_client()
         result = await exchange_client.create_order(order_request)
@@ -8543,6 +8617,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "fee_asset": fill.fee_asset,
                 "exec_id": getattr(execution, "exec_id", None),
                 "trade_id": str(raw_tid) if raw_tid else None,
+                "payload_json": _fee_breakdown_payload(execution),
                 "venue_timestamp": getattr(execution, "timestamp", None),
                 "strategy_tag": original_order.strategy_tag,
                 "liquidity_role": fill.liquidity_role,

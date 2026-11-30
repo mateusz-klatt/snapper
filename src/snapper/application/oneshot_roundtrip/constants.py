@@ -28,19 +28,31 @@ BUY_REASON = "oneshot-buy"
 FLAT_REASON = "oneshot-flat"
 
 
-def acceptable_price(snapshot: PriceSnapshot | None, now: datetime) -> float | None:
-    """Return a price both the venue and this process have seen within 15 seconds.
+def acceptable_price(
+    snapshot: PriceSnapshot | None,
+    now: datetime,
+    *,
+    exchange: str | None = None,
+    instrument: str | None = None,
+) -> float | None:
+    """Return a price whose venue source time is within 15 seconds.
 
     Args:
         snapshot: Last callback snapshot.
         now: Poll time.
+        exchange: Venue the price must name, when the caller has one.
+        instrument: Instrument the price must name, when the caller has one.
 
     Returns:
-        The price when origin, delay, and both ages are acceptable.
+        The price when origin, venue, instrument, and source age are acceptable.
     """
     if snapshot is None or snapshot.origin != "live" or snapshot.delayed:
         return None
     if snapshot.replay_window_start is not None or snapshot.replay_window_end is not None:
+        return None
+    if exchange is not None and snapshot.venue != exchange:
+        return None
+    if instrument is not None and snapshot.instrument != instrument:
         return None
     if not math.isfinite(snapshot.price) or snapshot.price <= 0:
         return None

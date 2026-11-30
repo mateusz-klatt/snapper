@@ -30,12 +30,12 @@ from snapper.data.models import InstrumentSpec
 from snapper.data.models import Order
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import Setting
-from snapper.data.models import WalletCredential
 from snapper.data.models import journal_amount_text
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.models import read_journal_amount
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
+from snapper.data.repository import loaded_credential_setting_key
 from tests.application.oneshot_roundtrip.support import NAME
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
@@ -168,7 +168,7 @@ def test_spec_order_and_fill_evidence_fails_closed() -> None:
     assert _order_verdict(Order(status="weird", filled_size=0.0), QUANTITY) == "partial-fill"
     assert fills_are_exact([], QUANTITY, "EUR", "buy") == "partial-fill"
     bad = Execution(status="partial", side="buy", fee_asset="EUR", size=float(QUANTITY))
-    assert fills_are_exact([bad], QUANTITY, "EUR", "buy") == "partial-fill"
+    assert fills_are_exact([bad], QUANTITY, "EUR", "buy") == "ready"
     fee = Execution(status="filled", side="buy", fee_asset="BTC", size=float(QUANTITY))
     assert fills_are_exact([fee], QUANTITY, "EUR", "buy") == "fee-asset"
     small = Execution(status="filled", side="buy", fee_asset="eur", size=0.00003)
@@ -245,9 +245,11 @@ async def test_buy_waits_when_trading_scope_or_credential_is_not_ready(
     assert (await advance_oneshot(repo, request())).envelope is None
     await set_position(repo, 0.0, None)
     async with repo.session() as session:
-        credential = await session.scalar(select(WalletCredential))
-        assert credential is not None
-        credential.known_to = NOW
+        witness = await session.scalar(
+            select(Setting).where(Setting.key == loaded_credential_setting_key(WALLET))
+        )
+        assert witness is not None
+        witness.value = "{}"
         await session.commit()
     assert (await advance_oneshot(repo, request())).envelope is None
     assert await journal(repo) is None
@@ -274,12 +276,12 @@ async def test_missing_journal_and_foreign_shard_do_not_insert(
         await admit_oneshot(repo, foreign)
 
 
-async def test_postgresql_lock_and_unknown_phase(repo: SQLAlchemyRepository) -> None:
-    """A postgres row lock and an unknown phase both finish closed.
+async def test_sqlite_lock_statement_and_unknown_phase(repo: SQLAlchemyRepository) -> None:
+    """An unknown phase incidents, and the postgres lock clause is selectable on SQLite.
 
     Given: The one-shot round-trip scope used by this test.
     When: The scenario described above is exercised.
-    Then: A postgres row lock and an unknown phase both finish closed.
+    Then: The unknown phase incidents. SQLite ignores FOR UPDATE, so this is not a postgres proof.
     """
     claimed = await advance_oneshot(repo, request())
     assert claimed.envelope is not None

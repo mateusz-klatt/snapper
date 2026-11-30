@@ -66,6 +66,7 @@ from snapper.infrastructure.exchanges._subscription_health import label_to_inter
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._subscription_request import canonicalise_parameters
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
+from snapper.infrastructure.exchanges.adapters.kraken import kraken_venue_time
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_candle_list
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_execution
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_instrument
@@ -3646,9 +3647,11 @@ class KrakenExchangeClient(ExchangeClientBase):
             return
         data_handlers: dict[str, Callable[[Any], None]] = {
             "ohlc": self._handle_ohlc_data,
-            "ticker": self._handle_ticker_data,
             "trade": self._handle_trade_data,
         }
+        if channel == "ticker":
+            self._handle_ticker_data(data, message_dict.get("time"))
+            return
         handler = data_handlers.get(channel)
         if handler:
             handler(data)
@@ -3720,7 +3723,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         for fallback_queue in self._candle_queues.values():
             _enqueue_or_drop_oldest(fallback_queue, candle_data, "candle")
 
-    def _handle_ticker_data(self, data: Any) -> None:
+    def _handle_ticker_data(self, data: Any, venue_time: object = None) -> None:
         """Parse and enqueue ticker data.
 
         When ``_raw_ticker_capture`` is set (by
@@ -3748,6 +3751,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Args:
             data: Raw ticker data from WebSocket.
+            venue_time: Envelope time for the batch, when Kraken sent one.
         """
         if not isinstance(data, list):
             return
@@ -3757,7 +3761,9 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._capture_raw_ticker_frames(data, capture)
             return
         ticker_list = parse_kraken_ticker_list(data)
+        stamp = kraken_venue_time(venue_time)
         for ticker_data in ticker_list:
+            ticker_data.venue_timestamp = stamp
             _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
 
     def _mark_ticker_health_seen(self, data: list[Any]) -> None:

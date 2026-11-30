@@ -277,7 +277,7 @@ async def test_handle_channel_data_passes_ticker_update_envelope() -> None:
 
     await client._handle_channel_data({"channel": "ticker", "type": "update", "data": data})
 
-    client._handle_ticker_data.assert_called_once_with(data)
+    client._handle_ticker_data.assert_called_once_with(data, None)
 
 
 @pytest.mark.asyncio

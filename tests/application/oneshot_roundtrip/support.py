@@ -27,6 +27,7 @@ from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import loaded_credential_setting_key
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
@@ -258,6 +259,19 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
         Setting(
             public_id=str(uuid7()),
             session_id=str(uuid7()),
+            sequence_id=3,
+            timestamp=NOW,
+            key=loaded_credential_setting_key(WALLET),
+            value=json.dumps(
+                {EXCHANGE: {"public_id": credential_id, "timestamp": NOW.isoformat()}},
+                sort_keys=True,
+            ),
+            category="execution",
+        ),
+        anchor(),
+        Setting(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
             sequence_id=2,
             timestamp=NOW,
             key=f"process_{NAME}",
@@ -300,7 +314,7 @@ def anchor() -> PortfolioSpotReconciliationAnchor:
         balance_observation_id=1,
         source_watermark_kind="scope_sequence",
         source_watermark=1,
-        balances_json='{"BTC":"0"}',
+        balances_json='{"BTC":"0","EUR":"1000"}',
         first_request_started_at=NOW,
         first_request_completed_at=NOW,
         second_request_started_at=NOW,
@@ -394,6 +408,9 @@ class Fill:
         self.fee_asset = fee_asset
         self.execution_status = "filled"
         self.scope_sequence = 1
+        self.exec_id = str(uuid7())
+        self.omit_command_id = False
+        self.payload_json: str | None = None
 
 
 async def fill_command(
@@ -417,14 +434,21 @@ async def fill_command(
         session_id=str(uuid7()),
         sequence_id=fill.scope_sequence,
         timestamp=NOW,
-        event_type="fill",
+        event_type="fill_observed",
         shard_key=shard_key(),
         wallet_public_id=WALLET,
-        command_public_id=command_public_id,
+        command_public_id=None if fill.omit_command_id else command_public_id,
         exchange=EXCHANGE,
         instrument=INSTRUMENT,
         mode="live",
         client_order_id=client_order_id,
+        exec_id=fill.exec_id,
+        fill_size=fill.filled,
+        fill_price=100.0,
+        fee=0.01,
+        fee_asset=fill.fee_asset,
+        payload_json=fill.payload_json
+        or json.dumps([{"asset": fill.fee_asset, "quantity": "0.01"}], sort_keys=True),
         side=fill.side,
         status="filled" if fill.order_status == "filled" else fill.order_status,
         received_at=NOW,

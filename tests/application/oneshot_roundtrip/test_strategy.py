@@ -77,6 +77,33 @@ def _bind(monkeypatch: pytest.MonkeyPatch, repo: SQLAlchemyRepository) -> None:
     monkeypatch.setattr("snapper.strategies.oneshot_roundtrip.get_repository", lambda url: repo)
 
 
+async def _arm(strategy: OneShotRoundtrip) -> PublishedSignal:
+    """Remember a fresh tick and return an envelope for that price."""
+    fresh = datetime.now(UTC)
+    strategy._clock = lambda: fresh + timedelta(seconds=2)
+    await strategy.on_tick(INSTRUMENT, _tick(fresh))
+    return _committed(fresh)
+
+
+def _committed(when: datetime) -> PublishedSignal:
+    """Return one committed envelope for the fixture scope."""
+    return PublishedSignal(
+        str(uuid7()),
+        "session",
+        3,
+        "buy",
+        float(QUANTITY),
+        "oneshot-buy",
+        100.0,
+        when,
+        "kraken",
+        INSTRUMENT,
+        WALLET,
+        OPERATOR,
+        when,
+    )
+
+
 def _tick(
     when: datetime,
     last: float | None = 100.0,
@@ -95,6 +122,7 @@ def _tick(
         last=last,
         bid=bid,
         ask=ask,
+        source_at=when,
     )
 
 
@@ -125,10 +153,15 @@ def test_quantity_interval_and_input_parsers_reject_bad_values() -> None:
         _poll_interval(0)
     with pytest.raises(ValueError, match="positive"):
         _poll_interval(float("nan"))
-    assert _live_market_input(f"market.kraken.{INSTRUMENT}.ticks", INSTRUMENT) is True
-    assert _live_market_input(f"market.kraken.{INSTRUMENT}.trades", INSTRUMENT) is True
-    assert _live_market_input(f"market.replay.kraken.{INSTRUMENT}.ticks", INSTRUMENT) is False
-    assert _live_market_input("market.kraken.ETH-EUR.ticks", INSTRUMENT) is False
+    assert _live_market_input(f"market.kraken.{INSTRUMENT}.ticks", INSTRUMENT, "kraken") is True
+    assert _live_market_input(f"market.kraken.{INSTRUMENT}.trades", INSTRUMENT, "kraken") is True
+    assert _live_market_input(f"market.replay.kraken.{INSTRUMENT}.ticks", INSTRUMENT, "kraken") is (
+        False
+    )
+    assert _live_market_input("market.kraken.ETH-EUR.ticks", INSTRUMENT, "kraken") is False
+    assert _live_market_input(f"market.paper.kraken.{INSTRUMENT}.ticks", INSTRUMENT, "kraken") is (
+        False
+    )
     assert _positive_price(None) is None
     assert _positive_price(float("nan")) is None
     assert _positive_price(0) is None
@@ -252,6 +285,7 @@ async def test_callbacks_keep_only_a_fresh_output_price(monkeypatch: pytest.Monk
             exchange="kraken",
             price=105.0,
             volume=1.0,
+            executed_at=started,
         ),
     )
     assert strategy._request().price == 105.0
@@ -350,9 +384,7 @@ async def test_poll_publishes_only_the_committed_envelope(
     await strategy._poll_once()
     await strategy._poll_once()
     assert strategy._logged_done is True
-    envelope = PublishedSignal(
-        str(uuid7()), "session", 3, "buy", float(QUANTITY), "oneshot-buy", 100.0, datetime.now(UTC)
-    )
+    envelope = await _arm(strategy)
     sent: list[SignalData] = []
 
     async def claimed(repository: object, request: object) -> AdvanceResult:

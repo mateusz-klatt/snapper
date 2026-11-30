@@ -97,6 +97,9 @@ class TickData(StrictDataSchema[Literal["tick"]]):
         is_extended_hours: Whether the tick occurred during extended trading
             hours (TradFi overnight session). ``None`` means the feed does
             not distinguish extended-hours ticks.
+        source_at: Venue time of the tick. Absent when the feed did not
+            provide one. Strategies that age a tick use this field and not
+            the bus receipt time.
     """
 
     type: Literal["tick"] = "tick"
@@ -111,6 +114,7 @@ class TickData(StrictDataSchema[Literal["tick"]]):
     origin: FrameOrigin = "live"
     replay_window_start: datetime | None = None
     replay_window_end: datetime | None = None
+    source_at: datetime | None = None
 
 
 class CandleData(StrictDataSchema[Literal["candle"]]):

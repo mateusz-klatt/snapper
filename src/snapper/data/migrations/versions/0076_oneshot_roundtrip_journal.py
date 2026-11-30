@@ -80,16 +80,56 @@ def upgrade() -> None:
     )
 
 
+def _lock_journal_downgrade() -> None:
+    """Reserve writes before counting rows without committing the caller transaction.
+
+    PostgreSQL takes an access-exclusive lock. SQLite starts ``BEGIN IMMEDIATE``
+    when the caller has not already opened a transaction, and otherwise issues
+    a no-op write so the existing transaction keeps the write lock through the
+    drop.
+
+    Raises:
+        RuntimeError: The connection is not in the isolation this downgrade can hold.
+        NotImplementedError: The database is neither PostgreSQL nor SQLite.
+    """
+    connection = op.get_bind()
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        if connection.get_isolation_level() != "READ COMMITTED":
+            raise RuntimeError("oneshot journal downgrade requires READ COMMITTED isolation")
+        connection.execute(sa.text(f"LOCK TABLE {_TABLE} IN ACCESS EXCLUSIVE MODE"))
+        return
+    if dialect != "sqlite":
+        raise NotImplementedError("oneshot journal downgrade supports only SQLite and PostgreSQL")
+    driver = connection.connection.driver_connection
+    if getattr(driver, "autocommit", None) is True:
+        raise RuntimeError(
+            "oneshot journal downgrade requires caller-controlled transaction completion"
+        )
+    active = getattr(driver, "in_transaction", None)
+    if not isinstance(active, bool):
+        raise RuntimeError("oneshot journal downgrade requires the SQLite driver transaction state")
+    if active:
+        connection.exec_driver_sql(f"UPDATE {_TABLE} SET id = id WHERE 0")
+    else:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    if getattr(driver, "in_transaction", None) is not True:
+        raise RuntimeError("oneshot journal downgrade did not retain its SQLite write transaction")
+
+
 def downgrade() -> None:
     """Refuse to drop the journal while any claim exists.
 
     Dropping a populated table erases the claim. A later upgrade would
     then treat that strategy name as unstarted. Remove the rows explicitly
-    before downgrading an empty table.
+    before downgrading an empty table. The write lock is held from the count
+    through the drop.
 
     Raises:
-        RuntimeError: The journal still holds one or more rows.
+        RuntimeError: The journal still holds one or more rows, or the
+            connection cannot hold the write lock.
     """
+    _lock_journal_downgrade()
     count = op.get_bind().execute(sa.text(f"SELECT COUNT(*) FROM {_TABLE}")).scalar()
     if count:
         raise RuntimeError(

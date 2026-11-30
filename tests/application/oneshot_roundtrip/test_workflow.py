@@ -30,7 +30,6 @@ from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Fill
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
-from tests.application.oneshot_roundtrip.support import anchor
 from tests.application.oneshot_roundtrip.support import close_order
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
@@ -208,7 +207,9 @@ async def test_duplicate_and_mismatched_admission_do_not_mutate(repo: SQLAlchemy
     assert int(count or 0) == 1
 
 
-async def test_expired_claim_incidents_without_a_command(repo: SQLAlchemyRepository) -> None:
+async def test_expired_claim_incidents_without_a_command(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A matching signal after the deadline records an incident and no command.
 
     Given: A buy claim whose deadline has passed.
@@ -217,6 +218,7 @@ async def test_expired_claim_incidents_without_a_command(repo: SQLAlchemyReposit
     """
     claimed = await advance_oneshot(repo, request())
     assert claimed.envelope is not None
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", later)
     result = await admit_oneshot(repo, admission(claimed.envelope.public_id, Admit(now=later())))
     assert result.handled is True and result.client_order_id is None
     row = await journal(repo)
@@ -280,7 +282,6 @@ async def test_round_trip_succeeds_when_the_sell_goes_flat(repo: SQLAlchemyRepos
     When: The buy fills and the sell fills back to zero.
     Then: The journal is done/success and exactly two commands exist.
     """
-    await persist(repo, anchor())
     client, instrument_id = await _admitted_buy(repo)
     row = await journal(repo)
     assert row is not None and row.buy_command_public_id is not None
@@ -330,7 +331,6 @@ async def test_failed_sell_halt_and_bad_fee_are_incidents(repo: SQLAlchemyReposi
     When: The sell command is rejected.
     Then: The journal is an incident and the command is not cancelled here.
     """
-    await persist(repo, anchor())
     client, instrument_id = await _admitted_buy(repo)
     row = await journal(repo)
     assert row is not None and row.buy_command_public_id is not None

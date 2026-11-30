@@ -28,7 +28,6 @@ from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Fill
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
-from tests.application.oneshot_roundtrip.support import anchor
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import later
@@ -50,7 +49,6 @@ async def _buy(repo: SQLAlchemyRepository) -> tuple[str, str]:
 
 
 async def _prove_buy(repo: SQLAlchemyRepository) -> str:
-    await persist(repo, anchor())
     client, instrument_id = await _buy(repo)
     row = await journal(repo)
     assert row is not None and row.buy_command_public_id is not None
@@ -90,7 +88,6 @@ async def test_buy_proof_tracks_the_fill_and_a_missing_proof_is_an_incident(
     claimed = await advance_oneshot(repo, request())
     assert claimed.envelope is not None
     assert await _read_proof(repo) is None
-    await persist(repo, anchor())
     admitted = await admit_oneshot(repo, admission(claimed.envelope.public_id))
     assert admitted.client_order_id is not None
     async with repo.session() as session:
@@ -143,6 +140,7 @@ async def test_done_row_stays_idle_and_missing_lock_is_ignored(
     assert await _journal_exists(repo, NAME) is False
     claimed = await advance_oneshot(repo, request())
     assert claimed.envelope is not None
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", later)
     expired = await admit_oneshot(repo, admission(claimed.envelope.public_id, Admit(now=later())))
     assert expired.handled is True
     again = await advance_oneshot(repo, request(Poll(now=later())))
@@ -248,7 +246,7 @@ async def test_cash_proof_and_position_block_the_sell(repo: SQLAlchemyRepository
         await session.commit()
     drifted = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     row = await journal(repo)
-    assert row is not None and row.incident_reason == "cash-proof"
+    assert row is not None and row.incident_reason == "credential"
     assert drifted.outcome == "incident"
 
 
@@ -407,7 +405,9 @@ async def test_sell_rejection_deadline_and_dust(repo: SQLAlchemyRepository) -> N
     del client, instrument_id
 
 
-async def test_sell_deadline_and_duplicate(repo: SQLAlchemyRepository) -> None:
+async def test_sell_deadline_and_duplicate(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An unfilled sell expires, and a second admission does not add a command.
 
     Given: The one-shot round-trip scope used by this test.
@@ -417,6 +417,7 @@ async def test_sell_deadline_and_duplicate(repo: SQLAlchemyRepository) -> None:
     instrument_id = await _prove_buy(repo)
     sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     assert sell.envelope is not None
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", later)
     expired = await admit_oneshot(
         repo,
         admission(

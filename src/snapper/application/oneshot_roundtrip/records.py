@@ -16,6 +16,10 @@ class RoundtripStoreError(RuntimeError):
     """The journal transaction failed and was rolled back."""
 
 
+class OneshotCredentialRotationError(RuntimeError):
+    """The executor's loaded credential no longer matches the journal pin."""
+
+
 @dataclass(frozen=True)
 class PriceSnapshot:
     """Last live price seen by the strategy."""
@@ -27,6 +31,8 @@ class PriceSnapshot:
     delayed: bool
     replay_window_start: datetime | None = None
     replay_window_end: datetime | None = None
+    venue: str | None = None
+    instrument: str | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,7 @@ class RoundtripRequest:
     allow_publish: bool
     signal_ids: Callable[[], SignalIds]
     shard_key: str
+    price_source_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +86,11 @@ class PublishedSignal:
     reason: str
     price: float
     fired_at: datetime
+    exchange: str
+    instrument: str
+    wallet_public_id: str
+    operator_public_id: str
+    source_at: datetime
 
 
 @dataclass(frozen=True)

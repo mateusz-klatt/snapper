@@ -108,12 +108,28 @@ exposure first, then remove the journal row explicitly if the empty table
 should be dropped.
 
 The exit is one market sell with no leverage and `reduce_only` left false.
-That sell is sent only when the open wallet credential still matches the
-revision pinned when the buy was claimed, the wallet's spot anchor says
-cash, no leverage or borrow evidence is present, both legs paid fees in the
-quote asset, the position matches the pinned quantity, and the scope has no
-other live order. A price used for a claim has to be finite, positive,
-undelayed, and no older than 15 seconds at the source or at receipt.
+The executor publishes the credential revision it loaded at startup. The buy
+claim pins that revision, and both legs check it again before a venue submit.
+A later database credential row is not a substitute. The buy also requires a
+cash spot anchor with a positive quote balance and a zero base balance. The
+sell requires the same loaded revision, a cash anchor, and no leverage or
+borrow evidence. It does not require the quote balance to stay positive.
+Both legs must preserve a quote-only fee breakdown. A base-asset fee stops
+the run. The position has to match the pinned quantity, and the scope has
+to show no other live order, including an order or venue event that has no
+command id. Before the sell is claimed, and before success, the open
+checkpoint must already have consumed every venue event in the scope.
+
+A price used for a claim has to come from a live tick or trade topic for
+the pinned venue and instrument. Its age is the venue time: `executed_at`
+on a trade, and the venue source time on a tick. A missing or future venue
+time is rejected. The price is checked again immediately before publish.
+A fresh wallet with no checkpoint can start only when the loaded revision,
+the cash anchor, and the absence of venue history and live orders all agree.
+The claim then records a flat zero checkpoint. Any venue history blocks
+that bootstrap. Downgrade takes a write-excluding lock before it counts
+journal rows and holds that lock through the drop. It still refuses while
+any row exists.
 
 ## Creating Strategies
 

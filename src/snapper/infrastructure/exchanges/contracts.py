@@ -482,6 +482,7 @@ class TickerUpdate:
     change_pct: float
     is_delayed: bool = False
     is_extended_hours: bool | None = None
+    venue_timestamp: datetime | None = None
 
 
 @dataclass

@@ -28,6 +28,7 @@ from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import MarketDataTypeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
@@ -35,6 +36,7 @@ from snapper.data.repository import get_repository
 from snapper.messaging.schemas.data import SignalData
 from snapper.messaging.schemas.data import TickData
 from snapper.messaging.schemas.data import TradeData
+from snapper.messaging.topics.builders import parse_market_topic
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.base import StrategyConfig
 from snapper.strategies.decorators import create_strategy_process
@@ -87,21 +89,23 @@ def _poll_interval(value: object) -> float:
     return interval
 
 
-def _live_market_input(topic: str, instrument: str) -> bool:
+def _live_market_input(topic: str, instrument: str, exchange: str) -> bool:
     """Return whether a topic is a live tick or trade for one instrument.
 
     Args:
         topic: Configured input topic.
         instrument: The single output instrument.
+        exchange: Venue the topic must name.
 
     Returns:
-        True when the topic is a live tick or trade for that instrument.
+        True when the topic is a live tick or trade for that venue and instrument.
     """
     if StrategyConfig._is_paper_or_replay(topic):
         return False
-    tick = f".{instrument}.ticks"
-    trade = f".{instrument}.trades"
-    return topic.endswith(tick) or topic.endswith(trade)
+    parsed = parse_market_topic(topic)
+    if parsed is None or parsed.exchange != exchange or parsed.instrument != instrument:
+        return False
+    return parsed.data_type in {MarketDataTypeEnum.TICKS, MarketDataTypeEnum.TRADES}
 
 
 def _positive_price(value: float | None) -> float | None:
@@ -157,7 +161,9 @@ class OneShotRoundtrip(BaseStrategy):
         oneshot_journal_amounts(self._quantity, self._cap)
         if self.exchange != ExchangeEnum.KRAKEN or len(self.outputs) != 1:
             raise ValueError("one-shot round trip requires one Kraken instrument")
-        if not all(_live_market_input(topic, self.outputs[0]) for topic in self.inputs):
+        if not all(
+            _live_market_input(topic, self.outputs[0], str(self.exchange)) for topic in self.inputs
+        ):
             raise ValueError("one-shot round trip requires live ticks or trades for its output")
         self._poll_interval = _poll_interval(self.params.get("poll_interval_seconds"))
         self._lock = asyncio.Lock()
@@ -286,6 +292,10 @@ class OneShotRoundtrip(BaseStrategy):
             The request for this poll.
         """
         now = self._clock()
+        price = acceptable_price(
+            self._price, now, exchange=str(self.exchange), instrument=self.outputs[0]
+        )
+        source_at = None if self._price is None or price is None else self._price.source_at
         return RoundtripRequest(
             strategy_name=self.name,
             exchange=str(self.exchange),
@@ -294,7 +304,7 @@ class OneShotRoundtrip(BaseStrategy):
             operator_public_id=self.config.operator_public_id,
             quantity=self._quantity,
             cap=self._cap,
-            price=acceptable_price(self._price, now),
+            price=price,
             now=now,
             allow_publish=self.msg_publisher is not None,
             signal_ids=self._signal_ids,
@@ -305,6 +315,7 @@ class OneShotRoundtrip(BaseStrategy):
                 wallet_public_id=self.config.wallet_public_id,
                 strategy_tag=None,
             ),
+            price_source_at=source_at,
         )
 
     def _signal_ids(self) -> SignalIds:
@@ -326,27 +337,61 @@ class OneShotRoundtrip(BaseStrategy):
         if self.msg_publisher is None:
             logger.error("One-shot round trip {} lost its publisher after commit", self.name)
             return
-        payload = SignalData(
+        if not self._price_is_fresh(envelope):
+            logger.error("One-shot round trip {} price was stale before publish", self.name)
+            return
+        try:
+            await self.msg_publisher.send(
+                self._signal_topic_for(envelope.instrument), self._signal_payload(envelope)
+            )
+        except Exception:
+            logger.exception("One-shot round trip {} publish failed", self.name)
+
+    def _price_is_fresh(self, envelope: PublishedSignal) -> bool:
+        """Return whether the committed price is still the fresh venue price.
+
+        Args:
+            envelope: The envelope returned after the claim committed.
+
+        Returns:
+            True when the snapshot still names the envelope and is inside the age limit.
+        """
+        if self._price is None or self._price.source_at != envelope.source_at:
+            return False
+        fresh = acceptable_price(
+            self._price,
+            self._clock(),
+            exchange=envelope.exchange,
+            instrument=envelope.instrument,
+        )
+        return fresh is not None and fresh == envelope.price
+
+    def _signal_payload(self, envelope: PublishedSignal) -> SignalData:
+        """Build the bus payload from the committed envelope.
+
+        Args:
+            envelope: The envelope returned after the claim committed.
+
+        Returns:
+            The signal for the envelope's scope.
+        """
+        return SignalData(
             public_id=envelope.public_id,
             timestamp=envelope.fired_at,
             session_id=envelope.session_id,
             sequence_id=envelope.sequence_id,
-            instrument=self.outputs[0],
+            instrument=envelope.instrument,
             side=TradeSideEnum.BUY,
             strength=envelope.strength,
             reason=envelope.reason,
             price=envelope.price,
-            exchange=self.exchange,
+            exchange=ExchangeEnum(envelope.exchange),
             strategy_name=self.name,
             fired_at=envelope.fired_at,
-            wallet_public_id=self.config.wallet_public_id,
-            operator_public_id=self.config.operator_public_id or None,
+            wallet_public_id=envelope.wallet_public_id,
+            operator_public_id=envelope.operator_public_id or None,
             origin="live",
         )
-        try:
-            await self.msg_publisher.send(self._signal_topic_for(self.outputs[0]), payload)
-        except Exception:
-            logger.exception("One-shot round trip {} publish failed", self.name)
 
     def _remember(self, instrument: str, snapshot: PriceSnapshot | None) -> None:
         """Store the latest price snapshot for the output instrument.
@@ -355,24 +400,25 @@ class OneShotRoundtrip(BaseStrategy):
             instrument: Topic instrument.
             snapshot: Fresh snapshot, or None when the frame has no usable price.
         """
-        if instrument == self.outputs[0] and snapshot is not None:
-            self._price = snapshot
+        if snapshot is None or instrument != self.outputs[0]:
+            return
+        if snapshot.instrument != self.outputs[0] or snapshot.venue != str(self.exchange):
+            return
+        self._price = snapshot
 
 
 def _snapshot(
     price: float | None,
     source_at: datetime,
-    origin: str,
-    delayed: bool,
+    frame: tuple[str, bool, str, str],
     replay: tuple[datetime | None, datetime | None],
 ) -> PriceSnapshot | None:
     """Build a snapshot when the price is finite and positive.
 
     Args:
         price: Candidate price.
-        source_at: Bus time of the frame.
-        origin: Frame origin.
-        delayed: Whether the feed is delayed.
+        source_at: Venue time of the frame.
+        frame: Origin, delayed flag, payload venue, and payload instrument.
         replay: Replay window start and end. Either side may be absent.
 
     Returns:
@@ -381,6 +427,7 @@ def _snapshot(
     usable = _positive_price(price)
     if usable is None:
         return None
+    origin, delayed, venue, instrument = frame
     return PriceSnapshot(
         price=usable,
         source_at=source_at,
@@ -389,6 +436,8 @@ def _snapshot(
         delayed=delayed,
         replay_window_start=replay[0],
         replay_window_end=replay[1],
+        venue=venue,
+        instrument=instrument,
     )
 
 
@@ -399,14 +448,15 @@ def _tick_snapshot(tick: TickData) -> PriceSnapshot | None:
         tick: Tick payload.
 
     Returns:
-        The snapshot, or None when neither price is usable.
+        The snapshot, or None when the tick has no venue time or usable price.
     """
+    if tick.source_at is None:
+        return None
     price = _positive_price(tick.last) or _positive_price(_mid(tick.bid, tick.ask))
     return _snapshot(
         price,
-        tick.timestamp,
-        tick.origin,
-        tick.is_delayed,
+        tick.source_at,
+        (tick.origin, tick.is_delayed, str(tick.exchange), tick.instrument),
         (tick.replay_window_start, tick.replay_window_end),
     )
 
@@ -418,13 +468,14 @@ def _trade_snapshot(trade: TradeData) -> PriceSnapshot | None:
         trade: Trade payload.
 
     Returns:
-        The snapshot, or None when the print is not a positive finite price.
+        The snapshot, or None when the print has no venue time or usable price.
     """
+    if trade.executed_at is None:
+        return None
     return _snapshot(
         trade.price,
-        trade.timestamp,
-        trade.origin,
-        False,
+        trade.executed_at,
+        (trade.origin, False, str(trade.exchange), trade.instrument),
         (trade.replay_window_start, trade.replay_window_end),
     )
 

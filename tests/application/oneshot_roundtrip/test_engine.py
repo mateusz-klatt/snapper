@@ -33,10 +33,8 @@ from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Fill
-from tests.application.oneshot_roundtrip.support import anchor
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
-from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.support import shard_key
@@ -325,7 +323,6 @@ async def test_strategy_round_trip_ends_flat(
     assert isinstance(buy_client, str)
     event_id = await fill_command(repo, buy, buy_client, instrument_id, Fill("buy"))
     await set_position(repo, float(QUANTITY), event_id)
-    await persist(repo, anchor())
     await strategy._poll_once()
     filled = await journal(repo)
     assert filled is not None

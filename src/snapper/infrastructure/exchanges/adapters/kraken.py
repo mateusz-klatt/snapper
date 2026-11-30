@@ -18,6 +18,7 @@ unparseable item (e.g. an unmapped symbol) does not discard the
 entire batch.
 """
 
+import math
 from datetime import datetime
 from decimal import Decimal
 from time import monotonic
@@ -48,6 +49,25 @@ from snapper.infrastructure.exchanges.schemas.kraken import KrakenTradeSchema
 from snapper.infrastructure.symbols.functions import kraken_websocket_to_native
 
 _UTC_SUFFIX = "+00:00"
+
+
+def kraken_venue_time(value: object) -> datetime | None:
+    """Return a Kraken envelope time as UTC, or None when it is unusable.
+
+    Args:
+        value: Unix seconds, or Unix milliseconds when the magnitude is large.
+
+    Returns:
+        The venue time, or None when the value is not a positive finite number.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value <= 0:
+        return None
+    millis = int(value) if value > 10_000_000_000 else int(value * 1000)
+    return normalize_kraken_timestamp(millis)
 
 
 def parse_kraken_ticker(data: dict[str, Any]) -> TickerUpdate:

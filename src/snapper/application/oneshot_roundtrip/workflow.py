@@ -1,5 +1,7 @@
 """Claim, admit, and observe one one-shot round trip."""
 
+import math
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import cast
@@ -22,27 +24,31 @@ from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_SENT
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import PHASE_SELL_SENT
 from snapper.application.oneshot_roundtrip.constants import stored_decimal
-from snapper.application.oneshot_roundtrip.evidence import active_credential
 from snapper.application.oneshot_roundtrip.evidence import active_spec
 from snapper.application.oneshot_roundtrip.evidence import cash_close_allowed
 from snapper.application.oneshot_roundtrip.evidence import checkpoint_reports_open_commands
 from snapper.application.oneshot_roundtrip.evidence import command_by_public_id
 from snapper.application.oneshot_roundtrip.evidence import command_executions
 from snapper.application.oneshot_roundtrip.evidence import command_in_scope
+from snapper.application.oneshot_roundtrip.evidence import consumed_watermark
 from snapper.application.oneshot_roundtrip.evidence import execution_identity
+from snapper.application.oneshot_roundtrip.evidence import fill_event_total
 from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
 from snapper.application.oneshot_roundtrip.evidence import halt_active
 from snapper.application.oneshot_roundtrip.evidence import instrument_public_id
+from snapper.application.oneshot_roundtrip.evidence import loaded_revision
+from snapper.application.oneshot_roundtrip.evidence import native_fees_are_quote
 from snapper.application.oneshot_roundtrip.evidence import open_checkpoints
 from snapper.application.oneshot_roundtrip.evidence import order_progress
 from snapper.application.oneshot_roundtrip.evidence import persisted_buy_proof
 from snapper.application.oneshot_roundtrip.evidence import position_decimal
+from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
 from snapper.application.oneshot_roundtrip.evidence import quote_asset
+from snapper.application.oneshot_roundtrip.evidence import scope_evidence_current
 from snapper.application.oneshot_roundtrip.evidence import scope_has_foreign_live
 from snapper.application.oneshot_roundtrip.evidence import scope_is_busy
 from snapper.application.oneshot_roundtrip.evidence import signed_execution_total
 from snapper.application.oneshot_roundtrip.evidence import trading_enabled
-from snapper.application.oneshot_roundtrip.evidence import watermark_ready
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import AdvanceResult
@@ -52,6 +58,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalIds
 from snapper.application.process_manager.config_resolver import load_current_process_configs
+from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.strategy_admission import classify_process_config
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -65,15 +72,30 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
+from snapper.data.repository import oneshot_leg_fill_events
+from snapper.data.repository import oneshot_scope_venue_max_id
 
 _NOT_HANDLED = AdmissionResult(False, None)
 _HANDLED = AdmissionResult(True, None)
 _IDLE = AdvanceResult(None, None, None)
 _CLAIM_RACE = "uq_oneshot_roundtrip_strategy_name"
 _CLAIM_COLUMN = "oneshot_roundtrip_journal.strategy_name"
+
+
+def utc_now() -> datetime:
+    """Return the current UTC time.
+
+    Admission reads this after the write lock is held, and again
+    immediately before the trade command is inserted.
+
+    Returns:
+        The current timezone-aware UTC time.
+    """
+    return datetime.now(UTC)
 
 
 async def advance_oneshot(
@@ -119,15 +141,16 @@ async def admit_oneshot(
         if row is None:
             return _NOT_HANDLED
         _require_owned(request, row)
-        decision = _admission_decision(row, request)
+        locked_now = utc_now()
+        decision = _admission_decision(row, request, locked_now)
         if decision == "ignore":
             return _HANDLED
         if decision == "expire":
-            await _commit_incident(session, row, request.now, "deadline")
+            await _commit_incident(session, row, locked_now, "deadline")
             return _HANDLED
         if decision == "buy":
-            return await _admit_buy(session, row, request)
-        return await _admit_sell(session, row, request)
+            return await _admit_buy(session, row, request, locked_now)
+        return await _admit_sell(session, row, request, locked_now)
 
 
 async def _journal_exists(repository: SQLAlchemyRepository, strategy_name: str) -> bool:
@@ -211,14 +234,18 @@ async def _claim_buy(session: AsyncSession, request: RoundtripRequest) -> Advanc
         return _IDLE
     if await halt_active(session, request.wallet_public_id, request.strategy_name):
         return _IDLE
+    revision = await loaded_revision(session, request.wallet_public_id, request.exchange)
+    if revision is None or not await positive_cash_proof(
+        session, request.wallet_public_id, request.exchange, request.instrument, revision
+    ):
+        return _IDLE
+    if not await _config_matches_request(session, request):
+        return _IDLE
     spec = await active_spec(session, request)
     if spec is None or await scope_is_busy(session, request):
         return _IDLE
-    credential = await active_credential(session, request.wallet_public_id, request.exchange)
-    if credential is None:
-        return _IDLE
     ids = request.signal_ids()
-    session.add(_new_journal(request, ids.public_id, credential.public_id, credential.timestamp))
+    session.add(_new_journal(request, ids.public_id, revision[0], revision[1]))
     session.add(
         _new_signal(request, ids, spec.instrument_public_id, float(request.quantity), BUY_REASON)
     )
@@ -347,6 +374,11 @@ def _envelope(
         reason=reason,
         price=cast(float, request.price),
         fired_at=request.now,
+        exchange=request.exchange,
+        instrument=request.instrument,
+        wallet_public_id=request.wallet_public_id,
+        operator_public_id=request.operator_public_id,
+        source_at=request.price_source_at or request.now,
     )
 
 
@@ -417,9 +449,13 @@ async def _buy_proof(session: AsyncSession, row: OneshotRoundtripJournal) -> tup
         The identity and watermark, or None when either part is missing.
     """
     command = await command_by_public_id(session, row.buy_command_public_id)
-    executions = [] if command is None else await command_executions(session, command)
-    identity = execution_identity([item.public_id for item in executions])
+    if command is None:
+        return None
+    events = await _leg_events(session, row, command)
+    identity = execution_identity([str(event.exec_id) for event in events if event.exec_id])
     checkpoint = await _one_checkpoint(session, row)
+    if not consumed_watermark(checkpoint, [int(event.id) for event in events]):
+        return None
     watermark = None if checkpoint is None else checkpoint.last_venue_event_id
     return persisted_buy_proof(identity, watermark)
 
@@ -439,24 +475,32 @@ async def _advance_buy_filled(
     """
     if row.exit_deadline is None or request.now >= row.exit_deadline:
         return await _commit_incident(session, row, request.now, "deadline")
+    pinned = await _pin_status(session, row)
+    if pinned is not None:
+        return await _commit_incident(session, row, request.now, pinned)
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
     if instrument_id is None:
         return await _commit_incident(session, row, request.now, "spec")
+    if not await _scope_is_current(session, row):
+        return AdvanceResult(None, PHASE_BUY_FILLED, None)
     blocked = await _sell_block(session, row, request)
     if blocked is not None:
         return await _commit_incident(session, row, request.now, blocked)
     if request.price is None or not request.allow_publish:
         return AdvanceResult(None, PHASE_BUY_FILLED, None)
+    if not _request_matches_row(request, row):
+        return await _commit_incident(session, row, request.now, "retarget")
     ids = request.signal_ids()
+    scoped = _scope_request(row, request)
     row.phase = PHASE_SELL_SENT
     row.sell_signal_public_id = ids.public_id
     row.updated_at = request.now
-    session.add(_new_signal(request, ids, instrument_id, 0.0, FLAT_REASON))
+    session.add(_new_signal(scoped, ids, instrument_id, 0.0, FLAT_REASON))
     try:
         await _commit_session(session)
     except RoundtripClaimLostError:
         return _IDLE
-    return AdvanceResult(_envelope(request, ids, 0.0, FLAT_REASON), PHASE_SELL_SENT, None)
+    return AdvanceResult(_envelope(scoped, ids, 0.0, FLAT_REASON), PHASE_SELL_SENT, None)
 
 
 async def _sell_block(
@@ -551,6 +595,8 @@ async def _sell_succeeded(session: AsyncSession, row: OneshotRoundtripJournal) -
     Returns:
         True when success evidence is complete.
     """
+    if not await _scope_is_current(session, row):
+        return False
     if await _fill_progress(session, row, row.sell_command_public_id, "sell") != "ready":
         return False
     if await _fill_progress(session, row, row.buy_command_public_id, "buy", False) != "ready":
@@ -618,39 +664,120 @@ async def _filled_progress(
     quote = quote_asset(row.instrument)
     if quote is None:
         return "spec"
-    exact = fills_are_exact(
-        await command_executions(session, command), stored_decimal(row.quantity_text), quote, side
-    )
+    quantity = stored_decimal(row.quantity_text)
+    events = await _leg_events(session, row, command)
+    if not events:
+        return "waiting"
+    fees = native_fees_are_quote(events, row.instrument)
+    if fees != "ready":
+        return fees
+    exact = fills_are_exact(await command_executions(session, command), quantity, quote, side)
     if exact != "ready":
         return exact
-    expected = Decimal(0) if side == "sell" else stored_decimal(row.quantity_text)
-    if check_position and not await _position_matches(session, row, expected):
-        checkpoints = await open_checkpoints(session, _shard_key(row), row.wallet_public_id)
-        if len(checkpoints) != 1:
+    deltas = fill_event_total(events, quantity)
+    if deltas != "ready":
+        return deltas
+    checkpoint = await _one_checkpoint(session, row)
+    if not consumed_watermark(checkpoint, [int(event.id) for event in events]):
+        return "waiting"
+    expected = Decimal(0) if side == "sell" else quantity
+    if check_position and not _position_on(checkpoint, expected):
+        if checkpoint is None:
             return "waiting"
         return "dust" if side == "sell" else "position"
-    if not await watermark_ready(session, command.public_id, await _one_checkpoint(session, row)):
-        return "waiting"
     return "ready"
 
 
-async def _position_matches(
-    session: AsyncSession, row: OneshotRoundtripJournal, expected: Decimal
-) -> bool:
-    """Return whether the open checkpoint position equals an exact value.
+def _position_on(checkpoint: TradeProjectionCheckpoint | None, expected: Decimal) -> bool:
+    """Return whether one checkpoint row has an exact flat or long position.
+
+    Args:
+        checkpoint: The checkpoint row already used for the fill watermark.
+        expected: Required position.
+
+    Returns:
+        True when that row has the position and no open commands.
+    """
+    if checkpoint is None or checkpoint_reports_open(checkpoint):
+        return False
+    return position_decimal(checkpoint) == expected
+
+
+async def _leg_events(
+    session: AsyncSession, row: OneshotRoundtripJournal, command: TradeCommand
+) -> list[VenueEvent]:
+    """Return fill events matched to one leg the way the executor records them.
 
     Args:
         session: Reserved write transaction.
         row: Locked journal row.
-        expected: Required position.
+        command: Open command for the leg.
 
     Returns:
-        True when one open checkpoint has that position and no open commands.
+        Fill events for the wallet, shard, and client or command identity.
+    """
+    return await oneshot_leg_fill_events(
+        session,
+        row.wallet_public_id,
+        _shard_key(row),
+        command.client_order_id,
+        command.public_id,
+    )
+
+
+async def _scope_is_current(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
+    """Return whether the position checkpoint has consumed the whole scope.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+
+    Returns:
+        True when the same checkpoint row covers every venue event in scope.
     """
     checkpoint = await _one_checkpoint(session, row)
-    if checkpoint is None or checkpoint_reports_open(checkpoint):
-        return False
-    return position_decimal(checkpoint) == expected
+    newest = await oneshot_scope_venue_max_id(
+        session, row.wallet_public_id, row.exchange, row.instrument
+    )
+    return scope_evidence_current(checkpoint, newest)
+
+
+def _deadline_passed(row: OneshotRoundtripJournal, now: datetime, side: str) -> bool:
+    """Return whether the leg deadline has passed.
+
+    Args:
+        row: Locked journal row.
+        now: Time read immediately before the command insert.
+        side: Command side.
+
+    Returns:
+        True when the buy or exit deadline is due.
+    """
+    if side == "buy":
+        return now >= row.buy_deadline
+    return row.exit_deadline is None or now >= row.exit_deadline
+
+
+def _request_matches_row(request: RoundtripRequest, row: OneshotRoundtripJournal) -> bool:
+    """Return whether a poll still names the journal's pinned scope.
+
+    Args:
+        request: Current poll.
+        row: Locked journal row.
+
+    Returns:
+        True when every pinned scope field matches.
+    """
+    return (
+        request.strategy_name == row.strategy_name
+        and request.exchange == row.exchange
+        and request.instrument == row.instrument
+        and request.wallet_public_id == row.wallet_public_id
+        and request.operator_public_id == row.operator_public_id
+        and request.quantity == stored_decimal(row.quantity_text)
+        and request.cap == stored_decimal(row.max_order_base_qty_text)
+        and request.shard_key == _shard_key(row)
+    )
 
 
 def checkpoint_reports_open(checkpoint: TradeProjectionCheckpoint) -> bool:
@@ -724,15 +851,19 @@ def _scope_request(row: OneshotRoundtripJournal, request: RoundtripRequest) -> R
         allow_publish=request.allow_publish,
         signal_ids=request.signal_ids,
         shard_key=_shard_key(row),
+        price_source_at=request.price_source_at,
     )
 
 
-def _admission_decision(row: OneshotRoundtripJournal, request: AdmissionRequest) -> str:
+def _admission_decision(
+    row: OneshotRoundtripJournal, request: AdmissionRequest, locked_now: datetime
+) -> str:
     """Classify a locked journal row against one signal.
 
     Args:
         row: Locked journal row.
         request: Routed signal.
+        locked_now: UTC time read after the write lock was acquired.
 
     Returns:
         ``buy``, ``sell``, ``expire``, or ``ignore``.
@@ -740,13 +871,13 @@ def _admission_decision(row: OneshotRoundtripJournal, request: AdmissionRequest)
     if _buy_signal(row, request):
         if row.buy_command_public_id is not None:
             return "ignore"
-        if request.now >= row.buy_deadline:
+        if locked_now >= row.buy_deadline:
             return "expire"
         return "buy"
     if _sell_signal(row, request):
         if row.sell_command_public_id is not None:
             return "ignore"
-        if row.exit_deadline is None or request.now >= row.exit_deadline:
+        if row.exit_deadline is None or locked_now >= row.exit_deadline:
             return "expire"
         return "sell"
     return "ignore"
@@ -838,7 +969,10 @@ def _require_owned(request: AdmissionRequest, row: OneshotRoundtripJournal) -> N
 
 
 async def _admit_buy(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: AdmissionRequest,
+    locked_now: datetime,
 ) -> AdmissionResult:
     """Insert the buy command when the engine and scope are still flat.
 
@@ -846,15 +980,16 @@ async def _admit_buy(
         session: Reserved write transaction.
         row: Locked buy claim.
         request: Routed signal.
+        locked_now: UTC time read after the write lock was acquired.
 
     Returns:
         The handled result, with a command id when the insert commits.
     """
     reason = await _buy_block(session, row, request)
     if reason is not None:
-        await _commit_incident(session, row, request.now, reason)
+        await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
-    return await _insert_admitted_command(session, row, request, "buy")
+    return await _insert_admitted_command(session, row, request, "buy", locked_now)
 
 
 async def _buy_block(
@@ -873,8 +1008,11 @@ async def _buy_block(
     halted = not await trading_enabled(session) or await halt_active(
         session, row.wallet_public_id, row.strategy_name
     )
-    if halted or not await _enabled_config(session, row):
+    if halted:
         return "halt"
+    pinned = await _pin_status(session, row)
+    if pinned is not None:
+        return pinned
     if request.engine_in_flight or request.engine_pending is not None:
         return "engine-pending"
     if Decimal(str(request.engine_position_qty)) != 0:
@@ -885,7 +1023,10 @@ async def _buy_block(
 
 
 async def _admit_sell(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: AdmissionRequest,
+    locked_now: datetime,
 ) -> AdmissionResult:
     """Insert the cash sell when close proof still matches the pinned long.
 
@@ -893,21 +1034,29 @@ async def _admit_sell(
         session: Reserved write transaction.
         row: Locked sell claim.
         request: Routed signal.
+        locked_now: UTC time read after the write lock was acquired.
 
     Returns:
         The handled result, with a command id when the insert commits.
     """
     if request.engine_in_flight or request.engine_pending is not None:
-        await _commit_incident(session, row, request.now, "engine-pending")
+        await _commit_incident(session, row, locked_now, "engine-pending")
         return _HANDLED
     if Decimal(str(request.engine_position_qty)) != stored_decimal(row.quantity_text):
-        await _commit_incident(session, row, request.now, "engine-position")
+        await _commit_incident(session, row, locked_now, "engine-position")
+        return _HANDLED
+    pinned = await _pin_status(session, row)
+    if pinned is not None:
+        await _commit_incident(session, row, locked_now, pinned)
+        return _HANDLED
+    if not await _scope_is_current(session, row):
+        await _commit_incident(session, row, locked_now, "open-order")
         return _HANDLED
     blocked = await _sell_block(session, row, _roundtrip_from_admission(request))
     if blocked is not None:
-        await _commit_incident(session, row, request.now, blocked)
+        await _commit_incident(session, row, locked_now, blocked)
         return _HANDLED
-    return await _insert_admitted_command(session, row, request, "sell")
+    return await _insert_admitted_command(session, row, request, "sell", locked_now)
 
 
 def _roundtrip_from_admission(request: AdmissionRequest) -> RoundtripRequest:
@@ -962,7 +1111,11 @@ def _admission_scope(row: OneshotRoundtripJournal, request: AdmissionRequest) ->
 
 
 async def _insert_admitted_command(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest, side: str
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: AdmissionRequest,
+    side: str,
+    locked_now: datetime,
 ) -> AdmissionResult:
     """Insert one command and store its id on the matching leg.
 
@@ -971,11 +1124,18 @@ async def _insert_admitted_command(
         row: Locked journal row.
         request: Routed signal.
         side: Command side.
+        locked_now: UTC time read after the write lock was acquired.
 
     Returns:
         The handled result with the client order id after commit.
     """
+    if _deadline_passed(row, utc_now(), side):
+        await _commit_incident(session, row, locked_now, "deadline")
+        return _HANDLED
     identity = request.identity_factory()
+    if _deadline_passed(row, utc_now(), side):
+        await _commit_incident(session, row, locked_now, "deadline")
+        return _HANDLED
     session.add(
         TradeCommand(
             public_id=identity.command_public_id,
@@ -1016,22 +1176,184 @@ async def _insert_admitted_command(
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
 
 
-async def _enabled_config(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
-    """Return whether exactly one enabled process still owns the journal scope.
+def _quantity_value(value: object) -> Decimal | None:
+    """Return a configured base quantity, or None when it is not admissible.
+
+    Args:
+        value: Raw ``params.quantity`` value.
+
+    Returns:
+        The decimal quantity when it is finite and in ``(0, 1]``.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        quantity = Decimal(str(value))
+    except ArithmeticError:
+        return None
+    if not quantity.is_finite() or quantity <= 0 or quantity > 1:
+        return None
+    return quantity
+
+
+def _pinned_fields(
+    row: OneshotRoundtripJournal,
+) -> tuple[str, str, str, str, str, Decimal, Decimal]:
+    """Return the journal fields one enabled configuration must repeat.
+
+    Args:
+        row: Locked journal row.
+
+    Returns:
+        Name, wallet, operator, exchange, instrument, quantity, and cap.
+    """
+    return (
+        row.strategy_name,
+        row.wallet_public_id,
+        row.operator_public_id,
+        row.exchange,
+        row.instrument,
+        stored_decimal(row.quantity_text),
+        stored_decimal(row.max_order_base_qty_text),
+    )
+
+
+def _request_fields(
+    request: RoundtripRequest,
+) -> tuple[str, str, str, str, str, Decimal, Decimal]:
+    """Return the poll fields one enabled configuration must repeat.
+
+    Args:
+        request: Current poll.
+
+    Returns:
+        Name, wallet, operator, exchange, instrument, quantity, and cap.
+    """
+    return (
+        request.strategy_name,
+        request.wallet_public_id,
+        request.operator_public_id,
+        request.exchange,
+        request.instrument,
+        request.quantity,
+        request.cap,
+    )
+
+
+def _parameters_match(
+    parameters: StrategyProcessParameters,
+    expected: tuple[str, str, str, str, str, Decimal, Decimal],
+) -> bool:
+    """Return whether live parameters repeat one pinned scope.
+
+    Args:
+        parameters: Validated live strategy parameters.
+        expected: Name, wallet, operator, exchange, instrument, quantity, and cap.
+
+    Returns:
+        True when every pinned field matches, including the base quantity.
+    """
+    name, wallet, operator, exchange, instrument, quantity, cap = expected
+    raw = None if parameters.params is None else parameters.params.get("quantity")
+    parsed = _quantity_value(raw)
+    if parsed is None or parameters.max_order_base_qty is None:
+        return False
+    return (
+        parameters.name == name
+        and parameters.wallet_public_id == wallet
+        and parameters.operator_public_id == operator
+        and str(parameters.exchange) == exchange
+        and instrument in parameters.outputs
+        and parsed == quantity
+        and Decimal(str(parameters.max_order_base_qty)) == cap
+    )
+
+
+def _live_parameters(name: str, config: JsonObject) -> StrategyProcessParameters | None:
+    """Return enabled live parameters, or None when the row cannot own a leg.
+
+    Args:
+        name: Persisted process name.
+        config: Persisted process configuration.
+
+    Returns:
+        Validated parameters, or None when the row is disabled or not live.
+    """
+    if config.get("enabled") is not True or not isinstance(config.get("class"), str):
+        return None
+    try:
+        return live_strategy_parameters(classify_process_config(name, config))
+    except (StrategyScopeError, KeyError, TypeError, ValueError):
+        return None
+
+
+async def _enabled_named(
+    session: AsyncSession, strategy_name: str
+) -> list[StrategyProcessParameters] | None:
+    """Return enabled live parameters that use one strategy name.
+
+    Args:
+        session: Reserved write transaction.
+        strategy_name: Strategy name pinned by the journal.
+
+    Returns:
+        The matching parameters, or None when the process rows cannot be read.
+    """
+    try:
+        current = await load_current_process_configs(session)
+    except ValueError:
+        return None
+    found: list[StrategyProcessParameters] = []
+    for name, config in current.items():
+        parameters = _live_parameters(name, config)
+        if parameters is not None and parameters.name == strategy_name:
+            found.append(parameters)
+    return found
+
+
+async def _config_matches_request(session: AsyncSession, request: RoundtripRequest) -> bool:
+    """Return whether exactly one enabled process matches the poll.
+
+    Args:
+        session: Reserved write transaction.
+        request: Current poll.
+
+    Returns:
+        True when one enabled configuration repeats every pinned field.
+    """
+    named = await _enabled_named(session, request.strategy_name)
+    if named is None or len(named) != 1:
+        return False
+    return _parameters_match(named[0], _request_fields(request))
+
+
+async def _pin_status(session: AsyncSession, row: OneshotRoundtripJournal) -> str | None:
+    """Return why the pinned credential, cash proof, or configuration no longer holds.
 
     Args:
         session: Reserved write transaction.
         row: Locked journal row.
 
     Returns:
-        True when one enabled configuration matches the pin.
+        ``credential``, ``cash-proof``, ``retarget``, ``halt``, or None when
+        the committed scope is still the enabled scope.
     """
-    try:
-        current = await load_current_process_configs(session)
-    except ValueError:
-        return False
-    matches = [config for config in current.values() if _config_matches(config, row)]
-    return len(matches) == 1
+    witness = await loaded_revision(session, row.wallet_public_id, row.exchange)
+    if witness != (row.credential_public_id, row.credential_timestamp):
+        return "credential"
+    if not await cash_close_allowed(session, row):
+        return "cash-proof"
+    named = await _enabled_named(session, row.strategy_name)
+    if named is None:
+        return "halt"
+    matches = [item for item in named if _parameters_match(item, _pinned_fields(row))]
+    if len(matches) == 1 and len(named) == 1:
+        return None
+    if named:
+        return "retarget"
+    return "halt"
 
 
 def _config_matches(config: JsonObject, row: OneshotRoundtripJournal) -> bool:
@@ -1044,23 +1366,10 @@ def _config_matches(config: JsonObject, row: OneshotRoundtripJournal) -> bool:
     Returns:
         True when the enabled live parameters match the pin.
     """
-    if config.get("enabled") is not True or not isinstance(config.get("class"), str):
-        return False
-    try:
-        parameters = live_strategy_parameters(classify_process_config(row.strategy_name, config))
-    except (StrategyScopeError, KeyError, TypeError, ValueError):
-        return False
+    parameters = _live_parameters(row.strategy_name, config)
     if parameters is None:
         return False
-    return (
-        parameters.name == row.strategy_name
-        and parameters.wallet_public_id == row.wallet_public_id
-        and parameters.operator_public_id == row.operator_public_id
-        and parameters.exchange == row.exchange
-        and row.instrument in parameters.outputs
-        and Decimal(str(parameters.max_order_base_qty))
-        == stored_decimal(row.max_order_base_qty_text)
-    )
+    return _parameters_match(parameters, _pinned_fields(row))
 
 
 async def _commit_incident(
