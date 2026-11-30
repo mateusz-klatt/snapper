@@ -161,6 +161,10 @@ def test_constructor_rejects_a_scope_that_cannot_trade(monkeypatch: pytest.Monke
     small.max_order_base_qty = 0.00001
     with pytest.raises(ValueError, match="at least the configured quantity"):
         OneShotRoundtrip(small)
+    huge = _config()
+    huge.max_order_base_qty = 10**80
+    with pytest.raises(ValueError, match="does not fit"):
+        OneShotRoundtrip(huge)
     flagged = _config()
     flagged.max_order_base_qty = True
     with pytest.raises(ValueError, match="must be a number"):

@@ -12,8 +12,10 @@ from snapper.application.oneshot_roundtrip.constants import acceptable_price
 from snapper.application.oneshot_roundtrip.evidence import _order_verdict
 from snapper.application.oneshot_roundtrip.evidence import _spec_accepts
 from snapper.application.oneshot_roundtrip.evidence import checkpoint_reports_open_commands
+from snapper.application.oneshot_roundtrip.evidence import execution_identity
 from snapper.application.oneshot_roundtrip.evidence import execution_size
 from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
+from snapper.application.oneshot_roundtrip.evidence import persisted_buy_proof
 from snapper.application.oneshot_roundtrip.evidence import quote_asset
 from snapper.application.oneshot_roundtrip.records import PriceSnapshot
 from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostError
@@ -29,6 +31,9 @@ from snapper.data.models import Order
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import Setting
 from snapper.data.models import WalletCredential
+from snapper.data.models import journal_amount_text
+from snapper.data.models import oneshot_journal_amounts
+from snapper.data.models import read_journal_amount
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from tests.application.oneshot_roundtrip.support import NAME
@@ -80,6 +85,53 @@ def test_price_and_text_helpers_reject_unusable_evidence() -> None:
     execution = Execution(size=0.00006, size_decimal="0.00006")
     assert execution_size(execution) == Decimal("0.00006")
     assert execution_size(Execution(size=0.00006)) == Decimal("0.00006")
+
+
+def test_journal_amounts_and_buy_identity_fail_closed() -> None:
+    """Journal amounts and buy identity stay inside the stored columns.
+
+    Given: Finite decimals, empty text, and execution public ids.
+    When: The journal boundary and the buy-proof helpers read them.
+    Then: In-range canonical values pass, and every other value is rejected.
+    """
+    with pytest.raises(ValueError, match="finite decimal"):
+        journal_amount_text(1)
+    assert journal_amount_text(Decimal("0.00006")) == "0.00006"
+    assert oneshot_journal_amounts(Decimal("0.00006"), Decimal("1")) == ("0.00006", "1")
+    assert read_journal_amount("0.00006") == Decimal("0.00006")
+    with pytest.raises(ValueError, match="finite decimal"):
+        journal_amount_text(Decimal("NaN"))
+    with pytest.raises(ValueError, match="finite decimal"):
+        oneshot_journal_amounts(Decimal("Infinity"), Decimal("1"))
+    with pytest.raises(ValueError, match="does not fit"):
+        journal_amount_text(Decimal("1" + "0" * 64))
+    with pytest.raises(ValueError, match="greater than zero"):
+        oneshot_journal_amounts(Decimal("0"), Decimal("1"))
+    with pytest.raises(ValueError, match="at most one"):
+        oneshot_journal_amounts(Decimal("2"), Decimal("2"))
+    with pytest.raises(ValueError, match="at least the quantity"):
+        oneshot_journal_amounts(Decimal("0.5"), Decimal("0.1"))
+    with pytest.raises(ValueError, match="does not fit"):
+        oneshot_journal_amounts(Decimal("1"), Decimal("1" + "0" * 64))
+    with pytest.raises(ValueError, match="does not fit"):
+        read_journal_amount(1)
+    with pytest.raises(ValueError, match="does not fit"):
+        read_journal_amount("")
+    with pytest.raises(ValueError, match="does not fit"):
+        read_journal_amount("1" * 65)
+    with pytest.raises(ValueError, match="finite decimal"):
+        read_journal_amount("nope")
+    with pytest.raises(ValueError, match="finite decimal"):
+        read_journal_amount("NaN")
+    with pytest.raises(ValueError, match="finite decimal"):
+        read_journal_amount("1e-5")
+    assert execution_identity(["b", "a"]) == "a,b"
+    assert execution_identity([]) is None
+    assert execution_identity([""]) is None
+    assert execution_identity(["x" * 513]) is None
+    assert persisted_buy_proof(None, 1) is None
+    assert persisted_buy_proof("exec", None) is None
+    assert persisted_buy_proof("exec", 4) == ("exec", 4)
 
 
 def test_spec_order_and_fill_evidence_fails_closed() -> None:

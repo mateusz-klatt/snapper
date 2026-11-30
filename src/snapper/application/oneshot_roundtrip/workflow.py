@@ -21,7 +21,6 @@ from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_FILLED
 from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_SENT
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import PHASE_SELL_SENT
-from snapper.application.oneshot_roundtrip.constants import decimal_text
 from snapper.application.oneshot_roundtrip.constants import stored_decimal
 from snapper.application.oneshot_roundtrip.evidence import active_credential
 from snapper.application.oneshot_roundtrip.evidence import active_spec
@@ -30,11 +29,13 @@ from snapper.application.oneshot_roundtrip.evidence import checkpoint_reports_op
 from snapper.application.oneshot_roundtrip.evidence import command_by_public_id
 from snapper.application.oneshot_roundtrip.evidence import command_executions
 from snapper.application.oneshot_roundtrip.evidence import command_in_scope
+from snapper.application.oneshot_roundtrip.evidence import execution_identity
 from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
 from snapper.application.oneshot_roundtrip.evidence import halt_active
 from snapper.application.oneshot_roundtrip.evidence import instrument_public_id
 from snapper.application.oneshot_roundtrip.evidence import open_checkpoints
 from snapper.application.oneshot_roundtrip.evidence import order_progress
+from snapper.application.oneshot_roundtrip.evidence import persisted_buy_proof
 from snapper.application.oneshot_roundtrip.evidence import position_decimal
 from snapper.application.oneshot_roundtrip.evidence import quote_asset
 from snapper.application.oneshot_roundtrip.evidence import scope_has_foreign_live
@@ -64,6 +65,7 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 
@@ -181,6 +183,9 @@ async def _advance_row(
     Returns:
         The committed transition, or an idle result when the row waits.
     """
+    oneshot_journal_amounts(
+        stored_decimal(row.quantity_text), stored_decimal(row.max_order_base_qty_text)
+    )
     if row.phase == PHASE_DONE:
         return AdvanceResult(None, row.phase, row.outcome)
     if row.phase == PHASE_BUY_SENT:
@@ -237,7 +242,9 @@ def _buy_preconditions(request: RoundtripRequest) -> bool:
     """
     if request.exchange != "kraken" or request.price is None or not request.allow_publish:
         return False
-    if request.quantity <= 0 or request.quantity > 1 or request.cap < request.quantity:
+    try:
+        oneshot_journal_amounts(request.quantity, request.cap)
+    except ValueError:
         return False
     return Decimal(str(float(request.quantity))) == request.quantity
 
@@ -258,7 +265,11 @@ def _new_journal(
 
     Returns:
         The journal row to insert.
+
+    Raises:
+        ValueError: The quantity or cap cannot be stored in the journal.
     """
+    quantity_text, cap_text = oneshot_journal_amounts(request.quantity, request.cap)
     return OneshotRoundtripJournal(
         strategy_name=request.strategy_name,
         phase=PHASE_BUY_SENT,
@@ -266,8 +277,8 @@ def _new_journal(
         instrument=request.instrument,
         wallet_public_id=request.wallet_public_id,
         operator_public_id=request.operator_public_id,
-        quantity_text=decimal_text(request.quantity),
-        max_order_base_qty_text=decimal_text(request.cap),
+        quantity_text=quantity_text,
+        max_order_base_qty_text=cap_text,
         buy_signal_public_id=signal_public_id,
         buy_deadline=request.now + LEG_DEADLINE,
         credential_public_id=credential_public_id,
@@ -381,12 +392,36 @@ async def _commit_buy_filled(
     Returns:
         The buy-filled phase after commit.
     """
+    proof = await _buy_proof(session, row)
+    if proof is None:
+        return await _commit_incident(session, row, request.now, "partial-fill")
+    identity, watermark = proof
     row.phase = PHASE_BUY_FILLED
     row.exit_deadline = request.now + LEG_DEADLINE
     row.proven_long_text = row.quantity_text
+    row.buy_execution_public_id = identity
+    row.buy_checkpoint_watermark = watermark
     row.updated_at = request.now
     await _commit_session(session)
     return AdvanceResult(None, PHASE_BUY_FILLED, None)
+
+
+async def _buy_proof(session: AsyncSession, row: OneshotRoundtripJournal) -> tuple[str, int] | None:
+    """Read the execution identity and checkpoint watermark for a filled buy.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy claim.
+
+    Returns:
+        The identity and watermark, or None when either part is missing.
+    """
+    command = await command_by_public_id(session, row.buy_command_public_id)
+    executions = [] if command is None else await command_executions(session, command)
+    identity = execution_identity([item.public_id for item in executions])
+    checkpoint = await _one_checkpoint(session, row)
+    watermark = None if checkpoint is None else checkpoint.last_venue_event_id
+    return persisted_buy_proof(identity, watermark)
 
 
 async def _advance_buy_filled(

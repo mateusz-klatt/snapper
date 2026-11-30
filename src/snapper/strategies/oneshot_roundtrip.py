@@ -29,6 +29,7 @@ from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.messaging.schemas.data import SignalData
@@ -153,6 +154,7 @@ class OneShotRoundtrip(BaseStrategy):
         self._cap = Decimal(str(cap))
         if self._cap < self._quantity:
             raise ValueError("max_order_base_qty must be at least the configured quantity")
+        oneshot_journal_amounts(self._quantity, self._cap)
         if self.exchange != ExchangeEnum.KRAKEN or len(self.outputs) != 1:
             raise ValueError("one-shot round trip requires one Kraken instrument")
         if not all(_live_market_input(topic, self.outputs[0]) for topic in self.inputs):

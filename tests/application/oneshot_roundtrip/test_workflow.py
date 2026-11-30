@@ -355,3 +355,17 @@ async def _admitted_buy(repository: SQLAlchemyRepository) -> tuple[str, str]:
         instrument_id = await session.scalar(select(Instrument.public_id))
     assert isinstance(instrument_id, str)
     return admitted.client_order_id, instrument_id
+
+
+async def test_oversized_cap_is_not_claimed(repo: SQLAlchemyRepository) -> None:
+    """A cap whose text exceeds the journal column does not start a round trip.
+
+    Given: A live scope whose cap is a 65-digit integer.
+    When: The buy claim runs.
+    Then: No journal row is written.
+    """
+    poll = Poll()
+    poll.cap = Decimal("1" + "0" * 64)
+    result = await advance_oneshot(repo, request(poll))
+    assert result.envelope is None
+    assert await journal(repo) is None

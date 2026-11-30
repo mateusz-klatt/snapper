@@ -6,6 +6,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from snapper.application.oneshot_roundtrip.records import PriceSnapshot
+from snapper.data.models import read_journal_amount
 
 PHASE_BUY_SENT = "buy_sent"
 PHASE_BUY_FILLED = "buy_filled"
@@ -25,18 +26,6 @@ TERMINAL_VENUE_STATUSES = frozenset(
 LIVE_TRADING_MODE_KEY = "live_trading_mode"
 BUY_REASON = "oneshot-buy"
 FLAT_REASON = "oneshot-flat"
-
-
-def decimal_text(value: Decimal) -> str:
-    """Render an exact decimal without binary float noise.
-
-    Args:
-        value: Finite decimal to store.
-
-    Returns:
-        Fixed-point text.
-    """
-    return format(value, "f")
 
 
 def acceptable_price(snapshot: PriceSnapshot | None, now: datetime) -> float | None:
@@ -70,5 +59,8 @@ def stored_decimal(value: str) -> Decimal:
 
     Returns:
         The stored decimal.
+
+    Raises:
+        ValueError: The text is not a finite canonical amount that fits the column.
     """
-    return Decimal(value)
+    return read_journal_amount(value)

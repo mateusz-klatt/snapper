@@ -87,7 +87,13 @@ The journal stores one row per strategy name. Its phases are `buy_sent`,
 `success` or `incident`. The strategy writes the phase, the signal id, the
 deadline, and the signal row in one transaction, then publishes that
 committed signal. A lost or ambiguous publish is not retried, and the claim
-still counts. Each leg expires three minutes after it was claimed.
+still counts. Each leg expires three minutes after it was claimed. A filled
+buy stores the execution identity, the checkpoint watermark, and the proven
+long before the exit deadline starts. Success requires both command ids and
+that buy proof. A sell command is stored only with its sell signal and exit
+deadline. The quantity and the cap are finite decimals, the quantity is
+greater than zero and at most one, the cap is at least the quantity, and
+both texts fit the journal columns.
 
 The strategy does not retry a leg and does not cancel a working venue order.
 A partial fill, rejection, halt, stale price, cash-proof failure, leftover
@@ -95,7 +101,11 @@ inventory, or deadline finishes the row as `done` with outcome `incident`.
 The process then stays idle until an operator disables it. The operator
 reconciles any remaining order or inventory, including a fill that arrives
 after the deadline. Cancelling a venue order that is still working is a
-separate operator action.
+separate operator action. Downgrading the journal migration refuses while
+any row exists. Dropping those rows would make a strategy name that already
+traded look unstarted after the table is created again. Reconcile the
+exposure first, then remove the journal row explicitly if the empty table
+should be dropped.
 
 The exit is one market sell with no leverage and `reduce_only` left false.
 That sell is sent only when the open wallet credential still matches the

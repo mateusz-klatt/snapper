@@ -7,8 +7,10 @@ import pytest
 from sqlalchemy import select
 
 from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostError
+from snapper.application.oneshot_roundtrip.workflow import _buy_proof
 from snapper.application.oneshot_roundtrip.workflow import _config_matches
 from snapper.application.oneshot_roundtrip.workflow import _journal_exists
+from snapper.application.oneshot_roundtrip.workflow import _lock_journal
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.data.models import Instrument
@@ -16,6 +18,7 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import Setting
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import begin_scd2_write
 from tests.application.oneshot_roundtrip.support import NAME
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
@@ -57,7 +60,67 @@ async def _prove_buy(repo: SQLAlchemyRepository) -> str:
     await set_position(repo, float(QUANTITY), event_id)
     filled = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
     assert filled.phase == "buy_filled"
+    stored = await journal(repo)
+    assert stored is not None
+    assert stored.buy_execution_public_id
+    assert stored.buy_checkpoint_watermark == event_id
+    assert stored.proven_long_text == "0.00006"
+    assert stored.exit_deadline is not None
     return instrument_id
+
+
+async def _read_proof(repo: SQLAlchemyRepository) -> tuple[str, int] | None:
+    """Return the locked buy proof for the fixture strategy."""
+    async with repo.session() as session:
+        await begin_scd2_write(session)
+        row = await _lock_journal(session, repo.dialect_name, NAME)
+        assert row is not None
+        return await _buy_proof(session, row)
+
+
+async def test_buy_proof_tracks_the_fill_and_a_missing_proof_is_an_incident(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Buy proof is stored only when the fill identity and watermark both exist.
+
+    Given: A claimed buy, its fill, and then a proof reader that returns nothing.
+    When: The proof is read after each state and the filled buy advances.
+    Then: Proof is absent until the watermark exists, and a missing proof is an incident.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    assert await _read_proof(repo) is None
+    await persist(repo, anchor())
+    admitted = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert admitted.client_order_id is not None
+    async with repo.session() as session:
+        instrument_id = await session.scalar(select(Instrument.public_id))
+    assert isinstance(instrument_id, str)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    event_id = await fill_command(
+        repo, row.buy_command_public_id, admitted.client_order_id, instrument_id, Fill("buy")
+    )
+    assert await _read_proof(repo) is None
+    await set_position(repo, float(QUANTITY), event_id)
+    proof = await _read_proof(repo)
+    assert proof is not None and proof[1] == event_id
+
+    async def missing(session: object, locked: object) -> None:
+        del session, locked
+        return None
+
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow._one_checkpoint", missing)
+    assert await _read_proof(repo) is None
+    monkeypatch.undo()
+
+    async def no_proof(session: object, locked: object) -> None:
+        del session, locked
+        return None
+
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow._buy_proof", no_proof)
+    incident = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    assert incident.phase == "done" and incident.outcome == "incident"
 
 
 async def test_done_row_stays_idle_and_missing_lock_is_ignored(

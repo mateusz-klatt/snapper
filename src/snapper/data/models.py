@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Any
 from uuid import UUID
 from uuid import uuid7
@@ -6582,15 +6583,102 @@ class ContractAccountingEvent(TemporalMixin, Base):
     canonical_payload: Mapped[str] = mapped_column(Text)
 
 
+_JOURNAL_AMOUNT_LIMIT = 64
 CK_ONESHOT_ROUNDTRIP_PHASE = "phase IN ('buy_sent', 'buy_filled', 'sell_sent', 'done')"
 CK_ONESHOT_ROUNDTRIP_OUTCOME = (
-    "(phase = 'done' AND outcome IN ('success', 'incident')) OR "
+    "(phase = 'done' AND outcome IS NOT NULL AND outcome IN ('success', 'incident')) OR "
     "(phase != 'done' AND outcome IS NULL)"
 )
 CK_ONESHOT_ROUNDTRIP_SELL_SIGNAL = "(phase != 'sell_sent' OR sell_signal_public_id IS NOT NULL)"
 CK_ONESHOT_ROUNDTRIP_EXIT_DEADLINE = (
     "(phase NOT IN ('buy_filled', 'sell_sent') OR exit_deadline IS NOT NULL)"
 )
+CK_ONESHOT_ROUNDTRIP_BUY_PROOF = (
+    "(phase NOT IN ('buy_filled', 'sell_sent') AND "
+    "NOT (phase = 'done' AND outcome = 'success')) OR ("
+    "buy_command_public_id IS NOT NULL AND "
+    "buy_execution_public_id IS NOT NULL AND length(buy_execution_public_id) > 0 AND "
+    "buy_checkpoint_watermark IS NOT NULL AND "
+    "proven_long_text IS NOT NULL AND length(proven_long_text) > 0 AND "
+    "exit_deadline IS NOT NULL)"
+)
+CK_ONESHOT_ROUNDTRIP_SELL_COMMAND = (
+    "sell_command_public_id IS NULL OR "
+    "(sell_signal_public_id IS NOT NULL AND exit_deadline IS NOT NULL)"
+)
+CK_ONESHOT_ROUNDTRIP_SUCCESS_COMMANDS = (
+    "outcome IS NULL OR outcome != 'success' OR "
+    "(buy_command_public_id IS NOT NULL AND sell_command_public_id IS NOT NULL)"
+)
+CK_ONESHOT_ROUNDTRIP_AMOUNTS = "length(quantity_text) > 0 AND length(max_order_base_qty_text) > 0"
+
+
+def journal_amount_text(value: Decimal) -> str:
+    """Return canonical text that fits the one-shot amount columns.
+
+    Args:
+        value: Finite decimal to store.
+
+    Returns:
+        Fixed-point text of at most 64 characters.
+
+    Raises:
+        ValueError: The value is not a finite decimal, or its text exceeds the column.
+    """
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError("journal amount must be a finite decimal")
+    text = format(value, "f")
+    if len(text) > _JOURNAL_AMOUNT_LIMIT:
+        raise ValueError("journal amount does not fit the column")
+    return text
+
+
+def oneshot_journal_amounts(quantity: Decimal, cap: Decimal) -> tuple[str, str]:
+    """Return canonical quantity and cap text for one journal row.
+
+    Args:
+        quantity: Base quantity for the single buy.
+        cap: Maximum live order quantity pinned with the buy.
+
+    Returns:
+        The quantity text and the cap text.
+
+    Raises:
+        ValueError: Either amount is not a finite decimal in range, or its text
+            exceeds the column.
+    """
+    quantity_text = journal_amount_text(quantity)
+    cap_text = journal_amount_text(cap)
+    parsed_quantity = Decimal(quantity_text)
+    if parsed_quantity <= 0 or parsed_quantity > 1:
+        raise ValueError("quantity must be greater than zero and at most one")
+    if Decimal(cap_text) < parsed_quantity:
+        raise ValueError("cap must be at least the quantity")
+    return quantity_text, cap_text
+
+
+def read_journal_amount(value: str) -> Decimal:
+    """Read one canonical journal amount.
+
+    Args:
+        value: Fixed-point text stored in the journal.
+
+    Returns:
+        The finite decimal represented by that text.
+
+    Raises:
+        ValueError: The text is empty, longer than the column, or not the canonical
+            form of a finite decimal.
+    """
+    if not isinstance(value, str) or not value or len(value) > _JOURNAL_AMOUNT_LIMIT:
+        raise ValueError("journal amount does not fit the column")
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("journal amount must be a finite decimal") from exc
+    if not amount.is_finite() or journal_amount_text(amount) != value:
+        raise ValueError("journal amount must be a finite decimal")
+    return amount
 
 
 class OneshotRoundtripJournal(Base):
@@ -6598,9 +6686,10 @@ class OneshotRoundtripJournal(Base):
 
     Absence of a row means the round trip has not started. The unique
     strategy name is the claim. A fresh configured name is required for
-    each approved run. Terminal ``done`` rows keep ``success`` or
-    ``incident`` so an operator can reconcile exposure after the process
-    goes idle.
+    each approved run. A filled buy stores the execution identity, the
+    checkpoint watermark, and the proven long. Terminal ``done`` rows
+    keep ``success`` or ``incident``. Success also keeps both command
+    ids so an operator can reconcile exposure after the process goes idle.
     """
 
     __tablename__ = "oneshot_roundtrip_journal"
@@ -6612,6 +6701,14 @@ class OneshotRoundtripJournal(Base):
         CheckConstraint(
             CK_ONESHOT_ROUNDTRIP_EXIT_DEADLINE, name="ck_oneshot_roundtrip_exit_deadline"
         ),
+        CheckConstraint(CK_ONESHOT_ROUNDTRIP_BUY_PROOF, name="ck_oneshot_roundtrip_buy_proof"),
+        CheckConstraint(
+            CK_ONESHOT_ROUNDTRIP_SELL_COMMAND, name="ck_oneshot_roundtrip_sell_command"
+        ),
+        CheckConstraint(
+            CK_ONESHOT_ROUNDTRIP_SUCCESS_COMMANDS, name="ck_oneshot_roundtrip_success_commands"
+        ),
+        CheckConstraint(CK_ONESHOT_ROUNDTRIP_AMOUNTS, name="ck_oneshot_roundtrip_amounts"),
     )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     strategy_name: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -6627,6 +6724,8 @@ class OneshotRoundtripJournal(Base):
     buy_signal_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     buy_deadline: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     buy_command_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    buy_execution_public_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    buy_checkpoint_watermark: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sell_signal_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     exit_deadline: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     sell_command_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)

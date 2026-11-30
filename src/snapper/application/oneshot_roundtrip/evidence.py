@@ -503,3 +503,39 @@ async def signed_execution_total(
             signed = execution_size(execution) if side == "buy" else -execution_size(execution)
             total += signed
     return total
+
+
+_EXECUTION_IDENTITY_LIMIT = 512
+
+
+def execution_identity(public_ids: list[str]) -> str | None:
+    """Return the canonical execution public ids for a consumed buy.
+
+    Args:
+        public_ids: Execution public ids that formed the exact buy.
+
+    Returns:
+        Ascending ids joined by commas, or None when the identity is missing
+        or does not fit the journal column.
+    """
+    if not public_ids or any(not item for item in public_ids):
+        return None
+    text = ",".join(sorted(set(public_ids)))
+    if len(text) > _EXECUTION_IDENTITY_LIMIT:
+        return None
+    return text
+
+
+def persisted_buy_proof(identity: str | None, watermark: int | None) -> tuple[str, int] | None:
+    """Return the buy proof stored with a filled buy.
+
+    Args:
+        identity: Canonical execution public ids.
+        watermark: Checkpoint watermark that consumed the buy's venue events.
+
+    Returns:
+        The identity and watermark, or None when either part is missing.
+    """
+    if identity is None or watermark is None:
+        return None
+    return identity, watermark
