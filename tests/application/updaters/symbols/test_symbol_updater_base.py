@@ -566,19 +566,24 @@ async def test_catalog_pool_initialization_matches_venue_transport(
     updater_factory: Callable[[int, bool], DummySymbolUpdater],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Initialize before pool-aware catalog calls and leave other sessions alone.
+    """Initialize before pool-aware catalog calls and leave Polygon alone.
 
     Given: An updater for a venue with pooled or non-pooled catalog transport,
     When: The symbol update starts,
-    Then: Only pooled venues initialize egress before the client connects, and
-        each client is disconnected after the update.
+    Then: Kraken spot, futures, equities, and Walutomat initialize egress
+        before the client connects, and each client is disconnected afterwards.
     """
     updater = updater_factory(1, True)
     client = DummyExchangeClient([])
     client.exchange_name = exchange
     service = MagicMock()
     ensure = AsyncMock()
-    routed = exchange in {ExchangeEnum.KRAKEN, ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.WALUTOMAT}
+    routed = exchange in {
+        ExchangeEnum.KRAKEN,
+        ExchangeEnum.KRAKEN_EQUITIES,
+        ExchangeEnum.KRAKEN_FUTURES,
+        ExchangeEnum.WALUTOMAT,
+    }
 
     async def connect() -> None:
         """Assert initialization order at the first client connection."""

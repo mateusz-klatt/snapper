@@ -42,6 +42,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_equities import (
     KrakenEquitiesExchangeClient,
 )
 from snapper.infrastructure.exchanges.implementations.kraken_equities import _timeframe_to_interval
+from snapper.infrastructure.network.egress_pool import ensure_maintenance_egress_pool
 from snapper.infrastructure.symbols.functions import get_available_kraken_equities_symbols
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -130,8 +131,10 @@ class KrakenEquitiesAggregatesBackfillService(RegisterableProcess):
     async def start(self) -> None:
         """Run the backfill process.
 
-        Resolves symbols, connects to exchange, processes each symbol
-        sequentially with rate limiting between requests.
+        Resolves symbols, loads the public egress pool, connects to the
+        exchange, and processes each symbol sequentially with rate limiting
+        between requests. An empty symbol list returns before the pool load
+        because no venue call will be made.
         """
         set_log_context("bf:kq_agg")
         self._db = get_repository(self.settings.db_url)
@@ -139,6 +142,7 @@ class KrakenEquitiesAggregatesBackfillService(RegisterableProcess):
         if not symbols:
             logger.warning("No Kraken Equities symbols configured for backfill")
             return
+        await ensure_maintenance_egress_pool(self.settings)
         client = KrakenEquitiesExchangeClient(rest_only=True)
         await client.connect()
         try:

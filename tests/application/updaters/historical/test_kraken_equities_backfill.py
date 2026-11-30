@@ -381,6 +381,7 @@ class TestStart:
         svc.settings = MagicMock(spec=AppSettings)
         svc.settings.instruments = {}
         svc.settings.db_url = "sqlite://"
+        initialize = AsyncMock()
         with (
             patch(
                 "snapper.application.updaters.historical.kraken_equities_aggregates.get_repository",
@@ -389,10 +390,16 @@ class TestStart:
                 "snapper.application.updaters.historical.kraken_equities_aggregates"
                 ".KrakenEquitiesExchangeClient",
             ) as mock_client_cls,
+            patch(
+                "snapper.application.updaters.historical.kraken_equities_aggregates"
+                ".ensure_maintenance_egress_pool",
+                initialize,
+            ),
         ):
             mock_repo.return_value = AsyncMock()
             await svc.start()
         mock_client_cls.assert_not_called()
+        initialize.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_start_connects_and_processes(self) -> None:
@@ -412,6 +419,13 @@ class TestStart:
         svc.settings = MagicMock(spec=AppSettings)
         svc.settings.db_url = "sqlite://"
         mock_client = AsyncMock()
+        initialize = AsyncMock()
+
+        async def connect() -> None:
+            """Require the public egress pool before the venue client connects."""
+            initialize.assert_awaited_once_with(svc.settings)
+
+        mock_client.connect.side_effect = connect
         with (
             patch(
                 "snapper.application.updaters.historical.kraken_equities_aggregates.get_repository",
@@ -422,6 +436,11 @@ class TestStart:
                 return_value=mock_client,
             ) as mock_client_class,
             patch.object(svc, "_process_symbol", new_callable=AsyncMock) as mock_process,
+            patch(
+                "snapper.application.updaters.historical.kraken_equities_aggregates"
+                ".ensure_maintenance_egress_pool",
+                initialize,
+            ),
         ):
             mock_repo.return_value = AsyncMock()
             await svc.start()
