@@ -365,6 +365,28 @@ async def test_start_supervises_and_stop_joins_the_poll(
     await idle.stop()
 
 
+async def test_missing_venue_time_and_price_are_not_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tick without venue time and a missing snapshot do not publish.
+
+    Given: A strategy that already holds one fresh price.
+    When: A tick arrives without venue time and the stored snapshot is cleared.
+    Then: The fresh price remains, and the cleared snapshot is not fresh.
+    """
+    strategy = _strategy(monkeypatch)
+    fresh = datetime.now(UTC)
+    strategy._clock = lambda: fresh + timedelta(seconds=2)
+    await strategy.on_tick(INSTRUMENT, _tick(fresh))
+    silent = _tick(fresh)
+    silent.source_at = None
+    await strategy.on_tick(INSTRUMENT, silent)
+    assert strategy._request().price == 100.0
+    envelope = _committed(fresh)
+    strategy._price = None
+    assert strategy._price_is_fresh(envelope) is False
+
+
 async def test_poll_refuses_a_non_order_venue(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

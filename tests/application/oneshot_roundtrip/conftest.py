@@ -5,10 +5,13 @@ from pathlib import Path
 
 import pytest
 
+from snapper.application.oneshot_roundtrip import workflow as oneshot_workflow
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import seed
 from tests.helpers.db import create_test_repo
+
+REAL_UTC_NOW = oneshot_workflow.utc_now
 
 
 @pytest.fixture(autouse=True)
