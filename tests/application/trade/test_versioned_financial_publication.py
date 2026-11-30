@@ -184,13 +184,18 @@ async def test_interrupted_callback_preserves_actual_intent_for_same_identity_re
 
 
 async def test_actual_delivery_insert_refusal_redelivers_original_uuid_without_rebooking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_real_sqlite: None
 ) -> None:
     """Recover between actual notification consumption and a rejected local receipt insert.
 
     Given: A genuine native position is committed and a real SQLite trigger refuses delivery receipts.
     When: The observer refreshes successfully but the subsequent receipt transaction fails.
     Then: Recovery delivers the same UUID and the observer's durable financial journal stays identical.
+
+    ``fast_real_sqlite`` keeps that real SQLite file and the refusing trigger. A
+    committed immutable row is read once per session and reused until the session
+    writes, and SQLite runs on the calling task so the aiosqlite worker hop stays
+    inside the suite timeout.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)

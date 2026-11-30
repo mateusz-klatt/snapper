@@ -261,12 +261,17 @@ async def test_actual_legacy_start_receive_and_stop_preserve_the_borrowed_publis
 async def test_actual_native_v3_publication_is_consumed_without_legacy_execution_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fast_real_sqlite: None,
 ) -> None:
     """Preserve actual admitted native source references through the dedicated new owner.
 
     Given: The genuine signed HTTP and authenticated SDK fixture creates an admitted V3 position.
     When: Its original intent is drained and consumed by the real lifecycle and full projection.
     Then: The exact native position hydrates and its unchanged journal is not booked a second time.
+
+    ``fast_real_sqlite`` keeps that real SQLite file. A committed immutable row is
+    read once per session and reused until the session writes, and SQLite runs on
+    the calling task so the aiosqlite worker hop stays inside the suite timeout.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         intent = (await record_native_position_scenario_v3(scenario)).publication
