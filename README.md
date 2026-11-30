@@ -43,7 +43,10 @@ make run-server
 ```
 
 `make run-static` and `make docker-run-static` refresh symbol mappings and
-underlyings. Live prices come from persisted candles or trades. To poll
+underlyings. The `docker-*` one-shot targets join the compose network
+`snapper_snapper-internal` (override with `DOCKER_NETWORK=...`) so public
+market-data calls go through the `snapper-egress` VPN pool. If that network
+does not exist, make prints a warning and those calls fail closed. Live prices come from persisted candles or trades. To poll
 whole-market snapshots for research, use `make research-market-snapshots` or
 `make docker-research-market-snapshots`.
 
