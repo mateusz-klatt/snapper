@@ -49,7 +49,14 @@ def oneshot_attest_cash(
         bool, typer.Option(help="Confirm you verified both restrictions in Kraken for that key.")
     ] = False,
 ) -> None:
-    """Attest that margin and borrow are disabled for the loaded Kraken credential."""
+    """Attest that margin and borrow are disabled for the loaded Kraken credential.
+
+    Args:
+        wallet: Full wallet public ID.
+        credential: Public ID of the credential the operator verified in Kraken.
+        credential_timestamp: Expected loaded revision timestamp with an explicit offset.
+        confirm_margin_and_borrow_disabled: Operator's confirmation of both restrictions.
+    """
     if not confirm_margin_and_borrow_disabled:
         refuse("Verify the key in Kraken and pass --confirm-margin-and-borrow-disabled.")
     stamp = _credential_timestamp(credential_timestamp)

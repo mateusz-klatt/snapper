@@ -32,7 +32,16 @@ def _attestation_value(revision: tuple[str, datetime]) -> str:
 async def cash_attested_at(
     session: AsyncSession, wallet_public_id: str, revision: tuple[str, datetime]
 ) -> datetime | None:
-    """Return when the operator attested the exact loaded revision, if recorded."""
+    """Return when the operator attested the exact loaded revision, if recorded.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full Kraken wallet ID.
+        revision: Public ID and timestamp of the loaded credential.
+
+    Returns:
+        The matching attestation time, or None when the revision lacks proof.
+    """
     return await oneshot_cash_attested_at(
         session, f"{CASH_ATTESTATION_KEY_PREFIX}{wallet_public_id}", _attestation_value(revision)
     )

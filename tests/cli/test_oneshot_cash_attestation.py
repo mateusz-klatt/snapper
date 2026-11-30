@@ -66,7 +66,12 @@ def writer(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, MagicMock]:
 def test_refuses_missing_confirmation_or_unqualified_revision(
     writer: tuple[AsyncMock, MagicMock], stamp: str, arguments: tuple[str, ...], reason: str
 ) -> None:
-    """Require a confirmed review and an explicitly offset revision timestamp."""
+    """Require a confirmed review and an explicitly offset revision timestamp.
+
+    Given: An unconfirmed attestation or an unusable credential timestamp.
+    When: The configured CLI is invoked.
+    Then: It refuses before calling the attestation writer.
+    """
     result = _invoke(stamp, *arguments)
     assert result.exit_code == 1
     assert reason in result.stderr
@@ -74,7 +79,12 @@ def test_refuses_missing_confirmation_or_unqualified_revision(
 
 
 def test_records_expected_revision_and_names_target(writer: tuple[AsyncMock, MagicMock]) -> None:
-    """Write the canonical revision to the configured target and show a credential-free receipt."""
+    """Write the canonical revision and show a credential-free receipt.
+
+    Given: A configured database, a credential revision, and operator confirmation.
+    When: The attestation command runs.
+    Then: It writes canonical public IDs, prints the target identity, and closes the pool.
+    """
     result = _invoke(_STAMP, _CONFIRM)
     write, repository = writer
     assert result.exit_code == 0, result.output
@@ -101,7 +111,12 @@ def test_records_expected_revision_and_names_target(writer: tuple[AsyncMock, Mag
 def test_write_failures_preserve_refusal_and_close_repository(
     writer: tuple[AsyncMock, MagicMock], failure: ValueError | SQLAlchemyError, message: str
 ) -> None:
-    """Exit with a bounded diagnostic and always close the connection pool."""
+    """Exit with a bounded diagnostic and close the connection pool.
+
+    Given: A configured writer that refuses the revision or encounters a database error.
+    When: The operator confirms the attestation.
+    Then: The CLI exits with a safe diagnostic and closes the pool.
+    """
     write, repository = writer
     write.side_effect = failure
     result = _invoke(_STAMP, _CONFIRM)

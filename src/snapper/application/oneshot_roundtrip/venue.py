@@ -44,13 +44,30 @@ class OneShotVenue(Protocol):
     """Private account reads supported by the Kraken spot executor."""
 
     async def has_oneshot_open_orders(self, instrument: str) -> bool:
-        """Read the full account order set and report any open order in scope."""
+        """Read the full account order set and report any open order in scope.
+
+        Args:
+            instrument: Native symbol for the journaled scope.
+
+        Returns:
+            True when the private account has an open order for the instrument.
+        """
         ...
 
     async def verify_oneshot_quote_fees(
         self, exchange_order_id: str, instrument: str, quantity: Decimal
     ) -> bool | None:
-        """Verify ledger fee debits for the complete filled order."""
+        """Verify ledger fee debits for the complete filled order.
+
+        Args:
+            exchange_order_id: Venue identifier of the completed order.
+            instrument: Native symbol identifying the quote currency.
+            quantity: Exact filled base quantity the ledger evidence must cover.
+
+        Returns:
+            True for complete quote-only fees, False for a proven nonquote fee,
+            or None when the venue evidence remains incomplete.
+        """
         ...
 
 
@@ -114,7 +131,17 @@ def _observation(row: Setting | None, command_id: str) -> VenueObservation | Non
 async def venue_evidence(
     session: AsyncSession, journal_id: int, command_id: str | None, now: datetime
 ) -> VenueVerdict:
-    """Require a fresh zero-open-order read and verified fees for the exact leg."""
+    """Require a fresh zero-open-order read and verified fees for the exact leg.
+
+    Args:
+        session: Caller-owned transaction.
+        journal_id: Journal whose executor supplied the evidence.
+        command_id: Expected filled command ID, if admitted.
+        now: Time at which the workflow is evaluating the evidence.
+
+    Returns:
+        The current readiness verdict, a recorded incident, or waiting.
+    """
     if command_id is None:
         return "waiting"
     proof = _observation(await _observation_row(session, journal_id), command_id)
@@ -240,7 +267,14 @@ async def refresh_venue_evidence(
     revision: CredentialVersion,
     now: datetime,
 ) -> None:
-    """Refresh active legs without doing venue I/O under a journal or config lock."""
+    """Refresh active legs before acquiring the journal lock to write evidence.
+
+    Args:
+        repository: Repository for journals, commands, and venue evidence.
+        client: Executor's authenticated private venue client.
+        revision: Credential revision loaded by this client.
+        now: Time captured before the private observation cycle.
+    """
     for target, previous in await _venue_work(repository, revision, now):
         if previous is not None and (
             previous.verdict in _INCIDENTS or now - previous.checked_at < _REFRESH_AGE

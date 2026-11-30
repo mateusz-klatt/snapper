@@ -784,7 +784,12 @@ async def _duplicate_create_attempts(
 async def test_rotation_guard_looks_past_cancel_and_other_scopes(
     repo: SQLAlchemyRepository,
 ) -> None:
-    """A same-ID CANCEL or cross-scope command cannot hide the journal's CREATE."""
+    """A same-ID CANCEL or cross-scope command cannot hide the journal's CREATE.
+
+    Given: A journaled CREATE and earlier current rows sharing its client ID.
+    When: The executor checks the right revision, then loses the loaded revision and retries.
+    Then: The matching CREATE permits the first check and the terminal journal refuses retries.
+    """
     client, _instrument_id = await _admitted_buy(repo)
     command = await _duplicate_create_attempts(
         repo,
@@ -807,7 +812,12 @@ async def test_rotation_guard_looks_past_cancel_and_other_scopes(
 
 
 async def test_multiple_current_creates_hold_dispatch(repo: SQLAlchemyRepository) -> None:
-    """Competing CREATE rows never produce a venue rejection or bypass the pin."""
+    """Competing CREATE rows hold dispatch.
+
+    Given: Two active CREATE rows in the exact wallet and exchange with the same client ID.
+    When: The executor checks which command owns the journal pin.
+    Then: The guard reports durable command ambiguity.
+    """
     client, _instrument_id = await _admitted_buy(repo)
     await _duplicate_create_attempts(repo, client, ((EXCHANGE, WALLET, "create"),))
     with pytest.raises(TradeCommandMaterialUnavailableError, match="ambiguous_durable_create"):

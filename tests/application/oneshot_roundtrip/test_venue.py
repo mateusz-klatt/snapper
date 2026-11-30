@@ -94,7 +94,12 @@ async def _read(repo: SQLAlchemyRepository, leg: _Leg, now: datetime = NOW) -> V
 
 
 async def test_invalid_or_future_observations_cannot_admit_sell(repo: SQLAlchemyRepository) -> None:
-    """Only a currently verified observation of the exact leg can be ready."""
+    """Only a currently verified observation of the exact leg can be ready.
+
+    Given: A filled buy and absent, mismatched, malformed, or future observations.
+    When: The workflow evaluates proof for that buy.
+    Then: The valid observation is ready only within its time window.
+    """
     leg = await _filled_buy(repo)
     assert await _read(repo, leg) == "waiting"
     await record_venue_observation(repo, "unrelated-command", "ready")
@@ -116,7 +121,12 @@ async def test_invalid_or_future_observations_cannot_admit_sell(repo: SQLAlchemy
 async def test_private_refresh_reuses_verified_fees_and_refreshes_orders(
     repo: SQLAlchemyRepository,
 ) -> None:
-    """Refresh the live order book without repeating immutable fee proof."""
+    """Refresh the live order book while reusing verified fees.
+
+    Given: A filled buy whose fees were verified on the first private read.
+    When: The refresh interval elapses and a late unsafe observation arrives.
+    Then: The order book is checked again, fee verification is reused, and the incident latches.
+    """
     leg = await _filled_buy(repo)
     client = _client()
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
@@ -150,7 +160,12 @@ async def test_private_refresh_reuses_verified_fees_and_refreshes_orders(
 async def test_unsafe_venue_evidence_latches(
     repo: SQLAlchemyRepository, open_orders: bool, fees: bool, verdict: VenueVerdict
 ) -> None:
-    """Known working orders and nonquote fees remain incidents."""
+    """Known working orders and nonquote fees remain incidents.
+
+    Given: A filled buy and an adverse private venue response.
+    When: Another refresh is due or a positive observation is written afterward.
+    Then: The recorded incident remains authoritative for the leg.
+    """
     leg = await _filled_buy(repo)
     client = _client(open_orders=open_orders, fees=fees)
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
@@ -168,7 +183,12 @@ async def test_unsafe_venue_evidence_latches(
 
 
 async def test_unavailable_private_data_waits_safely(repo: SQLAlchemyRepository) -> None:
-    """Unavailable or incomplete private reads never produce readiness."""
+    """Unavailable or incomplete private reads leave the leg waiting.
+
+    Given: A filled buy with an unavailable private order read and pending fee details.
+    When: The order book responds and the fee proof is still incomplete.
+    Then: The latest durable verdict remains waiting.
+    """
     leg = await _filled_buy(repo)
     client = _client(fees=None)
     client.has_oneshot_open_orders.side_effect = RuntimeError("offline")
@@ -188,7 +208,12 @@ async def test_unavailable_private_data_waits_safely(repo: SQLAlchemyRepository)
 
 
 async def test_failed_current_open_orders_read_withdraws_ready(repo: SQLAlchemyRepository) -> None:
-    """A later unavailable read withdraws otherwise fresh positive evidence."""
+    """A later unavailable read withdraws otherwise fresh positive evidence.
+
+    Given: A filled buy with a current positive observation.
+    When: The next private open-order read times out.
+    Then: The waiting verdict replaces the earlier positive observation.
+    """
     leg = await _filled_buy(repo)
     client = _client()
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
@@ -202,7 +227,12 @@ async def test_failed_current_open_orders_read_withdraws_ready(repo: SQLAlchemyR
 async def test_unbound_order_or_credential_never_reaches_private_client(
     repo: SQLAlchemyRepository,
 ) -> None:
-    """An exact command, venue order ID and loaded revision are required."""
+    """An exact command, venue order ID and loaded revision are required.
+
+    Given: A filled command with no venue order ID and a mismatched credential revision.
+    When: The observer tries to read or record evidence for an unbound target.
+    Then: It makes zero venue requests and the journal keeps waiting.
+    """
     leg = await _filled_buy(repo, order_id=None)
     client = _client()
     assert await is_oneshot_client(repo, leg.client_id, WALLET)
@@ -221,7 +251,12 @@ async def test_unbound_order_or_credential_never_reaches_private_client(
 async def test_sell_claim_keeps_buy_evidence_current_until_admission(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Refresh the BUY before SELL admission and wait for an admitted SELL to fill."""
+    """Refresh the BUY before SELL admission and wait for the SELL to fill.
+
+    Given: A committed sell claim backed by a verified buy.
+    When: The observer refreshes before admission and again before the sell fills.
+    Then: The first refresh checks the buy, and the second waits for a filled sell.
+    """
     leg = await _filled_buy(repo)
     await record_venue_observation(repo, leg.command_id, "ready")
     now = NOW + timedelta(seconds=6)
@@ -257,7 +292,12 @@ async def test_sell_claim_keeps_buy_evidence_current_until_admission(
 async def test_sell_claim_waits_for_current_private_proof_then_incidents(
     repo: SQLAlchemyRepository, open_orders: bool, fees: bool, reason: str
 ) -> None:
-    """Without a current read the claim waits, and actual adverse evidence stops it."""
+    """A sell claim waits for a current read and records adverse evidence.
+
+    Given: A filled buy without current private proof.
+    When: The authenticated observer finds an open order or a nonquote fee.
+    Then: The waiting claim becomes an incident before a sell signal is committed.
+    """
     leg = await _filled_buy(repo)
     poll = request(Poll(now=NOW + timedelta(seconds=6)))
     waiting = await advance_oneshot(repo, poll)
@@ -279,7 +319,12 @@ async def test_sell_claim_waits_for_current_private_proof_then_incidents(
 async def test_sell_admission_also_requires_current_private_proof(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    """A committed sell claim loses admission when the private proof expires or is adverse."""
+    """A sell claim needs current private proof at admission.
+
+    Given: A sell claim based on a verified private observation of the buy.
+    When: The private proof expires or an adverse observation arrives before admission.
+    Then: Admission records the incident and inserts zero sell commands.
+    """
     leg = await _filled_buy(repo)
     await refresh_venue_evidence(repo, _client(), leg.revision, NOW)
     claimed = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
@@ -307,7 +352,12 @@ async def test_sell_admission_also_requires_current_private_proof(
 async def test_sell_success_requires_the_sell_legs_current_private_proof(
     repo: SQLAlchemyRepository, reason: str
 ) -> None:
-    """A flat checkpoint cannot finish the run while venue evidence waits or is unsafe."""
+    """A flat checkpoint needs current venue evidence to finish the run.
+
+    Given: A filled sell and a flat checkpoint that consumed its fills.
+    When: The private evidence is stale and an adverse observation is later recorded.
+    Then: The run waits at first and subsequently finishes as an incident.
+    """
     client, instrument_id = await _claim_sell(repo)
     row = await journal(repo)
     assert row is not None and row.sell_command_public_id is not None

@@ -34,7 +34,12 @@ from tests.application.oneshot_roundtrip.support import request
 
 
 async def test_fresh_wallet_claim_requires_explicit_attestation(repo: SQLAlchemyRepository) -> None:
-    """An untouched wallet starts from private account balances after attestation."""
+    """An untouched wallet starts from private account balances after attestation.
+
+    Given: A funded flat Kraken account with no open checkpoint or attestation.
+    When: The strategy polls before and after the operator attests the loaded revision.
+    Then: The later poll claims the buy and records a flat checkpoint.
+    """
     async with repo.session() as session:
         anchor = await session.scalar(select(PortfolioSpotReconciliationAnchor))
         checkpoint = await session.scalar(select(TradeProjectionCheckpoint))
@@ -63,7 +68,13 @@ async def test_fresh_wallet_claim_requires_explicit_attestation(repo: SQLAlchemy
 
 
 async def test_attestation_is_exact_and_idempotent(repo: SQLAlchemyRepository) -> None:
-    """A rotated timestamp or credential ID needs a distinct attestation."""
+    """A rotated timestamp or credential ID needs a distinct attestation.
+
+    Given: A loaded and attested credential with a current private balance observation.
+    When: The operator repeats the attestation and the executor later loads a new revision.
+    Then: Repeating preserves the old attestation time, and the new revision needs its own
+        matching attestation followed by a fresh balance observation before entry.
+    """
     async with repo.session() as session:
         original = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
     assert original is not None
@@ -97,7 +108,12 @@ async def test_attestation_is_exact_and_idempotent(repo: SQLAlchemyRepository) -
 
 
 async def test_buy_admission_rechecks_private_balances(repo: SQLAlchemyRepository) -> None:
-    """A claim cannot become a command after the private funding proof changes."""
+    """A claim cannot become a command after the private funding proof changes.
+
+    Given: A committed buy claim and a current private account observation.
+    When: Available quote funds disappear before trader admission.
+    Then: Admission records a cash-proof incident and inserts zero commands.
+    """
     claimed = await advance_oneshot(repo, request())
     assert claimed.envelope is not None
     async with repo.session() as session:
@@ -129,5 +145,10 @@ async def test_buy_admission_rechecks_private_balances(repo: SQLAlchemyRepositor
 def test_native_balance_requires_flat_base_and_positive_free_quote(
     payload: str, expected: bool
 ) -> None:
-    """Validate base and free quote using the exact native value when available."""
+    """Validate base and free quote using the exact native value when available.
+
+    Given: A private balance payload with a representative base and quote balance.
+    When: The cash proof checks those balances.
+    Then: Only an unambiguous flat base and positive free quote balance allow entry.
+    """
     assert _flat_funded_balances(payload, INSTRUMENT) is expected
