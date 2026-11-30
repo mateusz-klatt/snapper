@@ -45993,7 +45993,10 @@ async def oneshot_live_venue_count(
     Returns:
         The number of other unresolved venue commands.
     """
-    filters = (
+    latest_rows = select(
+        VenueEvent.command_public_id.label("command_public_id"),
+        func.max(VenueEvent.id).label("max_id"),
+    ).where(
         VenueEvent.wallet_public_id == scope.wallet_public_id,
         VenueEvent.exchange == scope.exchange,
         VenueEvent.instrument == scope.instrument,
@@ -46002,16 +46005,8 @@ async def oneshot_live_venue_count(
         VenueEvent.command_public_id.is_not(None),
     )
     if exclude_command_id is not None:
-        filters = (*filters, VenueEvent.command_public_id != exclude_command_id)
-    latest = (
-        select(
-            VenueEvent.command_public_id.label("command_public_id"),
-            func.max(VenueEvent.id).label("max_id"),
-        )
-        .where(*filters)
-        .group_by(VenueEvent.command_public_id)
-        .subquery()
-    )
+        latest_rows = latest_rows.where(VenueEvent.command_public_id != exclude_command_id)
+    latest = latest_rows.group_by(VenueEvent.command_public_id).subquery()
     unresolved = VenueEvent.status.is_(None) | VenueEvent.status.not_in(terminal)
     count = await session.scalar(
         select(func.count())
@@ -46171,8 +46166,9 @@ async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exc
             TradeCommand.leverage.is_not(None),
         )
     )
-    if int(leveraged_commands or 0):
-        return int(leveraged_commands)
+    command_count = int(leveraged_commands or 0)
+    if command_count:
+        return command_count
     leveraged_orders = await session.scalar(
         select(func.count())
         .select_from(Order)
@@ -46186,8 +46182,9 @@ async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exc
             Instrument.known_to == KNOWN_TO_MAX,
         )
     )
-    if int(leveraged_orders or 0):
-        return int(leveraged_orders)
+    order_count = int(leveraged_orders or 0)
+    if order_count:
+        return order_count
     accruals = await session.scalar(
         select(func.count())
         .select_from(AccrualLedger)
