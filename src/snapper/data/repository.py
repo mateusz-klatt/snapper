@@ -45775,3 +45775,451 @@ class AndroidConfigurationStore:
             public_options_json=canonical,
             state=state,
         )
+
+
+@dataclass(frozen=True)
+class OneshotScope:
+    """Wallet, venue, and native symbol for one round-trip evidence read."""
+
+    wallet_public_id: str
+    exchange: str
+    instrument: str
+
+
+async def oneshot_setting_values(session: AsyncSession, key: str) -> list[str]:
+    """Return open setting values for one key.
+
+    Args:
+        session: Caller-owned transaction.
+        key: Setting key.
+
+    Returns:
+        Every open value. More than one means the setting is ambiguous.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(Setting.value).where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+            )
+        ).all()
+    )
+
+
+async def oneshot_instrument_ids(session: AsyncSession, native: str, exchange: str) -> list[str]:
+    """Return open instrument ids for one native symbol and exchange.
+
+    Args:
+        session: Caller-owned transaction.
+        native: Native symbol.
+        exchange: Exchange name.
+
+    Returns:
+        Matching open instrument public ids.
+    """
+    symbol_ids = select(Symbol.public_id).where(
+        Symbol.native_symbol == native,
+        Symbol.known_to == KNOWN_TO_MAX,
+    )
+    rows = (
+        await session.scalars(
+            select(Instrument.public_id).where(
+                Instrument.symbol_public_id.in_(symbol_ids),
+                Instrument.exchange == exchange,
+                Instrument.known_to == KNOWN_TO_MAX,
+            )
+        )
+    ).all()
+    return [str(row) for row in rows]
+
+
+async def oneshot_open_specs(session: AsyncSession, instrument_id: str) -> list[InstrumentSpec]:
+    """Return open instrument specs for one instrument id.
+
+    Args:
+        session: Caller-owned transaction.
+        instrument_id: Instrument public id.
+
+    Returns:
+        Open spec rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(InstrumentSpec).where(
+                    InstrumentSpec.instrument_public_id == instrument_id,
+                    InstrumentSpec.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_credentials(
+    session: AsyncSession, wallet_public_id: str, exchange: str
+) -> list[WalletCredential]:
+    """Return open credentials for one wallet and exchange.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        Open credential rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(WalletCredential).where(
+                    WalletCredential.wallet_public_id == wallet_public_id,
+                    WalletCredential.exchange == exchange,
+                    WalletCredential.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_checkpoints(
+    session: AsyncSession, shard_key: str, wallet_public_id: str
+) -> list[TradeProjectionCheckpoint]:
+    """Return open checkpoints for one shard and full wallet id.
+
+    Args:
+        session: Caller-owned transaction.
+        shard_key: Canonical shard key.
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        Open rows. A closed row is not returned, including one whose
+        ``known_to`` is a future finite timestamp.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(TradeProjectionCheckpoint).where(
+                    TradeProjectionCheckpoint.shard_key == shard_key,
+                    TradeProjectionCheckpoint.wallet_public_id == wallet_public_id,
+                    TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_live_command_count(
+    session: AsyncSession,
+    scope: OneshotScope,
+    exclude_public_id: str | None,
+    terminal: tuple[str, ...],
+) -> int:
+    """Count non-terminal live commands in one scope.
+
+    Args:
+        session: Caller-owned transaction.
+        scope: Wallet, exchange, and instrument.
+        exclude_public_id: Command id to leave out, such as this leg.
+        terminal: Statuses that are no longer live.
+
+    Returns:
+        The number of other live commands.
+    """
+    statement = (
+        select(func.count())
+        .select_from(TradeCommand)
+        .where(
+            TradeCommand.wallet_public_id == scope.wallet_public_id,
+            TradeCommand.exchange == scope.exchange,
+            TradeCommand.instrument == scope.instrument,
+            TradeCommand.mode == "live",
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            TradeCommand.status.not_in(terminal),
+        )
+    )
+    if exclude_public_id is not None:
+        statement = statement.where(TradeCommand.public_id != exclude_public_id)
+    return int(await session.scalar(statement) or 0)
+
+
+async def oneshot_live_order_count(
+    session: AsyncSession,
+    wallet_public_id: str,
+    instrument_id: str,
+    exclude_client_id: str | None,
+    terminal: tuple[str, ...],
+) -> int:
+    """Count non-terminal live orders for one wallet and instrument.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        instrument_id: Instrument public id.
+        exclude_client_id: Client order id to leave out.
+        terminal: Statuses that are no longer live.
+
+    Returns:
+        The number of other live orders.
+    """
+    statement = (
+        select(func.count())
+        .select_from(Order)
+        .where(
+            Order.wallet_public_id == wallet_public_id,
+            Order.instrument_public_id == instrument_id,
+            Order.mode == "live",
+            Order.known_to == KNOWN_TO_MAX,
+            Order.status.not_in(terminal),
+        )
+    )
+    if exclude_client_id is not None:
+        statement = statement.where(Order.client_order_id != exclude_client_id)
+    return int(await session.scalar(statement) or 0)
+
+
+async def oneshot_live_venue_count(
+    session: AsyncSession,
+    scope: OneshotScope,
+    exclude_command_id: str | None,
+    terminal: tuple[str, ...],
+) -> int:
+    """Count commands whose newest venue event is still unresolved.
+
+    Args:
+        session: Caller-owned transaction.
+        scope: Wallet, exchange, and instrument.
+        exclude_command_id: Command id to leave out.
+        terminal: Statuses that resolve a venue event.
+
+    Returns:
+        The number of other unresolved venue commands.
+    """
+    filters = (
+        VenueEvent.wallet_public_id == scope.wallet_public_id,
+        VenueEvent.exchange == scope.exchange,
+        VenueEvent.instrument == scope.instrument,
+        VenueEvent.mode == "live",
+        VenueEvent.known_to == KNOWN_TO_MAX,
+        VenueEvent.command_public_id.is_not(None),
+    )
+    if exclude_command_id is not None:
+        filters = (*filters, VenueEvent.command_public_id != exclude_command_id)
+    latest = (
+        select(
+            VenueEvent.command_public_id.label("command_public_id"),
+            func.max(VenueEvent.id).label("max_id"),
+        )
+        .where(*filters)
+        .group_by(VenueEvent.command_public_id)
+        .subquery()
+    )
+    unresolved = VenueEvent.status.is_(None) | VenueEvent.status.not_in(terminal)
+    count = await session.scalar(
+        select(func.count())
+        .select_from(VenueEvent)
+        .join(latest, VenueEvent.id == latest.c.max_id)
+        .where(unresolved)
+    )
+    return int(count or 0)
+
+
+async def oneshot_open_commands(session: AsyncSession, public_id: str) -> list[TradeCommand]:
+    """Return open commands for one public id.
+
+    Args:
+        session: Caller-owned transaction.
+        public_id: Command public id.
+
+    Returns:
+        Open command rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(TradeCommand).where(
+                    TradeCommand.public_id == public_id,
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_orders(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str
+) -> list[Order]:
+    """Return open orders for one client order id and wallet.
+
+    Args:
+        session: Caller-owned transaction.
+        client_order_id: Client order id.
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        Open order rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(Order).where(
+                    Order.client_order_id == client_order_id,
+                    Order.wallet_public_id == wallet_public_id,
+                    Order.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_executions(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str
+) -> list[Execution]:
+    """Return open fills for the orders of one client order id and wallet.
+
+    Args:
+        session: Caller-owned transaction.
+        client_order_id: Client order id.
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        Open execution rows.
+    """
+    order_ids = select(Order.public_id).where(
+        Order.client_order_id == client_order_id,
+        Order.wallet_public_id == wallet_public_id,
+        Order.known_to == KNOWN_TO_MAX,
+    )
+    return list(
+        (
+            await session.scalars(
+                select(Execution).where(
+                    Execution.order_public_id.in_(order_ids),
+                    Execution.wallet_public_id == wallet_public_id,
+                    Execution.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_max_venue_event_id(session: AsyncSession, command_public_id: str) -> int | None:
+    """Return the newest open venue-event id for a command.
+
+    Args:
+        session: Caller-owned transaction.
+        command_public_id: Command public id.
+
+    Returns:
+        The maximum event id, or None when the command has no open event.
+    """
+    value = await session.scalar(
+        select(func.max(VenueEvent.id)).where(
+            VenueEvent.command_public_id == command_public_id,
+            VenueEvent.known_to == KNOWN_TO_MAX,
+        )
+    )
+    if value is None:
+        return None
+    return int(value)
+
+
+async def oneshot_anchor_statuses(
+    session: AsyncSession, wallet_public_id: str, exchange: str
+) -> list[str]:
+    """Return open spot-anchor margin statuses for one wallet and exchange.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        Open margin statuses.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(PortfolioSpotReconciliationAnchor.margin_status).where(
+                    PortfolioSpotReconciliationAnchor.wallet_public_id == wallet_public_id,
+                    PortfolioSpotReconciliationAnchor.exchange == exchange,
+                    PortfolioSpotReconciliationAnchor.mode == "live",
+                    PortfolioSpotReconciliationAnchor.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exchange: str) -> int:
+    """Count open leverage, borrow, or rollover evidence for one wallet.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        The number of open margin signals. Zero means none were found.
+    """
+    leveraged_commands = await session.scalar(
+        select(func.count())
+        .select_from(TradeCommand)
+        .where(
+            TradeCommand.wallet_public_id == wallet_public_id,
+            TradeCommand.exchange == exchange,
+            TradeCommand.mode == "live",
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            TradeCommand.leverage.is_not(None),
+        )
+    )
+    if int(leveraged_commands or 0):
+        return int(leveraged_commands)
+    leveraged_orders = await session.scalar(
+        select(func.count())
+        .select_from(Order)
+        .join(Instrument, Instrument.public_id == Order.instrument_public_id)
+        .where(
+            Order.wallet_public_id == wallet_public_id,
+            Order.mode == "live",
+            Order.known_to == KNOWN_TO_MAX,
+            Order.leverage.is_not(None),
+            Instrument.exchange == exchange,
+            Instrument.known_to == KNOWN_TO_MAX,
+        )
+    )
+    if int(leveraged_orders or 0):
+        return int(leveraged_orders)
+    accruals = await session.scalar(
+        select(func.count())
+        .select_from(AccrualLedger)
+        .where(
+            AccrualLedger.wallet_public_id == wallet_public_id,
+            AccrualLedger.exchange == exchange,
+            AccrualLedger.mode == "live",
+            AccrualLedger.known_to == KNOWN_TO_MAX,
+            AccrualLedger.accrual_type.in_(("borrow", "rollover")),
+        )
+    )
+    return int(accruals or 0)
+
+
+async def oneshot_halt_count(session: AsyncSession, wallet_public_id: str, strategy_id: str) -> int:
+    """Count open paired-execution halts for one wallet and strategy.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        strategy_id: Strategy name stored on the halt.
+
+    Returns:
+        The number of open halt rows.
+    """
+    count = await session.scalar(
+        select(func.count())
+        .select_from(PairedExecutionHalt)
+        .where(
+            PairedExecutionHalt.wallet_public_id == wallet_public_id,
+            PairedExecutionHalt.strategy_id == strategy_id,
+            PairedExecutionHalt.known_to == KNOWN_TO_MAX,
+        )
+    )
+    return int(count or 0)

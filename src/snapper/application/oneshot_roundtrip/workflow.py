@@ -1,0 +1,1108 @@
+"""Claim, admit, and observe one one-shot round trip."""
+
+from datetime import datetime
+from decimal import Decimal
+from typing import cast
+
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.engine.service import compute_shard_key
+from snapper.application.oneshot_roundtrip.constants import BAD_COMMAND_STATUSES
+from snapper.application.oneshot_roundtrip.constants import BUY_REASON
+from snapper.application.oneshot_roundtrip.constants import FLAT_REASON
+from snapper.application.oneshot_roundtrip.constants import LEG_DEADLINE
+from snapper.application.oneshot_roundtrip.constants import OUTCOME_INCIDENT
+from snapper.application.oneshot_roundtrip.constants import OUTCOME_SUCCESS
+from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_FILLED
+from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_SENT
+from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
+from snapper.application.oneshot_roundtrip.constants import PHASE_SELL_SENT
+from snapper.application.oneshot_roundtrip.constants import decimal_text
+from snapper.application.oneshot_roundtrip.constants import stored_decimal
+from snapper.application.oneshot_roundtrip.evidence import active_credential
+from snapper.application.oneshot_roundtrip.evidence import active_spec
+from snapper.application.oneshot_roundtrip.evidence import cash_close_allowed
+from snapper.application.oneshot_roundtrip.evidence import checkpoint_reports_open_commands
+from snapper.application.oneshot_roundtrip.evidence import command_by_public_id
+from snapper.application.oneshot_roundtrip.evidence import command_executions
+from snapper.application.oneshot_roundtrip.evidence import command_in_scope
+from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
+from snapper.application.oneshot_roundtrip.evidence import halt_active
+from snapper.application.oneshot_roundtrip.evidence import instrument_public_id
+from snapper.application.oneshot_roundtrip.evidence import open_checkpoints
+from snapper.application.oneshot_roundtrip.evidence import order_progress
+from snapper.application.oneshot_roundtrip.evidence import position_decimal
+from snapper.application.oneshot_roundtrip.evidence import quote_asset
+from snapper.application.oneshot_roundtrip.evidence import scope_has_foreign_live
+from snapper.application.oneshot_roundtrip.evidence import scope_is_busy
+from snapper.application.oneshot_roundtrip.evidence import signed_execution_total
+from snapper.application.oneshot_roundtrip.evidence import trading_enabled
+from snapper.application.oneshot_roundtrip.evidence import watermark_ready
+from snapper.application.oneshot_roundtrip.records import AdmissionRequest
+from snapper.application.oneshot_roundtrip.records import AdmissionResult
+from snapper.application.oneshot_roundtrip.records import AdvanceResult
+from snapper.application.oneshot_roundtrip.records import PublishedSignal
+from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostError
+from snapper.application.oneshot_roundtrip.records import RoundtripRequest
+from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
+from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.process_manager.config_resolver import load_current_process_configs
+from snapper.application.process_manager.strategy_admission import classify_process_config
+from snapper.application.process_manager.strategy_admission import live_strategy_parameters
+from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.core.json_types import JsonObject
+from snapper.core.partitioning import ShardOwnershipError
+from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderCommandEnum
+from snapper.core.types import OrderExchange
+from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.models import OneshotRoundtripJournal
+from snapper.data.models import Signal
+from snapper.data.models import TradeCommand
+from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import begin_scd2_write
+
+_NOT_HANDLED = AdmissionResult(False, None)
+_HANDLED = AdmissionResult(True, None)
+_IDLE = AdvanceResult(None, None, None)
+_CLAIM_RACE = "uq_oneshot_roundtrip_strategy_name"
+_CLAIM_COLUMN = "oneshot_roundtrip_journal.strategy_name"
+
+
+async def advance_oneshot(
+    repository: SQLAlchemyRepository, request: RoundtripRequest
+) -> AdvanceResult:
+    """Advance one journal under a reserved write transaction.
+
+    Args:
+        repository: Repository that owns the journal.
+        request: Poll scope, clock, and optional fresh price.
+
+    Returns:
+        A committed envelope when this call won a new claim.
+    """
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        row = await _lock_journal(session, repository.dialect_name, request.strategy_name)
+        if row is None:
+            return await _claim_buy(session, request)
+        return await _advance_row(session, row, request)
+
+
+async def admit_oneshot(
+    repository: SQLAlchemyRepository, request: AdmissionRequest
+) -> AdmissionResult:
+    """Admit one command for a committed claim, or leave other strategies alone.
+
+    Args:
+        repository: Repository that owns the journal and trade commands.
+        request: Signal and engine state after the live quantity cap.
+
+    Returns:
+        ``handled`` when a journal row owns the signal.
+
+    Raises:
+        ShardOwnershipError: The engine shard is not owned by this coordinator.
+    """
+    if not await _journal_exists(repository, request.strategy_name):
+        return _NOT_HANDLED
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        row = await _lock_journal(session, repository.dialect_name, request.strategy_name)
+        if row is None:
+            return _NOT_HANDLED
+        _require_owned(request, row)
+        decision = _admission_decision(row, request)
+        if decision == "ignore":
+            return _HANDLED
+        if decision == "expire":
+            await _commit_incident(session, row, request.now, "deadline")
+            return _HANDLED
+        if decision == "buy":
+            return await _admit_buy(session, row, request)
+        return await _admit_sell(session, row, request)
+
+
+async def _journal_exists(repository: SQLAlchemyRepository, strategy_name: str) -> bool:
+    """Return whether a strategy already has a journal row.
+
+    Args:
+        repository: Repository to read.
+        strategy_name: Configured strategy name.
+
+    Returns:
+        True when the unique row exists.
+    """
+    async with repository.session() as session:
+        found = await session.scalar(
+            select(OneshotRoundtripJournal.id).where(
+                OneshotRoundtripJournal.strategy_name == strategy_name
+            )
+        )
+    return found is not None
+
+
+async def _lock_journal(
+    session: AsyncSession, dialect: str, strategy_name: str
+) -> OneshotRoundtripJournal | None:
+    """Read the journal row after the write lock is held.
+
+    Args:
+        session: Reserved write transaction.
+        dialect: Database dialect name.
+        strategy_name: Configured strategy name.
+
+    Returns:
+        The locked row, or None when the round trip has not started.
+    """
+    statement = select(OneshotRoundtripJournal).where(
+        OneshotRoundtripJournal.strategy_name == strategy_name
+    )
+    if dialect == "postgresql":
+        statement = statement.with_for_update()
+    return (await session.execute(statement)).scalar_one_or_none()
+
+
+async def _advance_row(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Dispatch one existing journal row.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        request: Current poll.
+
+    Returns:
+        The committed transition, or an idle result when the row waits.
+    """
+    if row.phase == PHASE_DONE:
+        return AdvanceResult(None, row.phase, row.outcome)
+    if row.phase == PHASE_BUY_SENT:
+        return await _advance_buy_sent(session, row, request)
+    if row.phase == PHASE_BUY_FILLED:
+        return await _advance_buy_filled(session, row, request)
+    if row.phase == PHASE_SELL_SENT:
+        return await _advance_sell_sent(session, row, request)
+    return await _commit_incident(session, row, request.now, "unknown-phase")
+
+
+async def _claim_buy(session: AsyncSession, request: RoundtripRequest) -> AdvanceResult:
+    """Insert the buy claim and its signal when the scope is ready.
+
+    Args:
+        session: Reserved write transaction.
+        request: Current poll.
+
+    Returns:
+        The committed buy envelope, or idle when the claim is refused.
+    """
+    if not _buy_preconditions(request) or not await trading_enabled(session):
+        return _IDLE
+    if await halt_active(session, request.wallet_public_id, request.strategy_name):
+        return _IDLE
+    spec = await active_spec(session, request)
+    if spec is None or await scope_is_busy(session, request):
+        return _IDLE
+    credential = await active_credential(session, request.wallet_public_id, request.exchange)
+    if credential is None:
+        return _IDLE
+    ids = request.signal_ids()
+    session.add(_new_journal(request, ids.public_id, credential.public_id, credential.timestamp))
+    session.add(
+        _new_signal(request, ids, spec.instrument_public_id, float(request.quantity), BUY_REASON)
+    )
+    try:
+        await _commit_session(session)
+    except RoundtripClaimLostError:
+        return _IDLE
+    return AdvanceResult(
+        _envelope(request, ids, float(request.quantity), BUY_REASON), PHASE_BUY_SENT, None
+    )
+
+
+def _buy_preconditions(request: RoundtripRequest) -> bool:
+    """Return whether a poll may attempt the buy claim.
+
+    Args:
+        request: Current poll.
+
+    Returns:
+        True when the venue, quantity, cap, and price are admissible.
+    """
+    if request.exchange != "kraken" or request.price is None or not request.allow_publish:
+        return False
+    if request.quantity <= 0 or request.quantity > 1 or request.cap < request.quantity:
+        return False
+    return Decimal(str(float(request.quantity))) == request.quantity
+
+
+def _new_journal(
+    request: RoundtripRequest,
+    signal_public_id: str,
+    credential_public_id: str,
+    credential_timestamp: datetime,
+) -> OneshotRoundtripJournal:
+    """Build an uncommitted buy claim.
+
+    Args:
+        request: Current poll.
+        signal_public_id: Signal id committed with the claim.
+        credential_public_id: Active credential public id.
+        credential_timestamp: Active credential timestamp.
+
+    Returns:
+        The journal row to insert.
+    """
+    return OneshotRoundtripJournal(
+        strategy_name=request.strategy_name,
+        phase=PHASE_BUY_SENT,
+        exchange=request.exchange,
+        instrument=request.instrument,
+        wallet_public_id=request.wallet_public_id,
+        operator_public_id=request.operator_public_id,
+        quantity_text=decimal_text(request.quantity),
+        max_order_base_qty_text=decimal_text(request.cap),
+        buy_signal_public_id=signal_public_id,
+        buy_deadline=request.now + LEG_DEADLINE,
+        credential_public_id=credential_public_id,
+        credential_timestamp=credential_timestamp,
+        created_at=request.now,
+        updated_at=request.now,
+    )
+
+
+def _new_signal(
+    request: RoundtripRequest,
+    identity: SignalIds,
+    instrument_id: str,
+    strength: float,
+    reason: str,
+) -> Signal:
+    """Build the signal row committed with a claim.
+
+    Args:
+        request: Current poll.
+        identity: Allocated signal identity.
+        instrument_id: Resolved instrument public id.
+        strength: Signal strength.
+        reason: Signal reason.
+
+    Returns:
+        The signal row to insert.
+    """
+    return Signal(
+        public_id=identity.public_id,
+        instrument_public_id=instrument_id,
+        wallet_public_id=request.wallet_public_id,
+        operator_public_id=request.operator_public_id,
+        fired_at=request.now,
+        side="buy",
+        strength=strength,
+        reason=reason,
+        strategy_name=request.strategy_name,
+        price=request.price,
+        session_id=identity.session_id,
+        sequence_id=identity.sequence_id,
+        timestamp=request.now,
+    )
+
+
+def _envelope(
+    request: RoundtripRequest, identity: SignalIds, strength: float, reason: str
+) -> PublishedSignal:
+    """Build the envelope for a committed signal.
+
+    Args:
+        request: Current poll.
+        identity: Allocated signal identity.
+        strength: Signal strength.
+        reason: Signal reason.
+
+    Returns:
+        The envelope to publish after commit.
+    """
+    return PublishedSignal(
+        public_id=identity.public_id,
+        session_id=identity.session_id,
+        sequence_id=identity.sequence_id,
+        side="buy",
+        strength=strength,
+        reason=reason,
+        price=cast(float, request.price),
+        fired_at=request.now,
+    )
+
+
+async def _advance_buy_sent(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Observe the original buy until it fills or the deadline wins.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy claim.
+        request: Current poll.
+
+    Returns:
+        The next committed phase.
+    """
+    progress = await _fill_progress(session, row, row.buy_command_public_id, "buy")
+    if progress == "ready" and request.now < row.buy_deadline:
+        return await _commit_buy_filled(session, row, request)
+    if progress == "ready":
+        return await _commit_incident(session, row, request.now, "deadline")
+    halted = not await trading_enabled(session) or await halt_active(
+        session, row.wallet_public_id, row.strategy_name
+    )
+    if request.now >= row.buy_deadline or halted:
+        reason = "deadline" if request.now >= row.buy_deadline else "halt"
+        return await _commit_incident(session, row, request.now, reason)
+    if progress != "waiting":
+        return await _commit_incident(session, row, request.now, progress)
+    return AdvanceResult(None, PHASE_BUY_SENT, None)
+
+
+async def _commit_buy_filled(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Persist buy proof and the exit deadline.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy claim.
+        request: Current poll.
+
+    Returns:
+        The buy-filled phase after commit.
+    """
+    row.phase = PHASE_BUY_FILLED
+    row.exit_deadline = request.now + LEG_DEADLINE
+    row.proven_long_text = row.quantity_text
+    row.updated_at = request.now
+    await _commit_session(session)
+    return AdvanceResult(None, PHASE_BUY_FILLED, None)
+
+
+async def _advance_buy_filled(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Claim the flat exit while the original window and close proof hold.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy proof.
+        request: Current poll.
+
+    Returns:
+        The committed flat envelope, an incident, or idle.
+    """
+    if row.exit_deadline is None or request.now >= row.exit_deadline:
+        return await _commit_incident(session, row, request.now, "deadline")
+    instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
+    if instrument_id is None:
+        return await _commit_incident(session, row, request.now, "spec")
+    blocked = await _sell_block(session, row, request)
+    if blocked is not None:
+        return await _commit_incident(session, row, request.now, blocked)
+    if request.price is None or not request.allow_publish:
+        return AdvanceResult(None, PHASE_BUY_FILLED, None)
+    ids = request.signal_ids()
+    row.phase = PHASE_SELL_SENT
+    row.sell_signal_public_id = ids.public_id
+    row.updated_at = request.now
+    session.add(_new_signal(request, ids, instrument_id, 0.0, FLAT_REASON))
+    try:
+        await _commit_session(session)
+    except RoundtripClaimLostError:
+        return _IDLE
+    return AdvanceResult(_envelope(request, ids, 0.0, FLAT_REASON), PHASE_SELL_SENT, None)
+
+
+async def _sell_block(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> str | None:
+    """Return why a flat exit cannot be claimed.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy proof.
+        request: Current poll.
+
+    Returns:
+        An incident reason, or None when the exit can be claimed or can wait.
+    """
+    if not await trading_enabled(session) or await halt_active(
+        session, row.wallet_public_id, row.strategy_name
+    ):
+        return "halt"
+    if not await cash_close_allowed(session, row):
+        return "cash-proof"
+    if await _fill_progress(session, row, row.buy_command_public_id, "buy") != "ready":
+        return "position"
+    scoped = _scope_request(row, request)
+    if await scope_has_foreign_live(session, scoped, row.buy_command_public_id):
+        return "open-order"
+    return None
+
+
+async def _advance_sell_sent(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Observe the original sell through its exit deadline.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked sell claim.
+        request: Current poll.
+
+    Returns:
+        Success, an incident, or idle while the sell is still working.
+    """
+    blocked = await _sell_observation_block(session, row, request)
+    if blocked is not None:
+        return await _commit_incident(session, row, request.now, blocked)
+    succeeded = await _sell_succeeded(session, row)
+    if row.exit_deadline is not None and request.now < row.exit_deadline and succeeded:
+        return await _commit_success(session, row, request)
+    if row.exit_deadline is None or request.now >= row.exit_deadline:
+        return await _commit_incident(session, row, request.now, "deadline")
+    progress = await _fill_progress(session, row, row.sell_command_public_id, "sell")
+    buy_progress = await _fill_progress(session, row, row.buy_command_public_id, "buy", False)
+    if progress not in {"waiting", "ready"}:
+        return await _commit_incident(session, row, request.now, progress)
+    if buy_progress not in {"waiting", "ready"}:
+        return await _commit_incident(session, row, request.now, buy_progress)
+    return AdvanceResult(None, PHASE_SELL_SENT, None)
+
+
+async def _sell_observation_block(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> str | None:
+    """Return why a working sell must stop before its deadline.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked sell claim.
+        request: Current poll.
+
+    Returns:
+        An incident reason, or None while the original sell may keep working.
+    """
+    if not await trading_enabled(session) or await halt_active(
+        session, row.wallet_public_id, row.strategy_name
+    ):
+        return "halt"
+    if not await cash_close_allowed(session, row):
+        return "cash-proof"
+    scoped = _scope_request(row, request)
+    if await scope_has_foreign_live(session, scoped, row.sell_command_public_id):
+        return "open-order"
+    return None
+
+
+async def _sell_succeeded(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
+    """Return whether the sell is complete, flat, and free of residual size.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked sell claim.
+
+    Returns:
+        True when success evidence is complete.
+    """
+    if await _fill_progress(session, row, row.sell_command_public_id, "sell") != "ready":
+        return False
+    if await _fill_progress(session, row, row.buy_command_public_id, "buy", False) != "ready":
+        return False
+    signed = await signed_execution_total(session, row)
+    return signed == 0
+
+
+async def _fill_progress(
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    command_public_id: str | None,
+    side: str,
+    check_position: bool = True,
+) -> str:
+    """Classify one leg's command, fills, position, and watermark.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        command_public_id: Command stored for the leg.
+        side: Expected command side.
+        check_position: When false, a filled buy stays ready after the exit
+            flattens the checkpoint.
+
+    Returns:
+        ``ready``, ``waiting``, or an incident reason.
+    """
+    command = await command_by_public_id(session, command_public_id)
+    if command_public_id is None or command is None:
+        return "waiting"
+    if not command_in_scope(command, row, side):
+        return "quantity-mismatch"
+    if command.status in BAD_COMMAND_STATUSES:
+        return "cancelled" if command.status == "cancelled" else str(command.status)
+    orders = await order_progress(session, command, stored_decimal(row.quantity_text))
+    if orders not in {"waiting", "ready"}:
+        return orders
+    if command.status != "filled":
+        return "waiting"
+    if orders != "ready":
+        return "waiting"
+    return await _filled_progress(session, row, command, side, check_position)
+
+
+async def _filled_progress(
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    command: TradeCommand,
+    side: str,
+    check_position: bool,
+) -> str:
+    """Classify a filled command against exact size and the checkpoint.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        command: Open filled command.
+        side: Expected command side.
+        check_position: Whether the checkpoint must still show this leg.
+
+    Returns:
+        ``ready``, ``waiting``, or an incident reason.
+    """
+    quote = quote_asset(row.instrument)
+    if quote is None:
+        return "spec"
+    exact = fills_are_exact(
+        await command_executions(session, command), stored_decimal(row.quantity_text), quote, side
+    )
+    if exact != "ready":
+        return exact
+    expected = Decimal(0) if side == "sell" else stored_decimal(row.quantity_text)
+    if check_position and not await _position_matches(session, row, expected):
+        checkpoints = await open_checkpoints(session, _shard_key(row), row.wallet_public_id)
+        if len(checkpoints) != 1:
+            return "waiting"
+        return "dust" if side == "sell" else "position"
+    if not await watermark_ready(session, command.public_id, await _one_checkpoint(session, row)):
+        return "waiting"
+    return "ready"
+
+
+async def _position_matches(
+    session: AsyncSession, row: OneshotRoundtripJournal, expected: Decimal
+) -> bool:
+    """Return whether the open checkpoint position equals an exact value.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        expected: Required position.
+
+    Returns:
+        True when one open checkpoint has that position and no open commands.
+    """
+    checkpoint = await _one_checkpoint(session, row)
+    if checkpoint is None or checkpoint_reports_open(checkpoint):
+        return False
+    return position_decimal(checkpoint) == expected
+
+
+def checkpoint_reports_open(checkpoint: TradeProjectionCheckpoint) -> bool:
+    """Return whether a checkpoint still lists open commands.
+
+    Args:
+        checkpoint: Open projection row.
+
+    Returns:
+        True when the open-command list is not an empty list.
+    """
+    return checkpoint_reports_open_commands(checkpoint.open_command_ids)
+
+
+async def _one_checkpoint(
+    session: AsyncSession, row: OneshotRoundtripJournal
+) -> TradeProjectionCheckpoint | None:
+    """Return the single open checkpoint for the journal scope.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+
+    Returns:
+        The checkpoint, or None when it is absent or duplicated.
+    """
+    rows = await open_checkpoints(session, _shard_key(row), row.wallet_public_id)
+    if len(rows) != 1:
+        return None
+    return rows[0]
+
+
+def _shard_key(row: OneshotRoundtripJournal) -> str:
+    """Return the canonical live shard key pinned by a journal row.
+
+    Args:
+        row: Journal row.
+
+    Returns:
+        The shard key.
+    """
+    return compute_shard_key(
+        instrument=row.instrument,
+        exchange=cast(OrderExchange, row.exchange),
+        mode=ExecutionModeEnum.LIVE,
+        wallet_public_id=row.wallet_public_id,
+        strategy_tag=None,
+    )
+
+
+def _scope_request(row: OneshotRoundtripJournal, request: RoundtripRequest) -> RoundtripRequest:
+    """Return a scope request pinned to the journal shard.
+
+    Args:
+        row: Locked journal row.
+        request: Current poll.
+
+    Returns:
+        A request whose shard key is the journal shard.
+    """
+    return RoundtripRequest(
+        strategy_name=row.strategy_name,
+        exchange=row.exchange,
+        instrument=row.instrument,
+        wallet_public_id=row.wallet_public_id,
+        operator_public_id=row.operator_public_id,
+        quantity=stored_decimal(row.quantity_text),
+        cap=stored_decimal(row.max_order_base_qty_text),
+        price=request.price,
+        now=request.now,
+        allow_publish=request.allow_publish,
+        signal_ids=request.signal_ids,
+        shard_key=_shard_key(row),
+    )
+
+
+def _admission_decision(row: OneshotRoundtripJournal, request: AdmissionRequest) -> str:
+    """Classify a locked journal row against one signal.
+
+    Args:
+        row: Locked journal row.
+        request: Routed signal.
+
+    Returns:
+        ``buy``, ``sell``, ``expire``, or ``ignore``.
+    """
+    if _buy_signal(row, request):
+        if row.buy_command_public_id is not None:
+            return "ignore"
+        if request.now >= row.buy_deadline:
+            return "expire"
+        return "buy"
+    if _sell_signal(row, request):
+        if row.sell_command_public_id is not None:
+            return "ignore"
+        if row.exit_deadline is None or request.now >= row.exit_deadline:
+            return "expire"
+        return "sell"
+    return "ignore"
+
+
+def _buy_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> bool:
+    """Return whether the signal is the unmatched buy claim.
+
+    Args:
+        row: Locked journal row.
+        request: Routed signal.
+
+    Returns:
+        True when phase, id, scope, and quantity match the buy.
+    """
+    return (
+        row.phase == PHASE_BUY_SENT
+        and request.command_side == "buy"
+        and Decimal(str(request.strength)) == stored_decimal(row.quantity_text)
+        and _same_scope(row, request, row.buy_signal_public_id, "buy")
+    )
+
+
+def _sell_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> bool:
+    """Return whether the signal is the unmatched flat exit.
+
+    Args:
+        row: Locked journal row.
+        request: Routed signal.
+
+    Returns:
+        True when phase, id, scope, and quantity match the exit.
+    """
+    return (
+        row.phase == PHASE_SELL_SENT
+        and request.command_side == "sell"
+        and request.strength == 0.0
+        and request.leverage is None
+        and request.reduce_only is False
+        and _same_scope(row, request, row.sell_signal_public_id, "buy")
+    )
+
+
+def _same_scope(
+    row: OneshotRoundtripJournal, request: AdmissionRequest, signal_public_id: str | None, side: str
+) -> bool:
+    """Return whether a signal matches the pinned scope and exact quantity.
+
+    Args:
+        row: Locked journal row.
+        request: Routed signal.
+        signal_public_id: Signal id stored for the leg.
+        side: Signal side stored for the leg.
+
+    Returns:
+        True when every pinned field matches.
+    """
+    return (
+        request.signal_public_id == signal_public_id
+        and request.side == side
+        and request.origin == "live"
+        and request.strategy_name == row.strategy_name
+        and request.exchange == row.exchange
+        and request.instrument == row.instrument
+        and request.wallet_public_id == row.wallet_public_id
+        and request.operator_public_id == row.operator_public_id
+        and request.quantity == stored_decimal(row.quantity_text)
+        and request.cap == stored_decimal(row.max_order_base_qty_text)
+        and request.shard_key == _shard_key(row)
+    )
+
+
+def _require_owned(request: AdmissionRequest, row: OneshotRoundtripJournal) -> None:
+    """Refuse a journal write for a shard this coordinator does not own.
+
+    Args:
+        request: Routed signal.
+        row: Locked journal row.
+
+    Raises:
+        ShardOwnershipError: ``request.ownership`` does not own the shard.
+    """
+    if request.ownership is not None and not request.ownership.owns(_shard_key(row)):
+        raise ShardOwnershipError(
+            shard_key=_shard_key(row),
+            instance_id=request.ownership.instance_id,
+            instance_count=request.ownership.instance_count,
+        )
+
+
+async def _admit_buy(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest
+) -> AdmissionResult:
+    """Insert the buy command when the engine and scope are still flat.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy claim.
+        request: Routed signal.
+
+    Returns:
+        The handled result, with a command id when the insert commits.
+    """
+    reason = await _buy_block(session, row, request)
+    if reason is not None:
+        await _commit_incident(session, row, request.now, reason)
+        return _HANDLED
+    return await _insert_admitted_command(session, row, request, "buy")
+
+
+async def _buy_block(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest
+) -> str | None:
+    """Return why a matching buy cannot be admitted.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy claim.
+        request: Routed signal.
+
+    Returns:
+        An incident reason, or None when the buy can be inserted.
+    """
+    halted = not await trading_enabled(session) or await halt_active(
+        session, row.wallet_public_id, row.strategy_name
+    )
+    if halted or not await _enabled_config(session, row):
+        return "halt"
+    if request.engine_in_flight or request.engine_pending is not None:
+        return "engine-pending"
+    if Decimal(str(request.engine_position_qty)) != 0:
+        return "engine-position"
+    if await scope_is_busy(session, _admission_scope(row, request)):
+        return "open-order"
+    return None
+
+
+async def _admit_sell(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest
+) -> AdmissionResult:
+    """Insert the cash sell when close proof still matches the pinned long.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked sell claim.
+        request: Routed signal.
+
+    Returns:
+        The handled result, with a command id when the insert commits.
+    """
+    if request.engine_in_flight or request.engine_pending is not None:
+        await _commit_incident(session, row, request.now, "engine-pending")
+        return _HANDLED
+    if Decimal(str(request.engine_position_qty)) != stored_decimal(row.quantity_text):
+        await _commit_incident(session, row, request.now, "engine-position")
+        return _HANDLED
+    blocked = await _sell_block(session, row, _roundtrip_from_admission(request))
+    if blocked is not None:
+        await _commit_incident(session, row, request.now, blocked)
+        return _HANDLED
+    return await _insert_admitted_command(session, row, request, "sell")
+
+
+def _roundtrip_from_admission(request: AdmissionRequest) -> RoundtripRequest:
+    """Adapt an admission request to the close-proof scope.
+
+    Args:
+        request: Routed signal.
+
+    Returns:
+        A poll request carrying the same scope and clock.
+    """
+    return RoundtripRequest(
+        strategy_name=request.strategy_name,
+        exchange=request.exchange,
+        instrument=request.instrument,
+        wallet_public_id=request.wallet_public_id,
+        operator_public_id=request.operator_public_id,
+        quantity=request.quantity,
+        cap=request.cap,
+        price=request.reference_price,
+        now=request.now,
+        allow_publish=False,
+        signal_ids=_unused_ids,
+        shard_key=request.shard_key,
+    )
+
+
+def _unused_ids() -> SignalIds:
+    """Fail closed if a proof check tries to allocate a signal.
+
+    Returns:
+        Nothing. This function always raises.
+
+    Raises:
+        RuntimeError: Signal allocation is not part of admission proof.
+    """
+    raise RuntimeError("admission proof must not allocate a signal")
+
+
+def _admission_scope(row: OneshotRoundtripJournal, request: AdmissionRequest) -> RoundtripRequest:
+    """Return the journal scope for an admission flatness check.
+
+    Args:
+        row: Locked journal row.
+        request: Routed signal.
+
+    Returns:
+        A scope request pinned to the journal shard.
+    """
+    scoped = _roundtrip_from_admission(request)
+    return _scope_request(row, scoped)
+
+
+async def _insert_admitted_command(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest, side: str
+) -> AdmissionResult:
+    """Insert one command and store its id on the matching leg.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        request: Routed signal.
+        side: Command side.
+
+    Returns:
+        The handled result with the client order id after commit.
+    """
+    identity = request.identity_factory()
+    session.add(
+        TradeCommand(
+            public_id=identity.command_public_id,
+            command_type=OrderCommandEnum.SUBMIT,
+            shard_key=_shard_key(row),
+            wallet_public_id=row.wallet_public_id,
+            operator_public_id=row.operator_public_id,
+            exchange=row.exchange,
+            instrument=row.instrument,
+            mode="live",
+            strategy_id="engine-buy" if side == "buy" else "engine-sell",
+            client_order_id=identity.client_order_id,
+            venue_client_id=identity.client_order_id,
+            side=side,
+            order_type="market",
+            quantity=float(request.quantity),
+            price=None,
+            leverage=None,
+            reduce_only=False,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=identity.created_at,
+            correlation_id=identity.client_order_id,
+            session_id=identity.session_id,
+            sequence_id=identity.sequence_id,
+            timestamp=identity.created_at,
+            source_surface="strategy",
+            signal_public_id=request.signal_public_id,
+            origin="live",
+            submitted_notional_usd=request.submitted_notional_usd,
+        )
+    )
+    if side == "buy":
+        row.buy_command_public_id = identity.command_public_id
+    else:
+        row.sell_command_public_id = identity.command_public_id
+    row.updated_at = request.now
+    await _commit_session(session)
+    return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
+
+
+async def _enabled_config(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
+    """Return whether exactly one enabled process still owns the journal scope.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+
+    Returns:
+        True when one enabled configuration matches the pin.
+    """
+    try:
+        current = await load_current_process_configs(session)
+    except ValueError:
+        return False
+    matches = [config for config in current.values() if _config_matches(config, row)]
+    return len(matches) == 1
+
+
+def _config_matches(config: JsonObject, row: OneshotRoundtripJournal) -> bool:
+    """Return whether one persisted process config matches the journal pin.
+
+    Args:
+        config: Persisted process configuration.
+        row: Locked journal row.
+
+    Returns:
+        True when the enabled live parameters match the pin.
+    """
+    if config.get("enabled") is not True or not isinstance(config.get("class"), str):
+        return False
+    try:
+        parameters = live_strategy_parameters(classify_process_config(row.strategy_name, config))
+    except (StrategyScopeError, KeyError, TypeError, ValueError):
+        return False
+    if parameters is None:
+        return False
+    return (
+        parameters.name == row.strategy_name
+        and parameters.wallet_public_id == row.wallet_public_id
+        and parameters.operator_public_id == row.operator_public_id
+        and parameters.exchange == row.exchange
+        and row.instrument in parameters.outputs
+        and Decimal(str(parameters.max_order_base_qty))
+        == stored_decimal(row.max_order_base_qty_text)
+    )
+
+
+async def _commit_incident(
+    session: AsyncSession, row: OneshotRoundtripJournal, now: datetime, reason: str
+) -> AdvanceResult:
+    """Commit a terminal incident without inserting a command.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        now: Transition time.
+        reason: Short incident reason.
+
+    Returns:
+        The done incident result when the commit succeeds.
+    """
+    row.phase = PHASE_DONE
+    row.outcome = OUTCOME_INCIDENT
+    row.incident_reason = reason[:256]
+    row.updated_at = now
+    await _commit_session(session)
+    return AdvanceResult(None, PHASE_DONE, OUTCOME_INCIDENT)
+
+
+async def _commit_success(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Commit a successful flat round trip.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked sell claim.
+        request: Current poll.
+
+    Returns:
+        The done success result when the commit succeeds.
+    """
+    row.phase = PHASE_DONE
+    row.outcome = OUTCOME_SUCCESS
+    row.incident_reason = None
+    row.updated_at = request.now
+    await _commit_session(session)
+    return AdvanceResult(None, PHASE_DONE, OUTCOME_SUCCESS)
+
+
+def _claim_race(exc: IntegrityError) -> bool:
+    """Return whether an integrity error is the strategy-name claim race.
+
+    Args:
+        exc: Integrity error from the claim commit.
+
+    Returns:
+        True when the unique strategy name lost the race.
+    """
+    message = str(getattr(exc, "orig", exc))
+    return _CLAIM_RACE in message or _CLAIM_COLUMN in message
+
+
+async def _commit_session(session: AsyncSession) -> None:
+    """Commit the reserved transaction and fail closed on store errors.
+
+    Args:
+        session: Reserved write transaction.
+
+    Raises:
+        RoundtripClaimLostError: The unique strategy name was already claimed.
+        RoundtripStoreError: Any other store error, after rollback.
+    """
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        if _claim_race(exc):
+            raise RoundtripClaimLostError(type(exc).__name__) from exc
+        logger.error("One-shot round trip store failed: {}", type(exc).__name__)
+        raise RoundtripStoreError(type(exc).__name__) from exc
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.error("One-shot round trip store failed: {}", type(exc).__name__)
+        raise RoundtripStoreError(type(exc).__name__) from exc

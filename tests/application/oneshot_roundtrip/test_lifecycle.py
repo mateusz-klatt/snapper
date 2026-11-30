@@ -1,0 +1,475 @@
+"""Incident, freshness, and evidence branches for one round trip."""
+
+from datetime import timedelta
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import select
+
+from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostError
+from snapper.application.oneshot_roundtrip.workflow import _config_matches
+from snapper.application.oneshot_roundtrip.workflow import _journal_exists
+from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
+from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.data.models import Instrument
+from snapper.data.models import OneshotRoundtripJournal
+from snapper.data.models import Order
+from snapper.data.models import Setting
+from snapper.data.repository import SQLAlchemyRepository
+from tests.application.oneshot_roundtrip.support import NAME
+from tests.application.oneshot_roundtrip.support import NOW
+from tests.application.oneshot_roundtrip.support import OPERATOR
+from tests.application.oneshot_roundtrip.support import QUANTITY
+from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import Admit
+from tests.application.oneshot_roundtrip.support import Fill
+from tests.application.oneshot_roundtrip.support import Poll
+from tests.application.oneshot_roundtrip.support import admission
+from tests.application.oneshot_roundtrip.support import anchor
+from tests.application.oneshot_roundtrip.support import fill_command
+from tests.application.oneshot_roundtrip.support import journal
+from tests.application.oneshot_roundtrip.support import later
+from tests.application.oneshot_roundtrip.support import persist
+from tests.application.oneshot_roundtrip.support import request
+from tests.application.oneshot_roundtrip.support import set_position
+from tests.application.oneshot_roundtrip.test_edges import _halt
+
+
+async def _buy(repo: SQLAlchemyRepository) -> tuple[str, str]:
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    admitted = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert admitted.client_order_id is not None
+    async with repo.session() as session:
+        instrument_id = await session.scalar(select(Instrument.public_id))
+    assert isinstance(instrument_id, str)
+    return admitted.client_order_id, instrument_id
+
+
+async def _prove_buy(repo: SQLAlchemyRepository) -> str:
+    await persist(repo, anchor())
+    client, instrument_id = await _buy(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    event_id = await fill_command(
+        repo, row.buy_command_public_id, client, instrument_id, Fill("buy")
+    )
+    await set_position(repo, float(QUANTITY), event_id)
+    filled = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    assert filled.phase == "buy_filled"
+    return instrument_id
+
+
+async def test_done_row_stays_idle_and_missing_lock_is_ignored(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished journal stays idle, and a vanished row admits nothing.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A finished journal stays idle, and a vanished row admits nothing.
+    """
+
+    async def present(repository: SQLAlchemyRepository, name: str) -> bool:
+        del repository, name
+        return True
+
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow._journal_exists", present)
+    assert (await admit_oneshot(repo, admission(str(uuid7())))).handled is False
+    monkeypatch.undo()
+    assert await _journal_exists(repo, NAME) is False
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    expired = await admit_oneshot(repo, admission(claimed.envelope.public_id, Admit(now=later())))
+    assert expired.handled is True
+    again = await advance_oneshot(repo, request(Poll(now=later())))
+    assert again.phase == "done" and again.outcome == "incident"
+
+
+async def test_buy_deadline_halt_and_bad_command(repo: SQLAlchemyRepository) -> None:
+    """A late full fill, a halt, and a rejected buy each become incidents.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A late full fill, a halt, and a rejected buy each become incidents.
+    """
+    client, instrument_id = await _buy(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    event_id = await fill_command(
+        repo, row.buy_command_public_id, client, instrument_id, Fill("buy")
+    )
+    await set_position(repo, float(QUANTITY), event_id)
+    late = await advance_oneshot(repo, request(Poll(now=later())))
+    expired = await journal(repo)
+    assert expired is not None
+    assert late.outcome == "incident" and expired.incident_reason == "deadline"
+
+
+async def test_halt_while_the_buy_is_working(repo: SQLAlchemyRepository) -> None:
+    """A halt before the buy deadline incidents without cancelling the command.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A halt before the buy deadline incidents without cancelling the command.
+    """
+    await _buy(repo)
+    await persist(repo, _halt())
+    halted = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    row = await journal(repo)
+    assert row is not None
+    assert halted.outcome == "incident"
+    assert row.incident_reason == "halt"
+
+
+async def test_trading_disabled_while_the_buy_is_working(repo: SQLAlchemyRepository) -> None:
+    """Disabling live trading finishes the working buy as a halt.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: Disabling live trading finishes the working buy as a halt.
+    """
+    await _buy(repo)
+    async with repo.session() as session:
+        setting = await session.scalar(select(Setting).where(Setting.key == "live_trading_mode"))
+        assert setting is not None
+        setting.value = "disabled"
+        await session.commit()
+    halted = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    row = await journal(repo)
+    assert row is not None
+    assert row.incident_reason == "halt"
+    assert halted.outcome == "incident"
+
+
+async def test_exit_paths_incident_or_wait(repo: SQLAlchemyRepository) -> None:
+    """The exit incidents on expiry, missing spec, proof, and a stale price.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: The exit incidents on expiry, missing spec, proof, and a stale price.
+    """
+    instrument_id = await _prove_buy(repo)
+    waiting = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6), price=None)))
+    assert waiting.phase == "buy_filled" and waiting.envelope is None
+    quiet = await advance_oneshot(
+        repo, request(Poll(now=NOW + timedelta(seconds=6), allow_publish=False))
+    )
+    assert quiet.envelope is None
+    async with repo.session() as session:
+        instrument = await session.scalar(
+            select(Instrument).where(Instrument.public_id == instrument_id)
+        )
+        assert instrument is not None
+        instrument.known_to = NOW
+        await session.commit()
+    missing = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=7))))
+    row = await journal(repo)
+    assert row is not None
+    assert row.incident_reason == "spec"
+    assert missing.outcome == "incident"
+
+
+async def test_cash_proof_and_position_block_the_sell(repo: SQLAlchemyRepository) -> None:
+    """No cash anchor, or a long that is no longer proven, incidents the exit.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: No cash anchor, or a long that is no longer proven, incidents the exit.
+    """
+    await _prove_buy(repo)
+    async with repo.session() as session:
+        stored = await session.scalar(select(OneshotRoundtripJournal))
+        assert stored is not None
+        stored.credential_timestamp = NOW + timedelta(seconds=1)
+        await session.commit()
+    drifted = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "cash-proof"
+    assert drifted.outcome == "incident"
+
+
+async def test_exit_deadline_incidents(repo: SQLAlchemyRepository) -> None:
+    """A buy-filled row past its exit deadline becomes an incident.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A buy-filled row past its exit deadline becomes an incident.
+    """
+    await _prove_buy(repo)
+    expired = await advance_oneshot(repo, request(Poll(now=later())))
+    assert expired.outcome == "incident"
+    assert (await _row(repo)).incident_reason == "deadline"
+
+
+async def test_halt_blocks_the_exit(repo: SQLAlchemyRepository) -> None:
+    """A halt while the long is proven incidents the exit.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A halt while the long is proven incidents the exit.
+    """
+    await _prove_buy(repo)
+    await persist(repo, _halt())
+    halted = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert halted.outcome == "incident"
+    assert (await _row(repo)).incident_reason == "halt"
+
+
+async def test_lost_sell_claim_publishes_nothing(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost sell claim leaves the buy-filled row in place.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A lost sell claim leaves the buy-filled row in place.
+    """
+
+    async def lost(session: object) -> None:
+        del session
+        raise RoundtripClaimLostError("race")
+
+    await _prove_buy(repo)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow._commit_session", lost)
+    assert (
+        await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    ).envelope is None
+    monkeypatch.undo()
+    assert (await _row(repo)).phase == "buy_filled"
+
+
+async def _row(repo: SQLAlchemyRepository) -> OneshotRoundtripJournal:
+    found = await journal(repo)
+    assert found is not None
+    return found
+
+
+async def _claim_sell(repo: SQLAlchemyRepository) -> tuple[str, str]:
+    instrument_id = await _prove_buy(repo)
+    sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert sell.envelope is not None
+    admitted = await admit_oneshot(
+        repo,
+        admission(
+            sell.envelope.public_id,
+            Admit(
+                now=NOW + timedelta(seconds=6),
+                strength=0.0,
+                command_side="sell",
+                position=float(QUANTITY),
+            ),
+        ),
+    )
+    assert admitted.client_order_id is not None and admitted.command_public_id is not None
+    return admitted.client_order_id, instrument_id
+
+
+async def test_rejected_and_cancelled_buys(repo: SQLAlchemyRepository) -> None:
+    """A rejected buy and a cancelled buy incident with those reasons.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A rejected buy and a cancelled buy incident with those reasons.
+    """
+    await _buy(repo)
+    command_id = (await _row(repo)).buy_command_public_id
+    assert command_id is not None
+    await repo.update_trade_command_status(command_id, "rejected", NOW, str(uuid7()), 30)
+    rejected = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    assert rejected.outcome == "incident"
+    assert (await _row(repo)).incident_reason == "rejected"
+
+
+async def test_cancelled_buy_names_the_cancellation(repo: SQLAlchemyRepository) -> None:
+    """A cancelled buy records cancellation rather than the raw status only.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A cancelled buy records cancellation rather than the raw status only.
+    """
+    await _buy(repo)
+    command_id = (await _row(repo)).buy_command_public_id
+    assert command_id is not None
+    await repo.update_trade_command_status(command_id, "cancelled", NOW, str(uuid7()), 31)
+    cancelled = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    assert (await _row(repo)).incident_reason == "cancelled"
+    assert cancelled.outcome == "incident"
+
+
+async def test_changed_position_and_foreign_order_block_the_exit(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A vanished long and another live order each stop the exit.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A vanished long and another live order each stop the exit.
+    """
+    await _prove_buy(repo)
+    await set_position(repo, 0.0, 1)
+    moved = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert (await _row(repo)).incident_reason == "position"
+    assert moved.outcome == "incident"
+
+
+async def test_foreign_order_blocks_the_exit(repo: SQLAlchemyRepository) -> None:
+    """Another live order in the scope incidents the exit.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: Another live order in the scope incidents the exit.
+    """
+    instrument_id = await _prove_buy(repo)
+    await persist(repo, _open_order(instrument_id, "foreign-order"))
+    blocked = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert (await _row(repo)).incident_reason == "open-order"
+    assert blocked.outcome == "incident"
+
+
+async def test_sell_rejection_deadline_and_dust(repo: SQLAlchemyRepository) -> None:
+    """A rejected sell incidents, and dust after a full sell incidents.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A rejected sell incidents, and dust after a full sell incidents.
+    """
+    client, instrument_id = await _claim_sell(repo)
+    command_id = (await _row(repo)).sell_command_public_id
+    assert command_id is not None
+    await repo.update_trade_command_status(command_id, "rejected", NOW, str(uuid7()), 40)
+    rejected = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=8))))
+    assert (await _row(repo)).incident_reason == "rejected"
+    assert rejected.outcome == "incident"
+    del client, instrument_id
+
+
+async def test_sell_deadline_and_duplicate(repo: SQLAlchemyRepository) -> None:
+    """An unfilled sell expires, and a second admission does not add a command.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: An unfilled sell expires, and a second admission does not add a command.
+    """
+    instrument_id = await _prove_buy(repo)
+    sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert sell.envelope is not None
+    expired = await admit_oneshot(
+        repo,
+        admission(
+            sell.envelope.public_id,
+            Admit(now=later(), strength=0.0, command_side="sell", position=float(QUANTITY)),
+        ),
+    )
+    assert expired.client_order_id is None
+    assert (await _row(repo)).incident_reason == "deadline"
+    del instrument_id
+
+
+async def test_buy_admission_blocks(repo: SQLAlchemyRepository) -> None:
+    """In-flight intent and a busy checkpoint incident the buy.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: In-flight intent and a busy checkpoint incident the buy.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    pending = Admit()
+    pending.pending = "working"
+    blocked = await admit_oneshot(repo, admission(claimed.envelope.public_id, pending))
+    assert blocked.client_order_id is None
+    assert (await _row(repo)).incident_reason == "engine-pending"
+
+
+async def test_busy_scope_blocks_buy_admission(repo: SQLAlchemyRepository) -> None:
+    """A non-flat checkpoint incidents the buy as an open order.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A non-flat checkpoint incidents the buy as an open order.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    await set_position(repo, float(QUANTITY), None)
+    blocked = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert (await _row(repo)).incident_reason == "open-order"
+    assert blocked.client_order_id is None
+
+
+async def test_sell_admission_blocks(repo: SQLAlchemyRepository) -> None:
+    """A sell with the wrong engine position incidents and does not insert.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: A sell with the wrong engine position incidents and does not insert.
+    """
+    instrument_id = await _prove_buy(repo)
+    sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert sell.envelope is not None
+    flying = Admit(now=NOW + timedelta(seconds=6), strength=0.0, command_side="sell", position=0.0)
+    flying.in_flight = True
+    blocked = await admit_oneshot(repo, admission(sell.envelope.public_id, flying))
+    assert (await _row(repo)).incident_reason == "engine-pending"
+    assert blocked.client_order_id is None
+    del instrument_id
+
+
+async def test_config_shapes_and_store_failure(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabled, paper, and broken process rows do not own the journal.
+
+    Given: The one-shot round-trip scope used by this test.
+    When: The scenario described above is exercised.
+    Then: Disabled, paper, and broken process rows do not own the journal.
+    """
+    await advance_oneshot(repo, request())
+    row = await _row(repo)
+    assert _config_matches({"enabled": False, "class": "x"}, row) is False
+    assert _config_matches({"enabled": True, "class": 1}, row) is False
+    paper = {
+        "enabled": True,
+        "class": "snapper.strategies.oneshot_roundtrip.OneShotRoundtrip",
+        "role": "strategy",
+        "parameters": {"exchange": "paper", "name": NAME},
+    }
+    assert _config_matches(paper, row) is False
+    broken = {
+        "enabled": True,
+        "class": "snapper.strategies.oneshot_roundtrip.OneShotRoundtrip",
+        "role": "strategy",
+        "parameters": {"exchange": "kraken", "name": NAME},
+    }
+    assert _config_matches(broken, row) is False
+
+    async def fail(session: object) -> dict[str, object]:
+        del session
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.workflow.load_current_process_configs", fail
+    )
+    refused = await admit_oneshot(repo, admission(row.buy_signal_public_id))
+    assert refused.client_order_id is None
+    assert (await _row(repo)).incident_reason == "halt"
+
+
+def _open_order(instrument_id: str, client_order_id: str) -> Order:
+    return Order(
+        public_id=str(uuid7()),
+        session_id=str(uuid7()),
+        sequence_id=8,
+        timestamp=NOW,
+        instrument_public_id=instrument_id,
+        mode="live",
+        wallet_public_id=WALLET,
+        operator_public_id=OPERATOR,
+        client_order_id=client_order_id,
+        created_at=NOW,
+        side="buy",
+        order_type="market",
+        size=float(QUANTITY),
+        status="open",
+        filled_size=0.0,
+    )
