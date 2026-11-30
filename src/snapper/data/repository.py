@@ -46369,6 +46369,20 @@ async def write_loaded_credential_witness(
         await session.commit()
 
 
+async def oneshot_cash_attested_at(session: AsyncSession, key: str, value: str) -> datetime | None:
+    """Lock the matching current operator attestation and return its timestamp."""
+    return await session.scalar(
+        select(Setting.timestamp)
+        .where(
+            Setting.key == key,
+            Setting.known_to == KNOWN_TO_MAX,
+            Setting.value == value,
+            Setting.is_encrypted.is_(False),
+        )
+        .with_for_update(read=True)
+    )
+
+
 async def oneshot_open_anchors(
     session: AsyncSession, wallet_public_id: str, exchange: str
 ) -> list[PortfolioSpotReconciliationAnchor]:
