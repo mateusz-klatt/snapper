@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 from aiohttp import web
+from loguru import logger
 from yarl import URL
 
 from snapper.infrastructure.network import egress_sidecar
@@ -191,6 +192,62 @@ class TestBringUpOne:
         assert len(state.failed) == 1
         assert state.failed[0].reason.startswith("bring_up:")
         socks5_mock.assert_not_called()
+
+    async def test_bring_up_failure_does_not_log_key_material(self) -> None:
+        """A diagnose traceback must not print a WireGuard private key.
+
+        Given a Loguru sink with diagnose and backtrace enabled, and a
+            tunnel whose private key and preshared key are sentinels that
+            the bring-up error echoes along with a long tail,
+        When WireGuard bring-up fails,
+        Then the captured log and the stored failure reason contain the
+            tunnel id, interface, and port, and omit both secrets and the
+            tail past the cutoff.
+        """
+        private_key = "WGKEY-sentinel-do-not-log-7f3c"
+        preshared_key = "WGPSK-sentinel-do-not-log-91ab"
+        marker = "PAST-CUTOFF-MARKER"
+        loaded = LoadedTunnel(
+            descriptor=_make_descriptor(
+                tunnel_id="eset-ie1",
+                interface="wg-ie1",
+                socks5_listen_port=1081,
+            ),
+            private_key=private_key,
+            preshared_key=preshared_key,
+        )
+        failure = RuntimeError(
+            f"wg set stderr {private_key} {preshared_key} {'y' * 200}{marker}",
+        )
+        captured: list[str] = []
+        sink_id = logger.add(
+            lambda message: captured.append(str(message)),
+            level="ERROR",
+            diagnose=True,
+            backtrace=True,
+            format="{message}\n{exception}",
+        )
+        try:
+            with patch.object(
+                egress_sidecar.wg_control,
+                "bring_up",
+                new=AsyncMock(side_effect=failure),
+            ):
+                state = _SidecarState()
+                await _bring_up_one(loaded, 0, state)
+        finally:
+            logger.remove(sink_id)
+        rendered = "\n".join(captured)
+        assert "eset-ie1" in rendered
+        assert "wg-ie1" in rendered
+        assert "1081" in rendered
+        assert private_key not in rendered
+        assert preshared_key not in rendered
+        assert marker not in rendered
+        assert state.failed[0].reason.startswith("bring_up: RuntimeError:")
+        assert private_key not in state.failed[0].reason
+        assert preshared_key not in state.failed[0].reason
+        assert marker not in state.failed[0].reason
 
     async def test_server_start_failure_tears_down_wg(self) -> None:
         """Spec — Socks5Server.start raising → bring_down + _FailedTunnel.
@@ -417,7 +474,7 @@ class TestLoadDeclaredTunnelsAfterKernelProbe:
         assert result.tunnels == []
         assert len(result.failures) == 1
         assert result.failures[0].tunnel_id == "up-1"
-        assert result.failures[0].reason == "kernel_probe: netlink boom"
+        assert result.failures[0].reason == "kernel_probe: RuntimeError: netlink boom"
 
 
 @pytest.mark.asyncio

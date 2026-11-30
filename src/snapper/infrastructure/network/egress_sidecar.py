@@ -332,6 +332,90 @@ def _public_socks_join(settings_service: SettingsService) -> _PublicSocksJoin:
     )
 
 
+_FAILURE_DETAIL_MAX_CHARS: Final[int] = 160
+"""Maximum exception text stored or logged after secret redaction."""
+
+
+def _loaded_secrets(loaded: LoadedTunnel) -> tuple[str, ...]:
+    """Return key material that must not be written to a log or status line.
+
+    Args:
+        loaded: Tunnel whose secrets are in memory for bring-up.
+
+    Returns:
+        The private key, plus the preshared key when one is configured.
+    """
+    if loaded.preshared_key is None:
+        return (loaded.private_key,)
+    return (loaded.private_key, loaded.preshared_key)
+
+
+def _state_secrets(state: _SidecarState) -> tuple[str, ...]:
+    """Return key material held by tunnels the sidecar has already brought up.
+
+    Args:
+        state: Orchestrator state that may contain loaded tunnels.
+
+    Returns:
+        Private and preshared keys from every running tunnel.
+    """
+    secrets: list[str] = []
+    for running in state.running:
+        secrets.extend(_loaded_secrets(running.loaded))
+    return tuple(secrets)
+
+
+def _sanitized_failure_detail(exc: BaseException, secrets: tuple[str, ...]) -> str:
+    """Return an exception type and a redacted one-line message.
+
+    ``wg set`` and subprocess stderr can echo a private key. The text is
+    redacted before it is truncated so a cutoff cannot leave a key prefix
+    in the retained slice.
+
+    Args:
+        exc: Failure being recorded.
+        secrets: Values replaced with ``[redacted]`` before truncation.
+
+    Returns:
+        ``TypeName: message`` no longer than the type prefix plus
+        ``_FAILURE_DETAIL_MAX_CHARS``.
+    """
+    text = " ".join(str(exc).split())
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    if len(text) > _FAILURE_DETAIL_MAX_CHARS:
+        text = text[:_FAILURE_DETAIL_MAX_CHARS]
+    return f"{type(exc).__name__}: {text}"
+
+
+def _log_sidecar_failure(
+    message: str,
+    *identifiers: str | int,
+    exc: BaseException,
+    secrets: tuple[str, ...] = (),
+) -> str:
+    """Log a sidecar failure without attaching the active exception.
+
+    Loguru ``diagnose`` prints locals from every traceback frame, including
+    WireGuard private keys held by the handler or its caller. The exception
+    is not attached, so a sink with ``diagnose`` and ``backtrace`` enabled
+    cannot dump those frames. ``message`` must end with a placeholder for
+    the sanitized detail.
+
+    Args:
+        message: Loguru format string naming only non-secret identifiers.
+        identifiers: Tunnel id, interface, or port values for ``message``.
+        exc: Caught exception. Its text is redacted before logging.
+        secrets: Key material stripped from the exception text.
+
+    Returns:
+        The same sanitized detail that was logged, for a status reason.
+    """
+    detail = _sanitized_failure_detail(exc, secrets)
+    logger.opt(exception=False).error(message, *identifiers, detail)
+    return detail
+
+
 def _egress_transfer_interval_seconds(heartbeat_interval_ms: int) -> float:
     """Return the transfer publish cadence in seconds."""
     return max(heartbeat_interval_ms / 1000, _MIN_TRANSFER_INTERVAL_SECONDS)
@@ -375,8 +459,12 @@ def _start_transfer_publisher(
             publisher=built_publisher,
             context=built_context,
         )
-    except Exception:
-        logger.exception("sidecar: transfer publisher startup failed")
+    except Exception as exc:
+        _log_sidecar_failure(
+            "sidecar: transfer publisher startup failed: {}",
+            exc=exc,
+            secrets=_state_secrets(state),
+        )
         shutdown_audit_publisher(publisher, context)
         return None
 
@@ -424,8 +512,11 @@ async def _probe_kernel_wireguard_for_loaded_tunnels() -> str | None:
                 wg_control.check_kernel_wireguard,
             )
     except Exception as exc:
-        logger.exception("sidecar: kernel WireGuard probe failed before tunnel bring-up")
-        return f"kernel_probe: {exc}"
+        detail = _log_sidecar_failure(
+            "sidecar: kernel WireGuard probe failed before tunnel bring-up: {}",
+            exc=exc,
+        )
+        return f"kernel_probe: {detail}"
     if failure_reason is not None:
         logger.error(
             "sidecar: kernel WireGuard probe failed before tunnel bring-up: {}",
@@ -472,8 +563,15 @@ async def _bring_up_one(loaded: LoadedTunnel, index: int, state: _SidecarState) 
             allowed_ips=descriptor.allowed_ips,
         )
     except Exception as exc:
-        logger.exception("sidecar: tunnel {} WG bring-up failed", descriptor.id)
-        state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"bring_up: {exc}"))
+        detail = _log_sidecar_failure(
+            "sidecar: tunnel {} interface {} port {} WG bring-up failed: {}",
+            descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            exc=exc,
+            secrets=_loaded_secrets(loaded),
+        )
+        state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"bring_up: {detail}"))
         return
     server = Socks5Server(
         bind_addr=descriptor.address,
@@ -482,12 +580,22 @@ async def _bring_up_one(loaded: LoadedTunnel, index: int, state: _SidecarState) 
     try:
         await server.start()
     except Exception as exc:
-        logger.exception(
-            "sidecar: tunnel {} SOCKS5 listener failed to start",
+        detail = _log_sidecar_failure(
+            "sidecar: tunnel {} interface {} port {} SOCKS5 listener failed to start: {}",
             descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            exc=exc,
+            secrets=_loaded_secrets(loaded),
         )
-        await _bring_down_safe(descriptor.interface, index)
-        state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"socks5_start: {exc}"))
+        await _bring_down_safe(
+            descriptor.interface,
+            index,
+            secrets=_loaded_secrets(loaded),
+        )
+        state.failed.append(
+            _FailedTunnel(tunnel_id=descriptor.id, reason=f"socks5_start: {detail}"),
+        )
         return
     state.running.append(_RunningTunnel(loaded=loaded, server=server, tunnel_index=index))
     logger.info(
@@ -502,28 +610,52 @@ async def _shutdown_tunnels(state: _SidecarState) -> None:
     """Reverse the bring-up: stop listeners, then tear down WG interfaces."""
     for running in reversed(state.running):
         await _stop_server_safe(running)
-        await _bring_down_safe(running.loaded.descriptor.interface, running.tunnel_index)
+        await _bring_down_safe(
+            running.loaded.descriptor.interface,
+            running.tunnel_index,
+            secrets=_loaded_secrets(running.loaded),
+        )
 
 
 async def _stop_server_safe(running: _RunningTunnel) -> None:
     """Stop a Socks5Server — log + swallow exceptions during shutdown."""
     try:
         await running.server.stop()
-    except Exception:
-        logger.exception(
-            "sidecar: tunnel {} server stop raised — continuing",
-            running.loaded.descriptor.id,
+    except Exception as exc:
+        descriptor = running.loaded.descriptor
+        _log_sidecar_failure(
+            "sidecar: tunnel {} interface {} port {} server stop raised: {}",
+            descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            exc=exc,
+            secrets=_loaded_secrets(running.loaded),
         )
 
 
-async def _bring_down_safe(interface: str, tunnel_index: int) -> None:
-    """Bring a WG interface down — log + swallow exceptions during shutdown."""
+async def _bring_down_safe(
+    interface: str,
+    tunnel_index: int,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    """Bring a WG interface down — log + swallow exceptions during shutdown.
+
+    Args:
+        interface: WireGuard interface name.
+        tunnel_index: Stable index passed to ``wg_control.bring_down``.
+        secrets: Key material to strip from the exception text. Callers
+            that still hold a loaded tunnel pass it so a stderr dump cannot
+            keep the private key.
+    """
     try:
         await wg_control.bring_down(interface=interface, tunnel_index=tunnel_index)
-    except Exception:
-        logger.exception(
-            "sidecar: tunnel interface {} bring_down raised — continuing",
+    except Exception as exc:
+        _log_sidecar_failure(
+            "sidecar: tunnel interface {} bring_down raised: {}",
             interface,
+            exc=exc,
+            secrets=secrets,
         )
 
 

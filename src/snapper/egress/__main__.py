@@ -23,6 +23,7 @@ from snapper.application.services.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.infrastructure.network.egress_sidecar import install_signal_handlers
 from snapper.infrastructure.network.egress_sidecar import run_sidecar
+from snapper.utils.logging import setup_logging
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -80,4 +81,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    setup_logging(level="INFO", diagnose=False)
     raise SystemExit(main())

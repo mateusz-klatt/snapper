@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging as stdlib_logging
+import sys
 from collections.abc import Callable
 from collections.abc import Mapping
 from datetime import UTC
@@ -174,8 +175,48 @@ def test_add_file_logging_creates_parent_before_registering_sink(
         return 1
 
     monkeypatch.setattr(log_utils.logger, "add", _fake_add)
-    log_utils._add_file_logging("INFO", str(log_file))
+    log_utils._add_file_logging("INFO", str(log_file), diagnose=True)
     assert parent_states == [True]
+
+
+def test_setup_logging_hides_exception_locals_when_diagnose_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The egress process can force Loguru diagnose and backtrace off.
+
+    Given a mocked Loguru logger,
+    When setup_logging runs with diagnose false,
+    Then every registered sink disables diagnose and backtrace.
+    """
+    add_calls: list[dict[str, object]] = []
+
+    def remove() -> None:
+        return None
+
+    def configure(**kwargs: object) -> None:
+        assert kwargs["extra"] == {"context": "main"}
+
+    def add(sink: object, **kwargs: object) -> int:
+        assert sink is not None
+        add_calls.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(log_utils.logger, "remove", remove)
+    monkeypatch.setattr(log_utils.logger, "configure", configure)
+    monkeypatch.setattr(log_utils.logger, "add", add)
+    log_utils.setup_logging(level="INFO", json_logs=False, logfile=None, diagnose=False)
+    assert add_calls
+    for kwargs in add_calls:
+        assert kwargs["diagnose"] is False
+        assert kwargs["backtrace"] is False
+    add_calls.clear()
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    log_utils.setup_logging(level="INFO", json_logs=False, logfile=None, diagnose=False)
+    assert add_calls
+    for kwargs in add_calls:
+        assert kwargs["diagnose"] is False
+        assert kwargs["backtrace"] is False
+        assert kwargs["colorize"] is False
 
 
 def test_setup_logging_clears_third_party_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
