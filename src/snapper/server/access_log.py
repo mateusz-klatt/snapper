@@ -2,13 +2,15 @@
 
 OAuth and MCP routes can carry ``state``, PKCE challenges, codes, or pending
 request identifiers in query strings or unexpected client requests. uvicorn's
-access log records the full request line, so the query of every OAuth surface
-path is replaced with ``[REDACTED]`` while method, path, protocol, and status
-stay readable for operations.
+access log records the full request line. From uvicorn 0.55 that line is built
+from the undecoded ``raw_path``. The query of every OAuth surface path, judged
+after one percent-decode, is replaced with ``[REDACTED]`` while the original
+path spelling, method, protocol, and status stay readable for operations.
 """
 
 import logging
-from urllib.parse import urlsplit
+import re
+from urllib.parse import unquote
 
 from snapper.server.oauth_paths import OAUTH_SURFACE_PREFIXES
 from snapper.server.oauth_paths import is_oauth_surface_path
@@ -21,24 +23,73 @@ REDACTED_QUERY_PATHS = frozenset(OAUTH_SURFACE_PREFIXES)
 
 _PATH_ARG = 2
 _REDACTED = "[REDACTED]"
+_ENCODED_QUESTION_MARK = re.compile(r"%3[Ff]")
+
+
+def _encoded_question_mark(path: str) -> int | None:
+    """Return the index of the first percent-encoded question mark in ``path``.
+
+    uvicorn decodes ``raw_path`` once before Starlette routes it. A ``%3F`` or
+    ``%3f`` escape becomes ``?`` on that pass, which is the separator
+    :func:`snapper.server.oauth_paths.is_oauth_surface_path` splits on. The
+    index points at the ``%`` so the logged path can keep its original spelling.
+
+    Args:
+        path: Request path as logged, still percent-encoded.
+
+    Returns:
+        Index of the ``%`` in the first encoded question mark, or ``None`` when
+        the path has none. A ``%25`` that only spells a literal percent is not
+        a separator.
+    """
+    match = _ENCODED_QUESTION_MARK.search(path)
+    if match is None:
+        return None
+    return match.start()
 
 
 def redact_request_target(target: str) -> str:
     """Replace the query of any OAuth surface path, with or without a trailing slash.
 
+    uvicorn 0.55 logs ``scope["raw_path"]`` without decoding it, while Starlette
+    routes the once-decoded ``scope["path"]``. The h11 server splits the raw
+    target on the first literal ``?`` and keeps the rest as the query, so the
+    filter splits the same way. Matching then uses one
+    :func:`urllib.parse.unquote`, and the path written back keeps the logged
+    spelling.
+
+    A leading ``//`` stays in that path. h11 and Starlette keep those slashes,
+    and folding them into an authority would redact a different request from
+    the one that was logged. A ``#`` is not a fragment here: when it follows
+    the first ``?``, those bytes are the query and are redacted with it.
+
+    An encoded question mark is treated as the query separator. Repeated
+    slashes and ``..`` segments are not normalized: a decoded path is redacted
+    only when :func:`snapper.server.oauth_paths.is_oauth_surface_path` says so.
+    That helper matches the MCP mount, which also keeps those segments, and
+    resolving them would both miss requests that entered the OAuth surface and
+    redact unrelated routes that merely look adjacent after normalization.
+
     Args:
         target: The request target uvicorn logs, path plus optional query.
 
     Returns:
-        The target with its query replaced when the path matches
+        The target with its query replaced when the decoded path matches
         :data:`REDACTED_QUERY_PATHS` via
         :func:`snapper.server.oauth_paths.is_oauth_surface_path` and a query is
-        present, otherwise the unchanged target.
+        present, otherwise the unchanged target. An encoded question mark
+        counts as that query. Bytes after the first literal ``?``, including a
+        leading ``#``, are that query.
     """
-    parts = urlsplit(target)
-    if not parts.query or not is_oauth_surface_path(parts.path):
+    path, _, query = target.partition("?")
+    if not is_oauth_surface_path(unquote(path)):
         return target
-    return f"{parts.path}?{_REDACTED}"
+    embedded = _encoded_question_mark(path)
+    if embedded is not None:
+        return f"{path[: embedded + 3]}{_REDACTED}"
+    if not query:
+        return target
+    return f"{path}?{_REDACTED}"
 
 
 class OAuthQueryRedactionFilter(logging.Filter):
