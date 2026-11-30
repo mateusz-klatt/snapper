@@ -6,7 +6,9 @@ immutable rows, and each statement also waits on the aiosqlite worker thread.
 Both costs are large enough that two workers beside this test push it past the
 15 second suite timeout. The first read in a session still executes on the real
 database. Later reads in that session reuse the frozen result until the session
-writes, commits, or rolls back. Statements run on the calling task.
+writes, commits, or rolls back. An event row is reused only when it is persistent
+in that same session, so a row loaded by another open session still reaches the
+production ownership check. Statements run on the calling task.
 """
 
 import sys
@@ -43,7 +45,7 @@ def _scalar_key(args: tuple[object, ...]) -> object | None:
 
 
 def _event_key(args: tuple[object, ...]) -> object | None:
-    """Key one persistent financial event at the caller's knowledge cutoff."""
+    """Key one persistent event owned by the supplied session at the caller's cutoff."""
     if len(args) != 3:
         return None
     row = args[1]
@@ -51,7 +53,8 @@ def _event_key(args: tuple[object, ...]) -> object | None:
         state = inspect(row)
     except NoInspectionAvailable:
         return None
-    if not state.persistent:
+    sync_session = getattr(args[0], "sync_session", None)
+    if not state.persistent or state.session is not sync_session:
         return None
     public_id = getattr(row, "public_id", None)
     if not isinstance(public_id, str):

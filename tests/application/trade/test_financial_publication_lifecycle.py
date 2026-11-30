@@ -22,6 +22,7 @@ import zmq.asyncio
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import snapper.application.trade.financial_publication_lifecycle as lifecycle_module
 from snapper.api.schemas.base import StrictDataSchema
@@ -47,9 +48,11 @@ from snapper.data.contract_accounting_triggers import install_contract_accountin
 from snapper.data.financial_publication_store import BoundFinancialPublication
 from snapper.data.models import Base
 from snapper.data.models import ContractAccountingEvent
+from snapper.data.models import Execution
 from snapper.data.models import FinancialPublicationDelivery
 from snapper.data.models import FinancialPublicationIntent
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import ExecutionInsertRow
 from snapper.data.versioned_financial_publication_delivery import (
     record_versioned_financial_publication_delivery,
 )
@@ -267,17 +270,33 @@ async def test_actual_native_v3_publication_is_consumed_without_legacy_execution
 
     Given: The genuine signed HTTP and authenticated SDK fixture creates an admitted V3 position.
     When: Its original intent is drained and consumed by the real lifecycle and full projection.
-    Then: The exact native position hydrates and its unchanged journal is not booked a second time.
+    Then: The exact native position hydrates, its unchanged journal is not booked again, and neither that consumption nor an idempotent second hydration dispatches a legacy execution.
 
-    ``fast_real_sqlite`` keeps that real SQLite file. A committed immutable row is
-    read once per session and reused until the session writes, and SQLite runs on
-    the calling task so the aiosqlite worker hop stays inside the suite timeout.
+    ``fast_real_sqlite`` keeps that real SQLite file. A committed immutable row owned
+    by the calling session is read once and reused until the session writes. A row
+    from another open session is not reused. SQLite runs on the calling task.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
-        intent = (await record_native_position_scenario_v3(scenario)).publication
+        recorded = await record_native_position_scenario_v3(scenario)
+        assert recorded.created
+        intent = recorded.publication
+        repository = scenario.source.repository
+        dispatches: list[ExecutionInsertRow] = []
+        original_insert = repository.insert_execution_in_transaction
+
+        async def _observe_legacy_execution_dispatch(
+            session: AsyncSession, row: ExecutionInsertRow
+        ) -> Execution:
+            """Count a legacy execution append that publication consumption must not perform."""
+            dispatches.append(row)
+            return await original_insert(session, row)
+
+        monkeypatch.setattr(
+            repository, "insert_execution_in_transaction", _observe_legacy_execution_dispatch
+        )
         received, identities = _observe_receive(monkeypatch)
         async with _publication_bus(monkeypatch) as bus:
-            owner = _owner(scenario.source.repository, intent.payload.scope, bus)
+            owner = _owner(repository, intent.payload.scope, bus)
             try:
                 await owner.start()
                 await received.wait()
@@ -288,8 +307,20 @@ async def test_actual_native_v3_publication_is_consumed_without_legacy_execution
                     == intent.payload.position_event_public_id
                 )
                 assert identities == [intent.public_id]
-                assert await _count(scenario.source.repository, ContractAccountingEvent) == 1
-                assert await _count(scenario.source.repository, FinancialPublicationDelivery) == 1
+                assert await _count(repository, ContractAccountingEvent) == 1
+                assert await _count(repository, FinancialPublicationDelivery) == 1
+                assert await _count(repository, Execution) == 1
+                assert dispatches == []
+                again = VersionedContractAccountProjection(repository, intent.payload.scope)
+                await again(intent.topic, intent.public_id, intent.payload)
+                replay = again.snapshot
+                assert (
+                    dispatches == []
+                    and await _count(repository, Execution) == 1
+                    and replay is not None
+                    and snapshot is not None
+                    and replay.journal == snapshot.journal
+                )
             finally:
                 await owner.stop()
 

@@ -100,13 +100,16 @@ async def test_versioned_recovery_preserves_actual_legacy_payload_bytes_and_iden
 
 
 async def test_real_native_v3_notification_recovers_and_restart_hydrates_after_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_real_sqlite: None
 ) -> None:
     """Deliver an actual admitted native position without reapplying any financial delta.
 
     Given: Original signed native reads, admission and SDK source frames feed the real atomic V3 caller.
     When: Its retained notification is recovered and another observer restarts after local receipt.
     Then: Both read the same held position while the restarted publisher has no pending message.
+
+    ``fast_real_sqlite`` keeps this real SQLite file inside the suite timeout.
+    Without it this test took 8.35 seconds under ``pytest -n 3``.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
@@ -141,13 +144,16 @@ async def test_real_native_v3_notification_recovers_and_restart_hydrates_after_r
 
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_interrupted_callback_preserves_actual_intent_for_same_identity_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancelled: bool, fast_real_sqlite: None
 ) -> None:
     """Preserve committed facts when an actual publication callback does not return successfully.
 
     Given: A genuine V3 position has one committed notification and no local delivery receipt.
     When: The publication callback raises or is cancelled before its local return.
     Then: No receipt commits and the subsequent recovery uses the exact original notification UUID.
+
+    ``fast_real_sqlite`` keeps this real SQLite file inside the suite timeout.
+    Without it this test took 8.38 seconds under ``pytest -n 3``.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
@@ -193,9 +199,9 @@ async def test_actual_delivery_insert_refusal_redelivers_original_uuid_without_r
     Then: Recovery delivers the same UUID and the observer's durable financial journal stays identical.
 
     ``fast_real_sqlite`` keeps that real SQLite file and the refusing trigger. A
-    committed immutable row is read once per session and reused until the session
-    writes, and SQLite runs on the calling task so the aiosqlite worker hop stays
-    inside the suite timeout.
+    committed immutable row owned by the calling session is read once and reused
+    until the session writes. A row from another open session is not reused.
+    SQLite runs on the calling task so the worker hop stays inside the suite timeout.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
@@ -238,13 +244,16 @@ async def test_actual_delivery_insert_refusal_redelivers_original_uuid_without_r
 
 
 async def test_unknown_acknowledgement_after_actual_receipt_commit_does_not_publish_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_real_sqlite: None
 ) -> None:
     """Read back a real committed receipt after its successful commit acknowledgement is lost.
 
     Given: A genuine native notification is consumed before the actual receipt commit begins.
     When: The original AsyncSession.commit succeeds and an observer raises immediately afterward.
     Then: Restart finds the original receipt and publishes nothing, retaining one financial journal.
+
+    ``fast_real_sqlite`` keeps this real SQLite file inside the suite timeout.
+    Without it this test took 6.95 seconds under ``pytest -n 3``.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
@@ -300,13 +309,16 @@ async def test_versioned_pending_page_refuses_nonbounded_or_coerced_limits(
 
 
 async def test_receipt_committed_after_pending_query_is_verified_and_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_real_sqlite: None
 ) -> None:
     """Respect a real receipt committed by another reader between query and final binding.
 
     Given: A genuine native notification is pending when the real bounded identity query runs.
     When: Another actual consumer hydrates and commits its receipt before the first page is rebound.
     Then: The versioned reader verifies that actual receipt and returns no stale pending entry.
+
+    ``fast_real_sqlite`` keeps this real SQLite file inside the suite timeout.
+    Without it this test took 7.00 seconds under ``pytest -n 3``.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
@@ -346,13 +358,16 @@ async def test_receipt_committed_after_pending_query_is_verified_and_skipped(
 
 
 async def test_restored_delivery_with_changed_digest_refuses_before_redelivery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_real_sqlite: None
 ) -> None:
     """Detect restored receipt damage instead of treating a conflicting receipt as absent.
 
     Given: A genuine native publication was consumed and its actual receipt committed.
     When: A simulated damaged restore changes the receipt digest and reinstalls original guards.
     Then: The pending reader rejects the conflicting actual receipt before any publisher callback.
+
+    ``fast_real_sqlite`` keeps this real SQLite file inside the suite timeout.
+    Without it this test took 7.26 seconds under ``pytest -n 3``.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
@@ -756,12 +771,16 @@ async def test_repaired_actual_selector_cannot_write_under_a_different_wallet_fe
 async def test_actual_native_full_reader_runs_only_after_original_wallet_fence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fast_real_sqlite: None,
 ) -> None:
     """Full native source rebinding may acquire the global guard only after the selected wallet fence.
 
     Given: The genuine admitted V3 producer committed one actual native financial notification.
     When: Observers preserve the real fence and full reader while recording their invocation order.
     Then: Every complete native read follows the actual wallet lock and the real receipt commits once.
+
+    ``fast_real_sqlite`` keeps this real SQLite file inside the suite timeout.
+    Without it this test took 5.80 seconds under ``pytest -n 3``.
     """
     async with native_position_recording_scenario_v3(tmp_path, monkeypatch) as scenario:
         recorded = await record_native_position_scenario_v3(scenario)
