@@ -7087,6 +7087,8 @@ class TraderCoordinator(RegisterableProcess):
             "origin": signal.origin,
             "replay_window_start": signal.replay_window_start,
             "replay_window_end": signal.replay_window_end,
+            "signal_side": signal.side,
+            "signal_strength": signal.strength,
         }
         if context.exchange != ExchangeEnum.PAPER:
             engine._check_in_flight_timeout()

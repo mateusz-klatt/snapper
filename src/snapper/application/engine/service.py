@@ -22,6 +22,10 @@ import zmq
 from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
+from snapper.application.oneshot_roundtrip.records import AdmissionRequest
+from snapper.application.oneshot_roundtrip.records import AdmissionResult
+from snapper.application.oneshot_roundtrip.records import CommandIdentity
+from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
@@ -33,6 +37,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -86,6 +91,8 @@ class _StrategyOrderProvenance:
     origin: FrameOrigin = "live"
     replay_window_start: dt.datetime | None = None
     replay_window_end: dt.datetime | None = None
+    signal_side: str | None = None
+    signal_strength: float | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +137,8 @@ class StrategySignalOrderOptions(TypedDict, total=False):
     origin: FrameOrigin
     replay_window_start: dt.datetime | None
     replay_window_end: dt.datetime | None
+    signal_side: str | None
+    signal_strength: float | None
     policy: LiveStrategyOrderPolicy | None
     prepared: PreparedStrategyOrder | None
 
@@ -901,6 +910,8 @@ class TradingEngineService:
         quantity = self._send_quantity(size, policy)
         if quantity is None:
             return None
+        if policy is not None and policy.registry_name == "oneshot_roundtrip":
+            return await self._dispatch_oneshot_order(side, quantity, price, options)
         instrument_public_id = self.instrument_specs.get(self.instrument, {}).get("public_id")
         if options.get("ai_review_public_id") is not None and instrument_public_id is None:
             raise InstrumentSpecMissingError(
@@ -938,6 +949,148 @@ class TradingEngineService:
         else:
             await self._publish_paper_order(intent, identity, topic)
         return _OrderDispatch(identity.client_order_id, command_public_id)
+
+    async def _dispatch_oneshot_order(
+        self,
+        side: TradeSide,
+        quantity: float,
+        price: float,
+        options: _OrderOptions,
+    ) -> _OrderDispatch | None:
+        """Admit one journaled round-trip command and notify the outbox after commit.
+
+        Args:
+            side: Prepared order side.
+            quantity: Exact final base quantity that passed the live cap.
+            price: Reference price used only to quote notional.
+            options: Signal provenance and the trusted live policy.
+
+        Returns:
+            The dispatch ids when the journal inserted a command, otherwise None.
+        """
+        policy = options.get("policy")
+        if policy is None or self._repository is None or not self.wallet_public_id:
+            self._log_live_refusal(policy, Decimal(str(quantity)), "one-shot order is unavailable")
+            return None
+        notional = await self._quote_oneshot_notional(side, quantity, policy)
+        result = await self._admit_oneshot_order(side, quantity, price, options, notional)
+        if result is None or not result.handled or result.client_order_id is None:
+            return None
+        if result.command_public_id is None:
+            return None
+        if self._outbox is not None:
+            self._outbox.notify()
+        return _OrderDispatch(result.client_order_id, result.command_public_id)
+
+    async def _quote_oneshot_notional(
+        self, side: TradeSide, quantity: float, policy: LiveStrategyOrderPolicy
+    ) -> float | None:
+        """Quote admission notional before the journal transaction starts.
+
+        Args:
+            side: Prepared order side.
+            quantity: Exact final base quantity.
+            policy: Trusted live policy.
+
+        Returns:
+            The quoted notional, or None when no enforcer is configured.
+        """
+        if self._caps_enforcer is None:
+            return None
+        submission = TradeCommandSubmission(
+            user_public_id=None,
+            operator_public_id=policy.operator_public_id,
+            wallet_public_id=self.wallet_public_id or None,
+            instrument_public_id=self.instrument_specs.get(self.instrument, {}).get("public_id"),
+            command_type=OrderCommandEnum.SUBMIT,
+            side=side,
+            order_type="market",
+            quantity=Decimal(str(quantity)),
+            price=None,
+            source_surface="strategy",
+            idempotency_key=None,
+            ai_review_public_id=None,
+            ai_review_dispatch_version=None,
+        )
+        async with self._caps_enforcer.guard_service_principal(submission) as guard:
+            return guard.submitted_notional_usd
+
+    async def _admit_oneshot_order(
+        self,
+        side: TradeSide,
+        quantity: float,
+        price: float,
+        options: _OrderOptions,
+        notional: float | None,
+    ) -> AdmissionResult | None:
+        """Lock the journal and insert the matching command, or refuse the order.
+
+        Args:
+            side: Prepared order side.
+            quantity: Exact final base quantity.
+            price: Reference price carried into the admission proof.
+            options: Signal provenance and the trusted live policy.
+            notional: Quoted USD notional, when an enforcer is configured.
+
+        Returns:
+            The admission result, or None when the store or shard check fails.
+        """
+        from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
+
+        policy = options.get("policy")
+        provenance = options.get("provenance") or _StrategyOrderProvenance()
+        if policy is None or self._repository is None:
+            return None
+        strength = provenance.signal_strength
+        if strength is None:
+            strength = float("nan")
+        request = AdmissionRequest(
+            strategy_name=policy.strategy_name,
+            signal_public_id=provenance.signal_public_id or "",
+            exchange=str(self.exchange),
+            instrument=self.instrument,
+            wallet_public_id=self.wallet_public_id,
+            operator_public_id=policy.operator_public_id,
+            side=provenance.signal_side or "",
+            strength=strength,
+            origin=provenance.origin,
+            quantity=Decimal(str(quantity)),
+            cap=policy.max_order_base_qty,
+            now=dt.datetime.now(dt.UTC),
+            shard_key=self._shard_key,
+            engine_position_qty=self.position_qty,
+            engine_in_flight=self.order_in_flight,
+            engine_pending=self.pending_client_order_id,
+            command_side="buy" if side == TradeSideEnum.BUY else "sell",
+            reference_price=price,
+            leverage=None,
+            reduce_only=False,
+            submitted_notional_usd=notional,
+            ownership=self._ownership,
+            identity_factory=self._oneshot_command_identity,
+        )
+        try:
+            return await admit_oneshot(self._repository, request)
+        except (ShardOwnershipError, RoundtripStoreError):
+            self._log_live_refusal(policy, Decimal(str(quantity)), "one-shot admission failed")
+            return None
+
+    def _oneshot_command_identity(self) -> CommandIdentity:
+        """Allocate command identity only after the journal accepts the leg.
+
+        Returns:
+            The identity consumed by the admission insert.
+        """
+        topic = order_command_topic(self.exchange, self.instrument, OrderCommandEnum.SUBMIT)
+        tracker = self.execution_socket.tracker
+        client_order_id = str(uuid7())
+        return CommandIdentity(
+            client_order_id=client_order_id,
+            command_public_id=str(uuid7()),
+            session_id=tracker.session_id,
+            sequence_id=tracker.next_sequence(topic),
+            created_at=dt.datetime.now(dt.UTC),
+        )
 
     async def _persist_strategy_order(
         self, intent: _OrderIntent, identity: _OrderIdentity, instrument_public_id: str | None
@@ -1209,6 +1362,8 @@ class TradingEngineService:
                 origin=options.get("origin", "live"),
                 replay_window_start=options.get("replay_window_start"),
                 replay_window_end=options.get("replay_window_end"),
+                signal_side=options.get("signal_side"),
+                signal_strength=options.get("signal_strength"),
             ),
             policy=policy,
         )

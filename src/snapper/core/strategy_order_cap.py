@@ -49,3 +49,4 @@ class LiveStrategyOrderPolicy:
     wallet_public_id: str
     operator_public_id: str
     max_order_base_qty: Decimal
+    registry_name: str = ""
