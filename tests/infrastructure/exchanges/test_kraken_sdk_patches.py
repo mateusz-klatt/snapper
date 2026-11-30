@@ -4370,6 +4370,37 @@ def test_public_ws_without_a_configured_pool_refuses_before_dial(
     dial.assert_not_called()
 
 
+def test_private_ws_refusal_does_not_pause_public_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Private route exhaustion leaves the public wait and timeout policy alone.
+
+    Given: A quarantined private direct route under the raise policy,
+    When: An executor tries to open a WebSocket,
+    Then: The reservation raises before dialing and leaves public wait tracking untouched.
+    """
+    pool = EgressPool(
+        EgressPoolConfig(
+            enabled=True,
+            on_all_quarantined="raise",
+            routes=[RouteConfig(id="direct", kind="direct")],
+        )
+    )
+    pool._quarantine_route("direct", datetime.now(UTC) + timedelta(seconds=30), "http-429")
+    monkeypatch.setattr(kraken_sdk_patches, "get_egress_pool", lambda: pool)
+    report = MagicMock()
+    monkeypatch.setattr(kraken_sdk_patches, "report_public_route_availability", report)
+    dial = MagicMock()
+    with (
+        egress_identity(
+            exchange="kraken", traffic_class="private", owner="executor", operation="order_ws"
+        ),
+        pytest.raises(AllRoutesQuarantinedError),
+    ):
+        _wrap_connect_factory(dial)("wss://example.com")
+    dial.assert_not_called()
+    report.assert_not_called()
+    assert not pool.is_waiting_for_public_vpn("kraken")
+
+
 async def test_public_dev_ws_dials_direct_and_quarantines_only_the_dev_route() -> None:
     """An opted-in public direct connect failure leaves executor routes usable.
 

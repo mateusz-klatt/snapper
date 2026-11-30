@@ -41,10 +41,12 @@ from snapper.infrastructure.exchanges.kraken_sdk_patches import _WS_PING_TIMEOUT
 from snapper.infrastructure.exchanges.kraken_sdk_patches import _wrap_connect_factory
 from snapper.infrastructure.network import egress_pool
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_pool import EgressPool
 from snapper.infrastructure.network.egress_pool import configure_egress_pool
+from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 
 
@@ -832,17 +834,23 @@ class TestRealtimeAuthWebSocket:
         assert getattr(fake_spot_client, "_SpotClient__proxy") is None
         assert session.proxies == {}
 
-    def test_token_mint_remains_direct_without_egress_pool(self) -> None:
-        """Realtime token mint remains direct when feed egress is absent."""
+    def test_token_mint_remains_direct_without_egress_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The development opt-in allows direct realtime token minting.
+
+        Given: No configured pool and an explicit public direct opt-in,
+        When: The realtime market-data client mints a token,
+        Then: The Spot SDK uses a direct connection and leaves no proxy state behind.
+        """
+        assert configure_egress_pool(EgressPoolConfig(), public_direct_allowed=True) is None
+        monkeypatch.setattr(kraken_rest_egress, "public_egress_pool", public_egress_pool)
         c = KrakenEquitiesExchangeClient(realtime_ws_enabled=True)
         fake_spot_client = _FakeSpotTokenClient()
         session = getattr(fake_spot_client, "_SpotClient__session")
         assert isinstance(session, requests.Session)
 
-        with patch(
-            "snapper.infrastructure.exchanges.implementations.kraken_equities.SpotClient",
-            return_value=fake_spot_client,
-        ):
+        with patch.object(ke, "SpotClient", return_value=fake_spot_client):
             payload = c._request_realtime_ws_token("api-key", "api-secret")
 
         assert payload == {"token": "token-1", "expires": 900}
@@ -850,6 +858,25 @@ class TestRealtimeAuthWebSocket:
         assert fake_spot_client.seen_session_proxies == [{}]
         assert getattr(fake_spot_client, "_SpotClient__proxy") is None
         assert session.proxies == {}
+
+    def test_token_mint_refuses_without_egress_pool(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Realtime token mint requires the same public VPN as the feed.
+
+        Given: No configured pool and no dev direct opt-in,
+        When: The realtime market-data client tries to mint a token,
+        Then: It refuses before the Spot SDK dispatches a request.
+        """
+        monkeypatch.setattr(kraken_rest_egress, "public_egress_pool", public_egress_pool)
+        c = KrakenEquitiesExchangeClient(realtime_ws_enabled=True)
+        fake_spot_client = _FakeSpotTokenClient()
+
+        with (
+            patch.object(ke, "SpotClient", return_value=fake_spot_client),
+            pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"),
+        ):
+            c._request_realtime_ws_token("api-key", "api-secret")
+
+        assert fake_spot_client.seen_requests == []
 
     @pytest.mark.asyncio
     async def test_disconnect_shuts_down_rest_pool_after_token_mint(self) -> None:

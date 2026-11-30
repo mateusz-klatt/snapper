@@ -24,6 +24,8 @@ from requests import Session
 from websockets.protocol import State
 
 import snapper.infrastructure.exchanges.kraken_futures_private_receive as receive
+from snapper.infrastructure.exchanges.kraken_sdk_patches import start_kraken_ws
+from snapper.infrastructure.network.egress_context import egress_identity
 
 _RUN = "_ConnectFuturesWebsocket__run"
 _BACKOFF = "_ConnectFuturesWebsocket__get_reconnect_wait"
@@ -147,7 +149,13 @@ async def test_actual_reconnect_task_logging_does_not_expose_downstream_auth_sou
         monkeypatch.setattr(actual_logger, "disabled", False)
         actual_logger.addHandler(barrier)
         try:
-            await client._conn.start()
+            with egress_identity(
+                exchange="kraken_futures",
+                traffic_class="private",
+                owner="executor",
+                operation="order_ws",
+            ):
+                await start_kraken_ws(client._conn.start, exchange="kraken_futures", timeout_s=1.0)
             supervisor = cast(asyncio.Task[None], client._conn.task)
             observation = asyncio.create_task(observed.wait())
             try:

@@ -30,6 +30,8 @@ from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import initialize_egress_pool
 from snapper.infrastructure.network.egress_pool import normalize_egress_target_host
 from snapper.infrastructure.network.egress_pool import public_egress_pool
+from snapper.infrastructure.network.egress_pool import public_egress_timeout
+from snapper.infrastructure.network.egress_pool import report_public_route_availability
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.infrastructure.network.egress_pool import safely_initialize_egress_pool
 
@@ -1041,12 +1043,23 @@ class TestReserveAllQuarantined:
     def test_public_refuses_when_every_vpn_is_quarantined(
         self, policy: Literal["wait", "raise"]
     ) -> None:
-        """An enabled direct route cannot satisfy public traffic under either policy."""
-        pool = EgressPool(_two_route_config(on_all_quarantined=policy))
+        """An enabled direct route cannot satisfy public traffic under either policy.
+
+        Given: A healthy direct route, a quarantined VPN and a disabled VPN,
+        When: Public traffic requests the direct route as its preference,
+        Then: The pool refuses and never selects direct under either policy.
+        """
+        config = _two_route_config(on_all_quarantined=policy)
+        config.routes.append(
+            RouteConfig(
+                id="disabled-vpn", kind="socks5", proxy_url="socks5h://egress:1082", enabled=False
+            )
+        )
+        pool = EgressPool(config)
         pool._quarantine_route("wg-uk-1", datetime.now(UTC) + timedelta(seconds=120), "http-429")
         with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
             pool.reserve(exchange="kraken", purpose="websocket", preferred_route="default")
-        assert pool.snapshot()[0].last_pick_at is None
+        assert pool._states["default"].last_pick_at is None
 
     def test_public_wait_logs_and_accumulates_one_episode_per_exchange(self) -> None:
         """Repeated callers share a timer and completed waits accumulate per exchange."""
@@ -2356,7 +2369,7 @@ def test_dev_direct_warns_again_after_a_public_vpn_recovers(check_availability: 
         pool.reserve(exchange="walutomat", purpose="http").release()
         pool._states["ie"].quarantine_until = None
         if check_availability:
-            assert pool.has_available(exchange="kraken")
+            assert pool.has_available(exchange="kraken", record_wait=True)
         else:
             vpn = pool.reserve(exchange="kraken", purpose="http")
             assert vpn.route_id == "ie"
@@ -2479,6 +2492,41 @@ async def test_invalid_or_absent_pool_config_clears_installed_pool(raw: object) 
         assert get_egress_pool() is None
     finally:
         reset_egress_pool()
+
+
+async def test_public_route_report_during_timeout_cancellation() -> None:
+    """Ignore route updates while the timeout is cancelling its owner.
+
+    Given: A public network timeout that expires at the next event-loop turn,
+    When: The cancelling operation reports VPN loss during cleanup,
+    Then: The expired timer is left alone and normal timeout propagation completes.
+    """
+    with pytest.raises(TimeoutError):
+        async with public_egress_timeout(0):
+            try:
+                await asyncio.sleep(0)
+            finally:
+                report_public_route_availability(False)
+
+
+async def test_public_route_report_after_owner_exits() -> None:
+    """An SDK child can report route changes after its startup scope exits.
+
+    Given: A child inheriting the parent task's public timeout callback,
+    When: The child reports VPN loss after the parent has exited its timeout,
+    Then: The child finishes without rescheduling the closed timer.
+    """
+    released = asyncio.Event()
+
+    async def report_after_release() -> None:
+        """Report VPN loss after the parent releases the barrier."""
+        await released.wait()
+        report_public_route_availability(False)
+
+    async with public_egress_timeout(1):
+        child = asyncio.create_task(report_after_release())
+    released.set()
+    await child
 
 
 class TestSafelyInitializeEgressPool:

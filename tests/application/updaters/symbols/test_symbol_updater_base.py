@@ -700,30 +700,35 @@ async def test_start_cleans_up_on_exception(
         nonlocal zmq_cleanup_called
         zmq_cleanup_called = True
 
-    class FailingClient:
-        async def connect(self) -> None:
-            """Intentionally empty async stub for testing."""
-            pass
+    class FailingClient(DummyExchangeClient):
+        """Use the regular client fixture with an injected subscription failure."""
 
         async def disconnect(self) -> None:
+            """Record the disconnect that follows the subscription failure."""
             nonlocal client_disconnected
             client_disconnected = True
 
-        async def subscribe_instruments(self) -> AsyncIterator[dict[str, Any]]:
+        async def subscribe_instruments(self) -> AsyncIterator[dict[str, object]]:
+            """Fail when the updater starts iterating the symbol feed.
+
+            Yields:
+                No symbols before the simulated error.
+
+            Raises:
+                RuntimeError: The simulated subscription failure.
+            """
             raise RuntimeError("Test exception")
             yield
 
     def create_failing_client() -> FailingClient:
-        return FailingClient()
-
-    async def mock_get_settings_service(*args: Any) -> Any:
-        return None
+        """Return a client that raises on subscription."""
+        return FailingClient([])
 
     monkeypatch.setattr(updater, "_create_exchange_client", create_failing_client)
     monkeypatch.setattr(updater, "_cleanup_zmq", mock_cleanup_zmq)
     monkeypatch.setattr(
         "snapper.application.updaters.symbols.base.get_settings_service",
-        mock_get_settings_service,
+        AsyncMock(return_value=None),
     )
     monkeypatch.setattr(
         "snapper.application.updaters.symbols.base.get_settings_with_service",

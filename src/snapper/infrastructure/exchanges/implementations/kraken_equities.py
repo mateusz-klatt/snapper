@@ -810,8 +810,8 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         Equities WebSocket. Kraken may bind that token to the minting source
         IP, so it is intentionally classified as ``public_read`` and tagged
         with ``kraken_equities`` to reserve the same public market-data tunnel
-        the Equities WS shim uses. When feed egress is disabled or no pool is
-        configured, the router applies the existing direct behavior.
+        the Equities WS shim uses. Without an available VPN the router
+        refuses the request unless the development direct opt-in is enabled.
 
         Args:
             api_key: Kraken Spot API key from ``wallet_credentials``.
@@ -819,6 +819,9 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
 
         Returns:
             Raw SDK response object from ``GetWebSocketsToken``.
+
+        Raises:
+            AllRoutesQuarantinedError: No route can carry the public token request.
         """
         spot_client = SpotClient(key=api_key, secret=api_secret)
 

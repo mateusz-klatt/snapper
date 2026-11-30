@@ -5,6 +5,7 @@ import contextlib
 from collections import deque
 from collections.abc import AsyncIterator
 from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -37,6 +38,7 @@ from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_pool import EgressPool
+from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.publishers import kraken as kraken_module
 from snapper.messaging.publishers.base import CompletionClock
 from snapper.messaging.publishers.base import MarketDataPublisherService
@@ -44,6 +46,18 @@ from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_T
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import MinuteCompletionEmitter
+
+
+@pytest.fixture(autouse=True)
+def _isolate_egress_state() -> Iterator[None]:
+    """Keep process-wide VPN wait episodes out of unrelated watchdog tests.
+
+    Yields:
+        Control with a fresh egress policy and no configured pool.
+    """
+    reset_egress_pool()
+    yield
+    reset_egress_pool()
 
 
 class _ShadowSettings:

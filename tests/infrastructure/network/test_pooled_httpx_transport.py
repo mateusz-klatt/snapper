@@ -187,7 +187,10 @@ class TestPooledAsyncTransport:
         pool = configure_egress_pool(
             EgressPoolConfig(
                 enabled=True,
-                routes=[RouteConfig(id="default", kind="direct", priority=0)],
+                routes=[
+                    RouteConfig(id="default", kind="direct", priority=0),
+                    RouteConfig(id="vpn", kind="socks5", proxy_url="socks5h://egress:1081"),
+                ],
             )
         )
         assert pool is not None
@@ -200,7 +203,10 @@ class TestPooledAsyncTransport:
 
         await transport.handle_async_request(request)
 
-        connection = pool.status_snapshot().routes[0].connections[0]
+        direct, vpn = pool.status_snapshot().routes
+        assert not direct.connections
+        assert factory.calls == ["socks5h://egress:1081"]
+        connection = vpn.connections[0]
         assert connection.host == "api.walutomat.pl"
         assert connection.kind == "rest"
         assert connection.count == 0
@@ -603,7 +609,10 @@ class TestWalutomatPublisherPattern:
         no accidental ``await`` of a coroutine, no caching that
         would skip subsequent invocations.
         """
-        routes = [RouteConfig(id="default", kind="direct", priority=0)]
+        routes = [
+            RouteConfig(id="default", kind="direct", priority=0),
+            RouteConfig(id="vpn", kind="socks5", proxy_url="socks5h://egress:1081"),
+        ]
         pool = configure_egress_pool(
             EgressPoolConfig(enabled=True, routes=routes, on_all_quarantined="wait")
         )
@@ -624,6 +633,7 @@ class TestWalutomatPublisherPattern:
             _CURRENT_PUBLISHER.reset(token)
 
         assert mock_publisher._get_exchange_name.call_count == 2
+        assert factory.calls == ["socks5h://egress:1081"]
         not_awaited.assert_not_awaited()
 
 

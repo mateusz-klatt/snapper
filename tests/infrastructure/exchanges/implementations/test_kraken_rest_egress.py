@@ -321,7 +321,7 @@ def test_public_rest_refusal_never_dispatches_a_direct_request() -> None:
 
     sync_call.assert_not_called()
     assert client.session.proxies == {}
-    assert pool.snapshot()[0].last_pick_at is None
+    assert pool._states["default"].last_pick_at is None
 
 
 def test_public_rest_records_ccxt_base_url_host_in_snapshot() -> None:

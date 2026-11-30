@@ -110,6 +110,18 @@ from snapper.messaging.schemas.data import TradeData
 TEST_DB_URL = "sqlite:///:memory:"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_egress_state() -> Iterator[None]:
+    """Keep other tests' process-wide VPN waits out of publisher recovery tests.
+
+    Yields:
+        Control with a fresh egress policy and no configured pool.
+    """
+    reset_egress_pool()
+    yield
+    reset_egress_pool()
+
+
 def zmq_socket_stub(**kwargs: Any) -> SimpleNamespace:
     """Create a stub ZMQ socket for testing."""
     return SimpleNamespace(setsockopt=lambda o, v: None, **kwargs)
@@ -4320,7 +4332,7 @@ class TestFeedPublisherCoverage:
         mock_settings.persist_intermediate_candles = False
         mock_settings.feed_egress_enabled = False
         mock_get_settings.return_value = mock_settings
-        mock_settings_service = AsyncMock()
+        mock_settings_service = MagicMock(get_setting=MagicMock(return_value=None))
         mock_get_settings_service.return_value = mock_settings_service
         mock_get_settings_with_service.return_value = mock_settings
         mock_context = MagicMock()
