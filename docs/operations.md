@@ -398,7 +398,14 @@ Contracts used by this flow:
 - REST: `iapi.kraken.com/api/internal/markets/all/futures-contracts`
   for instrument metadata; `.../{ws_symbol}/ticker/history` for
   historical candles. Requires `Origin: https://pro.kraken.com` +
-  `Referer: https://pro.kraken.com/` headers.
+  `Referer: https://pro.kraken.com/` headers. `update-kraken-equities-symbols`,
+  `kraken-equities-backfill-candles`, and
+  `scripts/repair_kraken_candles.py --source equities` load the public
+  egress pool before these calls. Each request uses the pooled public
+  transport. With no usable VPN the call raises `AllRoutesQuarantinedError`
+  and does not open a socket from the host address.
+  `public_direct_allowed` remains the only direct exception, and
+  production does not set it.
 - WS: `wss://ws-equities.kraken.com` for live delayed (~10 min)
   ticks + trades. The outer envelope's `delayed` flag propagates
   into every `TickData` message as `is_delayed`.
@@ -1309,7 +1316,10 @@ The endpoint is undocumented/internal — upstream application-layer
 failures (HTTP 200 with `result=null` or non-empty `errors`) raise
 `RuntimeError` so they are distinguishable from legitimately-empty
 windows. See `src/snapper/infrastructure/exchanges/implementations/
-kraken_equities.py:get_ohlcv` for the error contract.
+kraken_equities.py:get_ohlcv` for the error contract. The command loads
+the public egress pool before the first ticker-history request. An empty
+symbol list returns before that load. Without a usable VPN the request
+is refused and does not leave from the host address.
 
 To seed daily history for the single-source read cutover and the DB-first
 warmup, load cached Polygon grouped-daily rows as 1d candles. This loader is
@@ -1382,7 +1392,11 @@ contracts (`MNQU6-CME` = Sep 26, etc.) and must be rotated before the
 ## Troubleshooting
 
 - **Zero instruments after `update-kraken-equities-symbols --force`**:
-  iapi reachability / Origin header mismatch. Verify
+  iapi reachability / Origin header mismatch, or no public VPN route.
+  The application command loads the public egress pool and refuses with
+  `AllRoutesQuarantinedError` when none is available; it does not fall
+  back to the host address. The curl below is an operator probe of the
+  upstream payload, not the application path. Verify
   `curl -H 'Origin: https://pro.kraken.com' -H 'Referer: https://pro.kraken.com/' \
    'https://iapi.kraken.com/api/internal/markets/all/futures-contracts?delayed=true' | head -c 200`
   returns JSON with `result.data[...]`, not `result:null,errors:[...]`.

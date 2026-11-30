@@ -287,6 +287,15 @@ public scope independently of `feed_egress_enabled`. A missing or exhausted
 pool at startup gives a clear error and a nonzero exit by default. Dev
 snapshot commands honor the same explicit direct opt-in as publishers.
 
+The one-shot commands `update-kraken-equities-symbols`,
+`kraken-equities-backfill-candles`, and
+`scripts/repair_kraken_candles.py --source equities` load that same public
+pool before Kraken Equities iapi REST. Instrument metadata and ticker
+history use `PooledAsyncTransport` with `traffic_class="public"`. When no
+usable VPN is available those calls raise `AllRoutesQuarantinedError` and
+do not open a direct socket. `public_direct_allowed` remains the only
+direct exception.
+
 ## Verification
 
 1. **Sidecar healthy?**

@@ -82,7 +82,12 @@ class _Preserve:
 PRESERVE_EXISTING = _Preserve()
 
 _POOLED_SYMBOL_EXCHANGES = frozenset(
-    {ExchangeEnum.KRAKEN, ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.WALUTOMAT}
+    {
+        ExchangeEnum.KRAKEN,
+        ExchangeEnum.KRAKEN_EQUITIES,
+        ExchangeEnum.KRAKEN_FUTURES,
+        ExchangeEnum.WALUTOMAT,
+    }
 )
 
 

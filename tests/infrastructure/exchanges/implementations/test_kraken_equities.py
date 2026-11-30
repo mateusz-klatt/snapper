@@ -1,11 +1,13 @@
 """Tests for Kraken Equities exchange client."""
 
+import ast
 import asyncio
 import contextlib
 from collections.abc import Generator
 from datetime import UTC as _UTC
 from datetime import datetime as _dt
 from datetime import timedelta as _td
+from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -48,6 +50,7 @@ from snapper.infrastructure.network.egress_pool import EgressPool
 from snapper.infrastructure.network.egress_pool import configure_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
+from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
 
 
 @pytest.fixture
@@ -159,6 +162,299 @@ def _equities_public_pool_config() -> EgressPoolConfig:
             ),
         ],
     )
+
+
+_EQUITIES_SOCKS_PROXY = "socks5h://snapper-egress-ny:1080"
+
+
+class _JsonTransport(httpx.AsyncBaseTransport):
+    """Return one canned JSON body and remember the request."""
+
+    def __init__(self, payload: dict[str, object], requests: list[httpx.Request]) -> None:
+        self._payload = payload
+        self._requests = requests
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self._requests.append(request)
+        return httpx.Response(200, json=self._payload, request=request)
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _ProxyRecordingFactory:
+    """Record every proxy URL the pooled transport asks a factory to build."""
+
+    def __init__(self, payload: dict[str, object]) -> None:
+        self.payload = payload
+        self.seen: list[str | None] = []
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, *, proxy: str | None = None) -> _JsonTransport:
+        self.seen.append(proxy)
+        return _JsonTransport(self.payload, self.requests)
+
+
+def _install_proxy_recorder(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]
+) -> _ProxyRecordingFactory:
+    """Replace the pooled HTTP transport constructor with a recording factory."""
+    factory = _ProxyRecordingFactory(payload)
+    monkeypatch.setattr(
+        "snapper.infrastructure.network.pooled_httpx_transport.httpx.AsyncHTTPTransport",
+        factory,
+    )
+    return factory
+
+
+def _install_exhausted_public_pool(state: str) -> None:
+    """Install an absent, disabled, or direct-only pool and clear any previous one."""
+    reset_egress_pool()
+    if state == "disabled":
+        configure_egress_pool(EgressPoolConfig())
+    elif state == "direct-only":
+        configure_egress_pool(
+            EgressPoolConfig(enabled=True, routes=[RouteConfig(id="default", kind="direct")])
+        )
+
+
+def _equities_wire_symbol(symbol: str) -> str:
+    """Return a stable wire symbol so REST tests do not touch the symbol mapper."""
+    del symbol
+    return "MNQM6.CME"
+
+
+def test_equities_public_rest_constructs_only_the_pooled_client() -> None:
+    """Keep every Equities REST client on the public pooled transport.
+
+    Given: the Kraken Equities client source,
+    When: every ``httpx`` client construction is collected,
+    Then: the only construction is the async public client, with environment
+        proxies disabled and no direct ``proxy`` argument.
+    """
+    tree = ast.parse(Path(ke.__file__).read_text(encoding="utf-8"))
+    constructions: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        owner = node.func.value
+        if (
+            isinstance(owner, ast.Name)
+            and owner.id == "httpx"
+            and node.func.attr in {"Client", "AsyncClient"}
+        ):
+            constructions.append(node)
+    assert len(constructions) == 1
+    call = constructions[0]
+    assert call.func.attr == "AsyncClient"
+    keywords = {item.arg: item.value for item in call.keywords}
+    assert "proxy" not in keywords
+    trust_env = keywords["trust_env"]
+    assert isinstance(trust_env, ast.Constant) and trust_env.value is False
+    transport = keywords["transport"]
+    assert isinstance(transport, ast.Call)
+    assert isinstance(transport.func, ast.Name) and transport.func.id == "PooledAsyncTransport"
+    transport_keywords = {item.arg: item.value for item in transport.keywords}
+    traffic_class = transport_keywords["traffic_class"]
+    assert isinstance(traffic_class, ast.Constant) and traffic_class.value == "public"
+
+
+_OHLCV_PAYLOAD: dict[str, object] = {
+    "result": {
+        "data": [
+            {
+                "time": 1776556800,
+                "open": "26600.5",
+                "high": "26650.0",
+                "low": "26580.25",
+                "close": "26620.0",
+                "volume": "1234",
+            }
+        ]
+    }
+}
+
+_INSTRUMENTS_PAYLOAD: dict[str, object] = {
+    "result": {
+        "data": [
+            {"symbol": "MNQM6.CME", "tradable": True, "status": "active"},
+            {"symbol": "CLK5.NYMEX", "tradable": False, "status": "inactive"},
+        ]
+    }
+}
+
+
+class TestEquitiesPublicRestEgress:
+    """Public iapi calls reserve a VPN route or refuse before any socket."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["absent", "disabled", "direct-only"])
+    async def test_ohlcv_refuses_without_a_public_vpn(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        state: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Refuse ticker history before a transport exists.
+
+        Given: An absent, disabled, or direct-only egress pool,
+        When: ``get_ohlcv`` requests ticker history,
+        Then: The call raises the public egress refusal and builds no socket.
+        """
+        monkeypatch.setattr(ke, "native_to_kraken_equities_ws", _equities_wire_symbol)
+        factory = _install_proxy_recorder(monkeypatch, _OHLCV_PAYLOAD)
+        _install_exhausted_public_pool(state)
+        try:
+            with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+                await client.get_ohlcv("MNQM6-CME", timeframe="1m")
+        finally:
+            reset_egress_pool()
+        assert factory.seen == []
+        assert None not in factory.seen
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["absent", "disabled", "direct-only"])
+    async def test_instruments_refuse_without_a_public_vpn(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        state: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Refuse the instrument catalog before a transport exists.
+
+        Given: An absent, disabled, or direct-only egress pool,
+        When: The async instrument fetch runs,
+        Then: The call raises the public egress refusal and builds no socket.
+        """
+        factory = _install_proxy_recorder(monkeypatch, _INSTRUMENTS_PAYLOAD)
+        _install_exhausted_public_pool(state)
+        try:
+            with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+                await client._fetch_instruments_rest()
+        finally:
+            reset_egress_pool()
+        assert factory.seen == []
+        assert None not in factory.seen
+
+    @pytest.mark.parametrize("state", ["absent", "disabled", "direct-only"])
+    def test_sync_instruments_refuse_without_a_public_vpn(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        state: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Refuse the blocking instrument fetch before a transport exists.
+
+        Given: An absent, disabled, or direct-only egress pool,
+        When: ``get_instruments_sync`` runs outside a caller event loop,
+        Then: The worker raises the public egress refusal and builds no socket.
+        """
+        factory = _install_proxy_recorder(monkeypatch, _INSTRUMENTS_PAYLOAD)
+        _install_exhausted_public_pool(state)
+        try:
+            with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+                client.get_instruments_sync()
+        finally:
+            reset_egress_pool()
+        assert factory.seen == []
+        assert None not in factory.seen
+
+    @pytest.mark.asyncio
+    async def test_sync_instruments_refuse_while_the_caller_loop_is_running(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keep the blocking fetch on the pooled path from a running loop.
+
+        Given: No public VPN and a caller thread that already has a loop,
+        When: ``get_instruments_sync`` runs,
+        Then: The worker raises the public egress refusal and builds no socket.
+        """
+        factory = _install_proxy_recorder(monkeypatch, _INSTRUMENTS_PAYLOAD)
+        _install_exhausted_public_pool("absent")
+        try:
+            with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+                client.get_instruments_sync()
+        finally:
+            reset_egress_pool()
+        assert factory.seen == []
+        assert None not in factory.seen
+
+    @pytest.mark.asyncio
+    async def test_ohlcv_uses_the_public_socks_route(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Send ticker history through the Equities public SOCKS route.
+
+        Given: A pool whose only public VPN is the NY SOCKS tunnel,
+        When: ``get_ohlcv`` fetches ticker history,
+        Then: The transport is built only for that proxy and the host is iapi.
+        """
+        monkeypatch.setattr(ke, "native_to_kraken_equities_ws", _equities_wire_symbol)
+        factory = _install_proxy_recorder(monkeypatch, _OHLCV_PAYLOAD)
+        reset_egress_pool()
+        configure_egress_pool(_equities_public_pool_config())
+        try:
+            snapshots = await client.get_ohlcv("MNQM6-CME", timeframe="1d")
+        finally:
+            reset_egress_pool()
+        assert len(snapshots) == 1
+        assert snapshots[0].close == 26620.0
+        assert factory.seen == [_EQUITIES_SOCKS_PROXY]
+        assert None not in factory.seen
+        assert factory.requests[0].url.host == "iapi.kraken.com"
+        assert factory.requests[0].url.path.endswith("/MNQM6.CME/ticker/history")
+
+    @pytest.mark.asyncio
+    async def test_instruments_use_the_public_socks_route(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Send the instrument catalog through the Equities public SOCKS route.
+
+        Given: A pool whose only public VPN is the NY SOCKS tunnel,
+        When: The async instrument fetch runs,
+        Then: Only the active contract is returned and no direct transport is built.
+        """
+        factory = _install_proxy_recorder(monkeypatch, _INSTRUMENTS_PAYLOAD)
+        reset_egress_pool()
+        configure_egress_pool(_equities_public_pool_config())
+        try:
+            instruments = await client._fetch_instruments_rest()
+        finally:
+            reset_egress_pool()
+        assert instruments == [{"symbol": "MNQM6.CME", "tradable": True, "status": "active"}]
+        assert factory.seen == [_EQUITIES_SOCKS_PROXY]
+        assert None not in factory.seen
+        assert factory.requests[0].url.host == "iapi.kraken.com"
+        assert factory.requests[0].url.path.endswith("/all/futures-contracts")
+
+    def test_sync_instruments_use_the_public_socks_route(
+        self,
+        client: KrakenEquitiesExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Send the blocking catalog fetch through the same public SOCKS route.
+
+        Given: A pool whose only public VPN is the NY SOCKS tunnel,
+        When: ``get_instruments_sync`` runs,
+        Then: The worker builds only that proxy and returns the active contract.
+        """
+        factory = _install_proxy_recorder(monkeypatch, _INSTRUMENTS_PAYLOAD)
+        reset_egress_pool()
+        configure_egress_pool(_equities_public_pool_config())
+        try:
+            instruments = client.get_instruments_sync()
+        finally:
+            reset_egress_pool()
+        assert instruments == [{"symbol": "MNQM6.CME", "tradable": True, "status": "active"}]
+        assert factory.seen == [_EQUITIES_SOCKS_PROXY]
+        assert None not in factory.seen
+        assert factory.requests[0].url.host == "iapi.kraken.com"
 
 
 async def _await_public_demotion(client: KrakenEquitiesExchangeClient) -> None:
@@ -3638,8 +3934,14 @@ class TestFetchInstrumentsRest:
         with patch(
             "snapper.infrastructure.exchanges.implementations.kraken_equities.httpx.AsyncClient",
             return_value=mock_http_client,
-        ):
+        ) as constructor:
             result = await client._fetch_instruments_rest()
+        transport = constructor.call_args.kwargs["transport"]
+        assert isinstance(transport, PooledAsyncTransport)
+        assert transport._traffic_class == "public"
+        assert transport._default_exchange_tag == "kraken_equities"
+        assert constructor.call_args.kwargs["trust_env"] is False
+        assert "proxy" not in constructor.call_args.kwargs
         assert len(result) == 2
         assert result[0]["symbol"] == "CLM6.NYMEX"
         assert result[1]["symbol"] == "GCQ6.COMEX"
@@ -4504,13 +4806,13 @@ class TestGetInstrumentsSync:
         }
         mock_response.raise_for_status = MagicMock()
 
-        mock_http_client = MagicMock()
+        mock_http_client = AsyncMock()
         mock_http_client.get.return_value = mock_response
-        mock_http_client.__enter__ = MagicMock(return_value=mock_http_client)
-        mock_http_client.__exit__ = MagicMock(return_value=False)
+        mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
+        mock_http_client.__aexit__ = AsyncMock(return_value=False)
 
         with patch(
-            "snapper.infrastructure.exchanges.implementations.kraken_equities.httpx.Client",
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.httpx.AsyncClient",
             return_value=mock_http_client,
         ):
             result = client.get_instruments_sync()
@@ -4529,13 +4831,13 @@ class TestGetInstrumentsSync:
         mock_response.json.return_value = {"result": {"data": []}}
         mock_response.raise_for_status = MagicMock()
 
-        mock_http_client = MagicMock()
+        mock_http_client = AsyncMock()
         mock_http_client.get.return_value = mock_response
-        mock_http_client.__enter__ = MagicMock(return_value=mock_http_client)
-        mock_http_client.__exit__ = MagicMock(return_value=False)
+        mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
+        mock_http_client.__aexit__ = AsyncMock(return_value=False)
 
         with patch(
-            "snapper.infrastructure.exchanges.implementations.kraken_equities.httpx.Client",
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.httpx.AsyncClient",
             return_value=mock_http_client,
         ):
             result = client.get_instruments_sync()
