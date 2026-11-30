@@ -769,6 +769,14 @@ class Candle(TemporalMixin, Base):
         ),
         Index("ix_candle_instrument_open", "instrument_public_id", "open_at"),
         Index(
+            "ix_candle_closed_window",
+            "instrument_public_id",
+            "timeframe",
+            "known_to",
+            sqlite_where=text("known_to <> '9999-12-31 23:59:59.000000'"),
+            postgresql_where=text("known_to <> TIMESTAMPTZ '9999-12-31 23:59:59+00:00'"),
+        ),
+        Index(
             "ix_candles_public_id",
             "public_id",
             unique=True,
