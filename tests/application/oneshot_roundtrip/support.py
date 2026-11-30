@@ -9,10 +9,13 @@ from decimal import Decimal
 from uuid import uuid7
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.oneshot_roundtrip.venue import VenueObservation
+from snapper.application.oneshot_roundtrip.venue import _key
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.data.models import Execution
@@ -24,6 +27,7 @@ from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueEvent
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
@@ -269,6 +273,7 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
             category="execution",
         ),
         anchor(),
+        cash_account_state(),
         Setting(
             public_id=str(uuid7()),
             session_id=str(uuid7()),
@@ -279,6 +284,7 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
             category="process",
         ),
     )
+    await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
     return instrument_id
 
 
@@ -335,6 +341,30 @@ def anchor() -> PortfolioSpotReconciliationAnchor:
         session_id=str(uuid7()),
         sequence_id=1,
         timestamp=NOW,
+    )
+
+
+def cash_account_state() -> VenueAccountState:
+    """Return the executor's observed flat and funded Kraken cash account."""
+    return VenueAccountState(
+        public_id=str(uuid7()),
+        session_id=str(uuid7()),
+        sequence_id=1,
+        timestamp=NOW,
+        wallet_public_id=WALLET,
+        exchange=EXCHANGE,
+        mode="live",
+        sync_status="observed",
+        balance_status="observed",
+        position_status="observed",
+        balances_json='[{"currency":"EUR","total":1000,"free":1000,"used":0}]',
+        open_positions_json="[]",
+        balance_observed_at=NOW,
+        position_observed_at=NOW,
+        current_attempt_observation_id=1,
+        balance_payload_source_observation_id=1,
+        position_payload_source_observation_id=1,
+        authoritative_until=NOW + timedelta(minutes=5),
     )
 
 
@@ -492,6 +522,7 @@ async def fill_command(
         ),
         event,
     )
+    await record_venue_observation(repository, command_public_id, "ready")
     from sqlalchemy import select
 
     async with repository.session() as session:
@@ -500,6 +531,37 @@ async def fill_command(
         )
         assert stored is not None
         return int(stored.id)
+
+
+async def record_venue_observation(
+    repository: SQLAlchemyRepository, command_public_id: str, verdict: str, at: datetime = NOW
+) -> None:
+    """Install a venue observation in synthetic journal-state tests."""
+    from sqlalchemy import select
+
+    run = await journal(repository)
+    assert run is not None
+    payload = VenueObservation.model_validate(
+        {"command_id": command_public_id, "checked_at": at, "verdict": verdict}
+    ).model_dump_json()
+    async with repository.session() as session:
+        key = _key(run.id)
+        row = await session.scalar(select(Setting).where(Setting.key == key))
+        if row is None:
+            session.add(
+                Setting(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=at,
+                    key=key,
+                    value=payload,
+                    category="execution",
+                )
+            )
+        else:
+            row.value = payload
+        await session.commit()
 
 
 def later(minutes: int = 4) -> datetime:

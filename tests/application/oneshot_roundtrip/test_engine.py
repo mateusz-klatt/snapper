@@ -2,9 +2,8 @@
 
 import math
 from contextlib import asynccontextmanager
-from datetime import UTC
-from datetime import datetime
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid7
 
@@ -13,6 +12,7 @@ from sqlalchemy import func
 from sqlalchemy import select
 
 from snapper.application.engine.service import TradingEngineService
+from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.service import _StrategyOrderProvenance
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
@@ -29,6 +29,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import SignalData
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NAME
+from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
@@ -84,6 +85,22 @@ def _unowned() -> ShardOwnership:
         if not owner.owns(key):
             return owner
     raise AssertionError("fixture shard has no foreign owner")
+
+
+def test_oneshot_close_requires_a_venue_lot(repo: SQLAlchemyRepository) -> None:
+    """Use a certified lot to remove decimal representation noise from close sizing.
+
+    Given: The float-backed position is one representable value below the pinned long.
+    When: The one-shot strategy requests a flat position.
+    Then: The entire exact lot is prepared only when the venue lot is known.
+    """
+    engine = _engine(repo)
+    engine.position_qty = math.nextafter(float(QUANTITY), 0.0)
+    prepared = engine.prepare_desired_units(0.0, 100.0, _policy())
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.exact == QUANTITY
+    engine.instrument_specs[INSTRUMENT].pop("lot_size")
+    assert engine.prepare_desired_units(0.0, 100.0, _policy()) is None
 
 
 async def _instrument(repo: SQLAlchemyRepository) -> str:
@@ -299,8 +316,10 @@ async def test_strategy_round_trip_ends_flat(
     """
     strategy = _strategy(monkeypatch)
     _bind(monkeypatch, repo)
-    started = datetime.now(UTC)
-    strategy._clock = lambda: started + timedelta(seconds=2)
+    monkeypatch.setattr(
+        "snapper.strategies.oneshot_roundtrip.datetime", SimpleNamespace(now=lambda _tz: NOW)
+    )
+    strategy._clock = lambda: NOW + timedelta(seconds=2)
     sent: list[SignalData] = []
 
     async def send(topic: str, payload: SignalData) -> None:
@@ -310,7 +329,7 @@ async def test_strategy_round_trip_ends_flat(
     publisher = type("Publisher", (), {"tracker": SequenceTracker()})()
     publisher.send = send
     strategy.msg_publisher = publisher
-    await strategy.on_tick(INSTRUMENT, _tick(started))
+    await strategy.on_tick(INSTRUMENT, _tick(NOW))
     await strategy._poll_once()
     assert sent and sent[0].strength == float(QUANTITY)
     engine = _engine(repo)

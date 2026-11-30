@@ -217,25 +217,18 @@ async def test_witness_insert_replaces_a_closed_row(repo: SQLAlchemyRepository) 
     assert found == ("loaded-cred", NOW)
 
 
-async def test_cash_proof_refuses_a_changed_anchor_count(
+async def test_cash_proof_refuses_stale_balances(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cash proof fails when the anchor count changes after the revision check.
+    """Cash proof fails when the balance observation has expired.
 
-    Given: A loaded revision whose cash anchor is proven.
-    When: The anchor query then returns no row.
+    Given: A loaded revision whose cash-only permissions are attested.
+    When: The private venue balance observation is no longer current.
     Then: The proof is refused.
     """
     async with repo.session() as session:
         revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
     assert revision is not None
-
-    async def _none(*_args: object) -> list[PortfolioSpotReconciliationAnchor]:
-        return []
-
-    monkeypatch.setattr(
-        "snapper.application.oneshot_roundtrip.evidence.oneshot_open_anchors", _none
-    )
 
     async def _busy(*_args: object) -> bool:
         return True
@@ -252,9 +245,10 @@ async def test_cash_proof_refuses_a_changed_anchor_count(
     async with repo.session() as session:
         assert await _untouched_scope(session, request()) is False
         assert await active_spec(session, request()) is None
-        assert await positive_cash_proof(session, WALLET, EXCHANGE, INSTRUMENT, revision) is False
+        stale = request(Poll(now=NOW + timedelta(minutes=5, seconds=1)))
+        assert await positive_cash_proof(session, stale, revision) is False
         wrong = (revision[0], revision[1] + timedelta(seconds=1))
-        assert await positive_cash_proof(session, WALLET, EXCHANGE, INSTRUMENT, wrong) is False
+        assert await positive_cash_proof(session, request(), wrong) is False
 
 
 async def test_unknown_instrument_has_no_spec(repo: SQLAlchemyRepository) -> None:
@@ -368,7 +362,7 @@ async def test_progress_and_admission_branches_fail_closed(
         row = await session.scalar(select(OneshotRoundtripJournal))
         assert row is not None
         assert await _sell_succeeded(session, row) is False
-        assert await _buy_block(session, row, admission(claimed.envelope.public_id)) == "halt"
+        assert await _buy_block(repo, session, row, admission(claimed.envelope.public_id)) == "halt"
         monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow._leg_events", _empty)
         command = cast(TradeCommand, SimpleNamespace())
         assert await _filled_progress(session, row, command, "buy", True) == "waiting"
@@ -423,7 +417,7 @@ async def test_config_fence_rejects_a_bad_quantity_and_an_unreadable_row(
         _unreadable,
     )
     async with repo.session() as session:
-        assert await _config_matches_request(session, request()) is False
+        assert await _config_matches_request(repo, session, request()) is False
 
 
 async def test_sell_admission_refuses_lagging_scope(repo: SQLAlchemyRepository) -> None:
@@ -444,7 +438,7 @@ async def test_sell_admission_refuses_lagging_scope(repo: SQLAlchemyRepository) 
     async with repo.session() as session:
         row = await session.scalar(select(OneshotRoundtripJournal))
         assert row is not None
-        result = await _admit_sell(session, row, admission("sell-signal", chosen), NOW)
+        result = await _admit_sell(repo, session, row, admission("sell-signal", chosen), NOW)
     assert result.client_order_id is None
     stored = await journal(repo)
     assert stored is not None and stored.incident_reason == "open-order"

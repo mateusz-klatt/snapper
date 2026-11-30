@@ -22,6 +22,7 @@ import zmq
 from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
+from snapper.application.oneshot_roundtrip.constants import projection_matches
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
@@ -1291,7 +1292,7 @@ class TradingEngineService:
         equity = self.portfolio.cash + position * current_price
         peak = max(self.peak_equity, equity)
         with localcontext(_LIVE_DECIMAL_CONTEXT):
-            exact_position = Decimal(str(position))
+            exact_position = self._live_sizing_position(position, desired_units, policy)
             delta = Decimal(str(desired_units)) - exact_position
             if abs(delta) < Decimal("1e-12"):
                 return None
@@ -1319,6 +1320,19 @@ class TradingEngineService:
             self.pending_client_order_id,
             peak,
         )
+
+    def _live_sizing_position(
+        self, position: float, desired_units: float, policy: LiveStrategyOrderPolicy | None
+    ) -> Decimal:
+        """Recover a venue lot from float noise when sizing the exact journaled close."""
+        projected = Decimal(str(position))
+        if policy is None or policy.registry_name != "oneshot_roundtrip" or desired_units != 0:
+            return projected
+        lot = self._live_lot()
+        if lot is None:
+            return projected
+        nearest = (projected / lot).to_integral_value() * lot
+        return nearest if projection_matches(projected, nearest) else projected
 
     async def execute_desired_units(
         self,

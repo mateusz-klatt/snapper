@@ -291,7 +291,7 @@ async def test_sqlite_lock_statement_and_unknown_phase(repo: SQLAlchemyRepositor
         row = await _lock_journal(session, "sqlite", NAME)
         assert row is not None
         row.phase = "nope"
-        done = await _advance_row(session, row, request())
+        done = await _advance_row(repo, session, row, request())
     assert done.outcome == "incident"
 
 

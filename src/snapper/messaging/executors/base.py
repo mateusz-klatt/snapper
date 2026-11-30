@@ -36,6 +36,7 @@ from loguru import logger
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
+from snapper.application.oneshot_roundtrip.venue import is_oneshot_client
 from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
@@ -795,6 +796,7 @@ class PendingOrderState:
     terminal_row_projection: Literal["pending", "projected", "blocked"] = "pending"
     stream_terminal_pending: ExecutionUpdate | None = None
     stream_terminal_published: bool = False
+    oneshot: bool | None = None
 
 
 def _ledger_boundary_mark(
@@ -835,6 +837,13 @@ def _position_evidence_fields(position: OpenPositionSnapshot) -> dict[str, float
     if position.rollovertm is not None:
         fields["rollovertm"] = position.rollovertm
     return fields
+
+
+def _fill_delta(cumulative: float, previous: float, exact: bool) -> float:
+    """Subtract the journaled cash quantities before converting to storage floats."""
+    if exact:
+        return float(Decimal(str(cumulative)) - Decimal(str(previous)))
+    return cumulative - previous
 
 
 def _fee_breakdown_payload(execution: ExecutionUpdate) -> str:
@@ -4224,11 +4233,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if refusal is not None:
             raise ValueError(f"{refusal.error_code}: {refusal.message}")
         await self._require_consistent_command_material(order)
+        order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
         if isinstance(self.repository, SQLAlchemyRepository):
             version = self.loaded_credential_revision()
             loaded = None if version is None else (version.public_id, version.timestamp)
-            await require_unrotated_submit(self.repository, order.client_order_id, loaded)
-        order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
+            order_request.prefer_quote_fee = await require_unrotated_submit(
+                self.repository,
+                order.client_order_id,
+                loaded,
+                wallet_public_id=self.wallet_public_id,
+                exchange=exchange_name,
+            )
+        pending = self.pending_orders.get(order.client_order_id)
+        if pending is not None:
+            pending.oneshot = order_request.prefer_quote_fee
         exchange_client = self._require_exchange_client()
         result = await exchange_client.create_order(order_request)
         exchange_order_id = result.id if result else None
@@ -8045,6 +8063,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         prev_cum: float,
         *,
         tracked: bool = False,
+        exact: bool = False,
     ) -> tuple[float, float, float, float]:
         """Derive cumulative and delta quantities from an execution update.
 
@@ -8073,6 +8092,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             prev_cum: Previously seen cumulative quantity for this order.
             tracked: True when the order has a pending entry whose
                 committed cumulative advances on successful publish.
+            exact: Use decimal deltas for a journaled cash order.
 
         Returns:
             Tuple of (cum_qty, delta_size, delta_price, avg_price).
@@ -8089,7 +8109,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             and execution.last_qty is not None
             and execution.last_price is not None
         ):
-            delta_size = cum_qty - prev_cum
+            delta_size = _fill_delta(cum_qty, prev_cum, exact)
             delta_price = execution.last_price
             if abs(delta_size - execution.last_qty) > max(1e-12, abs(execution.last_qty) * 1e-6):
                 logger.warning(
@@ -8101,7 +8121,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             delta_size = execution.last_qty
             delta_price = execution.last_price
         else:
-            delta_size = cum_qty - prev_cum
+            delta_size = _fill_delta(cum_qty, prev_cum, exact)
             delta_price = execution.average_price or 0.0
         avg_price = execution.average_price or delta_price
         return cum_qty, delta_size, delta_price, avg_price
@@ -8231,7 +8251,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             fee_amount, fee_asset = self._resolve_fee(execution)
         prev_cum = pending.last_seen_cum_qty if pending else 0.0
         cum_qty, delta_size, delta_price, avg_price = self._resolve_fill_quantities(
-            execution, prev_cum, tracked=pending is not None
+            execution,
+            prev_cum,
+            tracked=pending is not None,
+            exact=bool(pending and pending.oneshot),
         )
         status = self._determine_fill_status(
             execution, cum_qty, abs(float(original_order.quantity))
@@ -8464,10 +8487,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         if self._is_duplicate_fill(execution, client_order_id):
             return
+        durable_holder = self.pending_orders.get(client_order_id)
+        if durable_holder is not None and durable_holder.oneshot is None:
+            durable_holder.oneshot = await self._recovered_oneshot(client_order_id, exchange_name)
         topic, fill = self._build_execution_data(
             execution, exchange_order_id, original_order, exchange_name
         )
-        durable_holder = self.pending_orders.get(client_order_id)
         accounting = self._resolve_fill_accounting(execution, fill, durable_holder)
         if accounting.is_fill_frame and self._published_fill_harmful(fill):
             logger.error(
@@ -8491,6 +8516,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution, fill, client_order_id, self.wallet_public_id
         )
         self._remove_filled_order(order_terminal, client_order_id, exchange_order_id, exchange_name)
+
+    async def _recovered_oneshot(self, client_order_id: str, exchange: OrderExchange) -> bool:
+        """Restore the journaled cash marker for an order adopted on restart."""
+        if exchange != ExchangeEnum.KRAKEN or not isinstance(self.repository, SQLAlchemyRepository):
+            return False
+        return await is_oneshot_client(self.repository, client_order_id, self.wallet_public_id)
 
     @staticmethod
     def _fill_economics_sound(size: float, price: float, side: str) -> bool:
@@ -8551,7 +8582,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Resolve durable quantity and fee deltas for one correlated fill."""
         is_fill_frame = execution.last_qty is not None or execution.cum_qty is not None
         if durable_holder is not None and execution.cum_qty is not None:
-            durable_size = max(0.0, fill.size - durable_holder.last_recorded_cum_qty)
+            durable_size = max(
+                0.0,
+                _fill_delta(
+                    fill.size, durable_holder.last_recorded_cum_qty, bool(durable_holder.oneshot)
+                ),
+            )
         elif execution.last_qty is not None:
             durable_size = execution.last_qty
         else:

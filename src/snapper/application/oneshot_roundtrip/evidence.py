@@ -1,13 +1,16 @@
 """Clock-free durable evidence for one one-shot round trip."""
 
 import json
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from uuid import uuid7
 
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
 from snapper.application.oneshot_roundtrip.constants import LIVE_TRADING_MODE_KEY
 from snapper.application.oneshot_roundtrip.constants import OPEN_ORDER_STATUSES
 from snapper.application.oneshot_roundtrip.constants import OUTCOME_INCIDENT
@@ -17,6 +20,8 @@ from snapper.application.oneshot_roundtrip.constants import TERMINAL_ORDER_STATU
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_VENUE_STATUSES
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
+from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import Execution
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import OneshotRoundtripJournal
@@ -28,6 +33,7 @@ from snapper.data.repository import OneshotScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import oneshot_anchor_statuses
+from snapper.data.repository import oneshot_current_cash_balances
 from snapper.data.repository import oneshot_halt_count
 from snapper.data.repository import oneshot_instrument_ids
 from snapper.data.repository import oneshot_journal_for_command
@@ -36,15 +42,14 @@ from snapper.data.repository import oneshot_live_command_count
 from snapper.data.repository import oneshot_live_order_count
 from snapper.data.repository import oneshot_live_venue_count
 from snapper.data.repository import oneshot_margin_count
-from snapper.data.repository import oneshot_open_anchors
 from snapper.data.repository import oneshot_open_checkpoints
 from snapper.data.repository import oneshot_open_commands
+from snapper.data.repository import oneshot_open_create_command
 from snapper.data.repository import oneshot_open_executions
 from snapper.data.repository import oneshot_open_orders
 from snapper.data.repository import oneshot_open_specs
 from snapper.data.repository import oneshot_scope_venue_max_id
 from snapper.data.repository import oneshot_setting_values
-from snapper.data.repository import open_trade_command_by_client
 from snapper.data.repository import read_loaded_credential_witness
 
 _COMMAND_TERMINAL = tuple(sorted(TERMINAL_COMMAND_STATUSES))
@@ -350,9 +355,7 @@ async def _untouched_scope(session: AsyncSession, request: RoundtripRequest) -> 
     )
     if revision is None:
         return False
-    return await positive_cash_proof(
-        session, request.wallet_public_id, request.exchange, request.instrument, revision
-    )
+    return await positive_cash_proof(session, request, revision)
 
 
 async def _bootstrap_flat_checkpoint(session: AsyncSession, request: RoundtripRequest) -> None:
@@ -662,7 +665,10 @@ async def require_unrotated_submit(
     repository: SQLAlchemyRepository,
     client_order_id: str,
     loaded: tuple[str, datetime] | None,
-) -> None:
+    *,
+    wallet_public_id: str,
+    exchange: str,
+) -> bool:
     """Incident a journal when venue submit no longer uses its pinned revision.
 
     The comparison uses the revision the executor loaded and the witness that
@@ -672,23 +678,36 @@ async def require_unrotated_submit(
         repository: Repository that owns the command and the journal.
         client_order_id: Client order id about to be sent to the venue.
         loaded: Public id and timestamp loaded by this executor, or None.
+        wallet_public_id: Full executor wallet id.
+        exchange: Executor venue.
+
+    Returns:
+        True when the command is a one-shot leg with a verified revision.
 
     Raises:
-        OneshotCredentialRotationError: The command belongs to an open
-            one-shot leg and the loaded revision does not match the pin.
+        OneshotCredentialRotationError: The journal is terminal or the
+            executor's loaded revision does not match its pin.
+        TradeCommandMaterialUnavailableError: The scoped CREATE is ambiguous.
     """
     async with repository.session() as session:
         await begin_scd2_write(session)
-        command = await open_trade_command_by_client(session, client_order_id)
+        try:
+            command = await oneshot_open_create_command(
+                session, client_order_id, wallet_public_id, exchange
+            )
+        except MultipleResultsFound as exc:
+            raise TradeCommandMaterialUnavailableError(None, "ambiguous_durable_create") from exc
         if command is None:
-            return
+            return False
         row = await oneshot_journal_for_command(session, command.public_id)
-        if row is None or row.phase == PHASE_DONE:
-            return
+        if row is None:
+            return False
+        if row.phase == PHASE_DONE:
+            raise OneshotCredentialRotationError("The one-shot journal is terminal.")
         witness = await read_loaded_credential_witness(session, row.wallet_public_id, row.exchange)
         pinned = (row.credential_public_id, row.credential_timestamp)
         if loaded == pinned and witness == pinned:
-            return
+            return True
         row.phase = PHASE_DONE
         row.outcome = OUTCOME_INCIDENT
         row.incident_reason = "credential"
@@ -718,30 +737,29 @@ async def loaded_revision(
 
 async def positive_cash_proof(
     session: AsyncSession,
-    wallet_public_id: str,
-    exchange: str,
-    instrument: str,
+    request: RoundtripRequest,
     revision: tuple[str, datetime],
 ) -> bool:
     """Return whether cash-only funds are proven for the loaded revision.
 
     Args:
         session: Caller-owned transaction.
-        wallet_public_id: Full wallet id.
-        exchange: Exchange name.
-        instrument: Native symbol whose quote must be positive and whose
-            base must be flat.
+        request: Scope and clock for the current balance evidence.
         revision: Loaded credential public id and timestamp.
 
     Returns:
-        True when the witness, the cash anchor, and the balances agree.
+        True when the revision is attested and fresh venue balances prove
+        available quote funds with no base inventory or open margin position.
     """
-    if not await _cash_revision(session, wallet_public_id, exchange, revision):
+    attested_at = await _cash_revision(
+        session, request.wallet_public_id, request.exchange, revision
+    )
+    if attested_at is None:
         return False
-    anchors = await oneshot_open_anchors(session, wallet_public_id, exchange)
-    if len(anchors) != 1:
-        return False
-    return _flat_funded_balances(anchors[0].balances_json, instrument)
+    balances = await oneshot_current_cash_balances(
+        session, request.wallet_public_id, request.exchange, attested_at, request.now
+    )
+    return balances is not None and _flat_funded_balances(balances, request.instrument)
 
 
 async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
@@ -752,11 +770,11 @@ async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal
         row: Journal row pinning the credential revision.
 
     Returns:
-        True when the executor's loaded revision still matches the pin,
-        the open anchor is cash, and no leverage or borrow evidence exists.
+        True when the loaded revision still matches the attested pin and
+        no leverage or borrow evidence exists.
     """
     revision = (row.credential_public_id, row.credential_timestamp)
-    return await _cash_revision(session, row.wallet_public_id, row.exchange, revision)
+    return await _cash_revision(session, row.wallet_public_id, row.exchange, revision) is not None
 
 
 async def _cash_revision(
@@ -764,7 +782,7 @@ async def _cash_revision(
     wallet_public_id: str,
     exchange: str,
     revision: tuple[str, datetime],
-) -> bool:
+) -> datetime | None:
     """Return whether the loaded revision is still the pinned cash revision.
 
     Args:
@@ -774,45 +792,60 @@ async def _cash_revision(
         revision: Public id and timestamp pinned by the journal.
 
     Returns:
-        True when the witness matches and the anchor is cash without margin.
+        The attestation time when the witness matches and margin evidence is absent.
     """
+    if exchange != ExchangeEnum.KRAKEN.value:
+        return None
     witness = await read_loaded_credential_witness(session, wallet_public_id, exchange)
     if witness != revision:
-        return False
+        return None
+    attested_at = await cash_attested_at(session, wallet_public_id, revision)
+    if attested_at is None:
+        return None
     if await oneshot_margin_count(session, wallet_public_id, exchange):
-        return False
+        return None
     anchors = await oneshot_anchor_statuses(session, wallet_public_id, exchange)
-    return len(anchors) == 1 and anchors[0] == "cash"
+    return attested_at if anchors in ([], ["cash"]) else None
 
 
 def _flat_funded_balances(raw: str, instrument: str) -> bool:
-    """Return whether the anchor shows positive quote cash and a zero base.
+    """Return whether the private balance read shows free quote and zero base.
 
     Args:
-        raw: Anchor balance JSON.
+        raw: Persisted native balances from the executor.
         instrument: Native symbol.
 
     Returns:
-        True when the quote is positive and the base is exactly zero.
+        True when free quote is positive and the base total is exactly zero.
     """
     base = base_asset(instrument)
     quote = quote_asset(instrument)
     if base is None or quote is None:
         return False
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
+        entries = json.loads(raw, parse_float=Decimal, parse_constant=Decimal)
+        if not isinstance(entries, list):
+            return False
+        balances = {entry["currency"]: entry for entry in entries}
+        if len(entries) != len(balances):
+            return False
+        return (
+            _balance_amount(balances.get(base), "total") == 0
+            and _balance_amount(balances.get(quote), "free") > 0
+        )
+    except (ValueError, KeyError, TypeError, ArithmeticError):
         return False
-    if not isinstance(parsed, dict):
-        return False
-    try:
-        quote_value = Decimal(str(parsed.get(quote, "0")))
-        base_value = Decimal(str(parsed.get(base, "0")))
-    except ArithmeticError:
-        return False
-    return (
-        quote_value.is_finite() and base_value.is_finite() and quote_value > 0 and base_value == 0
-    )
+
+
+def _balance_amount(entry: Mapping[str, object] | None, field: str) -> Decimal:
+    """Read one amount, preferring the exact decimal the executor captured."""
+    if entry is None:
+        return Decimal(0)
+    raw = entry.get(f"{field}_decimal")
+    amount = Decimal(raw if isinstance(raw, str) else str(entry[field]))
+    if not amount.is_finite():
+        raise ValueError("Non-finite native balance.")
+    return amount
 
 
 async def signed_execution_total(

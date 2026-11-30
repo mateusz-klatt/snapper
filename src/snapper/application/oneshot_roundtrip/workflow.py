@@ -1,6 +1,7 @@
 """Claim, admit, and observe one one-shot round trip."""
 
 import math
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -23,6 +24,7 @@ from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_FILLED
 from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_SENT
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import PHASE_SELL_SENT
+from snapper.application.oneshot_roundtrip.constants import projection_matches
 from snapper.application.oneshot_roundtrip.constants import stored_decimal
 from snapper.application.oneshot_roundtrip.evidence import active_spec
 from snapper.application.oneshot_roundtrip.evidence import cash_close_allowed
@@ -57,11 +59,13 @@ from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostErro
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.process_manager.config_resolver import load_current_process_configs
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.strategy_admission import classify_process_config
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
 from snapper.core.json_types import JsonObject
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.types import ExecutionModeEnum
@@ -114,8 +118,8 @@ async def advance_oneshot(
         await begin_process_config_write(session)
         row = await _lock_journal(session, repository.dialect_name, request.strategy_name)
         if row is None:
-            return await _claim_buy(session, request)
-        return await _advance_row(session, row, request)
+            return await _claim_buy(repository, session, request)
+        return await _advance_row(repository, session, row, request)
 
 
 async def admit_oneshot(
@@ -149,8 +153,8 @@ async def admit_oneshot(
             await _commit_incident(session, row, locked_now, "deadline")
             return _HANDLED
         if decision == "buy":
-            return await _admit_buy(session, row, request, locked_now)
-        return await _admit_sell(session, row, request, locked_now)
+            return await _admit_buy(repository, session, row, request, locked_now)
+        return await _admit_sell(repository, session, row, request, locked_now)
 
 
 async def _journal_exists(repository: SQLAlchemyRepository, strategy_name: str) -> bool:
@@ -194,11 +198,15 @@ async def _lock_journal(
 
 
 async def _advance_row(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: RoundtripRequest,
 ) -> AdvanceResult:
     """Dispatch one existing journal row.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         row: Locked journal row.
         request: Current poll.
@@ -214,16 +222,19 @@ async def _advance_row(
     if row.phase == PHASE_BUY_SENT:
         return await _advance_buy_sent(session, row, request)
     if row.phase == PHASE_BUY_FILLED:
-        return await _advance_buy_filled(session, row, request)
+        return await _advance_buy_filled(repository, session, row, request)
     if row.phase == PHASE_SELL_SENT:
         return await _advance_sell_sent(session, row, request)
     return await _commit_incident(session, row, request.now, "unknown-phase")
 
 
-async def _claim_buy(session: AsyncSession, request: RoundtripRequest) -> AdvanceResult:
+async def _claim_buy(
+    repository: SQLAlchemyRepository, session: AsyncSession, request: RoundtripRequest
+) -> AdvanceResult:
     """Insert the buy claim and its signal when the scope is ready.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         request: Current poll.
 
@@ -235,11 +246,9 @@ async def _claim_buy(session: AsyncSession, request: RoundtripRequest) -> Advanc
     if await halt_active(session, request.wallet_public_id, request.strategy_name):
         return _IDLE
     revision = await loaded_revision(session, request.wallet_public_id, request.exchange)
-    if revision is None or not await positive_cash_proof(
-        session, request.wallet_public_id, request.exchange, request.instrument, revision
-    ):
+    if revision is None or not await positive_cash_proof(session, request, revision):
         return _IDLE
-    if not await _config_matches_request(session, request):
+    if not await _config_matches_request(repository, session, request):
         return _IDLE
     spec = await active_spec(session, request)
     if spec is None or await scope_is_busy(session, request):
@@ -461,11 +470,15 @@ async def _buy_proof(session: AsyncSession, row: OneshotRoundtripJournal) -> tup
 
 
 async def _advance_buy_filled(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: RoundtripRequest,
 ) -> AdvanceResult:
     """Claim the flat exit while the original window and close proof hold.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         row: Locked buy proof.
         request: Current poll.
@@ -475,7 +488,7 @@ async def _advance_buy_filled(
     """
     if row.exit_deadline is None or request.now >= row.exit_deadline:
         return await _commit_incident(session, row, request.now, "deadline")
-    pinned = await _pin_status(session, row)
+    pinned = await _pin_status(repository, session, row)
     if pinned is not None:
         return await _commit_incident(session, row, request.now, pinned)
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
@@ -486,7 +499,10 @@ async def _advance_buy_filled(
     blocked = await _sell_block(session, row, request)
     if blocked is not None:
         return await _commit_incident(session, row, request.now, blocked)
-    if request.price is None or not request.allow_publish:
+    venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
+    if venue in {"open-order", "fee-asset"}:
+        return await _commit_incident(session, row, request.now, venue)
+    if venue != "ready" or request.price is None or not request.allow_publish:
         return AdvanceResult(None, PHASE_BUY_FILLED, None)
     if not _request_matches_row(request, row):
         return await _commit_incident(session, row, request.now, "retarget")
@@ -546,17 +562,28 @@ async def _advance_sell_sent(
     blocked = await _sell_observation_block(session, row, request)
     if blocked is not None:
         return await _commit_incident(session, row, request.now, blocked)
-    succeeded = await _sell_succeeded(session, row)
-    if row.exit_deadline is not None and request.now < row.exit_deadline and succeeded:
-        return await _commit_success(session, row, request)
     if row.exit_deadline is None or request.now >= row.exit_deadline:
         return await _commit_incident(session, row, request.now, "deadline")
+    if await _sell_succeeded(session, row):
+        return await _finish_sell(session, row, request)
     progress = await _fill_progress(session, row, row.sell_command_public_id, "sell")
     buy_progress = await _fill_progress(session, row, row.buy_command_public_id, "buy", False)
     if progress not in {"waiting", "ready"}:
         return await _commit_incident(session, row, request.now, progress)
     if buy_progress not in {"waiting", "ready"}:
         return await _commit_incident(session, row, request.now, buy_progress)
+    return AdvanceResult(None, PHASE_SELL_SENT, None)
+
+
+async def _finish_sell(
+    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+) -> AdvanceResult:
+    """Finish a flat exit only with its current private venue evidence."""
+    venue = await venue_evidence(session, row.id, row.sell_command_public_id, utc_now())
+    if venue in {"open-order", "fee-asset"}:
+        return await _commit_incident(session, row, request.now, venue)
+    if venue == "ready":
+        return await _commit_success(session, row, request)
     return AdvanceResult(None, PHASE_SELL_SENT, None)
 
 
@@ -700,7 +727,7 @@ def _position_on(checkpoint: TradeProjectionCheckpoint | None, expected: Decimal
     """
     if checkpoint is None or checkpoint_reports_open(checkpoint):
         return False
-    return position_decimal(checkpoint) == expected
+    return projection_matches(position_decimal(checkpoint), expected)
 
 
 async def _leg_events(
@@ -969,6 +996,7 @@ def _require_owned(request: AdmissionRequest, row: OneshotRoundtripJournal) -> N
 
 
 async def _admit_buy(
+    repository: SQLAlchemyRepository,
     session: AsyncSession,
     row: OneshotRoundtripJournal,
     request: AdmissionRequest,
@@ -977,6 +1005,7 @@ async def _admit_buy(
     """Insert the buy command when the engine and scope are still flat.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         row: Locked buy claim.
         request: Routed signal.
@@ -985,7 +1014,7 @@ async def _admit_buy(
     Returns:
         The handled result, with a command id when the insert commits.
     """
-    reason = await _buy_block(session, row, request)
+    reason = await _buy_block(repository, session, row, replace(request, now=locked_now))
     if reason is not None:
         await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
@@ -993,11 +1022,15 @@ async def _admit_buy(
 
 
 async def _buy_block(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: AdmissionRequest
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: AdmissionRequest,
 ) -> str | None:
     """Return why a matching buy cannot be admitted.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         row: Locked buy claim.
         request: Routed signal.
@@ -1010,19 +1043,24 @@ async def _buy_block(
     )
     if halted:
         return "halt"
-    pinned = await _pin_status(session, row)
+    pinned = await _pin_status(repository, session, row)
     if pinned is not None:
         return pinned
     if request.engine_in_flight or request.engine_pending is not None:
         return "engine-pending"
     if Decimal(str(request.engine_position_qty)) != 0:
         return "engine-position"
-    if await scope_is_busy(session, _admission_scope(row, request)):
+    scope = _admission_scope(row, request)
+    revision = (row.credential_public_id, row.credential_timestamp)
+    if not await positive_cash_proof(session, scope, revision):
+        return "cash-proof"
+    if await scope_is_busy(session, scope):
         return "open-order"
     return None
 
 
 async def _admit_sell(
+    repository: SQLAlchemyRepository,
     session: AsyncSession,
     row: OneshotRoundtripJournal,
     request: AdmissionRequest,
@@ -1031,6 +1069,7 @@ async def _admit_sell(
     """Insert the cash sell when close proof still matches the pinned long.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         row: Locked sell claim.
         request: Routed signal.
@@ -1042,10 +1081,12 @@ async def _admit_sell(
     if request.engine_in_flight or request.engine_pending is not None:
         await _commit_incident(session, row, locked_now, "engine-pending")
         return _HANDLED
-    if Decimal(str(request.engine_position_qty)) != stored_decimal(row.quantity_text):
+    if not projection_matches(
+        Decimal(str(request.engine_position_qty)), stored_decimal(row.quantity_text)
+    ):
         await _commit_incident(session, row, locked_now, "engine-position")
         return _HANDLED
-    pinned = await _pin_status(session, row)
+    pinned = await _pin_status(repository, session, row)
     if pinned is not None:
         await _commit_incident(session, row, locked_now, pinned)
         return _HANDLED
@@ -1055,6 +1096,11 @@ async def _admit_sell(
     blocked = await _sell_block(session, row, _roundtrip_from_admission(request))
     if blocked is not None:
         await _commit_incident(session, row, locked_now, blocked)
+        return _HANDLED
+    venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
+    if venue != "ready":
+        reason = "venue-evidence" if venue == "waiting" else venue
+        await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
     return await _insert_admitted_command(session, row, request, "sell", locked_now)
 
@@ -1289,12 +1335,42 @@ def _live_parameters(name: str, config: JsonObject) -> StrategyProcessParameters
         return None
 
 
+async def _resolve_pin_scope(
+    repository: SQLAlchemyRepository,
+    name: str,
+    config: JsonObject,
+    parameters: StrategyProcessParameters,
+) -> StrategyProcessParameters:
+    """Resolve label and default wallet references as at process launch."""
+    if (
+        parameters.wallet_public_id
+        and not parameters.wallet_public_id.startswith("label:")
+        and not parameters.operator_public_id.startswith("label:")
+    ):
+        return parameters
+    scope = await resolve_classified_strategy_scope(
+        repository,
+        classification=classify_process_config(name, config),
+        principal_operator_public_ids=None,
+        allow_admin_lookup_without_operator=False,
+        allow_unscoped_paper=False,
+        require_operator_for_explicit_wallet=True,
+    )
+    return parameters.model_copy(
+        update={
+            "wallet_public_id": scope.wallet_public_id,
+            "operator_public_id": scope.operator_public_id,
+        }
+    )
+
+
 async def _enabled_named(
-    session: AsyncSession, strategy_name: str
+    repository: SQLAlchemyRepository, session: AsyncSession, strategy_name: str
 ) -> list[StrategyProcessParameters] | None:
     """Return enabled live parameters that use one strategy name.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         strategy_name: Strategy name pinned by the journal.
 
@@ -1309,30 +1385,39 @@ async def _enabled_named(
     for name, config in current.items():
         parameters = _live_parameters(name, config)
         if parameters is not None and parameters.name == strategy_name:
-            found.append(parameters)
+            try:
+                found.append(await _resolve_pin_scope(repository, name, config, parameters))
+            except ValueError:
+                return None
     return found
 
 
-async def _config_matches_request(session: AsyncSession, request: RoundtripRequest) -> bool:
+async def _config_matches_request(
+    repository: SQLAlchemyRepository, session: AsyncSession, request: RoundtripRequest
+) -> bool:
     """Return whether exactly one enabled process matches the poll.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         request: Current poll.
 
     Returns:
         True when one enabled configuration repeats every pinned field.
     """
-    named = await _enabled_named(session, request.strategy_name)
+    named = await _enabled_named(repository, session, request.strategy_name)
     if named is None or len(named) != 1:
         return False
     return _parameters_match(named[0], _request_fields(request))
 
 
-async def _pin_status(session: AsyncSession, row: OneshotRoundtripJournal) -> str | None:
+async def _pin_status(
+    repository: SQLAlchemyRepository, session: AsyncSession, row: OneshotRoundtripJournal
+) -> str | None:
     """Return why the pinned credential, cash proof, or configuration no longer holds.
 
     Args:
+        repository: Repository for strategy scope resolution.
         session: Reserved write transaction.
         row: Locked journal row.
 
@@ -1345,7 +1430,7 @@ async def _pin_status(session: AsyncSession, row: OneshotRoundtripJournal) -> st
         return "credential"
     if not await cash_close_allowed(session, row):
         return "cash-proof"
-    named = await _enabled_named(session, row.strategy_name)
+    named = await _enabled_named(repository, session, row.strategy_name)
     if named is None:
         return "halt"
     matches = [item for item in named if _parameters_match(item, _pinned_fields(row))]

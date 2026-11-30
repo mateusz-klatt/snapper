@@ -45806,6 +45806,38 @@ async def oneshot_setting_values(session: AsyncSession, key: str) -> list[str]:
     )
 
 
+async def oneshot_current_setting(session: AsyncSession, key: str) -> Setting | None:
+    """Return one current plaintext setting used as one-shot evidence."""
+    return await session.scalar(
+        select(Setting).where(
+            Setting.key == key, Setting.known_to == KNOWN_TO_MAX, Setting.is_encrypted.is_(False)
+        )
+    )
+
+
+async def oneshot_client_is_journaled(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str
+) -> bool:
+    """Return whether the wallet's current command belongs to a one-shot journal."""
+    found = await session.scalar(
+        select(OneshotRoundtripJournal.id)
+        .join(
+            TradeCommand,
+            or_(
+                TradeCommand.public_id == OneshotRoundtripJournal.buy_command_public_id,
+                TradeCommand.public_id == OneshotRoundtripJournal.sell_command_public_id,
+            ),
+        )
+        .where(
+            TradeCommand.client_order_id == client_order_id,
+            TradeCommand.wallet_public_id == wallet_public_id,
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            OneshotRoundtripJournal.wallet_public_id == wallet_public_id,
+        )
+    )
+    return found is not None
+
+
 async def oneshot_instrument_ids(session: AsyncSession, native: str, exchange: str) -> list[str]:
     """Return open instrument ids for one native symbol and exchange.
 
@@ -45855,30 +45887,39 @@ async def oneshot_open_specs(session: AsyncSession, instrument_id: str) -> list[
     )
 
 
-async def open_trade_command_by_client(
-    session: AsyncSession, client_order_id: str
+async def oneshot_open_create_command(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str, exchange: str
 ) -> TradeCommand | None:
-    """Return the open trade command for one client order id.
+    """Return the exact open CREATE whose material the executor verified.
 
     Args:
         session: Caller-owned transaction.
         client_order_id: Client order id.
+        wallet_public_id: Full executor wallet id.
+        exchange: Executor venue.
 
     Returns:
-        The open command, or None when it is absent.
+        The open create or submit command, or None when it is absent.
+
+    Raises:
+        MultipleResultsFound: Multiple active creates match the same identity.
     """
-    return await session.scalar(
+    result = await session.execute(
         select(TradeCommand).where(
             TradeCommand.client_order_id == client_order_id,
+            TradeCommand.wallet_public_id == wallet_public_id,
+            TradeCommand.exchange == exchange,
+            TradeCommand.command_type.in_(_LIFECYCLE_FOLD_COMMAND_TYPES),
             TradeCommand.known_to == KNOWN_TO_MAX,
         )
     )
+    return result.scalar_one_or_none()
 
 
 async def oneshot_journal_for_command(
     session: AsyncSession, command_public_id: str
 ) -> OneshotRoundtripJournal | None:
-    """Return the journal row whose buy or sell command is one public id.
+    """Lock the journal row whose buy or sell command is one public id.
 
     Args:
         session: Caller-owned transaction.
@@ -45888,12 +45929,14 @@ async def oneshot_journal_for_command(
         The journal row, or None when the command is not a one-shot leg.
     """
     return await session.scalar(
-        select(OneshotRoundtripJournal).where(
+        select(OneshotRoundtripJournal)
+        .where(
             or_(
                 OneshotRoundtripJournal.buy_command_public_id == command_public_id,
                 OneshotRoundtripJournal.sell_command_public_id == command_public_id,
             )
         )
+        .with_for_update()
     )
 
 
@@ -46315,7 +46358,9 @@ async def read_loaded_credential_witness(
     """
     key = loaded_credential_setting_key(wallet_public_id)
     row = await session.scalar(
-        select(Setting).where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+        select(Setting)
+        .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+        .with_for_update(read=True)
     )
     if row is None:
         return None
@@ -46425,30 +46470,41 @@ async def oneshot_cash_attested_at(session: AsyncSession, key: str, value: str) 
     )
 
 
-async def oneshot_open_anchors(
-    session: AsyncSession, wallet_public_id: str, exchange: str
-) -> list[PortfolioSpotReconciliationAnchor]:
-    """Return open spot anchors for one wallet and exchange.
+async def oneshot_current_cash_balances(
+    session: AsyncSession,
+    wallet_public_id: str,
+    exchange: str,
+    attested_at: datetime,
+    now: datetime,
+) -> str | None:
+    """Return fresh private balances with no margin positions after the attestation.
 
     Args:
         session: Caller-owned transaction.
         wallet_public_id: Full wallet id.
         exchange: Exchange name.
+        attested_at: When the current loaded credential was attested.
+        now: Time at which the entry may be claimed or admitted.
 
     Returns:
-        Open anchor rows.
+        The current private balance JSON, or None without positive evidence.
     """
-    return list(
-        (
-            await session.scalars(
-                select(PortfolioSpotReconciliationAnchor).where(
-                    PortfolioSpotReconciliationAnchor.wallet_public_id == wallet_public_id,
-                    PortfolioSpotReconciliationAnchor.exchange == exchange,
-                    PortfolioSpotReconciliationAnchor.mode == "live",
-                    PortfolioSpotReconciliationAnchor.known_to == KNOWN_TO_MAX,
-                )
-            )
-        ).all()
+    return await session.scalar(
+        select(VenueAccountState.balances_json).where(
+            VenueAccountState.wallet_public_id == wallet_public_id,
+            VenueAccountState.exchange == exchange,
+            VenueAccountState.mode == "live",
+            VenueAccountState.known_to == KNOWN_TO_MAX,
+            VenueAccountState.sync_status == "observed",
+            VenueAccountState.balance_status == "observed",
+            VenueAccountState.position_status == "observed",
+            VenueAccountState.open_positions_json == "[]",
+            VenueAccountState.balance_observed_at >= attested_at,
+            VenueAccountState.balance_observed_at <= now,
+            VenueAccountState.position_observed_at >= attested_at,
+            VenueAccountState.position_observed_at <= now,
+            VenueAccountState.authoritative_until >= now,
+        )
     )
 
 

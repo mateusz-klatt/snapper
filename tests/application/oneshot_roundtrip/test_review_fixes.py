@@ -24,6 +24,7 @@ from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotat
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.config.credentials import CredentialVersion
+from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -31,6 +32,7 @@ from snapper.data.models import Execution
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import Setting
+from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
@@ -234,10 +236,12 @@ async def _ready(
     """Bind a strategy that has seen one fresh tick."""
     strategy = _strategy(monkeypatch)
     _bind(monkeypatch, repo)
-    started = datetime.now(UTC)
-    strategy._clock = lambda: started + timedelta(seconds=2)
+    monkeypatch.setattr(
+        "snapper.strategies.oneshot_roundtrip.datetime", SimpleNamespace(now=lambda _tz: NOW)
+    )
+    strategy._clock = lambda: NOW + timedelta(seconds=2)
     strategy.msg_publisher = _publisher(send)
-    await strategy.on_tick(INSTRUMENT, _tick(started))
+    await strategy.on_tick(INSTRUMENT, _tick(NOW))
     return strategy
 
 
@@ -458,7 +462,7 @@ async def test_stale_price_is_not_published(
 
     async def age(repository: SQLAlchemyRepository, poll: object) -> object:
         result = await advance_oneshot(repository, poll)
-        strategy._clock = lambda: datetime.now(UTC) + timedelta(seconds=30)
+        strategy._clock = lambda: NOW + timedelta(seconds=30)
         return result
 
     monkeypatch.setattr("snapper.strategies.oneshot_roundtrip.advance_oneshot", age)
@@ -703,14 +707,15 @@ async def test_submit_rechecks_the_loaded_revision(repo: SQLAlchemyRepository) -
     """
     client, _instrument_id = await _prove(repo)
     pinned = await _loaded(repo)
-    await require_unrotated_submit(repo, client, pinned)
+    assert await _submit_guard(repo, client, pinned)
     assert (await journal(repo)) is not None
     with pytest.raises(OneshotCredentialRotationError):
-        await require_unrotated_submit(repo, client, (pinned[0], NOW + timedelta(seconds=5)))
+        await _submit_guard(repo, client, (pinned[0], NOW + timedelta(seconds=5)))
     stored = await journal(repo)
     assert stored is not None and stored.phase == "done" and stored.incident_reason == "credential"
-    await require_unrotated_submit(repo, client, None)
-    await require_unrotated_submit(repo, "missing-client", None)
+    with pytest.raises(OneshotCredentialRotationError, match="terminal"):
+        await _submit_guard(repo, client, pinned)
+    assert not await _submit_guard(repo, "missing-client", None)
 
 
 async def test_submit_ignores_a_command_outside_the_journal(repo: SQLAlchemyRepository) -> None:
@@ -728,9 +733,85 @@ async def test_submit_ignores_a_command_outside_the_journal(repo: SQLAlchemyRepo
         assert current is not None
         current.buy_command_public_id = str(uuid7())
         await session.commit()
-    await require_unrotated_submit(repo, client, None)
+    assert not await _submit_guard(repo, client, None)
     stored = await journal(repo)
     assert stored is not None and stored.phase == "buy_sent"
+
+
+async def _submit_guard(
+    repo: SQLAlchemyRepository, client: str, loaded: tuple[str, datetime] | None
+) -> bool:
+    """Run the CREATE boundary as the scoped fixture executor."""
+    return await require_unrotated_submit(
+        repo, client, loaded, wallet_public_id=WALLET, exchange=EXCHANGE
+    )
+
+
+async def _duplicate_create_attempts(
+    repo: SQLAlchemyRepository, client: str, scopes: tuple[tuple[str, str, str], ...]
+) -> str:
+    """Add current commands sharing a client ID and return the real CREATE ID."""
+    async with repo.session() as session:
+        original = await session.scalar(
+            select(TradeCommand).where(
+                TradeCommand.client_order_id == client, TradeCommand.known_to == KNOWN_TO_MAX
+            )
+        )
+        assert original is not None
+        values = {
+            column.key: getattr(original, column.key)
+            for column in TradeCommand.__table__.columns
+            if column.key not in {"id", "public_id", "idempotency_key"}
+        }
+        for exchange, wallet, kind in scopes:
+            session.add(
+                TradeCommand(
+                    **(
+                        values
+                        | {
+                            "public_id": str(uuid7()),
+                            "exchange": exchange,
+                            "wallet_public_id": wallet,
+                            "command_type": kind,
+                        }
+                    )
+                )
+            )
+        await session.commit()
+        return original.public_id
+
+
+async def test_rotation_guard_looks_past_cancel_and_other_scopes(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A same-ID CANCEL or cross-scope command cannot hide the journal's CREATE."""
+    client, _instrument_id = await _admitted_buy(repo)
+    command = await _duplicate_create_attempts(
+        repo,
+        client,
+        (
+            ("kraken_futures", WALLET, "create"),
+            (EXCHANGE, str(uuid7()), "create"),
+            (EXCHANGE, WALLET, "cancel"),
+        ),
+    )
+    await repo.update_trade_command_status(
+        command, "filled", NOW + timedelta(seconds=1), str(uuid7()), 10
+    )
+    pinned = await _loaded(repo)
+    assert await _submit_guard(repo, client, pinned)
+    with pytest.raises(OneshotCredentialRotationError):
+        await _submit_guard(repo, client, None)
+    with pytest.raises(OneshotCredentialRotationError, match="terminal"):
+        await _submit_guard(repo, client, pinned)
+
+
+async def test_multiple_current_creates_hold_dispatch(repo: SQLAlchemyRepository) -> None:
+    """Competing CREATE rows never produce a venue rejection or bypass the pin."""
+    client, _instrument_id = await _admitted_buy(repo)
+    await _duplicate_create_attempts(repo, client, ((EXCHANGE, WALLET, "create"),))
+    with pytest.raises(TradeCommandMaterialUnavailableError, match="ambiguous_durable_create"):
+        await _submit_guard(repo, client, await _loaded(repo))
 
 
 async def test_executor_submit_uses_the_loaded_revision(
@@ -745,6 +826,7 @@ async def test_executor_submit_uses_the_loaded_revision(
     client, _instrument_id = await _admitted_buy(repo)
     public_id, stamp = await _loaded(repo)
     executor = _executor(repo)
+    executor.wallet_public_id = WALLET
     executor._credential_version = CredentialVersion(
         public_id, WALLET, EXCHANGE, "api_key_secret", stamp
     )
@@ -766,6 +848,11 @@ async def test_executor_submit_uses_the_loaded_revision(
         public_id, WALLET, EXCHANGE, "api_key_secret", NOW + timedelta(seconds=9)
     )
     with pytest.raises(OneshotCredentialRotationError):
+        await executor._execute_live_order(_order_for(client))
+    executor._credential_version = CredentialVersion(
+        public_id, WALLET, EXCHANGE, "api_key_secret", stamp
+    )
+    with pytest.raises(OneshotCredentialRotationError, match="terminal"):
         await executor._execute_live_order(_order_for(client))
     created.assert_called_once()
     stored = await journal(repo)

@@ -1,0 +1,133 @@
+"""Cash-only permission attestation and private balance proof for one-shot entry."""
+
+from dataclasses import replace
+from datetime import timedelta
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import select
+
+from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
+from snapper.application.oneshot_roundtrip.cash_attestation import CashAttestationRefusedError
+from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
+from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
+from snapper.application.oneshot_roundtrip.evidence import _flat_funded_balances
+from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
+from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
+from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import PortfolioSpotReconciliationAnchor
+from snapper.data.models import Setting
+from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import VenueAccountState
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import read_loaded_credential_witness
+from snapper.data.repository import write_loaded_credential_witness
+from tests.application.oneshot_roundtrip.support import EXCHANGE
+from tests.application.oneshot_roundtrip.support import INSTRUMENT
+from tests.application.oneshot_roundtrip.support import NOW
+from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import Poll
+from tests.application.oneshot_roundtrip.support import admission
+from tests.application.oneshot_roundtrip.support import journal
+from tests.application.oneshot_roundtrip.support import request
+
+
+async def test_fresh_wallet_claim_requires_explicit_attestation(repo: SQLAlchemyRepository) -> None:
+    """An untouched wallet starts from private account balances after attestation."""
+    async with repo.session() as session:
+        anchor = await session.scalar(select(PortfolioSpotReconciliationAnchor))
+        checkpoint = await session.scalar(select(TradeProjectionCheckpoint))
+        attestation = await session.scalar(
+            select(Setting).where(Setting.key == f"{CASH_ATTESTATION_KEY_PREFIX}{WALLET}")
+        )
+        revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
+        assert anchor is not None and checkpoint is not None and attestation is not None
+        assert revision is not None
+        anchor.known_to = NOW
+        checkpoint.known_to = NOW
+        attestation.known_to = NOW
+        await session.commit()
+
+    assert (await advance_oneshot(repo, request())).envelope is None
+    assert await journal(repo) is None
+    await attest_cash_credential(repo, WALLET, revision, NOW)
+    assert (await advance_oneshot(repo, request())).envelope is not None
+    async with repo.session() as session:
+        flat = await session.scalar(
+            select(TradeProjectionCheckpoint).where(
+                TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX
+            )
+        )
+    assert flat is not None and flat.position_qty == 0
+
+
+async def test_attestation_is_exact_and_idempotent(repo: SQLAlchemyRepository) -> None:
+    """A rotated timestamp or credential ID needs a distinct attestation."""
+    async with repo.session() as session:
+        original = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
+    assert original is not None
+    rotated_at = NOW + timedelta(seconds=1)
+    await attest_cash_credential(repo, WALLET, original, rotated_at)
+    with pytest.raises(CashAttestationRefusedError, match="not loaded"):
+        await attest_cash_credential(repo, WALLET, (str(uuid7()), NOW), rotated_at)
+    async with repo.session() as session:
+        assert await cash_attested_at(session, WALLET, original) == NOW
+        assert not await positive_cash_proof(
+            session, replace(request(), exchange="walutomat"), original
+        )
+    await write_loaded_credential_witness(repo, WALLET, EXCHANGE, original[0], rotated_at)
+    later = request(Poll(now=rotated_at))
+    assert (await advance_oneshot(repo, later)).envelope is None
+    with pytest.raises(CashAttestationRefusedError, match="not loaded"):
+        await attest_cash_credential(repo, WALLET, original, rotated_at)
+    new_revision = (original[0], rotated_at)
+    await attest_cash_credential(repo, WALLET, new_revision, rotated_at)
+    async with repo.session() as session:
+        assert await cash_attested_at(session, WALLET, original) is None
+        assert await cash_attested_at(session, WALLET, new_revision) == rotated_at
+    assert (await advance_oneshot(repo, later)).envelope is None
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balance_observed_at = rotated_at
+        account.position_observed_at = rotated_at
+        await session.commit()
+    assert (await advance_oneshot(repo, later)).envelope is not None
+
+
+async def test_buy_admission_rechecks_private_balances(repo: SQLAlchemyRepository) -> None:
+    """A claim cannot become a command after the private funding proof changes."""
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = '[{"currency":"EUR","total":1,"free":0,"used":1}]'
+        await session.commit()
+    result = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert result.handled and result.command_public_id is None
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "cash-proof"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ('[{"currency":"EUR","free":2.5},{"currency":"BTC","total":0}]', True),
+        (
+            '[{"currency":"EUR","free":2.5},{"currency":"BTC","total":0,"total_decimal":"1e-12"}]',
+            False,
+        ),
+        ('[{"currency":"EUR","free":0}]', False),
+        ('[{"currency":"EUR","free":NaN}]', False),
+        ('[{"currency":"EUR","free":1},{"currency":"EUR","free":2}]', False),
+        ('[{"currency":"BTC","total":0}]', False),
+        ('[{"currency":"EUR"}]', False),
+    ],
+)
+def test_native_balance_requires_flat_base_and_positive_free_quote(
+    payload: str, expected: bool
+) -> None:
+    """Validate base and free quote using the exact native value when available."""
+    assert _flat_funded_balances(payload, INSTRUMENT) is expected

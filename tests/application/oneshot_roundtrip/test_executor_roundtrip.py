@@ -1,0 +1,305 @@
+"""Exercise the journal through the managed signal, outbox, and executor rails."""
+
+import asyncio
+from datetime import UTC
+from datetime import datetime
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy import select
+
+from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
+from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.application.trade.reconciler import ReconciliationLoop
+from snapper.config.credentials import CredentialVersion
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import OrderCommandEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import VenueEvent
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import read_loaded_credential_witness
+from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.executors.base import RecordVenueEventParams
+from snapper.messaging.executors.kraken import KrakenOrderExecutor
+from snapper.messaging.infrastructure.publisher import MessagePublisher
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
+from snapper.messaging.schemas.data import ExecutionData
+from snapper.messaging.schemas.data import OrderData
+from snapper.messaging.schemas.data import OrderEventData
+from snapper.messaging.schemas.data import SignalData
+from snapper.messaging.topics.builders import order_command_topic
+from tests.application.oneshot_roundtrip.support import EXCHANGE
+from tests.application.oneshot_roundtrip.support import INSTRUMENT
+from tests.application.oneshot_roundtrip.support import NOW
+from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import journal
+from tests.application.oneshot_roundtrip.support import shard_key
+from tests.application.oneshot_roundtrip.test_config_fence import _add_catalog_scope
+from tests.application.oneshot_roundtrip.test_engine import _commands
+from tests.application.oneshot_roundtrip.test_review_fixes import _ready
+
+
+def _publisher(callback: object) -> MessagePublisher:
+    """Use in-process transport and retain the publisher's sequence tracker."""
+    publisher = MagicMock(spec=MessagePublisher)
+    publisher.tracker = SequenceTracker()
+    publisher.send = AsyncMock(side_effect=callback)
+    return publisher
+
+
+class _Venue:
+    """Simulate authenticated order creation and send raw execution updates."""
+
+    def __init__(
+        self,
+        executor: KrakenOrderExecutor,
+        client: KrakenExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keep the real exchange DB adapter and replace venue I/O."""
+        self.executor = executor
+        self.client = client
+        self.orders: list[ExchangeOrderSnapshot] = []
+        monkeypatch.setattr(self.client, "create_order", self.create)
+        monkeypatch.setattr(self.client, "has_oneshot_open_orders", AsyncMock(return_value=False))
+        monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
+
+    async def create(self, request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Accept a cash market order and use the real adapter to record it."""
+        assert request.prefer_quote_fee is True
+        assert request.leverage is None and not request.reduce_only
+        order = ExchangeOrderSnapshot(
+            id=f"sim-{len(self.orders) + 1}",
+            client_order_id=request.client_order_id,
+            symbol=request.symbol,
+            side=request.side,
+            type=request.type,
+            amount=request.amount,
+            price=None,
+            status=ExchangeOrderStatusEnum.OPEN,
+            filled=0.0,
+            remaining=request.amount,
+            timestamp=datetime.now(UTC).timestamp(),
+        )
+        result = await self.client._log_order_to_db(request, order)
+        assert result is not None
+        order.db_order_id, order.db_order_public_id = result
+        self.orders.append(order)
+        return order
+
+    async def fill(self, index: int, cumulative: str, delta: str) -> None:
+        """Deliver a partial or terminal venue fill to the real executor."""
+        order = self.orders[index]
+        terminal = float(cumulative) == order.amount
+        status = ExchangeOrderStatusEnum.CLOSED if terminal else ExchangeOrderStatusEnum.OPEN
+        await self.executor._process_execution(
+            ExecutionUpdate(
+                order_id=order.id,
+                exec_type="trade",
+                symbol=INSTRUMENT,
+                side=order.side,
+                order_type=order.type,
+                order_status=status,
+                timestamp=datetime.now(UTC),
+                exec_id=f"{order.id}:{cumulative}",
+                cum_qty=float(cumulative),
+                cum_qty_decimal=cumulative,
+                last_qty=float(delta),
+                last_qty_decimal=delta,
+                last_price=100.0,
+                average_price=100.0,
+                fees=[ExecutionFeeBreakdown(asset="EUR", quantity=0.01)],
+            )
+        )
+
+
+class _RoundTrip:
+    """Wire the production handlers across simulated in-process messaging."""
+
+    def __init__(
+        self,
+        repository: SQLAlchemyRepository,
+        revision: CredentialVersion,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Use real repositories, trader, outbox, reconciler, and Kraken executor."""
+        self.repository = repository
+        self.revision = revision
+        self.trader = TraderCoordinator()
+        self.trader.repository = repository
+        self.trader.msg_publisher = _publisher(AsyncMock())
+        self.trader.execution_publisher = MagicMock(spec=ValidatedPublisher)
+        self.outbox = OutboxDispatcher(repository, self.send_order)
+        self.trader.outbox = self.outbox
+        self.reconciler = ReconciliationLoop(EXCHANGE, repository, self.trader.trade_service)
+        self.executor = KrakenOrderExecutor(WALLET)
+        self.executor.repository = repository
+        self.executor._credential_version = revision
+        self.executor.running = True
+        self.executor.msg_publisher = _publisher(self.on_order_event)
+        monkeypatch.setattr(
+            self.executor, "_read_live_trading_mode", AsyncMock(return_value="enabled")
+        )
+        client = KrakenExchangeClient("sim-key", "sim-secret", repository=repository)
+        client.set_tracker(self.executor._tracker)
+        self.executor.exchange_client = client
+        self.venue = _Venue(self.executor, client, monkeypatch)
+
+    async def send_order(self, command: TradeCommandRow) -> None:
+        """Serialize the outbox command and deliver it to the executor subscriber."""
+        order = order_request_from_command(command)
+        topic = order_command_topic(ExchangeEnum.KRAKEN, INSTRUMENT, OrderCommandEnum.SUBMIT)
+        await self.executor._handle_submit_command(
+            order.publish_to(topic).decode(), ExchangeEnum.KRAKEN, INSTRUMENT
+        )
+
+    async def on_order_event(
+        self, topic: str, payload: ExecutionData | OrderData | OrderEventData
+    ) -> None:
+        """Deliver executor publications to the trader's normal event path."""
+        await self.trader._dispatch_order_event(topic, payload.publish_to(topic))
+
+    async def on_signal(self, topic: str, payload: SignalData) -> None:
+        """Deliver only published managed signals through normal trader routing."""
+        await self.trader._handle_signal_message(topic, payload.publish_to(topic))
+
+    async def observe_venue(self) -> None:
+        """Run the executor's private evidence collector without starting sockets."""
+        await refresh_venue_evidence(self.repository, self.venue.client, self.revision, NOW)
+
+
+async def _roundtrip(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> _RoundTrip:
+    """Use the test fixture's exact witnessed executor credential."""
+    async with repository.session() as session:
+        loaded = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
+    assert loaded is not None
+    return _RoundTrip(
+        repository,
+        CredentialVersion(loaded[0], WALLET, EXCHANGE, "api_key_secret", loaded[1]),
+        monkeypatch,
+    )
+
+
+async def test_managed_roundtrip_with_executor_split_fills_and_healed_acceptance(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Consume actual executor fills and persist trader checkpoints for both legs.
+
+    Given: A simulated Kraken venue with a transient BUY acceptance write failure.
+    When: The trader admits BUY then SELL and each executes in two parts.
+    Then: The later acceptance repair leaves the exact round trip successful.
+    """
+    await _add_catalog_scope(repo)
+    run = await _roundtrip(repo, monkeypatch)
+    strategy = await _ready(monkeypatch, repo, run.on_signal)
+    record = run.executor._record_venue_event
+    failed = False
+
+    async def fail_once(params: RecordVenueEventParams) -> None:
+        nonlocal failed
+        if params["event_type"] == "order_accepted" and not failed:
+            failed = True
+            raise RuntimeError("transient accept write")
+        await record(params)
+
+    monkeypatch.setattr(run.executor, "_record_venue_event", fail_once)
+    await strategy._poll_once()
+    await run.outbox._dispatch_batch()
+    assert len(run.venue.orders) == 1
+    pending = next(iter(run.executor.pending_orders.values()))
+    pending.oneshot = None
+    await run.venue.fill(0, "0.00002", "0.00002")
+    assert pending.oneshot is True
+    await run.venue.fill(0, "0.00006", "0.00004")
+    buy_client = run.venue.orders[0].client_order_id
+    assert buy_client is not None
+    await run.executor._retry_accept_event(buy_client)
+    await run.reconciler._reconcile_cycle()
+    await strategy._poll_once()
+    claimed = await journal(repo)
+    assert claimed is not None and claimed.phase == "buy_filled"
+    await run.observe_venue()
+    await strategy._poll_once()
+    await run.outbox._dispatch_batch()
+    assert len(run.venue.orders) == 2
+    await run.venue.fill(1, "0.00004", "0.00004")
+    await run.venue.fill(1, "0.00006", "0.00002")
+    await run.reconciler._reconcile_cycle()
+    await run.observe_venue()
+    await strategy._poll_once()
+    finished = await journal(repo)
+    assert finished is not None and finished.outcome == "success"
+    assert await _commands(repo) == 2
+    await _assert_checkpoints_and_fills(repo)
+
+
+async def _assert_checkpoints_and_fills(repo: SQLAlchemyRepository) -> None:
+    """Verify the exact recorded deltas and consumed final flat checkpoint."""
+    async with repo.session() as session:
+        rows = list(await session.scalars(select(VenueEvent).order_by(VenueEvent.id)))
+        checkpoint = await session.scalar(
+            select(TradeProjectionCheckpoint).where(
+                TradeProjectionCheckpoint.shard_key == shard_key(),
+                TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,
+            )
+        )
+    fills = [row for row in rows if row.event_type == "fill_observed"]
+    assert [row.fill_size for row in fills] == [0.00002, 0.00004, 0.00004, 0.00002]
+    assert rows.index(next(row for row in rows if row.event_type == "order_accepted")) > rows.index(
+        fills[1]
+    )
+    assert checkpoint is not None and checkpoint.position_qty == 0
+    assert checkpoint.last_venue_event_id == fills[-1].id
+
+
+async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Schedule the evidence loop only for an executor with a witnessed credential.
+
+    Given: A Kraken executor with a repository and its loaded credential.
+    When: The executor creates its supervised tasks.
+    Then: The worker invokes the collector on that client and exits when stopped.
+    """
+    run = await _roundtrip(repo, monkeypatch)
+    monkeypatch.setattr(
+        ExchangeExecutorService, "_create_supervised_tasks", MagicMock(side_effect=lambda _: [])
+    )
+
+    async def collect(
+        repository: SQLAlchemyRepository,
+        client: KrakenExchangeClient,
+        revision: CredentialVersion,
+        now: datetime,
+    ) -> None:
+        assert repository is repo
+        assert client is run.venue.client
+        assert revision == run.revision
+        assert now.tzinfo is UTC
+        run.executor.running = False
+
+    proof = AsyncMock(side_effect=collect)
+    monkeypatch.setattr("snapper.messaging.executors.kraken.refresh_venue_evidence", proof)
+    tasks = run.executor._create_supervised_tasks(False)
+    assert len(tasks) == 1
+    await asyncio.gather(*tasks)
+    proof.assert_awaited_once()
+    run.executor._credential_version = None
+    assert run.executor._create_supervised_tasks(False) == []
+    run.executor._credential_version = run.revision
+    run.executor.repository = None
+    assert run.executor._create_supervised_tasks(False) == []

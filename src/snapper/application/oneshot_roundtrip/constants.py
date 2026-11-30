@@ -76,3 +76,16 @@ def stored_decimal(value: str) -> Decimal:
         ValueError: The text is not a finite canonical amount that fits the column.
     """
     return read_journal_amount(value)
+
+
+def projection_matches(position: Decimal, proven: Decimal) -> bool:
+    """Compare a float-backed projection with an independently attributed quantity.
+
+    Args:
+        position: Decimal representation of the projected float.
+        proven: Exact quantity from the journal or a proposed venue lot.
+
+    Returns:
+        True when any difference is limited to floating-point accumulation noise.
+    """
+    return position.is_finite() and abs(position - proven) <= abs(proven) * Decimal("1e-12")
