@@ -439,6 +439,119 @@ def test_raw_path_encoding_does_not_bypass_query_redaction(
         assert "code_challenge=C" in line
 
 
+@pytest.mark.parametrize(
+    ("raw_path", "query", "expected_target"),
+    [
+        (
+            "/api/mcp/%2561uthorize",
+            "state=S&code_challenge=C",
+            "/api/mcp/%2561uthorize?[REDACTED]",
+        ),
+        (
+            "/api/mcp/authorize%23frag",
+            "state=S&code_challenge=C",
+            "/api/mcp/authorize%23frag?[REDACTED]",
+        ),
+        (
+            "/api/mcp/authorize%23state=S&code_challenge=C",
+            "",
+            "/api/mcp/authorize%23state=S&code_challenge=C",
+        ),
+        (
+            "/api/mcp/authorize;param=1",
+            "state=S&code_challenge=C",
+            "/api/mcp/authorize;param=1?[REDACTED]",
+        ),
+        (
+            "/api/mcp/authorize;state=S&code_challenge=C",
+            "",
+            "/api/mcp/authorize;state=S&code_challenge=C",
+        ),
+        (
+            "/api/mcp/authorize",
+            "state=S;code_challenge=C",
+            "/api/mcp/authorize?[REDACTED]",
+        ),
+        (
+            "//host/api/mcp/authorize",
+            "state=S&code_challenge=C",
+            "//host/api/mcp/authorize?state=S&code_challenge=C",
+        ),
+        (
+            "//api/mcp/authorize",
+            "state=S&code_challenge=C",
+            "//api/mcp/authorize?state=S&code_challenge=C",
+        ),
+        (
+            "/api/mcp/authorize",
+            "#state=S&code_challenge=C",
+            "/api/mcp/authorize?[REDACTED]",
+        ),
+        (
+            "/api/mcp/authorize#frag",
+            "state=S&code_challenge=C",
+            "/api/mcp/authorize#frag?[REDACTED]",
+        ),
+        (
+            "/api/mcp/authorize#x%3Fstate=S&code_challenge=C",
+            "",
+            "/api/mcp/authorize#x%3F[REDACTED]",
+        ),
+        (
+            "/api/orders",
+            "#state=S&code_challenge=C",
+            "/api/orders?#state=S&code_challenge=C",
+        ),
+    ],
+    ids=[
+        "double-encoded-a-still-under-prefix",
+        "encoded-hash",
+        "encoded-hash-is-not-a-separator",
+        "semicolon-path-param",
+        "semicolon-is-not-a-separator",
+        "semicolon-inside-query",
+        "leading-double-slash-with-host",
+        "leading-double-slash-path",
+        "hash-led-query",
+        "hash-then-literal-query",
+        "hash-then-encoded-question",
+        "hash-led-query-non-oauth",
+    ],
+)
+def test_request_target_splits_on_the_first_literal_question_mark(
+    raw_path: str,
+    query: str,
+    expected_target: str,
+) -> None:
+    """Split the logged target on the first literal question mark.
+
+    One decode of ``%2561uthorize`` is ``%61uthorize``. That misses the exact
+    authorize route, and the ``/api/mcp/`` prefix still redacts a literal query.
+    ``%23`` and a semicolon stay in the path unless a literal ``?`` or ``%3F``
+    marks the query. A leading ``//`` is part of the path h11 recorded, and a
+    ``#`` after ``?`` is still that query.
+
+    Given a uvicorn scope whose raw path and query keep those bytes.
+    When ``get_path_with_query_string`` builds the access-log target and the
+        filter formats the line.
+    Then an OAuth query is replaced from the first literal ``?`` or ``%3F``, the
+        logged spelling stays, and a leading ``//`` is left unchanged.
+
+    Args:
+        raw_path: Undecoded request path placed in ``scope["raw_path"]``.
+        query: Literal query string placed in ``scope["query_string"]``.
+        expected_target: Request target expected in the formatted access line.
+    """
+    line = _filtered_access_line(raw_path, query)
+    assert line == f'127.0.0.1:5000 - "GET {expected_target} HTTP/1.1" 302'
+    if "[REDACTED]" in expected_target:
+        assert "state=S" not in line
+        assert "code_challenge=C" not in line
+        return
+    assert "state=S" in line
+    assert "code_challenge=C" in line
+
+
 def test_double_encoded_question_mark_redacts_only_the_literal_query() -> None:
     """A second encoding of ``?`` stays in the path and only the real query is replaced.
 

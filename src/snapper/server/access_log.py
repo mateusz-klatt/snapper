@@ -11,7 +11,6 @@ path spelling, method, protocol, and status stay readable for operations.
 import logging
 import re
 from urllib.parse import unquote
-from urllib.parse import urlsplit
 
 from snapper.server.oauth_paths import OAUTH_SURFACE_PREFIXES
 from snapper.server.oauth_paths import is_oauth_surface_path
@@ -53,9 +52,16 @@ def redact_request_target(target: str) -> str:
     """Replace the query of any OAuth surface path, with or without a trailing slash.
 
     uvicorn 0.55 logs ``scope["raw_path"]`` without decoding it, while Starlette
-    routes the once-decoded ``scope["path"]``. Matching uses
-    :func:`urllib.parse.unquote` so an encoded OAuth prefix is recognized, and
-    the path written back is the original logged spelling.
+    routes the once-decoded ``scope["path"]``. The h11 server splits the raw
+    target on the first literal ``?`` and keeps the rest as the query, so the
+    filter splits the same way. Matching then uses one
+    :func:`urllib.parse.unquote`, and the path written back keeps the logged
+    spelling.
+
+    A leading ``//`` stays in that path. h11 and Starlette keep those slashes,
+    and folding them into an authority would redact a different request from
+    the one that was logged. A ``#`` is not a fragment here: when it follows
+    the first ``?``, those bytes are the query and are redacted with it.
 
     An encoded question mark is treated as the query separator. Repeated
     slashes and ``..`` segments are not normalized: a decoded path is redacted
@@ -72,17 +78,18 @@ def redact_request_target(target: str) -> str:
         :data:`REDACTED_QUERY_PATHS` via
         :func:`snapper.server.oauth_paths.is_oauth_surface_path` and a query is
         present, otherwise the unchanged target. An encoded question mark
-        counts as that query.
+        counts as that query. Bytes after the first literal ``?``, including a
+        leading ``#``, are that query.
     """
-    parts = urlsplit(target)
-    if not is_oauth_surface_path(unquote(parts.path)):
+    path, _, query = target.partition("?")
+    if not is_oauth_surface_path(unquote(path)):
         return target
-    embedded = _encoded_question_mark(parts.path)
+    embedded = _encoded_question_mark(path)
     if embedded is not None:
-        return f"{parts.path[: embedded + 3]}{_REDACTED}"
-    if not parts.query:
+        return f"{path[: embedded + 3]}{_REDACTED}"
+    if not query:
         return target
-    return f"{parts.path}?{_REDACTED}"
+    return f"{path}?{_REDACTED}"
 
 
 class OAuthQueryRedactionFilter(logging.Filter):
