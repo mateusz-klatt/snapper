@@ -93,6 +93,9 @@ def parse_kraken_ticker(data: dict[str, Any]) -> TickerUpdate:
         high=schema.high or 0.0,
         change=schema.change or 0.0,
         change_pct=schema.change_pct or 0.0,
+        venue_timestamp=(
+            normalize_kraken_timestamp(schema.timestamp) if schema.timestamp is not None else None
+        ),
     )
 
 

@@ -39,6 +39,7 @@ from contextvars import ContextVar
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from time import monotonic
 from typing import Any
 from typing import Final
@@ -107,10 +108,13 @@ from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
+from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
+from snapper.infrastructure.exchanges.kraken_ledger import read_oneshot_quote_fee_evidence
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
@@ -136,6 +140,7 @@ from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
+from snapper.infrastructure.symbols.functions import kraken_rest_to_native
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 from snapper.infrastructure.symbols.functions import native_to_kraken_asset_class
 from snapper.infrastructure.symbols.functions import native_to_kraken_rest
@@ -1518,6 +1523,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             ccxt_params["leverage"] = request.leverage
         if request.post_only:
             ccxt_params["postOnly"] = True
+        if request.prefer_quote_fee:
+            ccxt_params["oflags"] = "fciq"
         if request.reduce_only:
             ccxt_params["reduceOnly"] = True
         ccxt_type = request.type.value
@@ -1763,8 +1770,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 kraken_params["price"] = str(request.price)
             if request.leverage is not None:
                 kraken_params["leverage"] = str(request.leverage)
-            if request.post_only:
-                kraken_params["oflags"] = "post"
+            if request.post_only or request.prefer_quote_fee:
+                flags = (("post", request.post_only), ("fciq", request.prefer_quote_fee))
+                kraken_params["oflags"] = ",".join(flag for flag, enabled in flags if enabled)
             if request.reduce_only:
                 kraken_params["reduce_only"] = "true"
             extra_params: dict[str, Any] = {"cl_ord_id": request.client_order_id}
@@ -2404,6 +2412,66 @@ class KrakenExchangeClient(ExchangeClientBase):
             {"start": start, "end": end, "ofs": offset},
             "privatePostLedgers",
             parse_ledgers_payload,
+        )
+
+    async def has_oneshot_open_orders(self, instrument: str) -> bool:
+        """Check every raw open order on the authenticated account for the instrument.
+
+        Args:
+            instrument: Native spot pair of the journaled run.
+
+        Returns:
+            True when any open order matches the instrument, including orders
+            entered outside Snapper.
+
+        Raises:
+            RuntimeError: When the native response or an open order is malformed.
+            ValueError: When any order's instrument cannot be resolved.
+        """
+        result = await self._read_oneshot_private_result("OpenOrders", {})
+        orders = self._native_order_set(result, "open", instrument)
+        for order_id, order in orders.items():
+            if not isinstance(order_id, str) or not order_id or not isinstance(order, dict):
+                raise RuntimeError("Kraken returned a malformed open order entry")
+            pair = _mapping_string_value(_kraken_user_order_descr(order), "pair")
+            if kraken_rest_to_native(pair) == instrument:
+                return True
+        return False
+
+    async def verify_oneshot_quote_fees(
+        self, exchange_order_id: str, instrument: str, quantity: Decimal
+    ) -> bool | None:
+        """Read actual ledger debits through the executor's private Kraken client.
+
+        Args:
+            exchange_order_id: Exact venue order ID of one journaled leg.
+            instrument: Native cash spot pair.
+            quantity: Exact filled base quantity of the leg.
+
+        Returns:
+            True for complete quote-only evidence, False for a non-quote fee,
+            or None when Kraken has yet to supply the full trade ledger.
+        """
+        return await read_oneshot_quote_fee_evidence(
+            self._read_oneshot_private_result,
+            exchange_order_id,
+            instrument,
+            quantity,
+            self._oneshot_currency_code,
+        )
+
+    def _oneshot_currency_code(self, asset: str) -> str:
+        """Decode a Kraken REST currency identifier."""
+        return str(self._ccxt_client.safe_currency_code(asset))
+
+    async def _read_oneshot_private_result(
+        self, operation: KrakenPrivateLookupOperation, params: dict[str, object]
+    ) -> dict[str, object]:
+        """Run an authenticated spot lookup under the executor's private REST lock."""
+        method = f"privatePost{operation}"
+        client = self._get_ledger_ccxt_client()
+        return await self._read_private_ledger_payload(
+            getattr(client, method), params, method, parse_kraken_private_result
         )
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
@@ -3763,7 +3831,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         ticker_list = parse_kraken_ticker_list(data)
         stamp = kraken_venue_time(venue_time)
         for ticker_data in ticker_list:
-            ticker_data.venue_timestamp = stamp
+            if ticker_data.venue_timestamp is None:
+                ticker_data.venue_timestamp = stamp
             _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
 
     def _mark_ticker_health_seen(self, data: list[Any]) -> None:

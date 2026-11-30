@@ -323,6 +323,7 @@ class ExchangeOrderRequest:
         post_only: Whether the order must not take liquidity.
         wallet_public_id: Owning wallet, for attribution.
         operator_public_id: Operator who authored the order, if manual.
+        prefer_quote_fee: Whether to request that fees be charged in the quote asset.
     """
 
     symbol: str
@@ -338,6 +339,7 @@ class ExchangeOrderRequest:
     post_only: bool = False
     wallet_public_id: str = ""
     operator_public_id: str | None = None
+    prefer_quote_fee: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an order that cannot be correlated back to its command.
