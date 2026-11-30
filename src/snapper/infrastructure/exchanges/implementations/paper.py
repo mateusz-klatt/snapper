@@ -39,16 +39,12 @@ from datetime import timedelta
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import select
 
 from snapper.core.candle_price import candle_mark
 from snapper.core.candle_price import mark_is_stale
 from snapper.core.types import AllExchange
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataExchange
-from snapper.data.models import KNOWN_TO_MAX
-from snapper.data.models import Instrument
-from snapper.data.models import Symbol
 from snapper.data.repository import Repository
 from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
@@ -659,29 +655,7 @@ class PaperExchangeClient(ExchangeClientBase):
         """
         if not self.repository:
             return []
-        result: list[str] = []
-        async with self.repository.session() as s:
-            for symbol in symbols:
-                sym_q = await s.execute(
-                    select(Symbol.public_id).where(
-                        Symbol.native_symbol == symbol,
-                        Symbol.known_to == KNOWN_TO_MAX,
-                    )
-                )
-                symbol_pid = sym_q.scalar_one_or_none()
-                if symbol_pid is None:
-                    continue
-                inst_q = await s.execute(
-                    select(Instrument.public_id).where(
-                        Instrument.symbol_public_id == symbol_pid,
-                        Instrument.exchange == exchange,
-                        Instrument.known_to == KNOWN_TO_MAX,
-                    )
-                )
-                inst_pid = inst_q.scalar_one_or_none()
-                if inst_pid is not None:
-                    result.append(inst_pid)
-        return result
+        return await self.repository.get_active_instrument_public_ids_by_symbols(symbols, exchange)
 
     async def get_ticker(self, symbol: str) -> TickerSnapshot:
         """Get a fresh paper ticker from the source venue's latest active 1m close.

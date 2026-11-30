@@ -5177,6 +5177,13 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def get_active_instrument_public_ids_by_symbols(
+        self, native_symbols: list[str], exchange: str
+    ) -> list[str]:
+        """Resolve current catalog instrument IDs for an ordered list of native symbols."""
+        ...
+
+    @abstractmethod
     async def get_active_instrument_quote_currency(self, instrument_public_id: str) -> str | None:
         """Read the CURRENT quote currency for an instrument (clock-free).
 
@@ -13122,6 +13129,42 @@ class SQLAlchemyRepository(Repository):
                 select(VenueEvent).where(*filters).order_by(VenueEvent.id.asc())
             )
             return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
+
+    async def get_active_instrument_public_ids_by_symbols(
+        self, native_symbols: list[str], exchange: str
+    ) -> list[str]:
+        """Resolve native symbols through the current catalog on the requested exchange.
+
+        Args:
+            native_symbols: Native symbol strings in the requested result order.
+            exchange: Exchange name for the instrument lookup.
+
+        Returns:
+            Active instrument IDs in input order, omitting unresolved symbols.
+        """
+        instrument_ids: list[str] = []
+        async with self.session() as session:
+            for symbol in native_symbols:
+                symbol_result = await session.execute(
+                    select(Symbol.public_id).where(
+                        Symbol.native_symbol == symbol,
+                        Symbol.known_to == KNOWN_TO_MAX,
+                    )
+                )
+                symbol_id = symbol_result.scalar_one_or_none()
+                if symbol_id is None:
+                    continue
+                result = await session.execute(
+                    select(Instrument.public_id).where(
+                        Instrument.symbol_public_id == symbol_id,
+                        Instrument.exchange == exchange,
+                        Instrument.known_to == KNOWN_TO_MAX,
+                    )
+                )
+                instrument_id = result.scalar_one_or_none()
+                if instrument_id is not None:
+                    instrument_ids.append(instrument_id)
+        return instrument_ids
 
     async def get_active_instrument_quote_currency(self, instrument_public_id: str) -> str | None:
         """Read the CURRENT quote currency for an instrument (clock-free).

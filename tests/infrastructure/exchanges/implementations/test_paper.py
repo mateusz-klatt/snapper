@@ -38,19 +38,6 @@ async def _fake_resolve(symbols: list[str], exchange: str) -> list[str]:
     return [f"inst-{s.lower().replace('/', '-')}" for s in symbols]
 
 
-class _AsyncCtx:
-    """Minimal async context manager wrapping a value."""
-
-    def __init__(self, value: Any) -> None:
-        self._value = value
-
-    async def __aenter__(self) -> Any:
-        return self._value
-
-    async def __aexit__(self, *args: object) -> None:
-        pass
-
-
 class DummyRepo(SimpleNamespace):
     """Stub repository for paper exchange tests."""
 
@@ -430,17 +417,9 @@ async def test_resolve_market_fill_price_rejects_stale_close() -> None:
     assert await client._resolve_market_fill_price("BTC-USD") is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("age,close,expected", [(0, 88.0, 88.0), (361, 88.0, None), (0, 0.0, None)])
-async def test_resolve_market_fill_price_uses_only_mapped_polygon(
-    age: int, close: float, expected: float | None
-) -> None:
-    """Price a paper mirror from its mapped source using clock-free lookup.
-
-    Given: active catalog versions with bus-time lag, a Polygon mapping and a Kraken peer,
-    When: the simulator prices the paper instrument without a configured venue,
-    Then: the mapped source alone supplies or refuses the price.
-    """
+@pytest.fixture
+async def future_catalog_repo() -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide active catalog versions written ahead of the reader clock."""
     repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
     try:
         await repo.create_all()
@@ -471,14 +450,39 @@ async def test_resolve_market_fill_price_uses_only_mapped_polygon(
                         sequence_id=1,
                     )
                 )
+            session.add(
+                Instrument(
+                    public_id="retired-walutomat-btc",
+                    symbol_public_id="symbol-btc",
+                    exchange="walutomat",
+                    timestamp=future - timedelta(hours=2),
+                    known_to=future,
+                    session_id="test",
+                    sequence_id=1,
+                )
+            )
             await session.commit()
-        candle = AsyncMock(return_value=_fill_candle(close, age=age))
-        with patch.object(repo, "get_active_latest_1m_candle_price", candle):
-            client = PaperExchangeClient(repository=repo)
-            assert await client._resolve_market_fill_price("BTC-USD") == expected
-        candle.assert_awaited_once_with("polygon-btc")
+        yield repo
     finally:
         await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age,close,expected", [(0, 88.0, 88.0), (361, 88.0, None), (0, 0.0, None)])
+async def test_resolve_market_fill_price_uses_only_mapped_polygon(
+    future_catalog_repo: SQLAlchemyRepository, age: int, close: float, expected: float | None
+) -> None:
+    """Price a paper mirror from its mapped source using clock-free lookup.
+
+    Given: active catalog versions with bus-time lag, a Polygon mapping and a Kraken peer,
+    When: the simulator prices the paper instrument without a configured venue,
+    Then: the mapped source alone supplies or refuses the price.
+    """
+    candle = AsyncMock(return_value=_fill_candle(close, age=age))
+    with patch.object(future_catalog_repo, "get_active_latest_1m_candle_price", candle):
+        client = PaperExchangeClient(repository=future_catalog_repo)
+        assert await client._resolve_market_fill_price("BTC-USD") == expected
+    candle.assert_awaited_once_with("polygon-btc")
 
 
 @pytest.mark.asyncio
@@ -1429,87 +1433,20 @@ async def test_resolve_instrument_public_ids_no_repo() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_instrument_public_ids_full_path() -> None:
-    """Verify _resolve_instrument_public_ids resolves via 2-hop lookup.
+async def test_resolve_instrument_public_ids_uses_active_catalog(
+    future_catalog_repo: SQLAlchemyRepository,
+) -> None:
+    """Resolve the active venue instrument even when its bus time leads the reader clock.
 
-    Given: A mock repository whose session returns symbol_pid then inst_pid,
-    When: _resolve_instrument_public_ids is called with two symbols (one resolvable),
-    Then: Only the resolvable symbol's instrument_public_id is returned.
+    Given: a future-written active symbol and Kraken instrument, an unknown symbol,
+        and a closed Walutomat instrument for the active symbol,
+    When: the paper client resolves the native symbols on each venue,
+    Then: it returns only the active instrument and skips the missing symbol and venue.
     """
-    call_count = 0
-
-    async def _mock_execute(stmt: Any) -> Any:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return SimpleNamespace(scalar_one_or_none=lambda: "sym-pub-1")
-        if call_count == 2:
-            return SimpleNamespace(scalar_one_or_none=lambda: "inst-pub-1")
-        return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-    mock_session = AsyncMock()
-    mock_session.execute = _mock_execute
-
-    class _MockRepo:
-        def session(self) -> Any:
-            return _AsyncCtx(mock_session)
-
-    client = PaperExchangeClient(repository=cast(Repository, _MockRepo()))
-    result = await client._resolve_instrument_public_ids(["BTC/USD", "NOPE"], "kraken")
-    assert result == ["inst-pub-1"]
-
-
-@pytest.mark.asyncio
-async def test_resolve_instrument_public_ids_symbol_not_found() -> None:
-    """Verify _resolve_instrument_public_ids skips symbols with no Symbol row.
-
-    Given: A mock repository whose session returns None for symbol lookup,
-    When: _resolve_instrument_public_ids is called,
-    Then: Returns empty list.
-    """
-
-    async def _mock_execute(stmt: Any) -> Any:
-        return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-    mock_session = AsyncMock()
-    mock_session.execute = _mock_execute
-
-    class _MockRepo:
-        def session(self) -> Any:
-            return _AsyncCtx(mock_session)
-
-    client = PaperExchangeClient(repository=cast(Repository, _MockRepo()))
-    result = await client._resolve_instrument_public_ids(["NOPE"], "kraken")
-    assert result == []
-
-
-@pytest.mark.asyncio
-async def test_resolve_instrument_public_ids_instrument_not_found() -> None:
-    """Verify _resolve_instrument_public_ids skips when instrument not found.
-
-    Given: A mock repository returning symbol_pid but None for instrument,
-    When: _resolve_instrument_public_ids is called,
-    Then: Returns empty list.
-    """
-    call_count = 0
-
-    async def _mock_execute(stmt: Any) -> Any:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return SimpleNamespace(scalar_one_or_none=lambda: "sym-pub-1")
-        return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-    mock_session = AsyncMock()
-    mock_session.execute = _mock_execute
-
-    class _MockRepo:
-        def session(self) -> Any:
-            return _AsyncCtx(mock_session)
-
-    client = PaperExchangeClient(repository=cast(Repository, _MockRepo()))
-    result = await client._resolve_instrument_public_ids(["BTC/USD"], "kraken")
-    assert result == []
+    client = PaperExchangeClient(repository=future_catalog_repo)
+    symbols = ["BTC-USD", "NOPE"]
+    assert await client._resolve_instrument_public_ids(symbols, "kraken") == ["kraken-btc"]
+    assert await client._resolve_instrument_public_ids(["BTC-USD"], "walutomat") == []
 
 
 @pytest.mark.asyncio
