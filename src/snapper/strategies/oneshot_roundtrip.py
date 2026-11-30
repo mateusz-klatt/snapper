@@ -29,6 +29,7 @@ from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import MarketDataTypeEnum
+from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
@@ -337,12 +338,19 @@ class OneShotRoundtrip(BaseStrategy):
         if self.msg_publisher is None:
             logger.error("One-shot round trip {} lost its publisher after commit", self.name)
             return
+        exchange = _order_exchange(envelope.exchange)
+        if exchange is None:
+            logger.error(
+                "One-shot round trip {} refused a non-order venue before publish", self.name
+            )
+            return
         if not self._price_is_fresh(envelope):
             logger.error("One-shot round trip {} price was stale before publish", self.name)
             return
         try:
             await self.msg_publisher.send(
-                self._signal_topic_for(envelope.instrument), self._signal_payload(envelope)
+                self._signal_topic_for(envelope.instrument),
+                self._signal_payload(envelope, exchange),
             )
         except Exception:
             logger.exception("One-shot round trip {} publish failed", self.name)
@@ -366,11 +374,12 @@ class OneShotRoundtrip(BaseStrategy):
         )
         return fresh is not None and fresh == envelope.price
 
-    def _signal_payload(self, envelope: PublishedSignal) -> SignalData:
+    def _signal_payload(self, envelope: PublishedSignal, exchange: OrderExchange) -> SignalData:
         """Build the bus payload from the committed envelope.
 
         Args:
             envelope: The envelope returned after the claim committed.
+            exchange: Order venue named by that envelope.
 
         Returns:
             The signal for the envelope's scope.
@@ -385,7 +394,7 @@ class OneShotRoundtrip(BaseStrategy):
             strength=envelope.strength,
             reason=envelope.reason,
             price=envelope.price,
-            exchange=ExchangeEnum(envelope.exchange),
+            exchange=exchange,
             strategy_name=self.name,
             fired_at=envelope.fired_at,
             wallet_public_id=envelope.wallet_public_id,
@@ -405,6 +414,24 @@ class OneShotRoundtrip(BaseStrategy):
         if snapshot.instrument != self.outputs[0] or snapshot.venue != str(self.exchange):
             return
         self._price = snapshot
+
+
+def _order_exchange(value: str) -> OrderExchange | None:
+    """Return the envelope venue when it can accept an order.
+
+    Args:
+        value: Exchange stored on the committed envelope.
+
+    Returns:
+        The order exchange, or None when the name cannot place an order.
+    """
+    venues: dict[str, OrderExchange] = {
+        ExchangeEnum.PAPER: ExchangeEnum.PAPER,
+        ExchangeEnum.KRAKEN: ExchangeEnum.KRAKEN,
+        ExchangeEnum.KRAKEN_FUTURES: ExchangeEnum.KRAKEN_FUTURES,
+        ExchangeEnum.WALUTOMAT: ExchangeEnum.WALUTOMAT,
+    }
+    return venues.get(value)
 
 
 def _snapshot(

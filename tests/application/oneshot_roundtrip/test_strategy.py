@@ -1,5 +1,6 @@
 """Strategy construction, price gates, and publication."""
 
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -362,6 +363,36 @@ async def test_start_supervises_and_stop_joins_the_poll(
     await strategy.stop()
     idle = _strategy(monkeypatch)
     await idle.stop()
+
+
+async def test_poll_refuses_a_non_order_venue(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed envelope for a venue that cannot take orders is not published.
+
+    Given: A fresh Kraken price and an envelope whose exchange cannot place an order.
+    When: The poll returns that envelope.
+    Then: Nothing is sent.
+    """
+    strategy = _strategy(monkeypatch)
+    _bind(monkeypatch, repo)
+    refused = replace(await _arm(strategy), exchange="polygon")
+    sent: list[SignalData] = []
+
+    async def claimed(repository: object, request: object) -> AdvanceResult:
+        del repository, request
+        return AdvanceResult(refused, "buy_sent", None)
+
+    async def send(topic: str, payload: SignalData) -> None:
+        del topic
+        sent.append(payload)
+
+    publisher = type("Publisher", (), {"tracker": SequenceTracker()})()
+    publisher.send = send
+    strategy.msg_publisher = publisher
+    monkeypatch.setattr("snapper.strategies.oneshot_roundtrip.advance_oneshot", claimed)
+    await strategy._poll_once()
+    assert sent == []
 
 
 async def test_poll_publishes_only_the_committed_envelope(
