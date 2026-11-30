@@ -260,6 +260,30 @@ class CandleVersionRow(CandleUpsertRow):
     id: int
 
 
+type CandleArchiveKey = tuple[int, str, datetime, datetime, str, int, str, datetime, str]
+"""Candle id, temporal metadata, instrument, open time, and timeframe for an exact purge."""
+
+type CandleArchiveRow = tuple[
+    int,
+    str,
+    datetime,
+    datetime,
+    str,
+    int,
+    str,
+    datetime,
+    str,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float | None,
+    int | None,
+]
+"""Physical id followed by the columns in candle audit CSV order."""
+
+
 class CandlePredecessor(TypedDict):
     """The exact current candle version a guarded correction was approved to replace.
 

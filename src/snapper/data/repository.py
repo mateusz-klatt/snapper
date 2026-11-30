@@ -402,6 +402,8 @@ from snapper.data.repository_types import ApnsAdmissionRequest
 from snapper.data.repository_types import ApnsAdmissionResult
 from snapper.data.repository_types import AtomicResolveResult
 from snapper.data.repository_types import CancelClaimResult
+from snapper.data.repository_types import CandleArchiveKey
+from snapper.data.repository_types import CandleArchiveRow
 from snapper.data.repository_types import CandleIdentityRow
 from snapper.data.repository_types import CandlePredecessor
 from snapper.data.repository_types import CandleRow
@@ -45085,38 +45087,66 @@ class DatabaseRepository:
         day_start: date,
         day_end: date,
         closed_only: bool = False,
-    ) -> list[tuple[Any, ...]]:
-        """Query candle versions for audit archive.
-
-        Returns all SCD2 versions (closed and/or active) within the
-        ``open_at`` date range.  Filters by ``open_at`` (candle time),
-        not ``timestamp`` (bus_time), so a correction at T+1 for a
-        candle at open_at=T archives with T's day.
+    ) -> list[CandleArchiveRow]:
+        """Query candle versions by their inclusive range of open dates.
 
         Args:
             instrument_public_id: Instrument to query.
             timeframe: Candle timeframe (e.g. ``1m``, ``1h``, ``1d``).
             day_start: First day (inclusive) of ``open_at`` range.
             day_end: Last day (inclusive) of ``open_at`` range.
-            closed_only: If True, only closed versions
-                (``known_to < now``).
+            closed_only: Restrict to versions with ``known_to < now``.
 
         Returns:
-            ``(id, public_id, timestamp, known_to, session_id,
-            sequence_id, instrument_public_id, open_at, timeframe,
-            open, high, low, close, volume, vwap, trades)`` tuples
-            sorted by ``(open_at, timestamp)``.
+            Audit rows ordered by open time and version timestamp.
         """
-        from_dt = datetime.combine(day_start, datetime.min.time(), tzinfo=UTC)
-        to_dt = datetime.combine(day_end + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-        conditions = [
-            Candle.instrument_public_id == instrument_public_id,
-            Candle.timeframe == timeframe,
-            Candle.open_at >= from_dt,
-            Candle.open_at < to_dt,
-        ]
+        conditions = self._candle_archive_open_days(day_start, day_end)
         if closed_only:
             conditions.append(Candle.known_to < datetime.now(UTC))
+        return self._select_candle_archive_rows(instrument_public_id, timeframe, conditions)
+
+    def get_closed_candle_versions_for_archive(
+        self,
+        instrument_public_id: str,
+        timeframe: str,
+        closed_window: tuple[datetime, datetime],
+        open_days: tuple[date, date] | None,
+    ) -> list[CandleArchiveRow]:
+        """Query closed candle versions with known_to in a half-open window.
+
+        Args:
+            instrument_public_id: Instrument to query.
+            timeframe: Candle timeframe.
+            closed_window: Inclusive lower and exclusive upper UTC instant.
+            open_days: Optional inclusive UTC dates for the candle's open time.
+
+        Returns:
+            Audit rows ordered by open time and version timestamp.
+        """
+        since, until = closed_window
+        conditions: list[ColumnElement[bool]] = [
+            Candle.known_to != KNOWN_TO_MAX,
+            Candle.known_to >= since,
+            Candle.known_to < until,
+        ]
+        if open_days is not None:
+            conditions.extend(self._candle_archive_open_days(*open_days))
+        return self._select_candle_archive_rows(instrument_public_id, timeframe, conditions)
+
+    @staticmethod
+    def _candle_archive_open_days(day_start: date, day_end: date) -> list[ColumnElement[bool]]:
+        """Build the UTC open_at bounds for a pair of inclusive dates."""
+        from_dt = datetime.combine(day_start, datetime.min.time(), tzinfo=UTC)
+        to_dt = datetime.combine(day_end + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+        return [Candle.open_at >= from_dt, Candle.open_at < to_dt]
+
+    def _select_candle_archive_rows(
+        self,
+        instrument_public_id: str,
+        timeframe: str,
+        conditions: Sequence[ColumnElement[bool]],
+    ) -> list[CandleArchiveRow]:
+        """Select the ordered candle audit columns used for CSV and purge."""
         cols = [
             Candle.id,
             Candle.public_id,
@@ -45135,11 +45165,56 @@ class DatabaseRepository:
             Candle.vwap,
             Candle.trades,
         ]
+        stmt = (
+            select(*cols)
+            .where(
+                Candle.instrument_public_id == instrument_public_id,
+                Candle.timeframe == timeframe,
+                *conditions,
+            )
+            .order_by(Candle.open_at, Candle.timestamp)
+        )
         with self.get_session() as session:
-            rows = session.execute(
-                select(*cols).where(*conditions).order_by(Candle.open_at, Candle.timestamp)
-            ).all()
-        return [tuple(r) for r in rows]
+            return [cast(CandleArchiveRow, tuple(row)) for row in session.execute(stmt)]
+
+    def delete_exported_closed_candles(self, keys: Sequence[CandleArchiveKey]) -> int:
+        """Delete the exact closed versions published by a windowed export.
+
+        The id alone can match another partition or a reused SQLite rowid.
+        Binding open times separately also allows partition pruning. The batch
+        size keeps the total bind count below SQLite's traditional limit.
+
+        Args:
+            keys: Id, provenance and natural key of each durably exported version.
+
+        Returns:
+            Number of rows actually deleted.
+        """
+        identity = tuple_(
+            Candle.id,
+            Candle.public_id,
+            Candle.timestamp,
+            Candle.known_to,
+            Candle.session_id,
+            Candle.sequence_id,
+            Candle.instrument_public_id,
+            Candle.open_at,
+            Candle.timeframe,
+        )
+        total = 0
+        with self.get_session() as session:
+            for i in range(0, len(keys), 90):
+                batch = keys[i : i + 90]
+                result = session.execute(
+                    delete(Candle).where(
+                        Candle.open_at.in_({key[7] for key in batch}),
+                        Candle.known_to != KNOWN_TO_MAX,
+                        identity.in_(batch),
+                    )
+                )
+                total += cast(CursorResult[tuple[()]], result).rowcount
+            session.commit()
+        return total
 
     def get_existing_archive_keys(
         self,
