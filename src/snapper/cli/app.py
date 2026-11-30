@@ -225,6 +225,7 @@ from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.strategies.cointegration import CointegrationPairs
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
 from snapper.strategies.macd import MACDCrossover
+from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from snapper.strategies.rsi import RSIReversion
 
 _egress_main: Callable[[list[str] | None], int] | None = None
@@ -234,7 +235,13 @@ try:
 except ImportError as exc:
     _egress_import_error = exc
 
-_REGISTERED_STRATEGIES = (RSIReversion, MACDCrossover, CointegrationPairs, HeartbeatConsult)
+_REGISTERED_STRATEGIES = (
+    RSIReversion,
+    MACDCrossover,
+    CointegrationPairs,
+    HeartbeatConsult,
+    OneShotRoundtrip,
+)
 
 _FORCE_UPDATE_HELP = "Force update even if recently updated"
 _CLI_SYMBOL_SOURCE_ALL_MAPPED = "all mapped"

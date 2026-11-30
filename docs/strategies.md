@@ -71,6 +71,40 @@ and commands submitted before the cap was deployed. Enable each live strategy
 after its cap and wallet scope are valid. A live configuration without a valid
 cap cannot be enabled or started.
 
+## One-shot round trip
+
+`OneShotRoundtrip` buys one configured base quantity and sells that quantity
+once. The managed process is registered disabled. An operator enables a named
+run only after choosing a fresh strategy name, one Kraken spot output, a
+wallet, an operator, `params.quantity`, and `parameters.max_order_base_qty`.
+The quantity has to be greater than zero and at most one, aligned to the
+venue lot, at least the venue minimum, and no larger than the cap. The
+strategy accepts live ticks or trades for that output, does not reassert
+targets, and is omitted from backtest selection.
+
+The journal stores one row per strategy name. Its phases are `buy_sent`,
+`buy_filled`, `sell_sent`, and `done`. A finished row keeps the outcome
+`success` or `incident`. The strategy writes the phase, the signal id, the
+deadline, and the signal row in one transaction, then publishes that
+committed signal. A lost or ambiguous publish is not retried, and the claim
+still counts. Each leg expires three minutes after it was claimed.
+
+The strategy does not retry a leg and does not cancel a working venue order.
+A partial fill, rejection, halt, stale price, cash-proof failure, leftover
+inventory, or deadline finishes the row as `done` with outcome `incident`.
+The process then stays idle until an operator disables it. The operator
+reconciles any remaining order or inventory, including a fill that arrives
+after the deadline. Cancelling a venue order that is still working is a
+separate operator action.
+
+The exit is one market sell with no leverage and `reduce_only` left false.
+That sell is sent only when the open wallet credential still matches the
+revision pinned when the buy was claimed, the wallet's spot anchor says
+cash, no leverage or borrow evidence is present, both legs paid fees in the
+quote asset, the position matches the pinned quantity, and the scope has no
+other live order. A price used for a claim has to be finite, positive,
+undelayed, and no older than 15 seconds at the source or at receipt.
+
 ## Creating Strategies
 
 ### Basic Structure

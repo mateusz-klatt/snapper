@@ -578,6 +578,12 @@ REJECTED, so a replayed frame can never execute after the mode later
 flips to `enabled`. Flipping to `enabled` is an explicit operator
 money-risk action.
 
+The one-shot round trip reads this same row. It claims a buy only while the
+mode is `enabled`. If the mode changes, or a halt is recorded for that
+wallet and strategy, the journal finishes as `incident` and any working
+venue order is left in place for the operator. See
+[One-shot round trip](strategies.md#one-shot-round-trip).
+
 ### Market Persist Policy
 
 Live market-data publishers publish ZMQ frames, while DB persistence is
