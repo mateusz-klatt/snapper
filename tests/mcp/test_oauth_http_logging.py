@@ -150,8 +150,9 @@ def test_access_log_redacts_the_authorize_query(prior_state: str) -> None:
     ``uvicorn.access`` disabled or non-propagating in the same test process.
     Every attribute it changes is restored afterwards.
 
-    Given the redaction filter and a handler attached directly to uvicorn's access
-    logger, after the logger was left default, disabled or non-propagating.
+    Given the redaction filter, a uvicorn HTTP scope whose ``raw_path`` is the
+    authorize path, and a handler attached directly to uvicorn's access logger,
+    after the logger was left default, disabled or non-propagating.
     When an authorize request line with a sentinel state is logged.
     Then the line keeps method, path and status, and neither state nor challenge appears.
     """
@@ -163,6 +164,7 @@ def test_access_log_redacts_the_authorize_query(prior_state: str) -> None:
     handler = _CapturingHandler()
     scope = {
         "path": "/api/mcp/authorize",
+        "raw_path": b"/api/mcp/authorize",
         "query_string": f"client_id=x&state={_SENTINEL_STATE}&code_challenge=c".encode(),
     }
     try:
