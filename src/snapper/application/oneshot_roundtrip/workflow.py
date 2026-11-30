@@ -75,7 +75,7 @@ from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository import begin_scd2_write
+from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import oneshot_leg_fill_events
 from snapper.data.repository import oneshot_scope_venue_max_id
 
@@ -111,7 +111,7 @@ async def advance_oneshot(
         A committed envelope when this call won a new claim.
     """
     async with repository.session() as session:
-        await begin_scd2_write(session)
+        await begin_process_config_write(session)
         row = await _lock_journal(session, repository.dialect_name, request.strategy_name)
         if row is None:
             return await _claim_buy(session, request)
@@ -136,7 +136,7 @@ async def admit_oneshot(
     if not await _journal_exists(repository, request.strategy_name):
         return _NOT_HANDLED
     async with repository.session() as session:
-        await begin_scd2_write(session)
+        await begin_process_config_write(session)
         row = await _lock_journal(session, repository.dialect_name, request.strategy_name)
         if row is None:
             return _NOT_HANDLED
