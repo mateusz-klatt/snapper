@@ -5,7 +5,7 @@ outcome. A filled buy stores the execution identity, the checkpoint
 watermark, and the proven long. Success requires both command ids and
 that buy proof. Downgrade refuses while any row exists, because dropping
 the table would make a used strategy name look unstarted after the table
-is created again. Revises 0075.
+is created again. Revises 0076.
 """
 
 from collections.abc import Sequence
@@ -24,8 +24,8 @@ from snapper.data.models import CK_ONESHOT_ROUNDTRIP_SUCCESS_COMMANDS
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
-revision: str = "0076"
-down_revision: str | None = "0075"
+revision: str = "0077"
+down_revision: str | None = "0076"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

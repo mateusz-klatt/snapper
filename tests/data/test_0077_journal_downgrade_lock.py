@@ -12,7 +12,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy.engine.url import make_url
 
-_MIGRATION = import_module("snapper.data.migrations.versions.0076_oneshot_roundtrip_journal")
+_MIGRATION = import_module("snapper.data.migrations.versions.0077_oneshot_roundtrip_journal")
 
 
 class _Driver:

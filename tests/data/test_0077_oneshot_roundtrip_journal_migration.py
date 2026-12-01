@@ -15,8 +15,8 @@ from snapper.data.models import OneshotRoundtripJournal
 _AT = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
 _TABLE = "oneshot_roundtrip_journal"
-_REVISION = "0076"
-_PREVIOUS = "0075"
+_REVISION = "0077"
+_PREVIOUS = "0076"
 
 
 def _config(path: Path) -> Config:
@@ -86,7 +86,7 @@ def _proof() -> dict[str, object]:
     }
 
 
-def test_0076_journal_round_trip_and_checks(migrated_db_path: Path) -> None:
+def test_0077_journal_round_trip_and_checks(migrated_db_path: Path) -> None:
     """Verify journal checks, exact values, and a downgrade that refuses claims.
 
     Given: An isolated SQLite database upgraded to the current head.
