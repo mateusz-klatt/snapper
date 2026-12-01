@@ -1098,6 +1098,16 @@ quarantine the affected VPN routes for 30 seconds, then the feed retries.
 See the [egress runbook](snapper-egress.md#deploy-ordering-and-one-shot-snapshots)
 for the readiness probe and one-shot snapshot behavior.
 
+### Executor egress
+
+Executors use the private whitelisted IP by default for orders, account
+calls, and the catalog and ticker reads they need for trading. Executor
+startup and order submission are independent of public VPN readiness.
+To prefer a VPN route for executor traffic, set the standalone database
+setting `executor_egress_via_vpn_pool` to the JSON boolean `true` and
+restart the executors. The default is `false`. Keep the private route
+whitelisted for use when the VPN pool has no eligible route.
+
 #### Dev-only public direct access
 
 **Production never sets this.** On a dev host, set the standalone DB

@@ -230,12 +230,14 @@ Routing depends on the reservation's **traffic class**
   Kraken WS sleeps until the next public quarantine release with a one-second
   minimum. The pool logs each exchange's wait start and end at WARNING and
   includes the elapsed and cumulative wait seconds at the end.
-- **Private** executor traffic is direct-first. Executors set
-  `egress_identity(traffic_class="private", owner="executor")`. A
-  healthy direct route wins, followed by the configured private fallback.
-  Kraken private REST mutations stay on the direct-only path. A private
-  WS connect error briefly quarantines direct so a subsequent reconnect
-  can use a configured private fallback.
+- **Executor** traffic uses the private, whitelisted IP by default.
+  Orders, account calls, catalog and ticker reads, and Walutomat
+  `marketBrief` all use the executor's routing policy. Set the standalone
+  database setting `executor_egress_via_vpn_pool` to the JSON boolean
+  `true` and restart the executor processes to prefer the VPN pool for
+  this traffic. The setting defaults to `false`. When no eligible VPN
+  route is available, the executor uses its private route so the public
+  pool's availability does not gate startup or order submission.
 
 Then enable the feed gate (DB setting `feed_egress_enabled=true`) if
 not already on, and restart both the API and the feed tier — the feed
