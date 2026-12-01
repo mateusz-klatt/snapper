@@ -8548,8 +8548,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         self._remove_filled_order(order_terminal, client_order_id, exchange_order_id, exchange_name)
 
-    async def _recovered_oneshot(self, client_order_id: str, exchange: OrderExchange) -> bool:
-        """Restore the journaled cash marker for an order adopted on restart."""
+    async def _recovered_oneshot(
+        self, client_order_id: str, exchange: OrderExchange
+    ) -> bool | None:
+        """Restore the journaled cash marker for an order adopted on restart.
+
+        Returns:
+            True or False once the journal answers. ``None`` when the lookup
+            failed, so the marker stays unknown and the next fill frame retries
+            instead of pinning non-exact accounting for the order's lifetime.
+        """
         if exchange != ExchangeEnum.KRAKEN or not isinstance(self.repository, SQLAlchemyRepository):
             return False
         try:
@@ -8560,7 +8568,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 client_order_id,
                 type(exc).__name__,
             )
-            return False
+            return None
 
     @staticmethod
     def _fill_economics_sound(size: float, price: float, side: str) -> bool:

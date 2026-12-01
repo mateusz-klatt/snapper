@@ -2247,7 +2247,8 @@ class TestFeeWatermark:
 
         Given: A recoverable Kraken fill and a database failure in the journal lookup.
         When: The executor books the fill.
-        Then: It records and publishes the fill with non-exact accounting.
+        Then: It records and publishes the fill, leaves the marker unknown so a
+            later frame retries, and classifies it once the journal answers.
         """
         ex = _make_sweep_executor()
         ex.repository = MagicMock(spec=SQLAlchemyRepository)
@@ -2262,9 +2263,14 @@ class TestFeeWatermark:
             await ex._book_correlated_fill(
                 self._execution(0.05), "ex-1", "cid-1", pending.request, "kraken"
             )
-        assert pending.oneshot is False
+        assert pending.oneshot is None
         ex._record_venue_event.assert_awaited_once()
         ex._publish_execution.assert_awaited_once()
+        with patch.object(base_module, "is_oneshot_client", AsyncMock(return_value=True)):
+            await ex._book_correlated_fill(
+                self._execution(0.10, cum_qty=1.0), "ex-1", "cid-1", pending.request, "kraken"
+            )
+        assert pending.oneshot is True
 
     @pytest.mark.asyncio
     async def test_publish_failure_keeps_published_fee_anchor(self) -> None:
