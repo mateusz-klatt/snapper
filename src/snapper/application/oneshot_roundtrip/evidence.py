@@ -8,6 +8,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import uuid7
 
+from sqlalchemy import select
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,12 +24,16 @@ from snapper.application.oneshot_roundtrip.constants import TERMINAL_ORDER_STATU
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_VENUE_STATUSES
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
+from snapper.core.candle_price import mark_is_stale
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import InstrumentSpec
+from snapper.data.models import MarketSnapshot
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
+from snapper.data.models import Tick
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
@@ -503,9 +508,9 @@ def fills_are_exact(
     """Classify the summed deltas of one terminal leg.
 
     An intermediate fill may be partial. The order status is judged
-    separately. Every non-zero fee on the execution rows must match the quote
-    asset, or ``USD`` when preserved leg venue events prove native quote-only
-    fees alongside ``fee_usd_equiv``.
+    separately. Each execution row's fee asset is verified individually against
+    its own matched ``VenueEvent`` native fee breakdown so a valid fill cannot
+    authorize an unproven ``USD`` or zero-breakdown sibling fill.
 
     Args:
         executions: Fills attributed to the command.
@@ -519,19 +524,10 @@ def fills_are_exact(
     """
     if not executions or any(execution.side != side for execution in executions):
         return "partial-fill"
+    if events is not None and not _events_identity_consistent(events):
+        return "fee-asset"
     expected = quote.casefold()
-    allow_zero_fee, allow_usd_equiv = (
-        _events_fee_summary(events, quote) if events is not None else (False, False)
-    )
-    if any(
-        not _execution_fee_valid(
-            execution,
-            expected,
-            allow_usd_equiv=allow_usd_equiv,
-            allow_zero_fee=allow_zero_fee,
-        )
-        for execution in executions
-    ):
+    if any(not _execution_fee_valid(execution, expected, events) for execution in executions):
         return "fee-asset"
     total = sum((execution_size(execution) for execution in executions), Decimal(0))
     if total != quantity:
@@ -539,53 +535,69 @@ def fills_are_exact(
     return "ready"
 
 
-def _events_fee_summary(events: list[VenueEvent], quote: str) -> tuple[bool, bool]:
-    """Summarize whether preserved fill events prove quote-only or zero fees.
+def _events_identity_consistent(events: list[VenueEvent]) -> bool:
+    """Return whether leg events agree on non-empty client and venue order ids."""
+    clients = {event.client_order_id for event in events if event.client_order_id}
+    exchanges = {event.exchange_order_id for event in events if event.exchange_order_id}
+    return len(clients) <= 1 and len(exchanges) <= 1
 
-    Args:
-        events: Fill events matched to the leg.
-        quote: Expected quote asset.
 
-    Returns:
-        Tuple of ``(all_valid_quote_or_zero, has_nonzero_quote_fee)``.
-    """
-    if not events:
-        return False, False
-    expected = quote.casefold()
-    has_quote_fee = False
-    for event in events:
-        assets = _fee_assets(event.payload_json)
-        if assets is None or any(asset.casefold() != expected for asset in assets):
-            return False, False
-        if assets:
-            has_quote_fee = True
-    return True, has_quote_fee
+def _matching_fill_events(execution: Execution, events: list[VenueEvent]) -> list[VenueEvent]:
+    """Match an execution row to its own preserved venue event by exec or trade id."""
+    if execution.exec_id:
+        return [
+            event
+            for event in events
+            if event.exec_id == execution.exec_id
+            and not (execution.trade_id and event.trade_id and event.trade_id != execution.trade_id)
+        ]
+    if execution.trade_id:
+        return [event for event in events if event.trade_id == execution.trade_id]
+    return []
+
+
+def _event_proves_fee(event: VenueEvent, expected: str, *, non_zero: bool) -> bool:
+    """Return whether one fill event proves quote-only (or zero) native fees."""
+    assets = _fee_assets(event.payload_json)
+    if assets is None or (non_zero and not assets):
+        return False
+    return all(asset.casefold() == expected for asset in assets)
 
 
 def _execution_fee_valid(
     execution: Execution,
     expected: str,
-    *,
-    allow_usd_equiv: bool,
-    allow_zero_fee: bool,
+    events: list[VenueEvent] | None,
 ) -> bool:
-    """Return whether one execution row's fee asset is admissible.
+    """Return whether one execution row's fee asset matches its own native proof.
 
     Args:
         execution: Durable fill row.
         expected: Casefolded quote asset.
-        allow_usd_equiv: Whether preserved events prove native quote fees.
-        allow_zero_fee: Whether preserved events prove zero or quote-only fees.
+        events: Preserved leg fill events, or None when called without event context.
 
     Returns:
-        True when the stored fee asset matches the native proof.
+        True when the stored fee asset matches the native proof for this fill.
     """
     folded = execution.fee_asset.casefold()
-    if folded == expected:
-        return True
-    if allow_usd_equiv and folded == "usd":
-        return True
-    return allow_zero_fee and folded == "" and execution.fee == 0
+    if events is None:
+        return folded == expected
+    matched = _matching_fill_events(execution, events)
+    if not matched:
+        return (
+            folded == expected
+            and folded != "usd"
+            and not execution.exec_id
+            and not execution.trade_id
+        )
+    if folded in {expected, "usd"}:
+        non_zero = folded == "usd" or execution.fee != 0
+        return all(_event_proves_fee(event, expected, non_zero=non_zero) for event in matched)
+    return (
+        folded == ""
+        and execution.fee == 0
+        and all(_event_proves_fee(event, expected, non_zero=False) for event in matched)
+    )
 
 
 def fill_event_total(events: list[VenueEvent], quantity: Decimal) -> str:
@@ -613,6 +625,20 @@ def fill_event_total(events: list[VenueEvent], quantity: Decimal) -> str:
     return "ready"
 
 
+def _event_has_valid_quote_fee(event: VenueEvent, base: str, quote: str) -> bool:
+    """Return whether one venue fill event carries quote-only or explicitly zero fees."""
+    assets = _fee_assets(event.payload_json)
+    if assets is None:
+        return False
+    if not assets and event.fee is not None and event.fee != 0:
+        return False
+    for asset in assets:
+        folded = asset.casefold()
+        if folded == base.casefold() or folded != quote.casefold():
+            return False
+    return True
+
+
 def native_fees_are_quote(events: list[VenueEvent], instrument: str) -> str:
     """Require the preserved per-asset fee list to be quote-only.
 
@@ -627,14 +653,10 @@ def native_fees_are_quote(events: list[VenueEvent], instrument: str) -> str:
     quote = quote_asset(instrument)
     if base is None or quote is None or not events:
         return "spec" if base is None or quote is None else "fee-asset"
-    for event in events:
-        assets = _fee_assets(event.payload_json)
-        if assets is None:
-            return "fee-asset"
-        for asset in assets:
-            folded = asset.casefold()
-            if folded == base.casefold() or folded != quote.casefold():
-                return "fee-asset"
+    if not _events_identity_consistent(events):
+        return "fee-asset"
+    if any(not _event_has_valid_quote_fee(event, base, quote) for event in events):
+        return "fee-asset"
     return "ready"
 
 
@@ -807,21 +829,112 @@ async def loaded_revision(
     return await read_loaded_credential_witness(session, wallet_public_id, exchange)
 
 
-def required_buy_quote(quantity: Decimal, price: float | None) -> Decimal | None:
-    """Return the quote balance needed for a buy notional, fee, and buffer.
+def _fresh_row_ask(
+    observed_at: datetime | None, ask: float | None, now: datetime
+) -> tuple[datetime, float] | None:
+    """Return a valid executable ask when within the stale-mark threshold."""
+    if observed_at is None or observed_at.tzinfo is None:
+        return None
+    if observed_at > now or mark_is_stale(observed_at, now):
+        return None
+    if ask is None or not math.isfinite(ask) or ask <= 0:
+        return None
+    return observed_at, ask
+
+
+def _select_fresher_ask(
+    tick_cand: tuple[datetime, float] | None,
+    snap_cand: tuple[datetime, float] | None,
+) -> float | None:
+    """Return the newer fresh ask, breaking timestamp ties conservatively high."""
+    if tick_cand is None:
+        return None if snap_cand is None else snap_cand[1]
+    if snap_cand is None or tick_cand[0] > snap_cand[0]:
+        return tick_cand[1]
+    if snap_cand[0] > tick_cand[0]:
+        return snap_cand[1]
+    return max(tick_cand[1], snap_cand[1])
+
+
+async def _fresh_buy_ask(session: AsyncSession, request: RoundtripRequest) -> float | None:
+    """Return the freshest durable ask no older than ``STALENESS_THRESHOLD_SECONDS``.
+
+    Chooses option (b) — market order execution gated against fresh best-ask
+    evidence plus fee and buffer — over a plain GTC limit order because
+    ``TradeCommand`` carries no IOC time-in-force and ``OneShotRoundtrip`` never
+    cancels resting venue orders.
+    """
+    instrument_id = await instrument_public_id(session, request.instrument, request.exchange)
+    if instrument_id is None:
+        return None
+    snapshot = await session.scalar(
+        select(MarketSnapshot).where(
+            MarketSnapshot.instrument_public_id == instrument_id,
+            MarketSnapshot.known_to == KNOWN_TO_MAX,
+        )
+    )
+    tick = await session.scalar(
+        select(Tick)
+        .where(
+            Tick.instrument_public_id == instrument_id,
+            Tick.known_to == KNOWN_TO_MAX,
+        )
+        .order_by(Tick.timestamp.desc(), Tick.id.desc())
+        .limit(1)
+    )
+    snap_cand = (
+        _fresh_row_ask(snapshot.timestamp, snapshot.ask, request.now)
+        if snapshot is not None
+        else None
+    )
+    tick_cand = _fresh_row_ask(tick.timestamp, tick.ask, request.now) if tick is not None else None
+    return _select_fresher_ask(tick_cand, snap_cand)
+
+
+async def _bound_ask_price(session: AsyncSession, request: RoundtripRequest) -> float | None:
+    """Return the executable ask bound from fresh DB quotes and the poll snapshot."""
+    if request.price_source_at is not None and (
+        request.price_source_at.tzinfo is None
+        or request.price_source_at > request.now
+        or mark_is_stale(request.price_source_at, request.now)
+    ):
+        return None
+    if request.ask_price is not None and (
+        not math.isfinite(request.ask_price) or request.ask_price <= 0
+    ):
+        return None
+    fresh_ask = await _fresh_buy_ask(session, request)
+    if fresh_ask is None:
+        return None
+    return fresh_ask if request.ask_price is None else max(fresh_ask, request.ask_price)
+
+
+def required_buy_quote(
+    quantity: Decimal, price: float | None, ask_price: float | None = None
+) -> Decimal | None:
+    """Return the quote balance needed for buy notional, best ask, fee, and buffer.
+
+    Sizes an unpriced market BUY against the worst of reference ``price`` and
+    executable ``ask_price`` plus ``BUY_FEE_RATE`` and ``BUY_CASH_BUFFER_RATE``.
 
     Args:
         quantity: Requested base quantity.
-        price: Current live reference price.
+        price: Reference price carried by the signal or poll.
+        ask_price: Fresh executable best ask bound when resolved.
 
     Returns:
         Minimum required free quote balance, or None when inputs are invalid.
     """
     if not quantity.is_finite() or quantity <= 0:
         return None
-    if price is None or not math.isfinite(price) or price <= 0:
+    if price is None or isinstance(price, bool) or not math.isfinite(price) or price <= 0:
         return None
-    notional = quantity * Decimal(str(price))
+    bound = Decimal(str(price))
+    if ask_price is not None:
+        if isinstance(ask_price, bool) or not math.isfinite(ask_price) or ask_price <= 0:
+            return None
+        bound = max(bound, Decimal(str(ask_price)))
+    notional = quantity * bound
     return notional * (Decimal(1) + BUY_FEE_RATE + BUY_CASH_BUFFER_RATE)
 
 
@@ -830,7 +943,11 @@ async def positive_cash_proof(
     request: RoundtripRequest,
     revision: tuple[str, datetime],
 ) -> bool:
-    """Return whether cash-only funds cover the buy notional, fee, and buffer.
+    """Return whether cash-only funds cover the buy best-ask bound, fee, and buffer.
+
+    Requires fresh DB ask evidence (``Tick`` or ``MarketSnapshot`` no older than
+    ``STALENESS_THRESHOLD_SECONDS``) at both claim time and admission time so a
+    market BUY cannot spend past attested free quote cash.
 
     Args:
         session: Caller-owned transaction.
@@ -838,10 +955,15 @@ async def positive_cash_proof(
         revision: Loaded credential public id and timestamp.
 
     Returns:
-        True when the revision is attested and fresh venue balances prove
-        enough free quote funds with no base inventory or open margin position.
+        True when the revision is attested, fresh ask evidence exists, and
+        venue balances cover the required quote balance with zero base inventory.
     """
-    required = required_buy_quote(request.quantity, request.price)
+    bound_ask = await _bound_ask_price(session, request)
+    required = (
+        None
+        if bound_ask is None
+        else required_buy_quote(request.quantity, request.price, bound_ask)
+    )
     if required is None:
         return False
     attested_at = await _cash_revision(

@@ -297,6 +297,7 @@ class OneShotRoundtrip(BaseStrategy):
             self._price, now, exchange=str(self.exchange), instrument=self.outputs[0]
         )
         source_at = None if self._price is None or price is None else self._price.source_at
+        ask_price = None if self._price is None or price is None else self._price.ask
         return RoundtripRequest(
             strategy_name=self.name,
             exchange=str(self.exchange),
@@ -317,6 +318,7 @@ class OneShotRoundtrip(BaseStrategy):
                 strategy_tag=None,
             ),
             price_source_at=source_at,
+            ask_price=ask_price,
         )
 
     def _signal_ids(self) -> SignalIds:
@@ -439,6 +441,8 @@ def _snapshot(
     source_at: datetime,
     frame: tuple[str, bool, str, str],
     replay: tuple[datetime | None, datetime | None],
+    *,
+    ask: float | None = None,
 ) -> PriceSnapshot | None:
     """Build a snapshot when the price is finite and positive.
 
@@ -447,6 +451,7 @@ def _snapshot(
         source_at: Venue time of the frame.
         frame: Origin, delayed flag, payload venue, and payload instrument.
         replay: Replay window start and end. Either side may be absent.
+        ask: Optional executable best ask carried on tick updates.
 
     Returns:
         The snapshot, or None when the price cannot be used.
@@ -465,6 +470,7 @@ def _snapshot(
         replay_window_end=replay[1],
         venue=venue,
         instrument=instrument,
+        ask=_positive_price(ask),
     )
 
 
@@ -485,6 +491,7 @@ def _tick_snapshot(tick: TickData) -> PriceSnapshot | None:
         tick.source_at,
         (tick.origin, tick.is_delayed, str(tick.exchange), tick.instrument),
         (tick.replay_window_start, tick.replay_window_end),
+        ask=tick.ask,
     )
 
 

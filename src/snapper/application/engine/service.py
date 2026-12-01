@@ -27,6 +27,7 @@ from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
+from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
@@ -34,6 +35,7 @@ from snapper.application.portfolio.fill_booking import resolve_position_quantity
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -298,6 +300,7 @@ class TradingEngineService:
     entry_price: float | None
     instrument_specs: dict[str, InstrumentSpec]
     order_in_flight: bool
+    last_sizing_refusal_reason: str | None = None
     seen_exec_ids: OrderedDict[str, None]
 
     def __init__(
@@ -365,6 +368,7 @@ class TradingEngineService:
         self.entry_price: float | None = None
         self.instrument_specs = instrument_specs or {}
         self.order_in_flight = False
+        self.last_sizing_refusal_reason = None
         self._pending_client_order_id: str | None = None
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
         self._in_flight_since: float | None = None
@@ -861,17 +865,21 @@ class TradingEngineService:
         """Snap once and admit the exact quantity that will be serialized."""
         lot = self._live_lot()
         if lot is None:
+            self.last_sizing_refusal_reason = "instrument-spec"
             self._log_live_refusal(policy, quantity, "missing or unsupported live instrument specs")
             return None
         snapped = _snap_live_quantity(quantity, lot)
         if snapped <= 0:
+            self.last_sizing_refusal_reason = "lot-zero"
             return None
         reason = self._live_refusal_reason(snapped, policy)
         if reason is not None:
+            self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, snapped, reason)
             return None
         serialized = float(snapped)
         if Decimal(str(serialized)) != snapped:
+            self.last_sizing_refusal_reason = "float-roundtrip"
             self._log_live_refusal(policy, snapped, "quantity cannot round-trip through Float")
             return None
         return _LiveQuantity(snapped, serialized)
@@ -880,6 +888,7 @@ class TradingEngineService:
         self, size: float | _LiveQuantity, policy: LiveStrategyOrderPolicy | None
     ) -> float | None:
         """Recheck live admission before allocating any order identity."""
+        self.last_sizing_refusal_reason = None
         if self.exchange == ExchangeEnum.PAPER:
             if isinstance(size, _LiveQuantity):
                 raise TypeError("Paper orders require a paper quantity")
@@ -887,15 +896,58 @@ class TradingEngineService:
         if not isinstance(size, _LiveQuantity):
             quantity = Decimal(str(size))
             if not quantity.is_finite() or quantity <= 0:
+                self.last_sizing_refusal_reason = "invalid-quantity"
                 self._log_live_refusal(policy, quantity, "invalid live order quantity")
                 return None
             prepared = self._prepare_live_quantity(quantity, policy)
             return prepared.serialized if prepared is not None else None
         reason = self._live_refusal_reason(size.exact, policy)
         if reason is not None:
+            self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, size.exact, reason)
             return None
         return size.serialized
+
+    async def refuse_claimed_oneshot_signal(
+        self,
+        policy: LiveStrategyOrderPolicy | None,
+        signal_public_id: str | None,
+        reason: str,
+    ) -> bool:
+        """Close an unclaimed one-shot leg as an incident after a live refusal.
+
+        Args:
+            policy: Resolved live policy identifying a one-shot strategy.
+            signal_public_id: Claimed signal identifier from the signal envelope.
+            reason: Concise incident reason written to the journal.
+
+        Returns:
+            True when an unclaimed active leg transitioned to an incident.
+        """
+        if (
+            policy is None
+            or policy.registry_name != "oneshot_roundtrip"
+            or not signal_public_id
+            or self._repository is None
+            or not self.wallet_public_id
+        ):
+            return False
+        from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+
+        refusal = SignalRefusal(
+            strategy_name=policy.strategy_name,
+            signal_public_id=signal_public_id,
+            wallet_public_id=self.wallet_public_id,
+            exchange=str(self.exchange),
+            instrument=self.instrument,
+            shard_key=self._shard_key,
+            reason=reason,
+            ownership=self._ownership,
+        )
+        try:
+            return await refuse_oneshot_signal(self._repository, refusal)
+        except (ShardOwnershipError, RoundtripStoreError):
+            return False
 
     async def _send_order(
         self,
@@ -910,6 +962,11 @@ class TradingEngineService:
         policy = options.get("policy")
         quantity = self._send_quantity(size, policy)
         if quantity is None:
+            provenance = options.get("provenance")
+            signal_id = provenance.signal_public_id if provenance is not None else None
+            await self.refuse_claimed_oneshot_signal(
+                policy, signal_id, self.last_sizing_refusal_reason or "live-quantity"
+            )
             return None
         if policy is not None and policy.registry_name == "oneshot_roundtrip":
             return await self._dispatch_oneshot_order(side, quantity, price, options)
@@ -970,10 +1027,20 @@ class TradingEngineService:
             The dispatch ids when the journal inserted a command, otherwise None.
         """
         policy = options.get("policy")
+        provenance = options.get("provenance") or _StrategyOrderProvenance()
         if policy is None or self._repository is None or not self.wallet_public_id:
             self._log_live_refusal(policy, Decimal(str(quantity)), "one-shot order is unavailable")
+            await self.refuse_claimed_oneshot_signal(
+                policy, provenance.signal_public_id, "oneshot-unavailable"
+            )
             return None
-        notional = await self._quote_oneshot_notional(side, quantity, policy)
+        try:
+            notional = await self._quote_oneshot_notional(side, quantity, policy)
+        except CapsViolationError:
+            await self.refuse_claimed_oneshot_signal(
+                policy, provenance.signal_public_id, "caps-violation"
+            )
+            raise
         result = await self._admit_oneshot_order(side, quantity, price, options, notional)
         if result is None or not result.handled or result.client_order_id is None:
             return None
@@ -1242,7 +1309,9 @@ class TradingEngineService:
         Returns:
             A prepared order if the target warrants an eligible submission.
         """
+        self.last_sizing_refusal_reason = None
         if self.order_in_flight:
+            self.last_sizing_refusal_reason = "order-in-flight"
             logger.warning(
                 f"Order {self.pending_client_order_id} still in flight for "
                 f"{self.instrument}, dropping signal"
@@ -1281,34 +1350,51 @@ class TradingEngineService:
             self.peak_equity,
         )
 
+    def _live_opening_qty(
+        self,
+        opening: Decimal,
+        closing: Decimal,
+        current_price: float,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> Decimal:
+        """Apply synthetic cash caps to opening size except for live one-shot BUYs."""
+        if opening <= 0:
+            return opening
+        if policy is not None and policy.registry_name == "oneshot_roundtrip":
+            return opening
+        allowed = self._cap_opening_size(
+            float(opening), current_price, float(closing) * current_price
+        )
+        return min(opening, Decimal(str(allowed)))
+
     def _prepare_live_order(
         self, desired_units: float, current_price: float, policy: LiveStrategyOrderPolicy | None
     ) -> PreparedStrategyOrder | None:
         """Combine the closing and cash-limited opening quantities before lot snapping."""
         position = self.position_qty
         if not all(isfinite(value) for value in (position, desired_units, current_price)):
+            self.last_sizing_refusal_reason = "invalid-sizing"
             self._log_live_refusal(policy, Decimal("NaN"), "invalid live sizing inputs")
             return None
         equity = self.portfolio.cash + position * current_price
         peak = max(self.peak_equity, equity)
-        is_oneshot = policy is not None and policy.registry_name == "oneshot_roundtrip"
         with localcontext(_LIVE_DECIMAL_CONTEXT):
             exact_position = self._live_sizing_position(position, desired_units, policy)
             delta = Decimal(str(desired_units)) - exact_position
             if abs(delta) < Decimal("1e-12"):
+                self.last_sizing_refusal_reason = "target-reached"
                 return None
             closing = (
                 min(abs(exact_position), abs(delta)) if exact_position * delta < 0 else Decimal(0)
             )
             opening = abs(delta) - closing
-            if opening > 0 and not is_oneshot:
-                if self.risk.can_open_new_trade(equity, peak):
-                    allowed = self._cap_opening_size(
-                        float(opening), current_price, float(closing) * current_price
-                    )
-                    opening = min(opening, Decimal(str(allowed)))
-                else:
-                    opening = Decimal(0)
+            if opening > 0 and not self.risk.can_open_new_trade(equity, peak):
+                if closing <= 0:
+                    self.last_sizing_refusal_reason = "drawdown"
+                    self._log_live_refusal(policy, opening, "drawdown limit reached")
+                    return None
+                opening = Decimal(0)
+            opening = self._live_opening_qty(opening, closing, current_price, policy)
             size = self._prepare_live_quantity(closing + opening, policy)
         if size is None:
             return None
@@ -1355,10 +1441,17 @@ class TradingEngineService:
         """
         prepared = options.get("prepared")
         policy = options.get("policy")
+        signal_public_id = options.get("signal_public_id")
         if prepared is None:
             self._check_in_flight_timeout()
             prepared = self.prepare_desired_units(desired_units, current_price, policy)
-        if prepared is None or not self._prepared_order_is_current(prepared, policy):
+            if prepared is None:
+                await self.refuse_claimed_oneshot_signal(
+                    policy, signal_public_id, self.last_sizing_refusal_reason or "sizing"
+                )
+                return None
+        if not self._prepared_order_is_current(prepared, policy):
+            await self.refuse_claimed_oneshot_signal(policy, signal_public_id, "stale-prepared")
             return None
         reason = "engine-buy" if prepared.side == TradeSideEnum.BUY else "engine-sell"
         dispatch = await self._send_order(
@@ -1373,7 +1466,7 @@ class TradingEngineService:
             ai_review_dispatch_version=options.get("ai_review_dispatch_version"),
             grouped_correlation_id=options.get("grouped_correlation_id"),
             provenance=_StrategyOrderProvenance(
-                signal_public_id=options.get("signal_public_id"),
+                signal_public_id=signal_public_id,
                 origin=options.get("origin", "live"),
                 replay_window_start=options.get("replay_window_start"),
                 replay_window_end=options.get("replay_window_end"),

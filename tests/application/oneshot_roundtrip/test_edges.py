@@ -15,18 +15,23 @@ from snapper.application.oneshot_roundtrip.evidence import checkpoint_reports_op
 from snapper.application.oneshot_roundtrip.evidence import execution_identity
 from snapper.application.oneshot_roundtrip.evidence import execution_size
 from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
+from snapper.application.oneshot_roundtrip.evidence import native_fees_are_quote
 from snapper.application.oneshot_roundtrip.evidence import persisted_buy_proof
 from snapper.application.oneshot_roundtrip.evidence import quote_asset
 from snapper.application.oneshot_roundtrip.records import PriceSnapshot
 from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostError
+from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import _advance_row
 from snapper.application.oneshot_roundtrip.workflow import _lock_journal
 from snapper.application.oneshot_roundtrip.workflow import _unused_ids
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.partitioning import ShardOwnershipError
 from snapper.data.models import Execution
 from snapper.data.models import InstrumentSpec
+from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import Setting
@@ -42,13 +47,16 @@ from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import persist
+from tests.application.oneshot_roundtrip.support import record_venue_observation
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.support import shard_key
+from tests.application.oneshot_roundtrip.test_review_fixes import _prove
 
 
 def test_price_and_text_helpers_reject_unusable_evidence() -> None:
@@ -177,23 +185,190 @@ def test_spec_order_and_fill_evidence_fails_closed() -> None:
     large = Execution(status="filled", side="buy", fee_asset="EUR", size=1.0)
     assert fills_are_exact([large], QUANTITY, "EUR", "buy") == "quantity-mismatch"
     usd_exec = Execution(
-        status="filled", side="buy", fee=0.011, fee_asset="USD", size=float(QUANTITY)
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        status="filled",
+        side="buy",
+        fee=0.011,
+        fee_asset="USD",
+        size=float(QUANTITY),
     )
-    eur_event = VenueEvent(payload_json='[{"asset": "EUR", "quantity": "0.01"}]')
-    btc_event = VenueEvent(payload_json='[{"asset": "BTC", "quantity": "0.000001"}]')
-    empty_event = VenueEvent(payload_json="[]")
+    eur_event = VenueEvent(
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    btc_event = VenueEvent(
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "BTC", "quantity": "0.000001"}]',
+    )
+    empty_event = VenueEvent(
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        client_order_id="cid-1",
+        payload_json="[]",
+    )
     assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy") == "fee-asset"
     assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [eur_event]) == "ready"
     assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", []) == "fee-asset"
     assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [empty_event]) == "fee-asset"
     assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [btc_event]) == "fee-asset"
     assert fills_are_exact([fee], QUANTITY, "EUR", "buy", [eur_event]) == "fee-asset"
-    zero_exec = Execution(status="filled", side="buy", fee=0.0, fee_asset="", size=float(QUANTITY))
-    nonzero_blank = Execution(
-        status="filled", side="buy", fee=0.01, fee_asset="", size=float(QUANTITY)
+    zero_exec = Execution(
+        exec_id="exec-zero-1",
+        status="filled",
+        side="buy",
+        fee=0.0,
+        fee_asset="",
+        size=float(QUANTITY),
     )
-    assert fills_are_exact([zero_exec], QUANTITY, "EUR", "buy", [empty_event]) == "ready"
-    assert fills_are_exact([nonzero_blank], QUANTITY, "EUR", "buy", [empty_event]) == "fee-asset"
+    zero_event = VenueEvent(
+        exec_id="exec-zero-1",
+        client_order_id="cid-1",
+        payload_json="[]",
+    )
+    nonzero_blank = Execution(
+        exec_id="exec-nz-1",
+        status="filled",
+        side="buy",
+        fee=0.01,
+        fee_asset="",
+        size=float(QUANTITY),
+    )
+    nonzero_event = VenueEvent(
+        exec_id="exec-nz-1",
+        client_order_id="cid-1",
+        payload_json="[]",
+    )
+    assert fills_are_exact([zero_exec], QUANTITY, "EUR", "buy", [zero_event]) == "ready"
+    assert fills_are_exact([nonzero_blank], QUANTITY, "EUR", "buy", [nonzero_event]) == "fee-asset"
+
+
+def test_per_fill_fee_proof_rejects_mixed_partials_and_conflicting_identities() -> None:
+    """Require per-fill event matching and reject conflicting client or venue order ids.
+
+    Given: Mixed EUR and unproven-USD partial fills, conflicting client_order_id
+        or trade_id events, mismatched exchange_order_ids, and unproven non-zero events.
+    When: Checking fills_are_exact and native_fees_are_quote.
+    Then: Every ambiguous or conflicting case returns fee-asset while matched
+        trade_id USD normalization succeeds.
+    """
+    usd_exec = Execution(
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        status="filled",
+        side="buy",
+        fee=0.011,
+        fee_asset="USD",
+        size=float(QUANTITY),
+    )
+    eur_event = VenueEvent(
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    half = float(QUANTITY / 2)
+    partial_eur = Execution(
+        exec_id="exec-p1",
+        status="partial",
+        side="buy",
+        fee=0.005,
+        fee_asset="EUR",
+        size=half,
+    )
+    partial_usd = Execution(
+        exec_id="exec-p2",
+        status="filled",
+        side="buy",
+        fee=0.006,
+        fee_asset="USD",
+        size=half,
+    )
+    p1_eur_event = VenueEvent(
+        exec_id="exec-p1",
+        client_order_id="cid-mix",
+        payload_json='[{"asset": "EUR", "quantity": "0.005"}]',
+    )
+    p2_empty_event = VenueEvent(
+        exec_id="exec-p2",
+        client_order_id="cid-mix",
+        payload_json="[]",
+    )
+    assert (
+        fills_are_exact(
+            [partial_eur, partial_usd],
+            QUANTITY,
+            "EUR",
+            "buy",
+            [p1_eur_event, p2_empty_event],
+        )
+        == "fee-asset"
+    )
+    assert fills_are_exact([partial_eur, partial_usd], QUANTITY, "EUR", "buy", [p1_eur_event]) == (
+        "fee-asset"
+    )
+    conflict_coid = VenueEvent(
+        exec_id="exec-usd-1",
+        trade_id="trade-usd-1",
+        client_order_id="other-cid",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [eur_event, conflict_coid]) == (
+        "fee-asset"
+    )
+    assert native_fees_are_quote([eur_event, conflict_coid], "BTC-EUR") == "fee-asset"
+    conflict_trade = VenueEvent(
+        exec_id="exec-usd-1",
+        trade_id="other-trade",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [conflict_trade]) == "fee-asset"
+    trade_only_exec = Execution(
+        exec_id=None,
+        trade_id="trade-only-1",
+        status="filled",
+        side="buy",
+        fee=0.01,
+        fee_asset="USD",
+        size=float(QUANTITY),
+    )
+    trade_only_event = VenueEvent(
+        exec_id=None,
+        trade_id="trade-only-1",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    assert fills_are_exact([trade_only_exec], QUANTITY, "EUR", "buy", [trade_only_event]) == "ready"
+    unidentified_usd = Execution(
+        status="filled", side="buy", fee=0.01, fee_asset="USD", size=float(QUANTITY)
+    )
+    assert fills_are_exact([unidentified_usd], QUANTITY, "EUR", "buy", [eur_event]) == "fee-asset"
+    unidentified_eur = Execution(
+        status="filled", side="buy", fee=0.01, fee_asset="EUR", size=float(QUANTITY)
+    )
+    assert fills_are_exact([unidentified_eur], QUANTITY, "EUR", "buy", [p2_empty_event]) == "ready"
+    oid_a = VenueEvent(
+        exec_id="exec-usd-1",
+        exchange_order_id="oid-1",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    oid_b = VenueEvent(
+        exec_id="exec-usd-2",
+        exchange_order_id="oid-2",
+        client_order_id="cid-1",
+        payload_json='[{"asset": "EUR", "quantity": "0.01"}]',
+    )
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [oid_a, oid_b]) == "fee-asset"
+    nonzero_empty = VenueEvent(
+        exec_id="exec-nz-native", client_order_id="cid-1", fee=0.01, payload_json="[]"
+    )
+    assert native_fees_are_quote([nonzero_empty], "BTC-EUR") == "fee-asset"
 
 
 def replace_spec(spec: InstrumentSpec, name: str, value: object) -> InstrumentSpec:
@@ -360,8 +535,209 @@ def _halt() -> PairedExecutionHalt:
 
 
 async def _close_halts(repository: SQLAlchemyRepository) -> None:
+    """Close active halts in repository."""
     async with repository.session() as session:
         rows = (await session.scalars(select(PairedExecutionHalt))).all()
         for row in rows:
             row.known_to = NOW
         await session.commit()
+
+
+async def test_drifted_unclaimed_leg_admission_incidents(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Admitting a drifted unclaimed buy or sell closes the journal cleanly.
+
+    Given: Claimed buy or sell signals whose engine position or quantity drifted
+        before command admission.
+    When: Calling admit_oneshot on those drifted unclaimed legs.
+    Then: The legs transition immediately to incident without inserting commands.
+    """
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    sig_id = claimed.envelope.public_id
+
+    admitted_pos = await admit_oneshot(repo, admission(sig_id, Admit(position=float(QUANTITY))))
+    assert admitted_pos.handled and admitted_pos.command_public_id is None
+    pos_row = await journal(repo)
+    assert pos_row is not None and pos_row.incident_reason == "engine-position"
+
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        row.phase = "buy_sent"
+        row.outcome = None
+        row.incident_reason = None
+        row.buy_command_public_id = None
+        await session.commit()
+    admitted_qty = await admit_oneshot(
+        repo, admission(sig_id, Admit(quantity=QUANTITY * 2, position=0.0))
+    )
+    assert admitted_qty.handled and admitted_qty.command_public_id is None
+    qty_row = await journal(repo)
+    assert qty_row is not None and qty_row.incident_reason == "quantity-mismatch"
+
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        await session.delete(row)
+        await session.commit()
+
+    await _prove(repo)
+    proven_row = await journal(repo)
+    assert proven_row is not None and proven_row.buy_command_public_id is not None
+    await record_venue_observation(repo, proven_row.buy_command_public_id, "ready")
+    sell_now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: sell_now)
+    sell_claimed = await advance_oneshot(repo, request(Poll(now=sell_now)))
+    assert sell_claimed.envelope is not None and sell_claimed.phase == "sell_sent"
+    admitted_sell = await admit_oneshot(
+        repo,
+        admission(
+            sell_claimed.envelope.public_id,
+            Admit(now=sell_now, strength=0.0, command_side="sell", position=0.0),
+        ),
+    )
+    assert admitted_sell.handled and admitted_sell.command_public_id is None
+    sell_row = await journal(repo)
+    assert sell_row is not None and sell_row.incident_reason == "engine-position"
+
+
+async def test_drifted_sell_claim_and_done_journal_admission_outcomes(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close unclaimed drifted sell claims and ignore already-done journals.
+
+    Given: A done journal row and a reset sell_sent claim receiving a drifted signal.
+    When: Calling admit_oneshot on each state.
+    Then: The done row is ignored cleanly and the drifted sell transitions to incident.
+    """
+    await _prove(repo)
+    proven_row = await journal(repo)
+    assert proven_row is not None and proven_row.buy_command_public_id is not None
+    await record_venue_observation(repo, proven_row.buy_command_public_id, "ready")
+    sell_now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: sell_now)
+    sell_claimed = await advance_oneshot(repo, request(Poll(now=sell_now)))
+    assert sell_claimed.envelope is not None and sell_claimed.phase == "sell_sent"
+    admitted_sell = await admit_oneshot(
+        repo,
+        admission(
+            sell_claimed.envelope.public_id,
+            Admit(now=sell_now, strength=0.0, command_side="sell", position=0.0),
+        ),
+    )
+    assert admitted_sell.handled and admitted_sell.command_public_id is None
+
+    done_ignored = await admit_oneshot(
+        repo,
+        admission(
+            sell_claimed.envelope.public_id,
+            Admit(now=sell_now, strength=0.0, command_side="sell", position=0.0),
+        ),
+    )
+    assert done_ignored.handled and done_ignored.command_public_id is None
+
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        row.phase = "sell_sent"
+        row.outcome = None
+        row.incident_reason = None
+        row.sell_command_public_id = None
+        await session.commit()
+    drifted_sell = await admit_oneshot(
+        repo,
+        admission(
+            sell_claimed.envelope.public_id,
+            Admit(now=sell_now, strength=0.1, command_side="sell", position=float(QUANTITY)),
+        ),
+    )
+    assert drifted_sell.handled and drifted_sell.command_public_id is None
+    drifted_row = await journal(repo)
+    assert drifted_row is not None and drifted_row.incident_reason == "engine-position"
+
+
+async def test_direct_refusal_of_claimed_leg_incidents(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise refuse_oneshot_signal validation, ownership, sell refusal, and missing-row guards.
+
+    Given: Claimed buy/sell legs alongside mismatched scopes and foreign ownership.
+    When: Calling refuse_oneshot_signal across each guard branch.
+    Then: Missing/unowned rows refuse safely and owned sell claims record incidents.
+    """
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
+    expected_shard = f"kraken.BTC-EUR.live.w{WALLET[-12:]}"
+    refusal = SignalRefusal(
+        strategy_name=NAME,
+        signal_public_id="sig-1",
+        wallet_public_id=WALLET,
+        exchange="kraken",
+        instrument="BTC-EUR",
+        shard_key=expected_shard,
+        reason="drawdown",
+    )
+    assert await refuse_oneshot_signal(repo, refusal) is False
+    assert await refuse_oneshot_signal(repo, replace(refusal, signal_public_id="")) is False
+
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    sig_id = claimed.envelope.public_id
+
+    assert (
+        await refuse_oneshot_signal(
+            repo, replace(refusal, signal_public_id=sig_id, wallet_public_id="other")
+        )
+        is False
+    )
+    foreign_instance = 0 if ShardOwnership(1, 2).owns(expected_shard) else 1
+    with pytest.raises(ShardOwnershipError):
+        await refuse_oneshot_signal(
+            repo,
+            replace(
+                refusal, signal_public_id=sig_id, ownership=ShardOwnership(foreign_instance, 2)
+            ),
+        )
+
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        await session.delete(row)
+        await session.commit()
+
+    await _prove(repo)
+    proven_row = await journal(repo)
+    assert proven_row is not None and proven_row.buy_command_public_id is not None
+    await record_venue_observation(repo, proven_row.buy_command_public_id, "ready")
+    sell_now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: sell_now)
+    sell_claimed = await advance_oneshot(repo, request(Poll(now=sell_now)))
+    assert sell_claimed.envelope is not None and sell_claimed.phase == "sell_sent"
+    assert (
+        await refuse_oneshot_signal(
+            repo, replace(refusal, signal_public_id=sell_claimed.envelope.public_id)
+        )
+        is True
+    )
+    refused_sell = await journal(repo)
+    assert (
+        refused_sell is not None
+        and refused_sell.phase == "done"
+        and refused_sell.incident_reason == "drawdown"
+    )
+
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        await session.delete(row)
+        await session.commit()
+
+    async def _fake_exists(_repo: object, _name: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.workflow._journal_exists", _fake_exists
+    )
+    assert await refuse_oneshot_signal(repo, replace(refusal, signal_public_id="sig-x")) is False

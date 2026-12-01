@@ -24,6 +24,7 @@ from snapper.core.types import ExecutionModeEnum
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
+from snapper.data.models import MarketSnapshot
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import PortfolioSpotReconciliationAnchor
@@ -277,6 +278,22 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
         ),
         anchor(),
         cash_account_state(),
+        MarketSnapshot(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=NOW,
+            instrument_public_id=instrument_id,
+            bid=99.0,
+            ask=100.0,
+            last_price=100.0,
+            volume_24h=1.0,
+            vwap_24h=100.0,
+            low_24h=99.0,
+            high_24h=101.0,
+            spread=1.0,
+            spread_pct=1.0,
+        ),
         Setting(
             public_id=str(uuid7()),
             session_id=str(uuid7()),

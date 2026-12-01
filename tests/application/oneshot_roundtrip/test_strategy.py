@@ -5,9 +5,13 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.application.oneshot_roundtrip.records import AdvanceResult
 from snapper.application.oneshot_roundtrip.records import PublishedSignal
@@ -15,6 +19,8 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.cli.app import _REGISTERED_STRATEGIES
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import MarketSnapshot
+from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import SignalData
@@ -32,9 +38,11 @@ from snapper.strategies.oneshot_roundtrip import configured_quantity
 from snapper.strategies.rsi import RSIReversion
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NAME
+from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import journal
 
 
 def _always_tradeable(symbol: str, exchange: str) -> bool:
@@ -486,3 +494,43 @@ async def test_poll_publishes_only_the_committed_envelope(
     strategy._running = True
     await strategy._poll_loop()
     assert calls == 1
+
+
+async def test_live_tick_ask_propagates_and_blocks_underfunded_claim(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve live TickData ask so an executable ask above reference blocks claim.
+
+    Given: Free EUR sufficient at 80,000 EUR reference last trade price (4.8672 EUR),
+        a fresh MarketSnapshot matching 80,000 EUR, and a live tick with 82,000 EUR ask.
+    When: OneShotRoundtrip receives the tick and runs one poll cycle.
+    Then: The request carries ask_price=82,000 and refuses to claim or publish.
+    """
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = (
+            '[{"currency":"EUR","total":4.8672,"free":4.8672,"free_decimal":"4.8672","used":0}]'
+        )
+        await session.execute(
+            update(MarketSnapshot).values(ask=80_000.0, last_price=80_000.0, timestamp=NOW)
+        )
+        await session.commit()
+    strategy = _strategy(monkeypatch)
+    _bind(monkeypatch, repo)
+    monkeypatch.setattr(
+        "snapper.strategies.oneshot_roundtrip.datetime",
+        SimpleNamespace(now=lambda _tz: NOW),
+    )
+    strategy._clock = lambda: NOW + timedelta(seconds=2)
+    sent: list[SignalData] = []
+    strategy.msg_publisher = SimpleNamespace(
+        tracker=SequenceTracker(),
+        send=AsyncMock(side_effect=lambda _topic, message: sent.append(message)),
+    )
+    await strategy.on_tick(INSTRUMENT, _tick(NOW, last=80_000.0, bid=79_999.0, ask=82_000.0))
+    built = strategy._request()
+    assert built is not None and built.ask_price == 82_000.0
+    await strategy._poll_once()
+    assert sent == []
+    assert await journal(repo) is None

@@ -595,3 +595,99 @@ async def test_incomplete_fee_proof_waits_for_evidence(
         is None
     )
     assert read.await_count == len(responses)
+
+
+async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map() -> None:
+    """Resolve foreign open-order pairs on warm cache misses via altname and mapper.
+
+    Given: A warm CCXT market cache that holds only BTC/EUR while an open order
+        exists for a pair missing from cache.markets.
+    When: Checking for unsafe open orders with AssetPairs id known to
+        kraken_rest_to_native, via options marketsByAltname, or truly unknown.
+    Then: Foreign mapped or altname-resolved pairs do not block BTC-EUR, own
+        pair resolved via fallback blocks, and unmapped pairs fail closed.
+    """
+    btc_eur = {
+        "id": "XXBTZEUR",
+        "altname": "XBTEUR",
+        "base": "BTC",
+        "quote": "EUR",
+        "spot": True,
+        "symbol": "BTC/EUR",
+    }
+    sol_usd = {
+        "id": "SOLUSD",
+        "altname": "SOLUSD",
+        "base": "SOL",
+        "quote": "USD",
+        "spot": True,
+        "symbol": "SOL/USD",
+    }
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    client._ccxt_client.markets = {"BTC/EUR": btc_eur}
+    client._ccxt_client.options = {}
+
+    with (
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            return_value={"open": {"O-FOR": {"descr": {"pair": "SOLUSD"}}}},
+        ),
+        patch.object(
+            kraken_module,
+            "kraken_rest_to_native",
+            side_effect=lambda pair: "SOL-USD" if pair == "SOLUSD" else None,
+        ),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is False
+
+    client._ccxt_client.options = {"marketsByAltname": {"SOLUSD": sol_usd}}
+    with (
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            return_value={"open": {"O-FOR": {"descr": {"pair": "SOLUSD"}}}},
+        ),
+        patch.object(kraken_module, "kraken_rest_to_native", side_effect=ValueError("unmapped")),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is False
+
+    client._ccxt_client.markets = {"SOL/USD": sol_usd}
+    client._ccxt_client.options = {"marketsByAltname": {"XBTEUR": btc_eur}}
+    with patch.object(
+        client,
+        "_read_oneshot_private_result",
+        return_value={"open": {"O-OWN": {"descr": {"pair": "XBTEUR"}}}},
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+
+    client._ccxt_client.markets = {"BTC/EUR": btc_eur}
+    client._ccxt_client.options = {}
+    with (
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            return_value={"open": {"O-UNK": {"descr": {"pair": "NOPEUSD"}}}},
+        ),
+        patch.object(kraken_module, "kraken_rest_to_native", side_effect=ValueError("unknown")),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+
+    client._ccxt_client.markets = {
+        "BTC/EUR": btc_eur,
+        "BTC/EUR:BTNL": {
+            "id": "BTCEUR_DERIV",
+            "altname": "DERIVPAIR",
+            "spot": False,
+            "symbol": "BTC/EUR:BTNL",
+        },
+    }
+    with (
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            return_value={"open": {"O-NONSPOT": {"descr": {"pair": "DERIVPAIR"}}}},
+        ),
+        patch.object(kraken_module, "kraken_rest_to_native", return_value="SOL-USD"),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is True

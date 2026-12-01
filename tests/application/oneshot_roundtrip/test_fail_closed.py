@@ -9,9 +9,12 @@ from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.constants import acceptable_price
 from snapper.application.oneshot_roundtrip.evidence import _fee_assets
@@ -38,8 +41,11 @@ from snapper.application.oneshot_roundtrip.workflow import _sell_succeeded
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.core.json_types import JsonObject
+from snapper.data import repository as repository_module
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Execution
 from snapper.data.models import OneshotRoundtripJournal
+from snapper.data.models import Order
 from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
@@ -48,6 +54,7 @@ from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _loaded_credential_payload
 from snapper.data.repository import loaded_credential_setting_key
+from snapper.data.repository import oneshot_leg_fill_events
 from snapper.data.repository import oneshot_max_venue_event_id
 from snapper.data.repository import read_loaded_credential_witness
 from snapper.data.repository import write_loaded_credential_witness
@@ -56,6 +63,7 @@ from tests.application.oneshot_roundtrip.support import EXCHANGE
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NAME
 from tests.application.oneshot_roundtrip.support import NOW
+from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Admit
@@ -65,7 +73,11 @@ from tests.application.oneshot_roundtrip.support import admission
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import later
 from tests.application.oneshot_roundtrip.support import persist
+from tests.application.oneshot_roundtrip.support import record_venue_observation
 from tests.application.oneshot_roundtrip.support import request
+from tests.application.oneshot_roundtrip.support import set_position
+from tests.application.oneshot_roundtrip.support import shard_key
+from tests.application.oneshot_roundtrip.test_review_fixes import _admitted_buy
 from tests.application.oneshot_roundtrip.test_review_fixes import _prove
 from tests.application.oneshot_roundtrip.test_review_fixes import _unnamed_event
 
@@ -218,27 +230,57 @@ async def test_witness_insert_replaces_a_closed_row(repo: SQLAlchemyRepository) 
     assert found == ("loaded-cred", NOW)
 
 
-async def test_witness_merges_two_exchanges_concurrently(repo: SQLAlchemyRepository) -> None:
-    """Concurrent witness writes for different exchanges preserve both entries.
+async def test_witness_merges_two_exchanges_concurrently(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interleaved witness writers preserve entries for both exchanges under SCD2 lock.
 
-    Given: One wallet with executors for two exchanges writing concurrently,
-        followed by a repeat identical write and an older-timestamp update.
+    Given: One wallet where a spot writer opens its transaction and pauses
+        before acquiring the SCD2 write lock while a futures writer commits first,
+        followed by idempotent and timestamp-regression writes.
     When: Each executor publishes its loaded credential revision.
-    Then: Both exchange entries survive under one active SCD2 witness row.
+    Then: Both writers hold the SCD2 write lock and both entries survive cleanly.
     """
     other_wallet = "00000000-0000-7000-8000-000000000077"
     other_repo = SQLAlchemyRepository(repo.db_url)
     later_stamp = NOW + timedelta(seconds=5)
     earlier_stamp = NOW - timedelta(seconds=5)
-    try:
-        await asyncio.gather(
-            write_loaded_credential_witness(repo, other_wallet, "kraken", "cred-spot", later_stamp),
-            write_loaded_credential_witness(
-                other_repo, other_wallet, "kraken_futures", "cred-fut", NOW
-            ),
+    spot_ready = asyncio.Event()
+    futures_done = asyncio.Event()
+    write_locks = 0
+    original_begin = repository_module.begin_scd2_write
+
+    async def _interleaved_begin(session: AsyncSession) -> None:
+        nonlocal write_locks
+        if write_locks == 0:
+            write_locks += 1
+            spot_ready.set()
+            await futures_done.wait()
+        else:
+            write_locks += 1
+        await original_begin(session)
+
+    monkeypatch.setattr(repository_module, "begin_scd2_write", _interleaved_begin)
+
+    async def _spot_writer() -> None:
+        await write_loaded_credential_witness(
+            repo, other_wallet, "kraken", "cred-spot", later_stamp
         )
+
+    async def _futures_writer() -> None:
+        await spot_ready.wait()
+        try:
+            await write_loaded_credential_witness(
+                other_repo, other_wallet, "kraken_futures", "cred-fut", NOW
+            )
+        finally:
+            futures_done.set()
+
+    try:
+        await asyncio.gather(_spot_writer(), _futures_writer())
     finally:
         await other_repo.engine.dispose()
+    assert write_locks == 2
     await write_loaded_credential_witness(repo, other_wallet, "kraken", "cred-spot", later_stamp)
     await write_loaded_credential_witness(
         repo, other_wallet, "kraken_futures", "cred-fut-old", earlier_stamp
@@ -259,6 +301,8 @@ async def test_witness_merges_two_exchanges_concurrently(repo: SQLAlchemyReposit
             )
         )
         assert len(active) == 1
+        versions = list(await session.scalars(select(Setting).where(Setting.key == key)))
+        assert len(versions) >= 2
 
 
 async def test_cash_proof_refuses_stale_balances(
@@ -537,3 +581,277 @@ async def _set_witness(repo: SQLAlchemyRepository, key: str, raw: str) -> None:
         assert row is not None
         row.value = raw
         await session.commit()
+
+
+async def test_witness_reader_retries_concurrent_other_exchange_update_to_sell(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry witness reads when a concurrent SCD2 replacement hides the active row.
+
+    Given: A filled spot buy whose futures sibling replaces the shared SCD2
+        credential witness row during the reader's first FOR SHARE lock wait.
+    When: Advancing the filled spot buy checks the loaded credential revision.
+    Then: The reader retries, preserves the spot entry alongside futures, and
+        advances to sell_sent rather than recording a credential incident.
+    """
+    client, _instrument_id = await _prove(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    await record_venue_observation(repo, row.buy_command_public_id, "ready")
+    key = loaded_credential_setting_key(WALLET)
+    witness_reads = 0
+    original_scalar = AsyncSession.scalar
+
+    async def _simulate_epq_retry(
+        session: AsyncSession, statement: object, *args: object, **kwargs: object
+    ) -> object:
+        nonlocal witness_reads
+        result = await original_scalar(session, statement, *args, **kwargs)
+        for_update = getattr(statement, "_for_update_arg", None)
+        if (
+            for_update is not None
+            and getattr(for_update, "read", False)
+            and isinstance(result, Setting)
+            and result.key == key
+        ):
+            witness_reads += 1
+            if witness_reads == 1:
+                merged = json.loads(result.value)
+                merged["kraken_futures"] = {
+                    "public_id": "cred-fut",
+                    "timestamp": NOW.isoformat(),
+                }
+                result.value = json.dumps(merged, sort_keys=True)
+                return None
+        return result
+
+    monkeypatch.setattr(AsyncSession, "scalar", _simulate_epq_retry)
+    result = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert witness_reads >= 2
+    monkeypatch.undo()
+    assert result.phase == "sell_sent" and result.envelope is not None
+    async with repo.session() as session:
+        spot_rev = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
+        fut_rev = await read_loaded_credential_witness(session, WALLET, "kraken_futures")
+        stored_row = await session.scalar(
+            select(Setting).where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+        )
+    assert spot_rev is not None and fut_rev == ("cred-fut", NOW)
+    assert stored_row is not None
+
+
+async def test_mixed_partial_fills_and_conflicting_event_identities_fail_closed(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Reject unproven mixed USD fills and conflicting client/venue order identities.
+
+    Given: A filled buy with one EUR-fee partial fill and one USD-normalized
+        partial fill whose native fee payload is empty, plus conflicting events.
+    When: The fill evidence and fill event selector evaluate the leg.
+    Then: Unproven mixed partial fills incident on fee-asset, conflicting
+        client_order_id and wrong exchange_order_id events are excluded.
+    """
+    client, instrument_id = await _admitted_buy(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    buy_cmd_id = row.buy_command_public_id
+    half = float(QUANTITY / 2)
+    order_id = str(uuid7())
+    async with repo.session() as session:
+        order = Order(
+            public_id=order_id,
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=NOW,
+            instrument_public_id=instrument_id,
+            mode="live",
+            wallet_public_id=WALLET,
+            operator_public_id=OPERATOR,
+            client_order_id=client,
+            exchange_order_id="oid-buy-1",
+            created_at=NOW,
+            side="buy",
+            order_type="market",
+            size=float(QUANTITY),
+            status="closed",
+            filled_size=float(QUANTITY),
+        )
+        session.add(order)
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == buy_cmd_id)
+            .values(exchange_order_id="oid-buy-1", status="filled")
+        )
+        session.add_all(
+            [
+                Execution(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=NOW + timedelta(seconds=2),
+                    executed_at=NOW + timedelta(seconds=2),
+                    wallet_public_id=WALLET,
+                    operator_public_id=OPERATOR,
+                    exchange=EXCHANGE,
+                    mode="live",
+                    scope_sequence=1,
+                    order_public_id=order.public_id,
+                    exec_id="exec-eur-1",
+                    status="partial",
+                    side="buy",
+                    size=half,
+                    price=100.0,
+                    fee=0.005,
+                    fee_asset="EUR",
+                ),
+                Execution(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=2,
+                    timestamp=NOW + timedelta(seconds=3),
+                    executed_at=NOW + timedelta(seconds=3),
+                    wallet_public_id=WALLET,
+                    operator_public_id=OPERATOR,
+                    exchange=EXCHANGE,
+                    mode="live",
+                    scope_sequence=2,
+                    order_public_id=order.public_id,
+                    exec_id="exec-usd-2",
+                    status="filled",
+                    side="buy",
+                    size=half,
+                    price=100.0,
+                    fee=0.006,
+                    fee_asset="USD",
+                ),
+                VenueEvent(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=NOW + timedelta(seconds=2),
+                    received_at=NOW + timedelta(seconds=2),
+                    event_type="fill_observed",
+                    shard_key=shard_key(),
+                    wallet_public_id=WALLET,
+                    command_public_id=buy_cmd_id,
+                    exchange=EXCHANGE,
+                    instrument=INSTRUMENT,
+                    mode="live",
+                    client_order_id=client,
+                    exchange_order_id="oid-buy-1",
+                    exec_id="exec-eur-1",
+                    fill_size=half,
+                    status="partial",
+                    payload_json='[{"asset":"EUR","quantity":"0.005"}]',
+                ),
+                VenueEvent(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=2,
+                    timestamp=NOW + timedelta(seconds=3),
+                    received_at=NOW + timedelta(seconds=3),
+                    event_type="fill_observed",
+                    shard_key=shard_key(),
+                    wallet_public_id=WALLET,
+                    command_public_id=buy_cmd_id,
+                    exchange=EXCHANGE,
+                    instrument=INSTRUMENT,
+                    mode="live",
+                    client_order_id=client,
+                    exchange_order_id="oid-buy-1",
+                    exec_id="exec-usd-2",
+                    fill_size=half,
+                    status="filled",
+                    payload_json="[]",
+                ),
+                VenueEvent(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=3,
+                    timestamp=NOW + timedelta(seconds=3),
+                    received_at=NOW + timedelta(seconds=3),
+                    event_type="fill_observed",
+                    shard_key=shard_key(),
+                    wallet_public_id=WALLET,
+                    command_public_id=buy_cmd_id,
+                    exchange=EXCHANGE,
+                    instrument=INSTRUMENT,
+                    mode="live",
+                    client_order_id="other-client",
+                    exchange_order_id="oid-buy-1",
+                    exec_id="exec-bad-coid",
+                    fill_size=half,
+                    status="filled",
+                    payload_json='[{"asset":"EUR","quantity":"0.005"}]',
+                ),
+                VenueEvent(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=4,
+                    timestamp=NOW + timedelta(seconds=3),
+                    received_at=NOW + timedelta(seconds=3),
+                    event_type="fill_observed",
+                    shard_key=shard_key(),
+                    wallet_public_id=WALLET,
+                    command_public_id=buy_cmd_id,
+                    exchange=EXCHANGE,
+                    instrument=INSTRUMENT,
+                    mode="live",
+                    client_order_id=client,
+                    exchange_order_id="other-oid",
+                    exec_id="exec-bad-oid",
+                    fill_size=half,
+                    status="filled",
+                    payload_json='[{"asset":"EUR","quantity":"0.005"}]',
+                ),
+            ]
+        )
+        await session.commit()
+        selected = await oneshot_leg_fill_events(session, WALLET, shard_key(), client, buy_cmd_id)
+        assert {event.exec_id for event in selected} == {"exec-eur-1", "exec-usd-2"}
+        assert (
+            await oneshot_leg_fill_events(session, WALLET, shard_key(), "wrong-client", buy_cmd_id)
+            == []
+        )
+        assert (
+            await oneshot_leg_fill_events(session, "wrong-wallet", shard_key(), client, buy_cmd_id)
+            == []
+        )
+        order.exchange_order_id = "oid-conflict"
+        await session.commit()
+        assert await oneshot_leg_fill_events(session, WALLET, shard_key(), client, buy_cmd_id) == []
+        order.exchange_order_id = "oid-buy-1"
+        await session.commit()
+        newest_event_id = max(int(event.id) for event in selected)
+    await set_position(repo, float(QUANTITY), newest_event_id)
+    failed = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    assert failed.phase == "done" and failed.outcome == "incident"
+    stored = await journal(repo)
+    assert stored is not None and stored.incident_reason == "fee-asset"
+    del instrument_id
+
+
+async def test_pinned_leg_exchange_order_id_fails_closed_on_duplicate_rows(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject fill queries when duplicate open commands or orders exist for one leg.
+
+    Given: Multiple open commands or multiple open orders returned for a leg id.
+    When: Calling oneshot_leg_fill_events.
+    Then: The ambiguous identity resolves to an empty fill event list.
+    """
+    dummy = SimpleNamespace(wallet_public_id=WALLET, client_order_id="cid", exchange_order_id="e1")
+
+    async def _two_items(*_args: object) -> list[SimpleNamespace]:
+        return [dummy, dummy]
+
+    async def _one_cmd(*_args: object) -> list[SimpleNamespace]:
+        return [dummy]
+
+    monkeypatch.setattr(repository_module, "oneshot_open_commands", _two_items)
+    async with repo.session() as session:
+        assert await oneshot_leg_fill_events(session, WALLET, shard_key(), "cid", "cmd") == []
+    monkeypatch.setattr(repository_module, "oneshot_open_commands", _one_cmd)
+    monkeypatch.setattr(repository_module, "oneshot_open_orders", _two_items)
+    async with repo.session() as session:
+        assert await oneshot_leg_fill_events(session, WALLET, shard_key(), "cid", "cmd") == []

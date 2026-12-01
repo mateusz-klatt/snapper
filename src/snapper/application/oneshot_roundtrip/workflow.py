@@ -59,6 +59,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostErro
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.venue import require_buy_venue_read
 from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.process_manager.config_resolver import load_current_process_configs
@@ -153,9 +154,80 @@ async def admit_oneshot(
         if decision == "expire":
             await _commit_incident(session, row, locked_now, "deadline")
             return _HANDLED
+        if decision == "refuse_buy":
+            reason = (
+                "engine-position"
+                if Decimal(str(request.engine_position_qty)) != 0
+                else "quantity-mismatch"
+            )
+            await _commit_incident(session, row, locked_now, reason)
+            return _HANDLED
+        if decision == "refuse_sell":
+            await _commit_incident(session, row, locked_now, "engine-position")
+            return _HANDLED
         if decision == "buy":
             return await _admit_buy(repository, session, row, request, locked_now)
         return await _admit_sell(repository, session, row, request, locked_now)
+
+
+async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: SignalRefusal) -> bool:
+    """Record a terminal journal incident when a claimed signal cannot proceed.
+
+    Ensures no claimed BUY or SELL vanishes silently in routing, drawdown, or
+    target-already-reached sizing guards without closing the journal.
+
+    Args:
+        repository: Repository that owns the journal.
+        refusal: Claimed signal identity and short incident reason.
+
+    Returns:
+        True when an unclaimed active leg was transitioned to an incident.
+
+    Raises:
+        ShardOwnershipError: The engine shard is not owned by this coordinator.
+    """
+    if not refusal.signal_public_id or not await _journal_exists(repository, refusal.strategy_name):
+        return False
+    async with repository.session() as session:
+        await begin_process_config_write(session)
+        row = await _lock_journal(session, repository.dialect_name, refusal.strategy_name)
+        if row is None:
+            return False
+        if refusal.ownership is not None and not refusal.ownership.owns(_shard_key(row)):
+            raise ShardOwnershipError(
+                shard_key=_shard_key(row),
+                instance_id=refusal.ownership.instance_id,
+                instance_count=refusal.ownership.instance_count,
+            )
+        if not _refusal_matches_unclaimed_leg(row, refusal):
+            return False
+        locked_now = utc_now()
+        side = "buy" if row.phase == PHASE_BUY_SENT else "sell"
+        reason = "deadline" if _deadline_passed(row, locked_now, side) else refusal.reason
+        await _commit_incident(session, row, locked_now, reason)
+        return True
+
+
+def _refusal_matches_unclaimed_leg(row: OneshotRoundtripJournal, refusal: SignalRefusal) -> bool:
+    """Return whether a refusal targets the row's active unclaimed leg in scope."""
+    if (
+        row.wallet_public_id != refusal.wallet_public_id
+        or row.exchange != refusal.exchange
+        or row.instrument != refusal.instrument
+        or _shard_key(row) != refusal.shard_key
+    ):
+        return False
+    if (
+        row.phase == PHASE_BUY_SENT
+        and row.buy_command_public_id is None
+        and row.buy_signal_public_id == refusal.signal_public_id
+    ):
+        return True
+    return (
+        row.phase == PHASE_SELL_SENT
+        and row.sell_command_public_id is None
+        and row.sell_signal_public_id == refusal.signal_public_id
+    )
 
 
 async def _journal_exists(repository: SQLAlchemyRepository, strategy_name: str) -> bool:
@@ -889,6 +961,36 @@ def _scope_request(row: OneshotRoundtripJournal, request: RoundtripRequest) -> R
     )
 
 
+def _buy_claim_decision(
+    row: OneshotRoundtripJournal, request: AdmissionRequest, locked_now: datetime
+) -> str | None:
+    """Return the buy decision when ``row`` is awaiting its buy command."""
+    if row.phase != PHASE_BUY_SENT or not _same_scope(
+        row, request, row.buy_signal_public_id, "buy"
+    ):
+        return None
+    if row.buy_command_public_id is not None:
+        return "ignore"
+    if locked_now >= row.buy_deadline:
+        return "expire"
+    return "buy" if _buy_signal(row, request) else "refuse_buy"
+
+
+def _sell_claim_decision(
+    row: OneshotRoundtripJournal, request: AdmissionRequest, locked_now: datetime
+) -> str | None:
+    """Return the sell decision when ``row`` is awaiting its flat exit command."""
+    if row.phase != PHASE_SELL_SENT or not _same_scope(
+        row, request, row.sell_signal_public_id, "buy"
+    ):
+        return None
+    if row.sell_command_public_id is not None:
+        return "ignore"
+    if row.exit_deadline is None or locked_now >= row.exit_deadline:
+        return "expire"
+    return "sell" if _sell_signal(row, request) else "refuse_sell"
+
+
 def _admission_decision(
     row: OneshotRoundtripJournal, request: AdmissionRequest, locked_now: datetime
 ) -> str:
@@ -900,20 +1002,14 @@ def _admission_decision(
         locked_now: UTC time read after the write lock was acquired.
 
     Returns:
-        ``buy``, ``sell``, ``expire``, or ``ignore``.
+        ``buy``, ``sell``, ``refuse_buy``, ``refuse_sell``, ``expire``, or ``ignore``.
     """
-    if _buy_signal(row, request):
-        if row.buy_command_public_id is not None:
-            return "ignore"
-        if locked_now >= row.buy_deadline:
-            return "expire"
-        return "buy"
-    if _sell_signal(row, request):
-        if row.sell_command_public_id is not None:
-            return "ignore"
-        if row.exit_deadline is None or locked_now >= row.exit_deadline:
-            return "expire"
-        return "sell"
+    buy_decision = _buy_claim_decision(row, request, locked_now)
+    if buy_decision is not None:
+        return buy_decision
+    sell_decision = _sell_claim_decision(row, request, locked_now)
+    if sell_decision is not None:
+        return sell_decision
     return "ignore"
 
 
@@ -930,6 +1026,7 @@ def _buy_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> bool
     return (
         row.phase == PHASE_BUY_SENT
         and request.command_side == "buy"
+        and request.quantity == stored_decimal(row.quantity_text)
         and Decimal(str(request.strength)) == stored_decimal(row.quantity_text)
         and _same_scope(row, request, row.buy_signal_public_id, "buy")
     )
@@ -948,6 +1045,7 @@ def _sell_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> boo
     return (
         row.phase == PHASE_SELL_SENT
         and request.command_side == "sell"
+        and request.quantity == stored_decimal(row.quantity_text)
         and request.strength == 0.0
         and request.leverage is None
         and request.reduce_only is False
@@ -958,7 +1056,7 @@ def _sell_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> boo
 def _same_scope(
     row: OneshotRoundtripJournal, request: AdmissionRequest, signal_public_id: str | None, side: str
 ) -> bool:
-    """Return whether a signal matches the pinned scope and exact quantity.
+    """Return whether a signal matches the pinned claim identity and scope.
 
     Args:
         row: Locked journal row.
@@ -967,7 +1065,7 @@ def _same_scope(
         side: Signal side stored for the leg.
 
     Returns:
-        True when every pinned field matches.
+        True when every pinned scope field and claim signal id matches.
     """
     return (
         request.signal_public_id == signal_public_id
@@ -978,7 +1076,6 @@ def _same_scope(
         and request.instrument == row.instrument
         and request.wallet_public_id == row.wallet_public_id
         and request.operator_public_id == row.operator_public_id
-        and request.quantity == stored_decimal(row.quantity_text)
         and request.cap == stored_decimal(row.max_order_base_qty_text)
         and request.shard_key == _shard_key(row)
     )
@@ -1170,7 +1267,11 @@ async def _insert_admitted_command(
     side: str,
     locked_now: datetime,
 ) -> AdmissionResult:
-    """Insert one command and store its id on the matching leg.
+    """Insert one market command and store its id on the matching leg.
+
+    Keeps market execution without GTC resting orders and relies on option (b)
+    in ``positive_cash_proof`` (fresh best-ask evidence within the stale-mark
+    threshold plus fee and cash buffer) before insertion.
 
     Args:
         session: Reserved write transaction.

@@ -46272,6 +46272,45 @@ async def oneshot_max_venue_event_id(session: AsyncSession, command_public_id: s
     return int(value)
 
 
+async def _pinned_leg_exchange_order_id(
+    session: AsyncSession,
+    wallet_public_id: str,
+    client_order_id: str,
+    command_public_id: str,
+) -> tuple[bool, str | None]:
+    """Resolve and cross-check the pinned venue order id for one leg.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        client_order_id: Client order id of the leg.
+        command_public_id: Command public id of the leg.
+
+    Returns:
+        ``(False, None)`` when command/order identity is ambiguous or
+        contradictory, otherwise ``(True, exchange_order_id)``.
+    """
+    commands = await oneshot_open_commands(session, command_public_id)
+    if len(commands) > 1:
+        return False, None
+    cmd_eid: str | None = None
+    if len(commands) == 1:
+        command = commands[0]
+        if (
+            command.wallet_public_id != wallet_public_id
+            or command.client_order_id != client_order_id
+        ):
+            return False, None
+        cmd_eid = command.exchange_order_id or None
+    orders = await oneshot_open_orders(session, client_order_id, wallet_public_id)
+    if len(orders) > 1:
+        return False, None
+    order_eid = (orders[0].exchange_order_id or None) if orders else None
+    if cmd_eid is not None and order_eid is not None and cmd_eid != order_eid:
+        return False, None
+    return True, order_eid or cmd_eid
+
+
 async def oneshot_leg_fill_events(
     session: AsyncSession,
     wallet_public_id: str,
@@ -46279,11 +46318,12 @@ async def oneshot_leg_fill_events(
     client_order_id: str,
     command_public_id: str,
 ) -> list[VenueEvent]:
-    """Return consumed-candidate fills for one leg.
+    """Return consumed-candidate fills pinned to one leg's identity.
 
-    A fill matches the wallet, the shard, and either the client order id
-    or the command id. It must also carry an execution id. Rows that have
-    only a client order id are included.
+    Requires agreement on wallet, shard, client order id (never accepting a
+    conflicting client or command id), and the resolved venue order id when
+    pinned on the order or command (or absent venue order id otherwise), plus a
+    non-empty execution id.
 
     Args:
         session: Caller-owned transaction.
@@ -46295,15 +46335,28 @@ async def oneshot_leg_fill_events(
     Returns:
         Open fill events for that identity.
     """
-    owned = or_(
-        and_(
-            VenueEvent.client_order_id.is_not(None),
+    valid, pinned_eid = await _pinned_leg_exchange_order_id(
+        session, wallet_public_id, client_order_id, command_public_id
+    )
+    if not valid:
+        return []
+    owned = and_(
+        or_(
             VenueEvent.client_order_id == client_order_id,
+            and_(
+                VenueEvent.client_order_id.is_(None),
+                VenueEvent.command_public_id == command_public_id,
+            ),
         ),
-        and_(
-            VenueEvent.command_public_id.is_not(None),
+        or_(
+            VenueEvent.command_public_id.is_(None),
             VenueEvent.command_public_id == command_public_id,
         ),
+    )
+    venue_filter = (
+        VenueEvent.exchange_order_id == pinned_eid
+        if pinned_eid is not None
+        else VenueEvent.exchange_order_id.is_(None)
     )
     return list(
         (
@@ -46317,6 +46370,7 @@ async def oneshot_leg_fill_events(
                     VenueEvent.exec_id.is_not(None),
                     VenueEvent.exec_id != "",
                     owned,
+                    venue_filter,
                 )
             )
         ).all()
@@ -46402,33 +46456,18 @@ def loaded_credential_setting_key(wallet_public_id: str) -> str:
     return f"loaded-cred-{wallet_public_id}"
 
 
-async def read_loaded_credential_witness(
-    session: AsyncSession, wallet_public_id: str, exchange: str
-) -> tuple[str, datetime] | None:
-    """Return the credential revision the executor loaded for one wallet.
-
-    This is the revision written at executor startup. It is not the latest
-    credential row in the database.
+def _parse_loaded_credential_entry(raw: str, exchange: str) -> tuple[str, datetime] | None:
+    """Decode one exchange revision from the loaded credential witness JSON.
 
     Args:
-        session: Caller-owned transaction.
-        wallet_public_id: Full wallet id.
-        exchange: Exchange name.
+        raw: JSON text stored on the active witness row.
+        exchange: Exchange name to look up.
 
     Returns:
-        The public id and timestamp, or None when the witness is missing
-        or unreadable.
+        The credential public id and timezone-aware timestamp, or None when invalid.
     """
-    key = loaded_credential_setting_key(wallet_public_id)
-    row = await session.scalar(
-        select(Setting)
-        .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
-        .with_for_update(read=True)
-    )
-    if row is None:
-        return None
     try:
-        payload = json.loads(row.value)
+        payload = json.loads(raw)
     except json.JSONDecodeError:
         return None
     if not isinstance(payload, dict):
@@ -46447,6 +46486,42 @@ async def read_loaded_credential_witness(
     if stamp.tzinfo is None:
         return None
     return public_id, stamp
+
+
+async def read_loaded_credential_witness(
+    session: AsyncSession, wallet_public_id: str, exchange: str
+) -> tuple[str, datetime] | None:
+    """Return the credential revision the executor loaded for one wallet.
+
+    Re-reads when a concurrent SCD2 witness replacement (such as another
+    exchange updating the shared wallet setting) causes a PostgreSQL
+    ``READ COMMITTED`` ``FOR SHARE`` wait to return empty after the prior
+    version closes.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        The public id and timestamp, or None when the witness is missing
+        or unreadable.
+    """
+    key = loaded_credential_setting_key(wallet_public_id)
+    stmt = (
+        select(Setting)
+        .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    row: Setting | None = None
+    for _ in range(_SCD2_MAX_ATTEMPTS + 1):
+        row = await session.scalar(stmt)
+        if row is not None:
+            break
+    if row is None:
+        return None
+    return _parse_loaded_credential_entry(row.value, exchange)
 
 
 def _loaded_credential_payload(raw: str) -> dict[str, dict[str, str]]:

@@ -33,6 +33,7 @@ class PriceSnapshot:
     replay_window_end: datetime | None = None
     venue: str | None = None
     instrument: str | None = None
+    ask: float | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ class RoundtripRequest:
     signal_ids: Callable[[], SignalIds]
     shard_key: str
     price_source_at: datetime | None = None
+    ask_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -138,3 +140,17 @@ class AdmissionResult:
     handled: bool
     client_order_id: str | None
     command_public_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SignalRefusal:
+    """Claimed signal identity and incident reason for a post-claim refusal."""
+
+    strategy_name: str
+    signal_public_id: str
+    wallet_public_id: str
+    exchange: str
+    instrument: str
+    shard_key: str
+    reason: str
+    ownership: ShardOwnership | None = None

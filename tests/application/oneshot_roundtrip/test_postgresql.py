@@ -10,6 +10,7 @@ import os
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from uuid import uuid4
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import select
@@ -39,15 +40,22 @@ from snapper.data.models import VenueEvent
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
+from snapper.data.repository import begin_scd2_write
+from snapper.data.repository import loaded_credential_setting_key
 from snapper.data.repository import oneshot_live_venue_count
+from snapper.data.repository import read_loaded_credential_witness
+from snapper.data.repository import write_loaded_credential_witness
+from tests.application.oneshot_roundtrip.support import EXCHANGE
 from tests.application.oneshot_roundtrip.support import NAME
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import QUANTITY
+from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import persist
+from tests.application.oneshot_roundtrip.support import record_venue_observation
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import seed
 from tests.application.oneshot_roundtrip.test_review_fixes import _prove
@@ -204,4 +212,96 @@ async def test_venue_count_groups_uuid_and_text_on_postgresql(
         assert (
             await oneshot_live_venue_count(session, SCOPE, None, "venue client ID", ("filled",))
             == 1
+        )
+
+
+async def test_witness_reader_and_writers_interleave_on_postgresql(
+    postgres_repo: tuple[SQLAlchemyRepository, str],
+) -> None:
+    """PostgreSQL FOR SHARE reader retries across a concurrent SCD2 witness replacement.
+
+    Given: A filled spot buy on PostgreSQL while a futures executor concurrently
+        replaces the shared wallet witness row under FOR UPDATE.
+    When: Advancing the spot leg reads FOR SHARE while the writer commits a new
+        SCD2 version and closes the prior active version.
+    Then: The reader retries onto the replacement row, simultaneous witness
+        writers preserve both entries, and the spot run advances to sell_sent.
+    """
+    repository, _name = postgres_repo
+    await _prove(repository)
+    buy_row = await journal(repository)
+    assert buy_row is not None and buy_row.buy_command_public_id is not None
+    await record_venue_observation(repository, buy_row.buy_command_public_id, "ready")
+    key = loaded_credential_setting_key(WALLET)
+    locked = asyncio.Event()
+
+    async def _futures_writer() -> None:
+        async with repository.session() as session:
+            await begin_scd2_write(session)
+            current = await session.scalar(
+                select(Setting)
+                .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+                .with_for_update()
+            )
+            assert current is not None
+            locked.set()
+            for _ in range(100):
+                waiting = await session.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() "
+                        "AND wait_event_type = 'Lock'"
+                    )
+                )
+                if waiting and int(waiting) > 0:
+                    break
+                await asyncio.sleep(0.01)
+            payload = json.loads(current.value)
+            payload["kraken_futures"] = {
+                "public_id": "cred-fut-pg",
+                "timestamp": NOW.isoformat(),
+            }
+            stamp = NOW + timedelta(seconds=6)
+            current.known_to = stamp
+            session.add(
+                Setting(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=current.sequence_id + 1,
+                    timestamp=stamp,
+                    known_from=stamp,
+                    known_to=KNOWN_TO_MAX,
+                    key=key,
+                    value=json.dumps(payload, sort_keys=True),
+                    category="execution",
+                )
+            )
+            await session.commit()
+
+    writer = asyncio.create_task(_futures_writer())
+    await locked.wait()
+    result = await advance_oneshot(repository, request(Poll(now=NOW + timedelta(seconds=6))))
+    await writer
+    assert result.phase == "sell_sent" and result.envelope is not None
+    barrier = asyncio.Barrier(2)
+    other_wallet = str(uuid4())
+
+    async def _write(exchange_name: str, cred_id: str) -> None:
+        await barrier.wait()
+        await write_loaded_credential_witness(repository, other_wallet, exchange_name, cred_id, NOW)
+
+    await asyncio.gather(_write("kraken", "c-spot"), _write("kraken_futures", "c-fut"))
+    async with repository.session() as session:
+        assert await read_loaded_credential_witness(session, WALLET, EXCHANGE) is not None
+        assert await read_loaded_credential_witness(session, WALLET, "kraken_futures") == (
+            "cred-fut-pg",
+            NOW,
+        )
+        assert await read_loaded_credential_witness(session, other_wallet, "kraken") == (
+            "c-spot",
+            NOW,
+        )
+        assert await read_loaded_credential_witness(session, other_wallet, "kraken_futures") == (
+            "c-fut",
+            NOW,
         )

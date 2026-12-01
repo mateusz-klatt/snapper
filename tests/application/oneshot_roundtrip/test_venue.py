@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.application.oneshot_roundtrip.venue import BuyVenueProbe
 from snapper.application.oneshot_roundtrip.venue import OneShotVenue
@@ -28,6 +29,7 @@ from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.config.credentials import CredentialVersion
 from snapper.data.models import Order
 from snapper.data.models import Setting
+from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import read_loaded_credential_witness
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
@@ -69,6 +71,11 @@ async def _filled_buy(repo: SQLAlchemyRepository, order_id: str | None = "venue-
         order = await session.scalar(select(Order).where(Order.client_order_id == client))
         assert order is not None
         order.exchange_order_id = order_id
+        await session.execute(
+            update(VenueEvent)
+            .where(VenueEvent.client_order_id == client)
+            .values(exchange_order_id=order_id)
+        )
         await session.execute(delete(Setting).where(Setting.key == _key(row.id)))
         await session.commit()
     return _Leg(

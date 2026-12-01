@@ -514,22 +514,35 @@ def _spot_market_native_symbol(market: Mapping[str, object]) -> str | None:
     return None
 
 
-def _resolve_loaded_spot_pair(markets: Mapping[object, object], pair: str) -> str | None:
-    """Match an OpenOrders ``descr.pair`` against loaded spot markets by altname or id.
+def _lookup_loaded_spot_market(
+    markets: Mapping[object, object] | None,
+    altname_map: Mapping[object, object] | None,
+    pair: str,
+) -> tuple[bool, str | None]:
+    """Match an OpenOrders ``descr.pair`` against loaded CCXT spot metadata.
+
+    Distinguishes an explicit catalog hit (including non-spot or malformed
+    entries that must fail closed) from a cache miss so stale caches still
+    consult ``kraken_rest_to_native``.
 
     Args:
-        markets: Loaded CCXT markets dictionary keyed by unified symbol.
+        markets: Loaded ``ccxt.kraken.markets`` mapping, if populated.
+        altname_map: Loaded ``ccxt.kraken.options["marketsByAltname"]`` map.
         pair: Kraken pair altname or AssetPairs id from ``OpenOrders``.
 
     Returns:
-        Resolved native symbol, or None when no loaded spot market matches.
+        ``(matched, native_symbol)`` where ``matched=False`` indicates a
+        catalog miss that should fall through to symbol mapper lookup.
     """
-    for market in markets.values():
-        if not isinstance(market, Mapping):
-            continue
-        if pair in (market.get("id"), market.get("altname")):
-            return _spot_market_native_symbol(market)
-    return None
+    if markets is not None:
+        for market in markets.values():
+            if isinstance(market, Mapping) and pair in (market.get("id"), market.get("altname")):
+                return True, _spot_market_native_symbol(market)
+    if altname_map is not None:
+        entry = altname_map.get(pair)
+        if isinstance(entry, Mapping):
+            return True, _spot_market_native_symbol(entry)
+    return False, None
 
 
 def _kraken_user_order_descr(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2507,6 +2520,11 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _resolve_oneshot_open_order_pair(self, pair: str) -> str | None:
         """Resolve an OpenOrders ``descr.pair`` to a native spot symbol.
 
+        Checks the loaded CCXT spot catalog and ``marketsByAltname`` map first;
+        when an entry is present and non-spot or malformed it fails closed
+        immediately, while a cache miss falls through to
+        :func:`kraken_rest_to_native`.
+
         Args:
             pair: Raw pair name from ``OpenOrders``, usually a Kraken altname
                 such as ``XBTUSD`` or an AssetPairs id such as ``XXBTZUSD``.
@@ -2517,8 +2535,15 @@ class KrakenExchangeClient(ExchangeClientBase):
         if not pair:
             return None
         markets = getattr(self._ccxt_client, "markets", None)
-        if isinstance(markets, Mapping) and markets:
-            return _resolve_loaded_spot_pair(markets, pair)
+        options = getattr(self._ccxt_client, "options", None)
+        altname_map = options.get("marketsByAltname") if isinstance(options, Mapping) else None
+        matched, resolved = _lookup_loaded_spot_market(
+            markets if isinstance(markets, Mapping) else None,
+            altname_map if isinstance(altname_map, Mapping) else None,
+            pair,
+        )
+        if matched:
+            return resolved
         try:
             return kraken_rest_to_native(pair)
         except ValueError:

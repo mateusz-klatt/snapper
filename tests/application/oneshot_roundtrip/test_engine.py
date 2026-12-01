@@ -4,24 +4,33 @@ import math
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.service import _StrategyOrderProvenance
+from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.risk.models import RiskConfigModel
+from snapper.application.risk.models import RiskEvaluator
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.application.trade.trade_service import TradeService
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import TradeSideEnum
 from snapper.data.models import Instrument
+from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
@@ -386,7 +395,7 @@ async def test_oneshot_buy_ignores_synthetic_zero_cash_and_admits_with_observed_
     assert claimed.envelope is not None
     engine = _engine(repo)
     engine.portfolio.cash = 0.0
-    engine.peak_equity = 10_000.0
+    engine.peak_equity = 0.0
     command_id = await engine.execute_desired_units(
         float(QUANTITY),
         80_000.0,
@@ -442,3 +451,382 @@ async def test_oneshot_buy_fails_closed_when_observed_cash_becomes_insufficient(
     row = await journal(repo)
     assert row is not None and row.phase == "done" and row.outcome == "incident"
     assert row.incident_reason == "cash-proof"
+
+
+async def test_oneshot_buy_refuses_drawdown_above_limit(repo: SQLAlchemyRepository) -> None:
+    """Enforce the drawdown risk gate on one-shot BUYs while allowing closing orders.
+
+    Given: Observed free EUR covers notional, fee, and buffer, and an engine
+        at 20% drawdown against a 15% max_drawdown limit.
+    When: Executing the claimed one-shot BUY signal and a closing live order.
+    Then: The opening one-shot BUY is refused with a terminal drawdown incident
+        and zero commands, while closing reductions remain permitted.
+    """
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = (
+            '[{"currency":"EUR","total":10,"free":10,"free_decimal":"10","used":0}]'
+        )
+        await session.commit()
+    claimed = await advance_oneshot(repo, request(Poll(price=80_000.0)))
+    assert claimed.envelope is not None
+    engine = _engine(repo)
+    engine.risk = RiskEvaluator(RiskConfigModel(max_drawdown=0.15))
+    engine.portfolio.cash = 8_000.0
+    engine.peak_equity = 10_000.0
+    command_id = await engine.execute_desired_units(
+        float(QUANTITY),
+        80_000.0,
+        policy=_policy(),
+        signal_public_id=claimed.envelope.public_id,
+        signal_side="buy",
+        signal_strength=float(QUANTITY),
+        origin="live",
+    )
+    assert command_id is None
+    assert await _commands(repo) == 0
+    row = await journal(repo)
+    assert row is not None and row.phase == "done" and row.outcome == "incident"
+    assert row.incident_reason == "drawdown"
+
+    reversal_engine = _engine(repo)
+    reversal_engine.risk = RiskEvaluator(RiskConfigModel(max_drawdown=0.15))
+    reversal_engine.position_qty = float(QUANTITY)
+    reversal_engine.portfolio.cash = 8_000.0
+    reversal_engine.peak_equity = 10_000.0
+    plain_policy = LiveStrategyOrderPolicy("other_strategy", WALLET, OPERATOR, QUANTITY * 4, "rsi")
+    closing_only = reversal_engine.prepare_desired_units(-float(QUANTITY), 100.0, plain_policy)
+    assert closing_only is not None
+    assert closing_only.side == TradeSideEnum.SELL
+    assert closing_only.reduce_only is True
+
+
+def _coordinator(
+    repo: SQLAlchemyRepository,
+    engine: TradingEngineService,
+    *,
+    ownership: ShardOwnership | None = None,
+) -> TraderCoordinator:
+    """Build a minimal coordinator wired to one engine and durable repository."""
+    coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.repository = repo
+    coord.trade_service = TradeService()
+    coord.execution_publisher = MagicMock()
+    coord._ownership = ownership
+    coord._recovery_certification_failed = False
+    coord._unowned_fill_scopes = set()
+    coord._failed_recovery_shard_prefixes = set()
+    coord._unhealthy_executor_scopes = set()
+    coord._current_topic = f"signals.{ExchangeEnum.KRAKEN}.{INSTRUMENT}.live"
+    engine_key = coord._build_engine_key(INSTRUMENT, ExchangeEnum.KRAKEN, "live", WALLET)
+    coord.engines = {engine_key: engine}
+    coord._resolve_instrument_specs = AsyncMock(return_value=engine.instrument_specs)
+    coord.last_signal_time = {}
+    coord._ensure_paired_execution_group = AsyncMock(return_value=None)
+    coord._register_order_shard_key = MagicMock()
+    return coord
+
+
+async def _reset_unclaimed_buy(repo: SQLAlchemyRepository, signal_id: str) -> None:
+    """Re-arm the unique journal row as an active unclaimed BUY claim."""
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        row.phase = "buy_sent"
+        row.outcome = None
+        row.incident_reason = None
+        row.buy_signal_public_id = signal_id
+        row.buy_command_public_id = None
+        row.buy_claim_deadline_at = NOW + timedelta(seconds=60)
+        await session.commit()
+
+
+async def test_claimed_buy_target_already_reached_records_incident_through_coordinator(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record a terminal incident when coordinator sizing finds target already reached.
+
+    Given: A claimed one-shot BUY signal whose engine position has already reached
+        the target quantity before TraderCoordinator prepares the order.
+    When: TraderCoordinator._on_signal routes the claimed BUY signal.
+    Then: Zero commands are inserted and the journal transitions immediately to
+        done/incident with target-reached instead of waiting until deadline.
+    """
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
+    strategy = _strategy(monkeypatch)
+    _bind(monkeypatch, repo)
+    monkeypatch.setattr(
+        "snapper.strategies.oneshot_roundtrip.datetime", SimpleNamespace(now=lambda _tz: NOW)
+    )
+    strategy._clock = lambda: NOW + timedelta(seconds=2)
+    sent: list[SignalData] = []
+    strategy.msg_publisher = SimpleNamespace(
+        tracker=SequenceTracker(),
+        send=AsyncMock(side_effect=lambda _topic, message: sent.append(message)),
+    )
+    await strategy.on_tick(INSTRUMENT, _tick(NOW))
+    await strategy._poll_once()
+    assert len(sent) == 1
+    monkeypatch.setattr(
+        "snapper.application.engine.trader.resolve_live_signal_policy",
+        AsyncMock(return_value=_policy()),
+    )
+    engine = _engine(repo)
+    engine.position_qty = float(QUANTITY)
+    coord = _coordinator(repo, engine)
+    await coord._on_signal(sent[0])
+    assert await _commands(repo) == 0
+    row = await journal(repo)
+    assert row is not None and row.phase == "done" and row.outcome == "incident"
+    assert row.incident_reason == "target-reached"
+
+
+async def test_claimed_buy_direct_engine_refusals_record_terminal_incidents(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close the journal across every post-claim live refusal inside TradingEngineService.
+
+    Given: An active unclaimed one-shot BUY signal and live engine.
+    When: Direct execution refuses for target-reached, stale-prepared, order-in-flight,
+        invalid pricing, over-cap send, unavailable engine, or CapsViolationError.
+    Then: Every refusal records a terminal journal incident rather than stranding buy_sent.
+    """
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
+    claimed = await advance_oneshot(repo, request(Poll(price=100.0)))
+    assert claimed.envelope is not None
+    sig_id = claimed.envelope.public_id
+
+    engine = _engine(repo)
+    engine.position_qty = float(QUANTITY)
+    assert (
+        await engine.execute_desired_units(
+            float(QUANTITY), 100.0, policy=_policy(), signal_public_id=sig_id
+        )
+        is None
+    )
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "target-reached"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    engine = _engine(repo)
+    prepared = engine.prepare_desired_units(float(QUANTITY), 100.0, _policy())
+    assert prepared is not None
+    engine.position_qty = float(QUANTITY)
+    assert (
+        await engine.execute_desired_units(
+            float(QUANTITY),
+            100.0,
+            policy=_policy(),
+            prepared=prepared,
+            signal_public_id=sig_id,
+        )
+        is None
+    )
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "stale-prepared"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    engine = _engine(repo)
+    engine.order_in_flight = True
+    engine._in_flight_since = None
+    assert (
+        await engine.execute_desired_units(
+            float(QUANTITY), 100.0, policy=_policy(), signal_public_id=sig_id
+        )
+        is None
+    )
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "order-in-flight"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    engine = _engine(repo)
+    assert (
+        await engine.execute_desired_units(
+            float(QUANTITY), math.nan, policy=_policy(), signal_public_id=sig_id
+        )
+        is None
+    )
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "invalid-sizing"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    engine = _engine(repo)
+    oversized = _LiveQuantity(QUANTITY * 2, float(QUANTITY * 2))
+    assert (
+        await engine._send_order(
+            TradeSideEnum.BUY,
+            oversized,
+            100.0,
+            "engine-buy",
+            policy=_policy(),
+            provenance=_StrategyOrderProvenance(signal_public_id=sig_id),
+        )
+        is None
+    )
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "quantity exceeds live strategy cap"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    engine = _engine(repo)
+
+    class _RejectingCaps:
+        """Minimal caps enforcer rejecting every submission."""
+
+        def guard_service_principal(self, submission: object) -> object:
+            del submission
+            raise CapsViolationError("caps", [])
+
+    engine._caps_enforcer = _RejectingCaps()
+    with pytest.raises(CapsViolationError):
+        await engine.execute_desired_units(
+            float(QUANTITY), 100.0, policy=_policy(), signal_public_id=sig_id
+        )
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "caps-violation"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    engine = _engine(repo)
+    foreign_instance = 0 if ShardOwnership(1, 2).owns(engine._shard_key) else 1
+    unowned = _engine(repo, ownership=ShardOwnership(foreign_instance, 2))
+    assert (
+        await unowned.refuse_claimed_oneshot_signal(_policy(), sig_id, "owned-elsewhere") is False
+    )
+    assert await engine.refuse_claimed_oneshot_signal(_policy(), None, "ignored") is False
+
+
+async def test_coordinator_routing_guards_close_claimed_buy_and_skip_foreign_shard(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close claimed legs on owned routing/handler failures without touching foreign shards.
+
+    Given: An active unclaimed BUY signal dispatched through TraderCoordinator.
+    When: A foreign coordinator sees the signal, or the owner hits a halted shard,
+        uncertified recovery, invalid topic, runtime exception, or store failure.
+    Then: Foreign shards leave buy_sent intact, every owned refusal transitions to
+        done/incident, and failed incident persistence is logged safely.
+    """
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        "snapper.application.engine.trader.resolve_live_signal_policy",
+        AsyncMock(return_value=_policy()),
+    )
+    claimed = await advance_oneshot(repo, request(Poll(price=100.0)))
+    assert claimed.envelope is not None
+    sig_id = claimed.envelope.public_id
+    signal = SignalData(
+        sequence_id=1,
+        public_id=sig_id,
+        timestamp=NOW,
+        session_id="strat",
+        instrument=INSTRUMENT,
+        exchange=ExchangeEnum.KRAKEN,
+        side="buy",
+        strength=float(QUANTITY),
+        reason="entry",
+        price=100.0,
+        strategy_name=NAME,
+        fired_at=NOW,
+        wallet_public_id=WALLET,
+        operator_public_id=OPERATOR,
+        origin="live",
+    )
+
+    sample_engine = _engine(repo)
+    foreign_instance = 0 if ShardOwnership(1, 2).owns(sample_engine._shard_key) else 1
+    foreign_coord = _coordinator(repo, sample_engine, ownership=ShardOwnership(foreign_instance, 2))
+    await foreign_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.phase == "buy_sent"
+
+    owner_coord = _coordinator(repo, _engine(repo))
+    owner_coord.trade_service.halt_shard(
+        owner_coord.engines[next(iter(owner_coord.engines))]._shard_key, "halt"
+    )
+    await owner_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.phase == "done" and row.incident_reason == "shard-halted"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    uncert_coord = _coordinator(repo, _engine(repo))
+    uncert_coord._recovery_certification_failed = True
+    await uncert_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "recovery-uncertified"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    foreign_uncert = _coordinator(
+        repo, _engine(repo), ownership=ShardOwnership(foreign_instance, 2)
+    )
+    foreign_uncert._recovery_certification_failed = True
+    await foreign_uncert._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.phase == "buy_sent"
+
+
+async def test_coordinator_routing_exceptions_and_paired_halts_close_claimed_buy(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close claimed legs when paired halts, invalid routing, or exceptions occur.
+
+    Given: An active unclaimed BUY signal dispatched through TraderCoordinator.
+    When: Paired halt fires, routing fails, _route_signal raises, or DB persistence fails.
+    Then: Owned refusals close the journal with incident reason and DB errors log cleanly.
+    """
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        "snapper.application.engine.trader.resolve_live_signal_policy",
+        AsyncMock(return_value=_policy()),
+    )
+    claimed = await advance_oneshot(repo, request(Poll(price=100.0)))
+    assert claimed.envelope is not None
+    sig_id = claimed.envelope.public_id
+    signal = SignalData(
+        sequence_id=1,
+        public_id=sig_id,
+        timestamp=NOW,
+        session_id="strat",
+        instrument=INSTRUMENT,
+        exchange=ExchangeEnum.KRAKEN,
+        side="buy",
+        strength=float(QUANTITY),
+        reason="entry",
+        price=100.0,
+        strategy_name=NAME,
+        fired_at=NOW,
+        wallet_public_id=WALLET,
+        operator_public_id=OPERATOR,
+        origin="live",
+    )
+
+    paired_coord = _coordinator(repo, _engine(repo))
+    paired_coord._grouped_signal_blocked_by_halt = AsyncMock(return_value=True)
+    await paired_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "paired-halt"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    bad_topic_coord = _coordinator(repo, _engine(repo))
+    bad_topic_coord._current_topic = "invalid-topic"
+    await bad_topic_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "routing-invalid"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+    exc_coord = _coordinator(repo, _engine(repo))
+    exc_coord._grouped_signal_blocked_by_halt = AsyncMock(side_effect=RuntimeError("boom"))
+    await exc_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "boom"
+
+    await _reset_unclaimed_buy(repo, sig_id)
+
+    async def _broken_refuse(*_args: object) -> bool:
+        raise SQLAlchemyError("db-down")
+
+    monkeypatch.setattr("snapper.application.engine.trader.refuse_oneshot_signal", _broken_refuse)
+    fail_coord = _coordinator(repo, _engine(repo))
+    fail_coord._grouped_signal_blocked_by_halt = AsyncMock(side_effect=RuntimeError("boom"))
+    await fail_coord._on_signal(signal)
+    row = await journal(repo)
+    assert row is not None and row.phase == "buy_sent"
