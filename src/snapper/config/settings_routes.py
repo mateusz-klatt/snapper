@@ -86,7 +86,9 @@ def _require_general_setting(key: str) -> None:
     """Reserve process configuration and one-shot evidence for their writers."""
     if key.startswith(PROCESS_CONFIG_PREFIX):
         raise HTTPException(status_code=409, detail="Process settings require the process API")
-    if key.startswith((CASH_ATTESTATION_KEY_PREFIX, "oneshot-venue-", "loaded-cred-")):
+    if key.startswith(
+        (CASH_ATTESTATION_KEY_PREFIX, "oneshot-buy-", "oneshot-venue-", "loaded-cred-")
+    ):
         raise HTTPException(
             status_code=409, detail="One-shot evidence requires its dedicated writer"
         )

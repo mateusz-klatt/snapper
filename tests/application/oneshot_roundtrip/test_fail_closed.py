@@ -1,5 +1,6 @@
 """Fail-closed parsers and the branches a normal round trip does not take."""
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC
@@ -215,6 +216,49 @@ async def test_witness_insert_replaces_a_closed_row(repo: SQLAlchemyRepository) 
     async with repo.session() as session:
         found = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
     assert found == ("loaded-cred", NOW)
+
+
+async def test_witness_merges_two_exchanges_concurrently(repo: SQLAlchemyRepository) -> None:
+    """Concurrent witness writes for different exchanges preserve both entries.
+
+    Given: One wallet with executors for two exchanges writing concurrently,
+        followed by a repeat identical write and an older-timestamp update.
+    When: Each executor publishes its loaded credential revision.
+    Then: Both exchange entries survive under one active SCD2 witness row.
+    """
+    other_wallet = "00000000-0000-7000-8000-000000000077"
+    other_repo = SQLAlchemyRepository(repo.db_url)
+    later_stamp = NOW + timedelta(seconds=5)
+    earlier_stamp = NOW - timedelta(seconds=5)
+    try:
+        await asyncio.gather(
+            write_loaded_credential_witness(repo, other_wallet, "kraken", "cred-spot", later_stamp),
+            write_loaded_credential_witness(
+                other_repo, other_wallet, "kraken_futures", "cred-fut", NOW
+            ),
+        )
+    finally:
+        await other_repo.engine.dispose()
+    await write_loaded_credential_witness(repo, other_wallet, "kraken", "cred-spot", later_stamp)
+    await write_loaded_credential_witness(
+        repo, other_wallet, "kraken_futures", "cred-fut-old", earlier_stamp
+    )
+    key = loaded_credential_setting_key(other_wallet)
+    async with repo.session() as session:
+        assert await read_loaded_credential_witness(session, other_wallet, "kraken") == (
+            "cred-spot",
+            later_stamp,
+        )
+        assert await read_loaded_credential_witness(session, other_wallet, "kraken_futures") == (
+            "cred-fut-old",
+            earlier_stamp,
+        )
+        active = list(
+            await session.scalars(
+                select(Setting).where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+            )
+        )
+        assert len(active) == 1
 
 
 async def test_cash_proof_refuses_stale_balances(

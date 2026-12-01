@@ -240,6 +240,165 @@ async def test_unmapped_open_order_cannot_prove_absence() -> None:
         assert await client.has_oneshot_open_orders("BTC-EUR") is True
 
 
+def _loaded_spot_client() -> KrakenExchangeClient:
+    """Build a Kraken client with loaded spot markets including Kraken altnames."""
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    client._ccxt_client.set_markets(
+        [
+            {
+                "id": "XXBTZEUR",
+                "symbol": "BTC/EUR",
+                "base": "BTC",
+                "quote": "EUR",
+                "altname": "XBTEUR",
+                "spot": True,
+                "type": "spot",
+                "active": True,
+            },
+            {
+                "id": "XXBTZUSD",
+                "symbol": "BTC/USD",
+                "base": "BTC",
+                "quote": "USD",
+                "altname": "XBTUSD",
+                "spot": True,
+                "type": "spot",
+                "active": True,
+            },
+            {
+                "id": "XETHZEUR",
+                "symbol": "ETH/EUR",
+                "base": "ETH",
+                "quote": "EUR",
+                "altname": "ETHEUR",
+                "spot": True,
+                "type": "spot",
+                "active": True,
+            },
+        ]
+    )
+    client._ccxt_client.markets["SOL/EUR"] = {
+        "id": None,
+        "symbol": "SOL/EUR",
+        "base": "SOL",
+        "quote": "EUR",
+        "altname": "SOLEUR",
+        "spot": True,
+        "type": "spot",
+        "active": True,
+    }
+    return client
+
+
+@pytest.mark.parametrize(
+    ("pair", "filled_order_id", "expected"),
+    [
+        ("XBTUSD", None, False),
+        ("XXBTZUSD", None, False),
+        ("ETHEUR", None, False),
+        ("SOLEUR", None, False),
+        ("XBTEUR", None, True),
+        ("XXBTZEUR", None, True),
+        ("XBTEUR", "O1", False),
+        ("UNKNOWNPAIR", None, True),
+        ("", None, True),
+    ],
+)
+async def test_open_orders_resolves_loaded_spot_catalog_by_altname_and_id(
+    pair: str, filled_order_id: str | None, expected: bool
+) -> None:
+    """Resolve OpenOrders pairs through the loaded spot market catalog.
+
+    Given: A Kraken client with loaded spot markets and an OpenOrders entry.
+    When: The open order names an unrelated pair by altname or id, the run's
+        own pair by altname or id, or an unknown pair.
+    Then: Unrelated pairs do not block, the run's own pair blocks unless
+        excluded by order id, and unknown pairs fail closed.
+    """
+    client = _loaded_spot_client()
+    orders = {"open": {"O1": {"descr": {"pair": pair}}}}
+    with (
+        patch.object(client, "_read_oneshot_private_result", return_value=orders),
+        patch.object(
+            kraken_module,
+            "kraken_rest_to_native",
+            side_effect=lambda rest_id: (
+                "BTC-EUR"
+                if rest_id == "XXBTZEUR"
+                else (_ for _ in ()).throw(ValueError(f"unmapped {rest_id}"))
+            ),
+        ),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR", filled_order_id) is expected
+
+
+@pytest.mark.parametrize(
+    "market_entry",
+    [
+        None,
+        {
+            "id": "PI_XBTUSD",
+            "symbol": "BTC/USD:USD",
+            "base": "BTC",
+            "quote": "USD",
+            "altname": "XBTUSD",
+            "spot": False,
+            "type": "swap",
+        },
+        {
+            "id": "BTC/USD:BTNL",
+            "symbol": "BTC/USD:BTNL",
+            "base": "BTC",
+            "quote": "USD",
+            "altname": "BTCUSD_BTNL",
+            "spot": True,
+            "type": "spot",
+        },
+        {
+            "id": "XBTUSD:BTNL",
+            "symbol": "BTC/USD",
+            "base": "BTC",
+            "quote": "USD",
+            "altname": "XBTUSD_BTNL",
+            "spot": True,
+            "type": "spot",
+        },
+        {
+            "id": "NOBASE",
+            "symbol": "NO/BASE",
+            "base": "",
+            "quote": "USD",
+            "altname": "NOBASE",
+            "spot": True,
+            "type": "spot",
+        },
+    ],
+)
+async def test_open_orders_fails_closed_for_non_spot_or_malformed_markets(
+    market_entry: object,
+) -> None:
+    """Reject non-spot, Bitnomial, and incomplete loaded market entries.
+
+    Given: A loaded catalog containing a non-spot or malformed market entry
+        matching an OpenOrders pair.
+    When: Checking open orders on the run's instrument.
+    Then: The order cannot be proven unrelated and blocks fail-closed.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    client._ccxt_client.markets = {"BAD": None, "TARGET": market_entry}
+    pair = (
+        str(market_entry["altname"])
+        if isinstance(market_entry, dict) and market_entry.get("altname")
+        else "NO_MATCH"
+    )
+    orders = {"open": {"O1": {"descr": {"pair": pair}}}}
+    with (
+        patch.object(client, "_read_oneshot_private_result", return_value=orders),
+        patch.object(kraken_module, "kraken_rest_to_native", side_effect=ValueError("unmapped")),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+
+
 async def test_ledger_verifier_uses_private_executor_client() -> None:
     """Use the selected private client for each ledger evidence lookup.
 

@@ -23,6 +23,7 @@ from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Instrument
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -34,6 +35,7 @@ from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Fill
+from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import request
@@ -361,3 +363,82 @@ async def test_strategy_round_trip_ends_flat(
     assert finished is not None
     assert finished.phase == "done" and finished.outcome == "success"
     assert await _commands(repo) == 2
+
+
+async def test_oneshot_buy_ignores_synthetic_zero_cash_and_admits_with_observed_cash(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Do not drop a one-shot BUY due to synthetic zero checkpoint cash.
+
+    Given: A bootstrapped wallet whose synthetic engine portfolio cash is zero
+        while attested observed free EUR covers notional, fee, and buffer.
+    When: The engine prepares and executes the claimed one-shot BUY signal.
+    Then: The BUY is not dropped by synthetic projection cash and admits one command.
+    """
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = (
+            '[{"currency":"EUR","total":10,"free":10,"free_decimal":"10","used":0}]'
+        )
+        await session.commit()
+    claimed = await advance_oneshot(repo, request(Poll(price=80_000.0)))
+    assert claimed.envelope is not None
+    engine = _engine(repo)
+    engine.portfolio.cash = 0.0
+    engine.peak_equity = 10_000.0
+    command_id = await engine.execute_desired_units(
+        float(QUANTITY),
+        80_000.0,
+        policy=_policy(),
+        signal_public_id=claimed.envelope.public_id,
+        signal_side="buy",
+        signal_strength=float(QUANTITY),
+        origin="live",
+    )
+    assert command_id is not None
+    assert await _commands(repo) == 1
+
+
+async def test_oneshot_buy_fails_closed_when_observed_cash_becomes_insufficient(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Fail closed with cash-proof incident when observed cash drops before admission.
+
+    Given: A claimed buy where synthetic engine portfolio cash is 10,000 EUR
+        but attested observed free EUR drops to 4.80 EUR before admission.
+    When: The engine executes the claimed one-shot BUY signal at 80,000 EUR.
+    Then: No command is inserted and the journal incidents as cash-proof.
+    """
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = (
+            '[{"currency":"EUR","total":10,"free":10,"free_decimal":"10","used":0}]'
+        )
+        await session.commit()
+    claimed = await advance_oneshot(repo, request(Poll(price=80_000.0)))
+    assert claimed.envelope is not None
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = (
+            '[{"currency":"EUR","total":4.8,"free":4.8,"free_decimal":"4.80","used":0}]'
+        )
+        await session.commit()
+    engine = _engine(repo)
+    engine.portfolio.cash = 10_000.0
+    command_id = await engine.execute_desired_units(
+        float(QUANTITY),
+        80_000.0,
+        policy=_policy(),
+        signal_public_id=claimed.envelope.public_id,
+        signal_side="buy",
+        signal_strength=float(QUANTITY),
+        origin="live",
+    )
+    assert command_id is None
+    assert await _commands(repo) == 0
+    row = await journal(repo)
+    assert row is not None and row.phase == "done" and row.outcome == "incident"
+    assert row.incident_reason == "cash-proof"

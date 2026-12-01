@@ -30,6 +30,7 @@ from snapper.data.models import InstrumentSpec
 from snapper.data.models import Order
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import Setting
+from snapper.data.models import VenueEvent
 from snapper.data.models import journal_amount_text
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.models import read_journal_amount
@@ -175,6 +176,24 @@ def test_spec_order_and_fill_evidence_fails_closed() -> None:
     assert fills_are_exact([small], QUANTITY, "EUR", "buy") == "partial-fill"
     large = Execution(status="filled", side="buy", fee_asset="EUR", size=1.0)
     assert fills_are_exact([large], QUANTITY, "EUR", "buy") == "quantity-mismatch"
+    usd_exec = Execution(
+        status="filled", side="buy", fee=0.011, fee_asset="USD", size=float(QUANTITY)
+    )
+    eur_event = VenueEvent(payload_json='[{"asset": "EUR", "quantity": "0.01"}]')
+    btc_event = VenueEvent(payload_json='[{"asset": "BTC", "quantity": "0.000001"}]')
+    empty_event = VenueEvent(payload_json="[]")
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy") == "fee-asset"
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [eur_event]) == "ready"
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", []) == "fee-asset"
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [empty_event]) == "fee-asset"
+    assert fills_are_exact([usd_exec], QUANTITY, "EUR", "buy", [btc_event]) == "fee-asset"
+    assert fills_are_exact([fee], QUANTITY, "EUR", "buy", [eur_event]) == "fee-asset"
+    zero_exec = Execution(status="filled", side="buy", fee=0.0, fee_asset="", size=float(QUANTITY))
+    nonzero_blank = Execution(
+        status="filled", side="buy", fee=0.01, fee_asset="", size=float(QUANTITY)
+    )
+    assert fills_are_exact([zero_exec], QUANTITY, "EUR", "buy", [empty_event]) == "ready"
+    assert fills_are_exact([nonzero_blank], QUANTITY, "EUR", "buy", [empty_event]) == "fee-asset"
 
 
 def replace_spec(spec: InstrumentSpec, name: str, value: object) -> InstrumentSpec:

@@ -1291,6 +1291,7 @@ class TradingEngineService:
             return None
         equity = self.portfolio.cash + position * current_price
         peak = max(self.peak_equity, equity)
+        is_oneshot = policy is not None and policy.registry_name == "oneshot_roundtrip"
         with localcontext(_LIVE_DECIMAL_CONTEXT):
             exact_position = self._live_sizing_position(position, desired_units, policy)
             delta = Decimal(str(desired_units)) - exact_position
@@ -1300,7 +1301,7 @@ class TradingEngineService:
                 min(abs(exact_position), abs(delta)) if exact_position * delta < 0 else Decimal(0)
             )
             opening = abs(delta) - closing
-            if opening > 0:
+            if opening > 0 and not is_oneshot:
                 if self.risk.can_open_new_trade(equity, peak):
                     allowed = self._cap_opening_size(
                         float(opening), current_price, float(closing) * current_price

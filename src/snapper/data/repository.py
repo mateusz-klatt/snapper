@@ -46492,31 +46492,37 @@ async def write_loaded_credential_witness(
         timestamp: Loaded credential timestamp.
     """
     key = loaded_credential_setting_key(wallet_public_id)
+    entry = {"public_id": public_id, "timestamp": timestamp.isoformat()}
+
+    def decide(existing: Setting | None) -> Mapping[str, object] | None:
+        """Merge this exchange revision under the active SCD2 row lock."""
+        payload = _loaded_credential_payload(existing.value) if existing is not None else {}
+        if existing is not None and payload.get(exchange) == entry:
+            return None
+        payload[exchange] = entry
+        return {
+            "public_id": str(uuid7()),
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "key": key,
+            "value": json.dumps(payload, sort_keys=True),
+            "category": "execution",
+        }
+
     async with repository.session() as session:
         await begin_scd2_write(session)
-        row = await session.scalar(
-            select(Setting).where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+        result = await upsert_scd2(
+            session,
+            Scd2UpsertSpec(
+                model=Setting,
+                match_filters=[Setting.key == key],
+                bus_time=timestamp,
+                decide=decide,
+                active_only=True,
+            ),
         )
-        payload: dict[str, dict[str, str]] = {}
-        if row is not None:
-            payload = _loaded_credential_payload(row.value)
-        payload[exchange] = {"public_id": public_id, "timestamp": timestamp.isoformat()}
-        encoded = json.dumps(payload, sort_keys=True)
-        if row is None:
-            session.add(
-                Setting(
-                    public_id=str(uuid7()),
-                    session_id=str(uuid7()),
-                    sequence_id=1,
-                    timestamp=timestamp,
-                    key=key,
-                    value=encoded,
-                    category="execution",
-                )
-            )
-        else:
-            row.value = encoded
-        await session.commit()
+        if result.outcome != "unchanged":
+            await session.commit()
 
 
 async def oneshot_cash_attested_at(session: AsyncSession, key: str, value: str) -> datetime | None:

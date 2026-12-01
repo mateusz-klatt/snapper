@@ -1,6 +1,7 @@
 """Clock-free durable evidence for one one-shot round trip."""
 
 import json
+import math
 from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
@@ -11,6 +12,8 @@ from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
+from snapper.application.oneshot_roundtrip.constants import BUY_CASH_BUFFER_RATE
+from snapper.application.oneshot_roundtrip.constants import BUY_FEE_RATE
 from snapper.application.oneshot_roundtrip.constants import LIVE_TRADING_MODE_KEY
 from snapper.application.oneshot_roundtrip.constants import OPEN_ORDER_STATUSES
 from snapper.application.oneshot_roundtrip.constants import OUTCOME_INCIDENT
@@ -490,17 +493,26 @@ def command_in_scope(command: TradeCommand, row: OneshotRoundtripJournal, side: 
     )
 
 
-def fills_are_exact(executions: list[Execution], quantity: Decimal, quote: str, side: str) -> str:
+def fills_are_exact(
+    executions: list[Execution],
+    quantity: Decimal,
+    quote: str,
+    side: str,
+    events: list[VenueEvent] | None = None,
+) -> str:
     """Classify the summed deltas of one terminal leg.
 
     An intermediate fill may be partial. The order status is judged
-    separately. Every non-zero fee on the execution rows must be quote.
+    separately. Every non-zero fee on the execution rows must match the quote
+    asset, or ``USD`` when preserved leg venue events prove native quote-only
+    fees alongside ``fee_usd_equiv``.
 
     Args:
         executions: Fills attributed to the command.
         quantity: Requested base quantity.
         quote: Quote asset that must carry the fee.
         side: Expected fill side.
+        events: Preserved leg fill events used to verify native quote fees.
 
     Returns:
         ``ready`` or an incident reason.
@@ -508,12 +520,72 @@ def fills_are_exact(executions: list[Execution], quantity: Decimal, quote: str, 
     if not executions or any(execution.side != side for execution in executions):
         return "partial-fill"
     expected = quote.casefold()
-    if any(execution.fee_asset.casefold() != expected for execution in executions):
+    allow_zero_fee, allow_usd_equiv = (
+        _events_fee_summary(events, quote) if events is not None else (False, False)
+    )
+    if any(
+        not _execution_fee_valid(
+            execution,
+            expected,
+            allow_usd_equiv=allow_usd_equiv,
+            allow_zero_fee=allow_zero_fee,
+        )
+        for execution in executions
+    ):
         return "fee-asset"
     total = sum((execution_size(execution) for execution in executions), Decimal(0))
     if total != quantity:
         return "quantity-mismatch" if total > quantity else "partial-fill"
     return "ready"
+
+
+def _events_fee_summary(events: list[VenueEvent], quote: str) -> tuple[bool, bool]:
+    """Summarize whether preserved fill events prove quote-only or zero fees.
+
+    Args:
+        events: Fill events matched to the leg.
+        quote: Expected quote asset.
+
+    Returns:
+        Tuple of ``(all_valid_quote_or_zero, has_nonzero_quote_fee)``.
+    """
+    if not events:
+        return False, False
+    expected = quote.casefold()
+    has_quote_fee = False
+    for event in events:
+        assets = _fee_assets(event.payload_json)
+        if assets is None or any(asset.casefold() != expected for asset in assets):
+            return False, False
+        if assets:
+            has_quote_fee = True
+    return True, has_quote_fee
+
+
+def _execution_fee_valid(
+    execution: Execution,
+    expected: str,
+    *,
+    allow_usd_equiv: bool,
+    allow_zero_fee: bool,
+) -> bool:
+    """Return whether one execution row's fee asset is admissible.
+
+    Args:
+        execution: Durable fill row.
+        expected: Casefolded quote asset.
+        allow_usd_equiv: Whether preserved events prove native quote fees.
+        allow_zero_fee: Whether preserved events prove zero or quote-only fees.
+
+    Returns:
+        True when the stored fee asset matches the native proof.
+    """
+    folded = execution.fee_asset.casefold()
+    if folded == expected:
+        return True
+    if allow_usd_equiv and folded == "usd":
+        return True
+    return allow_zero_fee and folded == "" and execution.fee == 0
 
 
 def fill_event_total(events: list[VenueEvent], quantity: Decimal) -> str:
@@ -735,22 +807,43 @@ async def loaded_revision(
     return await read_loaded_credential_witness(session, wallet_public_id, exchange)
 
 
+def required_buy_quote(quantity: Decimal, price: float | None) -> Decimal | None:
+    """Return the quote balance needed for a buy notional, fee, and buffer.
+
+    Args:
+        quantity: Requested base quantity.
+        price: Current live reference price.
+
+    Returns:
+        Minimum required free quote balance, or None when inputs are invalid.
+    """
+    if not quantity.is_finite() or quantity <= 0:
+        return None
+    if price is None or not math.isfinite(price) or price <= 0:
+        return None
+    notional = quantity * Decimal(str(price))
+    return notional * (Decimal(1) + BUY_FEE_RATE + BUY_CASH_BUFFER_RATE)
+
+
 async def positive_cash_proof(
     session: AsyncSession,
     request: RoundtripRequest,
     revision: tuple[str, datetime],
 ) -> bool:
-    """Return whether cash-only funds are proven for the loaded revision.
+    """Return whether cash-only funds cover the buy notional, fee, and buffer.
 
     Args:
         session: Caller-owned transaction.
-        request: Scope and clock for the current balance evidence.
+        request: Scope, quantity, price, and clock for the current balance evidence.
         revision: Loaded credential public id and timestamp.
 
     Returns:
         True when the revision is attested and fresh venue balances prove
-        available quote funds with no base inventory or open margin position.
+        enough free quote funds with no base inventory or open margin position.
     """
+    required = required_buy_quote(request.quantity, request.price)
+    if required is None:
+        return False
     attested_at = await _cash_revision(
         session, request.wallet_public_id, request.exchange, revision
     )
@@ -759,7 +852,7 @@ async def positive_cash_proof(
     balances = await oneshot_current_cash_balances(
         session, request.wallet_public_id, request.exchange, attested_at, request.now
     )
-    return balances is not None and _flat_funded_balances(balances, request.instrument)
+    return balances is not None and _flat_funded_balances(balances, request.instrument, required)
 
 
 async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
@@ -808,15 +901,16 @@ async def _cash_revision(
     return attested_at if anchors in ([], ["cash"]) else None
 
 
-def _flat_funded_balances(raw: str, instrument: str) -> bool:
-    """Return whether the private balance read shows free quote and zero base.
+def _flat_funded_balances(raw: str, instrument: str, required_quote: Decimal | None = None) -> bool:
+    """Return whether the private balance read shows funded quote and zero base.
 
     Args:
         raw: Persisted native balances from the executor.
         instrument: Native symbol.
+        required_quote: Minimum free quote balance required, or None for positive.
 
     Returns:
-        True when free quote is positive and the base total is exactly zero.
+        True when free quote satisfies the requirement and base total is zero.
     """
     base = base_asset(instrument)
     quote = quote_asset(instrument)
@@ -829,10 +923,11 @@ def _flat_funded_balances(raw: str, instrument: str) -> bool:
         balances = {entry["currency"]: entry for entry in entries}
         if len(entries) != len(balances):
             return False
-        return (
-            _balance_amount(balances.get(base), "total") == 0
-            and _balance_amount(balances.get(quote), "free") > 0
-        )
+        base_flat = _balance_amount(balances.get(base), "total") == 0
+        free_quote = _balance_amount(balances.get(quote), "free")
+        if required_quote is None:
+            return base_flat and free_quote > 0
+        return base_flat and free_quote >= required_quote
     except (ValueError, KeyError, TypeError, ArithmeticError):
         return False
 

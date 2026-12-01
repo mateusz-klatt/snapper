@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
@@ -13,8 +14,11 @@ from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTAT
 from snapper.application.oneshot_roundtrip.cash_attestation import CashAttestationRefusedError
 from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
 from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
+from snapper.application.oneshot_roundtrip.constants import BUY_CASH_BUFFER_RATE
+from snapper.application.oneshot_roundtrip.constants import BUY_FEE_RATE
 from snapper.application.oneshot_roundtrip.evidence import _flat_funded_balances
 from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
+from snapper.application.oneshot_roundtrip.evidence import required_buy_quote
 from snapper.application.oneshot_roundtrip.venue import OneShotVenue
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
@@ -31,6 +35,7 @@ from snapper.data.repository import write_loaded_credential_witness
 from tests.application.oneshot_roundtrip.support import EXCHANGE
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NOW
+from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
@@ -167,3 +172,56 @@ def test_native_balance_requires_flat_base_and_positive_free_quote(
     Then: Only an unambiguous flat base and positive free quote balance allow entry.
     """
     assert _flat_funded_balances(payload, INSTRUMENT) is expected
+
+
+def test_required_buy_quote_rejects_invalid_inputs_and_adds_fee_buffer() -> None:
+    """Require notional plus fee and safety buffer and fail closed on invalid operands.
+
+    Given: Invalid quantities or prices alongside a valid buy quantity and price.
+    When: Calculating the required quote cash.
+    Then: Invalid operands return None and valid operands include fee and buffer.
+    """
+    assert required_buy_quote(Decimal("0"), 80_000.0) is None
+    assert required_buy_quote(Decimal("NaN"), 80_000.0) is None
+    assert required_buy_quote(QUANTITY, None) is None
+    assert required_buy_quote(QUANTITY, 0.0) is None
+    assert required_buy_quote(QUANTITY, float("nan")) is None
+    expected = (QUANTITY * Decimal("80000.0")) * (Decimal(1) + BUY_FEE_RATE + BUY_CASH_BUFFER_RATE)
+    assert required_buy_quote(QUANTITY, 80_000.0) == expected
+
+
+@pytest.mark.parametrize(
+    ("free_eur", "price", "should_claim"),
+    [
+        ("4.80", 80_000.0, False),
+        ("4.8192", 80_000.0, False),
+        ("4.8672", 80_000.0, True),
+        ("10.0", 80_000.0, True),
+    ],
+)
+async def test_claim_gates_free_quote_against_notional_fee_and_buffer(
+    repo: SQLAlchemyRepository, free_eur: str, price: float, should_claim: bool
+) -> None:
+    """Refuse before the claim unless free quote covers notional, fee, and buffer.
+
+    Given: An attested cash account with varying free EUR balance for 0.00006 BTC.
+    When: The strategy polls at price 80,000 EUR.
+    Then: Insufficient free cash refuses before claiming; sufficient cash proceeds.
+    """
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
+        assert account is not None and revision is not None
+        account.balances_json = f'[{{"currency":"EUR","total":{free_eur},"free":{free_eur},"free_decimal":"{free_eur}","used":0}}]'
+        await session.commit()
+        assert await positive_cash_proof(session, request(Poll(price=None)), revision) is False
+        assert (
+            await positive_cash_proof(session, request(Poll(price=price)), revision) is should_claim
+        )
+    result = await advance_oneshot(repo, request(Poll(price=price)))
+    if should_claim:
+        assert result.envelope is not None
+        assert await journal(repo) is not None
+    else:
+        assert result.envelope is None
+        assert await journal(repo) is None

@@ -703,7 +703,9 @@ async def _filled_progress(
     fees = native_fees_are_quote(events, row.instrument)
     if fees != "ready":
         return fees
-    exact = fills_are_exact(await command_executions(session, command), quantity, quote, side)
+    exact = fills_are_exact(
+        await command_executions(session, command), quantity, quote, side, events
+    )
     if exact != "ready":
         return exact
     deltas = fill_event_total(events, quantity)

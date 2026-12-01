@@ -162,7 +162,13 @@ class TestSettingsRoutes:
     @pytest.mark.parametrize("mutation", ["set", "remove"])
     @pytest.mark.parametrize(
         "key",
-        ["process_strategy", "oneshot-cash-wallet", "oneshot-venue-proof", "loaded-cred-wallet"],
+        [
+            "process_strategy",
+            "oneshot-cash-wallet",
+            "oneshot-buy-probe",
+            "oneshot-venue-proof",
+            "loaded-cred-wallet",
+        ],
     )
     async def test_generic_mutations_refuse_reserved_settings(
         self, mutation: str, key: str

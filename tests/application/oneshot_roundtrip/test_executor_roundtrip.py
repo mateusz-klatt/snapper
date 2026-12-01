@@ -19,6 +19,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Execution
 from snapper.data.models import Setting
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
@@ -101,7 +102,14 @@ class _Venue:
         self.orders.append(order)
         return order
 
-    async def fill(self, index: int, cumulative: str, delta: str) -> None:
+    async def fill(
+        self,
+        index: int,
+        cumulative: str,
+        delta: str,
+        *,
+        fee_usd_equiv: float | None = None,
+    ) -> None:
         """Deliver a partial or terminal venue fill to the real executor."""
         order = self.orders[index]
         terminal = float(cumulative) == order.amount
@@ -122,6 +130,7 @@ class _Venue:
                 last_qty_decimal=delta,
                 last_price=100.0,
                 average_price=100.0,
+                fee_usd_equiv=fee_usd_equiv,
                 fees=[ExecutionFeeBreakdown(asset="EUR", quantity=0.01)],
             )
         )
@@ -311,3 +320,42 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     run.executor._credential_version = run.revision
     run.executor.repository = None
     assert run.executor._create_supervised_tasks(False) == []
+
+
+async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native quote fees alongside non-zero fee_usd_equiv advance to the closing SELL.
+
+    Given: A BTC-EUR one-shot run where the executor receives Kraken WS v2 fills
+        carrying native EUR fees and a non-zero fee_usd_equiv.
+    When: The BUY fills, the executor records USD fee accounting alongside the
+        preserved EUR fee payload, and the closing SELL executes.
+    Then: The BUY does not incident as fee-asset, the closing SELL is sent, and
+        the round trip succeeds with USD execution fee accounting preserved.
+    """
+    await _add_catalog_scope(repo)
+    run = await _roundtrip(repo, monkeypatch)
+    strategy = await _ready(monkeypatch, repo, run.on_signal)
+    await strategy._poll_once()
+    await run.outbox._dispatch_batch()
+    assert len(run.venue.orders) == 1
+    await run.venue.fill(0, "0.00006", "0.00006", fee_usd_equiv=0.011)
+    await run.reconciler._reconcile_cycle()
+    await strategy._poll_once()
+    claimed = await journal(repo)
+    assert claimed is not None and claimed.phase == "buy_filled"
+    await run.observe_venue()
+    await strategy._poll_once()
+    await run.outbox._dispatch_batch()
+    assert len(run.venue.orders) == 2
+    await run.venue.fill(1, "0.00006", "0.00006", fee_usd_equiv=0.011)
+    await run.reconciler._reconcile_cycle()
+    await run.observe_venue()
+    await strategy._poll_once()
+    finished = await journal(repo)
+    assert finished is not None and finished.phase == "done" and finished.outcome == "success"
+    async with repo.session() as session:
+        executions = list(await session.scalars(select(Execution)))
+    assert len(executions) == 2
+    assert all(row.fee_asset == "USD" for row in executions)

@@ -35,6 +35,7 @@ from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC
 from datetime import datetime
@@ -483,6 +484,52 @@ def _resolve_ccxt_fill_price(ccxt_order: dict[str, Any]) -> float | None:
     if float(ccxt_order.get("filled") or 0) <= 0:
         return None
     return float(average)
+
+
+def _spot_market_native_symbol(market: Mapping[str, object]) -> str | None:
+    """Resolve one loaded CCXT Kraken spot market entry to a native symbol.
+
+    Args:
+        market: Single market entry from ``ccxt.kraken.markets``.
+
+    Returns:
+        Native ``BASE-QUOTE`` symbol, or None when the market is non-spot or
+        lacks usable symbol fields.
+    """
+    if market.get("spot") is not True or market.get("type") not in (None, "spot"):
+        return None
+    symbol = market.get("symbol")
+    market_id = market.get("id")
+    if isinstance(symbol, str) and ":" in symbol:
+        return None
+    if isinstance(market_id, str) and market_id:
+        if ":" in market_id:
+            return None
+        with contextlib.suppress(ValueError):
+            return kraken_rest_to_native(market_id)
+    base = market.get("base")
+    quote = market.get("quote")
+    if isinstance(base, str) and base and isinstance(quote, str) and quote:
+        return f"{base}-{quote}"
+    return None
+
+
+def _resolve_loaded_spot_pair(markets: Mapping[object, object], pair: str) -> str | None:
+    """Match an OpenOrders ``descr.pair`` against loaded spot markets by altname or id.
+
+    Args:
+        markets: Loaded CCXT markets dictionary keyed by unified symbol.
+        pair: Kraken pair altname or AssetPairs id from ``OpenOrders``.
+
+    Returns:
+        Resolved native symbol, or None when no loaded spot market matches.
+    """
+    for market in markets.values():
+        if not isinstance(market, Mapping):
+            continue
+        if pair in (market.get("id"), market.get("altname")):
+            return _spot_market_native_symbol(market)
+    return None
 
 
 def _kraken_user_order_descr(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2452,13 +2499,30 @@ class KrakenExchangeClient(ExchangeClientBase):
             if not isinstance(order, dict):
                 return True
             pair = _mapping_string_value(_kraken_user_order_descr(order), "pair")
-            try:
-                native = kraken_rest_to_native(pair)
-            except ValueError:
-                return True
-            if native == instrument:
+            native = self._resolve_oneshot_open_order_pair(pair)
+            if native is None or native == instrument:
                 return True
         return False
+
+    def _resolve_oneshot_open_order_pair(self, pair: str) -> str | None:
+        """Resolve an OpenOrders ``descr.pair`` to a native spot symbol.
+
+        Args:
+            pair: Raw pair name from ``OpenOrders``, usually a Kraken altname
+                such as ``XBTUSD`` or an AssetPairs id such as ``XXBTZUSD``.
+
+        Returns:
+            Native symbol, or None when unknown or unclassifiable.
+        """
+        if not pair:
+            return None
+        markets = getattr(self._ccxt_client, "markets", None)
+        if isinstance(markets, Mapping) and markets:
+            return _resolve_loaded_spot_pair(markets, pair)
+        try:
+            return kraken_rest_to_native(pair)
+        except ValueError:
+            return None
 
     async def verify_oneshot_quote_fees(
         self, exchange_order_id: str, instrument: str, quantity: Decimal
