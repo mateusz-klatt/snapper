@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy import select
 
 from snapper.application.engine.trader import TraderCoordinator
@@ -18,6 +19,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Setting
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
@@ -217,6 +219,12 @@ async def test_managed_roundtrip_with_executor_split_fills_and_healed_acceptance
         await record(params)
 
     monkeypatch.setattr(run.executor, "_record_venue_event", fail_once)
+    async with repo.session() as session:
+        await session.execute(delete(Setting).where(Setting.key.startswith("oneshot-buy-")))
+        await session.commit()
+    await strategy._poll_once()
+    assert await journal(repo) is None
+    await run.observe_venue()
     await strategy._poll_once()
     await run.outbox._dispatch_batch()
     assert len(run.venue.orders) == 1

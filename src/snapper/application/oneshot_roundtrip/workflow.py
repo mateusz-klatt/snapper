@@ -59,6 +59,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostErro
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.oneshot_roundtrip.venue import require_buy_venue_read
 from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.process_manager.config_resolver import load_current_process_configs
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
@@ -251,7 +252,11 @@ async def _claim_buy(
     if not await _config_matches_request(repository, session, request):
         return _IDLE
     spec = await active_spec(session, request)
-    if spec is None or await scope_is_busy(session, request):
+    if (
+        spec is None
+        or not await require_buy_venue_read(session, request, revision, utc_now())
+        or await scope_is_busy(session, request)
+    ):
         return _IDLE
     ids = request.signal_ids()
     session.add(_new_journal(request, ids.public_id, revision[0], revision[1]))

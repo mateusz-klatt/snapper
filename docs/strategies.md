@@ -122,13 +122,16 @@ records. A base-asset or other non-quote fee stops the run. The key needs
 permission to query open orders and trades, closed orders and trades, and
 ledger entries.
 
-Before exit admission and before success, require private executor evidence
-that the full Kraken open-order read found no order on the instrument. The
-read must be at most ten seconds old and tied to the journaled leg. A venue
-order entered outside Snapper also stops the run. The local scope must have
-no other live order or unresolved venue event. The checkpoint must cover
-the fills and all unresolved lifecycle evidence in that scope. A late
-acceptance for an already covered terminal fill does not invalidate it.
+Before claiming the buy, the executor must verify that the instrument has
+no open orders on Kraken using the attested credential revision. An unknown
+or unavailable result leaves the unstarted strategy idle. Exit and
+completion checks ignore the filled leg's own venue order ID and confirm
+other or unclassifiable orders with a second read before recording an
+incident. Proof expires after ten seconds; a busy lock or timeout does not
+revoke it early. These private reads use direct executor egress only. The
+local scope must also have no other live order or unresolved venue event.
+The checkpoint must cover the fills and all unresolved lifecycle evidence.
+A late acceptance for an already covered terminal fill does not invalidate it.
 
 A price used for a claim has to come from a live tick or trade topic for
 the pinned venue and instrument. Its age is the venue time: `executed_at`

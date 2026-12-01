@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
@@ -13,8 +15,11 @@ from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_c
 from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
 from snapper.application.oneshot_roundtrip.evidence import _flat_funded_balances
 from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
+from snapper.application.oneshot_roundtrip.venue import OneShotVenue
+from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.config.credentials import CredentialVersion
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import Setting
@@ -67,7 +72,9 @@ async def test_fresh_wallet_claim_requires_explicit_attestation(repo: SQLAlchemy
     assert flat is not None and flat.position_qty == 0
 
 
-async def test_attestation_is_exact_and_idempotent(repo: SQLAlchemyRepository) -> None:
+async def test_attestation_is_exact_and_idempotent(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A rotated timestamp or credential ID needs a distinct attestation.
 
     Given: A loaded and attested credential with a current private balance observation.
@@ -79,6 +86,9 @@ async def test_attestation_is_exact_and_idempotent(repo: SQLAlchemyRepository) -
         original = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
     assert original is not None
     rotated_at = NOW + timedelta(seconds=1)
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: rotated_at
+    )
     await attest_cash_credential(repo, WALLET, original, rotated_at)
     with pytest.raises(CashAttestationRefusedError, match="not loaded"):
         await attest_cash_credential(repo, WALLET, (str(uuid7()), NOW), rotated_at)
@@ -104,6 +114,11 @@ async def test_attestation_is_exact_and_idempotent(repo: SQLAlchemyRepository) -
         account.balance_observed_at = rotated_at
         account.position_observed_at = rotated_at
         await session.commit()
+    assert (await advance_oneshot(repo, later)).envelope is None
+    revision = CredentialVersion(original[0], WALLET, EXCHANGE, "api_key_secret", rotated_at)
+    client = MagicMock(spec=OneShotVenue)
+    client.has_oneshot_open_orders = AsyncMock(return_value=False)
+    await refresh_venue_evidence(repo, client, revision, rotated_at)
     assert (await advance_oneshot(repo, later)).envelope is not None
 
 

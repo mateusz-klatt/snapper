@@ -45815,6 +45815,32 @@ async def oneshot_current_setting(session: AsyncSession, key: str) -> Setting | 
     )
 
 
+async def oneshot_recent_buy_probes(
+    session: AsyncSession, prefix: str, since: datetime
+) -> Sequence[Setting]:
+    """Return current BUY probe slots for the loaded credential, oldest first.
+
+    Args:
+        session: Caller-owned transaction.
+        prefix: Key prefix scoped to the loaded credential revision.
+        since: Earliest setting timestamp still eligible for observation.
+
+    Returns:
+        The active probe slots matching the scope and time bound.
+    """
+    return (
+        await session.scalars(
+            select(Setting)
+            .where(
+                Setting.key.startswith(prefix, autoescape=True),
+                Setting.known_to == KNOWN_TO_MAX,
+                Setting.timestamp >= since,
+            )
+            .order_by(Setting.timestamp)
+        )
+    ).all()
+
+
 async def oneshot_client_is_journaled(
     session: AsyncSession, client_order_id: str, wallet_public_id: str
 ) -> bool:

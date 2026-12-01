@@ -2414,15 +2414,18 @@ class KrakenExchangeClient(ExchangeClientBase):
             parse_ledgers_payload,
         )
 
-    async def has_oneshot_open_orders(self, instrument: str) -> bool:
+    async def has_oneshot_open_orders(
+        self, instrument: str, filled_order_id: str | None = None
+    ) -> bool:
         """Check every raw open order on the authenticated account for the instrument.
 
         Args:
             instrument: Native spot pair of the journaled run.
+            filled_order_id: Verified terminal leg to exclude from this read.
 
         Returns:
-            True when any open order matches the instrument, including orders
-            entered outside Snapper, or when an open order cannot be classified.
+            True when another open order matches the instrument, including
+            orders outside Snapper, or when an order cannot be classified.
 
         Raises:
             RuntimeError: When the native response lacks an open-order mapping.
@@ -2430,7 +2433,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         result = await self._read_oneshot_private_result("OpenOrders", {})
         orders = self._native_order_set(result, "open", instrument)
         for order_id, order in orders.items():
-            if not isinstance(order_id, str) or not order_id or not isinstance(order, dict):
+            if not isinstance(order_id, str) or not order_id:
+                return True
+            if order_id == filled_order_id:
+                continue
+            if not isinstance(order, dict):
                 return True
             pair = _mapping_string_value(_kraken_user_order_descr(order), "pair")
             try:
@@ -2474,7 +2481,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         method = f"privatePost{operation}"
         client = self._get_ledger_ccxt_client()
         return await self._read_private_ledger_payload(
-            getattr(client, method), params, method, parse_kraken_private_result
+            getattr(client, method),
+            params,
+            method,
+            parse_kraken_private_result,
+            egress_kind="private_direct_read",
         )
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
@@ -2501,6 +2512,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         params: dict[str, object],
         operation: str,
         parse: Callable[[object], PayloadT],
+        *,
+        egress_kind: KrakenRestOperationKind = "private_idempotent_read",
     ) -> PayloadT:
         """Call one private read on the dedicated ledger client and parse it.
 
@@ -2512,6 +2525,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             params: Endpoint parameters.
             operation: Egress operation name.
             parse: Envelope parser.
+            egress_kind: Routing policy for the selected private read.
 
         Returns:
             The parsed payload.
@@ -2533,7 +2547,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                     params,
                     retry_network_errors=False,
                     retry_rate_limit_errors=False,
-                    egress_kind="private_idempotent_read",
+                    egress_kind=egress_kind,
                     egress_operation=operation,
                     egress_target=ccxt_proxy_target(self._get_ledger_ccxt_client()),
                 )

@@ -1,5 +1,6 @@
 """Verify Kraken's authenticated evidence for one-shot spot cash orders."""
 
+import errno
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.infrastructure.exchanges import kraken_rest_egress
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
@@ -134,10 +136,55 @@ async def test_scope_read_is_private_and_unfiltered(
         {},
         retry_network_errors=False,
         retry_rate_limit_errors=False,
-        egress_kind="private_idempotent_read",
+        egress_kind="private_direct_read",
         egress_operation="privatePostOpenOrders",
         egress_target=ccxt_proxy_target(private),
     )
+
+
+@pytest.mark.parametrize("include_foreign", [False, True])
+async def test_open_orders_excludes_only_the_completed_leg(include_foreign: bool) -> None:
+    """Ignore the completed leg even when Kraken briefly reports it as open.
+
+    Given: The account lists the completed leg and possibly a distinct order in scope.
+    When: The client scans by venue order ID.
+    Then: Only the distinct order can block the leg.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    orders = {"O1": {"descr": {"pair": "XBTEUR"}}}
+    if include_foreign:
+        orders["O2"] = orders["O1"]
+    with (
+        patch.object(client, "_read_oneshot_private_result", return_value={"open": orders}),
+        patch.object(kraken_module, "kraken_rest_to_native", return_value="BTC-EUR"),
+    ):
+        assert await client.has_oneshot_open_orders("BTC-EUR", "O1") is include_foreign
+
+
+async def test_oneshot_presend_failure_does_not_fall_back_to_vpn() -> None:
+    """Keep the one-shot private lookup on the direct connection.
+
+    Given: A usable VPN fallback and a provable direct connection failure.
+    When: Kraken OpenOrders is invoked.
+    Then: The failure propagates without a second request or a fallback reservation.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    pool = MagicMock()
+    pool.size.return_value = 1
+    pool.reserve_private_direct.return_value.proxy_url = None
+    with (
+        patch.object(kraken_rest_egress, "get_egress_pool", return_value=pool),
+        patch.object(
+            client._get_ledger_ccxt_client(),
+            "privatePostOpenOrders",
+            side_effect=ConnectionRefusedError(errno.ECONNREFUSED, "direct unavailable"),
+        ) as read,
+        pytest.raises(ConnectionRefusedError, match="direct unavailable"),
+    ):
+        await client.has_oneshot_open_orders("BTC-EUR")
+    read.assert_called_once_with({})
+    pool.reserve_private_direct.assert_called_once()
+    pool.reserve_private_fallback.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -161,7 +208,7 @@ async def test_malformed_open_orders_cannot_prove_absence(orders: dict[str, obje
 
 @pytest.mark.parametrize(
     "orders",
-    [{"open": {1: {}}}, {"open": {"": {}}}, {"open": {"O1": None}}],
+    [{"open": {1: {}}}, {"open": {None: {}}}, {"open": {"": {}}}, {"open": {"O1": None}}],
 )
 async def test_malformed_open_order_counts_as_unsafe(orders: dict[str, object]) -> None:
     """Keep positively observed unknown orders in scope.
@@ -223,7 +270,7 @@ async def test_ledger_verifier_uses_private_executor_client() -> None:
         private.privatePostQueryLedgers,
     ]
     for entry in read.await_args_list:
-        assert entry.kwargs["egress_kind"] == "private_idempotent_read"
+        assert entry.kwargs["egress_kind"] == "private_direct_read"
         assert entry.kwargs["egress_target"] == ccxt_proxy_target(private)
 
 

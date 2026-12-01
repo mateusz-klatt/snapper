@@ -134,9 +134,9 @@ async def test_done_row_stays_idle_and_missing_lock_is_ignored(
         del repository, name
         return True
 
-    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow._journal_exists", present)
-    assert (await admit_oneshot(repo, admission(str(uuid7())))).handled is False
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr("snapper.application.oneshot_roundtrip.workflow._journal_exists", present)
+        assert (await admit_oneshot(repo, admission(str(uuid7())))).handled is False
     assert await _journal_exists(repo, NAME) is False
     claimed = await advance_oneshot(repo, request())
     assert claimed.envelope is not None

@@ -14,7 +14,10 @@ from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.oneshot_roundtrip.venue import BuyVenueProbe
 from snapper.application.oneshot_roundtrip.venue import VenueObservation
+from snapper.application.oneshot_roundtrip.venue import _buy_key
+from snapper.application.oneshot_roundtrip.venue import _buy_prefix
 from snapper.application.oneshot_roundtrip.venue import _key
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -285,6 +288,20 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
         ),
     )
     await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
+    prefix = _buy_prefix(WALLET, EXCHANGE, (credential_id, NOW))
+    proof = BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready")
+    await persist(
+        repository,
+        Setting(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=NOW,
+            key=_buy_key(prefix, INSTRUMENT),
+            value=proof.model_dump_json(),
+            category="execution",
+        ),
+    )
     return instrument_id
 
 
