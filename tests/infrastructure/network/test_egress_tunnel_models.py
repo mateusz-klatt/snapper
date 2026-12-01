@@ -117,14 +117,35 @@ class TestTunnelDescriptor:
     def test_rejects_invalid_ip_address(self) -> None:
         """Spec — address must parse as IPv4 or IPv6.
 
-        Given address="not.an.ip",
+        Given a sentinel key mistakenly supplied as the address,
         When the model is constructed,
-        Then ValidationError fires with a clear message.
+        Then ValidationError describes the problem without echoing the value.
         """
         bad = _valid_descriptor_dict()
-        bad["address"] = "not.an.ip"
-        with pytest.raises(ValidationError, match="not a valid"):
+        sentinel = "ADDRESS-key-sentinel"
+        bad["address"] = sentinel
+        with pytest.raises(ValidationError, match="not a valid") as error:
             TunnelDescriptor(id="wg-de-1", **bad)
+        assert sentinel not in str(error.value)
+
+    def test_validation_exception_hides_inline_keys(self) -> None:
+        """Validation exception strings must omit forbidden inline key values.
+
+        Given a descriptor with inline private and preshared keys,
+        When the model validates the descriptor,
+        Then the exception names the rejected fields without their values.
+        """
+        private_key = "INLINE-PRIVATE-key-sentinel"
+        preshared_key = "INLINE-PRESHARED-key-sentinel"
+        payload = _valid_descriptor_dict()
+        payload.update(id="wg-de-1", private_key=private_key, preshared_key=preshared_key)
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted") as error:
+            TunnelDescriptor.model_validate(payload)
+        detail = str(error.value)
+        assert "private_key" in detail
+        assert "preshared_key" in detail
+        assert private_key not in detail
+        assert preshared_key not in detail
 
     def test_accepts_ipv6_address(self) -> None:
         """Spec — IPv6 address with prefix_length=128 constructs cleanly.
@@ -468,19 +489,19 @@ class TestLoadDeclaredTunnels:
     async def test_string_descriptor_validation_failure_recorded(self) -> None:
         """Spec — JSON string with invalid descriptor fields → failure.
 
-        Given a descriptor stored as a JSON string with an invalid field
-            (interface without wg- prefix),
+        Given a descriptor stored as a JSON string with an invalid address,
         When load_declared_tunnels runs,
-        Then the Pydantic validation failure is captured.
+        Then the model-level validation failure is captured without its input.
         """
+        sentinel = "ADDRESS-key-sentinel"
         bad = _valid_descriptor_dict()
-        bad["interface"] = "eth0"
+        bad["address"] = sentinel
         cache = {"egress_tunnel_wg-de-1": json.dumps(bad)}
         service = _make_settings_service(cache=cache, secret_lookups={})
         result = await load_declared_tunnels(service)
         assert result.tunnels == []
         assert len(result.failures) == 1
-        assert "validation" in result.failures[0].reason
+        assert result.failures[0].reason == "descriptor validation: descriptor (value_error)"
 
     async def test_ignores_non_tunnel_keys(self) -> None:
         """Spec — other settings in the cache are ignored.

@@ -138,6 +138,7 @@ def main() -> int:
         json_logs=False,
         logfile=logfile,
         console_to_stderr=_machine_stdout_requested(sys.argv),
+        diagnose=sys.argv[1:2] != ["egress"],
     )
     log_kraken_sdk_patches_status()
     app()
