@@ -13,6 +13,7 @@ import signal
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from subprocess import CalledProcessError
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -147,6 +148,24 @@ def _make_request(state: _SidecarState) -> MagicMock:
     return request
 
 
+async def _assert_tunnel_failure_responses(
+    state: _SidecarState,
+    tunnel_id: str,
+    reason: str,
+) -> None:
+    """Verify both status endpoints expose only the expected failure."""
+    request = _make_request(state)
+    tunnels = await _handle_tunnels(request)
+    readyz = await _handle_readyz(request)
+    assert tunnels.status == 200
+    assert json.loads(tunnels.text) == {tunnel_id: {"status": "failed", "reason": reason}}
+    assert readyz.status == 503
+    assert json.loads(readyz.text) == {
+        "ready": False,
+        "failed": [{"tunnel_id": tunnel_id, "reason": reason}],
+    }
+
+
 @pytest.mark.asyncio
 class TestBringUpOne:
     """Per-tunnel best-effort bring-up logic."""
@@ -193,32 +212,39 @@ class TestBringUpOne:
         assert state.failed[0].reason.startswith("bring_up:")
         socks5_mock.assert_not_called()
 
-    async def test_bring_up_failure_does_not_log_key_material(self) -> None:
-        """A diagnose traceback must not print a WireGuard private key.
+    @pytest.mark.parametrize("subprocess_failure", [False, True])
+    async def test_bring_up_failure_does_not_emit_key_material(
+        self, *, subprocess_failure: bool
+    ) -> None:
+        """Bring-up errors must not expose keys in logs or health responses.
 
         Given a Loguru sink with diagnose and backtrace enabled, and a
-            tunnel whose private key and preshared key are sentinels that
-            the bring-up error echoes along with a long tail,
+            tunnel whose whitespace-padded keys are echoed by a command,
         When WireGuard bring-up fails,
-        Then the captured log and the stored failure reason contain the
-            tunnel id, interface, and port, and omit both secrets and the
-            tail past the cutoff.
+        Then the logs and both status endpoints omit the command and stderr,
+            keeping only the exception type and any subprocess exit code.
         """
         private_key = "WGKEY-sentinel-do-not-log-7f3c"
         preshared_key = "WGPSK-sentinel-do-not-log-91ab"
-        marker = "PAST-CUTOFF-MARKER"
+        padded_private_key = f" \t{private_key}\n"
+        padded_preshared_key = f"\n {preshared_key}\t "
         loaded = LoadedTunnel(
             descriptor=_make_descriptor(
                 tunnel_id="eset-ie1",
                 interface="wg-ie1",
                 socks5_listen_port=1081,
             ),
-            private_key=private_key,
-            preshared_key=preshared_key,
+            private_key=padded_private_key,
+            preshared_key=padded_preshared_key,
         )
-        failure = RuntimeError(
-            f"wg set stderr {private_key} {preshared_key} {'y' * 200}{marker}",
-        )
+        stderr = f"stderr-sentinel: {padded_private_key} {padded_preshared_key}"
+        failure: Exception
+        if subprocess_failure:
+            failure = CalledProcessError(17, ["wg", "set", padded_private_key], stderr=stderr)
+            detail = "CalledProcessError (exit code 17)"
+        else:
+            failure = RuntimeError(stderr)
+            detail = "RuntimeError"
         captured: list[str] = []
         sink_id = logger.add(
             lambda message: captured.append(str(message)),
@@ -238,16 +264,13 @@ class TestBringUpOne:
         finally:
             logger.remove(sink_id)
         rendered = "\n".join(captured)
-        assert "eset-ie1" in rendered
-        assert "wg-ie1" in rendered
-        assert "1081" in rendered
+        assert (
+            f"tunnel eset-ie1 interface wg-ie1 port 1081 WG bring-up failed: {detail}" in rendered
+        )
         assert private_key not in rendered
         assert preshared_key not in rendered
-        assert marker not in rendered
-        assert state.failed[0].reason.startswith("bring_up: RuntimeError:")
-        assert private_key not in state.failed[0].reason
-        assert preshared_key not in state.failed[0].reason
-        assert marker not in state.failed[0].reason
+        assert "stderr-sentinel" not in rendered
+        await _assert_tunnel_failure_responses(state, "eset-ie1", f"bring_up: {detail}")
 
     async def test_server_start_failure_tears_down_wg(self) -> None:
         """Spec — Socks5Server.start raising → bring_down + _FailedTunnel.
@@ -328,6 +351,40 @@ class TestBringUpTunnels:
         assert state.running == []
         assert len(state.failed) == 1
         assert state.failed[0].reason == "missing private_key"
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    async def test_invalid_descriptor_does_not_emit_inline_keys(self, *, as_json: bool) -> None:
+        """Rejected inline keys never appear in logs or health responses.
+
+        Given an invalid descriptor with inline private and preshared keys,
+        When the sidecar loads the descriptor without bringing up a tunnel,
+        Then the log and both status endpoints expose only a safe failure.
+        """
+        private_key = "INLINE-PRIVATE-key-sentinel"
+        preshared_key = "INLINE-PRESHARED-key-sentinel"
+        descriptor = _make_descriptor().model_dump(exclude={"id"})
+        descriptor.update(private_key=private_key, preshared_key=preshared_key)
+        payload = json.dumps(descriptor) if as_json else descriptor
+        service = MagicMock(
+            get_all_settings=AsyncMock(return_value={"egress_tunnel_wg-de-1": payload})
+        )
+        state = _SidecarState()
+        captured: list[str] = []
+        sink_id = logger.add(captured.append, level="ERROR", diagnose=True, backtrace=True)
+        try:
+            load_result = await egress_sidecar._load_declared_tunnels_after_kernel_probe(service)
+            await _bring_up_tunnels(load_result, state)
+        finally:
+            logger.remove(sink_id)
+        assert state.running == []
+        rendered = "\n".join(captured)
+        reason = (
+            "descriptor validation: private_key (extra_forbidden), preshared_key (extra_forbidden)"
+        )
+        assert reason in rendered
+        assert private_key not in rendered
+        assert preshared_key not in rendered
+        await _assert_tunnel_failure_responses(state, "wg-de-1", reason)
 
     async def test_per_tunnel_index_increments(self) -> None:
         """Spec — tunnel_index reflects position in the loaded list.
@@ -474,7 +531,7 @@ class TestLoadDeclaredTunnelsAfterKernelProbe:
         assert result.tunnels == []
         assert len(result.failures) == 1
         assert result.failures[0].tunnel_id == "up-1"
-        assert result.failures[0].reason == "kernel_probe: RuntimeError: netlink boom"
+        assert result.failures[0].reason == "kernel_probe: RuntimeError"
 
 
 @pytest.mark.asyncio
@@ -1402,22 +1459,20 @@ async def test_ready_public_rejects_when_a_later_disabled_row_replaces_the_route
         (timedelta(seconds=180), 503),
     ],
 )
-async def test_ready_public_handshake_boundary_uses_one_clock(
+async def test_ready_public_handshake_boundary_is_strict(
     age: timedelta,
     expected_status: int,
 ) -> None:
-    """Handshake age is strict and every tunnel shares the request clock.
+    """Handshake age is compared to the strict readiness cutoff.
 
     Given: One never-handshaked public tunnel and one whose handshake is
         either 179.9 seconds or exactly 180 seconds before a frozen now,
-        and a later clock reading that would make 179.9 seconds stale,
     When: Public readiness is requested,
     Then: 179.9 seconds returns HTTP 200, exactly 180 seconds returns HTTP
         503, and the clock is read once.
     """
     now = datetime(2026, 6, 22, 12, 0, tzinfo=UTC)
-    clock = MagicMock()
-    clock.now.side_effect = [now, now + timedelta(minutes=5)]
+    clock = MagicMock(now=MagicMock(return_value=now))
     service = _pool_service(
         [
             _direct_route(),
@@ -1445,3 +1500,34 @@ async def test_ready_public_handshake_boundary_uses_one_clock(
     if expected_status == 200:
         assert json.loads(response.text) == {"ready": True, "tunnel_id": "eset-ie1"}
     clock.now.assert_called_once()
+
+
+async def test_ready_public_rejects_handshake_that_expires_during_counter_read() -> None:
+    """A handshake that expires during the awaited read cannot satisfy readiness.
+
+    Given a handshake aged 179.5 seconds when the request starts,
+    When the awaited transfer-counter read takes one second,
+    Then public readiness returns HTTP 503.
+    """
+    started_at = datetime(2026, 6, 22, 12, 0, tzinfo=UTC)
+    handshake = started_at - timedelta(milliseconds=179_500)
+    clock = MagicMock(now=MagicMock(return_value=started_at))
+    state = _SidecarState(
+        running=[_running_tunnel("eset-ie1", 1081, interface="wg-ie1")],
+        public_socks_join=egress_sidecar._public_socks_join(
+            _pool_service([_direct_route(), _socks_route("vpn-ie", 1081)]),
+        ),
+    )
+
+    def read_counters(interface: str) -> WireGuardTransferCounters:
+        """Advance the clock while the handler awaits the worker thread."""
+        clock.now.return_value = started_at + timedelta(seconds=1)
+        return WireGuardTransferCounters(interface, 0, 0, handshake)
+
+    with (
+        patch.object(egress_sidecar, "datetime", clock),
+        patch.object(egress_sidecar, "read_wg_transfer_counters", side_effect=read_counters),
+    ):
+        response = await egress_sidecar._handle_ready_public(_make_request(state))
+    assert response.status == 503
+    assert json.loads(response.text) == {"ready": False}

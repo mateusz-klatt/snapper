@@ -269,14 +269,23 @@ docker compose exec snapper-egress \
   python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8081/ready-public', timeout=2).read().decode())"
 ```
 
-Expect HTTP 200 with the ID of an enabled public SOCKS5 route from the
-sidecar's startup `egress_pool` configuration. Its listener must be
-running and its WireGuard peer must have handshaken within the last 180
-seconds. The private fallback is excluded. HTTP 503 means no tunnel
-meets those conditions. Compose still uses `/ready` as the
-sidecar's bootstrap check. Waiting for public readiness reduces the feed
-gap. If a feed starts before the listener is ready, its initially
-quarantined routes become eligible for retry without a feed restart.
+Expect HTTP 200 naming the tunnel descriptor ID, for example `eset-ie1`,
+not the pool route ID. The sidecar matches the descriptor's
+`socks5_listen_port` to the `socks5h://` proxy port of exactly one enabled
+public SOCKS5 route in its startup `egress_pool` configuration. This is the
+same unambiguous port join `GET /api/health/egress` uses for transfer
+samples. The last row for each pool route ID wins, and the proxy URL must
+have both a host and a port. The private fallback is excluded. A port
+shared by multiple eligible routes is rejected and logged with the tunnel
+ID, interface, port, and route IDs only.
+
+The listener must be running, and its WireGuard peer's handshake must be
+strictly younger than 180 seconds after the counter read. A missing or
+stale handshake on one tunnel does not block another fresh public tunnel.
+HTTP 503 means no tunnel meets these conditions. Compose still uses
+`/ready` as the sidecar's bootstrap check. Waiting for public readiness
+reduces the feed gap. If a feed starts before the listener is ready, its
+initially quarantined routes become eligible for retry without a feed restart.
 
 The `update-kraken-market-snapshot`, `update-kraken-futures-market-snapshot`,
 `update-kraken-equities-market-snapshot` and

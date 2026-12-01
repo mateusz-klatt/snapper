@@ -870,7 +870,7 @@ def test_resolve_subprocess_logfile_uses_env(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.parametrize(
     "configured_logfile",
-    ("../outside.log", "data/log/snapper-feed", "data/log/./outside.log"),
+    ("../outside.log", "data/log/snapper-feed", "data/log/./outside.log", " snapper-feed.log "),
 )
 def test_resolve_subprocess_logfile_rejects_invalid_environment(
     monkeypatch: pytest.MonkeyPatch,

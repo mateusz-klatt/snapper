@@ -38,6 +38,7 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from subprocess import CalledProcessError
 from types import MappingProxyType
 from typing import Final
 
@@ -332,86 +333,28 @@ def _public_socks_join(settings_service: SettingsService) -> _PublicSocksJoin:
     )
 
 
-_FAILURE_DETAIL_MAX_CHARS: Final[int] = 160
-"""Maximum exception text stored or logged after secret redaction."""
-
-
-def _loaded_secrets(loaded: LoadedTunnel) -> tuple[str, ...]:
-    """Return key material that must not be written to a log or status line.
-
-    Args:
-        loaded: Tunnel whose secrets are in memory for bring-up.
-
-    Returns:
-        The private key, plus the preshared key when one is configured.
-    """
-    if loaded.preshared_key is None:
-        return (loaded.private_key,)
-    return (loaded.private_key, loaded.preshared_key)
-
-
-def _state_secrets(state: _SidecarState) -> tuple[str, ...]:
-    """Return key material held by tunnels the sidecar has already brought up.
-
-    Args:
-        state: Orchestrator state that may contain loaded tunnels.
-
-    Returns:
-        Private and preshared keys from every running tunnel.
-    """
-    secrets: list[str] = []
-    for running in state.running:
-        secrets.extend(_loaded_secrets(running.loaded))
-    return tuple(secrets)
-
-
-def _sanitized_failure_detail(exc: BaseException, secrets: tuple[str, ...]) -> str:
-    """Return an exception type and a redacted one-line message.
-
-    ``wg set`` and subprocess stderr can echo a private key. The text is
-    redacted before it is truncated so a cutoff cannot leave a key prefix
-    in the retained slice.
-
-    Args:
-        exc: Failure being recorded.
-        secrets: Values replaced with ``[redacted]`` before truncation.
-
-    Returns:
-        ``TypeName: message`` no longer than the type prefix plus
-        ``_FAILURE_DETAIL_MAX_CHARS``.
-    """
-    text = " ".join(str(exc).split())
-    for secret in sorted(secrets, key=len, reverse=True):
-        text = text.replace(secret, "[redacted]")
-    if len(text) > _FAILURE_DETAIL_MAX_CHARS:
-        text = text[:_FAILURE_DETAIL_MAX_CHARS]
-    return f"{type(exc).__name__}: {text}"
-
-
 def _log_sidecar_failure(
     message: str,
     *identifiers: str | int,
     exc: BaseException,
-    secrets: tuple[str, ...] = (),
 ) -> str:
-    """Log a sidecar failure without attaching the active exception.
+    """Log a sidecar failure without exposing exception text or traceback locals.
 
-    Loguru ``diagnose`` prints locals from every traceback frame, including
-    WireGuard private keys held by the handler or its caller. The exception
-    is not attached, so a sink with ``diagnose`` and ``backtrace`` enabled
-    cannot dump those frames. ``message`` must end with a placeholder for
-    the sanitized detail.
+    WireGuard commands and stderr can echo keys, and Loguru's ``diagnose``
+    can display keys from traceback frames. ``message`` must end with a
+    placeholder for the exception type and optional subprocess exit code.
 
     Args:
         message: Loguru format string naming only non-secret identifiers.
         identifiers: Tunnel id, interface, or port values for ``message``.
-        exc: Caught exception. Its text is redacted before logging.
-        secrets: Key material stripped from the exception text.
+        exc: Caught exception; neither its text nor its traceback is logged.
 
     Returns:
-        The same sanitized detail that was logged, for a status reason.
+        The same safe detail that was logged, for a status reason.
     """
-    detail = _sanitized_failure_detail(exc, secrets)
+    detail = type(exc).__name__
+    if isinstance(exc, CalledProcessError):
+        detail = f"{detail} (exit code {exc.returncode})"
     logger.opt(exception=False).error(message, *identifiers, detail)
     return detail
 
@@ -463,7 +406,6 @@ def _start_transfer_publisher(
         _log_sidecar_failure(
             "sidecar: transfer publisher startup failed: {}",
             exc=exc,
-            secrets=_state_secrets(state),
         )
         shutdown_audit_publisher(publisher, context)
         return None
@@ -569,7 +511,6 @@ async def _bring_up_one(loaded: LoadedTunnel, index: int, state: _SidecarState) 
             descriptor.interface,
             descriptor.socks5_listen_port,
             exc=exc,
-            secrets=_loaded_secrets(loaded),
         )
         state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"bring_up: {detail}"))
         return
@@ -586,13 +527,8 @@ async def _bring_up_one(loaded: LoadedTunnel, index: int, state: _SidecarState) 
             descriptor.interface,
             descriptor.socks5_listen_port,
             exc=exc,
-            secrets=_loaded_secrets(loaded),
         )
-        await _bring_down_safe(
-            descriptor.interface,
-            index,
-            secrets=_loaded_secrets(loaded),
-        )
+        await _bring_down_safe(descriptor.interface, index)
         state.failed.append(
             _FailedTunnel(tunnel_id=descriptor.id, reason=f"socks5_start: {detail}"),
         )
@@ -613,7 +549,6 @@ async def _shutdown_tunnels(state: _SidecarState) -> None:
         await _bring_down_safe(
             running.loaded.descriptor.interface,
             running.tunnel_index,
-            secrets=_loaded_secrets(running.loaded),
         )
 
 
@@ -629,24 +564,18 @@ async def _stop_server_safe(running: _RunningTunnel) -> None:
             descriptor.interface,
             descriptor.socks5_listen_port,
             exc=exc,
-            secrets=_loaded_secrets(running.loaded),
         )
 
 
 async def _bring_down_safe(
     interface: str,
     tunnel_index: int,
-    *,
-    secrets: tuple[str, ...] = (),
 ) -> None:
     """Bring a WG interface down — log + swallow exceptions during shutdown.
 
     Args:
         interface: WireGuard interface name.
         tunnel_index: Stable index passed to ``wg_control.bring_down``.
-        secrets: Key material to strip from the exception text. Callers
-            that still hold a loaded tunnel pass it so a stderr dump cannot
-            keep the private key.
     """
     try:
         await wg_control.bring_down(interface=interface, tunnel_index=tunnel_index)
@@ -655,7 +584,6 @@ async def _bring_down_safe(
             "sidecar: tunnel interface {} bring_down raised: {}",
             interface,
             exc=exc,
-            secrets=secrets,
         )
 
 
@@ -711,7 +639,7 @@ def _handshake_age_is_fresh(handshake_at: datetime, now: datetime) -> bool:
 
     Args:
         handshake_at: Latest WireGuard handshake timestamp.
-        now: Instant captured once for every tunnel in the request.
+        now: Instant captured after reading the handshake.
 
     Returns:
         True when ``now - handshake_at`` is strictly below
@@ -757,10 +685,9 @@ async def _handle_ready_public(request: web.Request) -> web.Response:
 
     A running tunnel qualifies when its ``socks5_listen_port`` equals the
     proxy port of exactly one enabled public SOCKS route and that peer's
-    handshake age is strictly below ``_PUBLIC_HANDSHAKE_MAX_AGE``. One
-    ``now`` is captured for every tunnel. Pool route ids are not compared
-    to descriptor ids. One tunnel that has never handshaked does not block
-    another fresh public tunnel.
+    handshake age is strictly below ``_PUBLIC_HANDSHAKE_MAX_AGE`` after
+    the awaited counter read. Pool route ids are not compared to descriptor
+    ids. A tunnel that has never handshaked does not block another one.
 
     Args:
         request: The incoming ``/ready-public`` request.
@@ -770,7 +697,6 @@ async def _handle_ready_public(request: web.Request) -> web.Response:
         running public tunnel has a fresh handshake.
     """
     state = request.app[_STATE_KEY]
-    now = datetime.now(UTC)
     for running in state.running:
         if not _is_public_ready_candidate(running, state.public_socks_join):
             continue
@@ -781,7 +707,7 @@ async def _handle_ready_public(request: web.Request) -> web.Response:
             logger.warning("sidecar: could not read public handshake for {}", descriptor.id)
             continue
         handshake = counters.latest_handshake_at if counters is not None else None
-        if handshake is not None and _handshake_age_is_fresh(handshake, now):
+        if handshake is not None and _handshake_age_is_fresh(handshake, datetime.now(UTC)):
             return web.json_response({"ready": True, "tunnel_id": descriptor.id})
     return web.json_response({"ready": False}, status=503)
 

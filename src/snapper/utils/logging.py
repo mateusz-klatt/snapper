@@ -40,6 +40,7 @@ import zlib
 from collections.abc import Callable
 from collections.abc import Mapping
 from typing import Any
+from typing import Protocol
 from typing import cast
 
 from loguru import logger
@@ -250,17 +251,26 @@ def _stderr_sink(message: object) -> None:
     print(message, end="", file=sys.stderr)
 
 
-def _formatted_stderr_sink(message: Any) -> None:
+class _LogMessage(Protocol):
+    """Read-only view of the record carried by a Loguru sink message."""
+
+    @property
+    def record(self) -> Mapping[str, object]:
+        """Return the message's structured record."""
+        ...
+
+
+def _formatted_stderr_sink(message: _LogMessage) -> None:
     """Format one Loguru record and write it to standard error."""
     print(_format_message(message.record), end="", file=sys.stderr)
 
 
 def _add_plain_sink(
-    sink: Callable[[Any], None],
+    sink: Callable[[_LogMessage], None],
     *,
     level: str,
-    log_format: str | Callable[[Any], str],
-    log_filter: Callable[[Any], bool],
+    log_format: str | Callable[[object], str],
+    log_filter: Callable[[Mapping[str, object]], bool],
     diagnose: bool,
 ) -> None:
     """Register one Loguru sink, hiding traceback locals when asked.
@@ -290,11 +300,11 @@ def _add_plain_sink(
 
 
 def _add_uncolored_sink(
-    sink: Callable[[Any], None],
+    sink: Callable[[_LogMessage], None],
     *,
     level: str,
     log_format: str,
-    log_filter: Callable[[Any], bool],
+    log_filter: Callable[[Mapping[str, object]], bool],
     diagnose: bool,
 ) -> None:
     """Register a text sink with terminal colorization forced off.
