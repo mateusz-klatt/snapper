@@ -28,12 +28,15 @@ from snapper.infrastructure.network.egress_pool import configure_egress_pool
 from snapper.infrastructure.network.egress_pool import ensure_maintenance_egress_pool
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import initialize_egress_pool
+from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 from snapper.infrastructure.network.egress_pool import normalize_egress_target_host
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_timeout
 from snapper.infrastructure.network.egress_pool import report_public_route_availability
+from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.infrastructure.network.egress_pool import safely_initialize_egress_pool
+from snapper.infrastructure.network.egress_pool import warn_executor_vpn_fallback
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +45,28 @@ def _reset_singleton() -> None:
     reset_egress_pool()
     yield
     reset_egress_pool()
+
+
+@pytest.mark.parametrize("configured", [False, True])
+async def test_initialize_executor_egress_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: bool,
+) -> None:
+    """Load the executor pool once and only on an explicit JSON boolean opt-in.
+
+    Given: An executor settings service and a process with or without a pool.
+    When: The egress preference is initialized.
+    Then: Only a true opt-in enables VPN and only an empty process initializes its pool.
+    """
+    if configured:
+        configure_egress_pool(_two_route_config())
+    preflight = AsyncMock()
+    monkeypatch.setattr(pool_module, "safely_initialize_egress_pool", preflight)
+    settings = MagicMock(get_setting=MagicMock(return_value="true"))
+    assert await initialize_executor_egress(settings) is False
+    settings.get_setting.return_value = True
+    assert await initialize_executor_egress(settings) is True
+    assert preflight.await_count == int(not configured)
 
 
 def _two_route_config(
@@ -65,6 +90,66 @@ def _two_route_config(
             ),
         ],
     )
+
+
+def test_executor_vpn_fallback_warning_is_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make private fallback visible without logging every request.
+
+    Given: Multiple fallbacks for one exchange and different reasons.
+    When: Fallback repeats within and after the warning interval.
+    Then: Each reason logs once per interval and includes the exchange.
+    """
+    times = iter((0.0, 1.0, 2.0, 60.0))
+    monkeypatch.setattr(pool_module, "monotonic", lambda: next(times))
+    monkeypatch.setattr(pool_module, "_EXECUTOR_VPN_FALLBACK_LOG_TIMES", {})
+    warn = MagicMock()
+    monkeypatch.setattr(pool_module.logger, "warning", warn)
+    assert reserve_executor_vpn("kraken", "http", "api.kraken.com") is None
+    for reason in (
+        "pool-unconfigured",
+        "pool-unconfigured",
+        "pre-send-vpn-failure",
+        "pool-unconfigured",
+    ):
+        warn_executor_vpn_fallback("kraken", reason)
+    assert [entry.args[1:] for entry in warn.call_args_list] == [
+        ("kraken", "pool-unconfigured"),
+        ("kraken", "pre-send-vpn-failure"),
+        ("kraken", "pool-unconfigured"),
+    ]
+
+
+def test_executor_vpn_logs_ws_class_and_exchange_pin_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the pool's pin policy visible for executor reservations.
+
+    Given: A VPN pinned to a different exchange.
+    When: An executor borrows its route for WebSocket traffic.
+    Then: The override is warned and selection is labelled executor VPN.
+    """
+    pool = EgressPool(
+        EgressPoolConfig(
+            enabled=True,
+            routes=[
+                RouteConfig(id="direct", kind="direct"),
+                RouteConfig(
+                    id="vpn",
+                    kind="socks5",
+                    proxy_url="socks5h://vpn:1080",
+                    allowed_exchanges=("walutomat",),
+                ),
+            ],
+        )
+    )
+    warning = MagicMock()
+    info = MagicMock()
+    monkeypatch.setattr(pool_module.logger, "warning", warning)
+    monkeypatch.setattr(pool_module.logger, "info", info)
+    route = pool.reserve(exchange="kraken", purpose="websocket", traffic_class="executor_vpn")
+    route.release()
+    assert warning.call_args.args[1:] == ("kraken", "vpn")
+    assert info.call_args.args[1:4] == ("kraken", "executor_vpn", "websocket")
 
 
 class TestSize:

@@ -26,6 +26,7 @@ import pytest
 from loguru import logger
 
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
+from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
@@ -97,6 +98,67 @@ class TestPooledAsyncTransport:
     @staticmethod
     def _make_request() -> httpx.Request:
         return httpx.Request("GET", "https://example.com/")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_type",
+        [httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.ReadTimeout, None],
+    )
+    async def test_executor_signed_post_private_fallback(
+        self, error_type: type[httpx.TransportError] | None
+    ) -> None:
+        """Use a private attempt only when there was no possible VPN dispatch.
+
+        Given: A strict pool that is exhausted or fails on the first attempt.
+        When: An opted-in executor sends a signed POST.
+        Then: Setup errors and route exhaustion use private, and read timeouts never replay.
+        """
+        vpn = "socks5h://vpn:1080"
+        pool = configure_egress_pool(
+            EgressPoolConfig(
+                enabled=True,
+                on_all_quarantined="raise",
+                routes=[
+                    RouteConfig(id="direct", kind="direct"),
+                    RouteConfig(id="vpn", kind="socks5", proxy_url=vpn),
+                ],
+            )
+        )
+        assert pool is not None
+        if error_type is None:
+            for route in ("direct", "vpn"):
+                pool._quarantine_route(
+                    route, datetime.now(UTC) + timedelta(seconds=30), "http-connect-error"
+                )
+        calls: list[str | None] = []
+
+        def factory(*, proxy: str | None) -> _FakeTransport:
+            """Record each transport and signal a failure on the VPN."""
+            calls.append(proxy)
+            error = (
+                error_type("attempt failed")
+                if proxy is not None and error_type is not None
+                else None
+            )
+            return _FakeTransport(proxy=proxy, side_effect=error)
+
+        transport = PooledAsyncTransport(transport_factory=factory)
+        request = httpx.Request(
+            "POST", "https://api.walutomat.pl/orders/close", content="orderId=1"
+        )
+        try:
+            with executor_egress_scope(
+                exchange="walutomat", operation="client_lifecycle", prefer_vpn=True
+            ):
+                if error_type is httpx.ReadTimeout:
+                    with pytest.raises(httpx.ReadTimeout):
+                        await transport.handle_async_request(request)
+                    assert calls == [vpn]
+                else:
+                    assert (await transport.handle_async_request(request)).status_code == 200
+                    assert calls == ([None] if error_type is None else [vpn, None])
+        finally:
+            await transport.aclose()
 
     @staticmethod
     def _install_quarantine_spy(

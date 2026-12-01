@@ -635,7 +635,7 @@ OrderStatus = Literal[
 FillStatus = Literal[FillStatusEnum.FILLED, FillStatusEnum.PARTIAL]
 """Result of an order execution: 'filled' for complete, 'partial' for ongoing."""
 
-CancelEventType = Literal[OrderEventEnum.CANCELLED, OrderEventEnum.REJECTED]
+CancelEventType = Literal[OrderEventEnum.CANCELLED, OrderEventEnum.REJECTED, OrderEventEnum.UNKNOWN]
 """Event types for cancel command responses."""
 
 FrameOrigin = Literal["live", "replay"]

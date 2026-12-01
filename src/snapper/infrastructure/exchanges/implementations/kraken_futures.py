@@ -58,6 +58,7 @@ from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_krake
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_ticker
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_trade
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -554,10 +555,12 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         """
         self._reopen_rest_pool()
         try:
-            await load_futures_public_markets(
-                dispatch=self._dispatch_blocking,
-                sync_call=self._load_public_markets_sync,
-                record_call=self._record_rest_call,
+            await load_market_catalog(
+                lambda: load_futures_public_markets(
+                    dispatch=self._dispatch_blocking,
+                    sync_call=self._load_public_markets_sync,
+                    record_call=self._record_rest_call,
+                )
             )
             self._market_client = Market(sandbox=self.sandbox)
             logger.info("Kraken Futures REST connection established")

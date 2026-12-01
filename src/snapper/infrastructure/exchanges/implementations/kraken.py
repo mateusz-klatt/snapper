@@ -72,6 +72,7 @@ from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_instru
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_ticker_list
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_trade_list
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -963,11 +964,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         self._reopen_rest_pool()
         try:
             self._ccxt_client.nonce = _kraken_time_nonce
-            await self._with_retry(
-                self._ccxt_client.load_markets,
-                egress_kind="public_read",
-                egress_operation="load_markets",
-                egress_target=ccxt_proxy_target(self._ccxt_client),
+            await load_market_catalog(
+                lambda: self._with_retry(
+                    self._ccxt_client.load_markets,
+                    egress_kind="public_read",
+                    egress_operation="load_markets",
+                    egress_target=ccxt_proxy_target(self._ccxt_client),
+                )
             )
             logger.info("Kraken REST connection established")
             self._circuit_failures = 0
@@ -1056,11 +1059,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         finally:
             self._shutdown_rest_pool()
 
-    async def get_ticker(self, symbol: str) -> TickerSnapshot:
+    async def get_ticker(
+        self, symbol: str, *, allow_missing_timestamp: bool = False
+    ) -> TickerSnapshot:
         """Fetch current ticker data for a symbol.
 
         Args:
             symbol: Trading pair in native format (e.g., 'BTC-USD').
+            allow_missing_timestamp: Use zero for a missing timestamp in the live-order probe.
 
         Returns:
             Current ticker with bid, ask, last price and timestamp.
@@ -1078,12 +1084,17 @@ class KrakenExchangeClient(ExchangeClientBase):
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
             native_symbol = ccxt_to_native(ticker_data["symbol"])
+            timestamp = (
+                ticker_data.get("timestamp") or 0
+                if allow_missing_timestamp
+                else ticker_data["timestamp"]
+            )
             return TickerSnapshot(
                 symbol=native_symbol,
                 bid=float(ticker_data["bid"]),
                 ask=float(ticker_data["ask"]),
                 last=float(ticker_data["last"]),
-                timestamp=ticker_data["timestamp"] / 1000.0,
+                timestamp=timestamp / 1000.0,
             )
         except Exception as e:
             logger.error(f"Failed to get ticker for {symbol}: {e}")

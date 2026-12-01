@@ -41,6 +41,7 @@ Public API:
 """
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import re
@@ -71,6 +72,7 @@ from websockets.exceptions import ProxyError
 from snapper.core.json_types import JsonObject
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
 from snapper.infrastructure.network.egress_context import current_egress_identity
+from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_pool import EgressPool
@@ -78,6 +80,7 @@ from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_timeout
 from snapper.infrastructure.network.egress_pool import report_public_route_availability
+from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
 from snapper.infrastructure.network.egress_pool import wait_for_public_route
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 from snapper.utils.logging import is_file_sink_ready
@@ -315,9 +318,24 @@ async def start_kraken_ws(
 
 
 def _reserve_ws_route(
-    pool: EgressPool, exchange: str, traffic_class: str, target_host: str | None
-) -> EgressReservation:
+    pool: EgressPool | None, exchange: str, traffic_class: str, target_host: str | None
+) -> EgressReservation | None:
     """Record public connect refusals as SDK waits and keep their dial timer paused."""
+    if traffic_class == "private" and executor_prefers_vpn():
+        vpn = reserve_executor_vpn(exchange, "websocket", target_host)
+        if vpn is not None:
+            return vpn
+        if pool is not None:
+            with contextlib.suppress(AllRoutesQuarantinedError):
+                return pool.reserve_private_direct(
+                    exchange=exchange,
+                    purpose="websocket",
+                    target_host=target_host,
+                    connection_kind="ws",
+                )
+        return None
+    if pool is None or (traffic_class == "private" and pool.size() == 0):
+        return None
     try:
         reservation = pool.reserve(
             exchange=exchange,
@@ -453,9 +471,11 @@ class _ConnectShim:
         exchange_name, traffic_class = resolve_egress_traffic()
         if traffic_class != "private":
             pool = public_egress_pool(pool)
-        if pool is not None and (traffic_class != "private" or pool.size() > 0):
-            self._reservation = _reserve_ws_route(pool, exchange_name, traffic_class, target_host)
+        self._reservation = _reserve_ws_route(pool, exchange_name, traffic_class, target_host)
+        if self._reservation is not None:
             kwargs = {**kwargs, **self._reservation.websocket_kwargs()}
+        elif traffic_class == "private" and executor_prefers_vpn():
+            kwargs["proxy"] = None
         kwargs = {
             "ping_interval": _WS_PING_INTERVAL_S,
             "max_size": _WS_MAX_MESSAGE_BYTES,
