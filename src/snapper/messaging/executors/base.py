@@ -8521,7 +8521,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Restore the journaled cash marker for an order adopted on restart."""
         if exchange != ExchangeEnum.KRAKEN or not isinstance(self.repository, SQLAlchemyRepository):
             return False
-        return await is_oneshot_client(self.repository, client_order_id, self.wallet_public_id)
+        try:
+            return await is_oneshot_client(self.repository, client_order_id, self.wallet_public_id)
+        except Exception as exc:
+            logger.warning(
+                "Could not classify recovered Kraken order {} for exact fill accounting: {}",
+                client_order_id,
+                type(exc).__name__,
+            )
+            return False
 
     @staticmethod
     def _fill_economics_sound(size: float, price: float, side: str) -> bool:
