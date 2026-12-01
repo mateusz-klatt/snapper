@@ -593,11 +593,16 @@ class OrderEventEnum(StrEnum):
     Literal alias at the bottom of this module intentionally excludes
     it, keeping non-execution events on a single type.
 
-    ``UNKNOWN`` marks an ambiguous submit outcome: the venue call
-    failed in a way where the order MAY exist on the venue (request
-    possibly executed, response lost). It is non-terminal — the engine
-    must keep the in-flight guard held until the executor resolves the
-    order to accepted or rejected via venue verification.
+    ``UNKNOWN`` marks an ambiguous venue mutation outcome (non-terminal):
+
+    - Submit (``OrderData``): the venue call failed in a way where the
+      order MAY exist on the venue (request possibly executed, response
+      lost). The engine keeps the in-flight guard held until the executor
+      resolves the order to accepted or rejected via venue verification.
+    - Cancel (``OrderEventData``): cancellation failed ambiguously and
+      venue read-back could not confirm ``CANCELED``, so the order MAY
+      still be open on the venue. Correlation is retained and operators
+      are alerted via ``order_unknown``.
     """
 
     SUBMITTED = "submitted"
@@ -692,11 +697,12 @@ Note: 'executed' is NOT in this type. Execution events use ExecutionData (with F
 not OrderData. This separation ensures clear payload types:
 - orders.events.*.*.executed -> ExecutionData
 - orders.events.*.*.{submitted|accepted|rejected|expired|unknown} -> OrderData
-- orders.events.*.*.{cancelled|replaced|rejected} -> OrderEventData
+- orders.events.*.*.{cancelled|expired|replaced|rejected|unknown} -> OrderEventData
 
-The 'rejected' event may come from either data type:
-- OrderData: Submit rejected by executor validation or exchange.
-- OrderEventData: Cancel/replace rejected.
+Shared suffixes are distinguished by payload type:
+- rejected: ``OrderData`` for submit rejections; ``OrderEventData`` for cancel/replace rejections.
+- expired: ``OrderData`` for submit-path expiries; ``OrderEventData`` for stream terminal expiries.
+- unknown: ``OrderData`` for ambiguous submits; ``OrderEventData`` for ambiguous cancels.
 
 Events:
     submitted: Executor accepted command, order sent to exchange (local event).
@@ -705,6 +711,7 @@ Events:
     cancelled: Order was successfully cancelled.
     expired: Order expired due to time-in-force constraint.
     replaced: Order was modified/replaced (cancel + new order).
+    unknown: Submit or cancel outcome is ambiguous pending venue verification.
 """
 
 ExecutionMode = Literal[ExecutionModeEnum.LIVE, ExecutionModeEnum.PAPER]

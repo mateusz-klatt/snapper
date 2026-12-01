@@ -1,28 +1,47 @@
 """``order_unknown`` rule — fires on every ``orders.events.*.unknown`` event."""
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from loguru import logger
 
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_window
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.types import OrderEventEnum
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.messaging.schemas.data import OrderData
+from snapper.messaging.schemas.data import OrderEventData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.schemas.messages import parse_message
 
 
-class OrderUnknownRule(AlertRule):
-    """Safety-critical ambiguous-submit alert — order state is UNRESOLVED.
+@dataclass(frozen=True, slots=True)
+class _UnknownAlertContent:
+    """Rendered alert fields shared across recipients of one unknown event."""
 
-    An ``unknown`` event means the venue call failed in a way where the
-    order MAY exist on the exchange: the executor parked the command
-    and venue verification is pending. The operator must NOT
-    assume a flat position — the alert exists precisely because neither
-    accepted nor rejected can be claimed yet, and automated layers are
-    deliberately holding the in-flight guard instead of re-emitting.
+    dedup_key: str
+    thread_key: str
+    title: str
+    body: str
+    payload: JsonObject
+
+
+class OrderUnknownRule(AlertRule):
+    """Safety-critical ambiguous-order alert — submit or cancel state is UNRESOLVED.
+
+    An ``unknown`` event means a venue mutation failed ambiguously:
+
+    - Submit (``OrderData``): the order MAY exist on the exchange; the
+      executor parked the command pending venue verification and the
+      engine holds its in-flight guard. The operator must NOT assume a
+      flat position.
+    - Cancel (``OrderEventData``): cancellation could not be confirmed by
+      venue read-back; the order MAY still be open on the exchange and
+      the executor retains correlation. The operator must NOT assume the
+      order is cancelled.
 
     Strategy-originated orders carry no ``user_public_id``; dropping the
     alert for them would silence exactly the orders that have NO human
@@ -40,6 +59,88 @@ class OrderUnknownRule(AlertRule):
 
     _PERMISSION_FOR_FAN_OUT = "read:system_status"
 
+    async def _resolve_recipients(
+        self,
+        data: OrderData | OrderEventData,
+        repo: Repository,
+    ) -> list[str]:
+        """Return the user scope or admin fan-out set for an unknown event."""
+        if data.user_public_id:
+            return [data.user_public_id]
+        recipients = await repo.list_users_with_permission(self._PERMISSION_FOR_FAN_OUT)
+        if not recipients:
+            logger.warning(
+                "order_unknown: strategy order with no user scope and no admins "
+                "hold read:system_status — alert dropped (client_order_id={coid})",
+                coid=data.client_order_id,
+            )
+        return recipients
+
+    def _build_content(
+        self,
+        data: OrderData | OrderEventData,
+    ) -> _UnknownAlertContent | None:
+        """Build alert text, payload, and keys for a submit or cancel unknown event.
+
+        Returns ``None`` if the payload status/event contradicts the
+        ``.unknown`` topic suffix. Cancel unknowns use a dedicated
+        ``order_unknown.cancel.<order_ref>`` dedup key so an earlier
+        ambiguous-submit page within the 300s window cannot suppress a
+        later ambiguous cancel on the same order.
+        """
+        if isinstance(data, OrderData):
+            if data.status != OrderEventEnum.UNKNOWN:
+                return None
+            reason_text = data.reason or data.error or "ambiguous venue response"
+            body_args: list[JsonValue] = [
+                data.side.upper(),
+                str(data.size),
+                data.instrument,
+                reason_text,
+            ]
+            body = (
+                f"{body_args[0]} {body_args[1]} {body_args[2]} state UNKNOWN: {body_args[3]}"
+                f" — venue verification pending, do not assume the position is closed"
+            )
+            return _UnknownAlertContent(
+                dedup_key=f"order_unknown.{data.client_order_id}",
+                thread_key=f"{self.thread_key_prefix}.{data.client_order_id}",
+                title="Order state unknown",
+                body=body,
+                payload={
+                    "deep_link_path": f"/orders/{data.client_order_id}",
+                    "client_order_id": data.client_order_id,
+                    "reason": data.reason,
+                    "error": data.error,
+                    "body_suppressed": False,
+                    "title_loc_key": "alerts.title.order_unknown",
+                    "body_loc_key": "alerts.body.order_unknown_unresolved",
+                    "body_loc_args": body_args,
+                },
+            )
+        if data.event != OrderEventEnum.UNKNOWN:
+            return None
+        order_ref = data.client_order_id or data.exchange_order_id
+        reason_text = data.reason or "ambiguous venue response"
+        body = (
+            f"Cancel {data.instrument} ({data.exchange_order_id}) state UNKNOWN: {reason_text}"
+            f" — venue verification pending, do not assume the order is cancelled"
+        )
+        return _UnknownAlertContent(
+            dedup_key=f"order_unknown.cancel.{order_ref}",
+            thread_key=f"{self.thread_key_prefix}.{order_ref}",
+            title="Order cancel state unknown",
+            body=body,
+            payload={
+                "deep_link_path": f"/orders/{order_ref}",
+                "client_order_id": data.client_order_id,
+                "exchange_order_id": data.exchange_order_id,
+                "reason": data.reason,
+                "error": None,
+                "body_suppressed": False,
+            },
+        )
+
     async def evaluate(
         self,
         topic: str,
@@ -49,10 +150,11 @@ class OrderUnknownRule(AlertRule):
     ) -> list[AlertEventInsertRow]:
         """Return one row per ``unknown`` event with a dedup window.
 
-        The 300s suppression window exists because the recon loop may
-        re-touch an unresolved entry every cycle; one page per order
-        per window is enough — the alert clears semantically when the
-        terminal accepted/rejected resolution event arrives.
+        The 300s suppression window exists because the recon loop or
+        retried cancel handling may re-emit an unresolved status; one
+        page per order and mutation kind per window is enough — the
+        alert clears semantically when a terminal resolution event
+        arrives.
 
         Args:
             topic: ZMQ topic string the event arrived on.
@@ -63,8 +165,8 @@ class OrderUnknownRule(AlertRule):
         Returns:
             One ``AlertEventInsertRow`` per recipient (the order's user,
             or the admin fan-out set for strategy orders); empty list
-            for malformed payloads, non-``unknown`` topics, dedup hits,
-            or an empty recipient set.
+            for malformed payloads, non-``unknown`` topics, mismatched
+            event payloads, dedup hits, or an empty recipient set.
         """
         if not topic.endswith(".unknown"):
             return []
@@ -72,37 +174,20 @@ class OrderUnknownRule(AlertRule):
             data = parse_message(payload.decode("utf-8"))
         except (UnicodeDecodeError, MessageParseError):
             return []
-        if not isinstance(data, OrderData):
+        if not isinstance(data, OrderData | OrderEventData):
             return []
-        if data.user_public_id:
-            recipients = [data.user_public_id]
-        else:
-            recipients = await repo.list_users_with_permission(self._PERMISSION_FOR_FAN_OUT)
-            if not recipients:
-                logger.warning(
-                    "order_unknown: strategy order with no user scope and no admins "
-                    "hold read:system_status — alert dropped (client_order_id={coid})",
-                    coid=data.client_order_id,
-                )
-                return []
-        dedup_key = f"order_unknown.{data.client_order_id}"
-        reason_text = data.reason or data.error or "ambiguous venue response"
-        body_args: list[JsonValue] = [
-            data.side.upper(),
-            str(data.size),
-            data.instrument,
-            reason_text,
-        ]
-        body = (
-            f"{body_args[0]} {body_args[1]} {body_args[2]} state UNKNOWN: {body_args[3]}"
-            f" — venue verification pending, do not assume the position is closed"
-        )
+        content = self._build_content(data)
+        if content is None:
+            return []
+        recipients = await self._resolve_recipients(data, repo)
+        if not recipients:
+            return []
         rows: list[AlertEventInsertRow] = []
         for recipient in recipients:
             if await check_dedup_window(
                 repo=repo,
                 user_public_id=recipient,
-                dedup_key=dedup_key,
+                dedup_key=content.dedup_key,
                 window_seconds=self.suppression_window_seconds,
                 now=now,
             ):
@@ -115,20 +200,11 @@ class OrderUnknownRule(AlertRule):
                     alert_type=self.alert_type,
                     priority=self.priority,
                     is_safety_critical=self.is_safety_critical,
-                    title="Order state unknown",
-                    body=body,
-                    payload={
-                        "deep_link_path": f"/orders/{data.client_order_id}",
-                        "client_order_id": data.client_order_id,
-                        "reason": data.reason,
-                        "error": data.error,
-                        "body_suppressed": False,
-                        "title_loc_key": "alerts.title.order_unknown",
-                        "body_loc_key": "alerts.body.order_unknown_unresolved",
-                        "body_loc_args": body_args,
-                    },
-                    dedup_key=dedup_key,
-                    thread_key=f"{self.thread_key_prefix}.{data.client_order_id}",
+                    title=content.title,
+                    body=content.body,
+                    payload=dict(content.payload),
+                    dedup_key=content.dedup_key,
+                    thread_key=content.thread_key,
                     source_topic=topic,
                 )
             )

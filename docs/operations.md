@@ -643,7 +643,9 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   timeout valve is disabled while UNKNOWN) so no replacement order can
   double exposure while the original may be live;
 - a safety-critical `order_unknown` operator alert fires ("do not
-  assume flat", 5-minute dedup window);
+  assume flat" for ambiguous submits; "do not assume the order is
+  cancelled" for ambiguous cancels emitting `OrderEventData` on
+  `orders.events.*.unknown`, each with a 5-minute dedup window);
 - failures that provably happened *before* any send (circuit breaker
   open, credentials, symbol/order-type validation) and authoritative
   venue answers (4xx, `success=false`, exhausted 429) still reject
