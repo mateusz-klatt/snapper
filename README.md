@@ -539,6 +539,8 @@ snapper archive --day 2024-01-15     # Export candle cache to CSV
 snapper archive --from 2024-01-01 --to 2024-01-31 --exchange polygon
 snapper archive --table ticks --day 2024-01-15 --exchange polygon
 snapper archive --table candles-audit --day 2024-01-15 --closed-only --purge
+snapper archive --table candles-audit --closed-only --timeframe 1m \
+  --closed-since 2024-01-08T00:00:00Z --closed-until 2024-01-15T00:00:00Z --purge
 snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
 snapper void-candles --instrument I --evidence writer_cessation=E --output-dir D  # Preview a guarded candle void
 ```

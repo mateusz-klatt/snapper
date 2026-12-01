@@ -52,6 +52,7 @@ from snapper.cli.app import settings_rotate_encryption
 from snapper.cli.app import validate_api_keys
 from snapper.cli.app import zmq_logger
 from snapper.core.types import ProcessAutostartProfileEnum
+from snapper.data.archiver import ExportResult
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonSplitEvent
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
@@ -6366,3 +6367,156 @@ class TestPolygonRepairSplitsCommand:
         result = cli_runner.invoke(app, ["polygon-repair-splits"])
         assert result.exit_code == 1
         assert "Error during polygon split repair" in result.stdout
+
+
+_CLOSED_CANDLE_AUDIT = ("archive", "--table", "candles-audit", "--closed-only")
+_ARCHIVE_CLOSED_WINDOW = (
+    "--closed-since",
+    "2024-03-01T00:00:00Z",
+    "--closed-until",
+    "2024-03-08T00:00:00+00:00",
+)
+
+
+@pytest.mark.parametrize(
+    ("open_dates", "expected_days"),
+    [
+        ((), (None, None)),
+        (
+            ("--from", "2023-12-01", "--to", "2024-01-01"),
+            (date_type_local(2023, 12, 1), date_type_local(2024, 1, 1)),
+        ),
+        (
+            ("--day", "2024-01-01"),
+            (date_type_local(2024, 1, 1), date_type_local(2024, 1, 1)),
+        ),
+    ],
+    ids=["no-open-dates", "open-date-range", "open-day"],
+)
+def test_archive_closed_window_passes_optional_open_dates(
+    cli_runner: CliRunner,
+    open_dates: tuple[str, ...],
+    expected_days: tuple[date_type_local | None, date_type_local | None],
+) -> None:
+    """Accept explicit UTC timestamps with optional candle open dates.
+
+    Given: A valid close window using both UTC timestamp spellings,
+    When: Archive is invoked with or without candle open dates,
+    Then: Candle audit export receives the UTC window and any open dates.
+    """
+    archiver = MagicMock()
+    archiver.export.return_value = ExportResult(files_written=1, rows_exported=2)
+    with (
+        patch.object(app_module, "BootstrapSettingsLoader"),
+        patch.object(app_module, "DatabaseRepository"),
+        patch.object(app_module, "CandleAuditArchiver", return_value=archiver) as constructor,
+    ):
+        result = cli_runner.invoke(
+            app, [*_CLOSED_CANDLE_AUDIT, *_ARCHIVE_CLOSED_WINDOW, *open_dates]
+        )
+
+    assert result.exit_code == 0, result.output
+    archiver.export.assert_called_once()
+    filters = archiver.export.call_args.kwargs
+    assert constructor.call_args.kwargs["closed_window"] == (
+        datetime(2024, 3, 1, tzinfo=UTC),
+        datetime(2024, 3, 8, tzinfo=UTC),
+    )
+    assert (filters["day_start"], filters["day_end"]) == expected_days
+    assert "Done: 2 rows in 1 files" in result.output
+
+
+@pytest.mark.parametrize(
+    ("options", "diagnostic"),
+    [
+        (_ARCHIVE_CLOSED_WINDOW[:2], ("--closed-since", "--closed-until")),
+        (_ARCHIVE_CLOSED_WINDOW[2:], ("--closed-since", "--closed-until")),
+        (
+            ("--closed-since", "2024-03-01", *_ARCHIVE_CLOSED_WINDOW[2:]),
+            ("--closed-since", "UTC"),
+        ),
+        (
+            ("--closed-since", "2024-03-01T00:00:00", *_ARCHIVE_CLOSED_WINDOW[2:]),
+            ("--closed-since", "UTC"),
+        ),
+        (
+            ("--closed-since", "2024-03-01T00:00:00+01:00", *_ARCHIVE_CLOSED_WINDOW[2:]),
+            ("--closed-since", "UTC"),
+        ),
+        (
+            (*_ARCHIVE_CLOSED_WINDOW[:2], "--closed-until", "invalid"),
+            ("--closed-until", "UTC"),
+        ),
+        (
+            (*_ARCHIVE_CLOSED_WINDOW[:2], "--closed-until", "2024-03-01T00:00:00+00:00"),
+            ("--closed-since", "--closed-until"),
+        ),
+        (
+            (*_ARCHIVE_CLOSED_WINDOW[:2], "--closed-until", "2024-02-29T23:59:59Z"),
+            ("--closed-since", "--closed-until"),
+        ),
+        (
+            (*_ARCHIVE_CLOSED_WINDOW, "--from", "2024-01-01"),
+            ("--from", "--to"),
+        ),
+        (
+            (*_ARCHIVE_CLOSED_WINDOW, "--to", "2024-01-01"),
+            ("--from", "--to"),
+        ),
+    ],
+    ids=[
+        "missing-until",
+        "missing-since",
+        "date-only",
+        "naive",
+        "non-utc",
+        "malformed",
+        "equal",
+        "reversed",
+        "missing-open-end",
+        "missing-open-start",
+    ],
+)
+def test_archive_rejects_invalid_closed_window(
+    cli_runner: CliRunner, options: tuple[str, ...], diagnostic: tuple[str, ...]
+) -> None:
+    """Reject incomplete, invalid or non-increasing close windows.
+
+    Given: An invalid close window for a closed-only candle audit export,
+    When: Archive is invoked,
+    Then: It reports the invalid options before constructing a repository.
+    """
+    with patch.object(app_module, "DatabaseRepository") as repository:
+        result = cli_runner.invoke(app, [*_CLOSED_CANDLE_AUDIT, *options])
+
+    assert result.exit_code != 0
+    assert all(fragment in result.output for fragment in diagnostic), result.output
+    repository.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        ("--table", "candles-audit"),
+        ("--table", "candles", "--closed-only"),
+        ("--table", "orders", "--closed-only"),
+        ("--table", "trades", "--closed-only"),
+    ],
+    ids=["all-candle-versions", "candle-cache", "state-table", "event-table"],
+)
+def test_archive_rejects_closed_window_for_other_targets(
+    cli_runner: CliRunner, target: tuple[str, ...]
+) -> None:
+    """Restrict the close window to closed-only candle audit exports.
+
+    Given: A valid close window for an unsupported archive target,
+    When: Archive is invoked,
+    Then: It reports the allowed target before constructing a repository.
+    """
+    with patch.object(app_module, "DatabaseRepository") as repository:
+        result = cli_runner.invoke(app, ["archive", *target, *_ARCHIVE_CLOSED_WINDOW])
+
+    assert result.exit_code != 0
+    assert "--closed-only" in result.output
+    assert "candles-audit" in result.output
+    repository.assert_not_called()

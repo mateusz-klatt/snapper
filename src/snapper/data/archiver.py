@@ -27,10 +27,12 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from compression import zstd
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from shutil import copymode
 from tempfile import TemporaryDirectory
@@ -69,6 +71,8 @@ from snapper.data.models import UnderlyingAsset
 from snapper.data.models import User
 from snapper.data.models import UserLoginEvent
 from snapper.data.repository import DatabaseRepository
+from snapper.data.repository_types import CandleArchiveKey
+from snapper.data.repository_types import CandleArchiveRow
 
 _HEADER = [
     "timestamp",
@@ -1177,34 +1181,58 @@ _CANDLE_AUDIT_COLUMNS = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _CandleAuditSelection:
+    """Filters and execution mode shared by every instrument in the export."""
+
+    timeframe: str
+    open_days: tuple[date, date] | None
+    closed_only: bool
+    dry_run: bool
+    purge: bool
+
+
+@dataclass(slots=True)
+class _CandleAuditExport:
+    """File and row counts and the exact rows eligible for the final purge."""
+
+    files_written: int = 0
+    rows_exported: int = 0
+    row_ids: list[int] = field(default_factory=list)
+    purge_keys: list[CandleArchiveKey] = field(default_factory=list)
+
+
 class CandleAuditArchiver:
-    """Export all candle SCD2 versions to per-day CSV archive files.
+    """Export candle SCD2 versions to per-day CSV archive files.
 
     Unlike CandleCacheArchiver (which exports only the latest active
-    version in polygon format), this archiver exports the full version
-    history with temporal metadata for audit and recovery.
+    version in polygon format), this archiver exports version history
+    with temporal metadata for audit and recovery.
 
     Output path:
         ``data/archive/candles/{exchange}/{archive_symbol}/{year}/{date}.csv``
 
-    Date grouping uses ``open_at`` (candle time), not ``timestamp``
-    (bus_time), so a correction at T+1 for open_at=T archives with
-    T's day file.
-
-    Attributes:
-        _repo: Sync database repository.
-        _base_dir: Base data directory for archive output.
+    Date grouping uses ``open_at`` (candle time), so a correction at T+1
+    for open_at=T archives with T's day file, even for a close window.
     """
 
-    def __init__(self, repo: DatabaseRepository, base_dir: Path) -> None:
+    def __init__(
+        self,
+        repo: DatabaseRepository,
+        base_dir: Path,
+        *,
+        closed_window: tuple[datetime, datetime] | None = None,
+    ) -> None:
         """Initialize the candle audit archiver.
 
         Args:
             repo: Sync database repository.
             base_dir: Base data directory (e.g. ``Path("data")``).
+            closed_window: Optional half-open UTC range on version closure.
         """
         self._repo = repo
         self._base_dir = base_dir
+        self._closed_window = closed_window
 
     def export(
         self,
@@ -1212,146 +1240,125 @@ class CandleAuditArchiver:
         exchange: str | None = None,
         archive_symbol: str | None = None,
         timeframe: str = "1m",
-        day_start: date,
-        day_end: date,
+        day_start: date | None = None,
+        day_end: date | None = None,
         closed_only: bool = False,
         dry_run: bool = False,
         purge: bool = False,
     ) -> ExportResult:
-        """Export candle audit rows for a date range to CSV.
+        """Export candle audit rows to CSV.
 
         Args:
             exchange: Filter by exchange (optional).
             archive_symbol: Filter by archive_symbol (optional).
             timeframe: Candle timeframe (e.g. ``1m``, ``1h``, ``1d``).
-            day_start: First day (inclusive) of ``open_at`` range.
-            day_end: Last day (inclusive) of ``open_at`` range.
-            closed_only: If True, only closed versions (known_to < now).
-            dry_run: If True, count rows without writing files or purging versions.
-            purge: If True, delete exported rows from DB.
-                Only allowed with ``closed_only=True``.
+            day_start: First inclusive ``open_at`` day, optional with a close window.
+            day_end: Last inclusive ``open_at`` day, optional with a close window.
+            closed_only: Restrict to closed versions.
+            dry_run: Count rows without writing files or purging versions.
+            purge: Delete exported rows after publication. Requires closed_only.
 
         Returns:
             ExportResult with file, row, and purge counts.
 
         Raises:
-            ValueError: If purge requested without closed_only, purge requested
-                while the archive base directory does not exist yet, or a
-                destination fails archive boundary validation.
+            ValueError: If the selection is invalid, the archive directory
+                does not exist for a live purge, or a destination is unsafe.
         """
         if purge and not closed_only:
             raise ValueError("Purge requires closed_only=True for candle audit")
+        if self._closed_window is not None and not closed_only:
+            raise ValueError("A close window requires closed_only=True for candle audit")
+        if (day_start is None) != (day_end is None):
+            raise ValueError("Provide both open dates for candle audit")
         if purge and not dry_run and not self._base_dir.is_dir():
             raise ValueError(
                 f"Purge requires an existing archive directory: {self._base_dir} does not exist"
             )
-
-        inst_map = self._repo.get_instrument_archive_map()
-        files_written = 0
-        rows_exported = 0
-        all_row_ids: list[int] = []
-
-        for inst_pub_id, (arch_sym, exch) in sorted(inst_map.items()):
+        open_days = (day_start, day_end) if day_start is not None and day_end is not None else None
+        if open_days is None and self._closed_window is None:
+            raise ValueError("Provide open dates or a close window for candle audit")
+        selection = _CandleAuditSelection(timeframe, open_days, closed_only, dry_run, purge)
+        result = _CandleAuditExport()
+        for instrument_id, (arch_sym, exch) in sorted(
+            self._repo.get_instrument_archive_map().items()
+        ):
             if exchange is not None and exch != exchange:
                 continue
             if archive_symbol is not None and arch_sym != archive_symbol:
                 continue
-            fw, re, ids = self._export_instrument(
-                inst_pub_id,
-                arch_sym,
-                exch,
-                timeframe,
-                day_start,
-                day_end,
-                closed_only,
-                dry_run,
-            )
-            files_written += fw
-            rows_exported += re
-            all_row_ids.extend(ids)
+            self._export_instrument(instrument_id, (exch, arch_sym), selection, result)
 
-        rows_purged = 0
-        if purge and not dry_run and all_row_ids:
-            _fsync_base_ancestors(self._base_dir)
-            rows_purged = self._repo.delete_rows_by_id(Candle, all_row_ids)
-
+        rows_purged = self._purge_exported(result)
         return ExportResult(
-            files_written=files_written,
-            rows_exported=rows_exported,
+            files_written=result.files_written,
+            rows_exported=result.rows_exported,
             rows_purged=rows_purged,
+        )
+
+    def _purge_exported(self, result: _CandleAuditExport) -> int:
+        """Purge only collected identities after making the archive base durable."""
+        if result.purge_keys:
+            _fsync_base_ancestors(self._base_dir)
+            return self._repo.delete_exported_closed_candles(result.purge_keys)
+        if result.row_ids:
+            _fsync_base_ancestors(self._base_dir)
+            return self._repo.delete_rows_by_id(Candle, result.row_ids)
+        return 0
+
+    def _get_instrument_rows(
+        self, instrument_id: str, selection: _CandleAuditSelection
+    ) -> list[CandleArchiveRow]:
+        """Select one instrument's versions using the legacy or close-time query."""
+        if self._closed_window is not None:
+            return self._repo.get_closed_candle_versions_for_archive(
+                instrument_id, selection.timeframe, self._closed_window, selection.open_days
+            )
+        assert selection.open_days is not None
+        day_start, day_end = selection.open_days
+        return self._repo.get_candle_versions_for_archive(
+            instrument_id, selection.timeframe, day_start, day_end, selection.closed_only
         )
 
     def _export_instrument(
         self,
-        instrument_public_id: str,
-        archive_symbol: str,
-        exchange_name: str,
-        timeframe: str,
-        day_start: date,
-        day_end: date,
-        closed_only: bool,
-        dry_run: bool,
-    ) -> tuple[int, int, list[int]]:
-        """Export candle audit rows for one instrument.
+        instrument_id: str,
+        archive_partition: tuple[str, str],
+        selection: _CandleAuditSelection,
+        result: _CandleAuditExport,
+    ) -> None:
+        """Write one instrument's archive and collect its published row identities.
 
-        Validates each destination inside ``_base_dir`` before reading any
-        existing CSV or creating directories. Publishes each merged CSV by
-        atomic replacement after flushing and fsyncing the staged CSV, then
-        syncs ``path.parent`` through ``_base_dir.parent`` on platforms that
-        support directory fsync (POSIX; skipped on Windows). A partial write
-        or failed fsync must propagate before any DB purge and leave
-        previously archived, purged versions intact.
-
-        Args:
-            instrument_public_id: Instrument to export.
-            archive_symbol: Stable archive symbol for path.
-            exchange_name: Exchange name for path.
-            timeframe: Candle timeframe.
-            day_start: First day (inclusive).
-            day_end: Last day (inclusive).
-            closed_only: Only closed versions.
-            dry_run: Count only.
-
-        Returns:
-            Tuple of (files_written, rows_exported, row_ids).
+        Validates each destination before reading or writing files. A failed
+        write or fsync propagates before any database purge.
         """
-        db_rows = self._repo.get_candle_versions_for_archive(
-            instrument_public_id,
-            timeframe,
-            day_start,
-            day_end,
-            closed_only,
-        )
-        if not db_rows:
-            return 0, 0, []
-
+        db_rows = self._get_instrument_rows(instrument_id, selection)
         by_day: dict[date, list[tuple[str, ...]]] = defaultdict(list)
-        row_ids: list[int] = []
         for row in db_rows:
-            row_ids.append(row[0])
-            csv_values = tuple(_format_value(v) for v in row[1:])
-            open_at: datetime = row[7]
-            by_day[open_at.date()].append(csv_values)
+            by_day[row[7].date()].append(tuple(_format_value(value) for value in row[1:]))
 
-        if dry_run:
-            return len(by_day), len(row_ids), row_ids
+        if not selection.dry_run:
+            for day, rows in sorted(by_day.items()):
+                self._publish_day(day, archive_partition, rows)
+            if selection.purge:
+                if self._closed_window is None:
+                    result.row_ids.extend(row[0] for row in db_rows)
+                else:
+                    result.purge_keys.extend(row[:9] for row in db_rows)
+        result.files_written += len(by_day)
+        result.rows_exported += len(db_rows)
 
-        files_written = 0
-        for day in sorted(by_day):
-            path = _resolve_event_path(
-                self._base_dir,
-                "candles",
-                day,
-                exchange_name,
-                archive_symbol,
-            )
-            _validate_archive_destination(path, self._base_dir)
-            existing = _read_existing_csv(path)
-            merged = _merge_and_dedup_events(existing, by_day[day])
-            _publish_candle_audit_csv(path, merged, self._base_dir)
-            files_written += 1
-
-        return files_written, len(row_ids), row_ids
+    def _publish_day(
+        self, day: date, archive_partition: tuple[str, str], rows: list[tuple[str, ...]]
+    ) -> None:
+        """Publish the merged CSV and refuse conflicting windowed archive rows."""
+        path = _resolve_event_path(self._base_dir, "candles", day, *archive_partition)
+        _validate_archive_destination(path, self._base_dir)
+        existing = _read_existing_csv(path)
+        merged = _merge_and_dedup_events(existing, rows)
+        if self._closed_window is not None and len(merged) != len(set(chain(existing, rows))):
+            raise ValueError(f"Conflicting candle audit versions in archive destination {path}")
+        _publish_candle_audit_csv(path, merged, self._base_dir)
 
 
 _TEMPORAL_ORDER = ("public_id", "timestamp", "known_to", "session_id", "sequence_id")
