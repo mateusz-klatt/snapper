@@ -2,11 +2,14 @@
 
 ## Read first
 
-Explicitly read these files at the start of every session (this index does not auto-include them):
+Explicitly read `.github/copilot-instructions.md` (project standards and quality gate) at the start of every session; this index does not auto-include it.
 
-- `.github/copilot-instructions.md` — project standards and quality gate;
+Only when you are the interactive main session holding a fleet seat in this repository, also read:
+
 - `proprietary/memory/reference_fleet_operating_rules.md` — active fleet operating rules;
 - `proprietary/memory/MEMORY.md` — project memory index.
+
+If you were started as a delegate (a task prompt from proxenos or claude-delegator, `agy -p`, `codex exec` or similar), skip the fleet rules and memory, and follow only your task prompt plus the project standards. Never act as a seat or coordinator from a delegate run.
 
 The `proprietary` submodule may be absent; skip the `proprietary/` files if it is not present.
 
