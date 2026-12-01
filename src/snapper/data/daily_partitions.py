@@ -337,6 +337,12 @@ class OrdinaryIndexContract:
     constraint_backed: bool
 
 
+_CANDLE_CLOSED_WINDOW_INDEX = IndexSpec(
+    name="ix_candle_closed_window",
+    columns=("instrument_public_id", "timeframe", "known_to"),
+    predicate="known_to <> TIMESTAMPTZ '9999-12-31 23:59:59+00:00'",
+)
+
 _TABLE_SPECS: Final[dict[str, TableSpec]] = {
     "ticks": TableSpec(
         table="ticks",
@@ -2851,9 +2857,7 @@ def _verify_legacy_index_manifest(
     expected = {contract.name for contract in _ordinary_index_contract(spec)}
     if spec.table == "trades":
         expected.add(_trade_u3_contract().name)
-    names = _relation_index_names(connection, legacy)
-    if set(names) != expected or len(names) != len(expected):
-        raise DailyPartitionError(f"refused: {legacy} index manifest is {names!r}")
+    _verify_child_index_names(connection, spec, legacy, expected)
 
 
 def _verify_legacy_local_objects(
@@ -2941,27 +2945,14 @@ def _verify_parent_indexes(connection: Connection, spec: TableSpec) -> None:
     Raises:
         DailyPartitionError: If the parent index manifest drifts.
     """
-    rows = connection.execute(
-        text("""
-            SELECT index_relation.relname::text
-            FROM pg_index AS index_row
-            JOIN pg_class AS index_relation
-              ON index_relation.oid = index_row.indexrelid
-            JOIN pg_class AS table_relation
-              ON table_relation.oid = index_row.indrelid
-            JOIN pg_namespace AS namespace
-              ON namespace.oid = table_relation.relnamespace
-            WHERE namespace.nspname = current_schema()
-              AND table_relation.relname = :table
-            ORDER BY index_relation.relname
-            """),
-        {"table": spec.table},
-    )
-    names = tuple(cast(str, row[0]) for row in rows)
-    expected_names = tuple(sorted(index.name for index in spec.parent_indexes))
-    if tuple(sorted(names)) != expected_names:
+    names = _relation_index_names(connection, spec.table)
+    expected_indexes = spec.parent_indexes
+    if spec.table == "candles" and _CANDLE_CLOSED_WINDOW_INDEX.name in names:
+        expected_indexes = (*expected_indexes, _CANDLE_CLOSED_WINDOW_INDEX)
+    expected_names = {index.name for index in expected_indexes}
+    if set(names) != expected_names or len(names) != len(expected_names):
         raise DailyPartitionError(f"refused: {spec.table} parent index manifest is {names!r}")
-    for expected in spec.parent_indexes:
+    for expected in expected_indexes:
         shape = _index_shape(connection, spec.table, expected.name)
         if shape is None or not _index_matches(shape, expected):
             raise DailyPartitionError(
@@ -2993,7 +2984,8 @@ def _index_matches(
         return False
     if expected.predicate is None:
         return shape.predicate is None
-    return shape.predicate is not None and _active_predicate_matches(shape.predicate)
+    operator = "<>" if expected == _CANDLE_CLOSED_WINDOW_INDEX else "="
+    return shape.predicate is not None and _known_to_predicate_matches(shape.predicate, operator)
 
 
 def _active_predicate_matches(predicate: str) -> bool:
@@ -3005,6 +2997,11 @@ def _active_predicate_matches(predicate: str) -> bool:
     Returns:
         Whether the predicate is exactly ``known_to = active infinity``.
     """
+    return _known_to_predicate_matches(predicate, "=")
+
+
+def _known_to_predicate_matches(predicate: str, operator: str) -> bool:
+    """Compare a catalog predicate to the specified comparison with the sentinel."""
     literals = re.findall(_QUOTED_LITERAL_PATTERN, predicate)
     if len(literals) != 1:
         return False
@@ -3017,7 +3014,7 @@ def _active_predicate_matches(predicate: str) -> bool:
     replaced = predicate.replace(f"'{literals[0]}'", "'active'")
     compact = re.sub(_COMPACT_STRIP_PATTERN, "", replaced).lower()
     compact = compact.replace("::timestampwithtimezone", "")
-    return compact == "known_to='active'"
+    return compact == f"known_to{operator}'active'"
 
 
 def _verify_leaf_local_objects(
@@ -3093,15 +3090,35 @@ def _verify_leaf_index_manifest(
     expected_names.add(f"{leaf}_pkey")
     if spec.local_public_id:
         expected_names.add(f"{leaf}_public_id")
-    names = _relation_index_names(connection, leaf)
-    if set(names) != expected_names or len(names) != len(expected_names):
-        raise DailyPartitionError(f"refused: {leaf} index manifest is {names!r}")
+    _verify_child_index_names(connection, spec, leaf, expected_names)
     for child_name, parent in inherited.items():
         shape = _index_shape(connection, leaf, child_name)
         if shape is None or not _index_matches(shape, parent, (parent.name,)):
             raise DailyPartitionError(
                 f"refused: {child_name} is not the exact child of {parent.name}"
             )
+
+
+def _verify_child_index_names(
+    connection: Connection, spec: TableSpec, relation: str, expected: set[str]
+) -> None:
+    """Allow 0076's attached candle index in addition to the adoption manifest.
+
+    PostgreSQL guarantees that a valid partitioned index has an index on each
+    attached leaf. Prebuilt leaf indexes can have operator-selected names, so
+    accept the additional index by its exact shape and parent edge.
+    """
+    names = _relation_index_names(connection, relation)
+    observed = set(names)
+    if observed == expected and len(names) == len(expected):
+        return
+    if spec.table == "candles" and len(names) == len(expected) + 1 and expected < observed:
+        (name,) = observed - expected
+        parent = _CANDLE_CLOSED_WINDOW_INDEX
+        shape = _index_shape(connection, relation, name)
+        if shape is not None and _index_matches(shape, parent, (parent.name,)):
+            return
+    raise DailyPartitionError(f"refused: {relation} index manifest is {names!r}")
 
 
 def _range_bound_matches(

@@ -710,6 +710,13 @@ Business logic:
   `RETENTION_DRY_RUN` forces export-without-purge; `executions`
   is rejected at import (append-only — the archiver refuses its purge)
 
+Migration 0076 supports `candles-audit` close-time windows with a partial
+`(instrument_public_id, timeframe, known_to)` index on closed versions. Each
+instrument and timeframe lookup can range-scan `known_to` within eligible
+candle partitions. For a large PostgreSQL deployment, prebuild
+matching leaf indexes concurrently before applying 0076 in a quiet window.
+Creating the parent index takes write-blocking locks until commit.
+
 ### Infrastructure (`src/snapper/infrastructure/`)
 
 External integrations:
