@@ -1189,8 +1189,13 @@ class _RaceUpdater(SymbolUpdaterService[ExchangeClientBase]):
         self.broadcast_count = 0
 
     def _create_exchange_client(self) -> ExchangeClientBase:
-        """Return a minimal disconnected async stub client."""
+        """Build the client used by the managed Kraken catalog runs.
+
+        Returns:
+            A disconnected Kraken stub with an asynchronous lifecycle.
+        """
         client = MagicMock(spec=ExchangeClientBase)
+        client.exchange_name = ExchangeEnum.KRAKEN
         client.connect = AsyncMock()
         client.disconnect = AsyncMock()
         return client

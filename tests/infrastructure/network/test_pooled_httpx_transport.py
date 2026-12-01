@@ -26,8 +26,11 @@ import pytest
 from loguru import logger
 
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
+from snapper.infrastructure.network.egress_pool import EgressPool
 from snapper.infrastructure.network.egress_pool import configure_egress_pool
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.infrastructure.network.egress_reservation import EgressReservation
@@ -36,7 +39,7 @@ from snapper.infrastructure.network.pooled_httpx_transport import _HTTP_CONNECT_
 from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
 
 
-class _FakeTransport:
+class _FakeTransport(httpx.AsyncBaseTransport):
     """Stand-in for :class:`httpx.AsyncHTTPTransport` used by tests.
 
     Captures construction kwargs + records each request it handles
@@ -96,6 +99,67 @@ class TestPooledAsyncTransport:
     def _make_request() -> httpx.Request:
         return httpx.Request("GET", "https://example.com/")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_type",
+        [httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.ReadTimeout, None],
+    )
+    async def test_executor_signed_post_private_fallback(
+        self, error_type: type[httpx.TransportError] | None
+    ) -> None:
+        """Use a private attempt only when there was no possible VPN dispatch.
+
+        Given: A strict pool that is exhausted or fails on the first attempt.
+        When: An opted-in executor sends a signed POST.
+        Then: Setup errors and route exhaustion use private, and read timeouts never replay.
+        """
+        vpn = "socks5h://vpn:1080"
+        pool = configure_egress_pool(
+            EgressPoolConfig(
+                enabled=True,
+                on_all_quarantined="raise",
+                routes=[
+                    RouteConfig(id="direct", kind="direct"),
+                    RouteConfig(id="vpn", kind="socks5", proxy_url=vpn),
+                ],
+            )
+        )
+        assert pool is not None
+        if error_type is None:
+            for route in ("direct", "vpn"):
+                pool._quarantine_route(
+                    route, datetime.now(UTC) + timedelta(seconds=30), "http-connect-error"
+                )
+        calls: list[str | None] = []
+
+        def factory(*, proxy: str | None) -> _FakeTransport:
+            """Record each transport and signal a failure on the VPN."""
+            calls.append(proxy)
+            error = (
+                error_type("attempt failed")
+                if proxy is not None and error_type is not None
+                else None
+            )
+            return _FakeTransport(proxy=proxy, side_effect=error)
+
+        transport = PooledAsyncTransport(transport_factory=factory)
+        request = httpx.Request(
+            "POST", "https://api.walutomat.pl/orders/close", content="orderId=1"
+        )
+        try:
+            with executor_egress_scope(
+                exchange="walutomat", operation="client_lifecycle", prefer_vpn=True
+            ):
+                if error_type is httpx.ReadTimeout:
+                    with pytest.raises(httpx.ReadTimeout):
+                        await transport.handle_async_request(request)
+                    assert calls == [vpn]
+                else:
+                    assert (await transport.handle_async_request(request)).status_code == 200
+                    assert calls == ([None] if error_type is None else [vpn, None])
+        finally:
+            await transport.aclose()
+
     @staticmethod
     def _install_quarantine_spy(
         monkeypatch: pytest.MonkeyPatch,
@@ -116,17 +180,25 @@ class TestPooledAsyncTransport:
         return quarantine_calls
 
     @pytest.mark.asyncio
-    async def test_pool_disabled_uses_direct_transport_without_reservation(self) -> None:
+    @pytest.mark.parametrize("installed_empty", [False, True])
+    async def test_pool_disabled_uses_direct_transport_without_reservation(
+        self, installed_empty: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Spec — when the pool is None or empty, fall through to a direct transport.
 
         Given ``get_egress_pool()`` returns None (singleton uninitialised),
-        When a request is handled,
+        When a private request is handled,
         Then the underlying transport is built with ``proxy=None``
         and the request is forwarded — no ``pool.reserve`` call
         because there is no pool to reserve from.
         """
+        pool = EgressPool(EgressPoolConfig()) if installed_empty else None
+        monkeypatch.setattr(
+            "snapper.infrastructure.network.pooled_httpx_transport.get_egress_pool",
+            lambda: pool,
+        )
         factory = _RecordingFactory()
-        transport = PooledAsyncTransport(transport_factory=factory)
+        transport = PooledAsyncTransport(traffic_class="private", transport_factory=factory)
 
         response = await transport.handle_async_request(self._make_request())
 
@@ -177,7 +249,10 @@ class TestPooledAsyncTransport:
         pool = configure_egress_pool(
             EgressPoolConfig(
                 enabled=True,
-                routes=[RouteConfig(id="default", kind="direct", priority=0)],
+                routes=[
+                    RouteConfig(id="default", kind="direct", priority=0),
+                    RouteConfig(id="vpn", kind="socks5", proxy_url="socks5h://egress:1081"),
+                ],
             )
         )
         assert pool is not None
@@ -190,7 +265,10 @@ class TestPooledAsyncTransport:
 
         await transport.handle_async_request(request)
 
-        connection = pool.status_snapshot().routes[0].connections[0]
+        direct, vpn = pool.status_snapshot().routes
+        assert not direct.connections
+        assert factory.calls == ["socks5h://egress:1081"]
+        connection = vpn.connections[0]
         assert connection.host == "api.walutomat.pl"
         assert connection.kind == "rest"
         assert connection.count == 0
@@ -298,7 +376,7 @@ class TestPooledAsyncTransport:
         assert pool is not None
 
         factory = _RecordingFactory()
-        transport = PooledAsyncTransport(transport_factory=factory)
+        transport = PooledAsyncTransport(traffic_class="private", transport_factory=factory)
 
         await transport.handle_async_request(self._make_request())
         await transport.handle_async_request(self._make_request())
@@ -317,8 +395,7 @@ class TestPooledAsyncTransport:
         When a request is handled,
         Then the SOCKS5 route is marked quarantined for
         ``_HTTP_CONNECT_ERROR_QUARANTINE_S`` seconds, the exception
-        propagates, and the reservation is released so a subsequent
-        request hits the direct fallback.
+        propagates and the reservation is released.
         """
         routes = [
             RouteConfig(id="default", kind="direct", priority=100),
@@ -505,7 +582,7 @@ class TestPooledAsyncTransport:
 
         read_err = httpx.ReadError("simulated read failure")
         factory = _RecordingFactory(side_effect=read_err)
-        transport = PooledAsyncTransport(transport_factory=factory)
+        transport = PooledAsyncTransport(traffic_class="private", transport_factory=factory)
 
         read_error_request = self._make_request()
         with pytest.raises(httpx.ReadError, match="simulated read failure"):
@@ -526,7 +603,8 @@ class TestPooledAsyncTransport:
         cleared so a subsequent ``aclose`` is a no-op.
         """
         routes = [
-            RouteConfig(id="default", kind="direct", priority=10),
+            RouteConfig(id="default", kind="direct", priority=100),
+            RouteConfig(id="wg-ie-1", kind="socks5", proxy_url="socks5h://egress:1081"),
             RouteConfig(
                 id="wg-pl-1",
                 kind="socks5",
@@ -543,7 +621,7 @@ class TestPooledAsyncTransport:
         transport = PooledAsyncTransport(transport_factory=factory)
 
         await transport.handle_async_request(self._make_request())
-        pool._quarantine_route("default", datetime.now(UTC) + timedelta(seconds=600), "http-429")
+        pool._quarantine_route("wg-ie-1", datetime.now(UTC) + timedelta(seconds=600), "http-429")
         await transport.handle_async_request(self._make_request())
 
         assert len(factory.created) == 2
@@ -593,7 +671,10 @@ class TestWalutomatPublisherPattern:
         no accidental ``await`` of a coroutine, no caching that
         would skip subsequent invocations.
         """
-        routes = [RouteConfig(id="default", kind="direct", priority=0)]
+        routes = [
+            RouteConfig(id="default", kind="direct", priority=0),
+            RouteConfig(id="vpn", kind="socks5", proxy_url="socks5h://egress:1081"),
+        ]
         pool = configure_egress_pool(
             EgressPoolConfig(enabled=True, routes=routes, on_all_quarantined="wait")
         )
@@ -614,4 +695,38 @@ class TestWalutomatPublisherPattern:
             _CURRENT_PUBLISHER.reset(token)
 
         assert mock_publisher._get_exchange_name.call_count == 2
+        assert factory.calls == ["socks5h://egress:1081"]
         not_awaited.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["direct-only", "empty", "disabled"])
+async def test_public_httpx_refusal_never_builds_a_direct_transport(
+    state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transport factory is never invoked when public VPN egress is absent.
+
+    Given: An absent, empty, or direct-only egress pool,
+    When: The pooled HTTP transport receives a public ticker request,
+    Then: It raises AllRoutesQuarantinedError before the transport factory is called.
+    """
+    pool: EgressPool | None = None
+    if state == "empty":
+        pool = EgressPool(EgressPoolConfig())
+    elif state == "direct-only":
+        routes = [RouteConfig(id="default", kind="direct")]
+        pool = EgressPool(EgressPoolConfig(enabled=True, routes=routes))
+    monkeypatch.setattr(
+        "snapper.infrastructure.network.pooled_httpx_transport.get_egress_pool",
+        lambda: pool,
+    )
+    await _assert_public_httpx_refusal()
+
+
+async def _assert_public_httpx_refusal() -> None:
+    """Verify the public request is refused before a transport is built."""
+    factory = _RecordingFactory()
+    transport = PooledAsyncTransport(traffic_class="public", transport_factory=factory)
+    with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com/ticker"))
+    assert factory.calls == []

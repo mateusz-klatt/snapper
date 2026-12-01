@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from pydantic import BeforeValidator
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import ValidationError
 from pydantic import model_validator
 
 from snapper.application.services.settings import SettingsService
@@ -83,7 +84,7 @@ class TunnelDescriptor(BaseModel):
     lives in separate auto-encrypted settings — never inline.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, hide_input_in_errors=True)
 
     id: str = Field(
         min_length=1,
@@ -157,10 +158,10 @@ class TunnelDescriptor(BaseModel):
         """
         try:
             parsed = ipaddress.ip_address(self.address)
-        except ValueError as exc:
-            raise ValueError(f"address {self.address!r} is not a valid IPv4/IPv6 address") from exc
+        except ValueError:
+            raise ValueError("address is not a valid IPv4/IPv6 address") from None
         if parsed.version == 4 and self.prefix_length > 32:
-            raise ValueError(f"prefix_length {self.prefix_length} > 32 for IPv4 address")
+            raise ValueError("prefix_length > 32 for IPv4 address")
         return self
 
 
@@ -307,7 +308,7 @@ def _parse_descriptor(
         merged["id"] = tunnel_id
         try:
             descriptor = TunnelDescriptor.model_validate(merged)
-        except ValueError as exc:
+        except ValidationError as exc:
             return _validation_failure(tunnel_id, exc)
         return descriptor
     if isinstance(payload, str):
@@ -330,7 +331,7 @@ def _parse_descriptor(
             )
         try:
             descriptor = TunnelDescriptor.model_validate({**parsed, "id": tunnel_id})
-        except ValueError as exc:
+        except ValidationError as exc:
             return _validation_failure(tunnel_id, exc)
         return descriptor
     return TunnelLoadFailure(
@@ -341,18 +342,16 @@ def _parse_descriptor(
 
 def _validation_failure(
     tunnel_id: str,
-    exc: BaseException,
+    exc: ValidationError,
 ) -> TunnelLoadFailure:
-    """Helper — log the Pydantic error and build the failure record."""
-    logger.error(
-        "egress_tunnel: tunnel {} descriptor validation failed: {}",
-        tunnel_id,
-        exc,
+    """Report only validation locations and codes, never the rejected values."""
+    detail = ", ".join(
+        f"{'.'.join(map(str, error['loc'] or ('descriptor',)))} ({error['type']})"
+        for error in exc.errors(include_input=False, include_context=False, include_url=False)
     )
-    return TunnelLoadFailure(
-        tunnel_id=tunnel_id,
-        reason=f"descriptor validation: {exc}",
-    )
+    reason = f"descriptor validation: {detail}"
+    logger.error("egress_tunnel: tunnel {} {}", tunnel_id, reason)
+    return TunnelLoadFailure(tunnel_id=tunnel_id, reason=reason)
 
 
 def get_tunnel_state_label(failure: TunnelLoadFailure | None) -> Literal["up", "failed"]:

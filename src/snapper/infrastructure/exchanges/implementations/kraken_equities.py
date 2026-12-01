@@ -8,6 +8,9 @@ REST API Operations:
     - OHLCV history via ``ticker/history`` (delayed=true, per-interval
       {1, 5, 15, 30, 60, 1440} minutes). Used by the historical aggregates
       backfill service — see ``get_ohlcv``.
+    - Both calls use ``PooledAsyncTransport`` with ``traffic_class="public"``.
+      With no usable VPN they raise ``AllRoutesQuarantinedError`` and do not
+      open a direct socket.
 
 WebSocket Subscriptions (via SpotWSClient with overridden URL):
     - Public delayed by default: tickers, trades, and 1-minute candles
@@ -44,6 +47,7 @@ import threading
 from collections.abc import AsyncIterator
 from collections.abc import Callable
 from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -87,8 +91,14 @@ from snapper.infrastructure.exchanges.kraken_rest_egress import route_kraken_res
 from snapper.infrastructure.exchanges.kraken_rest_egress import spot_sdk_proxy_target
 from snapper.infrastructure.exchanges.kraken_sdk_patches import apply_kraken_ws_teardown_hardening
 from snapper.infrastructure.exchanges.kraken_sdk_patches import force_close_ws_client
+from snapper.infrastructure.exchanges.kraken_sdk_patches import start_kraken_ws
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenTickerSubscriptionAckSchema
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenTradeSubscriptionAckSchema
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from snapper.infrastructure.network.egress_pool import get_egress_pool
+from snapper.infrastructure.network.egress_pool import public_egress_pool
+from snapper.infrastructure.network.egress_pool import wait_for_public_route
+from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
 from snapper.infrastructure.symbols.functions import native_to_kraken_equities_ws
 
 apply_kraken_ws_teardown_hardening()
@@ -416,6 +426,27 @@ def _enqueue_or_drop_oldest(queue: asyncio.Queue[Any], item: Any, label: str) ->
         queue.put_nowait(item)
 
 
+def _public_rest_client() -> httpx.AsyncClient:
+    """Open one public Kraken Equities REST client on the egress pool.
+
+    Every request reserves a ``kraken_equities`` public route. With no usable
+    VPN the transport raises ``AllRoutesQuarantinedError`` before it builds a
+    socket. Environment proxies are ignored, and the client does not accept a
+    direct ``proxy=None`` override.
+
+    Returns:
+        An async client bound to :class:`PooledAsyncTransport`.
+    """
+    return httpx.AsyncClient(
+        transport=PooledAsyncTransport(
+            default_exchange_tag=str(ExchangeEnum.KRAKEN_EQUITIES),
+            traffic_class="public",
+        ),
+        timeout=30.0,
+        trust_env=False,
+    )
+
+
 class KrakenEquitiesExchangeClient(ExchangeClientBase):
     """Kraken Equities exchange client for FCM commodity/index futures.
 
@@ -435,6 +466,7 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         *,
         realtime_ws_enabled: bool = False,
         realtime_wallet_public_id: str = "",
+        rest_only: bool = False,
     ) -> None:
         """Initialize Kraken Equities exchange client.
 
@@ -447,8 +479,10 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
                 Accepts a wallet public id verbatim, or
                 ``label:<wallet-label>`` resolved at runtime to the single
                 matching live wallet (fail closed on zero or multiple).
+            rest_only: Skip the WS startup gate for existing REST-only maintenance jobs.
         """
         super().__init__(repository=repository, exchange_name=ExchangeEnum.KRAKEN_EQUITIES)
+        self._rest_only = rest_only
         self._health_tracker: SubscriptionHealthTracker = SubscriptionHealthTracker()
         self._ws_client: SpotWSClient | None = None
         self._ws_connect_lock: asyncio.Lock = asyncio.Lock()
@@ -478,10 +512,16 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         self._stale_trade_last_log_at = float("-inf")
 
     async def connect(self) -> None:
-        """Establish connection (no-op until WS subscription).
+        """Require public egress before starting the lazy WS lifecycle.
 
         The SpotWSClient is created lazily on first subscription.
         """
+        if not self._rest_only and not public_egress_pool(get_egress_pool()).has_available(
+            exchange=self.exchange_name, traffic_class="public"
+        ):
+            raise AllRoutesQuarantinedError(
+                f"no public VPN route available (exchange={self.exchange_name}, purpose=websocket)"
+            )
         self._ws_connection_generation += 1
         self._ws_closing = False
         self._reopen_rest_pool()
@@ -796,8 +836,8 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         Equities WebSocket. Kraken may bind that token to the minting source
         IP, so it is intentionally classified as ``public_read`` and tagged
         with ``kraken_equities`` to reserve the same public market-data tunnel
-        the Equities WS shim uses. When feed egress is disabled or no pool is
-        configured, the router applies the existing direct behavior.
+        the Equities WS shim uses. Without an available VPN the router
+        refuses the request unless the development direct opt-in is enabled.
 
         Args:
             api_key: Kraken Spot API key from ``wallet_credentials``.
@@ -805,6 +845,9 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
 
         Returns:
             Raw SDK response object from ``GetWebSocketsToken``.
+
+        Raises:
+            AllRoutesQuarantinedError: No route can carry the public token request.
         """
         spot_client = SpotClient(key=api_key, secret=api_secret)
 
@@ -1271,8 +1314,9 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
                 and self._disable_sdk_reconnect_replay_for_auth(client)
             ):
                 raise _RealtimeWsAuthUnavailableError("Kraken SDK auth WS patch unavailable")
-            async with asyncio.timeout(_WS_CONNECT_TIMEOUT_S):
-                await client.start()
+            await start_kraken_ws(
+                client.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
+            )
             logger.info("Kraken Equities WebSocket connected")
             if replay_subscriptions and self._subscription_cache:
                 await self._replay_subscriptions()
@@ -1442,6 +1486,7 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         async with self._ws_connect_lock:
             if self._ws_client is not None:
                 return
+            await wait_for_public_route(self.exchange_name)
             auth_active = await self._prepare_realtime_ws_auth()
             if auth_active:
                 try:
@@ -1575,6 +1620,7 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
             ValueError: When ``timeframe`` is not supported.
             httpx.HTTPStatusError: Propagated for non-2xx responses so the
                 caller can distinguish transient from permanent failures.
+            AllRoutesQuarantinedError: No public VPN route can carry the request.
             RuntimeError: When the endpoint returns HTTP 200 with an
                 application-layer failure envelope (``result=null`` or
                 non-empty ``errors``). Raising here prevents a broken
@@ -1591,7 +1637,7 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
             "asset_class": "futures_contract",
         }
         self._record_rest_call()
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with _public_rest_client() as client:
             response = await client.get(url, params=params, headers=_INSTRUMENTS_HEADERS)
             response.raise_for_status()
             payload = response.json()
@@ -1996,9 +2042,13 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
 
         Returns:
             List of raw instrument dicts (tradable + active only).
+
+        Raises:
+            AllRoutesQuarantinedError: No public VPN route can carry the request.
+            httpx.HTTPStatusError: The instruments endpoint returned a non-2xx status.
         """
         self._record_rest_call()
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with _public_rest_client() as client:
             response = await client.get(
                 _INSTRUMENTS_URL,
                 params={"delayed": "true"},
@@ -2013,22 +2063,22 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         return active
 
     def get_instruments_sync(self) -> list[dict[str, Any]]:
-        """Fetch all instruments synchronously via REST.
+        """Fetch all instruments synchronously through the pooled public REST path.
+
+        The blocking caller runs :meth:`_fetch_instruments_rest` on a worker
+        thread. That keeps the same public transport when this method is
+        invoked outside an event loop, including from a loop that is already
+        running on the caller thread.
 
         Returns:
             List of raw instrument dicts from Kraken internal API.
+
+        Raises:
+            AllRoutesQuarantinedError: No public VPN route can carry the request.
+            httpx.HTTPStatusError: The instruments endpoint returned a non-2xx status.
         """
-        with httpx.Client(timeout=30.0) as client:
-            response = client.get(
-                _INSTRUMENTS_URL,
-                params={"delayed": "true"},
-                headers=_INSTRUMENTS_HEADERS,
-            )
-            response.raise_for_status()
-            data = response.json()
-        result = data.get("result", {})
-        contracts: list[dict[str, Any]] = result.get("data", [])
-        return [c for c in contracts if c.get("tradable") and c.get("status") == "active"]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(asyncio.run, self._fetch_instruments_rest()).result()
 
     def get_parsed_instrument(self, data: dict[str, Any]) -> InstrumentPairDescriptor:
         """Parse a raw instrument dict into InstrumentPairDescriptor.

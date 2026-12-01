@@ -771,6 +771,14 @@ class Candle(TemporalMixin, Base):
         ),
         Index("ix_candle_instrument_open", "instrument_public_id", "open_at"),
         Index(
+            "ix_candle_closed_window",
+            "instrument_public_id",
+            "timeframe",
+            "known_to",
+            sqlite_where=text("known_to <> '9999-12-31 23:59:59.000000'"),
+            postgresql_where=text("known_to <> TIMESTAMPTZ '9999-12-31 23:59:59+00:00'"),
+        ),
+        Index(
             "ix_candles_public_id",
             "public_id",
             unique=True,
@@ -1542,12 +1550,10 @@ class Position(TemporalMixin, Base):
     of same-direction shards and NULL when directions oppose or any
     non-flat shard lacks an entry).
 
-    Provenance columns are stale-VISIBLE, never faked current:
-    ``mark_price``/``marked_at`` echo the active market snapshot
-    (``marked_at`` is the snapshot's own bus timestamp, no age gate) and
-    all three of ``mark_price``/``marked_at``/``unrealized_pnl`` are NULL
-    when no usable mark exists — a previous mark is never carried
-    forward. ``source_venue_event_id`` is the maximum durable
+    The mark price and its evidence time retain the last valid 1m candle close,
+    including aged closes. Both are NULL with unrealized PnL when no usable
+    candle exists. Read payloads derive staleness from evidence time.
+    The source venue event ID is the maximum durable
     venue-event WATERMARK consumed into this state, not the exact causal
     fill: recovery may advance it over non-fill lifecycle events and
     funding changes ``realized_pnl`` without advancing it (funding

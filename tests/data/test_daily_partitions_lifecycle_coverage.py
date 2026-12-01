@@ -1055,6 +1055,35 @@ def test_parent_index_verifier_accepts_every_named_exact_shape() -> None:
     assert matches.call_count == len(spec.parent_indexes)
 
 
+@pytest.mark.parametrize("with_archive_index", [False, True])
+def test_candle_parent_verifier_accepts_revision_0076_index(with_archive_index: bool) -> None:
+    """Check the exact parent manifest before and after the additive migration."""
+    connection = _connection_double()
+    spec = lifecycle._spec("candles")
+    expected = spec.parent_indexes
+    archive = lifecycle._CANDLE_CLOSED_WINDOW_INDEX
+    if with_archive_index:
+        expected = (*expected, archive)
+    names = tuple(index.name for index in expected)
+    shapes = tuple(
+        _shape(
+            index.columns,
+            unique=index.unique,
+            constraint_backed=False,
+            predicate=index.predicate and index.predicate.replace("TIMESTAMPTZ ", ""),
+        )
+        for index in expected
+    )
+
+    with (
+        patch.object(lifecycle, "_relation_index_names", return_value=names),
+        patch.object(lifecycle, "_index_shape", side_effect=shapes) as index_shape,
+    ):
+        lifecycle._verify_parent_indexes(connection, spec)
+
+    assert index_shape.call_args_list == [call(connection, "candles", name) for name in names]
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -1262,6 +1291,56 @@ def test_leaf_index_manifest_refuses_an_extra_relation_name_exactly() -> None:
         ),
     ):
         lifecycle._verify_leaf_index_manifest(connection, spec, leaf)
+
+
+def test_candle_child_accepts_a_prebuilt_archive_index_attached_to_the_parent() -> None:
+    """A matching prebuilt index can keep its name after the parent attaches it."""
+    connection = _connection_double()
+    spec = lifecycle._spec("candles")
+    archive = lifecycle._CANDLE_CLOSED_WINDOW_INDEX
+    shape = _shape(
+        archive.columns,
+        unique=False,
+        constraint_backed=False,
+        predicate="(known_to <> '9999-12-31 23:59:59+00'::timestamp with time zone)",
+        parent_indexes=(archive.name,),
+    )
+
+    with (
+        patch.object(lifecycle, "_relation_index_names", return_value=("existing", "prebuilt")),
+        patch.object(lifecycle, "_index_shape", return_value=shape) as index_shape,
+    ):
+        lifecycle._verify_child_index_names(connection, spec, "candles_legacy", {"existing"})
+
+    index_shape.assert_called_once_with(connection, "candles_legacy", "prebuilt")
+
+
+@pytest.mark.parametrize("index_state", ["missing", "unattached", "wrong_predicate"])
+def test_candle_child_rejects_an_invalid_extra_index(index_state: str) -> None:
+    """An extra leaf index must exist, match the predicate, and be attached."""
+    connection = _connection_double()
+    spec = lifecycle._spec("candles")
+    archive = lifecycle._CANDLE_CLOSED_WINDOW_INDEX
+    shape = _shape(
+        archive.columns,
+        unique=False,
+        constraint_backed=False,
+        predicate=(
+            _ACTIVE_PREDICATE
+            if index_state == "wrong_predicate"
+            else "(known_to <> '9999-12-31 23:59:59+00'::timestamp with time zone)"
+        ),
+        parent_indexes=() if index_state == "unattached" else (archive.name,),
+    )
+
+    with (
+        patch.object(lifecycle, "_relation_index_names", return_value=("existing", "extra")),
+        patch.object(
+            lifecycle, "_index_shape", return_value=None if index_state == "missing" else shape
+        ),
+        pytest.raises(lifecycle.DailyPartitionError, match="index manifest"),
+    ):
+        lifecycle._verify_child_index_names(connection, spec, "candles_legacy", {"existing"})
 
 
 @pytest.mark.parametrize(

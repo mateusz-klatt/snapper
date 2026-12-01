@@ -69,6 +69,7 @@ import signal
 import threading
 from collections.abc import Callable
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import date as date_type
 from datetime import datetime
@@ -153,6 +154,7 @@ from snapper.cli.android_push import android_push_state
 from snapper.cli.cancel_target_repair import repair_cancel_targets
 from snapper.cli.candle_audit import audit_candles
 from snapper.cli.candle_identity_check import check_candle_identities
+from snapper.cli.candle_identity_check import utc_instant
 from snapper.cli.candle_repair import REPAIR_CANDLES_CONTEXT
 from snapper.cli.candle_repair import repair_candles
 from snapper.cli.candle_void import VOID_CANDLES_CONTEXT
@@ -2361,32 +2363,8 @@ def polygon_backfill_grouped(
 
 
 @app.command(name="archive")
-def archive_data(
-    table: str = typer.Option(
-        "candles",
-        help="Table to archive (candles, candles-audit, orders, symbols, ... or any event/state table).",
-    ),
-    exchange: str | None = typer.Option(None, help="Exchange filter (e.g. polygon, kraken)."),
-    symbol: str | None = typer.Option(None, help="Native symbol filter (e.g. BTC-USD)."),
-    timeframe: str = typer.Option("1m", help="Candle timeframe (e.g. 1m, 1h, 1d)."),
-    day: str | None = typer.Option(None, help="Single day to archive (YYYY-MM-DD)."),
-    from_date: str | None = typer.Option(None, "--from", help="Start of date range (YYYY-MM-DD)."),
-    to_date: str | None = typer.Option(None, "--to", help="End of date range (YYYY-MM-DD)."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Report counts without writing files."),
-    purge: bool = typer.Option(
-        False,
-        "--purge",
-        help=(
-            "Delete exported rows from DB after writing. Not supported for "
-            "executions: they are the replay evidence for the spot "
-            "reconciliation counted proof and are never deleted."
-        ),
-    ),
-    closed_only: bool = typer.Option(
-        False, "--closed-only", help="Only closed SCD2 versions (candles-audit and state tables)."
-    ),
-    output_dir: str = typer.Option("data", help="Base output directory."),
-) -> None:
+@dataclass(kw_only=True)
+class _ArchiveCommand:
     """Export data to CSV archive files.
 
     For candles: polygon-compatible cache files under
@@ -2413,16 +2391,121 @@ def archive_data(
         closed_only: Only closed SCD2 versions (candles-audit only).
         output_dir: Base output directory.
     """
+
+    table: Annotated[
+        str,
+        typer.Option(
+            help="Table to archive (candles, candles-audit, orders, symbols, ... or any event/state table)."
+        ),
+    ] = "candles"
+    exchange: Annotated[
+        str | None, typer.Option(help="Exchange filter (e.g. polygon, kraken).")
+    ] = None
+    symbol: Annotated[str | None, typer.Option(help="Native symbol filter (e.g. BTC-USD).")] = None
+    timeframe: Annotated[str, typer.Option(help="Candle timeframe (e.g. 1m, 1h, 1d).")] = "1m"
+    day: Annotated[str | None, typer.Option(help="Single day to archive (YYYY-MM-DD).")] = None
+    from_date: Annotated[
+        str | None, typer.Option("--from", help="Start of date range (YYYY-MM-DD).")
+    ] = None
+    to_date: Annotated[str | None, typer.Option("--to", help="End of date range (YYYY-MM-DD).")] = (
+        None
+    )
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report counts without writing files.")
+    ] = False
+    purge: Annotated[
+        bool,
+        typer.Option(
+            "--purge",
+            help=(
+                "Delete exported rows from DB after writing. Not supported for "
+                "executions: they are the replay evidence for the spot "
+                "reconciliation counted proof and are never deleted."
+            ),
+        ),
+    ] = False
+    closed_only: Annotated[
+        bool,
+        typer.Option(
+            "--closed-only", help="Only closed SCD2 versions (candles-audit and state tables)."
+        ),
+    ] = False
+    closed_since: Annotated[
+        str | None, typer.Option(help="Inclusive candle version close time (ISO-8601 UTC).")
+    ] = None
+    closed_until: Annotated[
+        str | None, typer.Option(help="Exclusive candle version close time (ISO-8601 UTC).")
+    ] = None
+    output_dir: Annotated[str, typer.Option(help="Base output directory.")] = "data"
+
+    def __post_init__(self) -> None:
+        """Validate the parsed options and execute the archive command."""
+        closed_window = _archive_closed_window(self)
+        _validate_archive_target(self)
+        open_days = _archive_open_days(self, closed_window)
+        bootstrap = BootstrapSettingsLoader()
+        repo = DatabaseRepository(bootstrap.db_url)
+        try:
+            archive_symbol_filter = _resolve_archive_symbol_filter(repo, self.symbol)
+            result = _run_archive_export(
+                repo, self, archive_symbol_filter, open_days, closed_window
+            )
+            msg = f"Done: {result.rows_exported} rows in {result.files_written} files"
+            if result.rows_purged > 0:
+                msg += f" ({result.rows_purged} purged)"
+            typer.echo(msg)
+        finally:
+            repo.dispose()
+
+
+def _archive_closed_window(options: _ArchiveCommand) -> tuple[datetime, datetime] | None:
+    """Validate and parse the optional UTC window for closed candle versions."""
+    if options.closed_since is None and options.closed_until is None:
+        return None
+    if options.table != "candles-audit" or not options.closed_only:
+        typer.echo(
+            "Error: --closed-since and --closed-until require --table candles-audit --closed-only"
+        )
+        raise typer.Exit(code=1)
+    if options.closed_since is None or options.closed_until is None:
+        typer.echo("Error: provide both --closed-since and --closed-until")
+        raise typer.Exit(code=1)
+    since = utc_instant(options.closed_since, "--closed-since")
+    until = utc_instant(options.closed_until, "--closed-until")
+    if since >= until:
+        typer.echo("Error: --closed-since must be earlier than --closed-until")
+        raise typer.Exit(code=1)
+    return since, until
+
+
+def _archive_open_days(
+    options: _ArchiveCommand, closed_window: tuple[datetime, datetime] | None
+) -> tuple[date_type, date_type] | None:
+    """Resolve the inclusive archive dates, which a close window can omit."""
+    if options.day is not None:
+        day = date_type.fromisoformat(options.day)
+        return day, day
+    if options.from_date is not None and options.to_date is not None:
+        return date_type.fromisoformat(options.from_date), date_type.fromisoformat(options.to_date)
+    if closed_window is not None and options.from_date is None and options.to_date is None:
+        return None
+    typer.echo("Error: provide --day or --from + --to")
+    raise typer.Exit(code=1)
+
+
+def _validate_archive_target(options: _ArchiveCommand) -> None:
+    """Refuse unknown tables and unsupported purge modes."""
+    table = options.table
     valid_tables = {"candles", "candles-audit", *EVENT_TABLES, *STATE_TABLES}
     if table not in valid_tables:
         typer.echo(f"Error: unknown table '{table}'")
         raise typer.Exit(code=1)
 
-    if table == "candles" and purge:
+    if table == "candles" and options.purge:
         typer.echo("Error: --purge is not supported for candle cache export")
         raise typer.Exit(code=1)
 
-    if table == "executions" and purge:
+    if table == "executions" and options.purge:
         typer.echo(
             "Error: --purge is not supported for executions; they are the "
             "replay evidence for the spot reconciliation counted proof and "
@@ -2431,41 +2514,9 @@ def archive_data(
         raise typer.Exit(code=1)
 
     scd2_tables = {"candles-audit", *STATE_TABLES}
-    if table in scd2_tables and purge and not closed_only:
+    if table in scd2_tables and options.purge and not options.closed_only:
         typer.echo(f"Error: --purge requires --closed-only for {table}")
         raise typer.Exit(code=1)
-
-    if day is not None:
-        start = date_type.fromisoformat(day)
-        end = start
-    elif from_date is not None and to_date is not None:
-        start = date_type.fromisoformat(from_date)
-        end = date_type.fromisoformat(to_date)
-    else:
-        typer.echo("Error: provide --day or --from + --to")
-        raise typer.Exit(code=1)
-
-    bootstrap = BootstrapSettingsLoader()
-    repo = DatabaseRepository(bootstrap.db_url)
-    archive_symbol_filter = _resolve_archive_symbol_filter(repo, symbol)
-    result = _run_archive_export(
-        table,
-        repo,
-        Path(output_dir),
-        archive_symbol_filter,
-        exchange,
-        timeframe,
-        start,
-        end,
-        closed_only,
-        dry_run,
-        purge,
-    )
-    msg = f"Done: {result.rows_exported} rows in {result.files_written} files"
-    if result.rows_purged > 0:
-        msg += f" ({result.rows_purged} purged)"
-    typer.echo(msg)
-    repo.dispose()
 
 
 def _resolve_archive_symbol_filter(
@@ -2483,67 +2534,91 @@ def _resolve_archive_symbol_filter(
 
 
 def _run_archive_export(
-    table: str,
     repo: DatabaseRepository,
-    output_dir: Path,
+    options: _ArchiveCommand,
     archive_symbol_filter: str | None,
-    exchange: str | None,
-    timeframe: str,
-    start: date_type,
-    end: date_type,
-    closed_only: bool,
-    dry_run: bool,
-    purge: bool,
+    open_days: tuple[date_type, date_type] | None,
+    closed_window: tuple[datetime, datetime] | None,
 ) -> ExportResult:
     """Dispatch archive export to the appropriate archiver class."""
-    label = "Dry run:" if dry_run else "Exporting"
-
-    if table == "candles":
-        typer.echo(f"{label} candle cache ({timeframe}) from {start} to {end}...")
-        return CandleCacheArchiver(repo, output_dir).export(
-            exchange=exchange,
-            archive_symbol=archive_symbol_filter,
-            timeframe=timeframe,
-            day_start=start,
-            day_end=end,
-            dry_run=dry_run,
-        )
+    table = options.table
+    output_dir = Path(options.output_dir)
+    label = "Dry run:" if options.dry_run else "Exporting"
+    mode = "closed-only" if options.closed_only else "all versions"
 
     if table == "candles-audit":
-        mode = "closed-only" if closed_only else "all versions"
-        typer.echo(f"{label} candle audit ({timeframe}, {mode}) from {start} to {end}...")
-        return CandleAuditArchiver(repo, output_dir).export(
-            exchange=exchange,
+        return _run_candle_audit_export(
+            repo, options, archive_symbol_filter, open_days, closed_window
+        )
+
+    assert open_days is not None
+    start, end = open_days
+    if table == "candles":
+        typer.echo(f"{label} candle cache ({options.timeframe}) from {start} to {end}...")
+        return CandleCacheArchiver(repo, output_dir).export(
+            exchange=options.exchange,
             archive_symbol=archive_symbol_filter,
-            timeframe=timeframe,
+            timeframe=options.timeframe,
             day_start=start,
             day_end=end,
-            closed_only=closed_only,
-            dry_run=dry_run,
-            purge=purge,
+            dry_run=options.dry_run,
         )
 
     if table in EVENT_TABLES:
         typer.echo(f"{label} {table} from {start} to {end}...")
         return EventArchiver(repo, output_dir).export(
             table=table,
-            exchange=exchange,
+            exchange=options.exchange,
             archive_symbol=archive_symbol_filter,
             day_start=start,
             day_end=end,
-            dry_run=dry_run,
-            purge=purge,
+            dry_run=options.dry_run,
+            purge=options.purge,
         )
 
-    mode = "closed-only" if closed_only else "all versions"
     typer.echo(f"{label} {table} ({mode}) from {start} to {end}...")
     return StateArchiver(repo, output_dir).export(
         table=table,
         day_start=start,
         day_end=end,
-        closed_only=closed_only,
-        dry_run=dry_run,
-        purge=purge,
+        closed_only=options.closed_only,
+        dry_run=options.dry_run,
+        purge=options.purge,
+    )
+
+
+def _run_candle_audit_export(
+    repo: DatabaseRepository,
+    options: _ArchiveCommand,
+    archive_symbol_filter: str | None,
+    open_days: tuple[date_type, date_type] | None,
+    closed_window: tuple[datetime, datetime] | None,
+) -> ExportResult:
+    """Run the candle audit export with its open-date and close-time filters."""
+    output_dir = Path(options.output_dir)
+    label = "Dry run:" if options.dry_run else "Exporting"
+    mode = "closed-only" if options.closed_only else "all versions"
+    start, end = open_days if open_days is not None else (None, None)
+    prefix = f"{label} candle audit ({options.timeframe}, {mode})"
+    if closed_window is None:
+        typer.echo(f"{prefix} from {start} to {end}...")
+        archiver = CandleAuditArchiver(repo, output_dir)
+    else:
+        since, until = closed_window
+        open_range = f" from {start} to {end}" if open_days is not None else ""
+        typer.echo(
+            f"{prefix}{open_range} with known_to in [{since.isoformat()}, {until.isoformat()})..."
+        )
+        archiver = CandleAuditArchiver(repo, output_dir, closed_window=closed_window)
+    return archiver.export(
+        exchange=options.exchange,
+        archive_symbol=archive_symbol_filter,
+        timeframe=options.timeframe,
+        day_start=start,
+        day_end=end,
+        closed_only=options.closed_only,
+        dry_run=options.dry_run,
+        purge=options.purge,
     )
 
 

@@ -17,12 +17,17 @@ from urllib.parse import urlsplit
 
 import requests
 import urllib3.exceptions
+from urllib3.connectionpool import HTTPSConnectionPool
 
 from snapper.infrastructure.network.egress_context import TrafficClass
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import egress_identity
+from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import normalize_egress_target_host
+from snapper.infrastructure.network.egress_pool import public_egress_pool
+from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
+from snapper.infrastructure.network.egress_pool import warn_executor_vpn_fallback
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 
 KrakenRestOperationKind = Literal[
@@ -284,6 +289,8 @@ def _route_under_active_private_identity[ResultT](
     Returns:
         Result returned by the SDK call.
     """
+    if executor_prefers_vpn():
+        return _run_executor_vpn_rest(exchange, target, proxy_lock, sync_call)
     if kind == "public_read":
         return _run_private_direct_without_reservation(
             target=target,
@@ -303,6 +310,58 @@ def _route_under_active_private_identity[ResultT](
         proxy_lock=proxy_lock,
         sync_call=sync_call,
     )
+
+
+def _run_executor_vpn_rest[ResultT](
+    exchange: str,
+    target: RestProxyTarget,
+    proxy_lock: AbstractContextManager[object],
+    sync_call: Callable[[], ResultT],
+) -> ResultT:
+    """Fall back once to direct on VPN exhaustion or a proven setup failure."""
+    vpn = reserve_executor_vpn(exchange, "http", _target_host_from_rest_target(target))
+    if vpn is not None:
+        try:
+            return _run_vpn_rest(
+                vpn, target, proxy_lock, sync_call, presend=_is_executor_vpn_presend_error
+            )
+        except Exception as exc:
+            if not _is_executor_vpn_presend_error(exc):
+                raise
+            warn_executor_vpn_fallback(exchange, "pre-send-vpn-failure")
+    return _run_private_direct_without_reservation(
+        target=target, proxy_lock=proxy_lock, sync_call=sync_call
+    )
+
+
+def _is_executor_vpn_presend_error(error: BaseException) -> bool:
+    """Require connection setup evidence and reject failures reached via redirects."""
+    current: BaseException | None = error
+    seen: set[int] = set()
+    setup_failed = False
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(
+            current, requests.exceptions.ReadTimeout | urllib3.exceptions.ReadTimeoutError
+        ):
+            return False
+        if isinstance(
+            current, requests.exceptions.ConnectTimeout | urllib3.exceptions.ConnectTimeoutError
+        ):
+            setup_failed = True
+        trace = current.__traceback__
+        while trace is not None:
+            code = trace.tb_frame.f_code
+            if code is requests.Session.resolve_redirects.__code__:
+                return False
+            if code in (
+                HTTPSConnectionPool._validate_conn.__code__,
+                HTTPSConnectionPool._prepare_proxy.__code__,
+            ):
+                setup_failed = True
+            trace = trace.tb_next
+        current = current.__cause__ or current.__context__
+    return setup_failed
 
 
 def is_provable_presend_connect_error(error: BaseException) -> bool:
@@ -369,16 +428,9 @@ def _run_public_read[ResultT](
     proxy_lock: AbstractContextManager[object],
     sync_call: Callable[[], ResultT],
 ) -> ResultT:
-    """Execute a public read through the public egress selector."""
-    pool = get_egress_pool()
+    """Execute a public read, propagating a refusal before dispatch."""
+    pool = public_egress_pool(get_egress_pool())
     target_host = _target_host_from_rest_target(target)
-    if pool is None or pool.size() == 0:
-        return _execute_with_proxy(
-            target=target,
-            proxy_lock=proxy_lock,
-            proxy_url=None,
-            sync_call=sync_call,
-        )
     reservation = pool.reserve(
         exchange=exchange,
         purpose="http",
@@ -386,6 +438,18 @@ def _run_public_read[ResultT](
         target_host=target_host,
         connection_kind="rest",
     )
+    return _run_vpn_rest(reservation, target, proxy_lock, sync_call)
+
+
+def _run_vpn_rest[ResultT](
+    reservation: EgressReservation,
+    target: RestProxyTarget,
+    proxy_lock: AbstractContextManager[object],
+    sync_call: Callable[[], ResultT],
+    *,
+    presend: Callable[[BaseException], bool] = is_provable_presend_connect_error,
+) -> ResultT:
+    """Dispatch once on the selected route and release it even when the SDK raises."""
     try:
         try:
             return _execute_with_proxy(
@@ -395,7 +459,7 @@ def _run_public_read[ResultT](
                 sync_call=sync_call,
             )
         except Exception as exc:
-            if is_provable_presend_connect_error(exc):
+            if presend(exc):
                 reservation.quarantine(
                     _KRAKEN_REST_CONNECT_ERROR_QUARANTINE_S,
                     reason="http-connect-error",

@@ -57,6 +57,9 @@ from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.catalog_retry import EmptyMarketCatalogError
+from snapper.infrastructure.exchanges.catalog_retry import executor_catalog_startup_identity
+from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -74,10 +77,14 @@ from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatBestOffer
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketPair
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketResponse
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from snapper.infrastructure.network.egress_pool import get_egress_pool
+from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
 from snapper.infrastructure.symbols.functions import native_to_walutomat_rest
 from snapper.infrastructure.symbols.functions import native_to_walutomat_ws
@@ -1160,12 +1167,17 @@ class WalutomatExchangeClient(ExchangeClientBase):
         logger.info("Connecting to Walutomat API...")
         http_client = httpx.AsyncClient(
             transport=PooledAsyncTransport(),
+            mounts={
+                str(httpx.URL(self.api_base_url).copy_with(path="/")): PooledAsyncTransport(
+                    traffic_class="private"
+                )
+            },
             timeout=httpx.Timeout(self.timeout),
-            follow_redirects=True,
+            follow_redirects=False,
         )
         self._http_client = http_client
         try:
-            data = await self._fetch_market_data()
+            data = await load_market_catalog(self._fetch_initial_market_catalog)
             self._last_data = data
             pair_count = len(data)
             logger.info(f"Walutomat API connected - {pair_count} pairs available")
@@ -1173,10 +1185,17 @@ class WalutomatExchangeClient(ExchangeClientBase):
             self._http_client = None
             with contextlib.suppress(Exception):
                 await http_client.aclose()
-            if isinstance(e, Exception):
+            if isinstance(e, Exception) and not isinstance(e, AllRoutesQuarantinedError):
                 raise ConnectionError(f"Failed to connect to Walutomat API: {e}") from e
             raise
         self._running = True
+
+    async def _fetch_initial_market_catalog(self) -> dict[str, WalutomatMarketPair]:
+        """Require at least one pair before marking the client connected."""
+        data = await self._fetch_market_data()
+        if not data and executor_catalog_startup_identity() is not None:
+            raise EmptyMarketCatalogError("Walutomat market catalog is empty")
+        return data
 
     async def disconnect(self) -> None:
         """Disconnect from Walutomat and stop polling tasks.
@@ -1636,6 +1655,14 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 self._last_data = data
                 self._reset_polling_error_state()
                 await self._process_polling_data(data, symbol_map)
+            except AllRoutesQuarantinedError:
+                pool = public_egress_pool(get_egress_pool())
+                pool.has_available(exchange="walutomat", traffic_class="public", record_wait=True)
+                earliest = pool.earliest_release_in_seconds(
+                    exchange="walutomat", traffic_class="public"
+                )
+                await asyncio.sleep(max(earliest or 0.0, self.polling_interval))
+                continue
             except httpx.HTTPError as e:
                 self._handle_http_error(e)
             except Exception as e:
@@ -2515,11 +2542,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
-            if e.response.status_code >= 500:
+            if e.response.is_redirect or e.response.status_code >= 500:
                 raise AmbiguousOrderSubmitError(
                     client_order_id=submit_id,
                     instrument=request.symbol,
-                    message=f"Walutomat create_order gateway error {e.response.status_code} "
+                    message=f"Walutomat create_order HTTP error {e.response.status_code} "
                     f"(order may exist): {e}",
                 ) from e
             raise
@@ -2600,7 +2627,14 @@ class WalutomatExchangeClient(ExchangeClientBase):
         url = f"{self.api_base_url}/market_fx/orders/close"
         await self._acquire_rest_slot()
         response = await client.post(url, content=body, headers=headers)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.is_redirect:
+                raise AmbiguousOrderCancelError(
+                    f"Walutomat cancel returned HTTP {exc.response.status_code} for order {order_id}"
+                ) from exc
+            raise
         result = response.json()
         if not result.get("success"):
             raise RuntimeError(f"Order cancellation failed: {result}")

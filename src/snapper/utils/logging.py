@@ -40,6 +40,7 @@ import zlib
 from collections.abc import Callable
 from collections.abc import Mapping
 from typing import Any
+from typing import Protocol
 from typing import cast
 
 from loguru import logger
@@ -250,52 +251,137 @@ def _stderr_sink(message: object) -> None:
     print(message, end="", file=sys.stderr)
 
 
-def _formatted_stderr_sink(message: Any) -> None:
+class _LogMessage(Protocol):
+    """Read-only view of the record carried by a Loguru sink message."""
+
+    @property
+    def record(self) -> Mapping[str, object]:
+        """Return the message's structured record."""
+        ...
+
+
+def _formatted_stderr_sink(message: _LogMessage) -> None:
     """Format one Loguru record and write it to standard error."""
     print(_format_message(message.record), end="", file=sys.stderr)
 
 
-def _add_json_logging(level: str, console_to_stderr: bool) -> None:
+def _add_plain_sink(
+    sink: Callable[[_LogMessage], None],
+    *,
+    level: str,
+    log_format: str | Callable[[object], str],
+    log_filter: Callable[[Mapping[str, object]], bool],
+    diagnose: bool,
+) -> None:
+    """Register one Loguru sink, hiding traceback locals when asked.
+
+    True leaves ``diagnose`` and ``backtrace`` at Loguru's defaults,
+    including ``LOGURU_DIAGNOSE``. False forces both off so a WireGuard
+    private key in a frame local cannot reach the log.
+
+    Args:
+        sink: Destination callable.
+        level: Minimum log level.
+        log_format: Loguru format string or record formatter.
+        log_filter: Record predicate.
+        diagnose: Whether exception traces may display variable values.
+    """
+    if diagnose:
+        logger.add(sink, level=level, format=log_format, filter=log_filter)
+        return
+    logger.add(
+        sink,
+        level=level,
+        format=log_format,
+        filter=log_filter,
+        diagnose=False,
+        backtrace=False,
+    )
+
+
+def _add_uncolored_sink(
+    sink: Callable[[_LogMessage], None],
+    *,
+    level: str,
+    log_format: str,
+    log_filter: Callable[[Mapping[str, object]], bool],
+    diagnose: bool,
+) -> None:
+    """Register a text sink with terminal colorization forced off.
+
+    Args:
+        sink: Destination callable.
+        level: Minimum log level.
+        log_format: Loguru format string.
+        log_filter: Record predicate.
+        diagnose: Whether exception traces may display variable values.
+            False also disables backtrace.
+    """
+    if diagnose:
+        logger.add(
+            sink,
+            level=level,
+            format=log_format,
+            filter=log_filter,
+            colorize=False,
+        )
+        return
+    logger.add(
+        sink,
+        level=level,
+        format=log_format,
+        filter=log_filter,
+        colorize=False,
+        diagnose=False,
+        backtrace=False,
+    )
+
+
+def _add_json_logging(level: str, console_to_stderr: bool, *, diagnose: bool) -> None:
     """Add the JSON stdout Loguru sink.
 
     Args:
         level: Minimum log level.
         console_to_stderr: Whether the console sink must preserve machine stdout.
+        diagnose: Whether exception traces may display variable values.
     """
-    logger.add(
+    _add_plain_sink(
         _stderr_sink if console_to_stderr else lambda msg: print(msg, end=""),
         level=level,
-        format=_serialize_json_record,
-        filter=_filter_cancelled_errors,
+        log_format=_serialize_json_record,
+        log_filter=_filter_cancelled_errors,
+        diagnose=diagnose,
     )
 
 
-def _add_text_logging(level: str, console_to_stderr: bool) -> None:
+def _add_text_logging(level: str, console_to_stderr: bool, *, diagnose: bool) -> None:
     """Add the terminal-appropriate text Loguru sink.
 
     Args:
         level: Minimum log level.
         console_to_stderr: Whether the console sink must preserve machine stdout.
+        diagnose: Whether exception traces may display variable values.
     """
     console = sys.stderr if console_to_stderr else sys.stdout
     if console.isatty():
-        logger.add(
+        _add_uncolored_sink(
             _colorized_stderr_sink if console_to_stderr else _colorized_sink,
             level=level,
-            format=_MSG_ONLY_FMT,
-            colorize=False,
-            filter=_filter_cancelled_errors,
+            log_format=_MSG_ONLY_FMT,
+            log_filter=_filter_cancelled_errors,
+            diagnose=diagnose,
         )
         return
-    logger.add(
+    _add_plain_sink(
         (
             _formatted_stderr_sink
             if console_to_stderr
             else lambda msg: print(_format_message(msg.record), end="")
         ),
         level=level,
-        format=_MSG_ONLY_FMT,
-        filter=_filter_cancelled_errors,
+        log_format=_MSG_ONLY_FMT,
+        log_filter=_filter_cancelled_errors,
+        diagnose=diagnose,
     )
 
 
@@ -319,19 +405,21 @@ def _colorized_stderr_sink(message: Any) -> None:
     print(formatted, end="", file=sys.stderr)
 
 
-def _add_file_logging(level: str, logfile: str) -> None:
+def _add_file_logging(level: str, logfile: str, *, diagnose: bool) -> None:
     """Add an append-only file sink.
 
     Args:
         level: Minimum log level.
         logfile: Destination file path.
+        diagnose: Whether exception traces may display variable values.
     """
     os.makedirs(os.path.dirname(logfile) or ".", exist_ok=True)
-    logger.add(
+    _add_plain_sink(
         _file_sink(logfile),
         level=level,
-        format=_MSG_ONLY_FMT,
-        filter=_filter_cancelled_errors,
+        log_format=_MSG_ONLY_FMT,
+        log_filter=_filter_cancelled_errors,
+        diagnose=diagnose,
     )
 
 
@@ -359,6 +447,7 @@ def setup_logging(
     logfile: str | None = None,
     *,
     console_to_stderr: bool = False,
+    diagnose: bool = True,
 ) -> None:
     """Configure application-wide logging.
 
@@ -385,17 +474,21 @@ def setup_logging(
         logfile: Optional file path for additional file logging.
         console_to_stderr: Preserve stdout for a machine-readable command by
             routing its console logs to stderr. File logging is unchanged.
+        diagnose: Whether exception traces may display variable values.
+            The egress sidecar passes false so a WireGuard private key in a
+            traceback local cannot reach the log. True leaves Loguru's own
+            defaults, including ``LOGURU_DIAGNOSE``, in place.
     """
     _FILE_SINK_READY[0] = False
     _configure_stdlib_logging(level)
     logger.remove()
     logger.configure(extra={"context": "main"})
     if json_logs:
-        _add_json_logging(level, console_to_stderr)
+        _add_json_logging(level, console_to_stderr, diagnose=diagnose)
     else:
-        _add_text_logging(level, console_to_stderr)
+        _add_text_logging(level, console_to_stderr, diagnose=diagnose)
     if logfile:
-        _add_file_logging(level, logfile)
+        _add_file_logging(level, logfile, diagnose=diagnose)
         _FILE_SINK_READY[0] = True
 
 

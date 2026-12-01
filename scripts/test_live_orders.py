@@ -56,6 +56,7 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.config.settings import get_bootstrap_settings
+from snapper.config.settings import get_settings_service
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -67,6 +68,8 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 from snapper.infrastructure.security.encryption import get_encryption_service
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 
@@ -77,10 +80,8 @@ DELAY_BETWEEN_SCENARIOS = 2.0
 DELAY_AFTER_CREATE = 1.0
 
 
-async def safe_get_ticker(client: Any, symbol: str) -> TickerSnapshot:
-    """Get ticker with fallback for exchanges where get_ticker has quirks.
-
-    Handles None timestamp from Kraken CCXT (sync client).
+async def safe_get_ticker(client: KrakenExchangeClient, symbol: str) -> TickerSnapshot:
+    """Retry a Kraken ticker with a missing timestamp through the same routed client.
 
     Args:
         client: Exchange client instance.
@@ -90,23 +91,9 @@ async def safe_get_ticker(client: Any, symbol: str) -> TickerSnapshot:
         TickerSnapshot with current bid/ask/last.
     """
     try:
-        result: TickerSnapshot = await client.get_ticker(symbol)
-        return result
+        return await client.get_ticker(symbol)
     except TypeError:
-        ccxt_client = getattr(client, "_ccxt_client", None)
-        if ccxt_client:
-            from snapper.infrastructure.symbols.functions import native_to_ccxt
-
-            ccxt_symbol = native_to_ccxt(symbol)
-            data = await asyncio.to_thread(ccxt_client.fetch_ticker, ccxt_symbol)
-            return TickerSnapshot(
-                symbol=symbol,
-                bid=float(data["bid"]),
-                ask=float(data["ask"]),
-                last=float(data["last"]),
-                timestamp=float(data.get("timestamp") or 0) / 1000.0,
-            )
-        raise
+        return await client.get_ticker(symbol, allow_missing_timestamp=True)
 
 
 def snapshot_to_dict(snap: ExchangeOrderSnapshot) -> dict[str, Any]:
@@ -611,35 +598,42 @@ async def _run() -> int:
     exchange_filter = args[0] if args else None
     scenario_filter = args[1:] if len(args) > 1 else None
 
-    settings = await get_settings()
-
     if exchange_filter and exchange_filter not in EXCHANGE_RUNNERS:
         print(f"Unknown exchange: {exchange_filter}")
         print(f"Available: {', '.join(EXCHANGE_RUNNERS)}")
         return 1
 
+    settings = await get_settings()
+    bootstrap = get_bootstrap_settings()
+    settings_service = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
+    prefer_vpn = await initialize_executor_egress(settings_service)
     runners = (
         {exchange_filter: EXCHANGE_RUNNERS[exchange_filter]}
         if exchange_filter
         else EXCHANGE_RUNNERS
     )
 
+    exit_code = 0
     for name, runner in runners.items():
         logger.info(f"=== {name.upper()} ===")
         try:
-            await runner(settings, scenario_filter)
+            with executor_egress_scope(
+                exchange=name, operation="live_order_probe", prefer_vpn=prefer_vpn
+            ):
+                await runner(settings, scenario_filter)
         except Exception as exc:
+            exit_code = 1
             logger.error(f"{name}: {exc}")
             emit(name, "ERROR", "exception", str(exc))
 
-    return 0
+    return exit_code
 
 
 def main() -> int:
     """Entry point.
 
     Returns:
-        Exit code (0 on success).
+        Exit code (0 on success, 1 on error).
     """
     return asyncio.run(_run())
 

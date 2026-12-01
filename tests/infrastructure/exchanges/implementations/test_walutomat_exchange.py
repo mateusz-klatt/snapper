@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs
 
 import httpx
@@ -34,6 +35,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.implementations.walutomat import WALUTOMAT_MAX_RELATIVE_SPREAD
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
@@ -54,6 +56,14 @@ from snapper.infrastructure.exchanges.implementations.walutomat import walutomat
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatBestOffer
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketPair
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketResponse
+from snapper.infrastructure.network.egress_context import egress_identity
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from snapper.infrastructure.network.egress_models import EgressPoolConfig
+from snapper.infrastructure.network.egress_models import RouteConfig
+from snapper.infrastructure.network.egress_pool import EgressPool
+from snapper.infrastructure.network.egress_pool import configure_egress_pool
+from snapper.infrastructure.network.egress_pool import reset_egress_pool
 
 
 class StubResponse:
@@ -6123,6 +6133,34 @@ class TestWalutomatAmbiguousSubmitClassification:
         with pytest.raises(httpx.HTTPStatusError):
             await client.create_order(submit_request)
 
+    @pytest.mark.parametrize("status", [307, 400])
+    async def test_cancel_redirect_is_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch, status: int
+    ) -> None:
+        """Treat a redirect from the cancel endpoint as an unknown outcome.
+
+        Given: A signed cancel response that is a redirect or an authoritative rejection.
+        When: The client interprets the response.
+        Then: Only the redirect is elevated to ambiguous cancellation.
+        """
+        client = self._client(monkeypatch, [_StatusErrorResponse(status)])
+        expected = AmbiguousOrderCancelError if status == 307 else httpx.HTTPStatusError
+        with pytest.raises(expected):
+            await client.cancel_order("order-1", "EUR-PLN")
+
+    async def test_submit_redirect_is_ambiguous(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Preserve submit correlation when the redirect leaves the outcome unclear.
+
+        Given: A signed submit that receives a 307 response.
+        When: The client interprets the response.
+        Then: An ambiguous submit is raised with the original client order ID.
+        """
+        client = self._client(monkeypatch, [_StatusErrorResponse(307)])
+        with pytest.raises(AmbiguousOrderSubmitError) as error:
+            await client.create_order(self._request())
+        assert error.value.client_order_id == "amb-w1"
+        assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+
     @pytest.mark.asyncio
     async def test_unparseable_success_body_is_wrapped(
         self, monkeypatch: pytest.MonkeyPatch
@@ -7818,3 +7856,223 @@ def test_transition_logs_are_rate_limited_per_symbol_and_report_suppression(
     assert "suppressed" not in refusals[0].message
     assert "[2 further transition(s) suppressed]" in refusals[1].message
     assert client.mark_refusal_report().counts == {"TRY-PLN": 4}
+
+
+@pytest.mark.parametrize("prefer_vpn", [None, False, True], ids=["unscoped", "private", "vpn"])
+async def test_walutomat_market_and_signed_requests_route_by_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    prefer_vpn: bool | None,
+) -> None:
+    """Route both kinds of Walutomat traffic according to the executor scope.
+
+    Given: A pool with direct and VPN routes and a Walutomat client with credentials,
+    When: The client fetches the market quote and then reads signed balances,
+    Then: The executor uses one policy for both requests and unscoped calls use separate classes.
+    """
+    reset_egress_pool()
+    configure_egress_pool(
+        EgressPoolConfig(
+            enabled=True,
+            routes=[
+                RouteConfig(id="direct", kind="direct"),
+                RouteConfig(id="vpn", kind="socks5", proxy_url="socks5h://egress:1081"),
+            ],
+        )
+    )
+    proxies: list[str | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Supply the two vendor payloads without making a socket connection."""
+        if request.url.host == "user.walutomat.pl":
+            return httpx.Response(
+                200, json=[{"pair": "EUR_PLN", "bestOffers": {"bid_now": 4.3, "ask_now": 4.4}}]
+            )
+        return httpx.Response(200, json={"success": True, "result": []}, request=request)
+
+    def factory(*, proxy: str | None) -> httpx.MockTransport:
+        """Record the proxy chosen for each host's HTTP transport."""
+        proxies.append(proxy)
+        return httpx.MockTransport(respond)
+
+    client = WalutomatExchangeClient(api_key="example")
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", factory)
+    monkeypatch.setattr(
+        client, "_get_auth_headers", MagicMock(return_value={"X-API-Key": "example"})
+    )
+    try:
+        with contextlib.ExitStack() as stack:
+            if prefer_vpn is not None:
+                stack.enter_context(
+                    executor_egress_scope(
+                        exchange="walutomat",
+                        operation="client_lifecycle",
+                        prefer_vpn=prefer_vpn,
+                    )
+                )
+            await client.connect()
+            assert await client.read_native_balances() == []
+    finally:
+        await client.disconnect()
+        reset_egress_pool()
+    vpn = "socks5h://egress:1081"
+    assert proxies == {None: [vpn, None], False: [None, None], True: [vpn, vpn]}[prefer_vpn]
+
+
+@pytest.mark.parametrize("redirect_host", ["user.walutomat.pl", "api.walutomat.pl"])
+async def test_walutomat_rejects_redirect_without_following_location(
+    monkeypatch: pytest.MonkeyPatch,
+    redirect_host: str,
+) -> None:
+    """Stop redirects on both Walutomat transports.
+
+    Given: The public or signed endpoint returns a redirect to another origin.
+    When: The client makes the initial request.
+    Then: The redirect surfaces as an HTTP error and the location receives no request.
+    """
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Return a redirect on the selected endpoint and record every host."""
+        hosts.append(request.url.host)
+        if request.url.host == redirect_host:
+            return httpx.Response(307, headers={"location": "https://redirect.invalid/receive"})
+        return httpx.Response(
+            200, json=[{"pair": "EUR_PLN", "bestOffers": {"bid_now": 4.3, "ask_now": 4.4}}]
+        )
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_kwargs: httpx.MockTransport(respond))
+    client = WalutomatExchangeClient(api_key="example")
+    monkeypatch.setattr(
+        client, "_get_auth_headers", MagicMock(return_value={"X-API-Key": "example"})
+    )
+    with executor_egress_scope(
+        exchange="walutomat", operation="live_order_probe", prefer_vpn=False
+    ):
+        if redirect_host == "user.walutomat.pl":
+            with pytest.raises(ConnectionError) as error:
+                await client.connect()
+            assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+            assert hosts == [redirect_host]
+        else:
+            async with client:
+                with pytest.raises(httpx.HTTPStatusError) as error_status:
+                    await client.read_native_balances()
+                assert error_status.value.response.status_code == 307
+            assert hosts == ["user.walutomat.pl", redirect_host]
+
+
+@pytest.mark.parametrize("owner", ["publisher", "one-shot"])
+async def test_empty_walutomat_catalog_is_ready_outside_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+) -> None:
+    """Preserve empty-catalog connection behavior for public consumers.
+
+    Given: MarketBrief responds with HTTP 200 and an empty catalog.
+    When: A publisher or one-shot connects.
+    Then: The connection succeeds and the pair lookup still reports no data.
+    """
+    stub = StubAsyncClient(get_responses=[StubResponse([])])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: stub)
+    client = WalutomatExchangeClient()
+    with egress_identity(
+        exchange="walutomat", traffic_class="public", owner=owner, operation="client_lifecycle"
+    ):
+        async with client:
+            assert client._running
+            with pytest.raises(RuntimeError, match="No data available"):
+                client.get_supported_pairs()
+    assert stub.closed
+
+
+async def test_executor_retries_walutomat_proxy_error_and_empty_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wait for a usable catalog in executor startup.
+
+    Given: The private route returns a proxy error, an empty catalog, then a valid pair.
+    When: The executor connects.
+    Then: Startup retries each transient failure and becomes ready on the populated catalog.
+    """
+    stub = StubAsyncClient(
+        get_responses=[
+            httpx.ProxyError("proxy temporarily unavailable"),
+            StubResponse([]),
+            StubResponse([{"pair": "EUR_PLN", "bestOffers": {"bid_now": 4.3, "ask_now": 4.4}}]),
+        ]
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges.catalog_retry._catalog_retry_sleep", sleep
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: stub)
+    client = WalutomatExchangeClient()
+    with executor_egress_scope(
+        exchange="walutomat", operation="client_lifecycle", prefer_vpn=False
+    ):
+        async with client:
+            assert client.get_supported_pairs() == ["EUR-PLN"]
+    assert [awaited.args for awaited in sleep.await_args_list] == [(5,), (5,)]
+
+
+async def test_walutomat_connect_preserves_public_route_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A public VPN refusal closes the HTTP client and retains the typed exception.
+
+    Given: A Walutomat startup market request that raises AllRoutesQuarantinedError,
+    When: The client connects,
+    Then: The typed refusal propagates and the partially initialized HTTP client closes.
+    """
+    client = WalutomatExchangeClient()
+    http_client = MagicMock(aclose=AsyncMock())
+    monkeypatch.setattr(httpx, "AsyncClient", MagicMock(return_value=http_client))
+    monkeypatch.setattr(
+        client,
+        "_fetch_market_data",
+        AsyncMock(side_effect=AllRoutesQuarantinedError("no VPN")),
+    )
+
+    with pytest.raises(AllRoutesQuarantinedError, match="no VPN"):
+        await client.connect()
+
+    http_client.aclose.assert_awaited_once_with()
+    assert client._http_client is None
+
+
+@pytest.mark.parametrize("deadline, expected", [(None, 10.0), (60.0, 60.0)])
+async def test_walutomat_polls_again_after_waiting_for_public_vpn(
+    deadline: float | None, expected: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unavailable VPNs defer the next poll without increasing HTTP error counts.
+
+    Given: A Walutomat poll refused by public egress, with or without a release deadline,
+    When: The polling loop handles the refusal,
+    Then: It sleeps using the public pool's deadline with the polling interval as
+        its floor and leaves the HTTP error count unchanged.
+    """
+    client = WalutomatExchangeClient(polling_interval=10.0)
+    client._running = True
+    pool = MagicMock(spec=EgressPool)
+    pool.earliest_release_in_seconds.return_value = deadline
+    configured = pool if deadline is not None else None
+    resolve_public = MagicMock(return_value=pool)
+
+    async def sleep(seconds: float) -> None:
+        """End the polling loop after observing the refusal's scheduled delay."""
+        assert seconds == expected
+        client._running = False
+
+    monkeypatch.setattr(walutomat_mod, "get_egress_pool", lambda: configured)
+    monkeypatch.setattr(walutomat_mod, "public_egress_pool", resolve_public)
+    monkeypatch.setattr(walutomat_mod.asyncio, "sleep", sleep)
+    monkeypatch.setattr(
+        client, "_fetch_market_data", AsyncMock(side_effect=AllRoutesQuarantinedError("no VPN"))
+    )
+    await client._polling_loop(["EUR-PLN"])
+
+    assert client._consecutive_error_count == 0
+    resolve_public.assert_called_once_with(configured)
+    pool.earliest_release_in_seconds.assert_called_once_with(
+        exchange="walutomat", traffic_class="public"
+    )

@@ -217,6 +217,8 @@ from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.core.candle_identity import deterministic_candle_public_id
+from snapper.core.candle_price import candle_mark
+from snapper.core.candle_price import mark_is_stale
 from snapper.core.command_material import COMMAND_MATERIAL_CONFLICT_EVENT
 from snapper.core.command_material import TRADE_COMMAND_LIFECYCLE_FIELDS
 from snapper.core.command_material import TradeCommandMaterialChangedError
@@ -404,6 +406,8 @@ from snapper.data.repository_types import ApnsAdmissionRequest
 from snapper.data.repository_types import ApnsAdmissionResult
 from snapper.data.repository_types import AtomicResolveResult
 from snapper.data.repository_types import CancelClaimResult
+from snapper.data.repository_types import CandleArchiveKey
+from snapper.data.repository_types import CandleArchiveRow
 from snapper.data.repository_types import CandleIdentityRow
 from snapper.data.repository_types import CandlePredecessor
 from snapper.data.repository_types import CandleRow
@@ -564,7 +568,6 @@ from snapper.data.repository_types import TradeUpsertRow
 from snapper.data.repository_types import UnderlyingAssetRow
 from snapper.data.repository_types import UnwitnessedExecutionRow
 from snapper.data.repository_types import UsdFxCandleCandidateRow
-from snapper.data.repository_types import UsdFxSnapshotCandidateRow
 from snapper.data.repository_types import UserActiveTokenInsertRow
 from snapper.data.repository_types import UserActiveTokenVerificationRow
 from snapper.data.repository_types import UserAlertDefaultRow
@@ -4670,7 +4673,7 @@ type _UsdFxCandleProjection = tuple[
 
 def _latest_active_1m_candle_query(
     instrument_public_id: str | ColumnElement[str],
-) -> Select[str, str, float, datetime]:
+) -> Select[str, str, float, datetime, datetime]:
     """Build an index-ordered lookup for one instrument's newest active 1m row.
 
     The active sentinel and row limit are SQL literals so PostgreSQL generic
@@ -4684,7 +4687,13 @@ def _latest_active_1m_candle_query(
         Select of the newest active 1m row, including provisional bars.
     """
     return (
-        select(Candle.public_id, Candle.instrument_public_id, Candle.close, Candle.open_at)
+        select(
+            Candle.public_id,
+            Candle.instrument_public_id,
+            Candle.close,
+            Candle.open_at,
+            Candle.timestamp,
+        )
         .where(
             Candle.instrument_public_id == instrument_public_id,
             Candle.timeframe == "1m",
@@ -4692,6 +4701,37 @@ def _latest_active_1m_candle_query(
         )
         .order_by(Candle.open_at.desc())
         .limit(literal(1, literal_execute=True))
+    )
+
+
+def _active_usd_fx_instruments_query() -> Select[str, str, str, str, str | None]:
+    """List clock-free market-data-enabled forex instrument metadata with a USD leg."""
+    return (
+        select(
+            Instrument.public_id,
+            Instrument.exchange,
+            Symbol.native_symbol,
+            Symbol.base,
+            Symbol.quote,
+        )
+        .select_from(Instrument)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .join(
+            SymbolExchangeCapability,
+            (SymbolExchangeCapability.symbol_public_id == Symbol.public_id)
+            & (SymbolExchangeCapability.exchange == Instrument.exchange),
+        )
+        .where(
+            Instrument.known_to == KNOWN_TO_MAX,
+            Instrument.exchange != "paper",
+            Symbol.known_to == KNOWN_TO_MAX,
+            Symbol.asset_type == "forex",
+            Symbol.quote.is_not(None),
+            Symbol.base != Symbol.quote,
+            SymbolExchangeCapability.known_to == KNOWN_TO_MAX,
+            SymbolExchangeCapability.can_market_data.is_(True),
+            or_(Symbol.base == "USD", Symbol.quote == "USD"),
+        )
     )
 
 
@@ -4716,7 +4756,8 @@ def _active_usd_fx_candle_candidates_query(
         Instrument
     )
     return (
-        select(
+        _active_usd_fx_instruments_query()
+        .with_only_columns(
             latest_candle.with_only_columns(Candle.public_id).scalar_subquery(),
             Instrument.public_id,
             Instrument.exchange,
@@ -4725,20 +4766,7 @@ def _active_usd_fx_candle_candidates_query(
             latest_candle.with_only_columns(Candle.close).scalar_subquery(),
             latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
         )
-        .select_from(Instrument)
-        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
-        .join(
-            SymbolExchangeCapability,
-            (SymbolExchangeCapability.symbol_public_id == Symbol.public_id)
-            & (SymbolExchangeCapability.exchange == Instrument.exchange),
-        )
         .where(
-            Instrument.known_to == KNOWN_TO_MAX,
-            Instrument.exchange != "paper",
-            Symbol.known_to == KNOWN_TO_MAX,
-            Symbol.asset_type == "forex",
-            SymbolExchangeCapability.known_to == KNOWN_TO_MAX,
-            SymbolExchangeCapability.can_market_data.is_(True),
             or_(
                 (Symbol.base == currency) & (Symbol.quote == "USD"),
                 (Symbol.base == "USD") & (Symbol.quote == currency),
@@ -5152,6 +5180,13 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def get_active_instrument_public_ids_by_symbols(
+        self, native_symbols: list[str], exchange: str
+    ) -> list[str]:
+        """Resolve current catalog instrument IDs for an ordered list of native symbols."""
+        ...
+
+    @abstractmethod
     async def get_active_instrument_quote_currency(self, instrument_public_id: str) -> str | None:
         """Read the CURRENT quote currency for an instrument (clock-free).
 
@@ -5181,17 +5216,8 @@ class Repository(ABC):
         ...
 
     @abstractmethod
-    async def get_active_usd_fx_snapshot_candidates(
-        self, currency: str
-    ) -> list[UsdFxSnapshotCandidateRow]:
-        """Read deprecated transitional snapshots for non-paper USD forex planes.
-
-        Args:
-            currency: Quote currency requiring current USD conversion evidence.
-
-        Returns:
-            Both pair orientations with current snapshots and original raw rates.
-        """
+    async def list_active_usd_fx_instrument_pairs(self) -> set[tuple[str, str]]:
+        """Return venue and native symbol for eligible USD forex candle sources."""
         ...
 
     @abstractmethod
@@ -5205,19 +5231,6 @@ class Repository(ABC):
 
         Returns:
             Both pair orientations with newest active 1m candle close and open time.
-        """
-        ...
-
-    @abstractmethod
-    async def get_active_market_snapshot_price(
-        self, instrument_public_id: str
-    ) -> tuple[float | None, datetime] | None:
-        """Read the CURRENT market-snapshot price row (clock-free).
-
-        Returns:
-            ``(last_price, snapshot_timestamp)`` of the active
-            MarketSnapshot row, or ``None`` when no active row exists.
-            ``last_price`` may itself be NULL (venue never traded).
         """
         ...
 
@@ -5954,9 +5967,7 @@ class Repository(ABC):
     ) -> AsyncIterator[MarketSnapshotRow]:
         """Stream market snapshots in time order without materialising.
 
-        Companion to :meth:`get_market_snapshots` for paper-mode
-        backtest replays over long windows. Implementations yield
-        rows in ``timestamp ASC`` order.
+        Research replay over long windows. Implementations yield in timestamp order.
         """
         ...
 
@@ -7527,8 +7538,7 @@ class Repository(ABC):
         Args:
             as_of: Point-in-time for temporal query.
             wallet_public_ids: Optional wallet scope filter.
-            current_marks: Replace the stored event-time mark with a fresh
-                durable tick for current-state display.
+            current_marks: Overlay the stored event-time mark with the newest active 1m close.
 
         Returns:
             Position dicts denormalized with instrument and symbol info.
@@ -13123,6 +13133,42 @@ class SQLAlchemyRepository(Repository):
             )
             return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
 
+    async def get_active_instrument_public_ids_by_symbols(
+        self, native_symbols: list[str], exchange: str
+    ) -> list[str]:
+        """Resolve native symbols through the current catalog on the requested exchange.
+
+        Args:
+            native_symbols: Native symbol strings in the requested result order.
+            exchange: Exchange name for the instrument lookup.
+
+        Returns:
+            Active instrument IDs in input order, omitting unresolved symbols.
+        """
+        instrument_ids: list[str] = []
+        async with self.session() as session:
+            for symbol in native_symbols:
+                symbol_result = await session.execute(
+                    select(Symbol.public_id).where(
+                        Symbol.native_symbol == symbol,
+                        Symbol.known_to == KNOWN_TO_MAX,
+                    )
+                )
+                symbol_id = symbol_result.scalar_one_or_none()
+                if symbol_id is None:
+                    continue
+                result = await session.execute(
+                    select(Instrument.public_id).where(
+                        Instrument.symbol_public_id == symbol_id,
+                        Instrument.exchange == exchange,
+                        Instrument.known_to == KNOWN_TO_MAX,
+                    )
+                )
+                instrument_id = result.scalar_one_or_none()
+                if instrument_id is not None:
+                    instrument_ids.append(instrument_id)
+        return instrument_ids
+
     async def get_active_instrument_quote_currency(self, instrument_public_id: str) -> str | None:
         """Read the CURRENT quote currency for an instrument (clock-free).
 
@@ -13199,62 +13245,13 @@ class SQLAlchemyRepository(Repository):
             }
             return metadata
 
-    async def get_active_usd_fx_snapshot_candidates(
-        self, currency: str
-    ) -> list[UsdFxSnapshotCandidateRow]:
-        """Read deprecated transitional snapshots with current forex metadata.
-
-        Args:
-            currency: Quote currency paired directly or inversely with USD.
-
-        Returns:
-            All current eligible planes without choosing a venue or price in SQL.
-        """
+    async def list_active_usd_fx_instrument_pairs(self) -> set[tuple[str, str]]:
+        """Read eligible USD forex symbols even before their first candle is written."""
+        query = _active_usd_fx_instruments_query().with_only_columns(
+            Instrument.exchange, Symbol.native_symbol
+        )
         async with self.session() as session:
-            result = await session.execute(
-                select(
-                    MarketSnapshot.public_id,
-                    Instrument.public_id,
-                    Instrument.exchange,
-                    Symbol.base,
-                    Symbol.quote,
-                    MarketSnapshot.last_price,
-                    MarketSnapshot.timestamp,
-                )
-                .select_from(Instrument)
-                .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
-                .join(
-                    SymbolExchangeCapability,
-                    (SymbolExchangeCapability.symbol_public_id == Symbol.public_id)
-                    & (SymbolExchangeCapability.exchange == Instrument.exchange),
-                )
-                .join(MarketSnapshot, MarketSnapshot.instrument_public_id == Instrument.public_id)
-                .where(
-                    Instrument.known_to == KNOWN_TO_MAX,
-                    Instrument.exchange != "paper",
-                    Symbol.known_to == KNOWN_TO_MAX,
-                    Symbol.asset_type == "forex",
-                    SymbolExchangeCapability.known_to == KNOWN_TO_MAX,
-                    SymbolExchangeCapability.can_market_data.is_(True),
-                    MarketSnapshot.known_to == KNOWN_TO_MAX,
-                    or_(
-                        (Symbol.base == currency) & (Symbol.quote == "USD"),
-                        (Symbol.base == "USD") & (Symbol.quote == currency),
-                    ),
-                )
-            )
-            return [
-                UsdFxSnapshotCandidateRow(
-                    snapshot_public_id=row[0],
-                    instrument_public_id=row[1],
-                    exchange=row[2],
-                    base=row[3],
-                    quote=cast(str, row[4]),
-                    last_price=row[5],
-                    timestamp=row[6],
-                )
-                for row in result.all()
-            ]
+            return {(exchange, symbol) for exchange, symbol in (await session.execute(query)).all()}
 
     async def get_active_usd_fx_candle_candidates(
         self, currency: str
@@ -13277,36 +13274,12 @@ class SQLAlchemyRepository(Repository):
                     exchange=row[2],
                     base=row[3],
                     quote=cast(str, row[4]),
-                    close=cast(float, row[5]),
+                    close=row[5],
                     open_at=row[6],
                 )
                 for row in result.all()
                 if row[6] is not None
             ]
-
-    async def get_active_market_snapshot_price(
-        self, instrument_public_id: str
-    ) -> tuple[float | None, datetime] | None:
-        """Read the CURRENT market-snapshot price row (clock-free).
-
-        Args:
-            instrument_public_id: Instrument identity to resolve.
-
-        Returns:
-            ``(last_price, snapshot_timestamp)`` of the active row, or
-            ``None`` when no active row exists.
-        """
-        async with self.session() as s:
-            result = await s.execute(
-                select(MarketSnapshot.last_price, MarketSnapshot.timestamp).where(
-                    MarketSnapshot.instrument_public_id == instrument_public_id,
-                    MarketSnapshot.known_to == KNOWN_TO_MAX,
-                )
-            )
-            row = result.one_or_none()
-            if row is None:
-                return None
-            return (row.last_price, row.timestamp)
 
     async def get_active_latest_1m_candle_price(
         self, instrument_public_id: str
@@ -13333,6 +13306,7 @@ class SQLAlchemyRepository(Repository):
                 instrument_public_id=row.instrument_public_id,
                 close=row.close,
                 open_at=row.open_at,
+                timestamp=row.timestamp,
             )
 
     async def resolve_market_snapshot_refresh_targets(
@@ -26876,12 +26850,8 @@ class SQLAlchemyRepository(Repository):
         changes. Self-exclusion uses the internal PK ``id`` so no
         UUID comparison is involved.
 
-        Current reads value each row from the newest positive finite
-        tick no older than the market-coverage freshness window. The
-        stored mark remains the event-time projection value for
-        historical reads. Missing, stale, unmapped-paper, or unusable
-        tick evidence clears the mark trio instead of carrying a
-        confident stale value into a current-money display.
+        Current reads overlay the newest active 1m close and flag an aged
+        close for display. Historical reads retain the event-time projection.
         """
         async with self.session() as s:
             other_cycle = aliased(PositionCycle)
@@ -26965,6 +26935,8 @@ class SQLAlchemyRepository(Repository):
                     "realized_pnl": pos.realized_pnl,
                     "mark_price": pos.mark_price,
                     "marked_at": pos.marked_at,
+                    "mark_as_of": pos.marked_at,
+                    "mark_stale": mark_is_stale(pos.marked_at, as_of),
                     "source_venue_event_id": pos.source_venue_event_id,
                     "position_cycle_public_id": cycle_pid,
                     "wallet_public_id": pos.wallet_public_id,
@@ -26981,20 +26953,24 @@ class SQLAlchemyRepository(Repository):
         row: PositionRow,
         as_of: datetime,
     ) -> PositionRow:
-        """Overlay one current position with fail-closed durable tick evidence."""
+        """Overlay one current position with the latest active 1m candle close."""
         valuation_public_id = await self._position_valuation_instrument(
             session, row["instrument_public_id"]
         )
         marked = dict(row)
-        quote = await self._fresh_tick_mark(session, valuation_public_id, as_of)
+        quote = await self._latest_position_candle_mark(session, valuation_public_id, as_of)
         if quote is None:
             marked["mark_price"] = None
             marked["marked_at"] = None
+            marked["mark_as_of"] = None
+            marked["mark_stale"] = False
             marked["unrealized_pnl"] = None
             return cast(PositionRow, marked)
         price, marked_at = quote
         marked["mark_price"] = price
         marked["marked_at"] = marked_at
+        marked["mark_as_of"] = marked_at
+        marked["mark_stale"] = mark_is_stale(marked_at, as_of)
         average_price = row["average_price"]
         marked["unrealized_pnl"] = (
             None if average_price is None else row["quantity"] * (price - average_price)
@@ -27037,34 +27013,20 @@ class SQLAlchemyRepository(Repository):
         ).scalar_one_or_none()
 
     @staticmethod
-    async def _fresh_tick_mark(
+    async def _latest_position_candle_mark(
         session: AsyncSession,
         instrument_public_id: str | None,
         as_of: datetime,
     ) -> tuple[float, datetime] | None:
-        """Return the newest usable tick inside the ten-minute live window."""
+        """Read the current candle mark using the position query's session."""
         if instrument_public_id is None:
             return None
-        cutoff = as_of - timedelta(minutes=10)
-        tick = (
-            await session.execute(
-                select(Tick.last, Tick.timestamp)
-                .where(
-                    Tick.instrument_public_id == instrument_public_id,
-                    Tick.timestamp >= cutoff,
-                    Tick.timestamp <= as_of,
-                    Tick.known_to > as_of,
-                )
-                .order_by(Tick.timestamp.desc(), Tick.id.desc())
-                .limit(1)
-            )
+        row = (
+            await session.execute(_latest_active_1m_candle_query(instrument_public_id))
         ).one_or_none()
-        if tick is None or tick.last is None:
+        if row is None:
             return None
-        price = float(tick.last)
-        if not math.isfinite(price) or price <= 0:
-            return None
-        return price, tick.timestamp
+        return candle_mark(row.close, row.open_at, as_of)
 
     async def get_pnl_spot_order_minimum_window(
         self,
@@ -42373,6 +42335,8 @@ class SQLAlchemyRepository(Repository):
                     "realized_pnl": position.realized_pnl,
                     "mark_price": position.mark_price,
                     "marked_at": position.marked_at,
+                    "mark_as_of": position.marked_at,
+                    "mark_stale": mark_is_stale(position.marked_at, as_of),
                     "source_venue_event_id": position.source_venue_event_id,
                     "position_cycle_public_id": cycle_public_id,
                     "wallet_public_id": position.wallet_public_id,
@@ -45114,38 +45078,66 @@ class DatabaseRepository:
         day_start: date,
         day_end: date,
         closed_only: bool = False,
-    ) -> list[tuple[Any, ...]]:
-        """Query candle versions for audit archive.
-
-        Returns all SCD2 versions (closed and/or active) within the
-        ``open_at`` date range.  Filters by ``open_at`` (candle time),
-        not ``timestamp`` (bus_time), so a correction at T+1 for a
-        candle at open_at=T archives with T's day.
+    ) -> list[CandleArchiveRow]:
+        """Query candle versions by their inclusive range of open dates.
 
         Args:
             instrument_public_id: Instrument to query.
             timeframe: Candle timeframe (e.g. ``1m``, ``1h``, ``1d``).
             day_start: First day (inclusive) of ``open_at`` range.
             day_end: Last day (inclusive) of ``open_at`` range.
-            closed_only: If True, only closed versions
-                (``known_to < now``).
+            closed_only: Restrict to versions with ``known_to < now``.
 
         Returns:
-            ``(id, public_id, timestamp, known_to, session_id,
-            sequence_id, instrument_public_id, open_at, timeframe,
-            open, high, low, close, volume, vwap, trades)`` tuples
-            sorted by ``(open_at, timestamp)``.
+            Audit rows ordered by open time and version timestamp.
         """
-        from_dt = datetime.combine(day_start, datetime.min.time(), tzinfo=UTC)
-        to_dt = datetime.combine(day_end + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-        conditions = [
-            Candle.instrument_public_id == instrument_public_id,
-            Candle.timeframe == timeframe,
-            Candle.open_at >= from_dt,
-            Candle.open_at < to_dt,
-        ]
+        conditions = self._candle_archive_open_days(day_start, day_end)
         if closed_only:
             conditions.append(Candle.known_to < datetime.now(UTC))
+        return self._select_candle_archive_rows(instrument_public_id, timeframe, conditions)
+
+    def get_closed_candle_versions_for_archive(
+        self,
+        instrument_public_id: str,
+        timeframe: str,
+        closed_window: tuple[datetime, datetime],
+        open_days: tuple[date, date] | None,
+    ) -> list[CandleArchiveRow]:
+        """Query closed candle versions with known_to in a half-open window.
+
+        Args:
+            instrument_public_id: Instrument to query.
+            timeframe: Candle timeframe.
+            closed_window: Inclusive lower and exclusive upper UTC instant.
+            open_days: Optional inclusive UTC dates for the candle's open time.
+
+        Returns:
+            Audit rows ordered by open time and version timestamp.
+        """
+        since, until = closed_window
+        conditions: list[ColumnElement[bool]] = [
+            Candle.known_to != KNOWN_TO_MAX,
+            Candle.known_to >= since,
+            Candle.known_to < until,
+        ]
+        if open_days is not None:
+            conditions.extend(self._candle_archive_open_days(*open_days))
+        return self._select_candle_archive_rows(instrument_public_id, timeframe, conditions)
+
+    @staticmethod
+    def _candle_archive_open_days(day_start: date, day_end: date) -> list[ColumnElement[bool]]:
+        """Build the UTC open_at bounds for a pair of inclusive dates."""
+        from_dt = datetime.combine(day_start, datetime.min.time(), tzinfo=UTC)
+        to_dt = datetime.combine(day_end + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+        return [Candle.open_at >= from_dt, Candle.open_at < to_dt]
+
+    def _select_candle_archive_rows(
+        self,
+        instrument_public_id: str,
+        timeframe: str,
+        conditions: Sequence[ColumnElement[bool]],
+    ) -> list[CandleArchiveRow]:
+        """Select the ordered candle audit columns used for CSV and purge."""
         cols = [
             Candle.id,
             Candle.public_id,
@@ -45164,11 +45156,56 @@ class DatabaseRepository:
             Candle.vwap,
             Candle.trades,
         ]
+        stmt = (
+            select(*cols)
+            .where(
+                Candle.instrument_public_id == instrument_public_id,
+                Candle.timeframe == timeframe,
+                *conditions,
+            )
+            .order_by(Candle.open_at, Candle.timestamp)
+        )
         with self.get_session() as session:
-            rows = session.execute(
-                select(*cols).where(*conditions).order_by(Candle.open_at, Candle.timestamp)
-            ).all()
-        return [tuple(r) for r in rows]
+            return [cast(CandleArchiveRow, tuple(row)) for row in session.execute(stmt)]
+
+    def delete_exported_closed_candles(self, keys: Sequence[CandleArchiveKey]) -> int:
+        """Delete the exact closed versions published by a windowed export.
+
+        The id alone can match another partition or a reused SQLite rowid.
+        Binding open times separately also allows partition pruning. The batch
+        size keeps the total bind count below SQLite's traditional limit.
+
+        Args:
+            keys: Id, provenance and natural key of each durably exported version.
+
+        Returns:
+            Number of rows actually deleted.
+        """
+        identity = tuple_(
+            Candle.id,
+            Candle.public_id,
+            Candle.timestamp,
+            Candle.known_to,
+            Candle.session_id,
+            Candle.sequence_id,
+            Candle.instrument_public_id,
+            Candle.open_at,
+            Candle.timeframe,
+        )
+        total = 0
+        with self.get_session() as session:
+            for i in range(0, len(keys), 90):
+                batch = keys[i : i + 90]
+                result = session.execute(
+                    delete(Candle).where(
+                        Candle.open_at.in_({key[7] for key in batch}),
+                        Candle.known_to != KNOWN_TO_MAX,
+                        identity.in_(batch),
+                    )
+                )
+                total += cast(CursorResult[tuple[()]], result).rowcount
+            session.commit()
+        return total
 
     def get_existing_archive_keys(
         self,

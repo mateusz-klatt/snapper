@@ -166,7 +166,29 @@ class TestMain:
         with (
             patch.object(egress_main, "_async_main", new=fake_async_main),
             patch.object(egress_main.sys, "argv", ["prog", "--instance-id", "z"]),
+            patch.object(egress_main, "setup_logging") as setup_mock,
         ):
             result = egress_main.main(None)
         assert result == 0
         assert observed["instance_id"] == "z"
+        setup_mock.assert_called_once_with(level="INFO", diagnose=False)
+
+    def test_main_with_explicit_argv_keeps_caller_logging(self) -> None:
+        """Spec — the ``snapper egress`` CLI path keeps its own logging.
+
+        Given main is called with an explicit argv list, as the CLI does,
+        When main runs,
+        Then setup_logging is not called again, so the CLI's
+            diagnose-disabled configuration stays in force.
+        """
+
+        async def fake_async_main(args: object) -> int:
+            return 0
+
+        with (
+            patch.object(egress_main, "_async_main", new=fake_async_main),
+            patch.object(egress_main, "setup_logging") as setup_mock,
+        ):
+            result = egress_main.main(["--instance-id", "y"])
+        assert result == 0
+        setup_mock.assert_not_called()

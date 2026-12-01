@@ -156,6 +156,7 @@ from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.contracts import is_lifecycle_only
 from snapper.infrastructure.exchanges.contracts import order_status_is_terminal
 from snapper.infrastructure.exchanges.contracts import to_fill_status
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
@@ -163,6 +164,8 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.network.egress_context import egress_identity
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 from snapper.infrastructure.symbols.functions import is_tradeable
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.infrastructure.gap_detector import GapDetector
@@ -1968,14 +1971,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._portfolio_reconciliation_dispatch_open = False
         try:
             supports_ws = await self._initialize_execution_client(exchange_name)
+            prefer_vpn = await initialize_executor_egress(self._settings_service)
             exchange_client = self._require_exchange_client()
             self._client_context_active = True
             try:
-                with egress_identity(
-                    exchange=exchange_name,
-                    traffic_class="private",
-                    owner="executor",
-                    operation="client_lifecycle",
+                with executor_egress_scope(
+                    exchange=exchange_name, operation="client_lifecycle", prefer_vpn=prefer_vpn
                 ):
                     async with exchange_client:
                         await self._prepare_connected_execution_source(exchange_name)
@@ -3542,6 +3543,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             exchange_client = self._require_exchange_client()
             result = await exchange_client.cancel_order(cancel.exchange_order_id, cancel.instrument)
+        except AmbiguousOrderCancelError as exc:
+            await self._resolve_ambiguous_cancel(cancel, exchange_name, exc)
+            return
         except Exception as e:
             logger.error(
                 f"[{exchange_name}] Error cancelling order {cancel.exchange_order_id}: {e}"
@@ -3549,6 +3553,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
             return
         await self._handle_cancel_result(cancel, result, exchange_name)
+
+    async def _resolve_ambiguous_cancel(
+        self,
+        cancel: OrderCancelData,
+        exchange_name: OrderExchange,
+        error: AmbiguousOrderCancelError,
+    ) -> None:
+        """Read back the order and retain correlation until cancellation is confirmed."""
+        logger.warning(
+            "[{}] Cancel outcome unknown for {}: {}", exchange_name, cancel.exchange_order_id, error
+        )
+        try:
+            result = await self._require_exchange_client().get_order(
+                cancel.exchange_order_id, cancel.instrument
+            )
+        except Exception as exc:
+            logger.warning(
+                "[{}] Cancel read-back failed for {}: {}",
+                exchange_name,
+                cancel.exchange_order_id,
+                exc,
+            )
+        else:
+            if result.status == ExchangeOrderStatusEnum.CANCELED:
+                await self._handle_cancel_result(cancel, result, exchange_name)
+                return
+        await self._publish_cancel_event(cancel, OrderEventEnum.UNKNOWN)
 
     async def _handle_cancel_result(
         self,
@@ -4026,14 +4057,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._publish_replace_event(replace, OrderEventEnum.REJECTED)
 
     async def _publish_cancel_event(self, cancel: OrderCancelData, event: CancelEventType) -> None:
-        """Publish cancel event to orders.events.*.*.cancelled or rejected.
+        """Publish a confirmed, rejected, or unresolved cancel outcome.
 
         Uses lightweight OrderEventData since cancel commands do not carry
         full order details (side/order_type are not needed).
 
         Args:
             cancel: Original cancel request.
-            event: Event type (must be 'cancelled' or 'rejected').
+            event: Cancel outcome event type.
         """
         if not self.msg_publisher or not self.running:
             return

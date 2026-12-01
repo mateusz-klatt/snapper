@@ -1,9 +1,14 @@
 """Tests for Kraken REST egress routing and order-safety policy."""
 
 import errno
+import ssl
 import threading
 from collections.abc import Callable
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from typing import Literal
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import ccxt
@@ -26,14 +31,18 @@ from snapper.infrastructure.exchanges.kraken_rest_egress import (
 )
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
+from snapper.infrastructure.exchanges.kraken_rest_egress import _is_executor_vpn_presend_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import _is_proxy_hop_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
 from snapper.infrastructure.exchanges.kraken_rest_egress import classify_kraken_rest_operation
 from snapper.infrastructure.exchanges.kraken_rest_egress import is_provable_presend_connect_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import route_kraken_rest_sync_call
 from snapper.infrastructure.exchanges.kraken_rest_egress import spot_sdk_proxy_target
+from snapper.infrastructure.exchanges.kraken_sdk_patches import _reserve_ws_route
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import egress_identity
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_pool import configure_egress_pool
@@ -123,6 +132,205 @@ def _private_fallback_config() -> EgressPoolConfig:
             ),
         ],
     )
+
+
+@pytest.mark.parametrize("vpn_available", [True, False])
+def test_executor_opt_in_routes_rest_and_ws_with_private_fallback(vpn_available: bool) -> None:
+    """Keep the executor's REST and WebSocket routing in sync.
+
+    Given: Executor VPN opt-in and a pool with a private route.
+    When: The executor uses REST and acquires its execution socket route.
+    Then: Reads and writes use the available VPN or fall back to private before dispatch.
+    """
+    config = _private_fallback_config().model_copy(update={"on_all_quarantined": "raise"})
+    pool = configure_egress_pool(config, public_direct_allowed=True)
+    assert pool is not None
+    expected = "socks5h://ie:1081" if vpn_available else None
+    if not vpn_available:
+        reservation = pool.reserve(exchange="kraken", purpose="http")
+        reservation.quarantine(30, reason="http-connect-error")
+        reservation.release()
+        for route in ("default", "pl"):
+            pool._quarantine_route(
+                route, datetime.now(UTC) + timedelta(seconds=30), "ws-connect-error"
+            )
+    client = _FakeCcxtClient()
+    kinds: tuple[KrakenRestOperationKind, ...] = ("public_read", "private_mutation")
+    with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=True):
+        for kind in kinds:
+            result = route_kraken_rest_sync_call(
+                exchange="kraken",
+                operation="test_operation",
+                kind=kind,
+                target=ccxt_proxy_target(client),
+                proxy_lock=threading.Lock(),
+                sync_call=lambda: client.session.proxies.get("https"),
+            )
+            assert result == expected
+        ws = _reserve_ws_route(pool, "kraken", "private", "ws-auth.kraken.com")
+        assert ws is not None
+        assert ws.proxy_url == expected
+        ws.release()
+    assert not pool.is_waiting_for_public_vpn("kraken")
+
+
+@pytest.mark.parametrize("failure", ["connect", "tls", "proxy", "read", "unproven-proxy"])
+def test_executor_mutation_retry_requires_presend_failure(failure: str) -> None:
+    """Retry a signed mutation once only when the VPN failed before sending.
+
+    Given: An opted-in executor and an error on the VPN.
+    When: A signed REST mutation runs.
+    Then: Proven setup failures get one private attempt and ambiguous errors escape.
+    """
+    configure_egress_pool(_private_fallback_config())
+    target = _FakeCcxtClient()
+    routes: list[str | None] = []
+    connection = MagicMock(is_closed=True, connect=MagicMock(side_effect=ssl.SSLError("handshake")))
+    tls_pool = urllib3.HTTPSConnectionPool("api.kraken.com")
+    read_timeout = requests.exceptions.ReadTimeout("response lost")
+    read_timeout.__cause__ = OSError(errno.ETIMEDOUT, "socket timed out")
+    failures = {
+        "connect": requests.exceptions.ConnectTimeout("connect"),
+        "read": read_timeout,
+        "unproven-proxy": requests.exceptions.ProxyError("without setup evidence"),
+    }
+
+    def submit() -> str:
+        """Simulate a mutation and record egress for each invocation."""
+        routes.append(target.session.proxies.get("https"))
+        if routes[-1] is not None:
+            if failure == "tls":
+                tls_pool._validate_conn(connection)
+            elif failure == "proxy":
+                tls_pool._prepare_proxy(connection)
+            else:
+                raise failures[failure]
+        return "accepted"
+
+    def run() -> str:
+        """Route the simulated signed order."""
+        return route_kraken_rest_sync_call(
+            exchange="kraken",
+            operation="create_order",
+            kind="private_mutation",
+            target=ccxt_proxy_target(target),
+            proxy_lock=threading.Lock(),
+            sync_call=submit,
+        )
+
+    with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=True):
+        if failure in ("connect", "tls", "proxy"):
+            assert run() == "accepted"
+            assert routes == ["socks5h://ie:1081", None]
+        else:
+            with pytest.raises(type(failures[failure])):
+                run()
+            assert routes == ["socks5h://ie:1081"]
+
+
+def test_executor_does_not_retry_a_failure_while_following_redirect() -> None:
+    """A later connection error cannot prove the original request was never sent.
+
+    Given: Requests already entered redirect processing.
+    When: The redirect path raises a connect timeout.
+    Then: The executor refuses to classify the original request as replayable.
+    """
+    session = requests.Session()
+    with (
+        pytest.raises(requests.exceptions.ConnectTimeout) as exc,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        monkeypatch.setattr(
+            session,
+            "get_redirect_target",
+            MagicMock(side_effect=requests.exceptions.ConnectTimeout()),
+        )
+        next(session.resolve_redirects(requests.Response(), requests.PreparedRequest()))
+    assert not _is_executor_vpn_presend_error(exc.value)
+
+
+def test_executor_vpn_opt_in_without_pool_uses_direct() -> None:
+    """Preserve direct dispatch when the process has no pool.
+
+    Given: VPN opt-in in a process with no configured pool.
+    When: A signed REST call is routed.
+    Then: The client calls the venue with its private egress.
+    """
+    client = _FakeCcxtClient()
+    with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=True):
+        result = route_kraken_rest_sync_call(
+            exchange="kraken",
+            operation="test_order",
+            kind="private_mutation",
+            target=ccxt_proxy_target(client),
+            proxy_lock=threading.Lock(),
+            sync_call=lambda: dict(client.session.proxies),
+        )
+    assert result == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [ccxt.NetworkError, ccxt.AuthenticationError])
+async def test_futures_private_setup_error_after_catalog_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[ccxt.BaseError],
+) -> None:
+    """Keep failures outside the catalog operation under existing supervision.
+
+    Given: The Futures catalog succeeds but subsequent client setup fails.
+    When: The executor connects.
+    Then: The exact setup error propagates without retrying the catalog.
+    """
+    client = KrakenFuturesExchangeClient()
+    catalog = MagicMock(return_value={})
+    setup_error = error_type("setup failed")
+    monkeypatch.setattr(client._ccxt_client, "load_markets", catalog)
+    monkeypatch.setattr(futures_module, "Market", MagicMock(side_effect=setup_error))
+    with (
+        executor_egress_scope(
+            exchange="kraken_futures", operation="client_lifecycle", prefer_vpn=False
+        ),
+        pytest.raises(error_type) as error,
+    ):
+        await client.connect()
+    assert error.value is setup_error
+    catalog.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_spot_retries_catalog_through_circuit_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep initial catalog discovery in process through transient failures.
+
+    Given: Spot market discovery fails enough times to open its REST breaker.
+    When: The executor retries through the breaker cooldown.
+    Then: The client becomes ready when market discovery recovers.
+    """
+    client = KrakenExchangeClient()
+    monkeypatch.setattr(client, "_max_failures", 1)
+    monkeypatch.setattr(client, "_circuit_timeout", 300)
+    network_failure = ccxt.NetworkError("catalog offline")
+    catalog = MagicMock(side_effect=[network_failure, network_failure, network_failure, {}])
+    monkeypatch.setattr(client._ccxt_client, "load_markets", catalog)
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges.implementations.kraken._retry_sleep", AsyncMock()
+    )
+    delays: list[float] = []
+
+    async def cool_down(delay: float) -> None:
+        """Close the breaker after observing one catalog retry while it is open."""
+        delays.append(delay)
+        if len(delays) == 2:
+            client._circuit_open_until = 0
+
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges.catalog_retry._catalog_retry_sleep", cool_down
+    )
+    with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=False):
+        async with client:
+            assert catalog.call_count == 4
+    assert delays == [5, 5]
 
 
 def _wrapped_presend_error() -> RuntimeError:
@@ -289,6 +497,37 @@ def test_public_rest_routes_through_pool_vpn_and_restores_proxy_state() -> None:
     assert client.session.trust_env is True
 
 
+def test_public_rest_refusal_never_dispatches_a_direct_request() -> None:
+    """A public REST read refuses before touching the request or proxy state.
+
+    Given: A configured direct route and quarantined VPN routes,
+    When: A public Kraken ticker request tries to reserve a route,
+    Then: The request raises before dispatch, the proxy state stays empty,
+        and the direct route stays unselected.
+    """
+    pool = configure_egress_pool(_private_fallback_config())
+    assert pool is not None
+    deadline = datetime.now(UTC) + timedelta(minutes=2)
+    pool._quarantine_route("ie", deadline, "http-429")
+    pool._quarantine_route("pl", deadline, "http-429")
+    client = _FakeCcxtClient()
+    sync_call = MagicMock()
+
+    with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+        route_kraken_rest_sync_call(
+            exchange="kraken",
+            operation="fetch_ticker",
+            kind="public_read",
+            target=ccxt_proxy_target(client),
+            proxy_lock=threading.RLock(),
+            sync_call=sync_call,
+        )
+
+    sync_call.assert_not_called()
+    assert client.session.proxies == {}
+    assert pool._states["default"].last_pick_at is None
+
+
 def test_public_rest_records_ccxt_base_url_host_in_snapshot() -> None:
     """Spec — CCXT REST base URL host is recorded without path or query.
 
@@ -421,36 +660,27 @@ def test_private_identity_public_rest_read_runs_direct_without_pool_reservation(
     ]
 
 
-def test_public_rest_without_pool_runs_direct_with_public_identity() -> None:
-    """Spec — public reads stay public and direct when the pool is disabled.
+def test_public_rest_without_pool_refuses_before_dispatch() -> None:
+    """Unconfigured public REST stays closed and leaves the existing proxy state alone.
 
-    Given: no egress pool singleton is configured,
-    When: a public REST read is routed,
-    Then: the call runs without a proxy but still carries public identity.
+    Given: No installed pool and a client with existing session proxies,
+    When: A public Kraken ticker request tries to reserve a route,
+    Then: The request raises before dispatch and preserves the session proxies.
     """
     client = _FakeCcxtClient()
-    seen_proxies: list[dict[str, str]] = []
-    seen_identity: list[tuple[str, str]] = []
-
-    def sync_call() -> str:
-        identity = current_egress_identity()
-        assert identity is not None
-        seen_identity.append((identity.exchange, identity.traffic_class))
-        seen_proxies.append(_proxy_snapshot(client.session))
-        return "ok"
-
-    result = route_kraken_rest_sync_call(
-        exchange="kraken",
-        operation="fetch_ticker",
-        kind="public_read",
-        target=ccxt_proxy_target(client),
-        proxy_lock=threading.RLock(),
-        sync_call=sync_call,
-    )
-
-    assert result == "ok"
-    assert seen_identity == [("kraken", "public")]
-    assert seen_proxies == [{}]
+    sync_call = MagicMock()
+    client.session.proxies.update({"http": "http://before", "https": "http://before"})
+    with pytest.raises(AllRoutesQuarantinedError, match="no public VPN route available"):
+        route_kraken_rest_sync_call(
+            exchange="kraken",
+            operation="fetch_ticker",
+            kind="public_read",
+            target=ccxt_proxy_target(client),
+            proxy_lock=threading.RLock(),
+            sync_call=sync_call,
+        )
+    sync_call.assert_not_called()
+    assert client.session.proxies == {"http": "http://before", "https": "http://before"}
 
 
 @pytest.mark.asyncio

@@ -115,6 +115,7 @@ def test_main_invokes_setup_and_app(monkeypatch: pytest.MonkeyPatch) -> None:
         "json_logs": False,
         "logfile": "data/log/snapper/snapper.log",
         "console_to_stderr": False,
+        "diagnose": True,
     }
     assert app_calls == [((), {})]
 
@@ -198,6 +199,7 @@ def test_main_egress_subcommand_uses_egress_logfile(monkeypatch: pytest.MonkeyPa
     assert setup_calls
     _, kwargs = setup_calls[0]
     assert kwargs["logfile"] == "data/log/snapper-egress/snapper-egress.log"
+    assert kwargs["diagnose"] is False
 
 
 def test_main_egress_with_extra_args_still_uses_egress_logfile(
@@ -224,6 +226,7 @@ def test_main_egress_with_extra_args_still_uses_egress_logfile(
     main()
     _, kwargs = setup_calls[0]
     assert kwargs["logfile"] == "data/log/snapper-egress/snapper-egress.log"
+    assert kwargs["diagnose"] is False
 
 
 def test_main_calls_log_patches_status_after_setup_logging(
@@ -286,6 +289,7 @@ def test_main_non_egress_subcommand_uses_default_logfile(
     main()
     _, kwargs = setup_calls[0]
     assert kwargs["logfile"] == "data/log/snapper/snapper.log"
+    assert kwargs["diagnose"] is True
 
 
 def test_main_feed_engine_subcommand_uses_feed_logfile(
@@ -538,6 +542,7 @@ class TestMain:
             json_logs=False,
             logfile="data/log/snapper/snapper.log",
             console_to_stderr=False,
+            diagnose=True,
         )
         mock_log_patches_status.assert_called_once_with()
         mock_app.assert_called_once()

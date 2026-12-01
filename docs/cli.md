@@ -2077,6 +2077,8 @@ snapper archive [OPTIONS]
 | `--dry-run` | FLAG | False | Report counts without writing files |
 | `--purge` | FLAG | False | Delete exported rows from DB after writing (event tables **except `executions`**, plus `candles-audit`/state tables when combined with `--closed-only`). Refused for `executions` — see the execution exception note below. |
 | `--closed-only` | FLAG | False | Only closed SCD2 versions (`candles-audit` and state tables) |
+| `--closed-since` | UTC ISO-8601 | None | Inclusive lower bound on candle version `known_to`. Requires `--closed-until` and `--table candles-audit --closed-only`. |
+| `--closed-until` | UTC ISO-8601 | None | Exclusive upper bound on candle version `known_to`. Requires `--closed-since` and `--table candles-audit --closed-only`. |
 | `--output-dir` | str | `data` | Base output directory. For a live `candles-audit` `--purge` (not `--dry-run`) it must already exist, or the export refuses to start. Before deleting rows on POSIX hosts, the export also fsyncs the base and every ancestor directory. It skips only ancestors on read-only filesystems that refuse a directory fsync; any other failure blocks the purge. Windows has no directory fsync, so there durability ends at the fsynced CSV file itself. |
 
 **Output structure:**
@@ -2108,7 +2110,13 @@ snapper archive --table instruments --day 2024-03-15
 - `--symbol` resolves the current native_symbol to the stable archive_symbol
   via the Symbol anchor row.  After a symbol rename, the CLI argument and
   the output directory may differ.
-- `--day` or `--from`/`--to` is required.
+- Provide `--day` or both `--from` and `--to` unless using a close window.
+  For candle audit exports, these dates filter `open_at` and are inclusive.
+- A close window selects versions whose validity ends at or after
+  `--closed-since` and before `--closed-until`. Supply both bounds as UTC
+  timestamps with `Z` or `+00:00`, with since earlier than until.
+  Current versions are excluded. If you also supply `--day` or
+  `--from`/`--to`, both filters must match.
 - Daily timespan (`1d`) produces monthly CSV files to match Polygon layout.
 - `--purge` is supported for event tables, plus `candles-audit` and
   state tables when combined with `--closed-only` (which protects
@@ -2129,8 +2137,24 @@ snapper archive --table instruments --day 2024-03-15
   `timestamp`, `known_to`, `session_id`, `sequence_id`).
 - Merge/dedup for events uses `(public_id, timestamp, known_to)` as key.
 - Executions are partitioned by exchange/archive_symbol via order -> instrument.
-- ``candles-audit`` exports all SCD2 versions (closed + active) grouped by
-  ``open_at`` date.  ``--purge`` requires ``--closed-only`` to protect active rows.
+- `candles-audit` always groups CSVs by `open_at` date. A close-time window
+  can therefore add rows to CSVs for older candle dates. Run passes that
+  share an output directory sequentially so each pass merges the prior files.
+
+For an incremental weekly purge, use a seven-day close window with a
+seven-day delay. With GNU `date`, the following example uses UTC midnight
+and assumes the output directory already exists.
+
+```bash
+today=$(date -u +%F)
+since=$(date -u -d "$today 14 days ago" +%FT%TZ)
+until=$(date -u -d "$today 7 days ago" +%FT%TZ)
+snapper archive --table candles-audit --closed-only --timeframe 1m \
+  --closed-since "$since" --closed-until "$until" --output-dir ./archive-data --purge
+```
+
+Each week's exclusive upper bound becomes the following week's inclusive
+lower bound. Pass the original bounds again when retrying a missed window.
 
 ### `restore`
 

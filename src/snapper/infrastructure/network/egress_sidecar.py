@@ -9,7 +9,7 @@ Ties together the per-tunnel pieces:
 * ``load_declared_tunnels(service)`` (settings → validated
   descriptors + decrypted keys).
 
-The orchestrator runs three HTTP endpoints on port 8081 for
+The orchestrator exposes these HTTP endpoints on port 8081 for
 operator + Compose healthcheck observability:
 
 * ``GET /ready``   — 200 once bootstrap completes (Compose
@@ -17,6 +17,8 @@ operator + Compose healthcheck observability:
   NOT block snapper-api startup).
 * ``GET /tunnels`` — JSON ``{tunnel_id: {status, reason}}`` for the
   operator dashboard.
+* ``GET /ready-public`` — 200 when a running tunnel's SOCKS port matches
+  exactly one enabled public route and that peer has a recent handshake.
 * ``GET /readyz``  — 200 only when EVERY declared tunnel is up; 503
   with a ``failed`` array otherwise. Available for stricter Compose
   configs that prefer hard-fail semantics.
@@ -29,9 +31,15 @@ and surfaced on ``/tunnels``; they do NOT crash the orchestrator.
 
 import asyncio
 import signal
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from subprocess import CalledProcessError
+from types import MappingProxyType
 from typing import Final
 
 import zmq.asyncio
@@ -40,9 +48,14 @@ from loguru import logger
 
 from snapper.application.services.settings import SettingsService
 from snapper.infrastructure.network import wg_control
+from snapper.infrastructure.network.egress_models import RouteConfig
+from snapper.infrastructure.network.egress_pool import _extract_proxy_host
+from snapper.infrastructure.network.egress_pool import _extract_proxy_port
+from snapper.infrastructure.network.egress_pool import load_egress_pool_config
 from snapper.infrastructure.network.egress_transfer_observability import EgressTransferPublisher
 from snapper.infrastructure.network.egress_transfer_stats import EgressTransferSampler
 from snapper.infrastructure.network.egress_transfer_stats import EgressTransferTunnel
+from snapper.infrastructure.network.egress_transfer_stats import read_wg_transfer_counters
 from snapper.infrastructure.network.egress_tunnel_models import LoadedTunnel
 from snapper.infrastructure.network.egress_tunnel_models import LoadResult
 from snapper.infrastructure.network.egress_tunnel_models import TunnelLoadFailure
@@ -53,7 +66,7 @@ from snapper.messaging.infrastructure.publisher import build_audit_publisher
 from snapper.messaging.infrastructure.publisher import shutdown_audit_publisher
 
 _HEALTHCHECK_PORT: Final[int] = 8081
-"""Port the orchestrator binds the /ready / /tunnels / /readyz endpoints to."""
+"""Port the orchestrator binds its readiness and tunnel status endpoints to."""
 
 _HEALTHCHECK_HOST: Final[str] = "0.0.0.0"
 """Host the healthcheck app binds to.
@@ -74,6 +87,32 @@ dictionaries with typed keys. Using it eliminates the
 
 _MIN_TRANSFER_INTERVAL_SECONDS: Final[float] = 0.001
 """Minimum transfer sample cadence in seconds."""
+
+
+_PUBLIC_HANDSHAKE_MAX_AGE = timedelta(seconds=180)
+"""Exclusive upper bound for a public WireGuard handshake age.
+
+A handshake is fresh only while its age is strictly below this limit.
+An age of exactly 180 seconds is not fresh.
+"""
+
+_NO_AMBIGUOUS_PORTS: Mapping[int, tuple[str, ...]] = MappingProxyType(dict[int, tuple[str, ...]]())
+"""Ambiguous-port map used when no pool routes share a SOCKS port."""
+
+
+@dataclass(frozen=True)
+class _PublicSocksJoin:
+    """SOCKS-port join from tunnel listeners to enabled public pool routes.
+
+    A port is admitted when exactly one pool route claims it and that route
+    is an enabled SOCKS5 route other than the private fallback. Ports claimed
+    by two or more routes are ambiguous and are never admitted. Descriptor
+    ids are not a join key. Production tunnel ids and pool route ids differ,
+    and the health snapshot joins transfer samples by unambiguous SOCKS port.
+    """
+
+    admitted_ports: frozenset[int] = frozenset()
+    ambiguous_ports: Mapping[int, tuple[str, ...]] = _NO_AMBIGUOUS_PORTS
 
 
 @dataclass
@@ -106,6 +145,7 @@ class _SidecarState:
 
     running: list[_RunningTunnel] = field(default_factory=list)
     failed: list[_FailedTunnel] = field(default_factory=list)
+    public_socks_join: _PublicSocksJoin = field(default_factory=_PublicSocksJoin)
 
 
 @dataclass
@@ -142,7 +182,7 @@ async def run_sidecar(
          * ``Socks5Server.start()`` — bind on the Docker network.
        Per-tunnel failures are caught and turned into ``_FailedTunnel``
        entries on the shared state so the orchestrator stays alive.
-    3. Start aiohttp app exposing /ready, /tunnels, /readyz.
+    3. Start aiohttp app exposing /ready, /ready-public, /tunnels, /readyz.
     4. Wait for ``shutdown_event`` (set by the SIGTERM/SIGINT
        handlers wired in ``snapper.egress.__main__``).
     5. Reverse the bring-up: stop each Socks5Server, then bring
@@ -172,7 +212,7 @@ async def run_sidecar(
         ``0`` for a clean shutdown. A non-zero return is reserved
         for future fail-closed configurations.
     """
-    state = _SidecarState()
+    state = _SidecarState(public_socks_join=_public_socks_join(settings_service))
     load_result = await _load_declared_tunnels_after_kernel_probe(settings_service)
     runner: web.AppRunner | None = None
     transfer_resources: _TransferPublisherResources | None = None
@@ -192,6 +232,131 @@ async def run_sidecar(
             await runner.cleanup()
         await _shutdown_tunnels(state)
     return 0
+
+
+def _effective_pool_routes(routes: list[RouteConfig]) -> tuple[RouteConfig, ...]:
+    """Keep the last row for each route id, matching ``EgressPool``.
+
+    ``EgressPool`` builds ``route.id`` to state with a dict comprehension,
+    so a later row replaces an earlier row with the same id before enabled
+    state is read.
+
+    Args:
+        routes: Declared pool routes in setting order.
+
+    Returns:
+        One route per id, in first-seen order, using each id's last row.
+    """
+    by_id: dict[str, RouteConfig] = {}
+    for route in routes:
+        by_id[route.id] = route
+    return tuple(by_id.values())
+
+
+def _usable_socks_port(route: RouteConfig) -> int | None:
+    """Return the listen port when the pool would keep the proxy URL.
+
+    This mirrors the static half of SOCKS preflight: a route is unusable
+    unless it is SOCKS5 and its proxy URL has both a host and a port. A
+    hostless URL such as ``socks5h://:1081`` is auto-disabled by the pool.
+
+    Args:
+        route: One effective pool route.
+
+    Returns:
+        The listen port, or None when the pool would reject the URL.
+    """
+    if route.kind != "socks5":
+        return None
+    proxy_url = route.proxy_url
+    if proxy_url is None:
+        return None
+    if _extract_proxy_host(proxy_url) is None:
+        return None
+    return _extract_proxy_port(proxy_url)
+
+
+def _is_enabled_public_route(route: RouteConfig, private_fallback_route_id: str | None) -> bool:
+    """Return whether one route may admit its SOCKS port.
+
+    Args:
+        route: Pool route being indexed.
+        private_fallback_route_id: Route reserved for private traffic, if set.
+
+    Returns:
+        True when the route is enabled and is not the private fallback.
+        The caller still requires the port to belong to exactly one route.
+    """
+    return route.enabled and route.id != private_fallback_route_id
+
+
+def _public_socks_join(settings_service: SettingsService) -> _PublicSocksJoin:
+    """Index pool routes by SOCKS port for public tunnel readiness.
+
+    Rows are resolved like ``EgressPool``: the last row for an id wins,
+    before enabled state is considered. A port is admitted only when exactly
+    one resolved route has a host and port the pool would keep, and that
+    route is an enabled public SOCKS route. Two such routes that share a
+    port make it ambiguous. A disabled pool or a missing configuration
+    admits nothing.
+
+    Args:
+        settings_service: Service holding the cached ``egress_pool`` setting.
+
+    Returns:
+        Admitted ports and ambiguous port claims. The claims name route ids
+        and ports only.
+    """
+    config = load_egress_pool_config(settings_service)
+    if config is None or not config.enabled:
+        return _PublicSocksJoin()
+    claims: dict[int, list[str]] = {}
+    eligible: set[int] = set()
+    for route in _effective_pool_routes(config.routes):
+        port = _usable_socks_port(route)
+        if port is None:
+            continue
+        claims.setdefault(port, []).append(route.id)
+        if _is_enabled_public_route(route, config.private_fallback_route_id):
+            eligible.add(port)
+    admitted: set[int] = set()
+    ambiguous: dict[int, tuple[str, ...]] = {}
+    for port, route_ids in claims.items():
+        if len(route_ids) != 1:
+            ambiguous[port] = tuple(route_ids)
+            continue
+        if port in eligible:
+            admitted.add(port)
+    return _PublicSocksJoin(
+        admitted_ports=frozenset(admitted),
+        ambiguous_ports=MappingProxyType(ambiguous),
+    )
+
+
+def _log_sidecar_failure(
+    message: str,
+    *identifiers: str | int,
+    exc: BaseException,
+) -> str:
+    """Log a sidecar failure without exposing exception text or traceback locals.
+
+    WireGuard commands and stderr can echo keys, and Loguru's ``diagnose``
+    can display keys from traceback frames. ``message`` must end with a
+    placeholder for the exception type and optional subprocess exit code.
+
+    Args:
+        message: Loguru format string naming only non-secret identifiers.
+        identifiers: Tunnel id, interface, or port values for ``message``.
+        exc: Caught exception; neither its text nor its traceback is logged.
+
+    Returns:
+        The same safe detail that was logged, for a status reason.
+    """
+    detail = type(exc).__name__
+    if isinstance(exc, CalledProcessError):
+        detail = f"{detail} (exit code {exc.returncode})"
+    logger.opt(exception=False).error(message, *identifiers, detail)
+    return detail
 
 
 def _egress_transfer_interval_seconds(heartbeat_interval_ms: int) -> float:
@@ -237,8 +402,11 @@ def _start_transfer_publisher(
             publisher=built_publisher,
             context=built_context,
         )
-    except Exception:
-        logger.exception("sidecar: transfer publisher startup failed")
+    except Exception as exc:
+        _log_sidecar_failure(
+            "sidecar: transfer publisher startup failed: {}",
+            exc=exc,
+        )
         shutdown_audit_publisher(publisher, context)
         return None
 
@@ -286,8 +454,11 @@ async def _probe_kernel_wireguard_for_loaded_tunnels() -> str | None:
                 wg_control.check_kernel_wireguard,
             )
     except Exception as exc:
-        logger.exception("sidecar: kernel WireGuard probe failed before tunnel bring-up")
-        return f"kernel_probe: {exc}"
+        detail = _log_sidecar_failure(
+            "sidecar: kernel WireGuard probe failed before tunnel bring-up: {}",
+            exc=exc,
+        )
+        return f"kernel_probe: {detail}"
     if failure_reason is not None:
         logger.error(
             "sidecar: kernel WireGuard probe failed before tunnel bring-up: {}",
@@ -334,8 +505,14 @@ async def _bring_up_one(loaded: LoadedTunnel, index: int, state: _SidecarState) 
             allowed_ips=descriptor.allowed_ips,
         )
     except Exception as exc:
-        logger.exception("sidecar: tunnel {} WG bring-up failed", descriptor.id)
-        state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"bring_up: {exc}"))
+        detail = _log_sidecar_failure(
+            "sidecar: tunnel {} interface {} port {} WG bring-up failed: {}",
+            descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            exc=exc,
+        )
+        state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"bring_up: {detail}"))
         return
     server = Socks5Server(
         bind_addr=descriptor.address,
@@ -344,12 +521,17 @@ async def _bring_up_one(loaded: LoadedTunnel, index: int, state: _SidecarState) 
     try:
         await server.start()
     except Exception as exc:
-        logger.exception(
-            "sidecar: tunnel {} SOCKS5 listener failed to start",
+        detail = _log_sidecar_failure(
+            "sidecar: tunnel {} interface {} port {} SOCKS5 listener failed to start: {}",
             descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            exc=exc,
         )
         await _bring_down_safe(descriptor.interface, index)
-        state.failed.append(_FailedTunnel(tunnel_id=descriptor.id, reason=f"socks5_start: {exc}"))
+        state.failed.append(
+            _FailedTunnel(tunnel_id=descriptor.id, reason=f"socks5_start: {detail}"),
+        )
         return
     state.running.append(_RunningTunnel(loaded=loaded, server=server, tunnel_index=index))
     logger.info(
@@ -364,28 +546,44 @@ async def _shutdown_tunnels(state: _SidecarState) -> None:
     """Reverse the bring-up: stop listeners, then tear down WG interfaces."""
     for running in reversed(state.running):
         await _stop_server_safe(running)
-        await _bring_down_safe(running.loaded.descriptor.interface, running.tunnel_index)
+        await _bring_down_safe(
+            running.loaded.descriptor.interface,
+            running.tunnel_index,
+        )
 
 
 async def _stop_server_safe(running: _RunningTunnel) -> None:
     """Stop a Socks5Server — log + swallow exceptions during shutdown."""
     try:
         await running.server.stop()
-    except Exception:
-        logger.exception(
-            "sidecar: tunnel {} server stop raised — continuing",
-            running.loaded.descriptor.id,
+    except Exception as exc:
+        descriptor = running.loaded.descriptor
+        _log_sidecar_failure(
+            "sidecar: tunnel {} interface {} port {} server stop raised: {}",
+            descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            exc=exc,
         )
 
 
-async def _bring_down_safe(interface: str, tunnel_index: int) -> None:
-    """Bring a WG interface down — log + swallow exceptions during shutdown."""
+async def _bring_down_safe(
+    interface: str,
+    tunnel_index: int,
+) -> None:
+    """Bring a WG interface down — log + swallow exceptions during shutdown.
+
+    Args:
+        interface: WireGuard interface name.
+        tunnel_index: Stable index passed to ``wg_control.bring_down``.
+    """
     try:
         await wg_control.bring_down(interface=interface, tunnel_index=tunnel_index)
-    except Exception:
-        logger.exception(
-            "sidecar: tunnel interface {} bring_down raised — continuing",
+    except Exception as exc:
+        _log_sidecar_failure(
+            "sidecar: tunnel interface {} bring_down raised: {}",
             interface,
+            exc=exc,
         )
 
 
@@ -394,13 +592,14 @@ async def _start_healthcheck_app(
     host: str,
     port: int,
 ) -> web.AppRunner:
-    """Start the aiohttp app with /ready, /tunnels, /readyz routes.
+    """Start the aiohttp app with readiness and tunnel status routes.
 
     Returns the ``AppRunner`` so the caller can ``await
     runner.cleanup()`` on shutdown.
     """
     app = web.Application()
     app.router.add_get("/ready", _handle_ready)
+    app.router.add_get("/ready-public", _handle_ready_public)
     app.router.add_get("/tunnels", _handle_tunnels)
     app.router.add_get("/readyz", _handle_readyz)
     app[_STATE_KEY] = state
@@ -433,6 +632,84 @@ async def _handle_ready(request: web.Request) -> web.Response:
         },
         status=200,
     )
+
+
+def _handshake_age_is_fresh(handshake_at: datetime, now: datetime) -> bool:
+    """Return whether one handshake is strictly younger than the public limit.
+
+    Args:
+        handshake_at: Latest WireGuard handshake timestamp.
+        now: Instant captured after reading the handshake.
+
+    Returns:
+        True when ``now - handshake_at`` is strictly below
+        ``_PUBLIC_HANDSHAKE_MAX_AGE``. An age of exactly 180 seconds is stale.
+    """
+    return now - handshake_at < _PUBLIC_HANDSHAKE_MAX_AGE
+
+
+def _is_public_ready_candidate(running: _RunningTunnel, join: _PublicSocksJoin) -> bool:
+    """Return whether a running tunnel may satisfy public readiness.
+
+    The tunnel's SOCKS listen port must equal the proxy port of exactly one
+    enabled public SOCKS route, and its listener must be running. An
+    ambiguous port is logged and rejected. Matching the descriptor id to a
+    pool route id is not enough.
+
+    Args:
+        running: A tunnel the sidecar brought up.
+        join: Startup port join for the egress pool.
+
+    Returns:
+        True when the listener is up and its port is an unambiguous public
+        SOCKS route.
+    """
+    descriptor = running.loaded.descriptor
+    ambiguous = join.ambiguous_ports.get(descriptor.socks5_listen_port)
+    if ambiguous is not None:
+        logger.warning(
+            "sidecar: tunnel {} interface {} port {} matches multiple pool routes: {}",
+            descriptor.id,
+            descriptor.interface,
+            descriptor.socks5_listen_port,
+            ",".join(ambiguous),
+        )
+        return False
+    if not running.server.is_running():
+        return False
+    return descriptor.socks5_listen_port in join.admitted_ports
+
+
+async def _handle_ready_public(request: web.Request) -> web.Response:
+    """Report one public SOCKS listener with a recent WireGuard handshake.
+
+    A running tunnel qualifies when its ``socks5_listen_port`` equals the
+    proxy port of exactly one enabled public SOCKS route and that peer's
+    handshake age is strictly below ``_PUBLIC_HANDSHAKE_MAX_AGE`` after
+    the awaited counter read. Pool route ids are not compared to descriptor
+    ids. A tunnel that has never handshaked does not block another one.
+
+    Args:
+        request: The incoming ``/ready-public`` request.
+
+    Returns:
+        HTTP 200 with the qualifying descriptor id, or HTTP 503 when no
+        running public tunnel has a fresh handshake.
+    """
+    state = request.app[_STATE_KEY]
+    for running in state.running:
+        if not _is_public_ready_candidate(running, state.public_socks_join):
+            continue
+        descriptor = running.loaded.descriptor
+        try:
+            counters = await asyncio.to_thread(read_wg_transfer_counters, descriptor.interface)
+        except OSError:
+            logger.warning("sidecar: could not read public handshake for {}", descriptor.id)
+            continue
+        handshake = counters.latest_handshake_at if counters is not None else None
+        if handshake is not None and _handshake_age_is_fresh(handshake, datetime.now(UTC)):
+            return web.json_response({"ready": True, "tunnel_id": descriptor.id})
+    return web.json_response({"ready": False}, status=503)
 
 
 async def _handle_tunnels(request: web.Request) -> web.Response:

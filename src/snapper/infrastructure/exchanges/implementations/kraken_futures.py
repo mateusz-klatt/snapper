@@ -58,6 +58,7 @@ from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_krake
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_ticker
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_trade
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -128,6 +129,7 @@ from snapper.infrastructure.exchanges.kraken_rest_egress import futures_sdk_prox
 from snapper.infrastructure.exchanges.kraken_rest_egress import route_kraken_rest_sync_call
 from snapper.infrastructure.exchanges.kraken_sdk_patches import apply_kraken_ws_teardown_hardening
 from snapper.infrastructure.exchanges.kraken_sdk_patches import force_close_ws_client
+from snapper.infrastructure.exchanges.kraken_sdk_patches import start_kraken_ws
 from snapper.infrastructure.exchanges.native_balance_source import NativeBalanceProfileObservation
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyToken
 from snapper.infrastructure.exchanges.private_socket_authentication import PrivateRuntimeSelection
@@ -553,10 +555,12 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         """
         self._reopen_rest_pool()
         try:
-            await load_futures_public_markets(
-                dispatch=self._dispatch_blocking,
-                sync_call=self._load_public_markets_sync,
-                record_call=self._record_rest_call,
+            await load_market_catalog(
+                lambda: load_futures_public_markets(
+                    dispatch=self._dispatch_blocking,
+                    sync_call=self._load_public_markets_sync,
+                    record_call=self._record_rest_call,
+                )
             )
             self._market_client = Market(sandbox=self.sandbox)
             logger.info("Kraken Futures REST connection established")
@@ -1020,8 +1024,9 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             client = FuturesWSClient(callback=self._on_ws_message, sandbox=self.sandbox)
             self._ws_client = client
             try:
-                async with asyncio.timeout(_WS_CONNECT_TIMEOUT_S):
-                    await client.start()
+                await start_kraken_ws(
+                    client.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
+                )
                 logger.info("Kraken Futures WebSocket connected")
                 if self._subscription_cache:
                     await self._replay_subscriptions()

@@ -43,6 +43,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_equities import (
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.network.egress_pool import ensure_maintenance_egress_pool
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 from snapper.infrastructure.symbols.functions import native_to_kraken_equities_ws
 
@@ -396,6 +397,7 @@ async def load_futures(args: argparse.Namespace, writer: Writer, window: Window)
     mapping = await writer.repository.get_instrument_public_ids_by_symbols(
         set(symbols), "kraken_futures", now
     )
+    await ensure_maintenance_egress_pool(get_settings())
     client = KrakenFuturesExchangeClient()
     try:
         await client.connect()
@@ -471,6 +473,9 @@ async def equities_symbol(
 async def load_equities(args: argparse.Namespace, writer: Writer, window: Window) -> None:
     """Repair selected active FCM contracts; delisted ones have no venue bars.
 
+    Loads the public egress pool before the client is constructed so ticker
+    history cannot leave on the host route.
+
     Args:
         args: Optional native symbol filter.
         writer: Shared bounded insertion state, carrying the requested bar size.
@@ -483,6 +488,7 @@ async def load_equities(args: argparse.Namespace, writer: Writer, window: Window
     mapping = await writer.repository.get_instrument_public_ids_by_symbols(
         set(symbols), "kraken_equities", now
     )
+    await ensure_maintenance_egress_pool(get_settings())
     client = KrakenEquitiesExchangeClient()
     for symbol in symbols:
         if symbol not in mapping:

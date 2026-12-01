@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call as mock_call
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +30,11 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_context import executor_prefers_vpn
+from snapper.infrastructure.network.egress_context import resolve_egress_traffic
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 
 LiveRunner = Callable[[SimpleNamespace, list[str] | None], Awaitable[None]]
 
@@ -297,60 +303,59 @@ async def test_safe_get_ticker_uses_client_directly() -> None:
 
 @pytest.mark.asyncio
 async def test_safe_get_ticker_fallback_on_type_error() -> None:
-    """Verify safe_get_ticker falls back to CCXT on TypeError.
+    """Use a routed ticker retry.
 
-    Given: Client whose get_ticker raises TypeError (e.g., None timestamp).
-    When: safe_get_ticker is called.
-    Then: Falls back to CCXT fetch_ticker via asyncio.to_thread.
+    Given: The first call fails while parsing a timestamp.
+    When: The probe retries the ticker.
+    Then: Both calls use the same ticker API.
     """
+    expected = TickerSnapshot(symbol="BTC-EUR", bid=100, ask=101, last=100.5, timestamp=1)
     client = MagicMock()
-    client.get_ticker = AsyncMock(side_effect=TypeError("NoneType / float"))
-    client._ccxt_client = MagicMock()
-    with patch(
-        "scripts.test_live_orders.asyncio.to_thread",
-        new_callable=AsyncMock,
-        return_value={"bid": 100.0, "ask": 101.0, "last": 100.5, "timestamp": 1000},
-    ) as run_in_thread:
-        result = await safe_get_ticker(client, "BTC-EUR")
-    assert result.bid == 100.0
-    assert result.ask == 101.0
-    assert result.symbol == "BTC-EUR"
-    run_in_thread.assert_awaited_once_with(client._ccxt_client.fetch_ticker, "BTC/EUR")
+    client.get_ticker = AsyncMock(side_effect=[TypeError("NoneType / float"), expected])
+    assert await safe_get_ticker(client, "BTC-EUR") is expected
+    assert client.get_ticker.await_args_list == [
+        mock_call("BTC-EUR"),
+        mock_call("BTC-EUR", allow_missing_timestamp=True),
+    ]
 
 
 @pytest.mark.asyncio
 async def test_safe_get_ticker_fallback_uses_zero_for_missing_timestamp() -> None:
-    """Verify safe_get_ticker handles missing CCXT timestamps.
+    """Dispatch both ticker attempts through the Spot router.
 
-    Given: Client fallback data without a timestamp.
-    When: safe_get_ticker falls back to fetch_ticker.
-    Then: The returned ticker has timestamp zero.
+    Given: A Spot client returning a null timestamp.
+    When: The probe retries through the private route.
+    Then: The second response uses a zero timestamp.
     """
-    client = MagicMock()
-    client.get_ticker = AsyncMock(side_effect=TypeError("NoneType / float"))
-    client._ccxt_client = MagicMock()
-    with patch(
-        "scripts.test_live_orders.asyncio.to_thread",
-        new_callable=AsyncMock,
-        return_value={"bid": 100.0, "ask": 101.0, "last": 100.5},
-    ) as run_in_thread:
-        result = await safe_get_ticker(client, "BTC-EUR")
-    assert result.timestamp == 0.0
-    run_in_thread.assert_awaited_once_with(client._ccxt_client.fetch_ticker, "BTC/EUR")
+    client = KrakenExchangeClient()
+    payload = {"symbol": "BTC/EUR", "bid": 100, "ask": 101, "last": 100.5, "timestamp": None}
+    try:
+        with (
+            executor_egress_scope(
+                exchange="kraken", operation="live_order_probe", prefer_vpn=False
+            ),
+            patch.object(client._ccxt_client, "fetch_ticker", return_value=payload) as fetch,
+        ):
+            result = await safe_get_ticker(client, "BTC-EUR")
+        assert result.timestamp == 0.0
+        assert fetch.call_args_list == [mock_call("BTC/EUR"), mock_call("BTC/EUR")]
+    finally:
+        await client.disconnect()
 
 
 @pytest.mark.asyncio
-async def test_safe_get_ticker_reraises_type_error_without_ccxt_client() -> None:
-    """Verify safe_get_ticker reraises when fallback is unavailable.
+async def test_safe_get_ticker_propagates_retry_failure() -> None:
+    """Propagate a route error from the second ticker attempt.
 
-    Given: Client whose get_ticker raises TypeError and has no CCXT client.
-    When: safe_get_ticker is called.
-    Then: The original TypeError is raised.
+    Given: A timestamp error followed by a routing error.
+    When: The probe retries the ticker.
+    Then: The routing error propagates.
     """
     client = MagicMock()
-    client.get_ticker = AsyncMock(side_effect=TypeError("NoneType / float"))
-    client._ccxt_client = None
-    with pytest.raises(TypeError, match="NoneType / float"):
+    client.get_ticker = AsyncMock(
+        side_effect=[TypeError("NoneType / float"), AllRoutesQuarantinedError("route down")]
+    )
+    with pytest.raises(AllRoutesQuarantinedError, match="route down"):
         await safe_get_ticker(client, "BTC-EUR")
 
 
@@ -1236,6 +1241,11 @@ def test_main_runs_without_keys() -> None:
             return_value=mock_settings,
         ),
         patch("sys.argv", ["test_live_orders.py"]),
+        patch(
+            "scripts.test_live_orders.get_settings_service",
+            new_callable=AsyncMock,
+            return_value=MagicMock(get_setting=MagicMock(return_value=False)),
+        ),
     ):
         result = main()
     assert result == 0
@@ -1266,7 +1276,7 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
 
     Given: A selected runner that raises an exception.
     When: main executes the filtered exchange and scenario.
-    Then: It emits an ERROR fixture and still returns zero.
+    Then: It emits an ERROR fixture and returns one.
     """
 
     async def failing_runner(
@@ -1276,6 +1286,8 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
         """Raise an exception after verifying forwarded arguments."""
         assert settings.kraken_api_key == "key"
         assert scenarios == ["passive_buy"]
+        assert resolve_egress_traffic() == ("kraken", "private")
+        assert executor_prefers_vpn()
         raise RuntimeError("boom")
 
     mock_settings = _make_settings(kraken_api_key="key")
@@ -1287,9 +1299,16 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
         ),
         patch("scripts.test_live_orders.EXCHANGE_RUNNERS", {"kraken": failing_runner}),
         patch("sys.argv", ["test_live_orders.py", "kraken", "passive_buy"]),
+        patch("scripts.test_live_orders.get_settings_service", new_callable=AsyncMock) as load_db,
+        patch(
+            "scripts.test_live_orders.initialize_executor_egress",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as initialize_egress,
     ):
         result = main()
-    assert result == 0
+    initialize_egress.assert_awaited_once_with(load_db.return_value)
+    assert result == 1
     lines = _json_lines(capsys)
     assert len(lines) == 1
     assert lines[0]["exchange"] == "kraken"

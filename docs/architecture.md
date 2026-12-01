@@ -103,7 +103,7 @@ Persistence layer with SQLAlchemy:
     - `InstrumentSpec` — Instrument trading specifications (tick_size, margins, expiry_at, instrument_kind)
     - `UnderlyingAsset` — Canonical asset identity (e.g., S&P 500, Gold) linking instruments across exchanges
     - `InstrumentUnderlyingMapping` — Temporal link from instrument to underlying (exact/derivative/proxy)
-    - `MarketSnapshot` — Real-time market data snapshots
+    - `MarketSnapshot` — Whole-market snapshots used for research
     - `InstrumentFeedHealth` — Current per-symbol feed-health snapshot
       keyed by coordinator, exchange, native symbol, stream kind, and timeframe
     - `UserLoginEvent` — Authentication event log
@@ -146,7 +146,7 @@ Persistence layer with SQLAlchemy:
 - **DatabaseRepository** (`repository.py`) — Sync access for scripts, archiver, and background updaters
 - **CandleCacheArchiver** (`archiver.py`) — Exports active candle data to polygon-compatible CSV cache files per exchange/archive_symbol
 - **EventArchiver** (`archiver.py`) — Exports append-only event rows (Tick, Trade, Signal, Execution, Telemetry, Control) to per-day CSV archive files with full temporal metadata, merge/dedup, and optional purge. Execution *purge* is refused (`ExecutionPurgeUnsupportedError`): deciding which execution rows are purgeable requires reading active anchor watermarks and per-scope `max(scope_sequence)` tips, but the archiver's reads and its delete are separate transactions in a separate process, serialized against the spot reconciliation anchor writer by nothing. An anchor committing between the protection read and the delete would strand rows above a live watermark and fail the counted range proof closed forever against an immutable anchor, so a filtered purge is only as sound as a lock that does not exist. Executions still export to CSV in full; only the DB delete is refused, and `executions` is rejected from `RETENTION_POLICIES` at import. Lifting the refusal requires one cross-process lock shared from anchor capture through anchor commit and by the protection-plus-delete path. Execution exports include the full scope plane (`wallet_public_id`, `exchange`, `mode`, `scope_sequence`); execution *restore* is likewise refused (`ExecutionRestoreUnsupportedError`) because the generic audit restore bypasses the execution fence and counter protocol — an anchor-aware offline reconstruction protocol is a prerequisite. These process-level refusals are backed by a **physical append-only trigger** on `executions` (`ledger_triggers.py`): on both dialects `UPDATE` and `DELETE` (and, on PostgreSQL, `TRUNCATE`) are rejected at the database with an `append-only` error through any channel — ORM, Core, raw `text()` SQL, `quoted_name(quote=False)` identifier injection, or a console on the same connection — while `INSERT` stays permitted so the fenced `max+1` ingest keeps working. The Python-layer `_guard_immutable_ledger` remains the fast, legible refusal for the six generic ORM mutation primitives; the trigger is the theorem that closes the raw-SQL / raw-identifier hole no target-parameter guard can reach. It installs from a single source both ways the table is ever built: an `after_create` DDL event on `Execution.__table__` (every `create_all`-built database) and migration 0030 (the already-existing production table), so the DDL is byte-identical by construction
-- **CandleAuditArchiver** (`archiver.py`) — Exports all candle SCD2 versions (closed + active) with full temporal metadata, grouped by open_at date
+- **CandleAuditArchiver** (`archiver.py`) — Exports candle SCD2 versions with full temporal metadata, grouped by `open_at` date. Closed-only exports can select a half-open UTC window on `known_to` and purge the exact versions after durable CSV publication.
 - **StateArchiver** (`archiver.py`) — Generic archiver for state-SCD2 tables (Order, Position, Instrument, Setting, Symbol, etc.) with closed_only filtering and Symbol anchor row protection
 - **Archive symbol resolution** (`archive_symbols.py`) — Stable filesystem-safe symbol naming derived from Symbol anchor rows, with seniority-based collision handling
 
@@ -710,6 +710,13 @@ Business logic:
   `RETENTION_DRY_RUN` forces export-without-purge; `executions`
   is rejected at import (append-only — the archiver refuses its purge)
 
+Migration 0076 supports `candles-audit` close-time windows with a partial
+`(instrument_public_id, timeframe, known_to)` index on closed versions. Each
+instrument and timeframe lookup can range-scan `known_to` within eligible
+candle partitions. For a large PostgreSQL deployment, prebuild
+matching leaf indexes concurrently before applying 0076 in a quiet window.
+Creating the parent index takes write-blocking locks until commit.
+
 ### Infrastructure (`src/snapper/infrastructure/`)
 
 External integrations:
@@ -900,7 +907,7 @@ candles             -- OHLCV data
 shadow_candles      -- A/B shadow plane for trade-built 1m candles
 ticks               -- Real-time price snapshots
 trades              -- Transaction history
-market_snapshots    -- Real-time market data (SCD2 per instrument, one active row each)
+market_snapshots    -- Research snapshots (SCD2 per instrument, one active row each)
 instrument_feed_health -- Current per-symbol feed health snapshots
 
 -- Trading (joined to instruments via instrument_public_id)
@@ -1732,16 +1739,14 @@ Deploy notes (see `docker-compose.yml` `snapper-feed` service):
   direct-first and never traverses the public allow-list. Private idempotent
   REST reads and the next private WebSocket reconnect may use
   `private_fallback_route_id` when direct is unavailable; private REST
-  mutations remain direct-only. Public/market-data traffic instead egresses through
-  the per-venue `snapper-egress` SOCKS5/WireGuard routes, selected from the
-  `EgressPool` by the exchange allow-list (`egress_pool.py`). The API process
-  initializes its own process-local pool from `egress_pool`; API-side Kraken
-  public REST reads may use that pool when configured. Feed-publisher public
-  routing is gated separately: by default feed publishers dial exchanges
-  directly. Set `feed_egress_enabled=true` and restart `snapper-feed` to enable
-  `snapper-egress` routing for feed traffic, then confirm publisher connections
-  use the configured `snapper-egress` SOCKS routes. See
-  `docs/snapper-egress.md` for the sidecar deployment model. Each pool-bearing
+  mutations on Kraken remain direct-only. Kraken and Walutomat public traffic uses
+  `snapper-egress` SOCKS5/WireGuard routes. The pool prefers exchange pins,
+  then considers other healthy VPNs. A public request with no eligible VPN
+  receives a typed refusal, and feed startup and Kraken SDK reconnects wait
+  in-process. The API loads its pool from `egress_pool` and publisher
+  subprocesses load their own pools when `feed_egress_enabled=true`. See
+  the [egress runbook](snapper-egress.md) for public tunnel readiness and
+  deploy order. Each pool-bearing
   process publishes a read-only `system.egress.snapshot` frame on the
   heartbeat cadence; the API process subscribes to those frames and merges the
   latest per-container snapshots into `GET /api/health/egress` for
@@ -2018,10 +2023,9 @@ feed, tokenized assets and Kraken Futures, and the remaining accounting work.
   the first active Kraken Spot `api_key_secret` wallet credential when the
   setting is empty, and connects to `wss://ws-equities-auth.kraken.com/?f`;
   subscribe params receive the token in memory only. Mint, credential, or
-  autolookup failure falls back to the public delayed URL. Under
-  `feed_egress_enabled=true`, the token mint is
-  classified as public `kraken_equities` market-data traffic so it uses the
-  same egress-pool route as the authenticated Equities WebSocket, preserving
+  autolookup failure falls back to the public delayed URL. The token mint
+  uses the public `kraken_equities` route selection shared with the
+  authenticated Equities WebSocket, preserving
   source-IP consistency for tokens that may be IP-bound. The outer envelope's
   `delayed` flag propagates onto every `TickData.is_delayed` value so ZMQ
   subscribers can distinguish delayed and realtime frames.

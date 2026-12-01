@@ -355,7 +355,14 @@ async def test_futures_resolves_active_instruments_and_disconnects(
     repo = _repo()
     repo.get_exchange_instruments = AsyncMock(return_value=["BTC-USD-PERP", "MISSING"])
     repo.get_instrument_public_ids_by_symbols = AsyncMock(return_value={"BTC-USD-PERP": "iid"})
-    client = MagicMock(connect=AsyncMock(), disconnect=AsyncMock())
+    initialize = AsyncMock()
+
+    async def connect() -> None:
+        """Require the maintenance pool before the first venue call."""
+        initialize.assert_awaited_once_with(repair.get_settings())
+
+    client = MagicMock(connect=AsyncMock(side_effect=connect), disconnect=AsyncMock())
+    monkeypatch.setattr(repair, "ensure_maintenance_egress_pool", initialize)
     monkeypatch.setattr(repair, "KrakenFuturesExchangeClient", lambda: client)
     process = AsyncMock()
     monkeypatch.setattr(repair, "futures_symbol", process)
@@ -382,6 +389,7 @@ async def test_run_prints_counts_and_disposes_repository(
     monkeypatch.setattr(repair, "get_repository", lambda url: repo)
     monkeypatch.setattr(repair, "load_archive", AsyncMock())
     monkeypatch.setattr(repair, "load_futures", AsyncMock())
+    monkeypatch.setattr(repair, "ensure_maintenance_egress_pool", AsyncMock())
     assert await repair.run(_args(source=source)) == repair.Totals()
     assert "rows_in_window=0 absent=0 already_present=0" in capsys.readouterr().out
     repo.engine.dispose.assert_awaited_once()
@@ -539,6 +547,7 @@ async def test_futures_fetch_failures_continue_but_database_failures_abort(
         return_value={"BAD": "bad", "GOOD": "good"}
     )
     client = MagicMock(connect=AsyncMock(), disconnect=AsyncMock())
+    monkeypatch.setattr(repair, "ensure_maintenance_egress_pool", AsyncMock())
     monkeypatch.setattr(repair, "KrakenFuturesExchangeClient", lambda: client)
     failure = (
         OperationalError("write", None, Exception("locked"))
@@ -726,10 +735,13 @@ async def test_load_equities_keeps_unmapped_and_failed_symbols_visible(
     repo = _repo()
     repo.get_exchange_instruments = AsyncMock(return_value=["ESZ6-CME", "MISSING"])
     repo.get_instrument_public_ids_by_symbols = AsyncMock(return_value={"ESZ6-CME": "iid"})
+    initialize = AsyncMock()
+    monkeypatch.setattr(repair, "ensure_maintenance_egress_pool", initialize)
     monkeypatch.setattr(repair, "KrakenEquitiesExchangeClient", MagicMock)
     monkeypatch.setattr(repair, "equities_symbol", AsyncMock(side_effect=RuntimeError("down")))
     writer = repair.Writer(cast(Repository, repo), 2, False, timeframe="1h")
     await repair.load_equities(_args(symbol=symbol), writer, _BAR_WINDOW)
+    initialize.assert_awaited_once_with(repair.get_settings())
     assert writer.totals.unmapped == {"MISSING"}
     assert writer.totals.failed_symbols == (set() if symbol else {"ESZ6-CME"})
     assert writer.totals.errors == (0 if symbol else 1)
@@ -747,12 +759,15 @@ async def test_load_equities_stops_on_database_failure(
     repo = _repo()
     repo.get_exchange_instruments = AsyncMock(return_value=["ESZ6-CME"])
     repo.get_instrument_public_ids_by_symbols = AsyncMock(return_value={"ESZ6-CME": "iid"})
+    initialize = AsyncMock()
+    monkeypatch.setattr(repair, "ensure_maintenance_egress_pool", initialize)
     monkeypatch.setattr(repair, "KrakenEquitiesExchangeClient", MagicMock)
     failure = DBAPIError("insert", {}, RuntimeError("down"))
     monkeypatch.setattr(repair, "equities_symbol", AsyncMock(side_effect=failure))
     writer = repair.Writer(cast(Repository, repo), 2, False, timeframe="1h")
     with pytest.raises(DBAPIError):
         await repair.load_equities(_args(), writer, _BAR_WINDOW)
+    initialize.assert_awaited_once_with(repair.get_settings())
 
 
 @pytest.mark.parametrize(
