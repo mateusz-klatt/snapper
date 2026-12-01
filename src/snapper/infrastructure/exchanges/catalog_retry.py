@@ -13,6 +13,9 @@ from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.network.egress_context import EgressIdentity
 from snapper.infrastructure.network.egress_context import current_egress_identity
 
+CATALOG_RETRY_DELAY_SECONDS = 5
+_catalog_retry_sleep = asyncio.sleep
+
 
 class EmptyMarketCatalogError(ConnectionError):
     """The venue responded successfully but supplied no trading pairs."""
@@ -66,8 +69,9 @@ async def load_market_catalog[CatalogT](load: Callable[[], Awaitable[CatalogT]])
             requests.exceptions.Timeout,
         ) as exc:
             logger.warning(
-                "{} executor catalog unavailable ({}), retrying in 5s",
+                "{} executor catalog unavailable ({}), retrying in {}s",
                 identity.exchange,
                 type(exc).__name__,
+                CATALOG_RETRY_DELAY_SECONDS,
             )
-            await asyncio.sleep(5)
+            await _catalog_retry_sleep(CATALOG_RETRY_DELAY_SECONDS)

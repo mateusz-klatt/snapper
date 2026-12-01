@@ -8002,7 +8002,9 @@ async def test_executor_retries_walutomat_proxy_error_and_empty_catalog(
         ]
     )
     sleep = AsyncMock()
-    monkeypatch.setattr("snapper.infrastructure.exchanges.catalog_retry.asyncio.sleep", sleep)
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges.catalog_retry._catalog_retry_sleep", sleep
+    )
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: stub)
     client = WalutomatExchangeClient()
     with executor_egress_scope(
@@ -8010,7 +8012,7 @@ async def test_executor_retries_walutomat_proxy_error_and_empty_catalog(
     ):
         async with client:
             assert client.get_supported_pairs() == ["EUR-PLN"]
-    assert sleep.await_count == 2
+    assert [awaited.args for awaited in sleep.await_args_list] == [(5,), (5,)]
 
 
 async def test_walutomat_connect_preserves_public_route_refusal(

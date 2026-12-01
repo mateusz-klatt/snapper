@@ -324,7 +324,9 @@ async def test_spot_retries_catalog_through_circuit_cooldown(
         if len(delays) == 2:
             client._circuit_open_until = 0
 
-    monkeypatch.setattr("snapper.infrastructure.exchanges.catalog_retry.asyncio.sleep", cool_down)
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges.catalog_retry._catalog_retry_sleep", cool_down
+    )
     with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=False):
         async with client:
             assert catalog.call_count == 4
