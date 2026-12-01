@@ -350,8 +350,9 @@ class EgressPool(EgressPoolBase):
         with self._locked_with_warnings() as warnings:
             selection = self._pick_locked(preferred_route, exchange, now, effective_traffic_class)
             if traffic_class == "executor_vpn":
-                if selection is None:
-                    raise AllRoutesQuarantinedError(f"no executor VPN route for {exchange}")
+                selection = self._complete_executor_vpn_selection_locked(
+                    selection, exchange, warnings
+                )
             elif effective_traffic_class == "public":
                 selection = self._complete_public_selection_locked(
                     selection, exchange, purpose, now, warnings
@@ -379,7 +380,7 @@ class EgressPool(EgressPoolBase):
                 "egress_pool: selected route exchange={} traffic_class={} purpose={} "
                 "route_id={} route_kind={} is_fallback={} proxy_url={} pid={} host={}",
                 exchange,
-                effective_traffic_class,
+                "executor_vpn" if traffic_class == "executor_vpn" else effective_traffic_class,
                 purpose,
                 route_id,
                 route_kind,
@@ -397,6 +398,21 @@ class EgressPool(EgressPoolBase):
             connection_kind=effective_connection_kind,
             target_host=normalized_host,
         )
+
+    def _complete_executor_vpn_selection_locked(
+        self, selection: RouteSelection | None, exchange: str, warnings: list[_PoolWarning]
+    ) -> RouteSelection:
+        """Report exchange pin overrides using the public pool's selection policy."""
+        if selection is None:
+            raise AllRoutesQuarantinedError(f"no executor VPN route for {exchange}")
+        if not self._exchange_allows_locked(selection.state, exchange):
+            warnings.append(
+                (
+                    "egress_pool: using unpinned executor VPN route exchange={} route_id={}",
+                    (exchange, selection.state.config.id),
+                )
+            )
+        return selection
 
     def _begin_public_wait_locked(self, exchange: str, warnings: list[_PoolWarning]) -> None:
         """Start one wait episode per exchange, including concurrent callers."""
@@ -1298,6 +1314,33 @@ async def initialize_executor_egress(settings_service: SettingsService | None) -
     return True
 
 
+_EXECUTOR_VPN_FALLBACK_LOG_LOCK = threading.Lock()
+_EXECUTOR_VPN_FALLBACK_LOG_TIMES: dict[tuple[str, str], float] = {}
+_EXECUTOR_VPN_FALLBACK_LOG_INTERVAL_S = 60.0
+
+
+def warn_executor_vpn_fallback(exchange: str, reason: str) -> None:
+    """Log the private fallback at most once per minute for each venue and reason.
+
+    Args:
+        exchange: Venue whose request will use the private route.
+        reason: Stable reason for using private egress.
+    """
+    key = (exchange, reason)
+    with _EXECUTOR_VPN_FALLBACK_LOG_LOCK:
+        now = monotonic()
+        if (
+            now
+            < _EXECUTOR_VPN_FALLBACK_LOG_TIMES.get(key, -float("inf"))
+            + _EXECUTOR_VPN_FALLBACK_LOG_INTERVAL_S
+        ):
+            return
+        _EXECUTOR_VPN_FALLBACK_LOG_TIMES[key] = now
+    logger.warning(
+        "egress_pool: executor VPN fallback to private exchange={} reason={}", exchange, reason
+    )
+
+
 def reserve_executor_vpn(
     exchange: str, purpose: Literal["websocket", "http"], target_host: str | None
 ) -> EgressReservation | None:
@@ -1315,6 +1358,7 @@ def reserve_executor_vpn(
         return None
     pool = get_egress_pool()
     if pool is None:
+        warn_executor_vpn_fallback(exchange, "pool-unconfigured")
         return None
     try:
         return pool.reserve(
@@ -1324,6 +1368,7 @@ def reserve_executor_vpn(
             traffic_class="executor_vpn",
         )
     except AllRoutesQuarantinedError:
+        warn_executor_vpn_fallback(exchange, "no-eligible-vpn-route")
         return None
 
 

@@ -1,6 +1,7 @@
 """Tests for Kraken REST egress routing and order-safety policy."""
 
 import errno
+import ssl
 import threading
 from collections.abc import Callable
 from datetime import UTC
@@ -30,6 +31,7 @@ from snapper.infrastructure.exchanges.kraken_rest_egress import (
 )
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
+from snapper.infrastructure.exchanges.kraken_rest_egress import _is_executor_vpn_presend_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import _is_proxy_hop_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
 from snapper.infrastructure.exchanges.kraken_rest_egress import classify_kraken_rest_operation
@@ -140,13 +142,18 @@ def test_executor_opt_in_routes_rest_and_ws_with_private_fallback(vpn_available:
     When: The executor uses REST and acquires its execution socket route.
     Then: Reads and writes use the available VPN or fall back to private before dispatch.
     """
-    pool = configure_egress_pool(_private_fallback_config(), public_direct_allowed=True)
+    config = _private_fallback_config().model_copy(update={"on_all_quarantined": "raise"})
+    pool = configure_egress_pool(config, public_direct_allowed=True)
     assert pool is not None
     expected = "socks5h://ie:1081" if vpn_available else None
     if not vpn_available:
         reservation = pool.reserve(exchange="kraken", purpose="http")
         reservation.quarantine(30, reason="http-connect-error")
         reservation.release()
+        for route in ("default", "pl"):
+            pool._quarantine_route(
+                route, datetime.now(UTC) + timedelta(seconds=30), "ws-connect-error"
+            )
     client = _FakeCcxtClient()
     kinds: tuple[KrakenRestOperationKind, ...] = ("public_read", "private_mutation")
     with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=True):
@@ -161,9 +168,85 @@ def test_executor_opt_in_routes_rest_and_ws_with_private_fallback(vpn_available:
             )
             assert result == expected
         ws = _reserve_ws_route(pool, "kraken", "private", "ws-auth.kraken.com")
+        assert ws is not None
         assert ws.proxy_url == expected
         ws.release()
     assert not pool.is_waiting_for_public_vpn("kraken")
+
+
+@pytest.mark.parametrize("failure", ["connect", "tls", "proxy", "read", "unproven-proxy"])
+def test_executor_mutation_retry_requires_presend_failure(failure: str) -> None:
+    """Retry a signed mutation once only when the VPN failed before sending.
+
+    Given: An opted-in executor and an error on the VPN.
+    When: A signed REST mutation runs.
+    Then: Proven setup failures get one private attempt and ambiguous errors escape.
+    """
+    configure_egress_pool(_private_fallback_config())
+    target = _FakeCcxtClient()
+    routes: list[str | None] = []
+    connection = MagicMock(is_closed=True, connect=MagicMock(side_effect=ssl.SSLError("handshake")))
+    tls_pool = urllib3.HTTPSConnectionPool("api.kraken.com")
+    read_timeout = requests.exceptions.ReadTimeout("response lost")
+    read_timeout.__cause__ = OSError(errno.ETIMEDOUT, "socket timed out")
+    failures = {
+        "connect": requests.exceptions.ConnectTimeout("connect"),
+        "read": read_timeout,
+        "unproven-proxy": requests.exceptions.ProxyError("without setup evidence"),
+    }
+
+    def submit() -> str:
+        """Simulate a mutation and record egress for each invocation."""
+        routes.append(target.session.proxies.get("https"))
+        if routes[-1] is not None:
+            if failure == "tls":
+                tls_pool._validate_conn(connection)
+            elif failure == "proxy":
+                tls_pool._prepare_proxy(connection)
+            else:
+                raise failures[failure]
+        return "accepted"
+
+    def run() -> str:
+        """Route the simulated signed order."""
+        return route_kraken_rest_sync_call(
+            exchange="kraken",
+            operation="create_order",
+            kind="private_mutation",
+            target=ccxt_proxy_target(target),
+            proxy_lock=threading.Lock(),
+            sync_call=submit,
+        )
+
+    with executor_egress_scope(exchange="kraken", operation="client_lifecycle", prefer_vpn=True):
+        if failure in ("connect", "tls", "proxy"):
+            assert run() == "accepted"
+            assert routes == ["socks5h://ie:1081", None]
+        else:
+            with pytest.raises(type(failures[failure])):
+                run()
+            assert routes == ["socks5h://ie:1081"]
+
+
+def test_executor_does_not_retry_a_failure_while_following_redirect() -> None:
+    """A later connection error cannot prove the original request was never sent.
+
+    Given: Requests already entered redirect processing.
+    When: The redirect path raises a connect timeout.
+    Then: The executor refuses to classify the original request as replayable.
+    """
+    session = requests.Session()
+    with (
+        pytest.raises(requests.exceptions.ConnectTimeout) as exc,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        monkeypatch.setattr(
+            session,
+            "get_redirect_target",
+            MagicMock(side_effect=requests.exceptions.ConnectTimeout()),
+        )
+        next(session.resolve_redirects(requests.Response(), requests.PreparedRequest()))
+    assert not _is_executor_vpn_presend_error(exc.value)
 
 
 def test_executor_vpn_opt_in_without_pool_uses_direct() -> None:

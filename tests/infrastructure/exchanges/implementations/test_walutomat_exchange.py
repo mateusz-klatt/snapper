@@ -35,6 +35,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.implementations.walutomat import WALUTOMAT_MAX_RELATIVE_SPREAD
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
@@ -55,6 +56,7 @@ from snapper.infrastructure.exchanges.implementations.walutomat import walutomat
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatBestOffer
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketPair
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketResponse
+from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
@@ -6131,6 +6133,34 @@ class TestWalutomatAmbiguousSubmitClassification:
         with pytest.raises(httpx.HTTPStatusError):
             await client.create_order(submit_request)
 
+    @pytest.mark.parametrize("status", [307, 400])
+    async def test_cancel_redirect_is_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch, status: int
+    ) -> None:
+        """Treat a redirect from the cancel endpoint as an unknown outcome.
+
+        Given: A signed cancel response that is a redirect or an authoritative rejection.
+        When: The client interprets the response.
+        Then: Only the redirect is elevated to ambiguous cancellation.
+        """
+        client = self._client(monkeypatch, [_StatusErrorResponse(status)])
+        expected = AmbiguousOrderCancelError if status == 307 else httpx.HTTPStatusError
+        with pytest.raises(expected):
+            await client.cancel_order("order-1", "EUR-PLN")
+
+    async def test_submit_redirect_is_ambiguous(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Preserve submit correlation when the redirect leaves the outcome unclear.
+
+        Given: A signed submit that receives a 307 response.
+        When: The client interprets the response.
+        Then: An ambiguous submit is raised with the original client order ID.
+        """
+        client = self._client(monkeypatch, [_StatusErrorResponse(307)])
+        with pytest.raises(AmbiguousOrderSubmitError) as error:
+            await client.create_order(self._request())
+        assert error.value.client_order_id == "amb-w1"
+        assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+
     @pytest.mark.asyncio
     async def test_unparseable_success_body_is_wrapped(
         self, monkeypatch: pytest.MonkeyPatch
@@ -7931,19 +7961,27 @@ async def test_walutomat_rejects_redirect_without_following_location(
             assert hosts == ["user.walutomat.pl", redirect_host]
 
 
-async def test_empty_walutomat_catalog_is_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject an empty startup catalog.
+@pytest.mark.parametrize("owner", ["publisher", "one-shot"])
+async def test_empty_walutomat_catalog_is_ready_outside_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+) -> None:
+    """Preserve empty-catalog connection behavior for public consumers.
 
     Given: MarketBrief responds with HTTP 200 and an empty catalog.
-    When: The client connects.
-    Then: The connection fails and the client remains stopped.
+    When: A publisher or one-shot connects.
+    Then: The connection succeeds and the pair lookup still reports no data.
     """
     stub = StubAsyncClient(get_responses=[StubResponse([])])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: stub)
     client = WalutomatExchangeClient()
-    with pytest.raises(ConnectionError, match="catalog is empty"):
-        await client.connect()
-    assert not client._running
+    with egress_identity(
+        exchange="walutomat", traffic_class="public", owner=owner, operation="client_lifecycle"
+    ):
+        async with client:
+            assert client._running
+            with pytest.raises(RuntimeError, match="No data available"):
+                client.get_supported_pairs()
     assert stub.closed
 
 

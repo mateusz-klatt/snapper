@@ -236,8 +236,9 @@ Routing depends on the reservation's **traffic class**
   database setting `executor_egress_via_vpn_pool` to the JSON boolean
   `true` and restart the executor processes to prefer the VPN pool for
   this traffic. The setting defaults to `false`. When no eligible VPN
-  route is available, the executor uses its private route so the public
-  pool's availability does not gate startup or order submission.
+  route is available, the executor uses its private route. For HTTP, a
+  proven VPN connection-setup failure permits one private attempt. Ambiguous
+  HTTP failures follow the venue's existing outcome handling.
 
 Then enable the feed gate (DB setting `feed_egress_enabled=true`) if
 not already on, and restart both the API and the feed tier — the feed

@@ -57,6 +57,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
@@ -5713,6 +5714,49 @@ class TestCancelReplaceHandlers:
         )
         await service_any._process_cancel(cancel_envelope)
         service_any._publish_cancel_event.assert_awaited_with(cancel_envelope, "rejected")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["cancelled", "open", "unavailable"])
+    async def test_ambiguous_cancel_uses_readback(
+        self, monkeypatch: pytest.MonkeyPatch, status: str
+    ) -> None:
+        """Resolve a cancel only from venue read-back evidence.
+
+        Given: A cancellation with an ambiguous outcome.
+        When: Read-back confirms cancellation, reports open, or fails.
+        Then: The executor emits confirmed cancellation or keeps the outcome unknown.
+        """
+        service = DummyExecutor(MagicMock())
+        read_status = (
+            ExchangeOrderStatusEnum.CANCELED
+            if status == "cancelled"
+            else ExchangeOrderStatusEnum.OPEN
+        )
+        read_back = AsyncMock(return_value=SimpleNamespace(status=read_status))
+        if status == "unavailable":
+            read_back.side_effect = ConnectionError("read-back offline")
+        mutation = AsyncMock(side_effect=AmbiguousOrderCancelError("redirect"))
+        service.exchange_client = MagicMock(cancel_order=mutation, get_order=read_back)
+        publish = AsyncMock()
+        finalize = AsyncMock()
+        monkeypatch.setattr(service, "_publish_cancel_event", publish)
+        monkeypatch.setattr(service, "_finalize_successful_cancel", finalize)
+        cancel = OrderCancelData(
+            session_id="",
+            sequence_id=0,
+            public_id="cancel-id",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="EUR-PLN",
+            exchange_order_id="order-1",
+            client_order_id="client-1",
+        )
+        await service._process_cancel(cancel)
+        mutation.assert_awaited_once_with("order-1", "EUR-PLN")
+        read_back.assert_awaited_once_with("order-1", "EUR-PLN")
+        expected = OrderEventEnum.CANCELLED if status == "cancelled" else OrderEventEnum.UNKNOWN
+        publish.assert_awaited_once_with(cancel, expected)
+        assert finalize.await_count == int(status == "cancelled")
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")

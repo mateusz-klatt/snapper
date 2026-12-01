@@ -1,7 +1,6 @@
 """Cross-venue exchange error types shared by executor and venue clients.
 
-The single class here exists for one reason: order submission is the
-only non-idempotent venue mutation in the system, and its transport
+Order submission is the only non-idempotent venue mutation in the system. Its transport
 failures split into two safety classes that demand opposite handling.
 A failure that provably happened BEFORE the request left the process
 (credentials missing, circuit breaker open, symbol mapping error) may
@@ -17,6 +16,10 @@ else keeps its native type. The executor maps the wrapper to the
 non-terminal UNKNOWN order event and venue verification instead of the
 REJECTED path.
 """
+
+
+class AmbiguousOrderCancelError(RuntimeError):
+    """A cancel may have reached the venue and must be reconciled by order ID."""
 
 
 class AmbiguousOrderSubmitError(RuntimeError):

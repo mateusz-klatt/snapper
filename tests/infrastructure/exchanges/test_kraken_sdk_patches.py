@@ -102,6 +102,7 @@ from snapper.infrastructure.exchanges.kraken_sdk_patches import log_kraken_sdk_p
 from snapper.infrastructure.network import egress_pool
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
 from snapper.infrastructure.network.egress_context import egress_identity
+from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
@@ -4399,6 +4400,25 @@ def test_private_ws_refusal_does_not_pause_public_timeout(monkeypatch: pytest.Mo
     dial.assert_not_called()
     report.assert_not_called()
     assert not pool.is_waiting_for_public_vpn("kraken")
+
+
+@pytest.mark.parametrize("installed_empty", [False, True])
+def test_opted_in_executor_ws_dials_direct_without_vpn(
+    monkeypatch: pytest.MonkeyPatch, installed_empty: bool
+) -> None:
+    """Keep executor WebSockets on the private IP if the pool cannot supply VPN.
+
+    Given: VPN opt-in with either an absent or empty pool.
+    When: The SDK dials a private socket.
+    Then: The dial receives proxy=None even when no route can be reserved.
+    """
+    pool = EgressPool(EgressPoolConfig()) if installed_empty else None
+    monkeypatch.setattr(kraken_sdk_patches, "get_egress_pool", lambda: pool)
+    monkeypatch.setattr("snapper.infrastructure.network.egress_pool.get_egress_pool", lambda: pool)
+    dial = MagicMock()
+    with executor_egress_scope(exchange="kraken", operation="order_ws", prefer_vpn=True):
+        _wrap_connect_factory(dial)("wss://example.com")
+    assert dial.call_args.kwargs["proxy"] is None
 
 
 async def test_public_dev_ws_dials_direct_and_quarantines_only_the_dev_route() -> None:

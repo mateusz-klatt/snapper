@@ -33,10 +33,12 @@ import httpx
 from loguru import logger
 
 from snapper.infrastructure.network.egress_context import TrafficClass
+from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
+from snapper.infrastructure.network.egress_pool import warn_executor_vpn_fallback
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 
 _HTTP_CONNECT_ERROR_QUARANTINE_S: float = 60.0
@@ -123,13 +125,32 @@ class PooledAsyncTransport(httpx.AsyncBaseTransport):
                 still released in the ``finally`` block.
         """
         exchange_name, scoped_class = resolve_egress_traffic(self._default_exchange_tag)
-        reservation = self._reserve_route(
-            exchange_name, self._traffic_class or scoped_class, request
+        traffic_class = self._traffic_class or scoped_class
+        if traffic_class == "private" and executor_prefers_vpn():
+            return await self._send_executor_request(exchange_name, request)
+        return await self._send_request(
+            request, self._reserve_route(exchange_name, traffic_class, request)
         )
+
+    async def _send_executor_request(self, exchange: str, request: httpx.Request) -> httpx.Response:
+        """Retry only HTTPX connection setup errors on the private transport."""
+        vpn = reserve_executor_vpn(exchange, "http", request.url.host)
+        if vpn is not None:
+            try:
+                return await self._send_request(request, vpn)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+                warn_executor_vpn_fallback(exchange, "pre-send-vpn-failure")
+        return await self._send_request(request, None)
+
+    async def _send_request(
+        self, request: httpx.Request, reservation: EgressReservation | None
+    ) -> httpx.Response:
+        """Send via a reservation or direct; quarantine and release borrowed routes."""
         if reservation is None:
             direct_transport = self._get_or_create_transport(None)
             return await direct_transport.handle_async_request(request)
 
+        exchange_name = reservation.exchange
         try:
             transport = self._get_or_create_transport(reservation.proxy_url)
             return await transport.handle_async_request(request)
@@ -164,9 +185,6 @@ class PooledAsyncTransport(httpx.AsyncBaseTransport):
         """Use the same executor routing for market data and signed HTTP requests."""
         pool = get_egress_pool()
         if traffic_class == "private":
-            vpn = reserve_executor_vpn(exchange, "http", request.url.host)
-            if vpn is not None:
-                return vpn
             if pool is None or pool.size() == 0:
                 return None
         else:

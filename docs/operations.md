@@ -1106,7 +1106,8 @@ startup and order submission are independent of public VPN readiness.
 To prefer a VPN route for executor traffic, set the standalone database
 setting `executor_egress_via_vpn_pool` to the JSON boolean `true` and
 restart the executors. The default is `false`. Keep the private route
-whitelisted for use when the VPN pool has no eligible route.
+whitelisted for use when the pool has no eligible VPN route or the VPN
+fails before an HTTP request is sent.
 
 #### Dev-only public direct access
 

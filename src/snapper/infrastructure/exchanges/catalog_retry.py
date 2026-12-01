@@ -10,11 +10,28 @@ import requests
 from loguru import logger
 
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.network.egress_context import EgressIdentity
 from snapper.infrastructure.network.egress_context import current_egress_identity
 
 
 class EmptyMarketCatalogError(ConnectionError):
     """The venue responded successfully but supplied no trading pairs."""
+
+
+def executor_catalog_startup_identity() -> EgressIdentity | None:
+    """Identify a long-running executor's catalog load.
+
+    Returns:
+        The executor startup identity, or None for publishers and one-shots.
+    """
+    identity = current_egress_identity()
+    if (
+        identity is not None
+        and identity.owner == "executor"
+        and identity.operation == "client_lifecycle"
+    ):
+        return identity
+    return None
 
 
 async def load_market_catalog[CatalogT](load: Callable[[], Awaitable[CatalogT]]) -> CatalogT:
@@ -33,8 +50,8 @@ async def load_market_catalog[CatalogT](load: Callable[[], Awaitable[CatalogT]])
     Raises:
         Exception: A nonretryable error, or any error for a one-shot caller.
     """
-    identity = current_egress_identity()
-    if identity is None or identity.owner != "executor" or identity.operation != "client_lifecycle":
+    identity = executor_catalog_startup_identity()
+    if identity is None:
         return await load()
     while True:
         try:
