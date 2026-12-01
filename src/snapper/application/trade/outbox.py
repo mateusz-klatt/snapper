@@ -141,6 +141,21 @@ class _ScanState:
     stop_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class _ScanSweep:
+    """Active round-robin keyset sweep carried across capped polls.
+
+    Attributes:
+        cursor: Keyset tuple ``(created_at, public_id, id)`` of the last scanned row.
+        deferred_shards: Shard keys blocked before ``cursor`` in this sweep.
+        started_at: Monotonic timestamp when this sweep started from the queue head.
+    """
+
+    cursor: tuple[datetime, str, int]
+    deferred_shards: frozenset[str]
+    started_at: float
+
+
 def _keyset_cursor(cmd: TradeCommandRow) -> tuple[datetime, str, int]:
     """Build the ``(created_at, public_id, id)`` cursor tuple, failing loudly if ``id`` is missing.
 
@@ -198,11 +213,13 @@ class OutboxDispatcher:
     non-stale rows skipped only because their shard is blocked count toward
     a separate ``10 * max_scan_rows`` ceiling so a backed-off non-TTL head
     cannot starve healthy shards (both remain unbounded when
-    ``max_scan_rows`` is ``None``). Known limit: with the dispatch TTL
-    disabled, a stuck shard head plus more than ``10 * max_scan_rows``
-    blocked followers can still hide later rows on other shards, because the
-    keyset cursor restarts on every poll; with TTL enabled, stale followers
-    drain via expiry. A create held by the durable material barrier backs off
+    ``max_scan_rows`` is ``None``). When a poll halts early on either cap,
+    the dispatcher retains a round-robin keyset resume cursor together with
+    all shard keys already deferred in the sweep; subsequent polls resume
+    after that cursor until the queue tail is reached, preserving per-shard
+    FIFO for expirable commands across polls while letting healthy shards
+    and safety cancels behind the cap make progress before wrapping back to
+    the queue head. A create held by the durable material barrier backs off
     without blocking its shard: the barrier runs before TTL expiry, so such
     a hold can persist indefinitely, and later commands on the shard never
     depend on a create that cannot be published.
@@ -266,6 +283,7 @@ class OutboxDispatcher:
         self._running = False
         self._retry: dict[str, _CommandRetryState] = {}
         self._tick_blocked_shards: set[str] = set()
+        self._scan_sweep: _ScanSweep | None = None
 
     def notify(self) -> None:
         """Signal the dispatcher that a new command was written.
@@ -387,7 +405,9 @@ class OutboxDispatcher:
         state.considered += 1
         return True
 
-    def _filter_owned_rows(self, page: list[TradeCommandRow], state: _ScanState) -> None:
+    def _filter_owned_rows(
+        self, page: list[TradeCommandRow], state: _ScanState
+    ) -> TradeCommandRow | None:
         """Filter one keyset page into dispatch and expire-only lists within caps.
 
         Deduplicates by ``public_id`` across pages (keeping the first
@@ -398,6 +418,10 @@ class OutboxDispatcher:
         Args:
             page: Current repository page of undispatched commands.
             state: Mutable scan accumulator and ceiling counters.
+
+        Returns:
+            The row on which filtering stopped early, or ``None`` if the entire
+            page was consumed without filling ``batch_size`` or hitting a cap.
         """
         max_scan = self._max_scan_rows
         shard_skip_limit = None if max_scan is None else max_scan * _SHARD_SKIP_CAP_MULTIPLIER
@@ -410,13 +434,14 @@ class OutboxDispatcher:
                 state.considered += 1
             elif self._classify_owned_row(cmd, state):
                 if len(state.dispatch) >= self._batch_size:
-                    return
+                    return cmd
             if max_scan is not None and state.considered >= max_scan:
                 state.stop_reason = "scan"
-                return
+                return cmd
             if shard_skip_limit is not None and state.shard_skipped >= shard_skip_limit:
                 state.stop_reason = "shard_skip"
-                return
+                return cmd
+        return None
 
     def _log_scan_cap_warning(self, state: _ScanState) -> None:
         """Emit a warning when pagination halts on a configured scan ceiling.
@@ -443,26 +468,94 @@ class OutboxDispatcher:
             len(state.dispatch),
         )
 
+    async def _scan_pages(
+        self,
+        now: datetime,
+        state: _ScanState,
+        start_after: tuple[datetime, str, int] | None,
+    ) -> TradeCommandRow | None:
+        """Scan keyset pages from ``start_after`` until capped, filled, or exhausted.
+
+        Args:
+            now: Temporal visibility cutoff passed as ``as_of``.
+            state: Mutable scan accumulator updated across pages.
+            start_after: Initial keyset cursor, or ``None`` to start from queue head.
+
+        Returns:
+            The row where pagination halted early on a scan cap or full dispatch
+            batch, or ``None`` when the undispatched queue was exhausted.
+        """
+        after = start_after
+        page_size = max(self._batch_size * 4, 20)
+        while True:
+            page = await self._repo.get_undispatched_commands(
+                as_of=now, limit=page_size, after=after
+            )
+            if not page:
+                return None
+            self._touch_seen_rows(page, state.now_mono)
+            stop_row = self._filter_owned_rows(page, state)
+            if stop_row is not None:
+                if state.stop_reason is not None:
+                    self._log_scan_cap_warning(state)
+                return stop_row
+            after = _keyset_cursor(page[-1])
+
+    def _finalize_scan_sweep(
+        self,
+        state: _ScanState,
+        sweep: _ScanSweep | None,
+        stop_row: TradeCommandRow | None,
+    ) -> float | None:
+        """Advance or clear round-robin sweep state and return any prune timestamp.
+
+        Completing a sweep (reaching the queue tail) or filling a fresh head
+        batch without hitting a scan cap clears ``self._scan_sweep`` and returns
+        the monotonic reference timestamp for stale-retry pruning (using the
+        sweep start timestamp so long multi-tick sweeps never prematurely prune
+        head retry entries). Otherwise the sweep cursor advances to ``stop_row``
+        while carrying forward ``state.deferred_shards`` to preserve per-shard
+        FIFO across polls.
+
+        Args:
+            state: Completed scan accumulator from the current poll.
+            sweep: Active sweep carried into this poll, or ``None`` for a fresh head scan.
+            stop_row: Row where scanning halted early, or ``None`` if queue tail was reached.
+
+        Returns:
+            Monotonic reference timestamp for :meth:`_prune_stale_retries`, or
+            ``None`` while a multi-tick sweep remains in progress.
+        """
+        if stop_row is None or (sweep is None and state.stop_reason is None):
+            self._scan_sweep = None
+            return state.now_mono if sweep is None else sweep.started_at
+        self._scan_sweep = _ScanSweep(
+            cursor=_keyset_cursor(stop_row),
+            deferred_shards=frozenset(state.deferred_shards),
+            started_at=state.now_mono if sweep is None else sweep.started_at,
+        )
+        return None
+
     async def _fetch_owned_batch(self, now: datetime) -> _FetchedBatch:
         """Fetch the next dispatch and expire-only batches owned by this instance.
 
-        When ``self._ownership`` is ``None`` and no retry entry is currently
-        deferred, this is a straight pass-through to
-        :meth:`Repository.get_undispatched_commands` with ``limit=batch_size``.
-        Otherwise, the method pages by keyset ``after=(created_at, public_id,
-        id)`` (never ``offset``), requires ``id`` on the cursor row (failing
-        loudly with :class:`KeyError` if omitted), deduplicates repeated
-        ``public_id`` rows keeping the first occurrence, applies ownership and
-        per-shard FIFO deferral filtering, routes stale shard-blocked expirable
-        rows to ``expire_only``, and stops when ``dispatch`` collects
-        ``batch_size`` rows, the DB set is exhausted, considered rows reach
-        ``max_scan_rows``, or non-stale shard-blocked skips reach
-        ``10 * max_scan_rows`` (both caps remain unbounded when
-        ``max_scan_rows`` is ``None``). Known limit: with dispatch TTL
-        disabled, a stuck shard head plus more than ``10 * max_scan_rows``
-        blocked followers hides later shards because each poll restarts from
-        the beginning of the queue; with TTL enabled, stale followers drain
-        by expiry.
+        When ``self._ownership`` is ``None``, no retry entry is currently
+        deferred, and no round-robin scan sweep is in progress, this is a
+        straight pass-through to :meth:`Repository.get_undispatched_commands`
+        with ``limit=batch_size``. Otherwise, the method pages by keyset
+        ``after=(created_at, public_id, id)`` (never ``offset``), requires
+        ``id`` on the cursor row (failing loudly with :class:`KeyError` if
+        omitted), deduplicates repeated ``public_id`` rows keeping the first
+        occurrence, applies ownership and per-shard FIFO deferral filtering,
+        routes stale shard-blocked expirable rows to ``expire_only``, and stops
+        when ``dispatch`` collects ``batch_size`` rows, the DB set is exhausted,
+        considered rows reach ``max_scan_rows``, or non-stale shard-blocked
+        skips reach ``10 * max_scan_rows`` (both caps remain unbounded when
+        ``max_scan_rows`` is ``None``). When a poll stops on a scan cap, the
+        dispatcher stores a :class:`_ScanSweep` resume cursor plus all deferred
+        shards and resumes after that cursor on subsequent polls until the
+        queue tail is reached, wrapping around immediately on an empty tail so
+        no poll tick is wasted.
 
         Args:
             now: Temporal visibility cutoff passed as ``as_of``.
@@ -472,8 +565,9 @@ class OutboxDispatcher:
             rows plus any stale shard-deferred rows to expire.
         """
         now_mono = time.monotonic()
+        sweep = self._scan_sweep
         has_deferred = any(entry.next_at > now_mono for entry in self._retry.values())
-        if self._ownership is None and not has_deferred:
+        if self._ownership is None and not has_deferred and sweep is None:
             page = await self._repo.get_undispatched_commands(as_of=now, limit=self._batch_size)
             self._touch_seen_rows(page, now_mono)
             self._prune_stale_retries(now_mono)
@@ -481,26 +575,21 @@ class OutboxDispatcher:
         state = _ScanState(
             dispatch=[],
             expire_only=[],
-            deferred_shards=set(),
+            deferred_shards=set() if sweep is None else set(sweep.deferred_shards),
             seen_public_ids=set(),
             now=now,
             now_mono=now_mono,
         )
-        after: tuple[datetime, str, int] | None = None
-        page_size = max(self._batch_size * 4, 20)
-        while len(state.dispatch) < self._batch_size:
-            page = await self._repo.get_undispatched_commands(
-                as_of=now, limit=page_size, after=after
-            )
-            if not page:
-                break
-            self._touch_seen_rows(page, now_mono)
-            self._filter_owned_rows(page, state)
-            if state.stop_reason is not None:
-                self._log_scan_cap_warning(state)
-                break
-            after = _keyset_cursor(page[-1])
-        self._prune_stale_retries(now_mono)
+        stop_row = await self._scan_pages(now, state, None if sweep is None else sweep.cursor)
+        if stop_row is None and sweep is not None and not state.seen_public_ids:
+            self._prune_stale_retries(sweep.started_at)
+            self._scan_sweep = None
+            sweep = None
+            state.deferred_shards.clear()
+            stop_row = await self._scan_pages(now, state, None)
+        prune_at = self._finalize_scan_sweep(state, sweep, stop_row)
+        if prune_at is not None:
+            self._prune_stale_retries(prune_at)
         return _FetchedBatch(dispatch=state.dispatch, expire_only=state.expire_only)
 
     def _schedule_retry_and_log(
@@ -840,29 +929,20 @@ class OutboxDispatcher:
             level="info",
         )
 
-    async def _dispatch_batch(self) -> None:
-        """Fetch one batch of undispatched commands, publish, commit, and expire stale peers.
+    async def _run_dispatch_candidates(
+        self, candidates: list[TradeCommandRow]
+    ) -> tuple[list[TradeCommandDispatchUpdate], set[str]]:
+        """Publish eligible batch candidates while enforcing in-tick per-shard FIFO.
 
-        Per-shard FIFO for expirable commands (``create``, ``submit``) also
-        holds inside the batch: once a command fails in a way that blocks its
-        shard, later expirable commands on that shard are skipped for the rest
-        of this tick and deferred on subsequent fetches behind the failing
-        command. Non-expirable commands (``cancel`` and others) are never
-        skipped behind a shard-blocking peer. Successful dispatches commit
-        first so the replay window stays narrow, and only then do stale
-        shard-deferred expirable rows run material consistency checks followed
-        by :meth:`_expire_if_stale` (never publishing; durable submit evidence
-        records a cooldown for repeat expiry probes while the shard is blocked).
-        Material-barrier holds and unresolved-cancel holds do not block the
-        shard.
+        Args:
+            candidates: Ordered commands selected for dispatch in this tick.
+
+        Returns:
+            Tuple of ``(success_updates, dispatched_shards)`` for published commands.
         """
-        now = datetime.now(UTC)
-        batch = await self._fetch_owned_batch(now)
-        if not batch.dispatch and not batch.expire_only:
-            return
-        self._tick_blocked_shards.clear()
         success_updates: list[TradeCommandDispatchUpdate] = []
-        for cmd in batch.dispatch:
+        dispatched_shards: set[str] = set()
+        for cmd in candidates:
             if (
                 cmd["command_type"] in _EXPIRABLE_COMMAND_TYPES
                 and cmd["shard_key"] in self._tick_blocked_shards
@@ -871,20 +951,66 @@ class OutboxDispatcher:
             update = await self._dispatch_command(cmd)
             if update is not None:
                 success_updates.append(update)
+                dispatched_shards.add(cmd["shard_key"])
+        return success_updates, dispatched_shards
+
+    async def _commit_dispatched_updates(
+        self,
+        success_updates: list[TradeCommandDispatchUpdate],
+        dispatched_shards: set[str],
+    ) -> None:
+        """Persist published command transitions, blocking their shards on DB failure.
+
+        Args:
+            success_updates: Dispatch status updates to commit in one bulk write.
+            dispatched_shards: Shard keys whose rows remain uncommitted if the write fails.
+        """
+        try:
+            await self._repo.bulk_dispatch_trade_commands(success_updates)
+        except Exception:
+            self._tick_blocked_shards.update(dispatched_shards)
+            logger.exception(
+                "OutboxDispatcher: bulk dispatch DB write failed for "
+                f"{len(success_updates)} published commands — rows remain 'created' "
+                "and WILL re-publish on the next tick; the executor-side "
+                "duplicate-submit guard is the dedup boundary"
+            )
+            return
+        for update in success_updates:
+            logger.debug(f"OutboxDispatcher: dispatched command {update['public_id']}")
+
+    async def _dispatch_batch(self) -> None:
+        """Fetch one batch of undispatched commands, publish, commit, and expire stale peers.
+
+        Per-shard FIFO for expirable commands (``create``, ``submit``) also
+        holds inside the batch and across any active round-robin sweep: once a
+        command fails in a way that blocks its shard (or its bulk dispatch DB
+        commit fails), later expirable commands on that shard are skipped for
+        the rest of this tick and deferred on subsequent polls behind the
+        failing or uncommitted command. Non-expirable commands (``cancel`` and
+        others) are never skipped behind a shard-blocking peer. Successful
+        dispatches commit first so the replay window stays narrow, and only
+        then do stale shard-deferred expirable rows run material consistency
+        checks followed by :meth:`_expire_if_stale` (never publishing; durable
+        submit evidence records a cooldown for repeat expiry probes while the
+        shard is blocked). Material-barrier holds and unresolved-cancel holds
+        do not block the shard.
+        """
+        now = datetime.now(UTC)
+        batch = await self._fetch_owned_batch(now)
+        if not batch.dispatch and not batch.expire_only:
+            return
+        self._tick_blocked_shards.clear()
+        success_updates, dispatched_shards = await self._run_dispatch_candidates(batch.dispatch)
         if success_updates:
-            try:
-                await self._repo.bulk_dispatch_trade_commands(success_updates)
-                for update in success_updates:
-                    logger.debug(f"OutboxDispatcher: dispatched command {update['public_id']}")
-            except Exception:
-                logger.exception(
-                    "OutboxDispatcher: bulk dispatch DB write failed for "
-                    f"{len(success_updates)} published commands — rows remain 'created' "
-                    "and WILL re-publish on the next tick; the executor-side "
-                    "duplicate-submit guard is the dedup boundary"
-                )
+            await self._commit_dispatched_updates(success_updates, dispatched_shards)
         for cmd in batch.expire_only:
             await self._handle_expire_only(cmd)
+        if self._scan_sweep is not None and self._tick_blocked_shards:
+            self._scan_sweep = replace(
+                self._scan_sweep,
+                deferred_shards=self._scan_sweep.deferred_shards | self._tick_blocked_shards,
+            )
 
     def stop(self) -> None:
         """Signal the dispatcher to stop on next cycle."""
