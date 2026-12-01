@@ -57,6 +57,8 @@ from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.catalog_retry import EmptyMarketCatalogError
+from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -1169,11 +1171,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 )
             },
             timeout=httpx.Timeout(self.timeout),
-            follow_redirects=True,
+            follow_redirects=False,
         )
         self._http_client = http_client
         try:
-            data = await self._fetch_market_data()
+            data = await load_market_catalog(self._fetch_initial_market_catalog)
             self._last_data = data
             pair_count = len(data)
             logger.info(f"Walutomat API connected - {pair_count} pairs available")
@@ -1185,6 +1187,13 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 raise ConnectionError(f"Failed to connect to Walutomat API: {e}") from e
             raise
         self._running = True
+
+    async def _fetch_initial_market_catalog(self) -> dict[str, WalutomatMarketPair]:
+        """Require at least one pair before marking the client connected."""
+        data = await self._fetch_market_data()
+        if not data:
+            raise EmptyMarketCatalogError("Walutomat market catalog is empty")
+        return data
 
     async def disconnect(self) -> None:
         """Disconnect from Walutomat and stop polling tasks.

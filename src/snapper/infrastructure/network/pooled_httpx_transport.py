@@ -36,6 +36,8 @@ from snapper.infrastructure.network.egress_context import TrafficClass
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_pool
+from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
+from snapper.infrastructure.network.egress_reservation import EgressReservation
 
 _HTTP_CONNECT_ERROR_QUARANTINE_S: float = 60.0
 """Quarantine duration (seconds) for an egress route that failed a connect attempt.
@@ -121,21 +123,13 @@ class PooledAsyncTransport(httpx.AsyncBaseTransport):
                 still released in the ``finally`` block.
         """
         exchange_name, scoped_class = resolve_egress_traffic(self._default_exchange_tag)
-        traffic_class = self._traffic_class or scoped_class
-        pool = get_egress_pool()
-        if traffic_class != "private":
-            pool = public_egress_pool(pool)
-        if pool is None or (traffic_class == "private" and pool.size() == 0):
+        reservation = self._reserve_route(
+            exchange_name, self._traffic_class or scoped_class, request
+        )
+        if reservation is None:
             direct_transport = self._get_or_create_transport(None)
             return await direct_transport.handle_async_request(request)
 
-        reservation = pool.reserve(
-            exchange=exchange_name,
-            purpose="http",
-            traffic_class=traffic_class,
-            target_host=request.url.host,
-            connection_kind="rest",
-        )
         try:
             transport = self._get_or_create_transport(reservation.proxy_url)
             return await transport.handle_async_request(request)
@@ -163,6 +157,27 @@ class PooledAsyncTransport(httpx.AsyncBaseTransport):
             raise
         finally:
             reservation.release()
+
+    def _reserve_route(
+        self, exchange: str, traffic_class: str, request: httpx.Request
+    ) -> EgressReservation | None:
+        """Use the same executor routing for market data and signed HTTP requests."""
+        pool = get_egress_pool()
+        if traffic_class == "private":
+            vpn = reserve_executor_vpn(exchange, "http", request.url.host)
+            if vpn is not None:
+                return vpn
+            if pool is None or pool.size() == 0:
+                return None
+        else:
+            pool = public_egress_pool(pool)
+        return pool.reserve(
+            exchange=exchange,
+            purpose="http",
+            traffic_class=traffic_class,
+            target_host=request.url.host,
+            connection_kind="rest",
+        )
 
     def _get_or_create_transport(self, proxy_url: str | None) -> httpx.AsyncBaseTransport:
         """Return the cached transport for ``proxy_url``, building it lazily.

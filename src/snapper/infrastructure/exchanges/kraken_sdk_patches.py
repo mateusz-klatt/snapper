@@ -78,6 +78,7 @@ from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_timeout
 from snapper.infrastructure.network.egress_pool import report_public_route_availability
+from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
 from snapper.infrastructure.network.egress_pool import wait_for_public_route
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 from snapper.utils.logging import is_file_sink_ready
@@ -318,6 +319,10 @@ def _reserve_ws_route(
     pool: EgressPool, exchange: str, traffic_class: str, target_host: str | None
 ) -> EgressReservation:
     """Record public connect refusals as SDK waits and keep their dial timer paused."""
+    if traffic_class == "private":
+        vpn = reserve_executor_vpn(exchange, "websocket", target_host)
+        if vpn is not None:
+            return vpn
     try:
         reservation = pool.reserve(
             exchange=exchange,

@@ -159,6 +159,8 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.network.egress_context import egress_identity
+from snapper.infrastructure.network.egress_context import executor_egress_scope
+from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 from snapper.infrastructure.symbols.functions import is_tradeable
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.infrastructure.gap_detector import GapDetector
@@ -1910,14 +1912,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._portfolio_reconciliation_dispatch_open = False
         try:
             supports_ws = await self._initialize_execution_client(exchange_name)
+            prefer_vpn = await initialize_executor_egress(self._settings_service)
             exchange_client = self._require_exchange_client()
             self._client_context_active = True
             try:
-                with egress_identity(
-                    exchange=exchange_name,
-                    traffic_class="private",
-                    owner="executor",
-                    operation="client_lifecycle",
+                with executor_egress_scope(
+                    exchange=exchange_name, operation="client_lifecycle", prefer_vpn=prefer_vpn
                 ):
                     async with exchange_client:
                         await self._prepare_connected_execution_source(exchange_name)

@@ -40,6 +40,7 @@ class _PublisherContext(Protocol):
 _EGRESS_IDENTITY: ContextVar[EgressIdentity | None] = ContextVar(
     "snapper_egress_identity", default=None
 )
+_EXECUTOR_VPN_PREFERRED: ContextVar[bool] = ContextVar("executor_vpn_preferred", default=False)
 
 _CURRENT_PUBLISHER: ContextVar[_PublisherContext | None] = ContextVar(
     "_kraken_current_publisher", default=None
@@ -87,6 +88,37 @@ def current_egress_identity() -> EgressIdentity | None:
         The active ``EgressIdentity`` or ``None`` when traffic is untagged.
     """
     return _EGRESS_IDENTITY.get()
+
+
+@contextmanager
+def executor_egress_scope(*, exchange: str, operation: str, prefer_vpn: bool) -> Iterator[None]:
+    """Keep executor identity and VPN preference across tasks and nested private scopes.
+
+    Args:
+        exchange: Venue tag for the executor.
+        operation: Executor activity included in its identity.
+        prefer_vpn: Whether to try the VPN pool before the private route.
+
+    Yields:
+        Control while executor routing is active.
+    """
+    token = _EXECUTOR_VPN_PREFERRED.set(prefer_vpn)
+    try:
+        with egress_identity(
+            exchange=exchange, traffic_class="private", owner="executor", operation=operation
+        ):
+            yield
+    finally:
+        _EXECUTOR_VPN_PREFERRED.reset(token)
+
+
+def executor_prefers_vpn() -> bool:
+    """Return the current executor scope's VPN preference.
+
+    Returns:
+        True when the current executor explicitly opted in.
+    """
+    return _EXECUTOR_VPN_PREFERRED.get()
 
 
 def resolve_egress_traffic(default_exchange: str = "kraken") -> tuple[str, str]:

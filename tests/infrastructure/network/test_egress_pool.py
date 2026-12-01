@@ -28,6 +28,7 @@ from snapper.infrastructure.network.egress_pool import configure_egress_pool
 from snapper.infrastructure.network.egress_pool import ensure_maintenance_egress_pool
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import initialize_egress_pool
+from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 from snapper.infrastructure.network.egress_pool import normalize_egress_target_host
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_timeout
@@ -42,6 +43,28 @@ def _reset_singleton() -> None:
     reset_egress_pool()
     yield
     reset_egress_pool()
+
+
+@pytest.mark.parametrize("configured", [False, True])
+async def test_initialize_executor_egress_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: bool,
+) -> None:
+    """Load the executor pool once and only on an explicit JSON boolean opt-in.
+
+    Given: An executor settings service and a process with or without a pool.
+    When: The egress preference is initialized.
+    Then: Only a true opt-in enables VPN and only an empty process initializes its pool.
+    """
+    if configured:
+        configure_egress_pool(_two_route_config())
+    preflight = AsyncMock()
+    monkeypatch.setattr(pool_module, "safely_initialize_egress_pool", preflight)
+    settings = MagicMock(get_setting=MagicMock(return_value="true"))
+    assert await initialize_executor_egress(settings) is False
+    settings.get_setting.return_value = True
+    assert await initialize_executor_egress(settings) is True
+    assert preflight.await_count == int(not configured)
 
 
 def _two_route_config(

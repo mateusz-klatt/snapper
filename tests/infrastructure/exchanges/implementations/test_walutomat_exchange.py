@@ -55,6 +55,7 @@ from snapper.infrastructure.exchanges.implementations.walutomat import walutomat
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatBestOffer
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketPair
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketResponse
+from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
@@ -7827,14 +7828,16 @@ def test_transition_logs_are_rate_limited_per_symbol_and_report_suppression(
     assert client.mark_refusal_report().counts == {"TRY-PLN": 4}
 
 
-async def test_walutomat_market_and_signed_requests_use_distinct_egress_classes(
+@pytest.mark.parametrize("prefer_vpn", [None, False, True], ids=["unscoped", "private", "vpn"])
+async def test_walutomat_market_and_signed_requests_route_by_scope(
     monkeypatch: pytest.MonkeyPatch,
+    prefer_vpn: bool | None,
 ) -> None:
-    """The public quote and authenticated balance requests use their respective routes.
+    """Route both kinds of Walutomat traffic according to the executor scope.
 
     Given: A pool with direct and VPN routes and a Walutomat client with credentials,
     When: The client fetches the market quote and then reads signed balances,
-    Then: The market request uses the SOCKS proxy and the balance request goes direct.
+    Then: The executor uses one policy for both requests and unscoped calls use separate classes.
     """
     reset_egress_pool()
     configure_egress_pool(
@@ -7851,7 +7854,9 @@ async def test_walutomat_market_and_signed_requests_use_distinct_egress_classes(
     def respond(request: httpx.Request) -> httpx.Response:
         """Supply the two vendor payloads without making a socket connection."""
         if request.url.host == "user.walutomat.pl":
-            return httpx.Response(200, json=[], request=request)
+            return httpx.Response(
+                200, json=[{"pair": "EUR_PLN", "bestOffers": {"bid_now": 4.3, "ask_now": 4.4}}]
+            )
         return httpx.Response(200, json={"success": True, "result": []}, request=request)
 
     def factory(*, proxy: str | None) -> httpx.MockTransport:
@@ -7865,12 +7870,109 @@ async def test_walutomat_market_and_signed_requests_use_distinct_egress_classes(
         client, "_get_auth_headers", MagicMock(return_value={"X-API-Key": "example"})
     )
     try:
-        await client.connect()
-        assert await client.read_native_balances() == []
+        with contextlib.ExitStack() as stack:
+            if prefer_vpn is not None:
+                stack.enter_context(
+                    executor_egress_scope(
+                        exchange="walutomat",
+                        operation="client_lifecycle",
+                        prefer_vpn=prefer_vpn,
+                    )
+                )
+            await client.connect()
+            assert await client.read_native_balances() == []
     finally:
         await client.disconnect()
         reset_egress_pool()
-    assert proxies == ["socks5h://egress:1081", None]
+    vpn = "socks5h://egress:1081"
+    assert proxies == {None: [vpn, None], False: [None, None], True: [vpn, vpn]}[prefer_vpn]
+
+
+@pytest.mark.parametrize("redirect_host", ["user.walutomat.pl", "api.walutomat.pl"])
+async def test_walutomat_rejects_redirect_without_following_location(
+    monkeypatch: pytest.MonkeyPatch,
+    redirect_host: str,
+) -> None:
+    """Stop redirects on both Walutomat transports.
+
+    Given: The public or signed endpoint returns a redirect to another origin.
+    When: The client makes the initial request.
+    Then: The redirect surfaces as an HTTP error and the location receives no request.
+    """
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Return a redirect on the selected endpoint and record every host."""
+        hosts.append(request.url.host)
+        if request.url.host == redirect_host:
+            return httpx.Response(307, headers={"location": "https://redirect.invalid/receive"})
+        return httpx.Response(
+            200, json=[{"pair": "EUR_PLN", "bestOffers": {"bid_now": 4.3, "ask_now": 4.4}}]
+        )
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_kwargs: httpx.MockTransport(respond))
+    client = WalutomatExchangeClient(api_key="example")
+    monkeypatch.setattr(
+        client, "_get_auth_headers", MagicMock(return_value={"X-API-Key": "example"})
+    )
+    with executor_egress_scope(
+        exchange="walutomat", operation="live_order_probe", prefer_vpn=False
+    ):
+        if redirect_host == "user.walutomat.pl":
+            with pytest.raises(ConnectionError) as error:
+                await client.connect()
+            assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+            assert hosts == [redirect_host]
+        else:
+            async with client:
+                with pytest.raises(httpx.HTTPStatusError) as error_status:
+                    await client.read_native_balances()
+                assert error_status.value.response.status_code == 307
+            assert hosts == ["user.walutomat.pl", redirect_host]
+
+
+async def test_empty_walutomat_catalog_is_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject an empty startup catalog.
+
+    Given: MarketBrief responds with HTTP 200 and an empty catalog.
+    When: The client connects.
+    Then: The connection fails and the client remains stopped.
+    """
+    stub = StubAsyncClient(get_responses=[StubResponse([])])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: stub)
+    client = WalutomatExchangeClient()
+    with pytest.raises(ConnectionError, match="catalog is empty"):
+        await client.connect()
+    assert not client._running
+    assert stub.closed
+
+
+async def test_executor_retries_walutomat_proxy_error_and_empty_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wait for a usable catalog in executor startup.
+
+    Given: The private route returns a proxy error, an empty catalog, then a valid pair.
+    When: The executor connects.
+    Then: Startup retries each transient failure and becomes ready on the populated catalog.
+    """
+    stub = StubAsyncClient(
+        get_responses=[
+            httpx.ProxyError("proxy temporarily unavailable"),
+            StubResponse([]),
+            StubResponse([{"pair": "EUR_PLN", "bestOffers": {"bid_now": 4.3, "ask_now": 4.4}}]),
+        ]
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr("snapper.infrastructure.exchanges.catalog_retry.asyncio.sleep", sleep)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: stub)
+    client = WalutomatExchangeClient()
+    with executor_egress_scope(
+        exchange="walutomat", operation="client_lifecycle", prefer_vpn=False
+    ):
+        async with client:
+            assert client.get_supported_pairs() == ["EUR-PLN"]
+    assert sleep.await_count == 2
 
 
 async def test_walutomat_connect_preserves_public_route_refusal(

@@ -24,6 +24,7 @@ from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import normalize_egress_target_host
 from snapper.infrastructure.network.egress_pool import public_egress_pool
+from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 
 KrakenRestOperationKind = Literal["public_read", "private_idempotent_read", "private_mutation"]
@@ -277,6 +278,9 @@ def _route_under_active_private_identity[ResultT](
     Returns:
         Result returned by the SDK call.
     """
+    vpn = reserve_executor_vpn(exchange, "http", _target_host_from_rest_target(target))
+    if vpn is not None:
+        return _run_vpn_rest(vpn, target, proxy_lock, sync_call)
     if kind == "public_read":
         return _run_private_direct_without_reservation(
             target=target,
@@ -372,6 +376,16 @@ def _run_public_read[ResultT](
         target_host=target_host,
         connection_kind="rest",
     )
+    return _run_vpn_rest(reservation, target, proxy_lock, sync_call)
+
+
+def _run_vpn_rest[ResultT](
+    reservation: EgressReservation,
+    target: RestProxyTarget,
+    proxy_lock: AbstractContextManager[object],
+    sync_call: Callable[[], ResultT],
+) -> ResultT:
+    """Dispatch once on the selected route and release it even when the SDK raises."""
     try:
         try:
             return _execute_with_proxy(

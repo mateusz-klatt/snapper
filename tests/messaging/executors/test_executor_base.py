@@ -61,6 +61,8 @@ from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
 from snapper.infrastructure.network.egress_context import current_egress_identity
+from snapper.infrastructure.network.egress_pool import get_egress_pool
+from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
@@ -199,7 +201,7 @@ async def test_start_with_websocket_client(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(
         base_module,
         "get_settings_service",
-        AsyncMock(return_value=SimpleNamespace()),
+        AsyncMock(return_value=MagicMock(get_setting=MagicMock(return_value=False))),
     )
     monkeypatch.setattr(base_module, "get_settings_with_service", lambda _svc: executor.settings)
 
@@ -265,7 +267,7 @@ async def test_start_without_websocket_client(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         base_module,
         "get_settings_service",
-        AsyncMock(return_value=SimpleNamespace()),
+        AsyncMock(return_value=MagicMock(get_setting=MagicMock(return_value=False))),
     )
     monkeypatch.setattr(base_module, "get_settings_with_service", lambda _svc: executor.settings)
 
@@ -8161,6 +8163,55 @@ class TestDuplicateSubmitGuard:
         assert statuses == ["submitted", "accepted"]
         ex._execute_live_order.assert_awaited_once()
         cast(MagicMock, ex.repository).require_consistent_trade_command_material.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_starts_and_accepts_live_order_without_vpn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Start the order path with a private catalog load and an absent VPN.
+
+        Given: A Spot executor with no VPN pool and a valid durable order.
+        When: Startup loads the market catalog and dispatches the order task.
+        Then: Catalog discovery goes direct and the executor publishes acceptance.
+        """
+        reset_egress_pool()
+        ex = self._executor(monkeypatch)
+        ex.running = False
+        ex._settings_service.get_setting = MagicMock(return_value=False)
+        client = KrakenExchangeClient()
+        ex.exchange_client = client
+        ex.repository = MagicMock(spec=SQLAlchemyRepository)
+        ex.repository.has_order_submit_evidence = AsyncMock(return_value=False)
+        _given_durable_intent(ex, _durable_command("c1"), repository=ex.repository)
+        order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
+
+        def load_markets() -> dict[str, object]:
+            """Record that market discovery has the executor identity and a direct session."""
+            identity = current_egress_identity()
+            assert identity is not None
+            assert identity.owner == "executor"
+            assert identity.traffic_class == "private"
+            assert not client._ccxt_client.session.proxies
+            return {}
+
+        monkeypatch.setattr(client._ccxt_client, "load_markets", load_markets)
+        monkeypatch.setattr(ex, "_initialize_execution_client", AsyncMock(return_value=False))
+        monkeypatch.setattr(ex, "_prepare_connected_execution_source", AsyncMock())
+        monkeypatch.setattr(ex, "_recover_pending_orders", AsyncMock())
+        monkeypatch.setattr(
+            ex,
+            "_create_supervised_tasks",
+            lambda _ws: [asyncio.create_task(ex._process_order(order))],
+        )
+        await ex.start()
+
+        assert get_egress_pool() is None
+        assert ex.running
+        assert [c.args[1] for c in ex._publish_order_status.await_args_list] == [
+            "submitted",
+            "accepted",
+        ]
+        ex._execute_live_order.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_non_sqlalchemy_repository_requires_matching_material(
