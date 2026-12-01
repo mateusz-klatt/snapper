@@ -68,6 +68,14 @@ def main(argv: list[str] | None = None) -> int:
     default deployments with no declared tunnels can expose ``/ready``
     without requiring host WireGuard support.
 
+    When ``argv`` is ``None`` the process was started directly as
+    ``python -m snapper.egress``, which bypasses the ``snapper`` CLI's
+    logging setup. That path configures logging here with Loguru
+    ``diagnose`` disabled, so exception frames holding tunnel key
+    material can never be rendered into the sidecar log. The ``snapper
+    egress`` CLI path passes an explicit argv list and keeps the logging
+    it already configured.
+
     Args:
         argv: Optional CLI argv slice (the real ``sys.argv[1:]`` is
             used by default; tests pass an explicit list).
@@ -76,10 +84,11 @@ def main(argv: list[str] | None = None) -> int:
         Process exit code. ``0`` for a clean shutdown, ``2`` for
         missing env vars.
     """
+    if argv is None:
+        setup_logging(level="INFO", diagnose=False)
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     return asyncio.run(_async_main(args))
 
 
 if __name__ == "__main__":
-    setup_logging(level="INFO", diagnose=False)
     raise SystemExit(main())
