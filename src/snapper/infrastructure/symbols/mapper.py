@@ -610,19 +610,7 @@ class SymbolMapperService:
         if self._cache_loaded:
             return
         try:
-            aliases = self.load_mappings_from_db()
-            asset_classes = self.load_kraken_asset_classes_from_db(aliases)
-            self._populate_maps_from_aliases(aliases)
-            self.kraken_asset_classes = asset_classes
-            capabilities = self.load_capabilities_from_db()
-            self._populate_capabilities_from_rows(capabilities)
-            channel_capabilities = self.load_channel_capabilities_from_db()
-            self._populate_channel_capabilities_from_rows(channel_capabilities)
-            logger.info(
-                f"Loaded symbol maps cache with {len(self.native_to_kraken_ws)} native symbols "
-                f"and {len(self.capabilities)} capabilities "
-                f"and {len(self.channel_capabilities)} channel capabilities"
-            )
+            self._populate_cache_from_database()
         except Exception as e:
             logger.error(f"Error loading symbol maps cache: {e}")
             if fail_fast:
@@ -631,6 +619,28 @@ class SymbolMapperService:
                 logger.warning("Continuing with existing cache due to DB error")
         finally:
             self._cache_loaded = True
+
+    def load_cache_for_retry(self) -> None:
+        """Load a cold cache and let the caller retry if a database read fails."""
+        if not self._cache_loaded:
+            self._populate_cache_from_database()
+            self._cache_loaded = True
+
+    def _populate_cache_from_database(self) -> None:
+        """Populate symbol aliases and capabilities from database reads."""
+        aliases = self.load_mappings_from_db()
+        asset_classes = self.load_kraken_asset_classes_from_db(aliases)
+        self._populate_maps_from_aliases(aliases)
+        self.kraken_asset_classes = asset_classes
+        capabilities = self.load_capabilities_from_db()
+        self._populate_capabilities_from_rows(capabilities)
+        channel_capabilities = self.load_channel_capabilities_from_db()
+        self._populate_channel_capabilities_from_rows(channel_capabilities)
+        logger.info(
+            f"Loaded symbol maps cache with {len(self.native_to_kraken_ws)} native symbols "
+            f"and {len(self.capabilities)} capabilities "
+            f"and {len(self.channel_capabilities)} channel capabilities"
+        )
 
     def trigger_cache_invalidation(self, fail_fast: bool = False) -> None:
         """Invalidate and reload the symbol alias cache.

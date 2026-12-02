@@ -1413,9 +1413,8 @@ snapper update-walutomat-market-snapshot
 ### `polygon-backfill-aggregates`
 
 Downloads historical aggregated data from the Polygon.io API to the
-on-disk CSV cache. This command is download-only: it writes CSV files
-and never touches the database. Populating the `candles` table is the
-separate second step, handled by [`polygon-load-csv`](#polygon-load-csv).
+on-disk CSV cache. It reads symbol metadata from the database. The separate
+[`polygon-load-csv`](#polygon-load-csv) command populates the `candles` table.
 
 The full workflow is two steps:
 
@@ -2010,8 +2009,6 @@ snapper build-continuous TICKER EXCHANGE CONTRACT_FAMILY [OPTIONS]
 ### `polygon-backfill-grouped`
 
 Downloads grouped daily data from the Polygon.io API to the CSV cache.
-Like `polygon-backfill-aggregates`, this is download-only and writes CSV
-files without touching the database.
 
 ```bash
 snapper polygon-backfill-grouped [OPTIONS]
