@@ -2104,9 +2104,10 @@ class DummyRepository(Repository):
         offset: int = 0,
         *,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
         """Return no undispatched commands for the dummy repository."""
-        del as_of, limit, offset, after
+        del as_of, limit, offset, after, newest_first
         return []
 
 
@@ -3329,8 +3330,9 @@ class _MinimalRepository(Repository):
         offset: int = 0,
         *,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
-        del as_of, limit, offset, after
+        del as_of, limit, offset, after, newest_first
         return []
 
 
@@ -10729,6 +10731,9 @@ async def test_get_undispatched_commands_keyset_after_strictly_advances_includin
         cursor1 = (page1[-1]["created_at"], page1[-1]["public_id"], page1[-1]["id"])
         page2 = await r.get_undispatched_commands(as_of=as_of, limit=2, after=cursor1)
         assert [row["public_id"] for row in page2] == [pids[2], pid_later]
+
+        tail = await r.get_undispatched_commands(as_of=as_of, limit=2, newest_first=True)
+        assert [row["public_id"] for row in tail] == [pid_later, pids[2]]
 
         cursor2 = (page2[-1]["created_at"], page2[-1]["public_id"], page2[-1]["id"])
         page3 = await r.get_undispatched_commands(as_of=as_of, limit=2, after=cursor2)
