@@ -6194,6 +6194,7 @@ class Repository(ABC):
         offset: int = 0,
         *,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
         """Return undispatched created trade commands ordered for outbox delivery.
 
@@ -6202,6 +6203,7 @@ class Repository(ABC):
             limit: Maximum number of eligible rows to return.
             offset: Optional row offset for callers not using keyset paging.
             after: Optional exclusive ``(created_at, public_id, id)`` keyset cursor.
+            newest_first: Reverse key order to read the current eligible tail.
 
         Returns:
             Ordered list of eligible ``TradeCommandRow`` dictionaries.
@@ -28596,6 +28598,7 @@ class SQLAlchemyRepository(Repository):
         offset: int = 0,
         *,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
         """Return trade commands with status='created' for outbox dispatch.
 
@@ -28634,6 +28637,7 @@ class SQLAlchemyRepository(Repository):
             limit: Maximum number of eligible rows.
             offset: Number of eligible rows skipped before selection.
             after: Optional exclusive ``(created_at, public_id, id)`` keyset cursor.
+            newest_first: Reverse key order to read the current eligible tail.
 
         Returns:
             Dispatch candidates excluding every exact-scope material barrier.
@@ -28698,13 +28702,11 @@ class SQLAlchemyRepository(Repository):
                     bindparam("after_id", after_id, type_=TradeCommand.id.type),
                 )
             )
+        keys = (TradeCommand.created_at, TradeCommand.public_id, TradeCommand.id)
+        ordering = tuple(column.desc() for column in keys) if newest_first else keys
         async with self.session() as s:
             result = await s.execute(
-                select(TradeCommand)
-                .where(*filters)
-                .order_by(TradeCommand.created_at, TradeCommand.public_id, TradeCommand.id)
-                .offset(offset)
-                .limit(limit)
+                select(TradeCommand).where(*filters).order_by(*ordering).offset(offset).limit(limit)
             )
             return [self._trade_command_to_row(cmd) for cmd in result.scalars().all()]
 

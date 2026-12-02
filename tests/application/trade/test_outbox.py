@@ -847,15 +847,14 @@ def _make_queue_repo(rows_ref: list[list[TradeCommandRow]]) -> MagicMock:
         offset: int = 0,
         *,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
+        remaining = rows_ref[0]
         if after is not None:
-            remaining = [
-                row
-                for row in rows_ref[0]
-                if (row["created_at"], row["public_id"], row["id"]) > after
-            ]
-            return remaining[:limit]
-        return rows_ref[0][offset : offset + limit]
+            remaining = [row for row in remaining if outbox_module._keyset_cursor(row) > after]
+        if newest_first:
+            remaining = sorted(remaining, key=outbox_module._keyset_cursor, reverse=True)
+        return remaining[offset : offset + limit]
 
     repo.get_undispatched_commands = AsyncMock(side_effect=_get_cmds)
     repo.require_consistent_trade_command_material = AsyncMock(return_value=None)
@@ -2542,6 +2541,53 @@ def _make_fair_scan_insert(
 
 class TestOutboxFairScanCursor:
     """Round-robin keyset resume sweep across capped polls."""
+
+    @pytest.mark.asyncio
+    async def test_cancel_retry_is_revisited_under_continuous_tail_growth(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A capped sweep returns to a due cancel despite continued tail growth.
+
+        Given: A deferred cancel at the queue head and a healthy tail command,
+        When: Every resumed poll receives another healthy command behind the cursor,
+        Then: The existing tail makes progress and the due cancel is revisited.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        cancel = _make_backoff_row("cancel-head", command_type="cancel", created_at=start)
+        healthy = _make_backoff_row(
+            "submit-0", shard_key="kraken.ETH-USD.live", created_at=start + timedelta(seconds=1)
+        )
+        queue: list[list[TradeCommandRow]] = [[cancel, healthy]]
+        dispatcher = OutboxDispatcher(
+            repository=_make_queue_repo(queue),
+            publish_fn=AsyncMock(),
+            batch_size=2,
+            max_scan_rows=1,
+        )
+        dispatcher._retry[cancel["public_id"]] = outbox_module._CommandRetryState(
+            failures=1,
+            next_at=0.25,
+            first_failed_at=0.0,
+            last_error_logged_at=0.0,
+            last_seen=0.0,
+            kind=outbox_module._RetryKind.NONBLOCKING_FAILURE,
+        )
+        now = start + timedelta(seconds=1)
+        assert not (await dispatcher._fetch_owned_batch(now)).dispatch
+        clock.advance(1.0)
+
+        selected: list[str] = []
+        for i in range(1, 4):
+            now += timedelta(seconds=1)
+            queue[0].append(
+                _make_backoff_row(f"submit-{i}", shard_key="kraken.ETH-USD.live", created_at=now)
+            )
+            batch = await dispatcher._fetch_owned_batch(now)
+            selected.extend(row["public_id"] for row in batch.dispatch)
+            queue[0] = [row for row in queue[0] if row not in batch.dispatch]
+
+        assert selected[:2] == ["submit-0", "cancel-head"]
 
     @pytest.mark.asyncio
     async def test_shard_skip_cap_resumes_across_polls_dispatching_healthy_shard_and_cancel(

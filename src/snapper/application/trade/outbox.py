@@ -147,11 +147,13 @@ class _ScanSweep:
 
     Attributes:
         cursor: Keyset tuple ``(created_at, public_id, id)`` of the last scanned row.
+        through: Inclusive queue-tail key fixed when the first poll is capped.
         deferred_shards: Shard keys blocked before ``cursor`` in this sweep.
         started_at: Monotonic timestamp when this sweep started from the queue head.
     """
 
     cursor: tuple[datetime, str, int]
+    through: tuple[datetime, str, int]
     deferred_shards: frozenset[str]
     started_at: float
 
@@ -216,7 +218,7 @@ class OutboxDispatcher:
     ``max_scan_rows`` is ``None``). When a poll halts early on either cap,
     the dispatcher retains a round-robin keyset resume cursor together with
     all shard keys already deferred in the sweep; subsequent polls resume
-    after that cursor until the queue tail is reached, preserving per-shard
+    after that cursor up to the original queue tail, preserving per-shard
     FIFO for expirable commands across polls while letting healthy shards
     and safety cancels behind the cap make progress before wrapping back to
     the queue head. A create held by the durable material barrier backs off
@@ -473,6 +475,7 @@ class OutboxDispatcher:
         now: datetime,
         state: _ScanState,
         start_after: tuple[datetime, str, int] | None,
+        through: tuple[datetime, str, int] | None = None,
     ) -> TradeCommandRow | None:
         """Scan keyset pages from ``start_after`` until capped, filled, or exhausted.
 
@@ -480,6 +483,7 @@ class OutboxDispatcher:
             now: Temporal visibility cutoff passed as ``as_of``.
             state: Mutable scan accumulator updated across pages.
             start_after: Initial keyset cursor, or ``None`` to start from queue head.
+            through: Inclusive tail key for a resumed sweep, if any.
 
         Returns:
             The row where pagination halted early on a scan cap or full dispatch
@@ -491,6 +495,8 @@ class OutboxDispatcher:
             page = await self._repo.get_undispatched_commands(
                 as_of=now, limit=page_size, after=after
             )
+            if through is not None:
+                page = [command for command in page if _keyset_cursor(command) <= through]
             if not page:
                 return None
             self._touch_seen_rows(page, state.now_mono)
@@ -501,7 +507,7 @@ class OutboxDispatcher:
                 return stop_row
             after = _keyset_cursor(page[-1])
 
-    def _finalize_scan_sweep(
+    async def _finalize_scan_sweep(
         self,
         state: _ScanState,
         sweep: _ScanSweep | None,
@@ -515,7 +521,8 @@ class OutboxDispatcher:
         sweep start timestamp so long multi-tick sweeps never prematurely prune
         head retry entries). Otherwise the sweep cursor advances to ``stop_row``
         while carrying forward ``state.deferred_shards`` to preserve per-shard
-        FIFO across polls.
+        FIFO across polls. The first capped poll records the current tail so
+        subsequent inserts beyond it cannot delay returning to the head.
 
         Args:
             state: Completed scan accumulator from the current poll.
@@ -529,8 +536,17 @@ class OutboxDispatcher:
         if stop_row is None or (sweep is None and state.stop_reason is None):
             self._scan_sweep = None
             return state.now_mono if sweep is None else sweep.started_at
+        cursor = _keyset_cursor(stop_row)
+        if sweep is None:
+            tail = await self._repo.get_undispatched_commands(
+                as_of=state.now, limit=1, newest_first=True
+            )
+            through = max(map(_keyset_cursor, tail), default=cursor)
+        else:
+            through = sweep.through
         self._scan_sweep = _ScanSweep(
-            cursor=_keyset_cursor(stop_row),
+            cursor=cursor,
+            through=through,
             deferred_shards=frozenset(state.deferred_shards),
             started_at=state.now_mono if sweep is None else sweep.started_at,
         )
@@ -553,8 +569,8 @@ class OutboxDispatcher:
         skips reach ``10 * max_scan_rows`` (both caps remain unbounded when
         ``max_scan_rows`` is ``None``). When a poll stops on a scan cap, the
         dispatcher stores a :class:`_ScanSweep` resume cursor plus all deferred
-        shards and resumes after that cursor on subsequent polls until the
-        queue tail is reached, wrapping around immediately on an empty tail so
+        shards and resumes after that cursor on subsequent polls up to the
+        original tail key, wrapping immediately on an empty tail so
         no poll tick is wasted.
 
         Args:
@@ -580,14 +596,19 @@ class OutboxDispatcher:
             now=now,
             now_mono=now_mono,
         )
-        stop_row = await self._scan_pages(now, state, None if sweep is None else sweep.cursor)
+        stop_row = await self._scan_pages(
+            now,
+            state,
+            None if sweep is None else sweep.cursor,
+            None if sweep is None else sweep.through,
+        )
         if stop_row is None and sweep is not None and not state.seen_public_ids:
             self._prune_stale_retries(sweep.started_at)
             self._scan_sweep = None
             sweep = None
             state.deferred_shards.clear()
             stop_row = await self._scan_pages(now, state, None)
-        prune_at = self._finalize_scan_sweep(state, sweep, stop_row)
+        prune_at = await self._finalize_scan_sweep(state, sweep, stop_row)
         if prune_at is not None:
             self._prune_stale_retries(prune_at)
         return _FetchedBatch(dispatch=state.dispatch, expire_only=state.expire_only)
