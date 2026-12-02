@@ -8,6 +8,8 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid7
 
+from sqlalchemy import select
+
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
@@ -391,8 +393,6 @@ def cash_account_state() -> VenueAccountState:
 
 async def journal(repository: SQLAlchemyRepository) -> OneshotRoundtripJournal | None:
     """Return the fixture journal row."""
-    from sqlalchemy import select
-
     async with repository.session() as session:
         return await session.scalar(
             select(OneshotRoundtripJournal).where(OneshotRoundtripJournal.strategy_name == NAME)
@@ -403,8 +403,6 @@ async def close_order(
     repository: SQLAlchemyRepository, client_order_id: str, *, status: str, filled: float
 ) -> None:
     """Set the open order for one client id to a terminal size."""
-    from sqlalchemy import select
-
     async with repository.session() as session:
         order = await session.scalar(select(Order).where(Order.client_order_id == client_order_id))
         assert order is not None
@@ -417,8 +415,6 @@ async def set_position(
     repository: SQLAlchemyRepository, position: float, watermark: int | None
 ) -> None:
     """Update the open checkpoint position and watermark."""
-    from sqlalchemy import select
-
     async with repository.session() as session:
         row = await session.scalar(
             select(TradeProjectionCheckpoint).where(
@@ -544,7 +540,6 @@ async def fill_command(
         event,
     )
     await record_venue_observation(repository, command_public_id, "ready")
-    from sqlalchemy import select
 
     async with repository.session() as session:
         stored = await session.scalar(
@@ -558,8 +553,6 @@ async def record_venue_observation(
     repository: SQLAlchemyRepository, command_public_id: str, verdict: str, at: datetime = NOW
 ) -> None:
     """Install a venue observation in synthetic journal-state tests."""
-    from sqlalchemy import select
-
     run = await journal(repository)
     assert run is not None
     payload = VenueObservation.model_validate(

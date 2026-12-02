@@ -13,7 +13,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from snapper.application.engine.service import compute_shard_key
 from snapper.application.oneshot_roundtrip.constants import BAD_COMMAND_STATUSES
 from snapper.application.oneshot_roundtrip.constants import BUY_REASON
 from snapper.application.oneshot_roundtrip.constants import FLAT_REASON
@@ -72,6 +71,7 @@ from snapper.application.process_manager.strategy_scope import StrategyScopeErro
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
 from snapper.core.json_types import JsonObject
 from snapper.core.partitioning import ShardOwnershipError
+from snapper.core.partitioning import compute_shard_key
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.core.types import OrderExchange
