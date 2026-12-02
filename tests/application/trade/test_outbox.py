@@ -2745,7 +2745,7 @@ class TestOutboxFairScanCursor:
         assert published == []
         assert dispatcher._scan_sweep is not None
         assert dispatcher._scan_sweep.deferred_shards == {
-            "kraken.BTC-USD.live": (head["created_at"], head["public_id"])
+            "kraken.BTC-USD.live": frozenset({(head["created_at"], head["public_id"])})
         }
 
         clock.advance(0.05)

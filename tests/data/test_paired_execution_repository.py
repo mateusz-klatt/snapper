@@ -39,6 +39,7 @@ from snapper.data.repository import where_active
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
 from snapper.data.repository_types import PairedExecutionHaltInsertRow
 from snapper.data.repository_types import PairedExecutionLegInsertRow
+from snapper.data.repository_types import TradeCommandDispatchUpdate
 from snapper.data.repository_types import TradeCommandRow
 
 pytestmark = pytest.mark.timeout(60)
@@ -1318,6 +1319,53 @@ async def test_outbox_rechecks_pair_arming_after_priority_cancel(
         early,
         late,
         tail,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scan_cap", [1, 2])
+async def test_outbox_clears_only_committed_shard_blockers(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, scan_cap: int
+) -> None:
+    """Clear a retried blocker after its durable status commit.
+
+    Given: A capped armed leg publish whose first bulk status write fails,
+    When: Readiness retries the leg and the actual SQLite bulk commit wins,
+    Then: The later command can proceed if no other blocker remains on its shard.
+    """
+    group_id, early, late, standalone, _ = await _seed_pair_across_sweep(_repo)
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    commit = _repo.bulk_dispatch_trade_commands
+    fail_write = True
+
+    async def _commit(updates: list[TradeCommandDispatchUpdate]) -> int:
+        nonlocal fail_write
+        if fail_write:
+            fail_write = False
+            raise RuntimeError("initial dispatch status write failed")
+        return await commit(updates)
+
+    monkeypatch.setattr(_repo, "bulk_dispatch_trade_commands", _commit)
+    publish = AsyncMock()
+    dispatcher = OutboxDispatcher(
+        repository=_repo,
+        publish_fn=publish,
+        ownership=ShardOwnership(0, 1),
+        batch_size=3,
+        max_scan_rows=scan_cap,
+    )
+    await dispatcher._dispatch_batch()
+    first = [early] if scan_cap == 1 else [early, standalone]
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == first
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [*first, early]
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [
+        *first,
+        early,
+        standalone if scan_cap == 1 else late,
     ]
 
 

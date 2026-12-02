@@ -34,6 +34,7 @@ from snapper.data.repository_types import TradeCommandRow
 PublishFn = Callable[[TradeCommandRow], Awaitable[None]]
 ExpireFn = Callable[[TradeCommandRow], Awaitable[None]]
 _OrderKey = tuple[datetime, str]
+_ShardOrders = dict[str, frozenset[_OrderKey]]
 
 _EXPIRABLE_COMMAND_TYPES: tuple[str, ...] = ("create", "submit")
 """Command types subject to the dispatch TTL.
@@ -123,7 +124,7 @@ class _ScanState:
     Attributes:
         dispatch: Eligible rows queued for dispatch up to ``batch_size``.
         expire_only: Stale shard-deferred expirable rows queued for expiry only.
-        deferred_shards: Earliest blocking command key for each affected shard.
+        deferred_shards: Known blocking command keys for each affected shard.
         seen_public_ids: Public IDs already processed across keyset pages.
         now: Current UTC wall clock used to evaluate dispatch TTL staleness.
         now_mono: Current monotonic clock reading in seconds.
@@ -134,7 +135,7 @@ class _ScanState:
 
     dispatch: list[TradeCommandRow]
     expire_only: list[TradeCommandRow]
-    deferred_shards: dict[str, _OrderKey]
+    deferred_shards: _ShardOrders
     seen_public_ids: set[str]
     now: datetime
     now_mono: float
@@ -171,7 +172,7 @@ class _ScanSweep:
     Attributes:
         cursor: Keyset tuple ``(created_at, public_id, id)`` of the last scanned row.
         through: Inclusive queue-tail key fixed when the first poll is capped.
-        deferred_shards: Earliest blocking command key per shard in this sweep.
+        deferred_shards: Known blocking command keys per shard in this sweep.
         started_at: Monotonic timestamp when this sweep started from the queue head.
         cancel_probe: Bounded scan of newly ready cancels behind the main cursor.
         pair_probe: Bounded scan of armed original legs behind the main cursor.
@@ -180,7 +181,7 @@ class _ScanSweep:
 
     cursor: tuple[datetime, str, int]
     through: tuple[datetime, str, int]
-    deferred_shards: Mapping[str, _OrderKey]
+    deferred_shards: Mapping[str, frozenset[_OrderKey]]
     started_at: float
     cancel_probe: _ReadinessProbe | None = None
     pair_probe: _ReadinessProbe | None = None
@@ -204,11 +205,16 @@ def _command_order(cmd: TradeCommandRow) -> _OrderKey:
     return cmd["created_at"], cmd["public_id"]
 
 
-def _remember_blocker(
-    blockers: dict[str, _OrderKey], shard_key: str, command_key: _OrderKey
-) -> None:
-    """Retain the earliest known blocking command on the shard."""
-    blockers[shard_key] = min(command_key, blockers.get(shard_key, command_key))
+def _record_shard_command(commands: _ShardOrders, cmd: TradeCommandRow) -> None:
+    """Keep the command's logical key alongside other known keys on its shard."""
+    shard = cmd["shard_key"]
+    commands[shard] = commands.get(shard, frozenset()) | {_command_order(cmd)}
+
+
+def _merge_shard_commands(commands: _ShardOrders, additions: _ShardOrders) -> None:
+    """Add every known command without discarding other keys on its shard."""
+    for shard, keys in additions.items():
+        commands[shard] = commands.get(shard, frozenset()) | keys
 
 
 class OutboxDispatcher:
@@ -328,7 +334,7 @@ class OutboxDispatcher:
         self._wake = asyncio.Event()
         self._running = False
         self._retry: dict[str, _CommandRetryState] = {}
-        self._tick_blocked_shards: dict[str, _OrderKey] = {}
+        self._tick_blocked_shards: _ShardOrders = {}
         self._scan_sweep: _ScanSweep | None = None
 
     def notify(self) -> None:
@@ -429,11 +435,11 @@ class OutboxDispatcher:
         Returns:
             True when ``cmd`` was appended to ``state.dispatch``; False otherwise.
         """
-        blocker = state.deferred_shards.get(cmd["shard_key"])
+        blockers = state.deferred_shards.get(cmd["shard_key"])
         behind_blocker = (
-            blocker is not None
+            blockers is not None
             and cmd["command_type"] in _EXPIRABLE_COMMAND_TYPES
-            and (not revisiting or _command_order(cmd) > blocker)
+            and (not revisiting or _command_order(cmd) > min(blockers))
         )
         entry = self._retry.get(cmd["public_id"])
         if (
@@ -442,7 +448,7 @@ class OutboxDispatcher:
             and (entry.kind is not _RetryKind.EXPIRY_PROBE or behind_blocker)
         ):
             if entry.kind is _RetryKind.BLOCKING_FAILURE:
-                _remember_blocker(state.deferred_shards, cmd["shard_key"], _command_order(cmd))
+                _record_shard_command(state.deferred_shards, cmd)
             state.considered += 1
             return False
         if behind_blocker:
@@ -798,7 +804,7 @@ class OutboxDispatcher:
         )
         delay = min(_RETRY_BACKOFF_BASE_S * (_RETRY_BACKOFF_FACTOR ** min(failures - 1, 30)), cap)
         if kind is _RetryKind.BLOCKING_FAILURE:
-            _remember_blocker(self._tick_blocked_shards, cmd["shard_key"], _command_order(cmd))
+            _record_shard_command(self._tick_blocked_shards, cmd)
         self._retry[public_id] = _CommandRetryState(
             failures=failures,
             next_at=now_mono + delay,
@@ -1091,17 +1097,17 @@ class OutboxDispatcher:
 
     async def _run_dispatch_candidates(
         self, candidates: list[TradeCommandRow]
-    ) -> tuple[list[TradeCommandDispatchUpdate], dict[str, _OrderKey]]:
+    ) -> tuple[list[TradeCommandDispatchUpdate], _ShardOrders]:
         """Publish eligible batch candidates while enforcing in-tick per-shard FIFO.
 
         Args:
             candidates: Ordered commands selected for dispatch in this tick.
 
         Returns:
-            Publish updates and the earliest published command key per shard.
+            Publish updates and all published command keys by shard.
         """
         success_updates: list[TradeCommandDispatchUpdate] = []
-        dispatched_shards: dict[str, _OrderKey] = {}
+        dispatched_shards: _ShardOrders = {}
         for cmd in candidates:
             if (
                 cmd["command_type"] in _EXPIRABLE_COMMAND_TYPES
@@ -1111,25 +1117,24 @@ class OutboxDispatcher:
             update = await self._dispatch_command(cmd)
             if update is not None:
                 success_updates.append(update)
-                _remember_blocker(dispatched_shards, cmd["shard_key"], _command_order(cmd))
+                _record_shard_command(dispatched_shards, cmd)
         return success_updates, dispatched_shards
 
     async def _commit_dispatched_updates(
         self,
         success_updates: list[TradeCommandDispatchUpdate],
-        dispatched_shards: dict[str, _OrderKey],
+        dispatched_shards: _ShardOrders,
     ) -> None:
-        """Persist published command transitions, blocking their shards on DB failure.
+        """Persist published transitions and retire blockers confirmed by a full commit.
 
         Args:
             success_updates: Dispatch status updates to commit in one bulk write.
-            dispatched_shards: Earliest published command key per affected shard.
+            dispatched_shards: All published command keys by shard.
         """
         try:
-            await self._repo.bulk_dispatch_trade_commands(success_updates)
+            applied = await self._repo.bulk_dispatch_trade_commands(success_updates)
         except Exception:
-            for shard_key, command_key in dispatched_shards.items():
-                _remember_blocker(self._tick_blocked_shards, shard_key, command_key)
+            _merge_shard_commands(self._tick_blocked_shards, dispatched_shards)
             logger.exception(
                 "OutboxDispatcher: bulk dispatch DB write failed for "
                 f"{len(success_updates)} published commands — rows remain 'created' "
@@ -1137,6 +1142,16 @@ class OutboxDispatcher:
                 "duplicate-submit guard is the dedup boundary"
             )
             return
+        sweep = self._scan_sweep
+        if sweep is not None and applied == len(success_updates):
+            deferred_shards = dict(sweep.deferred_shards)
+            for shard, committed in dispatched_shards.items():
+                remaining = deferred_shards.get(shard, frozenset()) - committed
+                if remaining:
+                    deferred_shards[shard] = remaining
+                else:
+                    deferred_shards.pop(shard, None)
+            self._scan_sweep = replace(sweep, deferred_shards=deferred_shards)
         for update in success_updates:
             logger.debug(f"OutboxDispatcher: dispatched command {update['public_id']}")
 
@@ -1169,8 +1184,7 @@ class OutboxDispatcher:
             await self._handle_expire_only(cmd)
         if self._scan_sweep is not None and self._tick_blocked_shards:
             deferred_shards = dict(self._scan_sweep.deferred_shards)
-            for shard_key, command_key in self._tick_blocked_shards.items():
-                _remember_blocker(deferred_shards, shard_key, command_key)
+            _merge_shard_commands(deferred_shards, self._tick_blocked_shards)
             self._scan_sweep = replace(
                 self._scan_sweep,
                 deferred_shards=deferred_shards,
