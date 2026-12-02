@@ -117,6 +117,7 @@ from sqlalchemy import Select
 from sqlalchemy import Table
 from sqlalchemy import TableClause
 from sqlalchemy import Text
+from sqlalchemy import Tuple
 from sqlalchemy import and_
 from sqlalchemy import any_
 from sqlalchemy import bindparam
@@ -28591,6 +28592,115 @@ class SQLAlchemyRepository(Repository):
             await s.commit()
         return applied
 
+    @staticmethod
+    def _undispatched_command_filters(as_of: datetime) -> list[ColumnElement[bool]]:
+        """Build the current eligibility filters shared by outbox scans.
+
+        Args:
+            as_of: Visibility cutoff for the current command version.
+
+        Returns:
+            Status, temporal and material or paired-execution predicates.
+        """
+        material_barrier = exists(
+            select(VenueEvent.id).where(
+                VenueEvent.event_type == COMMAND_MATERIAL_CONFLICT_EVENT,
+                VenueEvent.command_public_id == TradeCommand.public_id,
+                VenueEvent.wallet_public_id == TradeCommand.wallet_public_id,
+                VenueEvent.exchange == TradeCommand.exchange,
+                VenueEvent.mode == TradeCommand.mode,
+            )
+        )
+        dispatchable_paired_gate = or_(
+            TradeCommand.supersedes_command_id.isnot(None),
+            ~exists(
+                select(PairedExecutionGroup.id).where(
+                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
+                )
+            ),
+            exists(
+                select(PairedExecutionLeg.id)
+                .join(
+                    PairedExecutionGroup,
+                    PairedExecutionLeg.group_public_id == PairedExecutionGroup.public_id,
+                )
+                .where(
+                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
+                    PairedExecutionGroup.status == PairedExecutionGroupStatusEnum.ARMED,
+                    PairedExecutionLeg.command_public_id == TradeCommand.public_id,
+                    PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                    PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                )
+            ),
+        )
+        return [
+            TradeCommand.status == "created",
+            TradeCommand.timestamp <= as_of,
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            dispatchable_paired_gate,
+            ~material_barrier,
+        ]
+
+    @staticmethod
+    def _outbox_key() -> Tuple:
+        """Return the SQL expression for the outbox's composite sort key."""
+        return tuple_(TradeCommand.created_at, TradeCommand.public_id, TradeCommand.id)
+
+    @staticmethod
+    def _outbox_bound(key: tuple[datetime, str, int], name: str) -> Tuple:
+        """Bind a keyset boundary using the same types as the command columns.
+
+        Args:
+            key: Boundary in created-at, public-ID, physical-ID order.
+            name: Prefix keeping the lower and upper SQL parameters distinct.
+
+        Returns:
+            Typed SQL tuple for comparison with the outbox key.
+        """
+        created_at, public_id, row_id = key
+        return tuple_(
+            bindparam(f"{name}_created_at", created_at, type_=TradeCommand.created_at.type),
+            bindparam(f"{name}_public_id", public_id, type_=TradeCommand.public_id.type),
+            bindparam(f"{name}_id", row_id, type_=TradeCommand.id.type),
+        )
+
+    async def get_older_undispatched_cancels(
+        self,
+        as_of: datetime,
+        through: tuple[datetime, str, int],
+        *,
+        after: tuple[datetime, str, int] | None = None,
+        limit: int = 1,
+    ) -> list[TradeCommandRow]:
+        """Get a bounded page of current cancels behind an outbox sweep cursor.
+
+        Args:
+            as_of: Visibility cutoff for the current command version.
+            through: Inclusive upper key for this cancel scan.
+            after: Exclusive lower key for continuation.
+            limit: Maximum number of returned rows.
+
+        Returns:
+            Eligible cancel rows in ascending outbox key order.
+        """
+        filters = self._undispatched_command_filters(as_of)
+        filters.extend(
+            (
+                TradeCommand.command_type == "cancel",
+                self._outbox_key() <= self._outbox_bound(through, "through"),
+            )
+        )
+        if after is not None:
+            filters.append(self._outbox_key() > self._outbox_bound(after, "after"))
+        async with self.session() as s:
+            result = await s.execute(
+                select(TradeCommand)
+                .where(*filters)
+                .order_by(TradeCommand.created_at, TradeCommand.public_id, TradeCommand.id)
+                .limit(limit)
+            )
+            return [self._trade_command_to_row(cmd) for cmd in result.scalars().all()]
+
     async def get_undispatched_commands(
         self,
         as_of: datetime,
@@ -28642,66 +28752,9 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Dispatch candidates excluding every exact-scope material barrier.
         """
-        material_barrier = exists(
-            select(VenueEvent.id).where(
-                VenueEvent.event_type == COMMAND_MATERIAL_CONFLICT_EVENT,
-                VenueEvent.command_public_id == TradeCommand.public_id,
-                VenueEvent.wallet_public_id == TradeCommand.wallet_public_id,
-                VenueEvent.exchange == TradeCommand.exchange,
-                VenueEvent.mode == TradeCommand.mode,
-            )
-        )
-        dispatchable_paired_gate = or_(
-            TradeCommand.supersedes_command_id.isnot(None),
-            ~exists(
-                select(PairedExecutionGroup.id).where(
-                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
-                )
-            ),
-            exists(
-                select(PairedExecutionLeg.id)
-                .join(
-                    PairedExecutionGroup,
-                    PairedExecutionLeg.group_public_id == PairedExecutionGroup.public_id,
-                )
-                .where(
-                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
-                    PairedExecutionGroup.status == PairedExecutionGroupStatusEnum.ARMED,
-                    PairedExecutionLeg.command_public_id == TradeCommand.public_id,
-                    PairedExecutionGroup.known_to == KNOWN_TO_MAX,
-                    PairedExecutionLeg.known_to == KNOWN_TO_MAX,
-                )
-            ),
-        )
-        filters: list[ColumnElement[bool]] = [
-            TradeCommand.status == "created",
-            TradeCommand.timestamp <= as_of,
-            TradeCommand.known_to == KNOWN_TO_MAX,
-            dispatchable_paired_gate,
-            ~material_barrier,
-        ]
+        filters = self._undispatched_command_filters(as_of)
         if after is not None:
-            after_created_at, after_public_id, after_id = after
-            filters.append(
-                tuple_(
-                    TradeCommand.created_at,
-                    TradeCommand.public_id,
-                    TradeCommand.id,
-                )
-                > tuple_(
-                    bindparam(
-                        "after_created_at",
-                        after_created_at,
-                        type_=TradeCommand.created_at.type,
-                    ),
-                    bindparam(
-                        "after_public_id",
-                        after_public_id,
-                        type_=TradeCommand.public_id.type,
-                    ),
-                    bindparam("after_id", after_id, type_=TradeCommand.id.type),
-                )
-            )
+            filters.append(self._outbox_key() > self._outbox_bound(after, "after"))
         keys = (TradeCommand.created_at, TradeCommand.public_id, TradeCommand.id)
         ordering = tuple(column.desc() for column in keys) if newest_first else keys
         async with self.session() as s:

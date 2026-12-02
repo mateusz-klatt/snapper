@@ -142,6 +142,19 @@ class _ScanState:
 
 
 @dataclass(frozen=True)
+class _CancelProbe:
+    """Bounded keyset scan of cancels already passed by the main sweep.
+
+    Attributes:
+        through: Stable inclusive upper key for this cancel scan.
+        after: Exclusive key of the last cancel considered, if any.
+    """
+
+    through: tuple[datetime, str, int]
+    after: tuple[datetime, str, int] | None = None
+
+
+@dataclass(frozen=True)
 class _ScanSweep:
     """Active round-robin keyset sweep carried across capped polls.
 
@@ -150,12 +163,16 @@ class _ScanSweep:
         through: Inclusive queue-tail key fixed when the first poll is capped.
         deferred_shards: Shard keys blocked before ``cursor`` in this sweep.
         started_at: Monotonic timestamp when this sweep started from the queue head.
+        cancel_probe: Separate bounded scan of cancels behind the main cursor.
+        normal_next: Run the normal scan next after selecting a priority cancel.
     """
 
     cursor: tuple[datetime, str, int]
     through: tuple[datetime, str, int]
     deferred_shards: frozenset[str]
     started_at: float
+    cancel_probe: _CancelProbe | None = None
+    normal_next: bool = False
 
 
 def _keyset_cursor(cmd: TradeCommandRow) -> tuple[datetime, str, int]:
@@ -209,7 +226,7 @@ class OutboxDispatcher:
     publishes nothing, so shard order does not matter for it, whereas rows
     deferred by their own failure backoff are re-checked when due.
 
-    Pagination bounds scan work with two caps when ``max_scan_rows`` is
+    Ordinary pagination bounds scan work with two caps when ``max_scan_rows`` is
     set: ``max_scan_rows`` counts considered rows (dispatch candidates,
     expire-only rows, own-retry skips, and foreign-shard skips), while
     non-stale rows skipped only because their shard is blocked count toward
@@ -221,7 +238,9 @@ class OutboxDispatcher:
     after that cursor up to the original queue tail, preserving per-shard
     FIFO for expirable commands across polls while letting healthy shards
     and safety cancels behind the cap make progress before wrapping back to
-    the queue head. A create held by the durable material barrier backs off
+    the queue head. A separate cancel-only probe checks up to one batch of
+    older keys, at most ``max_scan_rows`` if set, during a resumed sweep.
+    A create held by the durable material barrier backs off
     without blocking its shard: the barrier runs before TTL expiry, so such
     a hold can persist indefinitely, and later commands on the shard never
     depend on a create that cannot be published.
@@ -234,7 +253,7 @@ class OutboxDispatcher:
         batch_size: Max commands per poll cycle. Defaults to 10.
         ownership: shard-ownership filter. ``None`` skips
             filtering.
-        max_scan_rows: Operator-tunable cap on rows scanned per poll
+        max_scan_rows: Operator-tunable cap on considered rows per ordinary poll
             when filtering by ownership or skipping deferred rows.
             ``None`` = unbounded. Default in production is wired from
             ``AppSettings.coordinator_outbox_max_scan_rows`` (1000).
@@ -549,7 +568,53 @@ class OutboxDispatcher:
             through=through,
             deferred_shards=frozenset(state.deferred_shards),
             started_at=state.now_mono if sweep is None else sweep.started_at,
+            cancel_probe=None if sweep is None else sweep.cancel_probe,
         )
+        return None
+
+    async def _fetch_priority_cancel(
+        self, state: _ScanState, sweep: _ScanSweep | None
+    ) -> _FetchedBatch | None:
+        """Recheck a bounded cancel page without moving the normal sweep cursor.
+
+        A selected cancel gets a dedicated tick. The following tick always
+        advances the ordinary sweep, even with a batch size of one. If no
+        cancel is ready, the ordinary scan can proceed in the current tick.
+
+        Args:
+            state: Current poll clock, blockers, and dispatch accumulator.
+            sweep: Active normal sweep, before processing this tick.
+
+        Returns:
+            A single-cancel batch when a cancel was selected, otherwise None.
+        """
+        if sweep is None or sweep.normal_next or sweep.cursor >= sweep.through:
+            return None
+        probe = sweep.cancel_probe or _CancelProbe(through=sweep.cursor)
+        page = await self._repo.get_older_undispatched_cancels(
+            state.now,
+            probe.through,
+            after=probe.after,
+            limit=min(self._batch_size, self._max_scan_rows or self._batch_size),
+        )
+        self._touch_seen_rows(page, state.now_mono)
+        after = None
+        for command in page:
+            after = _keyset_cursor(command)
+            if self._ownership is not None and not self._ownership.owns(command["shard_key"]):
+                continue
+            if self._classify_owned_row(command, state):
+                break
+        next_probe = None if after is None else replace(probe, after=after)
+        self._scan_sweep = replace(
+            sweep,
+            cancel_probe=next_probe,
+            deferred_shards=frozenset(state.deferred_shards),
+            normal_next=bool(state.dispatch),
+        )
+        if state.dispatch:
+            return _FetchedBatch(dispatch=state.dispatch, expire_only=[])
+        state.considered = 0
         return None
 
     async def _fetch_owned_batch(self, now: datetime) -> _FetchedBatch:
@@ -571,7 +636,8 @@ class OutboxDispatcher:
         dispatcher stores a :class:`_ScanSweep` resume cursor plus all deferred
         shards and resumes after that cursor on subsequent polls up to the
         original tail key, wrapping immediately on an empty tail so
-        no poll tick is wasted.
+        no poll tick is wasted. While resuming, a bounded cancel probe can
+        dispatch a newly eligible older cancel before the normal tail scan.
 
         Args:
             now: Temporal visibility cutoff passed as ``as_of``.
@@ -596,6 +662,10 @@ class OutboxDispatcher:
             now=now,
             now_mono=now_mono,
         )
+        priority = await self._fetch_priority_cancel(state, sweep)
+        if priority is not None:
+            return priority
+        sweep = self._scan_sweep
         stop_row = await self._scan_pages(
             now,
             state,

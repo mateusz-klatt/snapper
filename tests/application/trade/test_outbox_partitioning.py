@@ -78,9 +78,8 @@ def _make_repo_with_rows(
 ) -> AsyncMock:
     """Build an AsyncMock repo that returns keyset or offset pages from ``rows``.
 
-    Mimics ``get_undispatched_commands(after=..., offset=..., limit=...)``
-    slicing against an in-memory list. Useful for testing the pagination
-    contract without a real DB.
+    Mimics keyset and offset pagination, including reverse tail lookup,
+    against an in-memory list.
     """
     repo = AsyncMock()
 
@@ -90,7 +89,14 @@ def _make_repo_with_rows(
         limit: int = 10,
         offset: int = 0,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
+        if newest_first:
+            return sorted(
+                rows,
+                key=lambda row: (row["created_at"], row["public_id"], row["id"]),
+                reverse=True,
+            )[offset : offset + limit]
         if after is not None:
             remaining = [
                 row for row in rows if (row["created_at"], row["public_id"], row["id"]) > after

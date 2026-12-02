@@ -856,7 +856,24 @@ def _make_queue_repo(rows_ref: list[list[TradeCommandRow]]) -> MagicMock:
             remaining = sorted(remaining, key=outbox_module._keyset_cursor, reverse=True)
         return remaining[offset : offset + limit]
 
+    async def _get_older_cancels(
+        as_of: datetime,
+        through: tuple[datetime, str, int],
+        *,
+        after: tuple[datetime, str, int] | None = None,
+        limit: int = 1,
+    ) -> list[TradeCommandRow]:
+        """Return at most one page of eligible cancels from the mock queue."""
+        return [
+            row
+            for row in rows_ref[0]
+            if row["command_type"] == "cancel"
+            and outbox_module._keyset_cursor(row) <= through
+            and (after is None or outbox_module._keyset_cursor(row) > after)
+        ][:limit]
+
     repo.get_undispatched_commands = AsyncMock(side_effect=_get_cmds)
+    repo.get_older_undispatched_cancels = AsyncMock(side_effect=_get_older_cancels)
     repo.require_consistent_trade_command_material = AsyncMock(return_value=None)
     repo.has_order_submit_evidence = AsyncMock(return_value=False)
     repo.cas_trade_command_status = AsyncMock(return_value=True)
@@ -2543,35 +2560,123 @@ class TestOutboxFairScanCursor:
     """Round-robin keyset resume sweep across capped polls."""
 
     @pytest.mark.asyncio
-    async def test_cancel_retry_is_revisited_under_continuous_tail_growth(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("with_foreign_cancel", [False, True])
+    async def test_hydrated_older_cancel_is_reconsidered_during_resume(
+        self, tmp_path: Path, with_foreign_cancel: bool
     ) -> None:
-        """A capped sweep returns to a due cancel despite continued tail growth.
+        """A SQLite CAS can make an older cancel eligible behind a capped sweep.
 
-        Given: A deferred cancel at the queue head and a healthy tail command,
+        Given: Held cancels before three eligible submits, with batch size and cap of one,
+        When: A normal poll advances, the cancels hydrate and wake the outbox,
+        Then: The owned cancel gets a turn, foreign rows cannot hide it, and
+            the ordinary cursor still advances. A restarted outbox reads the live head.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_late_cancel.db'}")
+        await repo.create_all()
+        try:
+            held_ids: list[str] = []
+            if with_foreign_cancel:
+                foreign = _make_insert_row("foreign-cancel", "cancel", "awaiting_target", 0)
+                foreign["shard_key"] = "kraken.FOREIGN.live"
+                _, pid = await repo.insert_trade_command(foreign)
+                held_ids.append(pid)
+            _, pid = await repo.insert_trade_command(
+                _make_insert_row("old-cancel", "cancel", "awaiting_target", 1)
+            )
+            held_ids.append(pid)
+            await repo.insert_trade_command(
+                _make_fair_scan_insert(
+                    "foreign-submit", "submit", "kraken.FOREIGN.live", "FOREIGN", 2
+                )
+            )
+            for i in range(1, 4):
+                await repo.insert_trade_command(
+                    _make_insert_row(f"submit-{i}", "submit", "created", 2 + i)
+                )
+            ownership = MagicMock()
+            ownership.owns.side_effect = lambda key: key != "kraken.FOREIGN.live"
+            publish = AsyncMock()
+            dispatcher = OutboxDispatcher(
+                repository=repo,
+                publish_fn=publish,
+                ownership=ownership,
+                batch_size=1,
+                max_scan_rows=1,
+            )
+            await dispatcher._dispatch_batch()
+            publish.assert_not_awaited()
+            sweep = dispatcher._scan_sweep
+            assert sweep is not None
+            assert sweep.cursor[0] == datetime(2026, 4, 10, 12, 0, 2, tzinfo=UTC)
+            assert sweep.cursor < sweep.through
+
+            for i, held_id in enumerate(held_ids):
+                assert await repo.advance_trade_command_lifecycle(
+                    public_id=held_id,
+                    expected_status=TradeCommandStatusEnum.AWAITING_TARGET.value,
+                    new_status=TradeCommandStatusEnum.CREATED.value,
+                    bus_time=datetime.now(UTC),
+                    session_id="s1",
+                    sequence_id=10 + i,
+                    exchange_order_id=f"venue-order-{i}",
+                )
+            dispatcher.notify()
+            if not with_foreign_cancel:
+                restarted = OutboxDispatcher(
+                    repository=repo,
+                    publish_fn=AsyncMock(),
+                    ownership=ownership,
+                    batch_size=1,
+                    max_scan_rows=1,
+                )
+                recovered = await restarted._fetch_owned_batch(datetime.now(UTC))
+                assert [row["client_order_id"] for row in recovered.dispatch] == ["old-cancel"]
+
+            for _ in range(4):
+                await dispatcher._dispatch_batch()
+            selected = [call.args[0]["client_order_id"] for call in publish.await_args_list]
+            if with_foreign_cancel:
+                assert selected == ["submit-1", "old-cancel", "submit-2", "submit-3"]
+            else:
+                assert selected == ["old-cancel", "submit-1", "submit-2", "submit-3"]
+        finally:
+            await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command_type", ["cancel", "submit"])
+    async def test_due_retry_is_revisited_under_continuous_tail_growth(
+        self, monkeypatch: pytest.MonkeyPatch, command_type: str
+    ) -> None:
+        """A capped sweep returns to a due retry despite continued tail growth.
+
+        Given: A deferred cancel or submit at the queue head and a healthy tail,
         When: Every resumed poll receives another healthy command behind the cursor,
-        Then: The existing tail makes progress and the due cancel is revisited.
+        Then: The existing tail makes progress and the due retry is revisited.
         """
         clock = _install_clock(monkeypatch, initial=0.0)
         start = datetime(2026, 1, 1, tzinfo=UTC)
-        cancel = _make_backoff_row("cancel-head", command_type="cancel", created_at=start)
+        head = _make_backoff_row("retry-head", command_type=command_type, created_at=start)
         healthy = _make_backoff_row(
             "submit-0", shard_key="kraken.ETH-USD.live", created_at=start + timedelta(seconds=1)
         )
-        queue: list[list[TradeCommandRow]] = [[cancel, healthy]]
+        queue: list[list[TradeCommandRow]] = [[head, healthy]]
         dispatcher = OutboxDispatcher(
             repository=_make_queue_repo(queue),
             publish_fn=AsyncMock(),
             batch_size=2,
             max_scan_rows=1,
         )
-        dispatcher._retry[cancel["public_id"]] = outbox_module._CommandRetryState(
+        dispatcher._retry[head["public_id"]] = outbox_module._CommandRetryState(
             failures=1,
             next_at=0.25,
             first_failed_at=0.0,
             last_error_logged_at=0.0,
             last_seen=0.0,
-            kind=outbox_module._RetryKind.NONBLOCKING_FAILURE,
+            kind=(
+                outbox_module._RetryKind.NONBLOCKING_FAILURE
+                if command_type == "cancel"
+                else outbox_module._RetryKind.BLOCKING_FAILURE
+            ),
         )
         now = start + timedelta(seconds=1)
         assert not (await dispatcher._fetch_owned_batch(now)).dispatch
@@ -2587,7 +2692,7 @@ class TestOutboxFairScanCursor:
             selected.extend(row["public_id"] for row in batch.dispatch)
             queue[0] = [row for row in queue[0] if row not in batch.dispatch]
 
-        assert selected[:2] == ["submit-0", "cancel-head"]
+        assert set(selected[:2]) == {"submit-0", "retry-head"}
 
     @pytest.mark.asyncio
     async def test_shard_skip_cap_resumes_across_polls_dispatching_healthy_shard_and_cancel(
