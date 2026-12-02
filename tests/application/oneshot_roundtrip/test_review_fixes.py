@@ -944,6 +944,31 @@ async def test_executor_limit_refusal_fences_redelivery(
     create.assert_awaited_once()
 
 
+async def test_executor_limit_refusal_without_journal_repository(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a price refusal unconfirmed when the journal cannot accept its proof.
+
+    Given: A submit adapter that reports a local price refusal without a journal repository.
+    When: The executor asks for a durable disposition of that refusal.
+    Then: The original refusal is chained to the command-material error.
+    """
+    executor = _executor(repo)
+    executor.repository = None
+    error = OrderLimitPriceUnconfirmedError("price increment changed")
+    assert executor.exchange_client is not None
+    monkeypatch.setattr(executor.exchange_client, "create_order", AsyncMock(side_effect=error))
+    monkeypatch.setattr(executor, "_require_consistent_command_material", AsyncMock())
+    monkeypatch.setattr(
+        "snapper.messaging.executors.base.product_execution_refusal", lambda *_args: None
+    )
+    with pytest.raises(
+        TradeCommandMaterialUnavailableError, match="oneshot_limit_refusal_unavailable"
+    ) as refusal:
+        await executor._execute_live_order(_order_for("price-refused"))
+    assert refusal.value.__cause__ is error
+
+
 async def test_rotated_submit_does_not_publish_rejected(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

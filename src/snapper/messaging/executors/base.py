@@ -777,6 +777,9 @@ class PendingOrderState:
         stream_terminal_pending: Venue stream terminal with recorded evidence.
             Native Futures reconciliation replays it while tracking remains.
         stream_terminal_published: True once this holder's stream terminal was sent.
+        oneshot: Whether the order belongs to a one-shot journal. An unresolved
+            Kraken lookup leaves this as None and uses exact fill deltas until
+            the next lookup can classify the order.
     """
 
     request: OrderRequestData
@@ -4336,8 +4339,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             result = await exchange_client.create_order(order_request)
         except OrderLimitPriceUnconfirmedError as price_error:
+            if not isinstance(repository, SQLAlchemyRepository):
+                raise TradeCommandMaterialUnavailableError(
+                    None, "oneshot_limit_refusal_unavailable"
+                ) from price_error
             try:
-                assert isinstance(repository, SQLAlchemyRepository)
                 committed = await refuse_unconfirmed_buy_price(
                     repository,
                     order.client_order_id,
@@ -8196,7 +8202,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             prev_cum: Previously seen cumulative quantity for this order.
             tracked: True when the order has a pending entry whose
                 committed cumulative advances on successful publish.
-            exact: Use decimal deltas for a journaled cash order.
+            exact: Use decimal deltas when the order may belong to a one-shot journal.
 
         Returns:
             Tuple of (cum_qty, delta_size, delta_price, avg_price).
@@ -8358,7 +8364,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution,
             prev_cum,
             tracked=pending is not None,
-            exact=bool(pending and pending.oneshot),
+            exact=pending is not None and pending.oneshot is not False,
         )
         status = self._determine_fill_status(
             execution, cum_qty, abs(float(original_order.quantity))
@@ -8628,8 +8634,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Returns:
             True or False once the journal answers. ``None`` when the lookup
-            failed, so the marker stays unknown and the next fill frame retries
-            instead of pinning non-exact accounting for the order's lifetime.
+            failed. Until the next fill can retry, the recorded and published
+            deltas both use exact arithmetic.
         """
         if exchange != ExchangeEnum.KRAKEN or not isinstance(self.repository, SQLAlchemyRepository):
             return False
@@ -8705,7 +8711,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             durable_size = max(
                 0.0,
                 _fill_delta(
-                    fill.size, durable_holder.last_recorded_cum_qty, bool(durable_holder.oneshot)
+                    fill.size,
+                    durable_holder.last_recorded_cum_qty,
+                    durable_holder.oneshot is not False,
                 ),
             )
         elif execution.last_qty is not None:

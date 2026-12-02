@@ -552,10 +552,11 @@ async def _buy_proof(session: AsyncSession, row: OneshotRoundtripJournal) -> tup
     events = await _leg_events(session, row, command)
     identity = execution_identity([str(event.exec_id) for event in events if event.exec_id])
     checkpoint = await _one_checkpoint(session, row)
-    if not consumed_watermark(checkpoint, [int(event.id) for event in events]):
+    if checkpoint is None or not consumed_watermark(
+        checkpoint, [int(event.id) for event in events]
+    ):
         return None
-    watermark = None if checkpoint is None else checkpoint.last_venue_event_id
-    return persisted_buy_proof(identity, watermark)
+    return persisted_buy_proof(identity, checkpoint.last_venue_event_id)
 
 
 async def _advance_buy_filled(
@@ -1061,7 +1062,7 @@ def _sell_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> boo
         row.phase == PHASE_SELL_SENT
         and request.command_side == "sell"
         and request.quantity == stored_decimal(row.quantity_text)
-        and request.strength == 0.0
+        and Decimal.from_float(request.strength).is_zero()
         and request.leverage is None
         and request.reduce_only is False
         and _same_scope(row, request, row.sell_signal_public_id, "buy")

@@ -32,6 +32,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import RecordVenueEventParams
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
@@ -263,6 +264,61 @@ async def test_managed_roundtrip_with_executor_split_fills_and_healed_acceptance
     assert finished is not None and finished.outcome == "success"
     assert await _commands(repo) == 2
     await _assert_checkpoints_and_fills(repo)
+
+
+async def test_recovered_buy_keeps_exact_fills_during_journal_read_failure(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep booking correlated fills exactly while a recovered order is unclassified.
+
+    Given: A one-shot buy with persisted and published partial-fill watermarks.
+    When: Its first journal read after recovery fails between cumulative fills.
+    Then: The fill is recorded and published exactly, the next frame retries
+        classification, and the journal accepts the completed buy.
+    """
+    await _add_catalog_scope(repo)
+    run = await _roundtrip(repo, monkeypatch)
+    strategy = await _ready(monkeypatch, repo, run.on_signal)
+    await run.observe_venue()
+    await strategy._poll_once()
+    await run.outbox._dispatch_batch()
+    pending = next(iter(run.executor.pending_orders.values()))
+    await run.venue.fill(0, "0.00001", "0.00001")
+    assert pending.last_recorded_cum_qty == pending.last_seen_cum_qty == 0.00001
+
+    pending.oneshot = None
+    classify = executor_base.is_oneshot_client
+    attempts = 0
+
+    async def fail_once(repository: SQLAlchemyRepository, client: str, wallet: str) -> bool:
+        """Fail the next lookup and perform the real read on the following frame."""
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient journal read")
+        return await classify(repository, client, wallet)
+
+    monkeypatch.setattr(executor_base, "is_oneshot_client", fail_once)
+    publish = AsyncMock(wraps=run.executor._publish_execution)
+    monkeypatch.setattr(run.executor, "_publish_execution", publish)
+    await run.venue.fill(0, "0.00003", "0.00002")
+    assert attempts == 1 and pending.oneshot is None
+    assert pending.last_recorded_cum_qty == pending.last_seen_cum_qty == 0.00003
+    assert publish.await_args is not None
+    published = publish.await_args.args[1]
+    async with repo.session() as session:
+        partial = await session.scalar(
+            select(VenueEvent).where(VenueEvent.exec_id == "sim-1:0.00003")
+        )
+    assert partial is not None
+    assert (published.last_size, partial.fill_size) == (0.00002, 0.00002)
+
+    await run.venue.fill(0, "0.00006", "0.00003")
+    assert attempts == 2 and pending.oneshot is True
+    await run.reconciler._reconcile_cycle()
+    await strategy._poll_once()
+    result = await journal(repo)
+    assert result is not None and result.phase == "buy_filled"
 
 
 async def _assert_checkpoints_and_fills(repo: SQLAlchemyRepository) -> None:
