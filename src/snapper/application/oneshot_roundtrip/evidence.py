@@ -5,6 +5,7 @@ import math
 from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
+from decimal import ROUND_DOWN
 from decimal import Decimal
 from uuid import uuid7
 
@@ -18,22 +19,20 @@ from snapper.application.oneshot_roundtrip.constants import BUY_FEE_RATE
 from snapper.application.oneshot_roundtrip.constants import LIVE_TRADING_MODE_KEY
 from snapper.application.oneshot_roundtrip.constants import OPEN_ORDER_STATUSES
 from snapper.application.oneshot_roundtrip.constants import OUTCOME_INCIDENT
+from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_SENT
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_COMMAND_STATUSES
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_ORDER_STATUSES
 from snapper.application.oneshot_roundtrip.constants import TERMINAL_VENUE_STATUSES
+from snapper.application.oneshot_roundtrip.constants import fresh_venue_time
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
-from snapper.core.candle_price import mark_is_stale
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import InstrumentSpec
-from snapper.data.models import MarketSnapshot
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
-from snapper.data.models import Tick
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
@@ -785,15 +784,7 @@ async def require_unrotated_submit(
     """
     async with repository.session() as session:
         await begin_scd2_write(session)
-        try:
-            command = await oneshot_open_create_command(
-                session, client_order_id, wallet_public_id, exchange
-            )
-        except MultipleResultsFound as exc:
-            raise TradeCommandMaterialUnavailableError(None, "ambiguous_durable_create") from exc
-        if command is None:
-            return False
-        row = await oneshot_journal_for_command(session, command.public_id)
+        row = await _submit_journal(session, client_order_id, wallet_public_id, exchange)
         if row is None:
             return False
         if row.phase == PHASE_DONE:
@@ -802,14 +793,62 @@ async def require_unrotated_submit(
         pinned = (row.credential_public_id, row.credential_timestamp)
         if loaded == pinned and witness == pinned:
             return True
-        row.phase = PHASE_DONE
-        row.outcome = OUTCOME_INCIDENT
-        row.incident_reason = "credential"
-        row.updated_at = datetime.now(UTC)
-        await session.commit()
+        await _commit_submit_incident(session, row, "credential")
     raise OneshotCredentialRotationError(
         "loaded credential revision does not match the one-shot journal"
     )
+
+
+async def refuse_unconfirmed_buy_price(
+    repository: SQLAlchemyRepository, client_order_id: str, *, wallet_public_id: str, exchange: str
+) -> bool:
+    """Close the journal after a definite pre-send price refusal so a replay cannot buy.
+
+    Args:
+        repository: Repository that owns the command and journal.
+        client_order_id: Identity that the venue adapter refused before sending.
+        wallet_public_id: Full executor wallet id.
+        exchange: Executor venue.
+
+    Returns:
+        True when this refusal closed the still active buy journal.
+
+    Raises:
+        TradeCommandMaterialUnavailableError: The scoped CREATE is ambiguous.
+    """
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        row = await _submit_journal(session, client_order_id, wallet_public_id, exchange)
+        if row is None or row.phase != PHASE_BUY_SENT:
+            return False
+        await _commit_submit_incident(session, row, "price-limit")
+        return True
+
+
+async def _submit_journal(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str, exchange: str
+) -> OneshotRoundtripJournal | None:
+    """Lock the journal associated with one scoped durable CREATE."""
+    try:
+        command = await oneshot_open_create_command(
+            session, client_order_id, wallet_public_id, exchange
+        )
+    except MultipleResultsFound as exc:
+        raise TradeCommandMaterialUnavailableError(None, "ambiguous_durable_create") from exc
+    return (
+        None if command is None else await oneshot_journal_for_command(session, command.public_id)
+    )
+
+
+async def _commit_submit_incident(
+    session: AsyncSession, row: OneshotRoundtripJournal, reason: str
+) -> None:
+    """Commit a terminal pre-submit incident on the locked journal."""
+    row.phase = PHASE_DONE
+    row.outcome = OUTCOME_INCIDENT
+    row.incident_reason = reason
+    row.updated_at = datetime.now(UTC)
+    await session.commit()
 
 
 async def loaded_revision(
@@ -829,141 +868,111 @@ async def loaded_revision(
     return await read_loaded_credential_witness(session, wallet_public_id, exchange)
 
 
-def _fresh_row_ask(
-    observed_at: datetime | None, ask: float | None, now: datetime
-) -> tuple[datetime, float] | None:
-    """Return a valid executable ask when within the stale-mark threshold."""
-    if observed_at is None or observed_at.tzinfo is None:
-        return None
-    if observed_at > now or mark_is_stale(observed_at, now):
-        return None
-    if ask is None or not math.isfinite(ask) or ask <= 0:
-        return None
-    return observed_at, ask
-
-
-def _select_fresher_ask(
-    tick_cand: tuple[datetime, float] | None,
-    snap_cand: tuple[datetime, float] | None,
+async def claimed_buy_limit(
+    repository: SQLAlchemyRepository, strategy_name: str, signal_public_id: str | None
 ) -> float | None:
-    """Return the newer fresh ask, breaking timestamp ties conservatively high."""
-    if tick_cand is None:
-        return None if snap_cand is None else snap_cand[1]
-    if snap_cand is None or tick_cand[0] > snap_cand[0]:
-        return tick_cand[1]
-    if snap_cand[0] > tick_cand[0]:
-        return snap_cand[1]
-    return max(tick_cand[1], snap_cand[1])
+    """Return the committed BUY ceiling used by the engine's caps check.
 
+    Args:
+        repository: Repository holding the committed claim inputs.
+        strategy_name: Trusted live strategy name.
+        signal_public_id: Identity of the routed signal.
 
-async def _fresh_buy_ask(session: AsyncSession, request: RoundtripRequest) -> float | None:
-    """Return the freshest durable ask no older than ``STALENESS_THRESHOLD_SECONDS``.
-
-    Chooses option (b) — market order execution gated against fresh best-ask
-    evidence plus fee and buffer — over a plain GTC limit order because
-    ``TradeCommand`` carries no IOC time-in-force and ``OneShotRoundtrip`` never
-    cancels resting venue orders.
+    Returns:
+        The pinned price for a matching, unadmitted BUY.
     """
-    instrument_id = await instrument_public_id(session, request.instrument, request.exchange)
-    if instrument_id is None:
+    async with repository.session() as session:
+        row = await session.scalar(
+            select(OneshotRoundtripJournal).where(
+                OneshotRoundtripJournal.strategy_name == strategy_name,
+                OneshotRoundtripJournal.phase == PHASE_BUY_SENT,
+                OneshotRoundtripJournal.buy_command_public_id.is_(None),
+            )
+        )
+        if row is None or row.buy_signal_public_id != signal_public_id:
+            return None
+        return row.buy_limit_price
+
+
+def _positive_number(value: float | None) -> bool:
+    """Return whether a float is finite, positive, and is not a boolean."""
+    return value is not None and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def marketable_buy_limit(request: RoundtripRequest, tick_size: float | None) -> float | None:
+    """Derive a venue-aligned ceiling from the live ask and its source time.
+
+    Args:
+        request: Poll carrying the executable live ask and venue timestamp.
+        tick_size: Current venue price increment.
+
+    Returns:
+        The highest representable aligned price at or below the bound,
+        provided it can still cross the observed ask.
+    """
+    ask = request.ask_price
+    if not fresh_venue_time(request.ask_source_at, request.now):
         return None
-    snapshot = await session.scalar(
-        select(MarketSnapshot).where(
-            MarketSnapshot.instrument_public_id == instrument_id,
-            MarketSnapshot.known_to == KNOWN_TO_MAX,
-        )
-    )
-    tick = await session.scalar(
-        select(Tick)
-        .where(
-            Tick.instrument_public_id == instrument_id,
-            Tick.known_to == KNOWN_TO_MAX,
-        )
-        .order_by(Tick.timestamp.desc(), Tick.id.desc())
-        .limit(1)
-    )
-    snap_cand = (
-        _fresh_row_ask(snapshot.timestamp, snapshot.ask, request.now)
-        if snapshot is not None
-        else None
-    )
-    tick_cand = _fresh_row_ask(tick.timestamp, tick.ask, request.now) if tick is not None else None
-    return _select_fresher_ask(tick_cand, snap_cand)
-
-
-async def _bound_ask_price(session: AsyncSession, request: RoundtripRequest) -> float | None:
-    """Return the executable ask bound from fresh DB quotes and the poll snapshot."""
-    if request.price_source_at is not None and (
-        request.price_source_at.tzinfo is None
-        or request.price_source_at > request.now
-        or mark_is_stale(request.price_source_at, request.now)
+    if (
+        ask is None
+        or not _positive_number(ask)
+        or tick_size is None
+        or not _positive_number(tick_size)
     ):
         return None
-    if request.ask_price is not None and (
-        not math.isfinite(request.ask_price) or request.ask_price <= 0
-    ):
+    quote, tick = Decimal(str(ask)), Decimal(str(tick_size))
+    upper = quote * (1 + BUY_CASH_BUFFER_RATE)
+    aligned = (upper / tick).to_integral_value(rounding=ROUND_DOWN) * tick
+    price = float(aligned)
+    if aligned < quote or Decimal(str(price)) != aligned or aligned > upper:
         return None
-    fresh_ask = await _fresh_buy_ask(session, request)
-    if fresh_ask is None:
-        return None
-    return fresh_ask if request.ask_price is None else max(fresh_ask, request.ask_price)
+    return price
 
 
-def required_buy_quote(
-    quantity: Decimal, price: float | None, ask_price: float | None = None
-) -> Decimal | None:
-    """Return the quote balance needed for buy notional, best ask, fee, and buffer.
-
-    Sizes an unpriced market BUY against the worst of reference ``price`` and
-    executable ``ask_price`` plus ``BUY_FEE_RATE`` and ``BUY_CASH_BUFFER_RATE``.
+def required_buy_quote(quantity: Decimal, limit_price: float | None) -> Decimal | None:
+    """Return the quote balance required at the full limit price plus the fee.
 
     Args:
         quantity: Requested base quantity.
-        price: Reference price carried by the signal or poll.
-        ask_price: Fresh executable best ask bound when resolved.
+        limit_price: Price ceiling enforced by the venue.
 
     Returns:
         Minimum required free quote balance, or None when inputs are invalid.
     """
     if not quantity.is_finite() or quantity <= 0:
         return None
-    if price is None or isinstance(price, bool) or not math.isfinite(price) or price <= 0:
+    if limit_price is None or not _positive_number(limit_price):
         return None
-    bound = Decimal(str(price))
-    if ask_price is not None:
-        if isinstance(ask_price, bool) or not math.isfinite(ask_price) or ask_price <= 0:
-            return None
-        bound = max(bound, Decimal(str(ask_price)))
-    notional = quantity * bound
-    return notional * (Decimal(1) + BUY_FEE_RATE + BUY_CASH_BUFFER_RATE)
+    return quantity * Decimal(str(limit_price)) * (1 + BUY_FEE_RATE)
 
 
 async def positive_cash_proof(
     session: AsyncSession,
     request: RoundtripRequest,
     revision: tuple[str, datetime],
+    *,
+    limit_price: float | None = None,
 ) -> bool:
-    """Return whether cash-only funds cover the buy best-ask bound, fee, and buffer.
-
-    Requires fresh DB ask evidence (``Tick`` or ``MarketSnapshot`` no older than
-    ``STALENESS_THRESHOLD_SECONDS``) at both claim time and admission time so a
-    market BUY cannot spend past attested free quote cash.
+    """Return whether attested free quote covers the bounded BUY and its fee.
 
     Args:
         session: Caller-owned transaction.
         request: Scope, quantity, price, and clock for the current balance evidence.
         revision: Loaded credential public id and timestamp.
+        limit_price: Durable price ceiling when the claim already resolved it.
 
     Returns:
         True when the revision is attested, fresh ask evidence exists, and
         venue balances cover the required quote balance with zero base inventory.
     """
-    bound_ask = await _bound_ask_price(session, request)
-    required = (
-        None
-        if bound_ask is None
-        else required_buy_quote(request.quantity, request.price, bound_ask)
-    )
+    if not fresh_venue_time(request.ask_source_at, request.now):
+        return False
+    if limit_price is None:
+        spec = await active_spec(session, request)
+        if spec is None:
+            return False
+        limit_price = marketable_buy_limit(request, spec.tick_size)
+    required = required_buy_quote(request.quantity, limit_price)
     if required is None:
         return False
     attested_at = await _cash_revision(

@@ -96,6 +96,38 @@ def honoured_flags(execution_exchange: str) -> frozenset[str]:
     return HONOURED_MANUAL_ORDER_FLAGS.get(execution_exchange, frozenset())
 
 
+def venue_supports_reduce_only(
+    execution_exchange: str,
+    *,
+    leverage: int | None = None,
+) -> bool:
+    """Return whether ``reduce_only`` is valid for a submit on this venue.
+
+    Kraken Spot binds ``reduce_only`` to a leveraged margin position; a cash
+    order (``leverage is None``) has no margin position for the venue to
+    clamp against. Kraken Futures accepts ``reduceOnly`` with no per-order
+    leverage parameter. Disclosing practice venues (Paper) rehearse
+    reduce-only workflows locally without real exposure. All other venues
+    (Walutomat, Kraken Equities, or any unknown venue) return ``False``
+    (fail-closed).
+
+    Args:
+        execution_exchange: The resolved execution venue.
+        leverage: Requested margin leverage, or ``None`` for cash/unlevered.
+
+    Returns:
+        ``True`` when ``reduce_only=True`` is valid for this venue and
+        leverage combination; ``False`` otherwise.
+    """
+    if execution_exchange in DISCLOSING_VENUES:
+        return True
+    if REDUCE_ONLY not in honoured_flags(execution_exchange):
+        return False
+    if execution_exchange == ExchangeEnum.KRAKEN:
+        return leverage is not None
+    return True
+
+
 def requested_flags(*, leverage: int | None, post_only: bool, reduce_only: bool) -> tuple[str, ...]:
     """Name the execution modifiers a submit actually asked for.
 
@@ -256,12 +288,10 @@ def _reduce_only_needs_margin(exchange: str) -> ModifierRefusal:
     without leverage, and refused WITH leverage because futures takes no
     per-order leverage.
 
-    Deliberately NOT enforced in the exchange client. The client serves every
-    producer of the flag, and the strategy engine's close, the paired-execution
-    guard scanner's protective flatten, and the bracket and trailing-stop exits
-    all emit ``reduce_only`` with no leverage. A client-side version of this rule
-    would refuse every one of them, leaving spot positions that can be opened and
-    never closed.
+    ``KrakenExchangeClient`` also refuses ``(reduce_only=True, leverage=None)``
+    pre-send as defense-in-depth, while automated producers gate on
+    :func:`venue_supports_reduce_only` so cash spot closes omit ``reduce_only``
+    and reduce-only-dependent automation fails closed.
 
     Args:
         exchange: The resolved execution venue.

@@ -49,6 +49,8 @@ def upgrade() -> None:
         sa.Column("max_order_base_qty_text", sa.String(length=64), nullable=False),
         sa.Column("buy_signal_public_id", UUIDColumn(), nullable=False),
         sa.Column("buy_deadline", TZDateTime(), nullable=False),
+        sa.Column("buy_limit_price", sa.Float(), nullable=True),
+        sa.Column("buy_price_source_at", TZDateTime(), nullable=True),
         sa.Column("buy_command_public_id", UUIDColumn(), nullable=True),
         sa.Column("buy_execution_public_id", sa.String(length=512), nullable=True),
         sa.Column("buy_checkpoint_watermark", sa.Integer(), nullable=True),

@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
@@ -223,7 +224,8 @@ async def test_dispatch_refuses_incomplete_admission(
     enforcer = MagicMock()
     enforcer.guard_service_principal = guard
     quoted._caps_enforcer = enforcer
-    assert await quoted._quote_oneshot_notional("buy", float(QUANTITY), _policy()) == 12.5
+    assert await quoted._quote_oneshot_notional("buy", float(QUANTITY), _policy(), 101.0) == 12.5
+    assert await quoted._quote_oneshot_notional("sell", float(QUANTITY), _policy()) == 12.5
     captured: dict[str, object] = {}
 
     async def remember(repository: object, admission: object) -> AdmissionResult:
@@ -460,7 +462,8 @@ async def test_oneshot_buy_refuses_drawdown_above_limit(repo: SQLAlchemyReposito
         at 20% drawdown against a 15% max_drawdown limit.
     When: Executing the claimed one-shot BUY signal and a closing live order.
     Then: The opening one-shot BUY is refused with a terminal drawdown incident
-        and zero commands, while closing reductions remain permitted.
+        and zero commands. The spot sell is clipped to the existing long
+        without Kraken's margin-only reduce-only flag.
     """
     async with repo.session() as session:
         account = await session.scalar(select(VenueAccountState))
@@ -499,7 +502,9 @@ async def test_oneshot_buy_refuses_drawdown_above_limit(repo: SQLAlchemyReposito
     closing_only = reversal_engine.prepare_desired_units(-float(QUANTITY), 100.0, plain_policy)
     assert closing_only is not None
     assert closing_only.side == TradeSideEnum.SELL
-    assert closing_only.reduce_only is True
+    assert isinstance(closing_only.quantity, _LiveQuantity)
+    assert closing_only.quantity.exact == QUANTITY
+    assert closing_only.reduce_only is False
 
 
 def _coordinator(
@@ -580,6 +585,69 @@ async def test_claimed_buy_target_already_reached_records_incident_through_coord
     row = await journal(repo)
     assert row is not None and row.phase == "done" and row.outcome == "incident"
     assert row.incident_reason == "target-reached"
+
+
+async def test_caps_gate_refuses_buy_without_pinned_limit(repo: SQLAlchemyRepository) -> None:
+    """Keep admission closed when the caps gate cannot quote the durable BUY.
+
+    Given: A matching committed BUY without a stored price ceiling.
+    When: An engine with a configured caps enforcer receives the signal.
+    Then: The journal records price-evidence before any command or caps quote.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    async with repo.session() as session:
+        row = await session.scalar(select(OneshotRoundtripJournal))
+        assert row is not None
+        row.buy_limit_price = None
+        await session.commit()
+    engine = _engine(repo)
+    enforcer = MagicMock()
+    engine._caps_enforcer = enforcer
+    provenance = _StrategyOrderProvenance(
+        signal_public_id=claimed.envelope.public_id,
+        signal_side="buy",
+        signal_strength=float(QUANTITY),
+    )
+    result = await engine._dispatch_oneshot_order(
+        "buy", float(QUANTITY), 100.0, {"policy": _policy(), "provenance": provenance}
+    )
+    row = await journal(repo)
+    assert result is None and await _commands(repo) == 0
+    assert row is not None and row.incident_reason == "price-evidence"
+    enforcer.guard_service_principal.assert_not_called()
+
+
+async def test_failed_buy_commit_records_incident_after_rollback(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Make an admission commit failure visible in the journal.
+
+    Given: A committed BUY whose command transaction will fail on commit.
+    When: The engine admits the BUY and the command transaction rolls back.
+    Then: A separate transaction records admission-store without a command.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    commit = AsyncSession.commit
+
+    async def fail_command_commit(session: AsyncSession) -> None:
+        if any(isinstance(row, TradeCommand) for row in session.new):
+            raise SQLAlchemyError("fixture commit failure")
+        await commit(session)
+
+    monkeypatch.setattr(AsyncSession, "commit", fail_command_commit)
+    provenance = _StrategyOrderProvenance(
+        signal_public_id=claimed.envelope.public_id,
+        signal_side="buy",
+        signal_strength=float(QUANTITY),
+    )
+    result = await _engine(repo)._admit_oneshot_order(
+        "buy", float(QUANTITY), 100.0, {"policy": _policy(), "provenance": provenance}, None
+    )
+    row = await journal(repo)
+    assert result is None and await _commands(repo) == 0
+    assert row is not None and row.incident_reason == "admission-store"
 
 
 async def test_claimed_buy_direct_engine_refusals_record_terminal_incidents(

@@ -34,6 +34,7 @@ import zmq.asyncio
 from loguru import logger
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.venue import is_oneshot_client
@@ -159,6 +160,7 @@ from snapper.infrastructure.exchanges.contracts import to_fill_status
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
@@ -2627,7 +2629,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as e:
             logger.error(f"[{exchange_name}] Error processing order {order.client_order_id}: {e}")
             self._forget_pending_order(order.client_order_id)
-            await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            if not published and isinstance(e, OrderLimitPriceUnconfirmedError):
+                return
             await self._record_venue_event(
                 {
                     "event_type": "order_rejected",
@@ -3564,6 +3568,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         logger.warning(
             "[{}] Cancel outcome unknown for {}: {}", exchange_name, cancel.exchange_order_id, error
         )
+        reason = str(error) or "ambiguous cancel outcome"
         try:
             result = await self._require_exchange_client().get_order(
                 cancel.exchange_order_id, cancel.instrument
@@ -3575,11 +3580,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 cancel.exchange_order_id,
                 exc,
             )
+            reason = f"{reason}; read-back failed: {exc}"
         else:
             if result.status == ExchangeOrderStatusEnum.CANCELED:
                 await self._handle_cancel_result(cancel, result, exchange_name)
                 return
-        await self._publish_cancel_event(cancel, OrderEventEnum.UNKNOWN)
+            reason = f"{reason}; read-back status: {result.status}"
+        await self._publish_cancel_event(cancel, OrderEventEnum.UNKNOWN, reason=reason)
 
     async def _handle_cancel_result(
         self,
@@ -4056,19 +4063,58 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         await self._publish_replace_event(replace, OrderEventEnum.REJECTED)
 
-    async def _publish_cancel_event(self, cancel: OrderCancelData, event: CancelEventType) -> None:
+    def _resolve_cancel_attribution(
+        self, cancel: OrderCancelData
+    ) -> tuple[str, str | None, str | None]:
+        """Resolve wallet, operator, and user attribution for a cancel event.
+
+        Prefers explicit attribution on the cancel command. Falls back to
+        the tracked pending submit request only for missing scope so a
+        personal-scope cancel never inherits an unrelated operator id.
+        """
+        pending = self.pending_orders.get(cancel.client_order_id)
+        if pending is None:
+            mapped_cid = self.client_by_exchange.get(cancel.exchange_order_id)
+            if mapped_cid is not None:
+                pending = self.pending_orders.get(mapped_cid)
+        request = pending.request if pending is not None else None
+        wallet_public_id = cancel.wallet_public_id or (
+            request.wallet_public_id if request is not None else ""
+        )
+        if cancel.user_public_id or cancel.operator_public_id:
+            return wallet_public_id, cancel.operator_public_id, cancel.user_public_id
+        if request is not None:
+            return wallet_public_id, request.operator_public_id, request.user_public_id
+        return wallet_public_id, None, None
+
+    async def _publish_cancel_event(
+        self,
+        cancel: OrderCancelData,
+        event: CancelEventType,
+        *,
+        reason: str | None = None,
+    ) -> None:
         """Publish a confirmed, rejected, or unresolved cancel outcome.
 
         Uses lightweight OrderEventData since cancel commands do not carry
-        full order details (side/order_type are not needed).
+        full order details (side/order_type are not needed). Preserves
+        wallet, operator, and user attribution from the cancel command
+        (falling back to the tracked pending submit request when absent)
+        so downstream alert rules and scope checks route to the right
+        recipients.
 
         Args:
             cancel: Original cancel request.
             event: Cancel outcome event type.
+            reason: Optional diagnostic reason (for example why an
+                ambiguous cancel could not be confirmed).
         """
         if not self.msg_publisher or not self.running:
             return
         exchange_name = self._get_exchange_name()
+        wallet_public_id, operator_public_id, user_public_id = self._resolve_cancel_attribution(
+            cancel
+        )
         now = datetime.now(UTC)
         try:
             topic = order_event_topic(exchange_name, cancel.instrument, event)
@@ -4082,6 +4128,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 exchange=exchange_name,
                 instrument=cancel.instrument,
                 event=event,
+                reason=reason,
+                wallet_public_id=wallet_public_id,
+                operator_public_id=operator_public_id,
+                user_public_id=user_public_id,
             )
             await self.msg_publisher.send(topic, order_event)
             logger.info(
@@ -4265,21 +4315,44 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             raise ValueError(f"{refusal.error_code}: {refusal.message}")
         await self._require_consistent_command_material(order)
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
-        if isinstance(self.repository, SQLAlchemyRepository):
+        repository = self.repository
+        if isinstance(repository, SQLAlchemyRepository):
             version = self.loaded_credential_revision()
             loaded = None if version is None else (version.public_id, version.timestamp)
             order_request.prefer_quote_fee = await require_unrotated_submit(
-                self.repository,
+                repository,
                 order.client_order_id,
                 loaded,
                 wallet_public_id=self.wallet_public_id,
                 exchange=exchange_name,
             )
+            order_request.preserve_limit_price = (
+                order_request.prefer_quote_fee and order_request.side is OrderSideEnum.BUY
+            )
         pending = self.pending_orders.get(order.client_order_id)
         if pending is not None:
             pending.oneshot = order_request.prefer_quote_fee
         exchange_client = self._require_exchange_client()
-        result = await exchange_client.create_order(order_request)
+        try:
+            result = await exchange_client.create_order(order_request)
+        except OrderLimitPriceUnconfirmedError as price_error:
+            try:
+                assert isinstance(repository, SQLAlchemyRepository)
+                committed = await refuse_unconfirmed_buy_price(
+                    repository,
+                    order.client_order_id,
+                    wallet_public_id=self.wallet_public_id,
+                    exchange=exchange_name,
+                )
+            except Exception as exc:
+                raise TradeCommandMaterialUnavailableError(
+                    None, "oneshot_limit_refusal_unavailable"
+                ) from exc
+            if not committed:
+                raise TradeCommandMaterialUnavailableError(
+                    None, "oneshot_limit_refusal_no_buy"
+                ) from price_error
+            raise
         exchange_order_id = result.id if result else None
         if not exchange_order_id:
             raise AmbiguousOrderSubmitError(

@@ -1,6 +1,7 @@
 """SQLite coverage for one-shot claims, admission, and observation."""
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid7
@@ -44,6 +45,37 @@ async def _signals(repository: SQLAlchemyRepository) -> int:
     """Count stored signal rows."""
     async with repository.session() as session:
         return int(await session.scalar(select(func.count()).select_from(Signal)) or 0)
+
+
+async def test_matching_buy_records_cap_drift(repo: SQLAlchemyRepository) -> None:
+    """Refuse the same committed signal when its configured cap changes.
+
+    Given: A committed BUY and an unmatched signal carrying a different cap.
+    When: The wrong identity and then the original identity reach admission.
+    Then: The original remains intact after the wrong signal and records cap-drift on admission.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    drift = replace(admission(claimed.envelope.public_id), cap=QUANTITY * 2)
+    await admit_oneshot(repo, replace(drift, signal_public_id=str(uuid7())))
+    row = await journal(repo)
+    assert row is not None and row.phase == "buy_sent"
+    result = await admit_oneshot(repo, drift)
+    row = await journal(repo)
+    assert result.handled and result.command_public_id is None
+    assert row is not None and row.incident_reason == "cap-drift"
+
+
+async def test_funded_live_quote_checks_operator_before_claim(repo: SQLAlchemyRepository) -> None:
+    """Keep live quote funding separate from the configured operator identity.
+
+    Given: A funded live ask and a request naming a different operator.
+    When: The strategy tries to claim its BUY.
+    Then: The stored configuration rejects the mismatched operator.
+    """
+    result = await advance_oneshot(repo, replace(request(), operator_public_id=str(uuid7())))
+    assert result.envelope is None
+    assert await journal(repo) is None
 
 
 async def test_claim_publishes_only_the_committed_buy(repo: SQLAlchemyRepository) -> None:

@@ -74,6 +74,7 @@ class RoundtripRequest:
     shard_key: str
     price_source_at: datetime | None = None
     ask_price: float | None = None
+    ask_source_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ class PublishedSignal:
     wallet_public_id: str
     operator_public_id: str
     source_at: datetime
+    ask_source_at: datetime | None = None
 
 
 @dataclass(frozen=True)

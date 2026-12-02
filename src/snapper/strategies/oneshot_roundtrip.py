@@ -19,12 +19,15 @@ from loguru import logger
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import acceptable_price
+from snapper.application.oneshot_roundtrip.constants import fresh_venue_time
 from snapper.application.oneshot_roundtrip.evidence import active_spec
 from snapper.application.oneshot_roundtrip.records import PriceSnapshot
 from snapper.application.oneshot_roundtrip.records import PublishedSignal
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import SignalIds
+from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -169,6 +172,7 @@ class OneShotRoundtrip(BaseStrategy):
         self._poll_interval = _poll_interval(self.params.get("poll_interval_seconds"))
         self._lock = asyncio.Lock()
         self._price: PriceSnapshot | None = None
+        self._quote: PriceSnapshot | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._logged_done = False
         self._clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -196,6 +200,7 @@ class OneShotRoundtrip(BaseStrategy):
         """
         async with self._lock:
             self._price = None
+            self._quote = None
 
     async def on_tick(self, instrument: str, tick: TickData) -> None:
         """Remember a live tick and return no target.
@@ -253,12 +258,13 @@ class OneShotRoundtrip(BaseStrategy):
 
     async def _poll_once(self) -> None:
         """Advance one journal step and publish only a committed envelope."""
-        result = await advance_oneshot(self._repository(), self._request())
+        repository, request = self._repository(), self._request()
+        result = await advance_oneshot(repository, request)
         if result.phase == PHASE_DONE and result.outcome is not None and not self._logged_done:
             logger.info("One-shot round trip {} finished: {}", self.name, result.outcome)
             self._logged_done = True
         if result.envelope is not None:
-            await self._publish(result.envelope)
+            await self._publish(result.envelope, repository, request.shard_key)
 
     async def _require_spec(self) -> None:
         """Refuse to start when the spot minimum and increment are unknown.
@@ -297,7 +303,9 @@ class OneShotRoundtrip(BaseStrategy):
             self._price, now, exchange=str(self.exchange), instrument=self.outputs[0]
         )
         source_at = None if self._price is None or price is None else self._price.source_at
-        ask_price = None if self._price is None or price is None else self._price.ask
+        quote = self._quote
+        if quote is not None and acceptable_price(quote, now) is None:
+            quote = None
         return RoundtripRequest(
             strategy_name=self.name,
             exchange=str(self.exchange),
@@ -318,7 +326,8 @@ class OneShotRoundtrip(BaseStrategy):
                 strategy_tag=None,
             ),
             price_source_at=source_at,
-            ask_price=ask_price,
+            ask_price=None if quote is None else quote.ask,
+            ask_source_at=None if quote is None else quote.source_at,
         )
 
     def _signal_ids(self) -> SignalIds:
@@ -331,11 +340,15 @@ class OneShotRoundtrip(BaseStrategy):
         tracker = self.msg_publisher.tracker if self.msg_publisher is not None else self._tracker
         return SignalIds(str(uuid7()), tracker.session_id, tracker.next_sequence(topic))
 
-    async def _publish(self, envelope: PublishedSignal) -> None:
+    async def _publish(
+        self, envelope: PublishedSignal, repository: SQLAlchemyRepository, shard_key: str
+    ) -> None:
         """Publish one committed signal without storing it again.
 
         Args:
             envelope: The envelope returned after the claim committed.
+            repository: Repository that owns the committed claim.
+            shard_key: Pinned shard of the poll that committed the envelope.
         """
         if self.msg_publisher is None:
             logger.error("One-shot round trip {} lost its publisher after commit", self.name)
@@ -348,6 +361,18 @@ class OneShotRoundtrip(BaseStrategy):
             return
         if not self._price_is_fresh(envelope):
             logger.error("One-shot round trip {} price was stale before publish", self.name)
+            await refuse_oneshot_signal(
+                repository,
+                SignalRefusal(
+                    strategy_name=self.name,
+                    signal_public_id=envelope.public_id,
+                    wallet_public_id=envelope.wallet_public_id,
+                    exchange=envelope.exchange,
+                    instrument=envelope.instrument,
+                    shard_key=shard_key,
+                    reason="price-stale",
+                ),
+            )
             return
         try:
             await self.msg_publisher.send(
@@ -368,9 +393,12 @@ class OneShotRoundtrip(BaseStrategy):
         """
         if self._price is None or self._price.source_at != envelope.source_at:
             return False
+        now = self._clock()
+        if envelope.ask_source_at is not None and not fresh_venue_time(envelope.ask_source_at, now):
+            return False
         fresh = acceptable_price(
             self._price,
-            self._clock(),
+            now,
             exchange=envelope.exchange,
             instrument=envelope.instrument,
         )
@@ -416,6 +444,9 @@ class OneShotRoundtrip(BaseStrategy):
         if snapshot.instrument != self.outputs[0] or snapshot.venue != str(self.exchange):
             return
         self._price = snapshot
+        if snapshot.ask is not None and acceptable_price(snapshot, self._clock()) is not None:
+            if self._quote is None or snapshot.source_at >= self._quote.source_at:
+                self._quote = snapshot
 
 
 def _order_exchange(value: str) -> OrderExchange | None:

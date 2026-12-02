@@ -99,7 +99,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 async def postgres_repo() -> AsyncIterator[tuple[SQLAlchemyRepository, str]]:
-    """Clone the migrated PostgreSQL table definitions for this test alone."""
+    """Clone migrated tables and retain the index identity used by SCD2 retry."""
     schema = f"oneshot_test_{uuid4().hex}"
     url = make_url(_POSTGRES_URL).set(drivername="postgresql+asyncpg")
     repository = SQLAlchemyRepository(
@@ -113,6 +113,28 @@ async def postgres_repo() -> AsyncIterator[tuple[SQLAlchemyRepository, str]]:
                 name = model.__tablename__
                 await connection.execute(
                     text(f"CREATE TABLE {schema}.{name} (LIKE public.{name} INCLUDING ALL)")
+                )
+            key_index = text(
+                "SELECT index_relation.relname FROM pg_index AS idx "
+                "JOIN pg_class AS index_relation ON index_relation.oid = idx.indexrelid "
+                "JOIN pg_attribute AS column_def ON column_def.attrelid = idx.indrelid "
+                "AND column_def.attnum = idx.indkey[0] "
+                "WHERE idx.indrelid = to_regclass(:table_name) AND idx.indisunique "
+                "AND idx.indnkeyatts = 1 AND idx.indpred IS NOT NULL AND column_def.attname = 'key'"
+            )
+            original_name = (
+                await connection.execute(key_index, {"table_name": "public.settings"})
+            ).scalar_one()
+            cloned_name = (
+                await connection.execute(key_index, {"table_name": f"{schema}.settings"})
+            ).scalar_one()
+            if cloned_name != original_name:
+                quote = connection.dialect.identifier_preparer.quote
+                await connection.execute(
+                    text(
+                        f"ALTER INDEX {quote(schema)}.{quote(cloned_name)} "
+                        f"RENAME TO {quote(original_name)}"
+                    )
                 )
         yield repository, schema
     finally:
@@ -145,6 +167,32 @@ async def _wait_for_config_lock(repository: SQLAlchemyRepository, application_na
         while True:
             async with repository.session() as observer:
                 if await observer.scalar(statement, {"name": application_name}):
+                    return
+            await asyncio.sleep(0.02)
+
+
+async def _wait_for_witness_lock(
+    repository: SQLAlchemyRepository, application_name: str, writer_pid: int
+) -> None:
+    """Find the blocked settings reader without relying on the truncated SQL suffix."""
+    statement = text(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity AS reader "
+        "JOIN pg_locks AS relation_lock ON relation_lock.pid = reader.pid "
+        "WHERE reader.application_name = :name AND reader.wait_event_type = 'Lock' "
+        "AND :writer_pid = ANY(pg_blocking_pids(reader.pid)) "
+        "AND reader.query LIKE 'SELECT %settings%' "
+        "AND relation_lock.relation = to_regclass(:settings_table) "
+        "AND relation_lock.mode = 'RowShareLock' AND relation_lock.granted)"
+    )
+    parameters = {
+        "name": application_name,
+        "writer_pid": writer_pid,
+        "settings_table": f"{application_name}.{Setting.__tablename__}",
+    }
+    async with asyncio.timeout(5):
+        while True:
+            async with repository.session() as observer:
+                if await observer.scalar(statement, parameters):
                     return
             await asyncio.sleep(0.02)
 
@@ -227,61 +275,44 @@ async def test_witness_reader_and_writers_interleave_on_postgresql(
     Then: The reader retries onto the replacement row, simultaneous witness
         writers preserve both entries, and the spot run advances to sell_sent.
     """
-    repository, _name = postgres_repo
+    repository, application_name = postgres_repo
+    await seed(repository)
     await _prove(repository)
     buy_row = await journal(repository)
     assert buy_row is not None and buy_row.buy_command_public_id is not None
     await record_venue_observation(repository, buy_row.buy_command_public_id, "ready")
     key = loaded_credential_setting_key(WALLET)
-    locked = asyncio.Event()
-
-    async def _futures_writer() -> None:
-        async with repository.session() as session:
-            await begin_scd2_write(session)
-            current = await session.scalar(
-                select(Setting)
-                .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
-                .with_for_update()
+    stamp = NOW + timedelta(seconds=6)
+    async with asyncio.TaskGroup() as tasks, repository.session() as writer:
+        await begin_scd2_write(writer)
+        writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(writer_pid, int)
+        current = await writer.scalar(
+            select(Setting)
+            .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+            .with_for_update()
+        )
+        assert current is not None
+        reader = tasks.create_task(advance_oneshot(repository, request(Poll(now=stamp))))
+        await _wait_for_witness_lock(repository, application_name, writer_pid)
+        payload = json.loads(current.value)
+        payload["kraken_futures"] = {"public_id": "cred-fut-pg", "timestamp": NOW.isoformat()}
+        current.known_to = stamp
+        await writer.flush()
+        writer.add(
+            Setting(
+                public_id=current.public_id,
+                session_id=str(uuid7()),
+                sequence_id=current.sequence_id + 1,
+                timestamp=stamp,
+                known_to=KNOWN_TO_MAX,
+                key=key,
+                value=json.dumps(payload, sort_keys=True),
+                category="execution",
             )
-            assert current is not None
-            locked.set()
-            for _ in range(100):
-                waiting = await session.scalar(
-                    text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = current_database() "
-                        "AND wait_event_type = 'Lock'"
-                    )
-                )
-                if waiting and int(waiting) > 0:
-                    break
-                await asyncio.sleep(0.01)
-            payload = json.loads(current.value)
-            payload["kraken_futures"] = {
-                "public_id": "cred-fut-pg",
-                "timestamp": NOW.isoformat(),
-            }
-            stamp = NOW + timedelta(seconds=6)
-            current.known_to = stamp
-            session.add(
-                Setting(
-                    public_id=str(uuid7()),
-                    session_id=str(uuid7()),
-                    sequence_id=current.sequence_id + 1,
-                    timestamp=stamp,
-                    known_from=stamp,
-                    known_to=KNOWN_TO_MAX,
-                    key=key,
-                    value=json.dumps(payload, sort_keys=True),
-                    category="execution",
-                )
-            )
-            await session.commit()
-
-    writer = asyncio.create_task(_futures_writer())
-    await locked.wait()
-    result = await advance_oneshot(repository, request(Poll(now=NOW + timedelta(seconds=6))))
-    await writer
+        )
+        await writer.commit()
+    result = reader.result()
     assert result.phase == "sell_sent" and result.envelope is not None
     barrier = asyncio.Barrier(2)
     other_wallet = str(uuid4())

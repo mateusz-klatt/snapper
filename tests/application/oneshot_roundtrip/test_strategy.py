@@ -11,7 +11,6 @@ from uuid import uuid7
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy import update
 
 from snapper.application.oneshot_roundtrip.records import AdvanceResult
 from snapper.application.oneshot_roundtrip.records import PublishedSignal
@@ -19,7 +18,6 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.cli.app import _REGISTERED_STRATEGIES
 from snapper.core.types import ExchangeEnum
-from snapper.data.models import MarketSnapshot
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -117,7 +115,7 @@ def _tick(
     when: datetime,
     last: float | None = 100.0,
     bid: float | None = None,
-    ask: float | None = None,
+    ask: float | None = 100.0,
 ) -> TickData:
     """Return one live tick."""
     return TickData(
@@ -501,20 +499,15 @@ async def test_live_tick_ask_propagates_and_blocks_underfunded_claim(
 ) -> None:
     """Preserve live TickData ask so an executable ask above reference blocks claim.
 
-    Given: Free EUR sufficient at 80,000 EUR reference last trade price (4.8672 EUR),
-        a fresh MarketSnapshot matching 80,000 EUR, and a live tick with 82,000 EUR ask.
-    When: OneShotRoundtrip receives the tick and runs one poll cycle.
-    Then: The request carries ask_price=82,000 and refuses to claim or publish.
+    Given: Free EUR sufficient for an 80,000 EUR ask, a last trade at that price,
+        and a live tick with an 82,000 EUR ask.
+    When: OneShotRoundtrip receives the tick, a newer trade, and polls.
+    Then: The request retains the tick ask and refuses to claim or publish.
     """
     async with repo.session() as session:
         account = await session.scalar(select(VenueAccountState))
         assert account is not None
-        account.balances_json = (
-            '[{"currency":"EUR","total":4.8672,"free":4.8672,"free_decimal":"4.8672","used":0}]'
-        )
-        await session.execute(
-            update(MarketSnapshot).values(ask=80_000.0, last_price=80_000.0, timestamp=NOW)
-        )
+        account.balances_json = '[{"currency":"EUR","total":4.867392,"free":4.867392,"free_decimal":"4.867392","used":0}]'
         await session.commit()
     strategy = _strategy(monkeypatch)
     _bind(monkeypatch, repo)
@@ -529,8 +522,29 @@ async def test_live_tick_ask_propagates_and_blocks_underfunded_claim(
         send=AsyncMock(side_effect=lambda _topic, message: sent.append(message)),
     )
     await strategy.on_tick(INSTRUMENT, _tick(NOW, last=80_000.0, bid=79_999.0, ask=82_000.0))
+    await strategy.on_tick(
+        INSTRUMENT, _tick(NOW - timedelta(seconds=1), last=80_000.0, ask=80_000.0)
+    )
+    trade_at = NOW + timedelta(seconds=1)
+    await strategy.on_trade(
+        INSTRUMENT,
+        TradeData(
+            sequence_id=1,
+            public_id=str(uuid7()),
+            timestamp=trade_at,
+            executed_at=trade_at,
+            session_id="trades",
+            instrument=INSTRUMENT,
+            exchange="kraken",
+            price=80_000.0,
+            volume=1.0,
+        ),
+    )
     built = strategy._request()
     assert built is not None and built.ask_price == 82_000.0
+    assert built.ask_source_at == NOW and built.price_source_at == trade_at
     await strategy._poll_once()
     assert sent == []
     assert await journal(repo) is None
+    strategy._clock = lambda: NOW + timedelta(seconds=16)
+    assert strategy._request().ask_price is None

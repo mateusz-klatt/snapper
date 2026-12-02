@@ -324,6 +324,8 @@ class ExchangeOrderRequest:
         wallet_public_id: Owning wallet, for attribution.
         operator_public_id: Operator who authored the order, if manual.
         prefer_quote_fee: Whether to request that fees be charged in the quote asset.
+        preserve_limit_price: Whether to refuse a buy if the venue adapter cannot
+            submit the exact authorized limit price.
     """
 
     symbol: str
@@ -340,6 +342,7 @@ class ExchangeOrderRequest:
     wallet_public_id: str = ""
     operator_public_id: str | None = None
     prefer_quote_fee: bool = False
+    preserve_limit_price: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an order that cannot be correlated back to its command.

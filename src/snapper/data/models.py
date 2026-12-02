@@ -6729,6 +6729,8 @@ class OneshotRoundtripJournal(Base):
     max_order_base_qty_text: Mapped[str] = mapped_column(String(64), nullable=False)
     buy_signal_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     buy_deadline: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    buy_limit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    buy_price_source_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     buy_command_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     buy_execution_public_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     buy_checkpoint_watermark: Mapped[int | None] = mapped_column(Integer, nullable=True)

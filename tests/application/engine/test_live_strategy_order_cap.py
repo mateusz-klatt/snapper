@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
+from snapper.application.engine.service import _OrderDispatch
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.process_manager.config_resolver import load_current_process_configs
 from snapper.application.process_manager.config_resolver import read_current_process_configs
@@ -44,6 +45,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import Instrument
@@ -891,16 +893,16 @@ async def test_live_recovered_engine_refuses_over_cap_close(live_db: _Config) ->
 
 
 @pytest.mark.parametrize(
-    "position,target,reduce", [(0.00006, 0.0, True), (0.00003, -0.00003, False)]
+    "position,target,reduce", [(0.00006, 0.0, False), (0.00003, -0.00003, False)]
 )
 async def test_exact_cap_live_close_and_flip_emit_full_snapped_size(
     position: float, target: float, reduce: bool
 ) -> None:
-    """Exact cap live close and flip emit full snapped size.
+    """Exact cap live close and flip emit full snapped size without cash reduce_only.
 
-    Given: An exact-cap close or flip.
+    Given: An exact-cap close or flip on Kraken Spot cash (leverage=None).
     When: Sent.
-    Then: The full eligible delta is accepted.
+    Then: The full eligible delta is accepted and reduce_only stays False.
     """
     engine = _engine()
     assert engine._repository is not None
@@ -912,6 +914,86 @@ async def test_exact_cap_live_close_and_flip_emit_full_snapped_size(
     assert command["side"] == "sell"
     assert command["reduce_only"] is reduce
     assert engine.order_in_flight
+
+
+@pytest.mark.parametrize(
+    ("exchange", "leverage", "expected_reduce_only"),
+    [
+        ("kraken", None, False),
+        ("kraken", 2, True),
+        ("kraken_futures", None, True),
+        ("walutomat", None, False),
+    ],
+)
+async def test_live_pure_close_reduce_only_follows_venue_and_leverage(
+    exchange: OrderExchange,
+    leverage: int | None,
+    expected_reduce_only: bool,
+) -> None:
+    """Live pure closes emit reduce_only only when the venue and leverage support it.
+
+    Given: A live engine with an open long position across cash, margin, and futures venues.
+    When: A pure close to zero executes.
+    Then: The closing quantity stays bounded to the open position and reduce_only
+        matches venue_supports_reduce_only(exchange, leverage=leverage).
+    """
+    engine = _engine()
+    engine.exchange = exchange
+    engine.cfg.leverage = leverage
+    assert engine._repository is not None
+    engine._repository.insert_trade_command.return_value = (1, "order-command")
+    engine.position_qty = _QUANTITY
+
+    assert await engine.execute_desired_units(0.0, 100.0, policy=_policy()) == "order-command"
+
+    command = engine._repository.insert_trade_command.call_args.args[0]
+    assert command["quantity"] == _QUANTITY
+    assert command["side"] == "sell"
+    assert command["leverage"] == leverage
+    assert command["reduce_only"] is expected_reduce_only
+
+
+@pytest.mark.parametrize(
+    ("exchange", "leverage", "expected_reduce_only"),
+    [
+        ("paper", None, True),
+        ("kraken", None, False),
+        ("kraken", 3, True),
+        ("kraken_futures", None, True),
+        ("walutomat", None, False),
+    ],
+)
+async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
+    monkeypatch: pytest.MonkeyPatch,
+    exchange: OrderExchange,
+    leverage: int | None,
+    expected_reduce_only: bool,
+) -> None:
+    """Engine stop-loss closes forward cfg.leverage and venue-gated reduce_only.
+
+    Given: An engine with an open position whose stop threshold breaches.
+    When: _maybe_stop dispatches the closing order.
+    Then: _send_order receives cfg.leverage and reduce_only gated by venue/leverage.
+    """
+    engine = _engine()
+    engine.exchange = exchange
+    engine.cfg.leverage = leverage
+    engine.position_qty = _QUANTITY
+    engine.entry_price = 100.0
+    capture = AsyncMock(
+        return_value=_OrderDispatch(client_order_id="stop-coid", command_public_id="stop-cmd")
+    )
+    monkeypatch.setattr(engine, "_send_order", capture)
+
+    assert await engine._maybe_stop(last_close=20.0) is True
+    capture.assert_awaited_once_with(
+        side="sell",
+        size=_QUANTITY,
+        price=20.0,
+        reason="engine-stop",
+        leverage=leverage,
+        reduce_only=expected_reduce_only,
+    )
 
 
 async def test_live_flip_snaps_only_after_open_and_close_are_combined() -> None:
@@ -1151,7 +1233,7 @@ async def test_live_drawdown_preserves_cap_eligible_close() -> None:
     result = await engine.execute_desired_units(-_QUANTITY, 100.0, policy=_policy())
     assert result == "order-command"
     row = engine._repository.insert_trade_command.call_args.args[0]
-    assert row["quantity"] == _QUANTITY and row["reduce_only"] is True
+    assert row["quantity"] == _QUANTITY and row["reduce_only"] is False
 
 
 async def test_execute_leaves_pending_intent_when_final_send_refuses() -> None:

@@ -90,7 +90,7 @@ class _Venue:
             side=request.side,
             type=request.type,
             amount=request.amount,
-            price=None,
+            price=request.price,
             status=ExchangeOrderStatusEnum.OPEN,
             filled=0.0,
             remaining=request.amount,
@@ -237,6 +237,7 @@ async def test_managed_roundtrip_with_executor_split_fills_and_healed_acceptance
     await strategy._poll_once()
     await run.outbox._dispatch_batch()
     assert len(run.venue.orders) == 1
+    assert run.venue.orders[0].type.value == "limit" and run.venue.orders[0].price == 101.0
     pending = next(iter(run.executor.pending_orders.values()))
     pending.oneshot = None
     await run.venue.fill(0, "0.00002", "0.00002")

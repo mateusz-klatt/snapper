@@ -847,17 +847,34 @@ def _make_queue_repo(rows_ref: list[list[TradeCommandRow]]) -> MagicMock:
         offset: int = 0,
         *,
         after: tuple[datetime, str, int] | None = None,
+        newest_first: bool = False,
     ) -> list[TradeCommandRow]:
+        remaining = rows_ref[0]
         if after is not None:
-            remaining = [
-                row
-                for row in rows_ref[0]
-                if (row["created_at"], row["public_id"], row["id"]) > after
-            ]
-            return remaining[:limit]
-        return rows_ref[0][offset : offset + limit]
+            remaining = [row for row in remaining if outbox_module._keyset_cursor(row) > after]
+        if newest_first:
+            remaining = sorted(remaining, key=outbox_module._keyset_cursor, reverse=True)
+        return remaining[offset : offset + limit]
+
+    async def _get_older_cancels(
+        as_of: datetime,
+        through: tuple[datetime, str, int],
+        *,
+        after: tuple[datetime, str, int] | None = None,
+        limit: int = 1,
+    ) -> list[TradeCommandRow]:
+        """Return at most one page of eligible cancels from the mock queue."""
+        return [
+            row
+            for row in rows_ref[0]
+            if row["command_type"] == "cancel"
+            and outbox_module._keyset_cursor(row) <= through
+            and (after is None or outbox_module._keyset_cursor(row) > after)
+        ][:limit]
 
     repo.get_undispatched_commands = AsyncMock(side_effect=_get_cmds)
+    repo.get_older_undispatched_cancels = AsyncMock(side_effect=_get_older_cancels)
+    repo.get_older_armed_outbox_legs = AsyncMock(return_value=[])
     repo.require_consistent_trade_command_material = AsyncMock(return_value=None)
     repo.has_order_submit_evidence = AsyncMock(return_value=False)
     repo.cas_trade_command_status = AsyncMock(return_value=True)
@@ -2508,3 +2525,658 @@ class TestOutboxRetryBackoff:
         )
         with pytest.raises(KeyError):
             await dispatcher._fetch_owned_batch(datetime.now(UTC))
+
+
+def _make_fair_scan_insert(
+    client_order_id: str,
+    command_type: str,
+    shard_key: str,
+    instrument: str,
+    offset_seconds: int,
+) -> TradeCommandInsertRow:
+    """Build a CREATED TradeCommandInsertRow on a specific shard for SQLite fair-scan tests.
+
+    Args:
+        client_order_id: Client order ID for the command row.
+        command_type: Command type string (e.g. ``submit`` or ``cancel``).
+        shard_key: Partition shard key.
+        instrument: Instrument symbol matching ``shard_key``.
+        offset_seconds: Monotonic creation offset in seconds.
+
+    Returns:
+        Configured :class:`TradeCommandInsertRow` in CREATED status.
+    """
+    row = _make_insert_row(
+        client_order_id,
+        command_type,
+        TradeCommandStatusEnum.CREATED.value,
+        offset_seconds,
+    )
+    row["shard_key"] = shard_key
+    row["instrument"] = instrument
+    return row
+
+
+class TestOutboxFairScanCursor:
+    """Round-robin keyset resume sweep across capped polls."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_foreign_cancel", [False, True])
+    async def test_hydrated_older_cancel_is_reconsidered_during_resume(
+        self, tmp_path: Path, with_foreign_cancel: bool
+    ) -> None:
+        """A SQLite CAS can make an older cancel eligible behind a capped sweep.
+
+        Given: Held cancels before three eligible submits, with batch size and cap of one,
+        When: A normal poll advances, the cancels hydrate and wake the outbox,
+        Then: The owned cancel gets a turn, foreign rows cannot hide it, and
+            the ordinary cursor still advances. A restarted outbox reads the live head.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_late_cancel.db'}")
+        await repo.create_all()
+        try:
+            held_ids: list[str] = []
+            if with_foreign_cancel:
+                foreign = _make_insert_row("foreign-cancel", "cancel", "awaiting_target", 0)
+                foreign["shard_key"] = "kraken.FOREIGN.live"
+                _, pid = await repo.insert_trade_command(foreign)
+                held_ids.append(pid)
+            _, pid = await repo.insert_trade_command(
+                _make_insert_row("old-cancel", "cancel", "awaiting_target", 1)
+            )
+            held_ids.append(pid)
+            await repo.insert_trade_command(
+                _make_fair_scan_insert(
+                    "foreign-submit", "submit", "kraken.FOREIGN.live", "FOREIGN", 2
+                )
+            )
+            for i in range(1, 4):
+                await repo.insert_trade_command(
+                    _make_insert_row(f"submit-{i}", "submit", "created", 2 + i)
+                )
+            ownership = MagicMock()
+            ownership.owns.side_effect = lambda key: key != "kraken.FOREIGN.live"
+            publish = AsyncMock()
+            dispatcher = OutboxDispatcher(
+                repository=repo,
+                publish_fn=publish,
+                ownership=ownership,
+                batch_size=1,
+                max_scan_rows=1,
+            )
+            await dispatcher._dispatch_batch()
+            publish.assert_not_awaited()
+            sweep = dispatcher._scan_sweep
+            assert sweep is not None
+            assert sweep.cursor[0] == datetime(2026, 4, 10, 12, 0, 2, tzinfo=UTC)
+            assert sweep.cursor < sweep.through
+
+            for i, held_id in enumerate(held_ids):
+                assert await repo.advance_trade_command_lifecycle(
+                    public_id=held_id,
+                    expected_status=TradeCommandStatusEnum.AWAITING_TARGET.value,
+                    new_status=TradeCommandStatusEnum.CREATED.value,
+                    bus_time=datetime.now(UTC),
+                    session_id="s1",
+                    sequence_id=10 + i,
+                    exchange_order_id=f"venue-order-{i}",
+                )
+            dispatcher.notify()
+            if not with_foreign_cancel:
+                restarted = OutboxDispatcher(
+                    repository=repo,
+                    publish_fn=AsyncMock(),
+                    ownership=ownership,
+                    batch_size=1,
+                    max_scan_rows=1,
+                )
+                recovered = await restarted._fetch_owned_batch(datetime.now(UTC))
+                assert [row["client_order_id"] for row in recovered.dispatch] == ["old-cancel"]
+
+            for _ in range(4):
+                await dispatcher._dispatch_batch()
+            selected = [call.args[0]["client_order_id"] for call in publish.await_args_list]
+            if with_foreign_cancel:
+                assert selected == ["submit-1", "old-cancel", "submit-2", "submit-3"]
+            else:
+                assert selected == ["old-cancel", "submit-1", "submit-2", "submit-3"]
+        finally:
+            await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command_type", ["cancel", "submit"])
+    async def test_due_retry_is_revisited_under_continuous_tail_growth(
+        self, monkeypatch: pytest.MonkeyPatch, command_type: str
+    ) -> None:
+        """A capped sweep returns to a due retry despite continued tail growth.
+
+        Given: A deferred cancel or submit at the queue head and a healthy tail,
+        When: Every resumed poll receives another healthy command behind the cursor,
+        Then: The existing tail makes progress and the due retry is revisited.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        head = _make_backoff_row("retry-head", command_type=command_type, created_at=start)
+        healthy = _make_backoff_row(
+            "submit-0", shard_key="kraken.ETH-USD.live", created_at=start + timedelta(seconds=1)
+        )
+        queue: list[list[TradeCommandRow]] = [[head, healthy]]
+        dispatcher = OutboxDispatcher(
+            repository=_make_queue_repo(queue),
+            publish_fn=AsyncMock(),
+            batch_size=2,
+            max_scan_rows=1,
+        )
+        dispatcher._retry[head["public_id"]] = outbox_module._CommandRetryState(
+            failures=1,
+            next_at=0.25,
+            first_failed_at=0.0,
+            last_error_logged_at=0.0,
+            last_seen=0.0,
+            kind=(
+                outbox_module._RetryKind.NONBLOCKING_FAILURE
+                if command_type == "cancel"
+                else outbox_module._RetryKind.BLOCKING_FAILURE
+            ),
+        )
+        now = start + timedelta(seconds=1)
+        assert not (await dispatcher._fetch_owned_batch(now)).dispatch
+        clock.advance(1.0)
+
+        selected: list[str] = []
+        for i in range(1, 4):
+            now += timedelta(seconds=1)
+            queue[0].append(
+                _make_backoff_row(f"submit-{i}", shard_key="kraken.ETH-USD.live", created_at=now)
+            )
+            batch = await dispatcher._fetch_owned_batch(now)
+            selected.extend(row["public_id"] for row in batch.dispatch)
+            queue[0] = [row for row in queue[0] if row not in batch.dispatch]
+
+        assert set(selected[:2]) == {"submit-0", "retry-head"}
+
+    @pytest.mark.asyncio
+    async def test_shard_skip_cap_resumes_across_polls_dispatching_healthy_shard_and_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A shard-skip-capped poll resumes past the cursor while preserving per-shard FIFO.
+
+        Given: A failing BTC cancel head followed by 55 fresh BTC submits, a BTC
+            safety cancel, and a healthy ETH submit with TTL disabled and
+            ``max_scan_rows=5`` (shard-skip ceiling 50),
+        When: Consecutive ticks run during backoff and after backoff expires,
+        Then: Tick two halts at the 50-row shard-skip cap, tick three resumes
+            past the cursor keeping the remaining BTC submits deferred while
+            dispatching both the BTC cancel and the ETH submit, and tick four
+            wraps back to retry the BTC head.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        head = _make_backoff_row("btc-head", command_type="cancel", shard_key="kraken.BTC-USD.live")
+        queue: list[list[TradeCommandRow]] = [[head]]
+        repo = _make_queue_repo(queue)
+        published: list[str] = []
+        fail_head = True
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            if cmd["public_id"] == "btc-head" and fail_head:
+                raise RuntimeError("ZMQ down")
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=5,
+            max_scan_rows=5,
+        )
+        await dispatcher._dispatch_batch()
+
+        clock.advance(0.05)
+        blocked = [
+            _make_backoff_row(f"btc-{i}", command_type="submit", shard_key="kraken.BTC-USD.live")
+            for i in range(55)
+        ]
+        btc_cancel = _make_backoff_row(
+            "btc-cancel-tail", command_type="cancel", shard_key="kraken.BTC-USD.live"
+        )
+        eth = _make_backoff_row("eth-1", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue[0] = [head, *blocked, btc_cancel, eth]
+
+        await dispatcher._dispatch_batch()
+        assert published == []
+        assert dispatcher._scan_sweep is not None
+        assert dispatcher._scan_sweep.deferred_shards == {
+            "kraken.BTC-USD.live": frozenset({(head["created_at"], head["public_id"])})
+        }
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == ["btc-cancel-tail", "eth-1"]
+        assert dispatcher._scan_sweep is None
+
+        queue[0] = [head, *blocked]
+        fail_head = False
+        clock.advance(0.30)
+        await dispatcher._dispatch_batch()
+        assert published[:3] == ["btc-cancel-tail", "eth-1", "btc-head"]
+
+    @pytest.mark.asyncio
+    async def test_stale_evidence_holders_past_max_scan_rows_do_not_starve_healthy_shard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stale shard-blocked followers with submit evidence do not starve later shards.
+
+        Given: A failing BTC cancel head followed by 12 stale BTC submits with
+            durable submit evidence and healthy ETH rows under ``max_scan_rows=5``,
+        When: Multiple ticks traverse both initial expiry probes and subsequent
+            ``EXPIRY_PROBE`` cooldown skips,
+        Then: Both ETH commands dispatch without BTC submits overtaking the head,
+            and each stale BTC submit is probed only once during its cooldown.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        wall_now = datetime.now(UTC)
+        head = _make_backoff_row(
+            "btc-head",
+            command_type="cancel",
+            shard_key="kraken.BTC-USD.live",
+            created_at=wall_now - timedelta(minutes=3),
+        )
+        queue: list[list[TradeCommandRow]] = [[head]]
+        repo = _make_queue_repo(queue)
+        repo.has_order_submit_evidence = AsyncMock(return_value=True)
+        published: list[str] = []
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            if cmd["public_id"] == "btc-head":
+                raise RuntimeError("ZMQ down")
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=2,
+            max_scan_rows=5,
+            dispatch_ttl_s=30.0,
+        )
+        await dispatcher._dispatch_batch()
+
+        stale_rows = [
+            _make_backoff_row(
+                f"btc-stale-{i}",
+                command_type="submit",
+                shard_key="kraken.BTC-USD.live",
+                created_at=wall_now - timedelta(minutes=2) + timedelta(microseconds=i),
+            )
+            for i in range(12)
+        ]
+        eth_1 = _make_backoff_row("eth-1", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue[0] = [head, *stale_rows, eth_1]
+
+        for _ in range(3):
+            clock.advance(0.02)
+            await dispatcher._dispatch_batch()
+        assert published == ["eth-1"]
+        assert dispatcher._scan_sweep is None
+        assert repo.has_order_submit_evidence.await_count == 12
+
+        eth_2 = _make_backoff_row("eth-2", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue[0] = [head, *stale_rows, eth_2]
+        for _ in range(3):
+            clock.advance(0.02)
+            await dispatcher._dispatch_batch()
+        assert published == ["eth-1", "eth-2"]
+        assert repo.has_order_submit_evidence.await_count == 12
+
+    @pytest.mark.asyncio
+    async def test_foreign_owner_rows_past_max_scan_rows_resume_and_dispatch_owned_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Multi-instance foreign-shard rows exceeding max_scan_rows do not starve owned shards.
+
+        Given: Twelve foreign-owner rows preceding one owned row under ``max_scan_rows=5``,
+        When: Three dispatch ticks run,
+        Then: The sweep advances past foreign rows across ticks, dispatches the
+            owned row on tick three, and clears the sweep cursor.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        ownership = MagicMock()
+        ownership.owns.side_effect = lambda shard_key: shard_key.startswith("kraken.MINE")
+        foreign = [
+            _make_backoff_row(f"foreign-{i}", shard_key="kraken.FOREIGN.live") for i in range(12)
+        ]
+        mine = _make_backoff_row("mine-1", shard_key="kraken.MINE1.live")
+        queue: list[list[TradeCommandRow]] = [[*foreign, mine]]
+        repo = _make_queue_repo(queue)
+        published: list[str] = []
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=2,
+            ownership=ownership,
+            max_scan_rows=5,
+        )
+        await dispatcher._dispatch_batch()
+        assert published == []
+        assert dispatcher._scan_sweep is not None
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == []
+        assert dispatcher._scan_sweep is not None
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == ["mine-1"]
+        assert dispatcher._scan_sweep is None
+
+    @pytest.mark.asyncio
+    async def test_resumed_multi_batch_tail_advances_mid_page_and_wraps_on_empty_tail(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A resumed tail advances mid-page across full batches and wraps immediately on empty tail.
+
+        Given: A failing BTC head, 55 fresh BTC submits, and two healthy ETH
+            submits with ``batch_size=1`` and ``max_scan_rows=5``,
+        When: Ticks resume across the two ETH rows and the head's backoff expires
+            before the final tail check returns empty,
+        Then: Each ETH row dispatches in order without skipping unread tail rows,
+            and the empty-tail tick wraps immediately to retry the BTC head in
+            the same tick.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        head = _make_backoff_row("btc-head", command_type="cancel", shard_key="kraken.BTC-USD.live")
+        queue: list[list[TradeCommandRow]] = [[head]]
+        repo = _make_queue_repo(queue)
+        published: list[str] = []
+        fail_head = True
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            if cmd["public_id"] == "btc-head" and fail_head:
+                raise RuntimeError("ZMQ down")
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=1,
+            max_scan_rows=5,
+        )
+        await dispatcher._dispatch_batch()
+
+        blocked = [
+            _make_backoff_row(f"btc-{i}", command_type="submit", shard_key="kraken.BTC-USD.live")
+            for i in range(55)
+        ]
+        eth_1 = _make_backoff_row("eth-1", command_type="submit", shard_key="kraken.ETH-USD.live")
+        eth_2 = _make_backoff_row("eth-2", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue[0] = [head, *blocked, eth_1, eth_2]
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == []
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == ["eth-1"]
+        assert dispatcher._scan_sweep is not None
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == ["eth-1", "eth-2"]
+        assert dispatcher._scan_sweep is not None
+
+        fail_head = False
+        queue[0] = [head, *blocked]
+        clock.advance(0.30)
+        await dispatcher._dispatch_batch()
+        assert published == ["eth-1", "eth-2", "btc-head"]
+        assert dispatcher._scan_sweep is None
+
+    @pytest.mark.asyncio
+    async def test_mid_sweep_publish_failure_keeps_newly_blocked_shard_deferred_on_resume(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A shard that fails publish before a scan cap stays deferred on the resumed poll.
+
+        Given: Foreign rows, a failing SOL submit before ``max_scan_rows=4``,
+            and a later SOL submit, SOL cancel, and ETH submit behind the cap,
+        When: Tick one hits ``max_scan_rows`` and fails publishing the first SOL
+            submit, then tick two resumes past the cursor,
+        Then: The second SOL submit stays deferred behind the failed first SOL
+            submit while the SOL cancel and ETH submit dispatch cleanly.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        ownership = MagicMock()
+        ownership.owns.side_effect = lambda shard_key: not shard_key.startswith("kraken.FOREIGN")
+        foreign = [
+            _make_backoff_row(f"foreign-{i}", shard_key="kraken.FOREIGN.live") for i in range(3)
+        ]
+        sol_1 = _make_backoff_row("sol-1", command_type="submit", shard_key="kraken.SOL-USD.live")
+        sol_2 = _make_backoff_row("sol-2", command_type="submit", shard_key="kraken.SOL-USD.live")
+        sol_cancel = _make_backoff_row(
+            "sol-cancel", command_type="cancel", shard_key="kraken.SOL-USD.live"
+        )
+        eth_1 = _make_backoff_row("eth-1", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue: list[list[TradeCommandRow]] = [
+            [foreign[0], sol_1, foreign[1], foreign[2], sol_2, sol_cancel, eth_1]
+        ]
+        repo = _make_queue_repo(queue)
+        published: list[str] = []
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            if cmd["public_id"] == "sol-1":
+                raise RuntimeError("ZMQ down")
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=5,
+            ownership=ownership,
+            max_scan_rows=4,
+        )
+        await dispatcher._dispatch_batch()
+        assert published == []
+        assert dispatcher._scan_sweep is not None
+        assert "kraken.SOL-USD.live" in dispatcher._scan_sweep.deferred_shards
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == ["sol-cancel", "eth-1"]
+        assert dispatcher._scan_sweep is None
+
+    @pytest.mark.asyncio
+    async def test_mid_sweep_bulk_commit_failure_blocks_shard_on_resumed_poll(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bulk-dispatch DB write failure before a cap keeps that shard deferred on resume.
+
+        Given: A SOL submit collected before ``max_scan_rows=4`` whose publish
+            succeeds while ``bulk_dispatch_trade_commands`` fails on tick one,
+            followed by another SOL submit and an ETH submit behind the cap,
+        When: Tick one commits unsuccessfully and tick two resumes past the cap,
+        Then: The uncommitted SOL shard stays deferred so the second SOL submit
+            does not overtake it, while the ETH submit dispatches.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        ownership = MagicMock()
+        ownership.owns.side_effect = lambda shard_key: not shard_key.startswith("kraken.FOREIGN")
+        foreign = [
+            _make_backoff_row(f"foreign-{i}", shard_key="kraken.FOREIGN.live") for i in range(3)
+        ]
+        sol_1 = _make_backoff_row("sol-1", command_type="submit", shard_key="kraken.SOL-USD.live")
+        sol_2 = _make_backoff_row("sol-2", command_type="submit", shard_key="kraken.SOL-USD.live")
+        eth_1 = _make_backoff_row("eth-1", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue: list[list[TradeCommandRow]] = [
+            [foreign[0], sol_1, foreign[1], foreign[2], sol_2, eth_1]
+        ]
+        repo = _make_queue_repo(queue)
+        repo.bulk_dispatch_trade_commands = AsyncMock(side_effect=[RuntimeError("DB down"), 1])
+        published: list[str] = []
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=5,
+            ownership=ownership,
+            max_scan_rows=4,
+        )
+        await dispatcher._dispatch_batch()
+        assert published == ["sol-1"]
+        assert dispatcher._scan_sweep is not None
+        assert "kraken.SOL-USD.live" in dispatcher._scan_sweep.deferred_shards
+
+        clock.advance(0.05)
+        await dispatcher._dispatch_batch()
+        assert published == ["sol-1", "eth-1"]
+        assert dispatcher._scan_sweep is None
+
+    @pytest.mark.asyncio
+    async def test_long_multi_tick_sweep_preserves_head_retry_and_prunes_truly_stale_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Multi-tick sweeps prune against sweep start time so head retries survive long sweeps.
+
+        Given: A vanished command last seen at t=0, a failing BTC head seen at
+            sweep start t=350, 55 blocked BTC submits, and an ETH submit,
+        When: The sweep spans 350 seconds (exceeding the 300 s prune window)
+            before reaching the queue tail at t=700,
+        Then: The vanished entry is pruned on sweep completion while the active
+            BTC head retry entry is preserved.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        vanished = _make_backoff_row("vanished-cmd", shard_key="kraken.SOL-USD.live")
+        head = _make_backoff_row("btc-head", command_type="cancel", shard_key="kraken.BTC-USD.live")
+        queue: list[list[TradeCommandRow]] = [[vanished, head]]
+        repo = _make_queue_repo(queue)
+        published: list[str] = []
+
+        async def _publish(cmd: TradeCommandRow) -> None:
+            if cmd["public_id"] in {"vanished-cmd", "btc-head"}:
+                raise RuntimeError("ZMQ down")
+            published.append(cmd["public_id"])
+
+        dispatcher = OutboxDispatcher(
+            repository=repo,
+            publish_fn=AsyncMock(side_effect=_publish),
+            batch_size=5,
+            max_scan_rows=5,
+        )
+        await dispatcher._dispatch_batch()
+        assert set(dispatcher._retry) == {"vanished-cmd", "btc-head"}
+
+        blocked = [
+            _make_backoff_row(f"btc-{i}", command_type="submit", shard_key="kraken.BTC-USD.live")
+            for i in range(55)
+        ]
+        eth = _make_backoff_row("eth-1", command_type="submit", shard_key="kraken.ETH-USD.live")
+        queue[0] = [head, *blocked, eth]
+        dispatcher._retry["btc-head"] = outbox_module._CommandRetryState(
+            failures=2,
+            next_at=1000.0,
+            first_failed_at=0.0,
+            last_error_logged_at=0.0,
+            last_seen=0.0,
+            kind=outbox_module._RetryKind.BLOCKING_FAILURE,
+        )
+
+        clock.advance(350.0)
+        await dispatcher._dispatch_batch()
+        assert dispatcher._scan_sweep is not None
+        assert "vanished-cmd" in dispatcher._retry
+
+        clock.advance(350.0)
+        await dispatcher._dispatch_batch()
+        assert published == ["eth-1"]
+        assert dispatcher._scan_sweep is None
+        assert "vanished-cmd" not in dispatcher._retry
+        assert "btc-head" in dispatcher._retry
+
+    @pytest.mark.asyncio
+    async def test_sqlite_fair_scan_cursor_clears_starvation_while_preserving_shard_fifo(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """End-to-end SQLite keyset pagination clears scan-cap starvation with per-shard FIFO.
+
+        Given: A real SQLite repository holding a failing BTC cancel head, 55
+            fresh BTC submits, one BTC safety cancel, and one healthy ETH submit
+            under ``max_scan_rows=5``,
+        When: Dispatch ticks run through the shard-skip cap, resume via SQLite
+            keyset ``after=(created_at, public_id, id)``, and wrap back to head,
+        Then: The BTC safety cancel and ETH submit both persist as dispatched in
+            SQLite, all 55 BTC submits remain created behind the failing head,
+            and the BTC head retries once its backoff expires.
+        """
+        clock = _install_clock(monkeypatch, initial=0.0)
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_fair_scan.db'}")
+        await repo.create_all()
+        try:
+            await repo.insert_trade_command(
+                _make_fair_scan_insert(
+                    "cid-btc-head", "cancel", "kraken.BTC-USD.live", "BTC-USD", 0
+                )
+            )
+            for idx in range(55):
+                await repo.insert_trade_command(
+                    _make_fair_scan_insert(
+                        f"cid-btc-{idx}",
+                        "submit",
+                        "kraken.BTC-USD.live",
+                        "BTC-USD",
+                        idx + 1,
+                    )
+                )
+            await repo.insert_trade_command(
+                _make_fair_scan_insert(
+                    "cid-btc-cancel-tail", "cancel", "kraken.BTC-USD.live", "BTC-USD", 60
+                )
+            )
+            await repo.insert_trade_command(
+                _make_fair_scan_insert("cid-eth-1", "submit", "kraken.ETH-USD.live", "ETH-USD", 61)
+            )
+
+            published: list[str] = []
+            fail_head = True
+
+            async def _publish(cmd: TradeCommandRow) -> None:
+                if cmd["client_order_id"] == "cid-btc-head" and fail_head:
+                    raise RuntimeError("ZMQ down")
+                published.append(cmd["client_order_id"])
+
+            dispatcher = OutboxDispatcher(
+                repository=repo,
+                publish_fn=AsyncMock(side_effect=_publish),
+                batch_size=5,
+                max_scan_rows=5,
+            )
+            await dispatcher._dispatch_batch()
+            assert published == []
+
+            clock.advance(0.05)
+            await dispatcher._dispatch_batch()
+            assert published == []
+            assert dispatcher._scan_sweep is not None
+
+            clock.advance(0.05)
+            await dispatcher._dispatch_batch()
+            assert published == ["cid-btc-cancel-tail", "cid-eth-1"]
+            assert dispatcher._scan_sweep is None
+
+            remaining = await repo.get_undispatched_commands(as_of=datetime.now(UTC), limit=100)
+            remaining_cids = [row["client_order_id"] for row in remaining]
+            assert "cid-btc-cancel-tail" not in remaining_cids
+            assert "cid-eth-1" not in remaining_cids
+            assert len(remaining_cids) == 56
+
+            fail_head = False
+            clock.advance(0.30)
+            await dispatcher._dispatch_batch()
+            assert published[:3] == ["cid-btc-cancel-tail", "cid-eth-1", "cid-btc-head"]
+        finally:
+            await repo.engine.dispose()

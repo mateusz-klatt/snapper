@@ -25,6 +25,8 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import OperationalError
 
 import snapper.application.updaters.historical.aggregates as aggregates_module
 from snapper.application.updaters.historical.aggregates import PolygonAggregatesBackfillService
@@ -34,6 +36,7 @@ from snapper.data.repository import DatabaseRepository
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonAggregateResponse
 from snapper.infrastructure.historical.polygon.loader import AggregateCandle
 from snapper.infrastructure.historical.polygon.loader import PolygonHistoricalLoader
+from snapper.infrastructure.symbols.mapper import SymbolMapperService
 
 TEST_DB_URL = "sqlite:///:memory:"
 
@@ -123,8 +126,169 @@ class _StubSymbolMapper:
         self.native_to_polygon_rest: dict[str, str] = {}
         self.polygon_rest_to_native: dict[str, str] = {}
 
-    def load_cache_if_needed(self) -> None:
+    def load_cache_for_retry(self) -> None:
         return None
+
+
+class _PostgresMetadataError(Exception):
+    """Provide a PostgreSQL error code without a live driver connection."""
+
+    def __init__(self, pgcode: str | None) -> None:
+        super().__init__("symbol metadata read failed")
+        self.pgcode = pgcode
+
+
+@pytest.fixture
+def polygon_metadata_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Mock, AsyncMock, AsyncMock]:
+    """Isolate the download job from the database, vendor, filesystem, and retry delays."""
+    settings = SimpleNamespace(
+        db_url=TEST_DB_URL,
+        zmq_broker_xsub="inproc://metadata-retry-test",
+        polygon_api_key="test-key",
+    )
+    archive_symbols = {"g": "G-USD", "btc": "BTC-USD", "eth": "ETH-USD"}
+    repository = Mock(get_archive_symbols=Mock(return_value=archive_symbols))
+    fetch = AsyncMock(return_value=[])
+    delay = AsyncMock()
+    monkeypatch.setattr(aggregates_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(aggregates_module, "get_settings_service", AsyncMock())
+    monkeypatch.setattr(aggregates_module, "get_settings_with_service", lambda _: settings)
+    monkeypatch.setattr(aggregates_module, "DatabaseRepository", Mock(return_value=repository))
+    monkeypatch.setattr(
+        aggregates_module, "PolygonExchangeClient", Mock(return_value=Mock(disconnect=AsyncMock()))
+    )
+    loader = Mock(fetch_aggregates=fetch, is_aggregate_day_settled=Mock(return_value=False))
+    monkeypatch.setattr(aggregates_module, "PolygonHistoricalLoader", Mock(return_value=loader))
+    monkeypatch.setattr(aggregates_module, "asyncio", SimpleNamespace(sleep=delay))
+    return repository, fetch, delay
+
+
+def _metadata_session(*results: object, failure: DBAPIError | None = None) -> MagicMock:
+    """Return a context-managed session with scripted SELECT outcomes."""
+    session = MagicMock()
+    session.__enter__.return_value = session
+    if failure is not None:
+        session.execute.side_effect = failure
+    else:
+        session.execute.side_effect = [
+            Mock(scalar_one_or_none=Mock(return_value=result)) for result in results
+        ]
+    return session
+
+
+@pytest.mark.asyncio
+async def test_start_retries_cold_polygon_metadata_before_fetching(
+    monkeypatch: pytest.MonkeyPatch,
+    polygon_metadata_io: tuple[Mock, AsyncMock, AsyncMock],
+) -> None:
+    """Recover the cold alias cache and the affected symbol without duplicate downloads.
+
+    Given: A cold cache and a later symbol lookup whose first reconnect is refused.
+    When: The downloader retries the metadata reads in fresh sessions.
+    Then: The final lookup succeeds and each symbol is downloaded once in order.
+    """
+    repository, fetch, delay = polygon_metadata_io
+    cold_mapper = SymbolMapperService.__new__(SymbolMapperService)
+    cold_mapper._cache_loaded = False
+    load_aliases = Mock(
+        side_effect=[
+            DBAPIError(None, None, OSError("disconnected"), connection_invalidated=True),
+            [
+                ("BTC-USD", "polygon", "rest", "X:BTCUSD"),
+                ("G-USD", "polygon", "rest", "X:GUSD"),
+                ("ETH-USD", "polygon", "rest", "X:ETHUSD"),
+            ],
+        ]
+    )
+    monkeypatch.setattr(cold_mapper, "load_mappings_from_db", load_aliases)
+    monkeypatch.setattr(cold_mapper, "load_kraken_asset_classes_from_db", Mock(return_value={}))
+    monkeypatch.setattr(cold_mapper, "load_capabilities_from_db", Mock(return_value=[]))
+    monkeypatch.setattr(cold_mapper, "load_channel_capabilities_from_db", Mock(return_value=[]))
+    monkeypatch.setattr(SymbolMapperService, "get_instance", lambda: cold_mapper)
+    first_symbol = _metadata_session(
+        SimpleNamespace(native_symbol="BTC-USD", public_id="btc", base="BTC", quote="USD"),
+        SimpleNamespace(exchange_symbol="X:BTCUSD"),
+    )
+    disconnected = _metadata_session(
+        failure=DBAPIError(None, None, _PostgresMetadataError("57P01"))
+    )
+    reconnect_refused = _metadata_session(
+        failure=OperationalError(None, None, _PostgresMetadataError(None))
+    )
+    recovered = _metadata_session(
+        SimpleNamespace(native_symbol="G-USD", public_id="g", base="G", quote="USD"),
+        SimpleNamespace(exchange_symbol="X:GUSD"),
+    )
+    next_symbol = _metadata_session(
+        SimpleNamespace(native_symbol="ETH-USD", public_id="eth", base="ETH", quote="USD"),
+        SimpleNamespace(exchange_symbol="X:ETHUSD"),
+    )
+    sessions = [first_symbol, disconnected, reconnect_refused, recovered, next_symbol]
+    repository.get_session.side_effect = sessions
+    service = PolygonAggregatesBackfillService(
+        symbols=["X:BTCUSD", "X:GUSD", "X:ETHUSD"], days_back=1
+    )
+
+    await service.start()
+
+    assert load_aliases.call_count == 2
+    assert [call.args[0] for call in delay.await_args_list] == [0.5, 0.5, 1.5]
+    for session in sessions:
+        session.__exit__.assert_called_once()
+    assert [call.args[0] for call in fetch.await_args_list] == ["X:BTCUSD", "X:GUSD", "X:ETHUSD"]
+    assert [call.kwargs["archive_symbol"] for call in fetch.await_args_list] == [
+        "BTC-USD",
+        "G-USD",
+        "ETH-USD",
+    ]
+    assert service.get_run_result()["skipped_symbols"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("codes", "statement"),
+    [
+        pytest.param(("08006", "08006", "08006"), None, id="disconnect-exhausted"),
+        pytest.param(("57P03", "57P03", "57P03"), None, id="startup-exhausted"),
+        pytest.param(("28P01",), None, id="auth-error"),
+        pytest.param((None,), None, id="unclassified-first-failure"),
+        pytest.param(("57P01", "28P01"), None, id="auth-error-after-disconnect"),
+        pytest.param(("57P01", None), "SELECT 1", id="statement-error-after-disconnect"),
+        pytest.param(("57P01", None, None), None, id="reconnect-exhausted"),
+    ],
+)
+async def test_start_propagates_unrecoverable_polygon_metadata_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+    polygon_metadata_io: tuple[Mock, AsyncMock, AsyncMock],
+    codes: tuple[str | None, ...],
+    statement: str | None,
+) -> None:
+    """Stop when the connection retry budget is exhausted or the error is permanent.
+
+    Given: Scripted metadata failures during the first lookup or a reconnect.
+    When: The downloader resolves the symbol before fetching its candles.
+    Then: The last eligible failure propagates and no candle download starts.
+    """
+    repository, fetch, delay = polygon_metadata_io
+    mapper = _StubSymbolMapper()
+    mapper.polygon_rest_to_native["X:GUSD"] = "G-USD"
+    monkeypatch.setattr(SymbolMapperService, "get_instance", lambda: mapper)
+    failures = [OperationalError(statement, None, _PostgresMetadataError(code)) for code in codes]
+    sessions = [_metadata_session(failure=failure) for failure in failures]
+    repository.get_session.side_effect = sessions
+    service = PolygonAggregatesBackfillService(symbols=["X:GUSD"], days_back=1)
+
+    with pytest.raises(DBAPIError) as raised:
+        await service.start()
+
+    assert raised.value is failures[-1]
+    assert repository.get_session.call_count == len(failures)
+    assert delay.await_count == len(failures) - 1
+    for session in sessions:
+        session.__exit__.assert_called_once()
+    fetch.assert_not_awaited()
 
 
 def _timeframe(multiplier: int, timespan: str) -> str:
@@ -998,7 +1162,7 @@ def test_resolve_symbol_context_with_polygon_cache(monkeypatch: pytest.MonkeyPat
         SimpleNamespace(
             polygon_rest_to_native={"X:BTCUSD": "BTC-USD"},
             native_to_polygon_rest={},
-            load_cache_if_needed=lambda: None,
+            load_cache_for_retry=lambda: None,
         ),
     )
     ctx = svc._resolve_symbol_context("X:BTCUSD")
@@ -1040,7 +1204,7 @@ def test_resolve_symbol_context_with_native_cache(monkeypatch: pytest.MonkeyPatc
         SimpleNamespace(
             polygon_rest_to_native={},
             native_to_polygon_rest={"BTC-USD": "X:BTCUSD"},
-            load_cache_if_needed=lambda: None,
+            load_cache_for_retry=lambda: None,
         ),
     )
     ctx = svc._resolve_symbol_context("BTC-USD")
@@ -1077,7 +1241,7 @@ def test_resolve_symbol_context_not_found(monkeypatch: pytest.MonkeyPatch) -> No
         SimpleNamespace(
             polygon_rest_to_native={},
             native_to_polygon_rest={},
-            load_cache_if_needed=lambda: None,
+            load_cache_for_retry=lambda: None,
         ),
     )
     ctx = svc._resolve_symbol_context("UNKNOWN")
@@ -1100,7 +1264,7 @@ def test_resolve_symbol_context_polygon_prefix_not_in_cache(
         SimpleNamespace(
             polygon_rest_to_native={},
             native_to_polygon_rest={},
-            load_cache_if_needed=lambda: None,
+            load_cache_for_retry=lambda: None,
         ),
     )
     ctx = svc._resolve_symbol_context("C:UNKNOWN")
@@ -1138,7 +1302,7 @@ def test_resolve_symbol_context_polygon_prefix_mapping_none_in_db(
         SimpleNamespace(
             polygon_rest_to_native={"C:EURUSD": "EUR-USD"},
             native_to_polygon_rest={},
-            load_cache_if_needed=lambda: None,
+            load_cache_for_retry=lambda: None,
         ),
     )
     ctx = svc._resolve_symbol_context("C:EURUSD")
@@ -1179,7 +1343,7 @@ def test_resolve_symbol_context_stock_fallback_mapping_none(
         SimpleNamespace(
             polygon_rest_to_native={},
             native_to_polygon_rest={"AAPL": "AAPL"},
-            load_cache_if_needed=lambda: None,
+            load_cache_for_retry=lambda: None,
         ),
     )
     ctx = svc._resolve_symbol_context("AAPL")
@@ -1911,7 +2075,7 @@ def test_resolve_symbol_context_from_cache(monkeypatch: pytest.MonkeyPatch) -> N
             self.native_to_polygon_rest: dict[str, str] = {}
             self.polygon_rest_to_native = {"X:ETHUSD": "ETH-USD"}
 
-        def load_cache_if_needed(self) -> None:
+        def load_cache_for_retry(self) -> None:
             return None
 
     service._symbol_mapper = cast(Any, _Mapper())
@@ -1946,7 +2110,7 @@ def test_resolve_symbol_context_missing_v2(monkeypatch: pytest.MonkeyPatch) -> N
         polygon_rest_to_native: dict[str, str] = {}
         native_to_polygon_rest: dict[str, str] = {}
 
-        def load_cache_if_needed(self) -> None:
+        def load_cache_for_retry(self) -> None:
             return None
 
     service._symbol_mapper = cast(Any, _Mapper())
@@ -1978,7 +2142,7 @@ def test_resolve_symbol_context_stock_direct_lookup(monkeypatch: pytest.MonkeyPa
         polygon_rest_to_native: dict[str, str] = {}
         native_to_polygon_rest: dict[str, str] = {}
 
-        def load_cache_if_needed(self) -> None:
+        def load_cache_for_retry(self) -> None:
             return None
 
     service._symbol_mapper = cast(Any, _Mapper())
@@ -2022,7 +2186,7 @@ def test_resolve_symbol_context_native_to_polygon_rest_cache(
         polygon_rest_to_native: dict[str, str] = {}
         native_to_polygon_rest: dict[str, str] = {"AAPL": "NAS:AAPL"}
 
-        def load_cache_if_needed(self) -> None:
+        def load_cache_for_retry(self) -> None:
             return None
 
     service._symbol_mapper = cast(Any, _Mapper())
@@ -2061,7 +2225,7 @@ class _MockSymbolMapper:
         self.native_to_polygon_rest: dict[str, str] = {}
         self.cache_loaded = False
 
-    def load_cache_if_needed(self) -> None:
+    def load_cache_for_retry(self) -> None:
         self.cache_loaded = True
 
 

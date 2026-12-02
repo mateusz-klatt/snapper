@@ -7042,7 +7042,7 @@ class TraderCoordinator(RegisterableProcess):
         if (
             not signal.strategy_name
             or not signal.public_id
-            or not signal.wallet_public_id
+            or not signal.wallet_public_id.strip()
             or signal.exchange == ExchangeEnum.PAPER
             or signal.exchange not in get_args(OrderExchange)
             or not isinstance(self.repository, SQLAlchemyRepository)

@@ -110,7 +110,7 @@ Topic format varies by category (see per-category tables below).
 | `orders.events.kraken.BTC-USD.cancelled` | Order cancelled events |
 | `orders.events.kraken.BTC-USD.expired` | Order expired events |
 | `orders.events.kraken.BTC-USD.replaced` | Order replaced events |
-| `orders.events.kraken.BTC-USD.unknown` | Ambiguous submit outcome; non-terminal until venue verification resolves it |
+| `orders.events.kraken.BTC-USD.unknown` | Ambiguous submit (`OrderData`) or cancel (`OrderEventData`) outcome; non-terminal until venue verification resolves it |
 
 `TradeCommand`, `VenueEvent`, and `TradeProjectionCheckpoint` are durable
 database artifacts used by the trade runtime. They are not additional ZMQ topics.
@@ -335,7 +335,7 @@ content remain unchanged.
 | ----- | ----------- |
 | `alerts.<user_public_id>.order_fill_full` | Order filled in full |
 | `alerts.<user_public_id>.order_rejected` | Venue rejected the order |
-| `alerts.<user_public_id>.order_unknown` | Order submit outcome ambiguous — parked as non-terminal UNKNOWN pending venue verification (safety-critical; user-scoped, with `read:system_status` recipient fan-out for strategy orders) |
+| `alerts.<user_public_id>.order_unknown` | Order submit (`OrderData`) or cancel (`OrderEventData`) outcome ambiguous — non-terminal UNKNOWN pending venue verification (safety-critical; user-scoped, with `read:system_status` recipient fan-out for strategy orders) |
 | `alerts.<user_public_id>.position_stop_loss_fired` | Stop-loss fired on an open position |
 | `alerts.<user_public_id>.margin_warning` | Margin warning |
 | `alerts.<user_public_id>.critical_system_error` | Critical system error |
@@ -1528,6 +1528,17 @@ resolve, the executor publishes `OrderData` on
 `orders.events.{exchange}.{instrument}.unknown` (non-terminal; the engine
 holds its in-flight guard) and the reconciliation loop re-verifies parked
 entries each cycle until the order resolves to accepted or rejected.
+
+When a cancel fails ambiguously (for example after an unconfirmed venue
+redirect raising `AmbiguousOrderCancelError`), the executor reads back
+the order via `get_order` and finalizes `CANCELLED` only when the venue
+confirms `CANCELED`. Otherwise it retains correlation and publishes
+lightweight `OrderEventData` (`event="unknown"`, preserving cancel/order
+attribution and the read-back diagnostic `reason`) on
+`orders.events.{exchange}.{instrument}.unknown`, which triggers the
+safety-critical `order_unknown` alert under its own cancel dedup key
+(`order_unknown.cancel.<order_ref>`) so operators are paged even if an
+earlier ambiguous-submit alert fired within the 300 s window.
 
 A submit refused because the venue circuit breaker is open gets a distinct
 disposition instead of a fabricated venue rejection: the executor records a

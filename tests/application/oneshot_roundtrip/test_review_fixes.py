@@ -18,11 +18,13 @@ from sqlalchemy import func
 from sqlalchemy import select
 
 from snapper.application.engine.service import TradingEngineService
+from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.trade.command_request import order_request_from_command
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
@@ -39,6 +41,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.data.repository import read_loaded_credential_witness
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.messaging.executors.base import _fee_breakdown_payload
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import OrderRequestData
@@ -455,7 +458,7 @@ async def test_stale_price_is_not_published(
 
     Given: A price that is fresh when the claim starts.
     When: The clock moves past the age limit before publish.
-    Then: The claim remains and the publisher is not called.
+    Then: The claim records a price-stale incident and the publisher is not called.
     """
     sent: list[SignalData] = []
     strategy = await _ready(monkeypatch, repo, _record(sent))
@@ -469,7 +472,7 @@ async def test_stale_price_is_not_published(
     await strategy._poll_once()
     assert sent == []
     row = await journal(repo)
-    assert row is not None and row.phase == "buy_sent"
+    assert row is not None and row.phase == "done" and row.incident_reason == "price-stale"
 
 
 async def test_split_fills_sum_before_the_buy_is_proven(repo: SQLAlchemyRepository) -> None:
@@ -867,6 +870,78 @@ async def test_executor_submit_uses_the_loaded_revision(
     created.assert_called_once()
     stored = await journal(repo)
     assert stored is not None and stored.incident_reason == "credential"
+
+
+@pytest.mark.parametrize("failure", ["none", "journal", "phase", "publish"])
+async def test_executor_limit_refusal_fences_redelivery(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A refused wire price closes the journal before the executor rejects the command.
+
+    Given: The outbox payload derived from an admitted durable one-shot buy.
+    When: The adapter cannot preserve its price and the frame may be redelivered.
+    Then: A committed incident stops the replay and loss of publication leaves recovery open.
+    """
+    client, _instrument_id = await _admitted_buy(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    cmd = await repo.get_trade_command_by_public_id(row.buy_command_public_id, datetime.now(UTC))
+    assert cmd is not None
+    order = order_request_from_command(cmd)
+    assert not await refuse_unconfirmed_buy_price(
+        repo, client, wallet_public_id=OPERATOR, exchange=EXCHANGE
+    )
+    scoped = await journal(repo)
+    assert scoped is not None and scoped.phase == "buy_sent"
+    executor = _executor(repo)
+    executor.wallet_public_id = WALLET
+    executor._credential_version = CredentialVersion(
+        row.credential_public_id, WALLET, EXCHANGE, "api_key_secret", row.credential_timestamp
+    )
+    publish = AsyncMock(side_effect=[True, failure != "publish", True])
+    create = AsyncMock(side_effect=OrderLimitPriceUnconfirmedError("price increment changed"))
+    assert executor.exchange_client is not None
+    monkeypatch.setattr(executor.exchange_client, "create_order", create)
+    monkeypatch.setattr(executor, "_publish_order_status", publish)
+    monkeypatch.setattr(executor, "_refuse_before_live_submit", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        "snapper.messaging.executors.base.product_execution_refusal", lambda *_args: None
+    )
+    if failure == "journal":
+        monkeypatch.setattr(
+            "snapper.application.oneshot_roundtrip.evidence._commit_submit_incident",
+            AsyncMock(side_effect=RuntimeError("write failed")),
+        )
+    if failure == "phase":
+        monkeypatch.setattr(
+            "snapper.messaging.executors.base.refuse_unconfirmed_buy_price",
+            AsyncMock(return_value=False),
+        )
+    await executor._process_order(order)
+    assert create.await_args is not None
+    sent = create.await_args.args[0]
+    assert sent.price == row.buy_limit_price and sent.preserve_limit_price and sent.prefer_quote_fee
+    stored = await journal(repo)
+    assert stored is not None
+    if failure in {"journal", "phase"}:
+        assert stored.phase == "buy_sent"
+        publish.assert_awaited_once_with(order, OrderEventEnum.SUBMITTED)
+        assert not await repo.has_venue_event(client, "order_rejected")
+    else:
+        assert (stored.phase, stored.outcome, stored.incident_reason) == (
+            "done",
+            "incident",
+            "price-limit",
+        )
+        assert await repo.has_venue_event(client, "order_rejected") == (failure == "none")
+        publish.assert_any_await(order, OrderEventEnum.REJECTED)
+        await executor._process_order(order)
+        assert not await refuse_unconfirmed_buy_price(
+            repo, client, wallet_public_id=WALLET, exchange=EXCHANGE
+        )
+        replayed = await journal(repo)
+        assert replayed is not None and replayed.updated_at == stored.updated_at
+    create.assert_awaited_once()
 
 
 async def test_rotated_submit_does_not_publish_rejected(

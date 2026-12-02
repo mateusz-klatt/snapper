@@ -30,6 +30,23 @@ BUY_FEE_RATE = Decimal("0.004")
 BUY_CASH_BUFFER_RATE = Decimal("0.01")
 
 
+def fresh_venue_time(source_at: datetime | None, now: datetime) -> bool:
+    """Return whether a venue timestamp is within the live price window.
+
+    Args:
+        source_at: Timestamp supplied by the venue.
+        now: Clock for the current trading decision.
+
+    Returns:
+        True when the timestamp is timezone-aware, current, and not in the future.
+    """
+    return (
+        source_at is not None
+        and source_at.utcoffset() is not None
+        and now - PRICE_MAX_AGE <= source_at <= now
+    )
+
+
 def acceptable_price(
     snapshot: PriceSnapshot | None,
     now: datetime,
@@ -58,9 +75,9 @@ def acceptable_price(
         return None
     if not math.isfinite(snapshot.price) or snapshot.price <= 0:
         return None
-    if snapshot.source_at > now or snapshot.received_at > now:
-        return None
-    if now - snapshot.source_at > PRICE_MAX_AGE or now - snapshot.received_at > PRICE_MAX_AGE:
+    if not fresh_venue_time(snapshot.source_at, now) or not fresh_venue_time(
+        snapshot.received_at, now
+    ):
         return None
     return snapshot.price
 

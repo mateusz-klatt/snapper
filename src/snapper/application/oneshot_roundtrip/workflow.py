@@ -24,6 +24,7 @@ from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_FILLED
 from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_SENT
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import PHASE_SELL_SENT
+from snapper.application.oneshot_roundtrip.constants import fresh_venue_time
 from snapper.application.oneshot_roundtrip.constants import projection_matches
 from snapper.application.oneshot_roundtrip.constants import stored_decimal
 from snapper.application.oneshot_roundtrip.evidence import active_spec
@@ -39,6 +40,7 @@ from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
 from snapper.application.oneshot_roundtrip.evidence import halt_active
 from snapper.application.oneshot_roundtrip.evidence import instrument_public_id
 from snapper.application.oneshot_roundtrip.evidence import loaded_revision
+from snapper.application.oneshot_roundtrip.evidence import marketable_buy_limit
 from snapper.application.oneshot_roundtrip.evidence import native_fees_are_quote
 from snapper.application.oneshot_roundtrip.evidence import open_checkpoints
 from snapper.application.oneshot_roundtrip.evidence import order_progress
@@ -151,8 +153,8 @@ async def admit_oneshot(
         decision = _admission_decision(row, request, locked_now)
         if decision == "ignore":
             return _HANDLED
-        if decision == "expire":
-            await _commit_incident(session, row, locked_now, "deadline")
+        if decision in {"deadline", "cap-drift"}:
+            await _commit_incident(session, row, locked_now, decision)
             return _HANDLED
         if decision == "refuse_buy":
             reason = (
@@ -318,20 +320,27 @@ async def _claim_buy(
         return _IDLE
     if await halt_active(session, request.wallet_public_id, request.strategy_name):
         return _IDLE
+    spec = await active_spec(session, request)
+    if spec is None:
+        return _IDLE
+    limit_price = marketable_buy_limit(request, spec.tick_size)
     revision = await loaded_revision(session, request.wallet_public_id, request.exchange)
-    if revision is None or not await positive_cash_proof(session, request, revision):
+    if (
+        limit_price is None
+        or revision is None
+        or not await positive_cash_proof(session, request, revision, limit_price=limit_price)
+    ):
         return _IDLE
     if not await _config_matches_request(repository, session, request):
         return _IDLE
-    spec = await active_spec(session, request)
     if (
-        spec is None
-        or not await require_buy_venue_read(session, request, revision, utc_now())
+        not await require_buy_venue_read(session, request, revision, utc_now())
         or await scope_is_busy(session, request)
+        or not fresh_venue_time(request.ask_source_at, utc_now())
     ):
         return _IDLE
     ids = request.signal_ids()
-    session.add(_new_journal(request, ids.public_id, revision[0], revision[1]))
+    session.add(_new_journal(request, ids.public_id, revision, limit_price))
     session.add(
         _new_signal(request, ids, spec.instrument_public_id, float(request.quantity), BUY_REASON)
     )
@@ -365,16 +374,16 @@ def _buy_preconditions(request: RoundtripRequest) -> bool:
 def _new_journal(
     request: RoundtripRequest,
     signal_public_id: str,
-    credential_public_id: str,
-    credential_timestamp: datetime,
+    revision: tuple[str, datetime],
+    limit_price: float,
 ) -> OneshotRoundtripJournal:
     """Build an uncommitted buy claim.
 
     Args:
         request: Current poll.
         signal_public_id: Signal id committed with the claim.
-        credential_public_id: Active credential public id.
-        credential_timestamp: Active credential timestamp.
+        revision: Active credential public id and timestamp.
+        limit_price: Venue-aligned ceiling for the BUY.
 
     Returns:
         The journal row to insert.
@@ -394,8 +403,10 @@ def _new_journal(
         max_order_base_qty_text=cap_text,
         buy_signal_public_id=signal_public_id,
         buy_deadline=request.now + LEG_DEADLINE,
-        credential_public_id=credential_public_id,
-        credential_timestamp=credential_timestamp,
+        buy_limit_price=limit_price,
+        buy_price_source_at=request.ask_source_at,
+        credential_public_id=revision[0],
+        credential_timestamp=revision[1],
         created_at=request.now,
         updated_at=request.now,
     )
@@ -465,6 +476,7 @@ def _envelope(
         wallet_public_id=request.wallet_public_id,
         operator_public_id=request.operator_public_id,
         source_at=request.price_source_at or request.now,
+        ask_source_at=request.ask_source_at if reason == BUY_REASON else None,
     )
 
 
@@ -958,6 +970,8 @@ def _scope_request(row: OneshotRoundtripJournal, request: RoundtripRequest) -> R
         signal_ids=request.signal_ids,
         shard_key=_shard_key(row),
         price_source_at=request.price_source_at,
+        ask_price=request.ask_price,
+        ask_source_at=request.ask_source_at,
     )
 
 
@@ -972,7 +986,7 @@ def _buy_claim_decision(
     if row.buy_command_public_id is not None:
         return "ignore"
     if locked_now >= row.buy_deadline:
-        return "expire"
+        return "deadline"
     return "buy" if _buy_signal(row, request) else "refuse_buy"
 
 
@@ -987,7 +1001,7 @@ def _sell_claim_decision(
     if row.sell_command_public_id is not None:
         return "ignore"
     if row.exit_deadline is None or locked_now >= row.exit_deadline:
-        return "expire"
+        return "deadline"
     return "sell" if _sell_signal(row, request) else "refuse_sell"
 
 
@@ -1002,15 +1016,16 @@ def _admission_decision(
         locked_now: UTC time read after the write lock was acquired.
 
     Returns:
-        ``buy``, ``sell``, ``refuse_buy``, ``refuse_sell``, ``expire``, or ``ignore``.
+        An admission action, an incident reason, or ``ignore``.
     """
-    buy_decision = _buy_claim_decision(row, request, locked_now)
-    if buy_decision is not None:
-        return buy_decision
-    sell_decision = _sell_claim_decision(row, request, locked_now)
-    if sell_decision is not None:
-        return sell_decision
-    return "ignore"
+    decision = _buy_claim_decision(row, request, locked_now) or _sell_claim_decision(
+        row, request, locked_now
+    )
+    if decision in {"buy", "sell", "refuse_buy", "refuse_sell"} and request.cap != stored_decimal(
+        row.max_order_base_qty_text
+    ):
+        return "cap-drift"
+    return decision or "ignore"
 
 
 def _buy_signal(row: OneshotRoundtripJournal, request: AdmissionRequest) -> bool:
@@ -1076,7 +1091,6 @@ def _same_scope(
         and request.instrument == row.instrument
         and request.wallet_public_id == row.wallet_public_id
         and request.operator_public_id == row.operator_public_id
-        and request.cap == stored_decimal(row.max_order_base_qty_text)
         and request.shard_key == _shard_key(row)
     )
 
@@ -1154,9 +1168,11 @@ async def _buy_block(
         return "engine-pending"
     if Decimal(str(request.engine_position_qty)) != 0:
         return "engine-position"
-    scope = _admission_scope(row, request)
+    if not fresh_venue_time(row.buy_price_source_at, request.now):
+        return "price-stale"
+    scope = replace(_admission_scope(row, request), ask_source_at=row.buy_price_source_at)
     revision = (row.credential_public_id, row.credential_timestamp)
-    if not await positive_cash_proof(session, scope, revision):
+    if not await positive_cash_proof(session, scope, revision, limit_price=row.buy_limit_price):
         return "cash-proof"
     if await scope_is_busy(session, scope):
         return "open-order"
@@ -1267,11 +1283,7 @@ async def _insert_admitted_command(
     side: str,
     locked_now: datetime,
 ) -> AdmissionResult:
-    """Insert one market command and store its id on the matching leg.
-
-    Keeps market execution without GTC resting orders and relies on option (b)
-    in ``positive_cash_proof`` (fresh best-ask evidence within the stale-mark
-    threshold plus fee and cash buffer) before insertion.
+    """Insert a bounded BUY or market exit and store its id on the matching leg.
 
     Args:
         session: Reserved write transaction.
@@ -1283,12 +1295,14 @@ async def _insert_admitted_command(
     Returns:
         The handled result with the client order id after commit.
     """
-    if _deadline_passed(row, utc_now(), side):
-        await _commit_incident(session, row, locked_now, "deadline")
+    reason = _admitted_leg_incident(row, side, utc_now())
+    if reason is not None:
+        await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
     identity = request.identity_factory()
-    if _deadline_passed(row, utc_now(), side):
-        await _commit_incident(session, row, locked_now, "deadline")
+    reason = _admitted_leg_incident(row, side, utc_now())
+    if reason is not None:
+        await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
     session.add(
         TradeCommand(
@@ -1304,9 +1318,9 @@ async def _insert_admitted_command(
             client_order_id=identity.client_order_id,
             venue_client_id=identity.client_order_id,
             side=side,
-            order_type="market",
+            order_type="limit" if side == "buy" else "market",
             quantity=float(request.quantity),
-            price=None,
+            price=row.buy_limit_price if side == "buy" else None,
             leverage=None,
             reduce_only=False,
             status=TradeCommandStatusEnum.CREATED,
@@ -1328,6 +1342,15 @@ async def _insert_admitted_command(
     row.updated_at = request.now
     await _commit_session(session)
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
+
+
+def _admitted_leg_incident(row: OneshotRoundtripJournal, side: str, now: datetime) -> str | None:
+    """Return a refusal when a reserved leg has aged past its deadline or quote."""
+    if _deadline_passed(row, now, side):
+        return "deadline"
+    if side == "buy" and not fresh_venue_time(row.buy_price_source_at, now):
+        return "price-stale"
+    return None
 
 
 def _quantity_value(value: object) -> Decimal | None:

@@ -2,8 +2,8 @@
 
 This module provides batch downloading of historical OHLCV candle data
 from Polygon.io API. It is download-only: it writes the on-disk CSV
-cache and NEVER touches the database. Loading the cached CSVs into the
-``candles`` table is a separate step handled by
+cache and uses the database only to read metadata. Loading the cached CSVs
+into the ``candles`` table is a separate step handled by
 ``PolygonCsvLoaderService`` (the ``polygon-load-csv`` command).
 
 It supports:
@@ -12,6 +12,7 @@ It supports:
 - Resume capability for interrupted downloads via the filesystem cache
 """
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
@@ -23,6 +24,8 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import OperationalError
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.process_parameters import AggregatesBackfillParameters
@@ -47,6 +50,7 @@ from snapper.utils.logging import set_log_context
 
 __all__ = ["PolygonAggregatesBackfillService", "_timeframe_label"]
 _CACHE_ROOT = Path("data/polygon/cache")
+_SYMBOL_METADATA_RETRY_DELAYS_S = (0.5, 1.5)
 
 
 @dataclass(slots=True)
@@ -114,6 +118,29 @@ def _timeframe_label(multiplier: int, timespan: str) -> str:
     return f"{multiplier}{suffix}"
 
 
+def _is_retryable_symbol_metadata_error(error: DBAPIError, *, reconnecting: bool) -> bool:
+    """Recognize a disconnect or a failure to open its replacement connection.
+
+    Args:
+        error: Failure from a read-only symbol metadata lookup.
+        reconnecting: Whether this lookup already failed with a known disconnect.
+
+    Returns:
+        Whether retrying the lookup in a fresh session can recover.
+    """
+    if error.connection_invalidated:
+        return True
+    sqlstate = getattr(error.orig, "pgcode", None) or getattr(error.orig, "sqlstate", None)
+    if isinstance(sqlstate, str):
+        return sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "57P03"}
+    return (
+        reconnecting
+        and isinstance(error, OperationalError)
+        and error.statement is None
+        and sqlstate is None
+    )
+
+
 @register_process(
     "polygon_aggregates_backfill",
     method="start",
@@ -130,7 +157,7 @@ class PolygonAggregatesBackfillService(RegisterableProcess):
     """Service for downloading Polygon aggregate (OHLCV) data to CSV.
 
     Downloads historical candle data from Polygon.io API and writes it
-    to the on-disk CSV cache only. It never touches the database;
+    to the on-disk CSV cache only. Database access is read-only;
     loading the cache into the ``candles`` table is the separate
     responsibility of ``PolygonCsvLoaderService``.
 
@@ -232,7 +259,7 @@ class PolygonAggregatesBackfillService(RegisterableProcess):
             if not symbols:
                 return
             for symbol in symbols:
-                context = self._resolve_symbol_context(symbol)
+                context = await self._resolve_symbol_context_with_retry(symbol)
                 if context is None:
                     self._run_stats.skipped_symbols += 1
                     logger.warning("Skipping symbol without context", symbol=symbol)
@@ -806,6 +833,34 @@ class PolygonAggregatesBackfillService(RegisterableProcess):
             return self._lookup_context_by_polygon_symbol(polygon_symbol)
         return None
 
+    async def _resolve_symbol_context_with_retry(self, symbol: str) -> _SymbolContext | None:
+        """Retry only symbol metadata reads that lost their database connection.
+
+        Each failed lookup closes its session before waiting. A final failure
+        propagates to the job runner before any download for this symbol.
+        A connection establishment error without SQLSTATE can use the remaining
+        retry only after a recognized disconnect in the same lookup.
+
+        Args:
+            symbol: Native or Polygon symbol to resolve.
+
+        Returns:
+            The resolved context or None for a successfully queried missing symbol.
+        """
+        for attempt, delay_s in enumerate(_SYMBOL_METADATA_RETRY_DELAYS_S):
+            try:
+                return self._resolve_symbol_context(symbol)
+            except DBAPIError as error:
+                if not _is_retryable_symbol_metadata_error(error, reconnecting=attempt > 0):
+                    raise
+                logger.warning(
+                    "Polygon metadata lookup lost its database connection. Retrying in {}s.",
+                    delay_s,
+                    symbol=symbol,
+                )
+            await asyncio.sleep(delay_s)
+        return self._resolve_symbol_context(symbol)
+
     def _resolve_symbol_context(self, symbol: str) -> _SymbolContext | None:
         """Resolve symbol string to context with Polygon mapping.
 
@@ -818,7 +873,7 @@ class PolygonAggregatesBackfillService(RegisterableProcess):
         Returns:
             Symbol context or None if not found.
         """
-        self._symbol_mapper.load_cache_if_needed()
+        self._symbol_mapper.load_cache_for_retry()
         if ":" in symbol:
             context = self._resolve_polygon_symbol(symbol)
         else:

@@ -23,6 +23,7 @@ from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.oneshot_roundtrip.constants import projection_matches
+from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
@@ -37,6 +38,7 @@ from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.partitioning import ShardOwnership
@@ -740,6 +742,8 @@ class TradingEngineService:
                 size=stop_size,
                 price=last_close,
                 reason="engine-stop",
+                leverage=self.cfg.leverage,
+                reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
             )
             if dispatch is None:
                 return False
@@ -1035,7 +1039,17 @@ class TradingEngineService:
             )
             return None
         try:
-            notional = await self._quote_oneshot_notional(side, quantity, policy)
+            limit_price = None
+            if self._caps_enforcer is not None and side == TradeSideEnum.BUY:
+                limit_price = await claimed_buy_limit(
+                    self._repository, policy.strategy_name, provenance.signal_public_id
+                )
+                if limit_price is None:
+                    await self.refuse_claimed_oneshot_signal(
+                        policy, provenance.signal_public_id, "price-evidence"
+                    )
+                    return None
+            notional = await self._quote_oneshot_notional(side, quantity, policy, limit_price)
         except CapsViolationError:
             await self.refuse_claimed_oneshot_signal(
                 policy, provenance.signal_public_id, "caps-violation"
@@ -1051,7 +1065,11 @@ class TradingEngineService:
         return _OrderDispatch(result.client_order_id, result.command_public_id)
 
     async def _quote_oneshot_notional(
-        self, side: TradeSide, quantity: float, policy: LiveStrategyOrderPolicy
+        self,
+        side: TradeSide,
+        quantity: float,
+        policy: LiveStrategyOrderPolicy,
+        limit_price: float | None = None,
     ) -> float | None:
         """Quote admission notional before the journal transaction starts.
 
@@ -1059,11 +1077,12 @@ class TradingEngineService:
             side: Prepared order side.
             quantity: Exact final base quantity.
             policy: Trusted live policy.
+            limit_price: Durable price ceiling for a bounded BUY.
 
         Returns:
             The quoted notional, or None when no enforcer is configured.
         """
-        if self._caps_enforcer is None:
+        if self._caps_enforcer is None or (side == TradeSideEnum.BUY and limit_price is None):
             return None
         submission = TradeCommandSubmission(
             user_public_id=None,
@@ -1072,9 +1091,9 @@ class TradingEngineService:
             instrument_public_id=self.instrument_specs.get(self.instrument, {}).get("public_id"),
             command_type=OrderCommandEnum.SUBMIT,
             side=side,
-            order_type="market",
+            order_type="limit" if limit_price is not None else "market",
             quantity=Decimal(str(quantity)),
-            price=None,
+            price=None if limit_price is None else Decimal(str(limit_price)),
             source_surface="strategy",
             idempotency_key=None,
             ai_review_public_id=None,
@@ -1139,8 +1158,12 @@ class TradingEngineService:
         )
         try:
             return await admit_oneshot(self._repository, request)
-        except (ShardOwnershipError, RoundtripStoreError):
+        except (ShardOwnershipError, RoundtripStoreError) as error:
             self._log_live_refusal(policy, Decimal(str(quantity)), "one-shot admission failed")
+            if isinstance(error, RoundtripStoreError):
+                await self.refuse_claimed_oneshot_signal(
+                    policy, provenance.signal_public_id, "admission-store"
+                )
             return None
 
     def _oneshot_command_identity(self) -> CommandIdentity:
@@ -1399,10 +1422,15 @@ class TradingEngineService:
         if size is None:
             return None
         side = TradeSideEnum.BUY if delta > 0 else TradeSideEnum.SELL
+        reduce_only = (
+            closing > 0
+            and opening <= 0
+            and venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage)
+        )
         return PreparedStrategyOrder(
             side,
             size,
-            closing > 0 and opening <= 0,
+            reduce_only,
             position,
             self.pending_client_order_id,
             peak,

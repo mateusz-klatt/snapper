@@ -22,6 +22,10 @@ class AmbiguousOrderCancelError(RuntimeError):
     """A cancel may have reached the venue and must be reconciled by order ID."""
 
 
+class OrderLimitPriceUnconfirmedError(ValueError):
+    """The adapter refused a buy before send because it could not preserve the limit."""
+
+
 class AmbiguousOrderSubmitError(RuntimeError):
     """Order submit failed in a way where the venue MAY have the order.
 

@@ -860,6 +860,38 @@ class TestDatabaseSymbolMapperCore:
         SymbolMapperService.clear_instance()
 
 
+def test_load_cache_for_retry_keeps_failed_cold_cache_unloaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow a fresh load after a strict failure and retain the eventual success.
+
+    Given: A cold mapper whose first alias read fails and whose second read succeeds.
+    When: The caller retries the load and requests the cache again afterward.
+    Then: The mapper marks the cache loaded only after success and reuses it.
+    """
+    mapper = _make_mapper_with_empty_cache()
+    aliases_loader = Mock(
+        side_effect=[
+            RuntimeError("database temporarily unavailable"),
+            [("G-USD", "polygon", "rest", "X:GUSD")],
+        ]
+    )
+    monkeypatch.setattr(mapper, "load_mappings_from_db", aliases_loader)
+    monkeypatch.setattr(mapper, "load_kraken_asset_classes_from_db", Mock(return_value={}))
+    monkeypatch.setattr(mapper, "load_capabilities_from_db", Mock(return_value=[]))
+    monkeypatch.setattr(mapper, "load_channel_capabilities_from_db", Mock(return_value=[]))
+
+    with pytest.raises(RuntimeError, match="database temporarily unavailable"):
+        mapper.load_cache_for_retry()
+
+    assert not mapper._cache_loaded
+    mapper.load_cache_for_retry()
+    assert mapper.polygon_rest_to_native == {"X:GUSD": "G-USD"}
+    assert mapper._cache_loaded
+    mapper.load_cache_for_retry()
+    assert aliases_loader.call_count == 2
+
+
 class TestToExchangeToNative:
     """Tests for SymbolMapperService.to_exchange and to_native methods."""
 

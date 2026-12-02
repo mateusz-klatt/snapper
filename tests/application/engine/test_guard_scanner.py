@@ -641,16 +641,29 @@ async def test_scanner_armed_break_halts_exposed_group_same_cycle(
         status=PairedExecutionGroupStatusEnum.ARMED.value,
         fill_deadline=_PAST,
     )
-    await _insert_leg(
-        _repo,
-        public_id="leg-0",
-        group_public_id="grp-1",
-        leg_index=0,
-        instrument="BTC-USD",
-        shard_key=_BTC_SHARD,
-        command_public_id="cmd-0",
-        status=PairedExecutionLegStatusEnum.FILLED.value,
-        filled_signed_qty=1.0,
+    await _repo.insert_paired_execution_leg(
+        {
+            "public_id": "leg-0",
+            "group_public_id": "grp-1",
+            "leg_index": 0,
+            "exchange": "kraken_futures",
+            "mode": "live",
+            "instrument": "BTC-USD",
+            "shard_key": _BTC_SHARD,
+            "side": "buy",
+            "target_qty": 1.0,
+            "signal_public_id": "sig-leg-0",
+            "command_public_id": "cmd-0",
+            "client_order_id": "cmd-0",
+            "status": PairedExecutionLegStatusEnum.FILLED.value,
+            "filled_signed_qty": 1.0,
+            "wallet_public_id": _WALLET,
+            "operator_public_id": _OPERATOR,
+            "created_at": _T0,
+            "session_id": _SESSION,
+            "sequence_id": 1,
+            "timestamp": _T0,
+        }
     )
     await _insert_leg(
         _repo,
@@ -2257,23 +2270,39 @@ async def _seed_flatten_leg(
     filled_signed_qty: float = 1.0,
     status: str = "filled",
     group_status: str = "broken",
+    exchange: str = "kraken_futures",
 ) -> None:
     """Insert a broken group with one owned terminal exposed leg.
 
     The flatten side is derived from the SIGNED open qty, not the leg side, so a
     net-short leg is produced simply with a negative ``filled_signed_qty``.
+    Defaults to ``kraken_futures`` where unlevered ``reduce_only`` flattens are
+    valid; cash-spot escalation tests pass ``exchange="kraken"`` explicitly.
     """
     await _insert_group(repo, public_id="grp-1", status=group_status)
-    await _insert_leg(
-        repo,
-        public_id="leg-0",
-        group_public_id="grp-1",
-        leg_index=0,
-        instrument="BTC-USD",
-        shard_key=_BTC_SHARD,
-        command_public_id="cmd-0",
-        status=status,
-        filled_signed_qty=filled_signed_qty,
+    await repo.insert_paired_execution_leg(
+        {
+            "public_id": "leg-0",
+            "group_public_id": "grp-1",
+            "leg_index": 0,
+            "exchange": exchange,
+            "mode": "live",
+            "instrument": "BTC-USD",
+            "shard_key": _BTC_SHARD,
+            "side": "buy",
+            "target_qty": 1.0,
+            "signal_public_id": "sig-leg-0",
+            "command_public_id": "cmd-0",
+            "client_order_id": "cmd-0",
+            "status": status,
+            "filled_signed_qty": filled_signed_qty,
+            "wallet_public_id": _WALLET,
+            "operator_public_id": _OPERATOR,
+            "created_at": _T0,
+            "session_id": _SESSION,
+            "sequence_id": 1,
+            "timestamp": _T0,
+        }
     )
 
 
@@ -2336,6 +2365,28 @@ async def test_sweep_compensating_escalates_when_no_reduce_only(
     """
     _stub_instrument_lookups(monkeypatch, _repo, supports_reduce_only=False)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _scanner(_repo)._scan_cycle(_T0)
+    assert len(await _flatten_commands(_repo, "grp-1")) == 0
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None
+    assert group["status"] == PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION.value
+    legs = await _repo.get_paired_execution_legs("grp-1", _FUTURE)
+    assert legs[0]["status"] == PairedExecutionLegStatusEnum.MANUAL_INTERVENTION.value
+
+
+async def test_sweep_compensating_escalates_kraken_cash_even_when_cap_row_true(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kraken Spot cash legs escalate to manual_intervention even if DB cap is True.
+
+    Given: a broken group with an owned filled leg on exchange='kraken' and a
+        capability row advertising supports_reduce_only=True,
+    When: a scan cycle runs,
+    Then: no unlevered reduce-only flatten is emitted and both leg and group
+        escalate to manual_intervention.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo, supports_reduce_only=True)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0, exchange="kraken")
     await _scanner(_repo)._scan_cycle(_T0)
     assert len(await _flatten_commands(_repo, "grp-1")) == 0
     group = await _repo.get_paired_execution_group("grp-1", _FUTURE)

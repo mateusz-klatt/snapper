@@ -41,6 +41,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from functools import partial
 from time import monotonic
 from typing import Any
 from typing import Final
@@ -97,6 +98,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.execution_observation_capture import (
     build_private_execution_observation,
@@ -230,6 +232,28 @@ def _require_stop_price(request: ExchangeOrderRequest) -> float:
     if request.type is ExchangeOrderTypeEnum.STOP_LOSS_LIMIT and request.price is None:
         raise ValueError("stop-loss-limit order requires price (the limit leg)")
     return float(request.stop_price)
+
+
+def _validate_spot_reduce_only(request: ExchangeOrderRequest) -> None:
+    """Refuse Kraken Spot cash orders that request reduce_only without leverage.
+
+    Kraken Spot binds ``reduce_only`` to a leveraged margin position; a cash
+    order (``leverage is None``) has no margin position for the venue to clamp
+    against, and sending the flag risks an unclassified ``ccxt.ExchangeError``
+    that parks the submit as ``UNKNOWN``. Raising ``ValueError`` before any
+    network call keeps the failure provably-not-placed.
+
+    Args:
+        request: Order parameters about to be sent to Kraken Spot.
+
+    Raises:
+        ValueError: When ``reduce_only`` is True and ``leverage`` is None.
+    """
+    if request.reduce_only and request.leverage is None:
+        raise ValueError(
+            f"Kraken spot order refused for {request.symbol}: "
+            "reduce_only requires leverage (margin orders only)"
+        )
 
 
 _WS_CLIENT_CONNECTED_MSG = "WebSocket client should be connected"
@@ -1480,7 +1504,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         """Create a new order on the exchange.
 
         Uses CCXT for standard symbols, falls back to native Kraken API
-        for unsupported symbols (e.g., tokenized assets).
+        for unsupported symbols (e.g., tokenized assets) when no exact
+        limit price is required.
 
         Args:
             request: Order parameters including symbol, side, type, amount.
@@ -1495,6 +1520,8 @@ class KrakenExchangeClient(ExchangeClientBase):
                 product, which is market data only — both raised BEFORE
                 any private client or network send, so the failure is
                 provably-not-placed (definitive reject).
+            OrderLimitPriceUnconfirmedError: If an exact limit cannot be
+                verified before submitting an order.
             Exception: If order creation fails.
         """
         if is_kraken_bitnomial_product(request.symbol):
@@ -1507,7 +1534,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         try:
             return await self._create_order_via_ccxt(request)
         except ValueError as e:
-            if "Unknown native symbol" not in str(e):
+            if request.preserve_limit_price or "Unknown native symbol" not in str(e):
                 raise
             logger.info(
                 f"Symbol {request.symbol} not supported by CCXT, using native Kraken API fallback"
@@ -1589,7 +1616,15 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             ValueError: Propagates symbol mapping or stop-price validation failures.
         """
-        ccxt_symbol = native_to_ccxt(request.symbol)
+        _validate_spot_reduce_only(request)
+        try:
+            ccxt_symbol = native_to_ccxt(request.symbol)
+        except ValueError as exc:
+            if request.preserve_limit_price:
+                raise OrderLimitPriceUnconfirmedError(
+                    f"Cannot verify Kraken LIMIT BUY price for unmapped symbol {request.symbol}"
+                ) from exc
+            raise
         ccxt_params: dict[str, Any] = {"clientOrderId": request.client_order_id}
         if request.leverage is not None:
             ccxt_params["leverage"] = request.leverage
@@ -1689,15 +1724,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             ccxt.ExchangeError: Typed subclasses propagate unchanged for
                 definitive venue rejection.
         """
+        price = float(request.price) if request.price else None
+        submit = self._ccxt_client.create_order
+        submit_args: tuple[object, ...] = (
+            ccxt_symbol,
+            ccxt_type,
+            request.side.value,
+            float(request.amount),
+            price,
+            ccxt_params,
+        )
+        if request.preserve_limit_price:
+            if (
+                request.type is not ExchangeOrderTypeEnum.LIMIT
+                or request.side is not OrderSideEnum.BUY
+                or price is None
+                or not math.isfinite(price)
+                or price <= 0
+            ):
+                raise OrderLimitPriceUnconfirmedError(
+                    "Exact Kraken order price requires a positive finite LIMIT BUY price"
+                )
+            submit = partial(
+                self._submit_ccxt_exact_buy_limit,
+                ccxt_symbol,
+                price,
+                partial(submit, *submit_args),
+            )
+            submit_args = ()
         try:
             order_data = await self._with_retry(
-                self._ccxt_client.create_order,
-                ccxt_symbol,
-                ccxt_type,
-                request.side.value,
-                float(request.amount),
-                float(request.price) if request.price else None,
-                ccxt_params,
+                submit,
+                *submit_args,
                 retry_network_errors=False,
                 egress_kind="private_mutation",
                 egress_operation="create_order",
@@ -1728,6 +1786,45 @@ class KrakenExchangeClient(ExchangeClientBase):
                 venue_answered=True,
             ) from e
         return cast(dict[str, Any], order_data)
+
+    def _submit_ccxt_exact_buy_limit(
+        self,
+        ccxt_symbol: str,
+        limit_price: float,
+        submit: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Submit only if Kraken CCXT preserves the durable buy limit.
+
+        Kraken CCXT's AddOrder formatter can round a price up. This check
+        runs in the same synchronous routed call and proxy lock as formatting
+        and sending, using the same cached market. A cold or invalid market
+        prevents submission before the SDK can fetch metadata or send an order.
+
+        Args:
+            ccxt_symbol: Market used by the Kraken CCXT formatter.
+            limit_price: Exact price bound in the submit callable.
+            submit: The normal CCXT AddOrder callable with bound arguments.
+
+        Returns:
+            Raw CCXT order payload.
+
+        Raises:
+            OrderLimitPriceUnconfirmedError: If the exact price cannot be confirmed.
+        """
+        try:
+            wire_price = Decimal(
+                str(self._ccxt_client.price_to_precision(ccxt_symbol, limit_price))
+            )
+            matches = wire_price == Decimal(str(limit_price))
+        except Exception as exc:
+            raise OrderLimitPriceUnconfirmedError(
+                f"Cannot verify Kraken LIMIT BUY price for {ccxt_symbol}"
+            ) from exc
+        if not matches:
+            raise OrderLimitPriceUnconfirmedError(
+                f"Kraken LIMIT BUY price for {ccxt_symbol} would change from {limit_price} to {wire_price}"
+            )
+        return submit()
 
     def _snapshot_submitted_ccxt_order(
         self, request: ExchangeOrderRequest, order_data: dict[str, Any]
@@ -1821,11 +1918,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             Created order snapshot.
 
         Raises:
-            ValueError: If a stop-typed request carries no ``stop_price``
+            ValueError: If a stop-typed request carries no ``stop_price``, or
+                if ``reduce_only`` is requested without ``leverage``
                 (pre-send, provably-not-placed).
             Exception: If native API order creation fails.
         """
         try:
+            _validate_spot_reduce_only(request)
             kraken_rest_symbol = native_to_kraken_rest(request.symbol)
             trade_client = self._get_trade_client()
             kraken_params: dict[str, Any] = {

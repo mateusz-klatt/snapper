@@ -21,6 +21,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedExecutionPolicyEnum
@@ -37,6 +39,8 @@ from snapper.data.repository import where_active
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
 from snapper.data.repository_types import PairedExecutionHaltInsertRow
 from snapper.data.repository_types import PairedExecutionLegInsertRow
+from snapper.data.repository_types import TradeCommandDispatchUpdate
+from snapper.data.repository_types import TradeCommandRow
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -850,22 +854,23 @@ async def _insert_created_command(
     public_id: str,
     correlation_id: str,
     supersedes_command_id: str | None = None,
-    now: datetime = _T0,
+    creation: tuple[datetime, str] = (_T0, "BTC-USD"),
 ) -> None:
     """Insert a 'created' submit command with an explicit public_id.
 
     Inserts the ORM row directly (rather than via ``insert_trade_command``)
     so the outbox-gate tests can pin the command's ``public_id`` and bind a
-    paired-execution leg to it.
+    paired-execution leg to it. ``creation`` sets its timestamp and instrument.
     """
+    now, instrument = creation
     async with repo.session() as session:
         session.add(
             TradeCommand(
                 public_id=public_id,
                 command_type="submit",
-                shard_key="kraken.BTC-USD.live",
+                shard_key=f"kraken.{instrument}.live",
                 exchange="kraken",
-                instrument="BTC-USD",
+                instrument=instrument,
                 mode="live",
                 strategy_id="engine",
                 client_order_id=public_id,
@@ -1114,6 +1119,311 @@ async def test_outbox_releases_current_armed_pair_ahead_of_poll_clock(
     assert versions[0].known_to == versions[1].timestamp == _T2
     rows = await _repo.get_undispatched_commands(as_of=_T1)
     assert [row["public_id"] for row in rows] == [_pid(300), _pid(301)]
+
+
+async def _seed_pair_across_sweep(
+    repo: SQLAlchemyRepository, *, shift_seconds: int = 0, early_at: datetime = _T0
+) -> tuple[str, str, str, str, str]:
+    """Seed a held pair straddling a standalone command, followed by a tail."""
+    group_id = _pid(100)
+    early, late, standalone, tail = (_pid(slot) for slot in range(300, 304))
+    shift = timedelta(seconds=shift_seconds)
+    await _seed_two_leg_group(repo, group_public_id=group_id, leg0_command=early, leg1_command=late)
+    await _insert_created_command(
+        repo, public_id=early, correlation_id=group_id, creation=(early_at, "BTC-USD")
+    )
+    await _insert_created_command(
+        repo, public_id=late, correlation_id=group_id, creation=(_T2 + shift, "ETH-USD")
+    )
+    await _insert_created_command(
+        repo, public_id=standalone, correlation_id=_pid(400), creation=(_T1 + shift, "BTC-USD")
+    )
+    await _insert_created_command(
+        repo, public_id=tail, correlation_id=_pid(401), creation=(_T3 + shift, "BTC-USD")
+    )
+    return group_id, early, late, standalone, tail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instance_count", [1, 2])
+@pytest.mark.parametrize("notify", [False, True])
+async def test_outbox_releases_both_newly_armed_legs_during_capped_sweep(
+    _repo: SQLAlchemyRepository, instance_count: int, notify: bool
+) -> None:
+    """Keep the shared dispatch window when arming makes older legs visible.
+
+    Given: Two held legs on different shards straddling a capped sweep cursor,
+    When: The pair arms between polls, with or without a local notification,
+    Then: The older leg dispatches promptly and the tail still makes progress.
+    """
+    group_id, early, late, standalone, tail = await _seed_pair_across_sweep(_repo)
+    publish = AsyncMock()
+    dispatchers = [
+        OutboxDispatcher(
+            repository=_repo,
+            publish_fn=publish,
+            ownership=ShardOwnership(instance_id, instance_count),
+            batch_size=2,
+            max_scan_rows=1,
+        )
+        for instance_id in reversed(range(instance_count))
+    ]
+    await dispatchers[0]._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [standalone]
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    for dispatcher in dispatchers:
+        if notify:
+            dispatcher.notify()
+        await dispatcher._dispatch_batch()
+    expected = [standalone, early] if instance_count == 1 else [standalone, early, late]
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == expected
+    for _ in range(2):
+        for dispatcher in dispatchers:
+            await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [
+        standalone,
+        early,
+        late,
+        tail,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg_precedes_failure", [True, False])
+async def test_outbox_shard_failure_only_defers_later_commands(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, leg_precedes_failure: bool
+) -> None:
+    """A known shard failure defers only later commands in key order.
+
+    Given: A held pair and a retryable command on its older leg's shard,
+    When: The standalone command fails during a capped scan and the pair arms,
+    Then: The leg publishes only if it precedes the failure, and the tail
+        on that shard stays deferred in either case.
+    """
+    early_at = _T0 if leg_precedes_failure else _T1 + timedelta(milliseconds=250)
+    group_id, early, late, standalone, _ = await _seed_pair_across_sweep(_repo, early_at=early_at)
+    progress = _pid(305)
+    if not leg_precedes_failure:
+        await _insert_created_command(
+            _repo,
+            public_id=progress,
+            correlation_id=_pid(403),
+            creation=(_T1 + timedelta(milliseconds=500), "ETH-USD"),
+        )
+    monkeypatch.setattr("snapper.application.trade.outbox._RETRY_BACKOFF_BASE_S", 60.0)
+    monkeypatch.setattr("snapper.application.trade.outbox._RETRY_BACKOFF_TTL_CAP_S", 60.0)
+
+    async def _publish(command: TradeCommandRow) -> None:
+        if command["public_id"] == standalone:
+            raise RuntimeError("standalone publish failed")
+
+    publish = AsyncMock(side_effect=_publish)
+    dispatcher = OutboxDispatcher(
+        repository=_repo,
+        publish_fn=publish,
+        ownership=ShardOwnership(0, 1),
+        batch_size=2,
+        max_scan_rows=1,
+    )
+    await dispatcher._dispatch_batch()
+    expected = [standalone]
+    if not leg_precedes_failure:
+        await dispatcher._dispatch_batch()
+        await dispatcher._dispatch_batch()
+        expected.append(progress)
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == expected
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    await dispatcher._dispatch_batch()
+    expected.append(early if leg_precedes_failure else late)
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == expected
+    await dispatcher._dispatch_batch()
+    await dispatcher._dispatch_batch()
+    if leg_precedes_failure:
+        expected.append(late)
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == expected
+
+
+async def _insert_held_outbox_cancel(repo: SQLAlchemyRepository) -> str:
+    """Insert a cancel that becomes visible only after its target is resolved."""
+    _, public_id = await repo.insert_trade_command(
+        {
+            "wallet_public_id": _WALLET_ID,
+            "command_type": "cancel",
+            "shard_key": "kraken.BTC-USD.live",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "strategy_id": _STRATEGY_ID,
+            "client_order_id": _pid(304),
+            "venue_client_id": _pid(304),
+            "side": "buy",
+            "order_type": "market",
+            "quantity": 1.0,
+            "price": None,
+            "status": "awaiting_target",
+            "created_at": _T1,
+            "correlation_id": _pid(402),
+            "session_id": _SESSION_ID,
+            "sequence_id": 1,
+            "timestamp": _T1,
+        }
+    )
+    return public_id
+
+
+@pytest.mark.asyncio
+async def test_outbox_rechecks_pair_arming_after_priority_cancel(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """A dispatched cancel cannot move the readiness scan past a later-armed pair.
+
+    Given: A held pair, a held cancel with a later key, and a capped ordinary scan,
+    When: The cancel resolves and dispatches before the pair arms,
+    Then: The old leg can still go first and the ordinary cursor advances afterward.
+    """
+    group_id, early, late, standalone, tail = await _seed_pair_across_sweep(_repo, shift_seconds=1)
+    cancel = await _insert_held_outbox_cancel(_repo)
+    publish = AsyncMock()
+    dispatcher = OutboxDispatcher(
+        repository=_repo,
+        publish_fn=publish,
+        ownership=ShardOwnership(0, 1),
+        batch_size=2,
+        max_scan_rows=1,
+    )
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [standalone]
+    assert await _repo.advance_trade_command_lifecycle(
+        public_id=cancel,
+        expected_status=TradeCommandStatusEnum.AWAITING_TARGET.value,
+        new_status=TradeCommandStatusEnum.CREATED.value,
+        bus_time=_T2,
+        session_id=_NEXT_SESSION_ID,
+        sequence_id=2,
+        exchange_order_id="cancel-target",
+    )
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [standalone, cancel]
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 3
+    )
+    for _ in range(3):
+        await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [
+        standalone,
+        cancel,
+        early,
+        late,
+        tail,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scan_cap", [1, 2])
+async def test_outbox_clears_only_committed_shard_blockers(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, scan_cap: int
+) -> None:
+    """Clear a retried blocker after its durable status commit.
+
+    Given: A capped armed leg publish whose first bulk status write fails,
+    When: Readiness retries the leg and the actual SQLite bulk commit wins,
+    Then: The later command can proceed if no other blocker remains on its shard.
+    """
+    group_id, early, late, standalone, _ = await _seed_pair_across_sweep(_repo)
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    commit = _repo.bulk_dispatch_trade_commands
+    fail_write = True
+
+    async def _commit(updates: list[TradeCommandDispatchUpdate]) -> int:
+        nonlocal fail_write
+        if fail_write:
+            fail_write = False
+            raise RuntimeError("initial dispatch status write failed")
+        return await commit(updates)
+
+    monkeypatch.setattr(_repo, "bulk_dispatch_trade_commands", _commit)
+    publish = AsyncMock()
+    dispatcher = OutboxDispatcher(
+        repository=_repo,
+        publish_fn=publish,
+        ownership=ShardOwnership(0, 1),
+        batch_size=3,
+        max_scan_rows=scan_cap,
+    )
+    await dispatcher._dispatch_batch()
+    first = [early] if scan_cap == 1 else [early, standalone]
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == first
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [*first, early]
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [
+        *first,
+        early,
+        standalone if scan_cap == 1 else late,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_outbox_expires_retried_blocker_before_fresh_shard_command(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retire a shard blocker when its retried expiry commits durably.
+
+    Given: A stale armed leg whose first evidence read fails during a capped scan,
+    When: A readiness retry wins the real CREATED-to-EXPIRED transition,
+    Then: The next ordinary poll can publish the fresh command on that shard.
+    """
+    group_id, early, _, standalone, _ = await _seed_pair_across_sweep(_repo)
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    wall_time = _T3 + timedelta(seconds=1)
+    mono_time = 0.0
+    monkeypatch.setattr(
+        "snapper.application.trade.outbox.datetime", SimpleNamespace(now=lambda tz: wall_time)
+    )
+    monkeypatch.setattr(
+        "snapper.application.trade.outbox.time", SimpleNamespace(monotonic=lambda: mono_time)
+    )
+    read_evidence = _repo.has_order_submit_evidence
+    fail_read = True
+
+    async def _read_evidence(client_order_id: str) -> bool:
+        nonlocal fail_read
+        if fail_read:
+            fail_read = False
+            raise RuntimeError("initial evidence lookup failed")
+        return await read_evidence(client_order_id)
+
+    monkeypatch.setattr(_repo, "has_order_submit_evidence", _read_evidence)
+    publish = AsyncMock()
+    dispatcher = OutboxDispatcher(
+        repository=_repo,
+        publish_fn=publish,
+        ownership=ShardOwnership(0, 1),
+        batch_size=2,
+        max_scan_rows=1,
+        dispatch_ttl_s=3.5,
+    )
+    await dispatcher._dispatch_batch()
+    publish.assert_not_awaited()
+    mono_time = 1.0
+    await dispatcher._dispatch_batch()
+    async with _repo.session() as reader:
+        status = await reader.scalar(
+            select(TradeCommand.status).where(
+                TradeCommand.public_id == early, TradeCommand.known_to == KNOWN_TO_MAX
+            )
+        )
+    assert status == TradeCommandStatusEnum.EXPIRED.value
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [standalone]
 
 
 @pytest.mark.asyncio

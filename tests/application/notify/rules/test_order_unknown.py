@@ -1,4 +1,4 @@
-"""Tests for ``OrderUnknownRule`` (the ambiguous-submit alert)."""
+"""Tests for ``OrderUnknownRule`` (ambiguous submit and cancel alerts)."""
 
 from datetime import UTC
 from datetime import datetime
@@ -9,8 +9,11 @@ import pytest
 
 from snapper.application.notify.rules.order_rejected import OrderRejectedRule
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.core.types import OrderEventType
+from snapper.i18n.catalog import resolve_alert_strings
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderData
+from snapper.messaging.schemas.data import OrderEventData
 
 
 def _now() -> datetime:
@@ -21,6 +24,7 @@ def _now() -> datetime:
 def _order(
     error: str | None = "timeout after send",
     user: str | None = "user-1",
+    status: OrderEventType = "unknown",
 ) -> bytes:
     """Build an OrderData JSON payload for the unknown.* topic family."""
     data = OrderData(
@@ -32,7 +36,7 @@ def _order(
         instrument="BTC-USD",
         exchange="kraken",
         side="buy",
-        status="unknown",
+        status=status,
         order_type="market",
         size=0.2,
         filled_size=0.0,
@@ -41,6 +45,33 @@ def _order(
         created_at=_now(),
         wallet_public_id="wallet-1",
         operator_public_id=None,
+        user_public_id=user,
+    )
+    return data.to_json().encode("utf-8")
+
+
+def _cancel_event(
+    *,
+    event: OrderEventType = "unknown",
+    reason: str | None = "redirect; read-back failed: timeout",
+    user: str | None = "user-1",
+    client_order_id: str = "coid-unk",
+    exchange_order_id: str = "ex-cancel-1",
+) -> bytes:
+    """Build an OrderEventData JSON payload for cancel unknown alerts."""
+    data = OrderEventData(
+        session_id="s1",
+        sequence_id=2,
+        public_id="019dbb34-f439-77bd-afa8-ee5321d60308",
+        timestamp=_now(),
+        exchange_order_id=exchange_order_id,
+        client_order_id=client_order_id,
+        exchange="walutomat",
+        instrument="EUR-PLN",
+        event=event,
+        reason=reason,
+        wallet_public_id="wallet-1" if user is not None else "",
+        operator_public_id="op-1" if user is not None else None,
         user_public_id=user,
     )
     return data.to_json().encode("utf-8")
@@ -234,3 +265,209 @@ class TestOrderUnknownRule:
 
         assert len(rows) == 1
         assert "ambiguous venue response" in rows[0]["body"]
+
+    @pytest.mark.asyncio
+    async def test_mismatched_order_data_status_returns_empty(self) -> None:
+        """An OrderData with non-unknown status on an unknown topic is ignored."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+
+        rows = await rule.evaluate(
+            "orders.events.kraken.BTC-USD.unknown",
+            _order(status="rejected"),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_fires_on_cancel_unknown_order_event_data(self) -> None:
+        """An ambiguous cancel OrderEventData emits a safety-critical order_unknown alert."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(),
+            repo,
+            _now(),
+        )
+
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["alert_type"] == "order_unknown"
+        assert row["is_safety_critical"] is True
+        assert row["priority"] == "high"
+        assert row["user_public_id"] == "user-1"
+        assert row["operator_public_id"] == "op-1"
+        assert row["wallet_public_id"] == "wallet-1"
+        assert row["title"] == "Order cancel state unknown"
+        assert "EUR-PLN" in row["body"]
+        assert "ex-cancel-1" in row["body"]
+        assert "redirect; read-back failed: timeout" in row["body"]
+        assert "do not assume the order is cancelled" in row["body"]
+        assert row["dedup_key"] == "order_unknown.cancel.coid-unk"
+        assert row["thread_key"] == "snapper.order.coid-unk"
+        assert row["source_topic"] == "orders.events.walutomat.EUR-PLN.unknown"
+        payload = row["payload"]
+        assert payload is not None
+        assert payload["deep_link_path"] == "/orders/coid-unk"
+        assert payload["client_order_id"] == "coid-unk"
+        assert payload["exchange_order_id"] == "ex-cancel-1"
+        assert payload["reason"] == "redirect; read-back failed: timeout"
+        assert payload["error"] is None
+        assert payload["body_suppressed"] is False
+        assert "title_loc_key" not in payload
+        assert "body_loc_key" not in payload
+        title, body = resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert title == row["title"]
+        assert body == row["body"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_unknown_fans_out_to_admins_when_unscoped(self) -> None:
+        """Unscoped cancel unknown events fan out to admins with distinct payload dicts."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1", "admin-2"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(user=None),
+            repo,
+            _now(),
+        )
+
+        assert [r["user_public_id"] for r in rows] == ["admin-1", "admin-2"]
+        assert rows[0]["wallet_public_id"] is None
+        assert rows[0]["operator_public_id"] is None
+        assert rows[0]["payload"] is not rows[1]["payload"]
+        repo.list_users_with_permission.assert_awaited_once_with("read:system_status")
+
+    @pytest.mark.asyncio
+    async def test_cancel_unknown_without_admins_drops(self) -> None:
+        """Unscoped cancel unknown with no admins returns an empty list."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=[])
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(user=None),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_cancel_unknown_dedup_key_is_independent_of_submit_unknown(self) -> None:
+        """A recent submit-unknown page does not suppress a cancel-unknown on the same order."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+
+        async def _fake_dedup(
+            *,
+            user_public_id: str,
+            dedup_key: str,
+            since: datetime,
+        ) -> list[dict[str, datetime]]:
+            assert user_public_id == "user-1"
+            assert since <= _now()
+            if dedup_key == "order_unknown.coid-unk":
+                return [{"created_at": _now()}]
+            return []
+
+        repo.list_alert_events_with_dedup_key = AsyncMock(side_effect=_fake_dedup)
+
+        submit_rows = await rule.evaluate(
+            "orders.events.kraken.BTC-USD.unknown",
+            _order(),
+            repo,
+            _now(),
+        )
+        cancel_rows = await rule.evaluate(
+            "orders.events.kraken.BTC-USD.unknown",
+            _cancel_event(),
+            repo,
+            _now(),
+        )
+
+        assert submit_rows == []
+        assert len(cancel_rows) == 1
+        assert cancel_rows[0]["dedup_key"] == "order_unknown.cancel.coid-unk"
+
+    @pytest.mark.asyncio
+    async def test_cancel_unknown_dedup_suppresses_repeat_cancel(self) -> None:
+        """A repeat cancel-unknown within the window is suppressed."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[{"created_at": _now()}])
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_cancel_unknown_default_reason_and_exchange_order_id_fallback(self) -> None:
+        """Missing reason and empty client_order_id fall back cleanly."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(reason=None, client_order_id="", exchange_order_id="ex-only-9"),
+            repo,
+            _now(),
+        )
+
+        assert len(rows) == 1
+        assert "ambiguous venue response" in rows[0]["body"]
+        assert rows[0]["dedup_key"] == "order_unknown.cancel.ex-only-9"
+        assert rows[0]["thread_key"] == "snapper.order.ex-only-9"
+        payload = rows[0]["payload"]
+        assert payload is not None
+        assert payload["deep_link_path"] == "/orders/ex-only-9"
+
+    @pytest.mark.asyncio
+    async def test_mismatched_order_event_data_event_returns_empty(self) -> None:
+        """An OrderEventData whose event is not unknown is ignored on .unknown topics."""
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(event="cancelled"),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_rejected_rule_ignores_cancel_unknown_event(self) -> None:
+        """OrderRejectedRule stays silent on a cancel unknown OrderEventData."""
+        rule = OrderRejectedRule()
+        repo = MagicMock()
+
+        rows = await rule.evaluate(
+            "orders.events.walutomat.EUR-PLN.unknown",
+            _cancel_event(),
+            repo,
+            _now(),
+        )
+
+        assert rows == []

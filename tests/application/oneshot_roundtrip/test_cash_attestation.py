@@ -9,9 +9,7 @@ from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
-from sqlalchemy import delete
 from sqlalchemy import select
-from sqlalchemy import update
 
 from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
 from snapper.application.oneshot_roundtrip.cash_attestation import CashAttestationRefusedError
@@ -20,22 +18,22 @@ from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested
 from snapper.application.oneshot_roundtrip.constants import BUY_CASH_BUFFER_RATE
 from snapper.application.oneshot_roundtrip.constants import BUY_FEE_RATE
 from snapper.application.oneshot_roundtrip.evidence import _flat_funded_balances
-from snapper.application.oneshot_roundtrip.evidence import _fresh_row_ask
-from snapper.application.oneshot_roundtrip.evidence import _select_fresher_ask
+from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
+from snapper.application.oneshot_roundtrip.evidence import marketable_buy_limit
 from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
 from snapper.application.oneshot_roundtrip.evidence import required_buy_quote
+from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.venue import OneShotVenue
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.config.credentials import CredentialVersion
-from snapper.core.candle_price import STALENESS_THRESHOLD_SECONDS
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
-from snapper.data.models import MarketSnapshot
 from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import Setting
 from snapper.data.models import Tick
+from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
@@ -43,12 +41,14 @@ from snapper.data.repository import read_loaded_credential_witness
 from snapper.data.repository import write_loaded_credential_witness
 from tests.application.oneshot_roundtrip.support import EXCHANGE
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
+from tests.application.oneshot_roundtrip.support import NAME
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
+from tests.application.oneshot_roundtrip.support import command_identity
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import request
 
@@ -184,19 +184,19 @@ def test_native_balance_requires_flat_base_and_positive_free_quote(
     assert _flat_funded_balances(payload, INSTRUMENT) is expected
 
 
-def test_required_buy_quote_rejects_invalid_inputs_and_adds_fee_buffer() -> None:
-    """Require notional plus fee and safety buffer and fail closed on invalid operands.
+def test_required_buy_quote_rejects_invalid_inputs_and_includes_limit_fee() -> None:
+    """Require funds at the price ceiling plus the executable fee.
 
     Given: Invalid quantities or prices alongside a valid buy quantity and price.
     When: Calculating the required quote cash.
-    Then: Invalid operands return None and valid operands include fee and buffer.
+    Then: Invalid operands return None and valid operands include the fee on the full limit.
     """
     assert required_buy_quote(Decimal("0"), 80_000.0) is None
     assert required_buy_quote(Decimal("NaN"), 80_000.0) is None
     assert required_buy_quote(QUANTITY, None) is None
     assert required_buy_quote(QUANTITY, 0.0) is None
     assert required_buy_quote(QUANTITY, float("nan")) is None
-    expected = (QUANTITY * Decimal("80000.0")) * (Decimal(1) + BUY_FEE_RATE + BUY_CASH_BUFFER_RATE)
+    expected = (QUANTITY * Decimal("80000.0")) * (Decimal(1) + BUY_FEE_RATE)
     assert required_buy_quote(QUANTITY, 80_000.0) == expected
 
 
@@ -205,7 +205,8 @@ def test_required_buy_quote_rejects_invalid_inputs_and_adds_fee_buffer() -> None
     [
         ("4.80", 80_000.0, False),
         ("4.8192", 80_000.0, False),
-        ("4.8672", 80_000.0, True),
+        ("4.8672", 80_000.0, False),
+        ("4.867392", 80_000.0, True),
         ("10.0", 80_000.0, True),
     ],
 )
@@ -237,30 +238,44 @@ async def test_claim_gates_free_quote_against_notional_fee_and_buffer(
         assert await journal(repo) is None
 
 
-def test_required_buy_quote_uses_executable_ask_bound() -> None:
-    """Bound required BUY cash by the higher of reference price and valid executable ask.
+@pytest.mark.parametrize(
+    ("ask", "source_at", "step", "expected"),
+    [
+        (101.0, NOW, 0.1, 102.0),
+        (100.5, NOW, 10.0, None),
+        (100.0, NOW, None, None),
+        (100.0, NOW, 0.0, None),
+        (None, NOW, 0.1, None),
+        (True, NOW, 0.1, None),
+        (float("inf"), NOW, 0.1, None),
+        (100.0, None, 0.1, None),
+        (100.0, datetime(2026, 11, 30, 12, 0), 0.1, None),
+        (100.0, NOW + timedelta(seconds=1), 0.1, None),
+        (100.0, NOW - timedelta(seconds=16), 0.1, None),
+    ],
+)
+def test_marketable_limit_requires_fresh_ask_and_respects_ceiling(
+    ask: float | None,
+    source_at: datetime | None,
+    step: float | None,
+    expected: float | None,
+) -> None:
+    """Derive a marketable price that respects the venue increment.
 
-    Given: A BUY quantity and 80,000 EUR reference price.
-    When: Evaluating required_buy_quote with invalid asks, lower asks, and 82,000 EUR ask.
-    Then: Non-positive or non-finite asks fail closed and 82,000 EUR raises the cash bound.
+    Given: A configurable ask, its venue time, and the price increment.
+    When: The one-shot buy computes its limit.
+    Then: The valid aligned price stays within the ceiling or the claim is refused.
     """
-    assert required_buy_quote(QUANTITY, 80_000.0, 0.0) is None
-    assert required_buy_quote(QUANTITY, True, None) is None
-    assert required_buy_quote(QUANTITY, 80_000.0, float("nan")) is None
-    assert required_buy_quote(QUANTITY, 80_000.0, True) is None
-    bounded = required_buy_quote(QUANTITY, 80_000.0, 82_000.0)
-    expected = QUANTITY * Decimal("82000.0") * (Decimal(1) + BUY_FEE_RATE + BUY_CASH_BUFFER_RATE)
-    assert bounded == expected
-    assert bounded is not None and bounded > Decimal("4.8672")
-    assert _fresh_row_ask(None, 80_000.0, NOW) is None
-    assert _fresh_row_ask(datetime(2026, 11, 30, 12, 0), 80_000.0, NOW) is None
-    assert _fresh_row_ask(NOW, 0.0, NOW) is None
-    t_earlier = NOW - timedelta(seconds=10)
-    assert _select_fresher_ask((t_earlier, 79_000.0), (NOW, 82_000.0)) == 82_000.0
-    assert _select_fresher_ask((NOW, 82_000.0), (NOW, 80_000.0)) == 82_000.0
+    scope = replace(request(), ask_price=ask, ask_source_at=source_at)
+    limit = marketable_buy_limit(scope, step)
+    assert limit == expected
+    if limit is not None:
+        assert ask is not None
+        quote = Decimal(str(ask))
+        assert quote <= Decimal(str(limit)) <= quote * (1 + BUY_CASH_BUFFER_RATE)
 
 
-async def _seed_tight_eur_balance(repo: SQLAlchemyRepository, free_eur: str = "4.8672") -> None:
+async def _seed_tight_eur_balance(repo: SQLAlchemyRepository, free_eur: str = "4.867392") -> None:
     """Set the fixture wallet balance to a tight EUR free amount."""
     async with repo.session() as session:
         account = await session.scalar(select(VenueAccountState))
@@ -272,131 +287,101 @@ async def _seed_tight_eur_balance(repo: SQLAlchemyRepository, free_eur: str = "4
         await session.commit()
 
 
-async def test_positive_cash_proof_enforces_fresh_ask_bound(repo: SQLAlchemyRepository) -> None:
-    """Enforce fresh MarketSnapshot and Tick ask bounds against free quote at claim.
+async def test_live_quote_claim_cannot_use_receipt_time_tick_as_fallback(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Use only the executable live quote when claiming the BUY.
 
-    Given: Observed free EUR equal to 4.8672 at 80,000 EUR reference price.
-    When: Fresh MarketSnapshot or Tick asks are 82,000 EUR, request ask_price is
-        82,000 EUR, or DB ask evidence is stale, future, or deleted.
-    Then: Claim proof refuses in every unsafe case and permits a fresh Tick ask rescue.
+    Given: A receipt-time DB tick and tight funds for a live ask of 80,000 EUR.
+    When: The poll has no ask, a more expensive live ask, or a fresh funded ask.
+    Then: Only the funded live ask may claim, regardless of the database tick.
     """
     await _seed_tight_eur_balance(repo)
     async with repo.session() as session:
         instrument = await session.scalar(select(Instrument))
         revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
         assert instrument is not None and revision is not None
-        await session.execute(
-            update(MarketSnapshot).values(ask=82_000.0, last_price=80_000.0, timestamp=NOW)
-        )
-        await session.commit()
-        assert await positive_cash_proof(session, request(Poll(price=80_000.0)), revision) is False
-
-    refused_claim = await advance_oneshot(repo, request(Poll(price=80_000.0)))
-    assert refused_claim.envelope is None
-    assert await journal(repo) is None
-
-    async with repo.session() as session:
-        revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
-        instrument = await session.scalar(select(Instrument))
-        assert revision is not None and instrument is not None
-        await session.execute(
-            update(MarketSnapshot).values(ask=80_000.0, last_price=80_000.0, timestamp=NOW)
-        )
-        assert (
-            await positive_cash_proof(
-                session, replace(request(Poll(price=80_000.0)), ask_price=82_000.0), revision
-            )
-            is False
-        )
-        assert (
-            await positive_cash_proof(
-                session, replace(request(Poll(price=80_000.0)), ask_price=0.0), revision
-            )
-            is False
-        )
-        assert (
-            await positive_cash_proof(
-                session,
-                replace(
-                    request(Poll(price=80_000.0)), price_source_at=datetime(2026, 11, 30, 12, 0)
-                ),
-                revision,
-            )
-            is False
-        )
-        tick = Tick(
-            public_id=str(uuid7()),
-            session_id=str(uuid7()),
-            sequence_id=1,
-            timestamp=NOW + timedelta(seconds=1),
-            instrument_public_id=instrument.public_id,
-            bid=79_900.0,
-            ask=82_000.0,
-            last=80_000.0,
-            volume=1.0,
-        )
-        session.add(tick)
-        await session.commit()
-        poll_next = request(Poll(now=NOW + timedelta(seconds=1), price=80_000.0))
-        assert await positive_cash_proof(session, poll_next, revision) is False
-        tick.ask = 80_000.0
-        await session.execute(
-            update(MarketSnapshot).values(
-                ask=None, timestamp=NOW - timedelta(seconds=STALENESS_THRESHOLD_SECONDS + 10)
+        session.add(
+            Tick(
+                public_id=str(uuid7()),
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=NOW,
+                instrument_public_id=instrument.public_id,
+                bid=79_900.0,
+                ask=80_000.0,
+                last=80_000.0,
+                volume=1.0,
             )
         )
         await session.commit()
-        assert await positive_cash_proof(session, poll_next, revision) is True
+        scope = request(Poll(price=80_000.0))
+        missing = replace(scope, ask_price=None)
+        expensive = replace(scope, ask_price=82_000.0)
+        assert not await positive_cash_proof(session, missing, revision)
+        assert not await positive_cash_proof(session, expensive, revision)
+        stale = replace(scope, ask_source_at=NOW - timedelta(seconds=16))
+        assert not await positive_cash_proof(session, stale, revision)
+        other_venue = replace(scope, exchange="walutomat")
+        assert not await positive_cash_proof(session, other_venue, revision, limit_price=101.0)
+        assert await positive_cash_proof(session, scope, revision)
 
 
-async def test_cash_proof_rejects_stale_future_deleted_and_admitted_ask_spikes(
+async def test_admission_reuses_pinned_quote_and_cannot_raise_the_limit(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Reject stale, future, or missing DB asks and recheck executable ask at admission.
+    """Preserve the claim ceiling even when the engine's reference price changes.
 
-    Given: Tight EUR balance equal to 4.8672 at 80,000 EUR reference price.
-    When: MarketSnapshot is stale, future, or deleted, or asks rise after BUY claim.
-    Then: Stale, future, and deleted snapshots refuse and post-claim ask spikes
-        fail closed during BUY admission with a cash-proof incident.
+    Given: Tight funds and a fresh 80,000 EUR executable ask.
+    When: The engine admits the BUY with a much higher reference price.
+    Then: The stored BUY remains a limit at 80,800 EUR with the pinned venue time.
     """
     await _seed_tight_eur_balance(repo)
-    async with repo.session() as session:
-        revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
-        assert revision is not None
-        stale_at = NOW - timedelta(seconds=STALENESS_THRESHOLD_SECONDS + 1)
-        await session.execute(
-            update(MarketSnapshot).values(ask=80_000.0, last_price=80_000.0, timestamp=stale_at)
-        )
-        await session.commit()
-        assert await positive_cash_proof(session, request(Poll(price=80_000.0)), revision) is False
-        await session.execute(
-            update(MarketSnapshot).values(ask=80_000.0, timestamp=NOW + timedelta(seconds=5))
-        )
-        await session.commit()
-        assert await positive_cash_proof(session, request(Poll(price=80_000.0)), revision) is False
-        await session.execute(update(MarketSnapshot).values(ask=80_000.0, timestamp=NOW))
-        await session.commit()
-
     monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: NOW)
     claimed = await advance_oneshot(repo, request(Poll(price=80_000.0)))
     assert claimed.envelope is not None
-    async with repo.session() as session:
-        await session.execute(update(MarketSnapshot).values(ask=82_000.0, timestamp=NOW))
-        await session.commit()
+    assert await claimed_buy_limit(repo, NAME, str(uuid7())) is None
+    assert await claimed_buy_limit(repo, NAME, claimed.envelope.public_id) == 80_800.0
     admitted = await admit_oneshot(
-        repo,
-        replace(
-            admission(claimed.envelope.public_id, Admit(now=NOW)),
-            reference_price=80_000.0,
-        ),
+        repo, replace(admission(claimed.envelope.public_id), reference_price=500_000.0)
     )
-    assert admitted.handled and admitted.command_public_id is None
+    assert admitted.command_public_id is not None
     stored = await journal(repo)
-    assert stored is not None and stored.incident_reason == "cash-proof"
-
+    assert stored is not None and stored.buy_price_source_at == NOW
+    assert stored.buy_limit_price == 80_800.0
     async with repo.session() as session:
-        revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
-        assert revision is not None
-        await session.execute(delete(MarketSnapshot))
-        await session.commit()
-        assert await positive_cash_proof(session, request(Poll(price=80_000.0)), revision) is False
+        command = await session.scalar(select(TradeCommand))
+    assert command is not None and command.order_type == "limit" and command.price == 80_800.0
+
+
+@pytest.mark.parametrize("expire_during_identity", [False, True])
+async def test_admission_records_price_expiry(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    expire_during_identity: bool,
+) -> None:
+    """Refuse an expired venue quote even though the journal deadline is open.
+
+    Given: A committed BUY whose source quote becomes sixteen seconds old.
+    When: The quote expires before admission or while the command identity is allocated.
+    Then: The journal records price-stale with no command.
+    """
+    current = NOW
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: current)
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+
+    def age_while_allocating() -> CommandIdentity:
+        nonlocal current
+        current += timedelta(seconds=16)
+        return command_identity(1)
+
+    options = Admit()
+    if expire_during_identity:
+        options.identity = age_while_allocating
+    else:
+        current += timedelta(seconds=16)
+    admitted = await admit_oneshot(repo, admission(claimed.envelope.public_id, options))
+    stored = await journal(repo)
+    assert admitted.handled and admitted.command_public_id is None
+    assert stored is not None and stored.incident_reason == "price-stale"

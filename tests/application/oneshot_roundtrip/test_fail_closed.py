@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Executable
 
 from snapper.application.oneshot_roundtrip.constants import acceptable_price
 from snapper.application.oneshot_roundtrip.evidence import _fee_assets
@@ -602,11 +603,9 @@ async def test_witness_reader_retries_concurrent_other_exchange_update_to_sell(
     witness_reads = 0
     original_scalar = AsyncSession.scalar
 
-    async def _simulate_epq_retry(
-        session: AsyncSession, statement: object, *args: object, **kwargs: object
-    ) -> object:
+    async def _simulate_epq_retry(session: AsyncSession, statement: Executable) -> object:
         nonlocal witness_reads
-        result = await original_scalar(session, statement, *args, **kwargs)
+        result = await original_scalar(session, statement)
         for_update = getattr(statement, "_for_update_arg", None)
         if (
             for_update is not None

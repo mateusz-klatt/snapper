@@ -79,8 +79,9 @@ run only after choosing a fresh strategy name, one Kraken spot output, a
 wallet, an operator, `params.quantity`, and `parameters.max_order_base_qty`.
 The quantity has to be greater than zero and at most one, aligned to the
 venue lot, at least the venue minimum, and no larger than the cap. The
-strategy accepts live ticks or trades for that output, does not reassert
-targets, and is omitted from backtest selection.
+strategy requires live tick quotes for that output before it can buy. It
+also accepts live trades as reference marks. It does not reassert targets
+and is omitted from backtest selection.
 
 The journal stores one row per strategy name. Its phases are `buy_sent`,
 `buy_filled`, `sell_sent`, and `done`. A finished row keeps the outcome
@@ -106,6 +107,15 @@ any row exists. Dropping those rows would make a strategy name that already
 traded look unstarted after the table is created again. Reconcile the
 exposure first, then remove the journal row explicitly if the empty table
 should be dropped.
+
+The entry is one marketable limit buy. Its ceiling is the observed live
+best ask plus 1%, rounded down to the venue price increment. An aligned
+price below the observed ask leaves the strategy idle. The quote balance
+must cover the full limit notional plus fees. The journal pins that price
+and the venue timestamp for admission. The executor refuses the buy before
+it reaches Kraken if the venue adapter cannot confirm that its formatted
+limit equals the journaled price. A price move or partial fill can leave a
+remainder at the venue for the operator to reconcile.
 
 The exit is one market sell with no leverage and `reduce_only` left false.
 The executor publishes the credential revision it loaded at startup. Verify
@@ -136,7 +146,9 @@ A late acceptance for an already covered terminal fill does not invalidate it.
 A price used for a claim has to come from a live tick or trade topic for
 the pinned venue and instrument. Its age is the venue time: `executed_at`
 on a trade, and the venue source time on a tick. A missing or future venue
-time is rejected. The price is checked again immediately before publish.
+time is rejected. The venue age is checked again immediately before publish
+and in the BUY admission transaction. An expired claimed quote records a
+`price-stale` incident.
 A fresh wallet with no checkpoint can start when its current account
 observation proves a funded flat cash scope, its loaded revision is attested,
 and the scope has no venue history or live orders.

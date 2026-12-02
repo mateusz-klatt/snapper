@@ -36,6 +36,7 @@ import snapper.application.process_manager.launcher as launcher_module
 import snapper.messaging.executors.base as base_module
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.notify.rules.order_unknown import OrderUnknownRule
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
@@ -5755,8 +5756,97 @@ class TestCancelReplaceHandlers:
         mutation.assert_awaited_once_with("order-1", "EUR-PLN")
         read_back.assert_awaited_once_with("order-1", "EUR-PLN")
         expected = OrderEventEnum.CANCELLED if status == "cancelled" else OrderEventEnum.UNKNOWN
-        publish.assert_awaited_once_with(cancel, expected)
+        if status == "cancelled":
+            publish.assert_awaited_once_with(cancel, expected)
+        elif status == "open":
+            publish.assert_awaited_once_with(
+                cancel, expected, reason="redirect; read-back status: open"
+            )
+        else:
+            publish.assert_awaited_once_with(
+                cancel, expected, reason="redirect; read-back failed: read-back offline"
+            )
         assert finalize.await_count == int(status == "cancelled")
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_cancel_empty_error_message_uses_default_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An empty AmbiguousOrderCancelError message still produces a descriptive reason."""
+        service = DummyExecutor(MagicMock())
+        read_back = AsyncMock(return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.OPEN))
+        mutation = AsyncMock(side_effect=AmbiguousOrderCancelError(""))
+        service.exchange_client = MagicMock(cancel_order=mutation, get_order=read_back)
+        publish = AsyncMock()
+        monkeypatch.setattr(service, "_publish_cancel_event", publish)
+        cancel = OrderCancelData(
+            session_id="",
+            sequence_id=0,
+            public_id="cancel-empty-err",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="EUR-PLN",
+            exchange_order_id="order-empty",
+            client_order_id="client-empty",
+        )
+        await service._process_cancel(cancel)
+        publish.assert_awaited_once_with(
+            cancel,
+            OrderEventEnum.UNKNOWN,
+            reason="ambiguous cancel outcome; read-back status: open",
+        )
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_cancel_published_event_triggers_order_unknown_alert(self) -> None:
+        """End-to-end: executor cancel UNKNOWN emits OrderEventData that fires order_unknown."""
+        service = DummyExecutor(MagicMock())
+        service.running = True
+        mock_publisher = AsyncMock()
+        service.msg_publisher = mock_publisher
+        service.exchange_client = MagicMock(
+            cancel_order=AsyncMock(side_effect=AmbiguousOrderCancelError("302 redirect")),
+            get_order=AsyncMock(side_effect=ConnectionError("read-back offline")),
+        )
+        cancel = OrderCancelData(
+            session_id="s1",
+            sequence_id=1,
+            public_id="cancel-e2e",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="EUR-PLN",
+            exchange_order_id="ex-e2e-1",
+            client_order_id="coid-e2e-1",
+            wallet_public_id="wallet-e2e",
+            operator_public_id="op-e2e",
+            user_public_id="user-e2e",
+        )
+
+        await service._process_cancel(cancel)
+
+        mock_publisher.send.assert_awaited_once()
+        topic, event_data = mock_publisher.send.call_args.args
+        assert topic == "orders.events.paper.EUR-PLN.unknown"
+        assert isinstance(event_data, OrderEventData)
+        assert event_data.event == OrderEventEnum.UNKNOWN
+        assert event_data.reason == "302 redirect; read-back failed: read-back offline"
+        assert event_data.wallet_public_id == "wallet-e2e"
+        assert event_data.operator_public_id == "op-e2e"
+        assert event_data.user_public_id == "user-e2e"
+
+        repo = MagicMock()
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        rows = await OrderUnknownRule().evaluate(
+            topic,
+            event_data.to_json().encode("utf-8"),
+            repo,
+            datetime.now(UTC),
+        )
+        assert len(rows) == 1
+        assert rows[0]["alert_type"] == "order_unknown"
+        assert rows[0]["user_public_id"] == "user-e2e"
+        assert rows[0]["operator_public_id"] == "op-e2e"
+        assert rows[0]["wallet_public_id"] == "wallet-e2e"
+        assert "302 redirect; read-back failed: read-back offline" in rows[0]["body"]
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -5824,6 +5914,114 @@ class TestCancelReplaceHandlers:
         assert published_data.event == "cancelled"
         assert published_data.instrument == "BTC-USD"
         assert published_data.exchange == "kraken"
+        assert published_data.reason is None
+        assert published_data.wallet_public_id == ""
+        assert published_data.operator_public_id is None
+        assert published_data.user_public_id is None
+
+    @pytest.mark.asyncio
+    async def test_publish_cancel_event_attribution_fallbacks(self) -> None:
+        """Verify cancel attribution prefers command scope and falls back to pending order."""
+        service = DummyExecutor(MagicMock())
+        service.running = True
+        mock_publisher = AsyncMock()
+        service.msg_publisher = mock_publisher
+        pending_request = OrderRequestData(
+            session_id="s1",
+            sequence_id=1,
+            public_id="req-1",
+            timestamp=datetime.now(UTC),
+            strategy_id="strat-1",
+            client_order_id="coid-tracked",
+            instrument="BTC-USD",
+            exchange="paper",
+            mode="paper",
+            side="buy",
+            order_type="limit",
+            quantity=1.0,
+            price=100.0,
+            wallet_public_id="wallet-pending",
+            operator_public_id="op-pending",
+            user_public_id="user-pending",
+        )
+        service.pending_orders["coid-tracked"] = base_module.PendingOrderState(
+            request=pending_request
+        )
+        service.client_by_exchange["ex-mapped"] = "coid-tracked"
+        service.client_by_exchange["ex-dangling"] = "coid-missing"
+
+        personal_cancel = OrderCancelData(
+            session_id="s1",
+            sequence_id=2,
+            public_id="c-personal",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="BTC-USD",
+            exchange_order_id="ex-mapped",
+            client_order_id="coid-tracked",
+            wallet_public_id="",
+            operator_public_id=None,
+            user_public_id="user-personal",
+        )
+        await service._publish_cancel_event(
+            personal_cancel, OrderEventEnum.UNKNOWN, reason="ambiguous"
+        )
+        personal_event = mock_publisher.send.call_args.args[1]
+        assert personal_event.wallet_public_id == "wallet-pending"
+        assert personal_event.operator_public_id is None
+        assert personal_event.user_public_id == "user-personal"
+        assert personal_event.reason == "ambiguous"
+
+        unscoped_via_exchange = OrderCancelData(
+            session_id="s1",
+            sequence_id=3,
+            public_id="c-ex",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="BTC-USD",
+            exchange_order_id="ex-mapped",
+            client_order_id="coid-different",
+        )
+        await service._publish_cancel_event(unscoped_via_exchange, OrderEventEnum.UNKNOWN)
+        inherited_event = mock_publisher.send.call_args.args[1]
+        assert inherited_event.wallet_public_id == "wallet-pending"
+        assert inherited_event.operator_public_id == "op-pending"
+        assert inherited_event.user_public_id == "user-pending"
+
+        dangling_cancel = OrderCancelData(
+            session_id="s1",
+            sequence_id=4,
+            public_id="c-dangling",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="BTC-USD",
+            exchange_order_id="ex-dangling",
+            client_order_id="coid-missing",
+        )
+        await service._publish_cancel_event(dangling_cancel, OrderEventEnum.UNKNOWN)
+        dangling_event = mock_publisher.send.call_args.args[1]
+        assert dangling_event.wallet_public_id == ""
+        assert dangling_event.operator_public_id is None
+        assert dangling_event.user_public_id is None
+
+        operator_only_cancel = OrderCancelData(
+            session_id="s1",
+            sequence_id=5,
+            public_id="c-op",
+            timestamp=datetime.now(UTC),
+            exchange="paper",
+            instrument="BTC-USD",
+            exchange_order_id="ex-mapped",
+            client_order_id="coid-tracked",
+            wallet_public_id="wallet-op",
+            operator_public_id="op-explicit",
+            user_public_id=None,
+        )
+        await service._publish_cancel_event(operator_only_cancel, OrderEventEnum.UNKNOWN)
+        op_event = mock_publisher.send.call_args.args[1]
+        assert op_event.wallet_public_id == "wallet-op"
+        assert op_event.operator_public_id == "op-explicit"
+        assert op_event.user_public_id is None
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")

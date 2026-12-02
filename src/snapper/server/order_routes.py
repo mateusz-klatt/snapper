@@ -426,12 +426,10 @@ def _refuse_unsupported_modifiers(body: CreateOrderBody, execution_exchange: str
     Only the wire shape differs — a 400 with a structured ``detail`` here, the
     canonical envelope there.
 
-    Enforced at this boundary and deliberately NOT in the exchange client. The
-    client serves every producer of these flags, and the strategy engine's close,
-    the paired-execution guard scanner's protective flatten, and the bracket and
-    trailing-stop exits all emit ``reduce_only`` with no leverage. A client-side
-    version of this rule would refuse every one of them, leaving spot positions
-    that can be opened and never closed.
+    Automated producers share the same venue/leverage rule via
+    :func:`snapper.application.trade.execution_modifiers.venue_supports_reduce_only`,
+    and ``KrakenExchangeClient`` enforces the Kraken Spot margin precondition
+    pre-send as defense-in-depth.
 
     Args:
         body: Validated create-order request payload.

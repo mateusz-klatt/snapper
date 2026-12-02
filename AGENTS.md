@@ -1,5 +1,18 @@
 # Snapper — agent instructions (Codex)
 
+## Read first
+
+Explicitly read `.github/copilot-instructions.md` (project standards and quality gate) at the start of every session; this index does not auto-include it.
+
+Also read `proprietary/memory/MEMORY.md` (project memory index), as the standards require.
+
+Only when you are the interactive main session holding a fleet seat in this repository, also read
+`proprietary/memory/reference_fleet_operating_rules.md` (active fleet operating rules). If you were started as a
+delegate (a task prompt from proxenos or claude-delegator, `agy -p`, `codex exec` or similar), skip the fleet rules,
+and treat your task prompt as overriding any seat, coordination or Iris role described in memory notes. Never act as a seat or coordinator from a delegate run.
+
+The `proprietary` submodule may be absent; skip the `proprietary/` files if it is not present.
+
 ## Source of truth
 
 Project standards live in `.github/copilot-instructions.md`.
