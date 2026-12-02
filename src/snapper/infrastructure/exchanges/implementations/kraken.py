@@ -35,10 +35,13 @@ from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
+from functools import partial
 from time import monotonic
 from typing import Any
 from typing import Final
@@ -66,6 +69,7 @@ from snapper.infrastructure.exchanges._subscription_health import label_to_inter
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._subscription_request import canonicalise_parameters
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
+from snapper.infrastructure.exchanges.adapters.kraken import kraken_venue_time
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_candle_list
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_execution
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_instrument
@@ -94,6 +98,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.execution_observation_capture import (
     build_private_execution_observation,
@@ -107,10 +112,13 @@ from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
+from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
+from snapper.infrastructure.exchanges.kraken_ledger import read_oneshot_quote_fee_evidence
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
@@ -137,6 +145,7 @@ from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
+from snapper.infrastructure.symbols.functions import kraken_rest_to_native
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 from snapper.infrastructure.symbols.functions import native_to_kraken_asset_class
 from snapper.infrastructure.symbols.functions import native_to_kraken_rest
@@ -499,6 +508,65 @@ def _resolve_ccxt_fill_price(ccxt_order: dict[str, Any]) -> float | None:
     if float(ccxt_order.get("filled") or 0) <= 0:
         return None
     return float(average)
+
+
+def _spot_market_native_symbol(market: Mapping[str, object]) -> str | None:
+    """Resolve one loaded CCXT Kraken spot market entry to a native symbol.
+
+    Args:
+        market: Single market entry from ``ccxt.kraken.markets``.
+
+    Returns:
+        Native ``BASE-QUOTE`` symbol, or None when the market is non-spot or
+        lacks usable symbol fields.
+    """
+    if market.get("spot") is not True or market.get("type") not in (None, "spot"):
+        return None
+    symbol = market.get("symbol")
+    market_id = market.get("id")
+    if isinstance(symbol, str) and ":" in symbol:
+        return None
+    if isinstance(market_id, str) and market_id:
+        if ":" in market_id:
+            return None
+        with contextlib.suppress(ValueError):
+            return kraken_rest_to_native(market_id)
+    base = market.get("base")
+    quote = market.get("quote")
+    if isinstance(base, str) and base and isinstance(quote, str) and quote:
+        return f"{base}-{quote}"
+    return None
+
+
+def _lookup_loaded_spot_market(
+    markets: Mapping[object, object] | None,
+    altname_map: Mapping[object, object] | None,
+    pair: str,
+) -> tuple[bool, str | None]:
+    """Match an OpenOrders ``descr.pair`` against loaded CCXT spot metadata.
+
+    Distinguishes an explicit catalog hit (including non-spot or malformed
+    entries that must fail closed) from a cache miss so stale caches still
+    consult ``kraken_rest_to_native``.
+
+    Args:
+        markets: Loaded ``ccxt.kraken.markets`` mapping, if populated.
+        altname_map: Loaded ``ccxt.kraken.options["marketsByAltname"]`` map.
+        pair: Kraken pair altname or AssetPairs id from ``OpenOrders``.
+
+    Returns:
+        ``(matched, native_symbol)`` where ``matched=False`` indicates a
+        catalog miss that should fall through to symbol mapper lookup.
+    """
+    if markets is not None:
+        for market in markets.values():
+            if isinstance(market, Mapping) and pair in (market.get("id"), market.get("altname")):
+                return True, _spot_market_native_symbol(market)
+    if altname_map is not None:
+        entry = altname_map.get(pair)
+        if isinstance(entry, Mapping):
+            return True, _spot_market_native_symbol(entry)
+    return False, None
 
 
 def _kraken_user_order_descr(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1436,7 +1504,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         """Create a new order on the exchange.
 
         Uses CCXT for standard symbols, falls back to native Kraken API
-        for unsupported symbols (e.g., tokenized assets).
+        for unsupported symbols (e.g., tokenized assets) when no exact
+        limit price is required.
 
         Args:
             request: Order parameters including symbol, side, type, amount.
@@ -1451,6 +1520,8 @@ class KrakenExchangeClient(ExchangeClientBase):
                 product, which is market data only — both raised BEFORE
                 any private client or network send, so the failure is
                 provably-not-placed (definitive reject).
+            OrderLimitPriceUnconfirmedError: If an exact limit cannot be
+                verified before submitting an order.
             Exception: If order creation fails.
         """
         if is_kraken_bitnomial_product(request.symbol):
@@ -1463,7 +1534,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         try:
             return await self._create_order_via_ccxt(request)
         except ValueError as e:
-            if "Unknown native symbol" not in str(e):
+            if request.preserve_limit_price or "Unknown native symbol" not in str(e):
                 raise
             logger.info(
                 f"Symbol {request.symbol} not supported by CCXT, using native Kraken API fallback"
@@ -1546,12 +1617,21 @@ class KrakenExchangeClient(ExchangeClientBase):
             ValueError: Propagates symbol mapping or stop-price validation failures.
         """
         _validate_spot_reduce_only(request)
-        ccxt_symbol = native_to_ccxt(request.symbol)
+        try:
+            ccxt_symbol = native_to_ccxt(request.symbol)
+        except ValueError as exc:
+            if request.preserve_limit_price:
+                raise OrderLimitPriceUnconfirmedError(
+                    f"Cannot verify Kraken LIMIT BUY price for unmapped symbol {request.symbol}"
+                ) from exc
+            raise
         ccxt_params: dict[str, Any] = {"clientOrderId": request.client_order_id}
         if request.leverage is not None:
             ccxt_params["leverage"] = request.leverage
         if request.post_only:
             ccxt_params["postOnly"] = True
+        if request.prefer_quote_fee:
+            ccxt_params["oflags"] = "fciq"
         if request.reduce_only:
             ccxt_params["reduceOnly"] = True
         ccxt_type = request.type.value
@@ -1644,15 +1724,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             ccxt.ExchangeError: Typed subclasses propagate unchanged for
                 definitive venue rejection.
         """
+        price = float(request.price) if request.price else None
+        submit = self._ccxt_client.create_order
+        submit_args: tuple[object, ...] = (
+            ccxt_symbol,
+            ccxt_type,
+            request.side.value,
+            float(request.amount),
+            price,
+            ccxt_params,
+        )
+        if request.preserve_limit_price:
+            if (
+                request.type is not ExchangeOrderTypeEnum.LIMIT
+                or request.side is not OrderSideEnum.BUY
+                or price is None
+                or not math.isfinite(price)
+                or price <= 0
+            ):
+                raise OrderLimitPriceUnconfirmedError(
+                    "Exact Kraken order price requires a positive finite LIMIT BUY price"
+                )
+            submit = partial(
+                self._submit_ccxt_exact_buy_limit,
+                ccxt_symbol,
+                price,
+                partial(submit, *submit_args),
+            )
+            submit_args = ()
         try:
             order_data = await self._with_retry(
-                self._ccxt_client.create_order,
-                ccxt_symbol,
-                ccxt_type,
-                request.side.value,
-                float(request.amount),
-                float(request.price) if request.price else None,
-                ccxt_params,
+                submit,
+                *submit_args,
                 retry_network_errors=False,
                 egress_kind="private_mutation",
                 egress_operation="create_order",
@@ -1683,6 +1786,45 @@ class KrakenExchangeClient(ExchangeClientBase):
                 venue_answered=True,
             ) from e
         return cast(dict[str, Any], order_data)
+
+    def _submit_ccxt_exact_buy_limit(
+        self,
+        ccxt_symbol: str,
+        limit_price: float,
+        submit: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Submit only if Kraken CCXT preserves the durable buy limit.
+
+        Kraken CCXT's AddOrder formatter can round a price up. This check
+        runs in the same synchronous routed call and proxy lock as formatting
+        and sending, using the same cached market. A cold or invalid market
+        prevents submission before the SDK can fetch metadata or send an order.
+
+        Args:
+            ccxt_symbol: Market used by the Kraken CCXT formatter.
+            limit_price: Exact price bound in the submit callable.
+            submit: The normal CCXT AddOrder callable with bound arguments.
+
+        Returns:
+            Raw CCXT order payload.
+
+        Raises:
+            OrderLimitPriceUnconfirmedError: If the exact price cannot be confirmed.
+        """
+        try:
+            wire_price = Decimal(
+                str(self._ccxt_client.price_to_precision(ccxt_symbol, limit_price))
+            )
+            matches = wire_price == Decimal(str(limit_price))
+        except Exception as exc:
+            raise OrderLimitPriceUnconfirmedError(
+                f"Cannot verify Kraken LIMIT BUY price for {ccxt_symbol}"
+            ) from exc
+        if not matches:
+            raise OrderLimitPriceUnconfirmedError(
+                f"Kraken LIMIT BUY price for {ccxt_symbol} would change from {limit_price} to {wire_price}"
+            )
+        return submit()
 
     def _snapshot_submitted_ccxt_order(
         self, request: ExchangeOrderRequest, order_data: dict[str, Any]
@@ -1799,8 +1941,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 kraken_params["price"] = str(request.price)
             if request.leverage is not None:
                 kraken_params["leverage"] = str(request.leverage)
-            if request.post_only:
-                kraken_params["oflags"] = "post"
+            if request.post_only or request.prefer_quote_fee:
+                flags = (("post", request.post_only), ("fciq", request.prefer_quote_fee))
+                kraken_params["oflags"] = ",".join(flag for flag, enabled in flags if enabled)
             if request.reduce_only:
                 kraken_params["reduce_only"] = "true"
             extra_params: dict[str, Any] = {"cl_ord_id": request.client_order_id}
@@ -2442,6 +2585,109 @@ class KrakenExchangeClient(ExchangeClientBase):
             parse_ledgers_payload,
         )
 
+    async def has_oneshot_open_orders(
+        self, instrument: str, filled_order_id: str | None = None
+    ) -> bool:
+        """Check every raw open order on the authenticated account for the instrument.
+
+        Args:
+            instrument: Native spot pair of the journaled run.
+            filled_order_id: Verified terminal leg to exclude from this read.
+
+        Returns:
+            True when another open order matches the instrument, including
+            orders outside Snapper, or when an order cannot be classified.
+
+        Raises:
+            RuntimeError: When the native response lacks an open-order mapping.
+        """
+        result = await self._read_oneshot_private_result("OpenOrders", {})
+        orders = self._native_order_set(result, "open", instrument)
+        for order_id, order in orders.items():
+            if not isinstance(order_id, str) or not order_id:
+                return True
+            if order_id == filled_order_id:
+                continue
+            if not isinstance(order, dict):
+                return True
+            pair = _mapping_string_value(_kraken_user_order_descr(order), "pair")
+            native = self._resolve_oneshot_open_order_pair(pair)
+            if native is None or native == instrument:
+                return True
+        return False
+
+    def _resolve_oneshot_open_order_pair(self, pair: str) -> str | None:
+        """Resolve an OpenOrders ``descr.pair`` to a native spot symbol.
+
+        Checks the loaded CCXT spot catalog and ``marketsByAltname`` map first;
+        when an entry is present and non-spot or malformed it fails closed
+        immediately, while a cache miss falls through to
+        :func:`kraken_rest_to_native`.
+
+        Args:
+            pair: Raw pair name from ``OpenOrders``, usually a Kraken altname
+                such as ``XBTUSD`` or an AssetPairs id such as ``XXBTZUSD``.
+
+        Returns:
+            Native symbol, or None when unknown or unclassifiable.
+        """
+        if not pair:
+            return None
+        markets = getattr(self._ccxt_client, "markets", None)
+        options = getattr(self._ccxt_client, "options", None)
+        altname_map = options.get("marketsByAltname") if isinstance(options, Mapping) else None
+        matched, resolved = _lookup_loaded_spot_market(
+            markets if isinstance(markets, Mapping) else None,
+            altname_map if isinstance(altname_map, Mapping) else None,
+            pair,
+        )
+        if matched:
+            return resolved
+        try:
+            return kraken_rest_to_native(pair)
+        except ValueError:
+            return None
+
+    async def verify_oneshot_quote_fees(
+        self, exchange_order_id: str, instrument: str, quantity: Decimal
+    ) -> bool | None:
+        """Read actual ledger debits through the executor's private Kraken client.
+
+        Args:
+            exchange_order_id: Exact venue order ID of one journaled leg.
+            instrument: Native cash spot pair.
+            quantity: Exact filled base quantity of the leg.
+
+        Returns:
+            True for complete quote-only evidence, False for a non-quote fee,
+            or None when Kraken has yet to supply the full trade ledger.
+        """
+        return await read_oneshot_quote_fee_evidence(
+            self._read_oneshot_private_result,
+            exchange_order_id,
+            instrument,
+            quantity,
+            self._oneshot_currency_code,
+        )
+
+    def _oneshot_currency_code(self, asset: str) -> str:
+        """Decode a Kraken REST currency identifier."""
+        return str(self._ccxt_client.safe_currency_code(asset))
+
+    async def _read_oneshot_private_result(
+        self, operation: KrakenPrivateLookupOperation, params: dict[str, object]
+    ) -> dict[str, object]:
+        """Run an authenticated spot lookup under the executor's private REST lock."""
+        method = f"privatePost{operation}"
+        client = self._get_ledger_ccxt_client()
+        return await self._read_private_ledger_payload(
+            getattr(client, method),
+            params,
+            method,
+            parse_kraken_private_result,
+            egress_kind="private_direct_read",
+        )
+
     async def read_trade_balance(self) -> KrakenTradeBalance:
         """Read Kraken TradeBalance through this client's private nonce.
 
@@ -2466,6 +2712,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         params: dict[str, object],
         operation: str,
         parse: Callable[[object], PayloadT],
+        *,
+        egress_kind: KrakenRestOperationKind = "private_idempotent_read",
     ) -> PayloadT:
         """Call one private read on the dedicated ledger client and parse it.
 
@@ -2477,6 +2725,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             params: Endpoint parameters.
             operation: Egress operation name.
             parse: Envelope parser.
+            egress_kind: Routing policy for the selected private read.
 
         Returns:
             The parsed payload.
@@ -2498,7 +2747,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                     params,
                     retry_network_errors=False,
                     retry_rate_limit_errors=False,
-                    egress_kind="private_idempotent_read",
+                    egress_kind=egress_kind,
                     egress_operation=operation,
                     egress_target=ccxt_proxy_target(self._get_ledger_ccxt_client()),
                 )
@@ -3683,9 +3932,11 @@ class KrakenExchangeClient(ExchangeClientBase):
             return
         data_handlers: dict[str, Callable[[Any], None]] = {
             "ohlc": self._handle_ohlc_data,
-            "ticker": self._handle_ticker_data,
             "trade": self._handle_trade_data,
         }
+        if channel == "ticker":
+            self._handle_ticker_data(data, message_dict.get("time"))
+            return
         handler = data_handlers.get(channel)
         if handler:
             handler(data)
@@ -3757,7 +4008,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         for fallback_queue in self._candle_queues.values():
             _enqueue_or_drop_oldest(fallback_queue, candle_data, "candle")
 
-    def _handle_ticker_data(self, data: Any) -> None:
+    def _handle_ticker_data(self, data: Any, venue_time: object = None) -> None:
         """Parse and enqueue ticker data.
 
         When ``_raw_ticker_capture`` is set (by
@@ -3785,6 +4036,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Args:
             data: Raw ticker data from WebSocket.
+            venue_time: Envelope time for the batch, when Kraken sent one.
         """
         if not isinstance(data, list):
             return
@@ -3794,7 +4046,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._capture_raw_ticker_frames(data, capture)
             return
         ticker_list = parse_kraken_ticker_list(data)
+        stamp = kraken_venue_time(venue_time)
         for ticker_data in ticker_list:
+            if ticker_data.venue_timestamp is None:
+                ticker_data.venue_timestamp = stamp
             _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
 
     def _mark_ticker_health_seen(self, data: list[Any]) -> None:

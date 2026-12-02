@@ -19,6 +19,7 @@ from datetime import datetime
 from decimal import ROUND_FLOOR
 from decimal import Decimal
 from decimal import InvalidOperation
+from itertools import batched
 from typing import Final
 from typing import Literal
 from typing import cast
@@ -34,6 +35,12 @@ type LedgerPassStatus = Literal[
     "ledger_backlog",
     "ledger_permission_missing",
 ]
+type KrakenPrivateLookupOperation = Literal[
+    "OpenOrders", "QueryOrders", "QueryTrades", "QueryLedgers"
+]
+type KrakenPrivateLookup = Callable[
+    [KrakenPrivateLookupOperation, dict[str, object]], Awaitable[dict[str, object]]
+]
 
 _MALFORMED_ENVELOPE = "Kraken ledgers envelope is malformed"
 _MALFORMED_TRADE_BALANCE = "Kraken trade balance envelope is malformed"
@@ -44,6 +51,8 @@ _PERMISSION_MARKERS: Final = (
 )
 _TRADE_BALANCE_FIELDS: Final = ("eb", "tb", "m", "n", "c", "v")
 _TRADE_BALANCE_OPTIONAL_MARGIN_LEVEL: Final = "ml"
+_MALFORMED_LOOKUP: Final = "Kraken private lookup envelope is malformed"
+_LOOKUP_BATCH_SIZE: Final = 20
 
 
 class KrakenLedgerPermissionMissingError(RuntimeError):
@@ -77,6 +86,15 @@ class KrakenLedgerPage:
 
     entries: tuple[KrakenLedgerEntry, ...]
     count: int
+
+
+@dataclass(frozen=True)
+class KrakenTradeLedgerRefs:
+    """The precise fill quantity and linked ledger postings for one Kraken trade."""
+
+    trade_id: str
+    quantity: Decimal
+    ledger_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -224,6 +242,197 @@ def parse_ledgers_payload(payload: object) -> KrakenLedgerPage:
     ledger = _as_mapping(result.get("ledger"), _MALFORMED_ENVELOPE)
     entries = tuple(_parse_ledger_entry(ledger_id, raw) for ledger_id, raw in _ledger_items(ledger))
     return KrakenLedgerPage(entries=entries, count=_parse_count(result.get("count")))
+
+
+def parse_kraken_private_result(payload: object) -> dict[str, object]:
+    """Read the result object of an authenticated Kraken lookup.
+
+    Args:
+        payload: Kraken JSON response.
+
+    Returns:
+        The result object keyed by venue identifier.
+
+    Raises:
+        KrakenLedgerPermissionMissingError: The key cannot query the endpoint.
+        ValueError: Kraken returned an error or the result is malformed.
+    """
+    body = _as_mapping(payload, _MALFORMED_LOOKUP)
+    _raise_for_kraken_errors(body, _MALFORMED_LOOKUP)
+    return _as_mapping(body.get("result"), _MALFORMED_LOOKUP)
+
+
+def _lookup_ids(value: object) -> tuple[str, ...]:
+    """Read a list of unique venue IDs safe to send as a comma-separated parameter."""
+    if not isinstance(value, list):
+        return ()
+    ids = tuple(value)
+    if any(not isinstance(item, str) or not item or "," in item for item in ids):
+        return ()
+    if len(set(ids)) != len(ids):
+        return ()
+    return cast(tuple[str, ...], ids)
+
+
+def oneshot_order_trade_ids(
+    orders: Mapping[str, object], order_id: str, quantity: Decimal
+) -> tuple[str, ...]:
+    """Read the fill IDs of the exact closed order at the required volume.
+
+    Args:
+        orders: Authenticated QueryOrders result with trades included.
+        order_id: Venue order identifier of the journaled leg.
+        quantity: Required filled base quantity.
+
+    Returns:
+        The trade IDs, or an empty tuple when the full order is not yet visible.
+    """
+    raw = orders.get(order_id)
+    if raw is None:
+        return ()
+    order = _as_mapping(raw, "Kraken order details are malformed")
+    if (
+        order.get("status") != "closed"
+        or Decimal(_decimal_text(order.get("vol_exec"), "vol_exec")) != quantity
+    ):
+        return ()
+    return _lookup_ids(order.get("trades"))
+
+
+def oneshot_trade_ledger_refs(
+    trades: Mapping[str, object], order_id: str, trade_ids: tuple[str, ...]
+) -> list[KrakenTradeLedgerRefs]:
+    """Read linked ledger IDs for each exact fill of the order.
+
+    Args:
+        trades: Authenticated QueryTrades result with ledger references included.
+        order_id: Venue order identifier of the journaled leg.
+        trade_ids: Trade IDs requested in this batch.
+
+    Returns:
+        The linked ledger IDs for each fill, or an empty list for incomplete evidence.
+    """
+    if set(trades) != set(trade_ids):
+        return []
+    refs: list[KrakenTradeLedgerRefs] = []
+    for trade_id in trade_ids:
+        trade = _as_mapping(trades[trade_id], "Kraken trade details are malformed")
+        if trade.get("ordertxid") != order_id:
+            return []
+        ledger_ids = _lookup_ids(trade.get("ledgers"))
+        quantity = Decimal(_decimal_text(trade.get("vol"), "vol"))
+        if len(ledger_ids) < 2 or quantity <= 0:
+            return []
+        refs.append(KrakenTradeLedgerRefs(trade_id, quantity, ledger_ids))
+    return refs
+
+
+def oneshot_trade_fee_is_quote(
+    ledgers: Mapping[str, object],
+    trade: KrakenTradeLedgerRefs,
+    base: str,
+    quote: str,
+    canonical_asset: Callable[[str], str],
+) -> bool | None:
+    """Verify actual balance fees against complete linked trade postings.
+
+    Args:
+        ledgers: Authenticated QueryLedgers results keyed by ledger ID.
+        trade: Trade identity, volume, and linked ledger IDs.
+        base: Canonical base asset.
+        quote: Canonical quote asset.
+        canonical_asset: Kraken asset-code decoder.
+
+    Returns:
+        True when all fees are quote-only, False for a non-quote fee, or None
+        while the matched base and quote postings do not form complete evidence.
+    """
+    assets: set[str] = set()
+    for ledger_id in trade.ledger_ids:
+        raw = ledgers.get(ledger_id)
+        if raw is None:
+            return None
+        entry = _parse_ledger_entry(ledger_id, raw)
+        if entry.refid != trade.trade_id or entry.ledger_type != "trade":
+            return None
+        asset = canonical_asset(entry.asset)
+        if asset != quote and Decimal(entry.fee) != 0:
+            return False
+        if asset in assets or (asset == base and abs(Decimal(entry.amount)) != trade.quantity):
+            return None
+        assets.add(asset)
+    return True if assets == {base, quote} else None
+
+
+async def _read_oneshot_ledger_refs(
+    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...]
+) -> list[KrakenTradeLedgerRefs]:
+    """Collect authoritative ledger references for every trade in the closed order."""
+    refs: list[KrakenTradeLedgerRefs] = []
+    for batch in batched(trade_ids, _LOOKUP_BATCH_SIZE, strict=False):
+        response = await read("QueryTrades", {"txid": ",".join(batch), "ledgers": True})
+        entries = oneshot_trade_ledger_refs(response, order_id, batch)
+        if not entries:
+            return []
+        refs.extend(entries)
+    return refs
+
+
+async def _read_oneshot_ledger_postings(
+    read: KrakenPrivateLookup, refs: list[KrakenTradeLedgerRefs]
+) -> dict[str, object]:
+    """Read exact ledger rows in Kraken's bounded private lookup batches."""
+    ids = tuple(ledger_id for trade in refs for ledger_id in trade.ledger_ids)
+    if len(set(ids)) != len(ids):
+        return {}
+    postings: dict[str, object] = {}
+    for batch in batched(ids, _LOOKUP_BATCH_SIZE, strict=False):
+        response = await read("QueryLedgers", {"id": ",".join(batch)})
+        if set(response) != set(batch):
+            return {}
+        postings.update(response)
+    return postings
+
+
+async def read_oneshot_quote_fee_evidence(
+    read: KrakenPrivateLookup,
+    order_id: str,
+    instrument: str,
+    quantity: Decimal,
+    canonical_asset: Callable[[str], str],
+) -> bool | None:
+    """Verify fee debits from the authenticated Kraken ledger for a closed order.
+
+    Args:
+        read: Executor client's authenticated native lookup.
+        order_id: Venue order identifier of one journaled leg.
+        instrument: Native spot pair, such as ``BTC-EUR``.
+        quantity: Exact filled base quantity of the leg.
+        canonical_asset: Kraken asset-code decoder.
+
+    Returns:
+        True when every fill verifies, False for a non-quote fee, or None
+        when complete evidence is not yet visible.
+    """
+    base, separator, quote = instrument.partition("-")
+    if not separator or not base or not quote or "-" in quote:
+        return None
+    orders = await read(
+        "QueryOrders", {"txid": order_id, "trades": True, "consolidate_taker": False}
+    )
+    trade_ids = oneshot_order_trade_ids(orders, order_id, quantity)
+    if not trade_ids:
+        return None
+    refs = await _read_oneshot_ledger_refs(read, order_id, trade_ids)
+    if not refs or sum((trade.quantity for trade in refs), Decimal(0)) != quantity:
+        return None
+    postings = await _read_oneshot_ledger_postings(read, refs)
+    verdicts = [
+        oneshot_trade_fee_is_quote(postings, trade, base, quote, canonical_asset) for trade in refs
+    ]
+    if False in verdicts:
+        return False
+    return None if None in verdicts else True
 
 
 def parse_trade_balance_payload(payload: object) -> KrakenTradeBalance:

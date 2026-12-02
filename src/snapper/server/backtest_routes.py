@@ -640,7 +640,7 @@ async def list_strategy_classes(
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)
-    names = sorted(StrategyFactory.STRATEGY_CLASSES.keys())
+    names = StrategyFactory.backtest_names()
     return BacktestStrategyClassListResponse(
         type="backtest_strategy_class_list",
         public_id=str(uuid7()),

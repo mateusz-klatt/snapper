@@ -25,11 +25,18 @@ The process manager spawns per-wallet instances with
 client is created.
 """
 
+import asyncio
+from datetime import UTC
+from datetime import datetime
+
+from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
+from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.executors.base import ExchangeExecutorService
@@ -72,6 +79,34 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
     Direct construction with an empty ``wallet_public_id`` is for
     tests that inject ``self._credentials`` before ``start()``.
     """
+
+    def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
+        """Supervise private round-trip evidence on the credentialed executor."""
+        tasks = super()._create_supervised_tasks(supports_ws)
+        revision = self.loaded_credential_revision()
+        repository = self.repository
+        if revision is not None and isinstance(repository, SQLAlchemyRepository):
+            client = self._require_exchange_client()
+            tasks.append(
+                asyncio.create_task(
+                    self._supervise_loop(
+                        "oneshot_venue",
+                        lambda: self._oneshot_venue_loop(repository, client, revision),
+                    )
+                )
+            )
+        return tasks
+
+    async def _oneshot_venue_loop(
+        self,
+        repository: SQLAlchemyRepository,
+        client: KrakenExchangeClient,
+        revision: CredentialVersion,
+    ) -> None:
+        """Refresh evidence while a journaled leg is awaiting exit or completion."""
+        while self.running:
+            await refresh_venue_evidence(repository, client, revision, datetime.now(UTC))
+            await asyncio.sleep(1)
 
     def _create_exchange_client(self) -> KrakenExchangeClient:
         """Create authenticated Kraken client.

@@ -646,6 +646,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "native_account_read_outcomes",
         "native_account_identity_proofs",
         "native_account_authorities",
+        "oneshot_roundtrip_journal",
         "orders",
         "paired_execution_groups",
         "paired_execution_halts",
@@ -693,6 +694,10 @@ the alias fixture happens to leave empty.
 ``venue_ledger_entries`` and ``venue_ledger_cursors`` (migration 0074) are live
 Kraken margin-ledger observation state written only by the executor, so they are
 deliberately out of the demo seed's scope.
+
+``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
+row is the operator's one-shot claim for a named live run, and screenshot data
+must not invent a buy or an exit.
 """
 
 WALLET_SCOPED_SEED_TABLES = frozenset(

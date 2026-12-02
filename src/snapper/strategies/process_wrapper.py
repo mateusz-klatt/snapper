@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 from typing import TypedDict
 from typing import Unpack
+from typing import cast
 
 from loguru import logger
 
@@ -33,6 +34,55 @@ class _StrategyProcessScope(TypedDict, total=False):
     wallet_public_id: str
     operator_public_id: str
     max_order_base_qty: int | float | None
+
+
+def _supervised_strategy_tasks(strategy: BaseStrategy | None) -> set[asyncio.Task[None]]:
+    """Return the listen and poll tasks a strategy process must supervise.
+
+    Args:
+        strategy: Running strategy, or None before start finishes.
+
+    Returns:
+        Tasks that should keep the process alive. Missing tasks are omitted.
+    """
+    if strategy is None:
+        return set()
+    tasks: set[asyncio.Task[None]] = set()
+    listen_task = getattr(strategy, "_listen_task", None)
+    poll_task = getattr(strategy, "_poll_task", None)
+    if isinstance(listen_task, asyncio.Task):
+        tasks.add(listen_task)
+    if isinstance(poll_task, asyncio.Task):
+        tasks.add(poll_task)
+    return tasks
+
+
+def _dead_strategy_task(
+    name: str,
+    tasks: set[asyncio.Task[None]],
+    done: set[asyncio.Future[object]],
+    poll_task: asyncio.Task[None] | None,
+) -> None:
+    """Raise when a supervised task exited before the process stopped.
+
+    Args:
+        name: Strategy name used in the error.
+        tasks: Tasks that were being supervised.
+        done: Tasks completed by the wait.
+        poll_task: The strategy poll task, when one is running.
+
+    Raises:
+        RuntimeError: A supervised loop exited while the process should run.
+    """
+    for task in tasks:
+        if task not in done:
+            continue
+        exc = None if task.cancelled() else task.exception()
+        kind = "poll loop" if task is poll_task else "listen loop"
+        error = RuntimeError(f"Strategy '{name}' {kind} exited unexpectedly")
+        if exc is None:
+            raise error
+        raise error from exc
 
 
 def create_strategy_process(
@@ -153,22 +203,26 @@ def create_strategy_process(
             """
             assert self._stop_event is not None
             stop_wait = asyncio.ensure_future(self._stop_event.wait())
-            listen_task = getattr(self.strategy, "_listen_task", None)
-            if listen_task is None:
+            tasks = _supervised_strategy_tasks(self.strategy)
+            if not tasks:
                 await stop_wait
                 return
             try:
                 done, _ = await asyncio.wait(
-                    {stop_wait, listen_task}, return_when=asyncio.FIRST_COMPLETED
+                    {stop_wait, *tasks}, return_when=asyncio.FIRST_COMPLETED
                 )
             finally:
                 if not stop_wait.done():
                     stop_wait.cancel()
-            if listen_task in done and not self._stop_event.is_set():
-                exc = listen_task.exception() if not listen_task.cancelled() else None
-                raise RuntimeError(
-                    f"Strategy '{self.config.name}' listen loop exited unexpectedly"
-                ) from exc
+            if self._stop_event.is_set():
+                return
+            poll_task = getattr(self.strategy, "_poll_task", None)
+            _dead_strategy_task(
+                self.config.name,
+                tasks,
+                cast(set[asyncio.Future[object]], done),
+                poll_task if isinstance(poll_task, asyncio.Task) else None,
+            )
 
         async def stop(self) -> None:
             logger.info(f"Stopping strategy process: {self.process_name}")

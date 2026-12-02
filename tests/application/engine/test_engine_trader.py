@@ -1638,6 +1638,63 @@ async def test_on_signal_threads_ai_review_attribution_to_engine(
 
 
 @pytest.mark.asyncio
+async def test_on_signal_forwards_oneshot_provenance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A one-shot policy forwards the signal side and strength.
+
+    Given: A live coordinator and one ordinary policy plus one one-shot policy.
+    When: Each policy routes a buy.
+    Then: Only the one-shot call carries the signal side and strength.
+    """
+    _configure_settings(monkeypatch)
+    monkeypatch.setattr(
+        trader_module,
+        "_bootstrap_settings",
+        SimpleNamespace(zmq_broker_xpub="tcp://broker.xpub"),
+    )
+    publisher = _PublisherStub(_SocketStub())
+    coord = TraderCoordinator()
+    coord.execution_publisher = cast(Any, publisher)
+    coord.msg_publisher = cast(Any, SimpleNamespace(publish=AsyncMock()))
+    monkeypatch.setattr(trader_module, "TradingEngineService", _EngineStub, raising=True)
+
+    async def resolve(_repository: object, signal: SignalData) -> LiveStrategyOrderPolicy:
+        registry = "oneshot_roundtrip" if signal.public_id == "oneshot" else ""
+        return LiveStrategyOrderPolicy(
+            "test_strategy",
+            signal.wallet_public_id,
+            "test-operator",
+            Decimal("10"),
+            registry,
+        )
+
+    monkeypatch.setattr("snapper.application.engine.trader.resolve_live_signal_policy", resolve)
+    coord_any = cast(Any, coord)
+    coord_any._current_topic = "signals.kraken.BTC-USD.live"
+    for public_id in ("ordinary", "oneshot"):
+        await coord_any._on_signal(
+            SignalData(
+                wallet_public_id="01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
+                session_id="",
+                sequence_id=0,
+                public_id=public_id,
+                timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+                fired_at=datetime.now(UTC),
+                instrument="BTC-USD",
+                side="buy",
+                price=10.0,
+                strength=0.5,
+                strategy_name="momentum",
+                exchange="kraken",
+                reason="test",
+            )
+        )
+    engine = cast(_EngineStub, coord.engines["BTC-USD@kraken-live-waaaaaaaaaaaa"])
+    assert "signal_side" not in engine.execute_calls[0]
+    assert engine.execute_calls[1]["signal_side"] == "buy"
+    assert engine.execute_calls[1]["signal_strength"] == 0.5
+
+
+@pytest.mark.asyncio
 async def test_engine_ai_attribution_fails_loudly_when_wallet_unset() -> None:
     """Wallet preflight integration smoke.
 

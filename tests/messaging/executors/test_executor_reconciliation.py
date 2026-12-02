@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from loguru import logger
+from sqlalchemy.exc import OperationalError
 
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
@@ -2240,6 +2241,36 @@ class TestFeeWatermark:
         assert pending.last_published_fee == {"EUR": pytest.approx(0.05)}
         event = ex._record_venue_event.await_args.args[0]
         assert event["fee"] == pytest.approx(0.05)
+
+    async def test_adopted_fill_books_when_oneshot_lookup_fails(self) -> None:
+        """A missing journal classification must not drop an adopted fill.
+
+        Given: A recoverable Kraken fill and a database failure in the journal lookup.
+        When: The executor books the fill.
+        Then: It records and publishes the fill, leaves the marker unknown so a
+            later frame retries, and classifies it once the journal answers.
+        """
+        ex = _make_sweep_executor()
+        ex.repository = MagicMock(spec=SQLAlchemyRepository)
+        pending = PendingOrderState(request=order_request_from_command(_make_cmd_row()))
+        pending.exchange_order_id = "ex-1"
+        ex.pending_orders["cid-1"] = pending
+        ex._record_venue_event = AsyncMock()
+        ex._publish_execution = AsyncMock(return_value=True)
+        ex._persist_correlated_fill = AsyncMock(return_value=False)
+        failure = OperationalError(None, None, RuntimeError("offline"))
+        with patch.object(base_module, "is_oneshot_client", side_effect=failure):
+            await ex._book_correlated_fill(
+                self._execution(0.05), "ex-1", "cid-1", pending.request, "kraken"
+            )
+        assert pending.oneshot is None
+        ex._record_venue_event.assert_awaited_once()
+        ex._publish_execution.assert_awaited_once()
+        with patch.object(base_module, "is_oneshot_client", AsyncMock(return_value=True)):
+            await ex._book_correlated_fill(
+                self._execution(0.10, cum_qty=1.0), "ex-1", "cid-1", pending.request, "kraken"
+            )
+        assert pending.oneshot is True
 
     @pytest.mark.asyncio
     async def test_publish_failure_keeps_published_fee_anchor(self) -> None:

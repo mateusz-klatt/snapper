@@ -160,18 +160,30 @@ class TestSettingsRoutes:
         return mock_request
 
     @pytest.mark.parametrize("mutation", ["set", "remove"])
-    async def test_generic_mutations_refuse_process_config(self, mutation: str) -> None:
-        """Generic mutations refuse process config.
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "process_strategy",
+            "oneshot-cash-wallet",
+            "oneshot-buy-probe",
+            "oneshot-venue-proof",
+            "loaded-cred-wallet",
+        ],
+    )
+    async def test_generic_mutations_refuse_reserved_settings(
+        self, mutation: str, key: str
+    ) -> None:
+        """Generic mutations refuse process configuration and one-shot evidence.
 
-        Given: A process key.
+        Given: A key reserved for a dedicated writer.
         When: Setting or removing it.
-        Then: Require the process API.
+        Then: Report a configuration conflict.
         """
         with pytest.raises(HTTPException) as exc:
             if mutation == "set":
                 await set_setting(
                     self._make_rest_request(),
-                    "process_strategy",
+                    key,
                     self._make_user(),
                     None,
                     MagicMock(),
@@ -179,7 +191,7 @@ class TestSettingsRoutes:
             else:
                 await remove_setting(
                     self._make_rest_request(),
-                    "process_strategy",
+                    key,
                     self._make_user(),
                     None,
                     MagicMock(),

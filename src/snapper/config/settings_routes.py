@@ -62,6 +62,7 @@ from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
 from snapper.application.notify.push_beta import serialize_push_beta_config
+from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
 from snapper.application.services.settings import get_settings_service
 from snapper.auth.dependencies import require_any_permission
 from snapper.auth.dependencies import require_permission
@@ -82,9 +83,15 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 
 def _require_general_setting(key: str) -> None:
-    """Reserve process rows for validated process configuration mutations."""
+    """Reserve process configuration and one-shot evidence for their writers."""
     if key.startswith(PROCESS_CONFIG_PREFIX):
         raise HTTPException(status_code=409, detail="Process settings require the process API")
+    if key.startswith(
+        (CASH_ATTESTATION_KEY_PREFIX, "oneshot-buy-", "oneshot-venue-", "loaded-cred-")
+    ):
+        raise HTTPException(
+            status_code=409, detail="One-shot evidence requires its dedicated writer"
+        )
 
 
 _REST_STREAM = "rest.control"

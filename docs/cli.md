@@ -173,6 +173,24 @@ snapper executor -e kraken
 snapper executor --exchange walutomat
 ```
 
+### `oneshot-attest-cash`
+
+Records the operator's verification that margin and borrow are disabled in
+Kraken for the exact credential revision loaded by the wallet's executor.
+Read the revision from the current `loaded-cred-<wallet-public-id>` setting.
+Use the `public_id` and offset-qualified `timestamp` in its `kraken` entry,
+then verify the corresponding key in Kraken before confirming.
+
+```bash
+snapper oneshot-attest-cash --wallet <wallet-public-id> \
+  --credential <credential-public-id> --credential-timestamp <timestamp> \
+  --confirm-margin-and-borrow-disabled
+```
+
+The command uses the configured database and refuses if the expected revision
+differs from the executor's witness. It stores only the public revision and
+the attestation time. Repeat the verification and attestation after rotation.
+
 ### `feed`
 
 Starts the direct Kraken market data publisher helper via WebSocket.

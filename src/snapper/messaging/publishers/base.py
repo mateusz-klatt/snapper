@@ -4934,6 +4934,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             origin=frame_origin,
             replay_window_start=frame_window_start,
             replay_window_end=frame_window_end,
+            source_at=message.venue_timestamp,
         )
         t_after_build = perf_counter_ns()
         probe.record("build_tick_model", t_after_build - t_after_topic)

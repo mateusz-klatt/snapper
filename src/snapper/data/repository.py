@@ -308,6 +308,7 @@ from snapper.data.models import MarketView
 from snapper.data.models import MarketViewSource
 from snapper.data.models import NotificationDevice
 from snapper.data.models import OAuthGrant
+from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Operator
 from snapper.data.models import Order
 from snapper.data.models import PairedExecutionGroup
@@ -45918,3 +45919,945 @@ class AndroidConfigurationStore:
             public_options_json=canonical,
             state=state,
         )
+
+
+@dataclass(frozen=True)
+class OneshotScope:
+    """Wallet, venue, and native symbol for one round-trip evidence read."""
+
+    wallet_public_id: str
+    exchange: str
+    instrument: str
+
+
+async def oneshot_setting_values(session: AsyncSession, key: str) -> list[str]:
+    """Return open setting values for one key.
+
+    Args:
+        session: Caller-owned transaction.
+        key: Setting key.
+
+    Returns:
+        Every open value. More than one means the setting is ambiguous.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(Setting.value).where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+            )
+        ).all()
+    )
+
+
+async def oneshot_current_setting(session: AsyncSession, key: str) -> Setting | None:
+    """Return one current plaintext setting used as one-shot evidence."""
+    return await session.scalar(
+        select(Setting).where(
+            Setting.key == key, Setting.known_to == KNOWN_TO_MAX, Setting.is_encrypted.is_(False)
+        )
+    )
+
+
+async def oneshot_recent_buy_probes(
+    session: AsyncSession, prefix: str, since: datetime
+) -> Sequence[Setting]:
+    """Return current BUY probe slots for the loaded credential, oldest first.
+
+    Args:
+        session: Caller-owned transaction.
+        prefix: Key prefix scoped to the loaded credential revision.
+        since: Earliest setting timestamp still eligible for observation.
+
+    Returns:
+        The active probe slots matching the scope and time bound.
+    """
+    return (
+        await session.scalars(
+            select(Setting)
+            .where(
+                Setting.key.startswith(prefix, autoescape=True),
+                Setting.known_to == KNOWN_TO_MAX,
+                Setting.timestamp >= since,
+            )
+            .order_by(Setting.timestamp)
+        )
+    ).all()
+
+
+async def oneshot_client_is_journaled(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str
+) -> bool:
+    """Return whether the wallet's current command belongs to a one-shot journal."""
+    found = await session.scalar(
+        select(OneshotRoundtripJournal.id)
+        .join(
+            TradeCommand,
+            or_(
+                TradeCommand.public_id == OneshotRoundtripJournal.buy_command_public_id,
+                TradeCommand.public_id == OneshotRoundtripJournal.sell_command_public_id,
+            ),
+        )
+        .where(
+            TradeCommand.client_order_id == client_order_id,
+            TradeCommand.wallet_public_id == wallet_public_id,
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            OneshotRoundtripJournal.wallet_public_id == wallet_public_id,
+        )
+    )
+    return found is not None
+
+
+async def oneshot_instrument_ids(session: AsyncSession, native: str, exchange: str) -> list[str]:
+    """Return open instrument ids for one native symbol and exchange.
+
+    Args:
+        session: Caller-owned transaction.
+        native: Native symbol.
+        exchange: Exchange name.
+
+    Returns:
+        Matching open instrument public ids.
+    """
+    symbol_ids = select(Symbol.public_id).where(
+        Symbol.native_symbol == native,
+        Symbol.known_to == KNOWN_TO_MAX,
+    )
+    rows = (
+        await session.scalars(
+            select(Instrument.public_id).where(
+                Instrument.symbol_public_id.in_(symbol_ids),
+                Instrument.exchange == exchange,
+                Instrument.known_to == KNOWN_TO_MAX,
+            )
+        )
+    ).all()
+    return [str(row) for row in rows]
+
+
+async def oneshot_open_specs(session: AsyncSession, instrument_id: str) -> list[InstrumentSpec]:
+    """Return open instrument specs for one instrument id.
+
+    Args:
+        session: Caller-owned transaction.
+        instrument_id: Instrument public id.
+
+    Returns:
+        Open spec rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(InstrumentSpec).where(
+                    InstrumentSpec.instrument_public_id == instrument_id,
+                    InstrumentSpec.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_create_command(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str, exchange: str
+) -> TradeCommand | None:
+    """Return the exact open CREATE whose material the executor verified.
+
+    Args:
+        session: Caller-owned transaction.
+        client_order_id: Client order id.
+        wallet_public_id: Full executor wallet id.
+        exchange: Executor venue.
+
+    Returns:
+        The open create or submit command, or None when it is absent.
+
+    Raises:
+        MultipleResultsFound: Multiple active creates match the same identity.
+    """
+    result = await session.execute(
+        select(TradeCommand).where(
+            TradeCommand.client_order_id == client_order_id,
+            TradeCommand.wallet_public_id == wallet_public_id,
+            TradeCommand.exchange == exchange,
+            TradeCommand.command_type.in_(_LIFECYCLE_FOLD_COMMAND_TYPES),
+            TradeCommand.known_to == KNOWN_TO_MAX,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def oneshot_journal_for_command(
+    session: AsyncSession, command_public_id: str
+) -> OneshotRoundtripJournal | None:
+    """Lock the journal row whose buy or sell command is one public id.
+
+    Args:
+        session: Caller-owned transaction.
+        command_public_id: Trade command public id.
+
+    Returns:
+        The journal row, or None when the command is not a one-shot leg.
+    """
+    return await session.scalar(
+        select(OneshotRoundtripJournal)
+        .where(
+            or_(
+                OneshotRoundtripJournal.buy_command_public_id == command_public_id,
+                OneshotRoundtripJournal.sell_command_public_id == command_public_id,
+            )
+        )
+        .with_for_update()
+    )
+
+
+async def oneshot_open_checkpoints(
+    session: AsyncSession, shard_key: str, wallet_public_id: str
+) -> list[TradeProjectionCheckpoint]:
+    """Return open checkpoints for one shard and full wallet id.
+
+    Args:
+        session: Caller-owned transaction.
+        shard_key: Canonical shard key.
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        Open rows. A closed row is not returned, including one whose
+        ``known_to`` is a future finite timestamp.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(TradeProjectionCheckpoint).where(
+                    TradeProjectionCheckpoint.shard_key == shard_key,
+                    TradeProjectionCheckpoint.wallet_public_id == wallet_public_id,
+                    TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_live_command_count(
+    session: AsyncSession,
+    scope: OneshotScope,
+    exclude_public_id: str | None,
+    terminal: tuple[str, ...],
+) -> int:
+    """Count non-terminal live commands in one scope.
+
+    Args:
+        session: Caller-owned transaction.
+        scope: Wallet, exchange, and instrument.
+        exclude_public_id: Command id to leave out, such as this leg.
+        terminal: Statuses that are no longer live.
+
+    Returns:
+        The number of other live commands.
+    """
+    statement = (
+        select(func.count())
+        .select_from(TradeCommand)
+        .where(
+            TradeCommand.wallet_public_id == scope.wallet_public_id,
+            TradeCommand.exchange == scope.exchange,
+            TradeCommand.instrument == scope.instrument,
+            TradeCommand.mode == "live",
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            TradeCommand.status.not_in(terminal),
+        )
+    )
+    if exclude_public_id is not None:
+        statement = statement.where(TradeCommand.public_id != exclude_public_id)
+    return int(await session.scalar(statement) or 0)
+
+
+async def oneshot_live_order_count(
+    session: AsyncSession,
+    wallet_public_id: str,
+    instrument_id: str,
+    exclude_client_id: str | None,
+    terminal: tuple[str, ...],
+) -> int:
+    """Count non-terminal live orders for one wallet and instrument.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        instrument_id: Instrument public id.
+        exclude_client_id: Client order id to leave out.
+        terminal: Statuses that are no longer live.
+
+    Returns:
+        The number of other live orders.
+    """
+    statement = (
+        select(func.count())
+        .select_from(Order)
+        .where(
+            Order.wallet_public_id == wallet_public_id,
+            Order.instrument_public_id == instrument_id,
+            Order.mode == "live",
+            Order.known_to == KNOWN_TO_MAX,
+            Order.status.not_in(terminal),
+        )
+    )
+    if exclude_client_id is not None:
+        statement = statement.where(
+            or_(Order.client_order_id.is_(None), Order.client_order_id != exclude_client_id)
+        )
+    return int(await session.scalar(statement) or 0)
+
+
+async def oneshot_live_venue_count(
+    session: AsyncSession,
+    scope: OneshotScope,
+    exclude_command_id: str | None,
+    exclude_client_id: str | None,
+    terminal: tuple[str, ...],
+) -> int:
+    """Count venue identities whose newest event is still unresolved.
+
+    Events and orders without a command id stay in the count. A row is
+    left out only when its command id or client order id positively
+    matches the leg being excluded.
+
+    Args:
+        session: Caller-owned transaction.
+        scope: Wallet, exchange, and instrument.
+        exclude_command_id: Command id to leave out.
+        exclude_client_id: Client order id to leave out.
+        terminal: Statuses that resolve a venue event.
+
+    Returns:
+        The number of other unresolved venue identities.
+    """
+    identity = func.coalesce(
+        VenueEvent.command_public_id.cast(Text),
+        VenueEvent.client_order_id,
+        VenueEvent.public_id.cast(Text),
+    )
+    latest_rows = select(
+        identity.label("identity"),
+        func.max(VenueEvent.id).label("max_id"),
+    ).where(
+        VenueEvent.wallet_public_id == scope.wallet_public_id,
+        VenueEvent.exchange == scope.exchange,
+        VenueEvent.instrument == scope.instrument,
+        VenueEvent.mode == "live",
+        VenueEvent.known_to == KNOWN_TO_MAX,
+        ~_oneshot_superseded_acceptance(),
+    )
+    owned = []
+    if exclude_command_id is not None:
+        owned.append(
+            and_(
+                VenueEvent.command_public_id.is_not(None),
+                VenueEvent.command_public_id == exclude_command_id,
+            )
+        )
+    if exclude_client_id is not None:
+        owned.append(
+            and_(
+                VenueEvent.client_order_id.is_not(None),
+                VenueEvent.client_order_id == exclude_client_id,
+            )
+        )
+    if owned:
+        latest_rows = latest_rows.where(~or_(*owned))
+    latest = latest_rows.group_by(identity).subquery()
+    unresolved = VenueEvent.status.is_(None) | VenueEvent.status.not_in(terminal)
+    count = await session.scalar(
+        select(func.count())
+        .select_from(VenueEvent)
+        .join(latest, VenueEvent.id == latest.c.max_id)
+        .where(unresolved)
+    )
+    return int(count or 0)
+
+
+async def oneshot_open_commands(session: AsyncSession, public_id: str) -> list[TradeCommand]:
+    """Return open commands for one public id.
+
+    Args:
+        session: Caller-owned transaction.
+        public_id: Command public id.
+
+    Returns:
+        Open command rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(TradeCommand).where(
+                    TradeCommand.public_id == public_id,
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_orders(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str
+) -> list[Order]:
+    """Return open orders for one client order id and wallet.
+
+    Args:
+        session: Caller-owned transaction.
+        client_order_id: Client order id.
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        Open order rows.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(Order).where(
+                    Order.client_order_id == client_order_id,
+                    Order.wallet_public_id == wallet_public_id,
+                    Order.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_open_executions(
+    session: AsyncSession, client_order_id: str, wallet_public_id: str
+) -> list[Execution]:
+    """Return open fills for the orders of one client order id and wallet.
+
+    Args:
+        session: Caller-owned transaction.
+        client_order_id: Client order id.
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        Open execution rows.
+    """
+    order_ids = select(Order.public_id).where(
+        Order.client_order_id == client_order_id,
+        Order.wallet_public_id == wallet_public_id,
+        Order.known_to == KNOWN_TO_MAX,
+    )
+    return list(
+        (
+            await session.scalars(
+                select(Execution).where(
+                    Execution.order_public_id.in_(order_ids),
+                    Execution.wallet_public_id == wallet_public_id,
+                    Execution.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_max_venue_event_id(session: AsyncSession, command_public_id: str) -> int | None:
+    """Return the newest open venue-event id stored under a command id.
+
+    Production fills often omit the command id. Callers that judge a leg
+    use :func:`oneshot_leg_fill_events`, which also matches the client
+    order id, wallet, and shard.
+
+    Args:
+        session: Caller-owned transaction.
+        command_public_id: Command public id.
+
+    Returns:
+        The maximum event id, or None when the command has no open event.
+    """
+    value = await session.scalar(
+        select(func.max(VenueEvent.id)).where(
+            VenueEvent.command_public_id == command_public_id,
+            VenueEvent.known_to == KNOWN_TO_MAX,
+        )
+    )
+    if value is None:
+        return None
+    return int(value)
+
+
+async def _pinned_leg_exchange_order_id(
+    session: AsyncSession,
+    wallet_public_id: str,
+    client_order_id: str,
+    command_public_id: str,
+) -> tuple[bool, str | None]:
+    """Resolve and cross-check the pinned venue order id for one leg.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        client_order_id: Client order id of the leg.
+        command_public_id: Command public id of the leg.
+
+    Returns:
+        ``(False, None)`` when command/order identity is ambiguous or
+        contradictory, otherwise ``(True, exchange_order_id)``.
+    """
+    commands = await oneshot_open_commands(session, command_public_id)
+    if len(commands) > 1:
+        return False, None
+    cmd_eid: str | None = None
+    if len(commands) == 1:
+        command = commands[0]
+        if (
+            command.wallet_public_id != wallet_public_id
+            or command.client_order_id != client_order_id
+        ):
+            return False, None
+        cmd_eid = command.exchange_order_id or None
+    orders = await oneshot_open_orders(session, client_order_id, wallet_public_id)
+    if len(orders) > 1:
+        return False, None
+    order_eid = (orders[0].exchange_order_id or None) if orders else None
+    if cmd_eid is not None and order_eid is not None and cmd_eid != order_eid:
+        return False, None
+    return True, order_eid or cmd_eid
+
+
+async def oneshot_leg_fill_events(
+    session: AsyncSession,
+    wallet_public_id: str,
+    shard_key: str,
+    client_order_id: str,
+    command_public_id: str,
+) -> list[VenueEvent]:
+    """Return consumed-candidate fills pinned to one leg's identity.
+
+    Requires agreement on wallet, shard, client order id (never accepting a
+    conflicting client or command id), and the resolved venue order id when
+    pinned on the order or command (or absent venue order id otherwise), plus a
+    non-empty execution id.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        shard_key: Canonical shard key.
+        client_order_id: Client order id of the leg.
+        command_public_id: Command public id of the leg.
+
+    Returns:
+        Open fill events for that identity.
+    """
+    valid, pinned_eid = await _pinned_leg_exchange_order_id(
+        session, wallet_public_id, client_order_id, command_public_id
+    )
+    if not valid:
+        return []
+    owned = and_(
+        or_(
+            VenueEvent.client_order_id == client_order_id,
+            and_(
+                VenueEvent.client_order_id.is_(None),
+                VenueEvent.command_public_id == command_public_id,
+            ),
+        ),
+        or_(
+            VenueEvent.command_public_id.is_(None),
+            VenueEvent.command_public_id == command_public_id,
+        ),
+    )
+    venue_filter = (
+        VenueEvent.exchange_order_id == pinned_eid
+        if pinned_eid is not None
+        else VenueEvent.exchange_order_id.is_(None)
+    )
+    return list(
+        (
+            await session.scalars(
+                select(VenueEvent).where(
+                    VenueEvent.wallet_public_id == wallet_public_id,
+                    VenueEvent.shard_key == shard_key,
+                    VenueEvent.mode == "live",
+                    VenueEvent.known_to == KNOWN_TO_MAX,
+                    VenueEvent.event_type.in_(("fill_observed", "fill")),
+                    VenueEvent.exec_id.is_not(None),
+                    VenueEvent.exec_id != "",
+                    owned,
+                    venue_filter,
+                )
+            )
+        ).all()
+    )
+
+
+def _oneshot_superseded_acceptance() -> ColumnElement[bool]:
+    """Recognize a healed acceptance already covered by its terminal fill.
+
+    Require the same wallet, shard, side, and both order identities. The
+    earlier fill stays in the scope watermark until the checkpoint consumes it.
+    """
+    fill = aliased(VenueEvent)
+    terminal_fill = (
+        select(1)
+        .where(
+            fill.id < VenueEvent.id,
+            fill.wallet_public_id == VenueEvent.wallet_public_id,
+            fill.shard_key == VenueEvent.shard_key,
+            fill.exchange == VenueEvent.exchange,
+            fill.instrument == VenueEvent.instrument,
+            fill.mode == VenueEvent.mode,
+            fill.side == VenueEvent.side,
+            fill.client_order_id == VenueEvent.client_order_id,
+            fill.client_order_id != "",
+            fill.exchange_order_id == VenueEvent.exchange_order_id,
+            fill.exchange_order_id != "",
+            or_(
+                fill.command_public_id.is_(None),
+                VenueEvent.command_public_id.is_(None),
+                fill.command_public_id == VenueEvent.command_public_id,
+            ),
+            fill.known_to == KNOWN_TO_MAX,
+            fill.event_type.in_(("fill_observed", "fill")),
+            fill.status == "filled",
+            fill.exec_id != "",
+            fill.fill_size > 0,
+        )
+        .correlate(VenueEvent)
+        .exists()
+    )
+    return and_(VenueEvent.event_type == "order_accepted", terminal_fill)
+
+
+async def oneshot_scope_venue_max_id(
+    session: AsyncSession, wallet_public_id: str, exchange: str, instrument: str
+) -> int | None:
+    """Return the newest event requiring coverage by the scope checkpoint.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+        instrument: Native instrument.
+
+    Returns:
+        The maximum event id, or None when the scope has no open event.
+    """
+    value = await session.scalar(
+        select(func.max(VenueEvent.id)).where(
+            VenueEvent.wallet_public_id == wallet_public_id,
+            VenueEvent.exchange == exchange,
+            VenueEvent.instrument == instrument,
+            VenueEvent.mode == "live",
+            VenueEvent.known_to == KNOWN_TO_MAX,
+            ~_oneshot_superseded_acceptance(),
+        )
+    )
+    if value is None:
+        return None
+    return int(value)
+
+
+def loaded_credential_setting_key(wallet_public_id: str) -> str:
+    """Return the settings key for one wallet's loaded credential witness.
+
+    Args:
+        wallet_public_id: Full wallet id.
+
+    Returns:
+        A key that fits the settings column.
+    """
+    return f"loaded-cred-{wallet_public_id}"
+
+
+def _parse_loaded_credential_entry(raw: str, exchange: str) -> tuple[str, datetime] | None:
+    """Decode one exchange revision from the loaded credential witness JSON.
+
+    Args:
+        raw: JSON text stored on the active witness row.
+        exchange: Exchange name to look up.
+
+    Returns:
+        The credential public id and timezone-aware timestamp, or None when invalid.
+    """
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    item = payload.get(exchange)
+    if not isinstance(item, dict):
+        return None
+    public_id = item.get("public_id")
+    raw_time = item.get("timestamp")
+    if not isinstance(public_id, str) or not public_id or not isinstance(raw_time, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw_time)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return public_id, stamp
+
+
+async def read_loaded_credential_witness(
+    session: AsyncSession, wallet_public_id: str, exchange: str
+) -> tuple[str, datetime] | None:
+    """Return the credential revision the executor loaded for one wallet.
+
+    Re-reads when a concurrent SCD2 witness replacement (such as another
+    exchange updating the shared wallet setting) causes a PostgreSQL
+    ``READ COMMITTED`` ``FOR SHARE`` wait to return empty after the prior
+    version closes.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        The public id and timestamp, or None when the witness is missing
+        or unreadable.
+    """
+    key = loaded_credential_setting_key(wallet_public_id)
+    stmt = (
+        select(Setting)
+        .where(Setting.key == key, Setting.known_to == KNOWN_TO_MAX)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    row: Setting | None = None
+    for _ in range(_SCD2_MAX_ATTEMPTS + 1):
+        row = await session.scalar(stmt)
+        if row is not None:
+            break
+    if row is None:
+        return None
+    return _parse_loaded_credential_entry(row.value, exchange)
+
+
+def _loaded_credential_payload(raw: str) -> dict[str, dict[str, str]]:
+    """Return the exchange map stored in a loaded-credential witness.
+
+    Args:
+        raw: JSON text from the settings row.
+
+    Returns:
+        Exchange name to public id and timestamp. Unreadable text is empty.
+    """
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    payload: dict[str, dict[str, str]] = {}
+    for name, item in parsed.items():
+        if not isinstance(name, str) or not isinstance(item, dict):
+            continue
+        public_id = item.get("public_id")
+        stamp = item.get("timestamp")
+        if isinstance(public_id, str) and isinstance(stamp, str):
+            payload[name] = {"public_id": public_id, "timestamp": stamp}
+    return payload
+
+
+async def write_loaded_credential_witness(
+    repository: SQLAlchemyRepository,
+    wallet_public_id: str,
+    exchange: str,
+    public_id: str,
+    timestamp: datetime,
+) -> None:
+    """Persist the credential revision an executor loaded at startup.
+
+    Args:
+        repository: Repository that owns settings.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+        public_id: Loaded credential public id.
+        timestamp: Loaded credential timestamp.
+    """
+    key = loaded_credential_setting_key(wallet_public_id)
+    entry = {"public_id": public_id, "timestamp": timestamp.isoformat()}
+
+    def decide(existing: Setting | None) -> Mapping[str, object] | None:
+        """Merge this exchange revision under the active SCD2 row lock."""
+        payload = _loaded_credential_payload(existing.value) if existing is not None else {}
+        if existing is not None and payload.get(exchange) == entry:
+            return None
+        payload[exchange] = entry
+        return {
+            "public_id": str(uuid7()),
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "key": key,
+            "value": json.dumps(payload, sort_keys=True),
+            "category": "execution",
+        }
+
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        result = await upsert_scd2(
+            session,
+            Scd2UpsertSpec(
+                model=Setting,
+                match_filters=[Setting.key == key],
+                bus_time=timestamp,
+                decide=decide,
+                active_only=True,
+            ),
+        )
+        if result.outcome != "unchanged":
+            await session.commit()
+
+
+async def oneshot_cash_attested_at(session: AsyncSession, key: str, value: str) -> datetime | None:
+    """Lock the matching current operator attestation and return its timestamp."""
+    return await session.scalar(
+        select(Setting.timestamp)
+        .where(
+            Setting.key == key,
+            Setting.known_to == KNOWN_TO_MAX,
+            Setting.value == value,
+            Setting.is_encrypted.is_(False),
+        )
+        .with_for_update(read=True)
+    )
+
+
+async def oneshot_current_cash_balances(
+    session: AsyncSession,
+    wallet_public_id: str,
+    exchange: str,
+    attested_at: datetime,
+    now: datetime,
+) -> str | None:
+    """Return fresh private balances with no margin positions after the attestation.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+        attested_at: When the current loaded credential was attested.
+        now: Time at which the entry may be claimed or admitted.
+
+    Returns:
+        The current private balance JSON, or None without positive evidence.
+    """
+    return await session.scalar(
+        select(VenueAccountState.balances_json).where(
+            VenueAccountState.wallet_public_id == wallet_public_id,
+            VenueAccountState.exchange == exchange,
+            VenueAccountState.mode == "live",
+            VenueAccountState.known_to == KNOWN_TO_MAX,
+            VenueAccountState.sync_status == "observed",
+            VenueAccountState.balance_status == "observed",
+            VenueAccountState.position_status == "observed",
+            VenueAccountState.open_positions_json == "[]",
+            VenueAccountState.balance_observed_at >= attested_at,
+            VenueAccountState.balance_observed_at <= now,
+            VenueAccountState.position_observed_at >= attested_at,
+            VenueAccountState.position_observed_at <= now,
+            VenueAccountState.authoritative_until >= now,
+        )
+    )
+
+
+async def oneshot_anchor_statuses(
+    session: AsyncSession, wallet_public_id: str, exchange: str
+) -> list[str]:
+    """Return open spot-anchor margin statuses for one wallet and exchange.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        Open margin statuses.
+    """
+    return list(
+        (
+            await session.scalars(
+                select(PortfolioSpotReconciliationAnchor.margin_status).where(
+                    PortfolioSpotReconciliationAnchor.wallet_public_id == wallet_public_id,
+                    PortfolioSpotReconciliationAnchor.exchange == exchange,
+                    PortfolioSpotReconciliationAnchor.mode == "live",
+                    PortfolioSpotReconciliationAnchor.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+    )
+
+
+async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exchange: str) -> int:
+    """Count open leverage, borrow, or rollover evidence for one wallet.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        exchange: Exchange name.
+
+    Returns:
+        The number of open margin signals. Zero means none were found.
+    """
+    leveraged_commands = await session.scalar(
+        select(func.count())
+        .select_from(TradeCommand)
+        .where(
+            TradeCommand.wallet_public_id == wallet_public_id,
+            TradeCommand.exchange == exchange,
+            TradeCommand.mode == "live",
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            TradeCommand.leverage.is_not(None),
+        )
+    )
+    command_count = int(leveraged_commands or 0)
+    if command_count:
+        return command_count
+    leveraged_orders = await session.scalar(
+        select(func.count())
+        .select_from(Order)
+        .join(Instrument, Instrument.public_id == Order.instrument_public_id)
+        .where(
+            Order.wallet_public_id == wallet_public_id,
+            Order.mode == "live",
+            Order.known_to == KNOWN_TO_MAX,
+            Order.leverage.is_not(None),
+            Instrument.exchange == exchange,
+            Instrument.known_to == KNOWN_TO_MAX,
+        )
+    )
+    order_count = int(leveraged_orders or 0)
+    if order_count:
+        return order_count
+    accruals = await session.scalar(
+        select(func.count())
+        .select_from(AccrualLedger)
+        .where(
+            AccrualLedger.wallet_public_id == wallet_public_id,
+            AccrualLedger.exchange == exchange,
+            AccrualLedger.mode == "live",
+            AccrualLedger.known_to == KNOWN_TO_MAX,
+            AccrualLedger.accrual_type.in_(("borrow", "rollover")),
+        )
+    )
+    return int(accruals or 0)
+
+
+async def oneshot_halt_count(session: AsyncSession, wallet_public_id: str, strategy_id: str) -> int:
+    """Count open paired-execution halts for one wallet and strategy.
+
+    Args:
+        session: Caller-owned transaction.
+        wallet_public_id: Full wallet id.
+        strategy_id: Strategy name stored on the halt.
+
+    Returns:
+        The number of open halt rows.
+    """
+    count = await session.scalar(
+        select(func.count())
+        .select_from(PairedExecutionHalt)
+        .where(
+            PairedExecutionHalt.wallet_public_id == wallet_public_id,
+            PairedExecutionHalt.strategy_id == strategy_id,
+            PairedExecutionHalt.known_to == KNOWN_TO_MAX,
+        )
+    )
+    return int(count or 0)

@@ -71,6 +71,92 @@ and commands submitted before the cap was deployed. Enable each live strategy
 after its cap and wallet scope are valid. A live configuration without a valid
 cap cannot be enabled or started.
 
+## One-shot round trip
+
+`OneShotRoundtrip` buys one configured base quantity and sells that quantity
+once. The managed process is registered disabled. An operator enables a named
+run only after choosing a fresh strategy name, one Kraken spot output, a
+wallet, an operator, `params.quantity`, and `parameters.max_order_base_qty`.
+The quantity has to be greater than zero and at most one, aligned to the
+venue lot, at least the venue minimum, and no larger than the cap. The
+strategy requires live tick quotes for that output before it can buy. It
+also accepts live trades as reference marks. It does not reassert targets
+and is omitted from backtest selection.
+
+The journal stores one row per strategy name. Its phases are `buy_sent`,
+`buy_filled`, `sell_sent`, and `done`. A finished row keeps the outcome
+`success` or `incident`. The strategy writes the phase, the signal id, the
+deadline, and the signal row in one transaction, then publishes that
+committed signal. A lost or ambiguous publish is not retried, and the claim
+still counts. Each leg expires three minutes after it was claimed. A filled
+buy stores the execution identity, the checkpoint watermark, and the proven
+long before the exit deadline starts. Success requires both command ids and
+that buy proof. A sell command is stored only with its sell signal and exit
+deadline. The quantity and the cap are finite decimals, the quantity is
+greater than zero and at most one, the cap is at least the quantity, and
+both texts fit the journal columns.
+
+The strategy does not retry a leg and does not cancel a working venue order.
+A partial fill, rejection, halt, stale price, cash-proof failure, leftover
+inventory, or deadline finishes the row as `done` with outcome `incident`.
+The process then stays idle until an operator disables it. The operator
+reconciles any remaining order or inventory, including a fill that arrives
+after the deadline. Cancelling a venue order that is still working is a
+separate operator action. Downgrading the journal migration refuses while
+any row exists. Dropping those rows would make a strategy name that already
+traded look unstarted after the table is created again. Reconcile the
+exposure first, then remove the journal row explicitly if the empty table
+should be dropped.
+
+The entry is one marketable limit buy. Its ceiling is the observed live
+best ask plus 1%, rounded down to the venue price increment. An aligned
+price below the observed ask leaves the strategy idle. The quote balance
+must cover the full limit notional plus fees. The journal pins that price
+and the venue timestamp for admission. The executor refuses the buy before
+it reaches Kraken if the venue adapter cannot confirm that its formatted
+limit equals the journaled price. A price move or partial fill can leave a
+remainder at the venue for the operator to reconcile.
+
+The exit is one market sell with no leverage and `reduce_only` left false.
+The executor publishes the credential revision it loaded at startup. Verify
+that margin and borrow are disabled for that key in Kraken and run
+[`snapper oneshot-attest-cash`](cli.md#oneshot-attest-cash) before enabling the
+strategy. The buy claim pins the attested revision, and both legs check the
+loaded revision again before venue submit. The buy requires a current private
+account observation taken after the attestation, with free quote funds, zero
+base inventory and no margin positions. The sell requires the same attested
+revision and absence of leverage or borrow evidence.
+Both orders request quote-currency fees with Kraken's `fciq` flag. The
+executor verifies the actual fee debits from Kraken's trade and ledger
+records. A base-asset or other non-quote fee stops the run. The key needs
+permission to query open orders and trades, closed orders and trades, and
+ledger entries.
+
+Before claiming the buy, the executor must verify that the instrument has
+no open orders on Kraken using the attested credential revision. An unknown
+or unavailable result leaves the unstarted strategy idle. Exit and
+completion checks ignore the filled leg's own venue order ID and confirm
+other or unclassifiable orders with a second read before recording an
+incident. Proof expires after ten seconds; a busy lock or timeout does not
+revoke it early. These private reads use direct executor egress only. The
+local scope must also have no other live order or unresolved venue event.
+The checkpoint must cover the fills and all unresolved lifecycle evidence.
+A late acceptance for an already covered terminal fill does not invalidate it.
+
+A price used for a claim has to come from a live tick or trade topic for
+the pinned venue and instrument. Its age is the venue time: `executed_at`
+on a trade, and the venue source time on a tick. A missing or future venue
+time is rejected. The venue age is checked again immediately before publish
+and in the BUY admission transaction. An expired claimed quote records a
+`price-stale` incident.
+A fresh wallet with no checkpoint can start when its current account
+observation proves a funded flat cash scope, its loaded revision is attested,
+and the scope has no venue history or live orders.
+The claim then records a flat zero checkpoint. Any venue history blocks
+that bootstrap. Downgrade takes a write-excluding lock before it counts
+journal rows and holds that lock through the drop. It still refuses while
+any row exists.
+
 ## Creating Strategies
 
 ### Basic Structure

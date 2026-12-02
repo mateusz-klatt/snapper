@@ -168,6 +168,7 @@ from snapper.cli.kraken_spot_trade_import import import_kraken_spot_trades
 from snapper.cli.kraken_spot_trade_recovery import PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT
 from snapper.cli.kraken_spot_trade_recovery import plan_kraken_spot_trade_recovery
 from snapper.cli.mcp_oauth import mcp_oauth_app
+from snapper.cli.oneshot_cash_attestation import oneshot_attest_cash
 from snapper.cli.pnl_minimum_activation_gate import pnl_minimum_gate_app
 from snapper.cli.synthesized_candle_rebuild import rebuild_synthesized_candles
 from snapper.cli.token_preflight import token_app
@@ -227,6 +228,7 @@ from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.strategies.cointegration import CointegrationPairs
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
 from snapper.strategies.macd import MACDCrossover
+from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from snapper.strategies.rsi import RSIReversion
 
 _egress_main: Callable[[list[str] | None], int] | None = None
@@ -236,7 +238,13 @@ try:
 except ImportError as exc:
     _egress_import_error = exc
 
-_REGISTERED_STRATEGIES = (RSIReversion, MACDCrossover, CointegrationPairs, HeartbeatConsult)
+_REGISTERED_STRATEGIES = (
+    RSIReversion,
+    MACDCrossover,
+    CointegrationPairs,
+    HeartbeatConsult,
+    OneShotRoundtrip,
+)
 
 _FORCE_UPDATE_HELP = "Force update even if recently updated"
 _CLI_SYMBOL_SOURCE_ALL_MAPPED = "all mapped"
@@ -3198,6 +3206,7 @@ app.command(name="import-kraken-spot-trades", context_settings=IMPORT_KRAKEN_SPO
 app.command(name="retire-accruals")(retire_accruals)
 app.command(name="retire-trade-projection-checkpoints")(retire_trade_projection_checkpoints)
 app.command(name="repair-cancel-targets")(repair_cancel_targets)
+app.command(name="oneshot-attest-cash")(oneshot_attest_cash)
 app.add_typer(annulment_app, name="annulment")
 app.add_typer(daily_partitions_app, name="daily-partitions")
 app.add_typer(fx_proofs_app, name="fx-proofs")

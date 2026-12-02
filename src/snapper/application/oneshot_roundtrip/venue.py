@@ -1,0 +1,448 @@
+"""Collect recent open-order and ledger evidence on the loaded private client."""
+
+import asyncio
+from collections.abc import Callable
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from hashlib import sha256
+from typing import Literal
+from typing import Protocol
+from uuid import uuid7
+
+from loguru import logger
+from pydantic import AwareDatetime
+from pydantic import BaseModel
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_FILLED
+from snapper.application.oneshot_roundtrip.constants import PHASE_SELL_SENT
+from snapper.application.oneshot_roundtrip.constants import stored_decimal
+from snapper.application.oneshot_roundtrip.evidence import command_by_public_id
+from snapper.application.oneshot_roundtrip.records import RoundtripRequest
+from snapper.config.credentials import CredentialVersion
+from snapper.data.models import OneshotRoundtripJournal
+from snapper.data.models import Setting
+from snapper.data.repository import Scd2UpsertSpec
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import begin_scd2_write
+from snapper.data.repository import oneshot_client_is_journaled
+from snapper.data.repository import oneshot_current_setting
+from snapper.data.repository import oneshot_open_orders
+from snapper.data.repository import oneshot_recent_buy_probes
+from snapper.data.repository import upsert_scd2
+
+_MAX_AGE = timedelta(seconds=10)
+_REFRESH_AGE = timedelta(seconds=5)
+_READ_TIMEOUT = 4.0
+_INCIDENTS = frozenset({"open-order", "fee-asset"})
+VenueVerdict = Literal["ready", "waiting", "open-order", "fee-asset"]
+
+
+class OneShotVenue(Protocol):
+    """Private account reads supported by the Kraken spot executor."""
+
+    async def has_oneshot_open_orders(
+        self, instrument: str, filled_order_id: str | None = None
+    ) -> bool:
+        """Report open orders in scope other than the verified filled leg.
+
+        Args:
+            instrument: Native symbol for the journaled scope.
+            filled_order_id: Completed order the venue may still list as open.
+
+        Returns:
+            True when the private account has another open order in scope
+            or returns an order that cannot be classified.
+        """
+        ...
+
+    async def verify_oneshot_quote_fees(
+        self, exchange_order_id: str, instrument: str, quantity: Decimal
+    ) -> bool | None:
+        """Verify ledger fee debits for the complete filled order.
+
+        Args:
+            exchange_order_id: Venue identifier of the completed order.
+            instrument: Native symbol identifying the quote currency.
+            quantity: Exact filled base quantity the ledger evidence must cover.
+
+        Returns:
+            True for complete quote-only fees, False for a proven nonquote fee,
+            or None when the venue evidence remains incomplete.
+        """
+        ...
+
+
+class VenueObservation(BaseModel):
+    """The latest private observation for one journaled command."""
+
+    command_id: str
+    checked_at: AwareDatetime
+    verdict: VenueVerdict
+
+
+class BuyVenueProbe(BaseModel):
+    """Pending or completed pre-claim read in a credential-bound setting."""
+
+    instrument: str
+    checked_at: AwareDatetime
+    verdict: Literal["requested", "ready", "open-order"]
+
+
+@dataclass(frozen=True)
+class _VenueTarget:
+    """One filled command and its venue order to verify."""
+
+    journal_id: int
+    command_id: str
+    exchange_order_id: str
+    instrument: str
+    quantity: Decimal
+
+
+async def is_oneshot_client(
+    repository: SQLAlchemyRepository, client_order_id: str, wallet_public_id: str
+) -> bool:
+    """Return whether the durable journal owns this client order.
+
+    Args:
+        repository: Execution repository.
+        client_order_id: Client id of the venue order.
+        wallet_public_id: Full executor wallet id.
+
+    Returns:
+        True when either journal leg owns the command.
+    """
+    async with repository.session() as session:
+        return await oneshot_client_is_journaled(session, client_order_id, wallet_public_id)
+
+
+def _key(journal_id: int) -> str:
+    """Return the durable observation slot for one journal."""
+    return f"oneshot-venue-{journal_id}"
+
+
+def _buy_prefix(wallet: str, exchange: str, revision: tuple[str, datetime]) -> str:
+    """Scope pending work to the exact credential and keep setting keys under 64 bytes."""
+    stamp = revision[1].astimezone(UTC).isoformat()
+    scope = f"{wallet}:{exchange}:{revision[0]}:{stamp}"
+    return f"oneshot-buy-{sha256(scope.encode()).hexdigest()[:24]}-"
+
+
+def _buy_key(prefix: str, instrument: str) -> str:
+    """Identify the per-instrument slot under one credential revision."""
+    return prefix + sha256(instrument.encode()).hexdigest()[:24]
+
+
+def _setting_values(key: str, value: str) -> Mapping[str, object]:
+    """Build the payload shared by the private evidence settings."""
+    return {
+        "key": key,
+        "value": value,
+        "category": "execution",
+        "session_id": str(uuid7()),
+        "sequence_id": 1,
+    }
+
+
+async def _write_observation(
+    session: AsyncSession,
+    key: str,
+    now: datetime,
+    decide: Callable[[Setting | None], Mapping[str, object] | None],
+) -> None:
+    """Commit a conditional observation write in a reserved transaction."""
+    await upsert_scd2(
+        session,
+        Scd2UpsertSpec(
+            model=Setting,
+            match_filters=[Setting.key == key],
+            bus_time=now,
+            decide=decide,
+            active_only=True,
+        ),
+    )
+    await session.commit()
+
+
+def _buy_probe(row: Setting | None) -> BuyVenueProbe | None:
+    """Reject missing, encrypted, or unparseable pre-claim work."""
+    if row is None or row.is_encrypted:
+        return None
+    try:
+        return BuyVenueProbe.model_validate_json(row.value)
+    except ValidationError:
+        return None
+
+
+def _live_buy_probe(row: Setting | None, instrument: str, now: datetime) -> BuyVenueProbe | None:
+    """Return a current request or result for the specified instrument."""
+    probe = _buy_probe(row)
+    if probe is None or probe.instrument != instrument:
+        return None
+    max_age = _REFRESH_AGE if probe.verdict == "open-order" else _MAX_AGE
+    return probe if timedelta(0) <= now - probe.checked_at <= max_age else None
+
+
+async def require_buy_venue_read(
+    session: AsyncSession, request: RoundtripRequest, revision: tuple[str, datetime], now: datetime
+) -> bool:
+    """Return whether a current pre-buy proof is clear, or enqueue a private read.
+
+    Args:
+        session: Reserved claim transaction; commits only the probe when it enqueues one.
+        request: Locally admissible scope awaiting a BUY claim.
+        revision: The loaded and attested credential revision.
+        now: Time after the claim acquired the write lock.
+
+    Returns:
+        True only for a recent positive OpenOrders result of the exact scope.
+    """
+    prefix = _buy_prefix(request.wallet_public_id, request.exchange, revision)
+    key = _buy_key(prefix, request.instrument)
+    row = await oneshot_current_setting(session, key)
+    current = _live_buy_probe(row, request.instrument, now)
+    if current is not None:
+        return current.verdict == "ready"
+
+    def decide(existing: Setting | None) -> Mapping[str, object] | None:
+        """Do not replace an executor result that arrived during the claim."""
+        if (
+            existing is not None
+            and not existing.is_encrypted
+            and (row is None or existing.id != row.id)
+        ):
+            return None
+        probe = BuyVenueProbe(instrument=request.instrument, checked_at=now, verdict="requested")
+        return _setting_values(key, probe.model_dump_json())
+
+    await _write_observation(session, key, now, decide)
+    return False
+
+
+async def _refresh_buy_probes(
+    repository: SQLAlchemyRepository,
+    client: OneShotVenue,
+    revision: CredentialVersion,
+    now: datetime,
+) -> None:
+    """Service recent BUY probes outside the strategy's write transaction."""
+    prefix = _buy_prefix(
+        revision.wallet_public_id, revision.exchange, (revision.public_id, revision.timestamp)
+    )
+    async with repository.session() as session:
+        rows = await oneshot_recent_buy_probes(session, prefix, now - _MAX_AGE)
+    for row in rows:
+        probe = _buy_probe(row)
+        if (
+            probe is not None
+            and probe.verdict == "requested"
+            and timedelta(0) <= now - probe.checked_at <= _MAX_AGE
+        ):
+            await _observe_buy_probe(repository, client, row, probe, now)
+            break
+
+
+async def _observe_buy_probe(
+    repository: SQLAlchemyRepository,
+    client: OneShotVenue,
+    row: Setting,
+    probe: BuyVenueProbe,
+    now: datetime,
+) -> None:
+    """Record the venue response only if the probe has not already been replaced."""
+    try:
+        async with asyncio.timeout(_READ_TIMEOUT):
+            busy = await client.has_oneshot_open_orders(probe.instrument)
+    except Exception as exc:
+        logger.warning("One-shot private BUY evidence unavailable: {}", type(exc).__name__)
+        return
+    result = BuyVenueProbe(
+        instrument=probe.instrument, checked_at=now, verdict="open-order" if busy else "ready"
+    )
+
+    def decide(existing: Setting | None) -> Mapping[str, object] | None:
+        """Compare against the outstanding request rather than overwriting a newer proof."""
+        if existing is None or existing.id != row.id:
+            return None
+        return _setting_values(row.key, result.model_dump_json())
+
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        await _write_observation(session, row.key, now, decide)
+
+
+async def _observation_row(session: AsyncSession, journal_id: int) -> Setting | None:
+    """Read the current observation slot."""
+    return await oneshot_current_setting(session, _key(journal_id))
+
+
+def _observation(row: Setting | None, command_id: str) -> VenueObservation | None:
+    """Decode an observation if it belongs to the expected command."""
+    if row is None:
+        return None
+    try:
+        proof = VenueObservation.model_validate_json(row.value)
+    except ValidationError:
+        return None
+    return proof if proof.command_id == command_id else None
+
+
+async def venue_evidence(
+    session: AsyncSession, journal_id: int, command_id: str | None, now: datetime
+) -> VenueVerdict:
+    """Require a fresh zero-open-order read and verified fees for the exact leg.
+
+    Args:
+        session: Caller-owned transaction.
+        journal_id: Journal whose executor supplied the evidence.
+        command_id: Expected filled command ID, if admitted.
+        now: Time at which the workflow is evaluating the evidence.
+
+    Returns:
+        The current readiness verdict, a recorded incident, or waiting.
+    """
+    if command_id is None:
+        return "waiting"
+    proof = _observation(await _observation_row(session, journal_id), command_id)
+    if proof is None or now < proof.checked_at:
+        return "waiting"
+    if proof.verdict == "ready" and now - proof.checked_at > _MAX_AGE:
+        return "waiting"
+    return proof.verdict
+
+
+def _leg_command(journal: OneshotRoundtripJournal) -> str | None:
+    """Select the leg that needs private evidence in this journal phase."""
+    if journal.phase == PHASE_BUY_FILLED:
+        return journal.buy_command_public_id
+    if journal.phase == PHASE_SELL_SENT:
+        return journal.sell_command_public_id or journal.buy_command_public_id
+    return None
+
+
+async def _target(session: AsyncSession, journal: OneshotRoundtripJournal) -> _VenueTarget | None:
+    """Resolve one filled command to its uniquely attributed venue order."""
+    command = await command_by_public_id(session, _leg_command(journal))
+    if command is None or command.status != "filled":
+        return None
+    orders = await oneshot_open_orders(session, command.client_order_id, journal.wallet_public_id)
+    if len(orders) != 1 or not orders[0].exchange_order_id:
+        return None
+    return _VenueTarget(
+        journal.id,
+        command.public_id,
+        orders[0].exchange_order_id,
+        journal.instrument,
+        stored_decimal(journal.quantity_text),
+    )
+
+
+async def _venue_work(
+    repository: SQLAlchemyRepository, revision: CredentialVersion, now: datetime
+) -> list[tuple[_VenueTarget, VenueObservation | None]]:
+    """Select exit work only for this executor's pinned credential revision."""
+    async with repository.session() as session:
+        journals = await session.scalars(
+            select(OneshotRoundtripJournal).where(
+                OneshotRoundtripJournal.wallet_public_id == revision.wallet_public_id,
+                OneshotRoundtripJournal.exchange == revision.exchange,
+                OneshotRoundtripJournal.credential_public_id == revision.public_id,
+                OneshotRoundtripJournal.credential_timestamp == revision.timestamp,
+                OneshotRoundtripJournal.phase.in_((PHASE_BUY_FILLED, PHASE_SELL_SENT)),
+                OneshotRoundtripJournal.exit_deadline > now,
+            )
+        )
+        work = []
+        for journal in journals:
+            target = await _target(session, journal)
+            if target is not None:
+                proof = _observation(await _observation_row(session, journal.id), target.command_id)
+                work.append((target, proof))
+        return work
+
+
+async def _record_observation(
+    repository: SQLAlchemyRepository, journal_id: int, proof: VenueObservation
+) -> None:
+    """Store the observation only while the same leg is still active."""
+    key = _key(journal_id)
+
+    def decide(existing: Setting | None) -> Mapping[str, object] | None:
+        """Latch an incident and reject an out-of-order nonincident observation."""
+        previous = _observation(existing, proof.command_id)
+        if previous is not None and previous.verdict in _INCIDENTS:
+            return None
+        if previous is not None and previous.verdict == "ready" and proof.verdict == "waiting":
+            return None
+        if (
+            previous is not None
+            and proof.verdict not in _INCIDENTS
+            and previous.checked_at >= proof.checked_at
+        ):
+            return None
+        return _setting_values(key, proof.model_dump_json())
+
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        journal = await session.get(OneshotRoundtripJournal, journal_id, with_for_update=True)
+        if journal is None or _leg_command(journal) != proof.command_id:
+            return
+        await _write_observation(session, key, datetime.now(UTC), decide)
+
+
+async def _read_venue(
+    client: OneShotVenue, target: _VenueTarget, previous: VenueObservation | None
+) -> VenueVerdict:
+    """Verify fee debits and read all open orders using the executor's private client."""
+    if await client.has_oneshot_open_orders(
+        target.instrument, target.exchange_order_id
+    ) and await client.has_oneshot_open_orders(target.instrument, target.exchange_order_id):
+        return "open-order"
+    if previous is not None and previous.verdict == "ready":
+        return "ready"
+    fees = await client.verify_oneshot_quote_fees(
+        target.exchange_order_id, target.instrument, target.quantity
+    )
+    if fees is None:
+        return "waiting"
+    return "ready" if fees else "fee-asset"
+
+
+async def refresh_venue_evidence(
+    repository: SQLAlchemyRepository,
+    client: OneShotVenue,
+    revision: CredentialVersion,
+    now: datetime,
+) -> None:
+    """Refresh active exits first, then service pending BUY probes.
+
+    Args:
+        repository: Repository for journals, commands, and venue evidence.
+        client: Executor's authenticated private venue client.
+        revision: Credential revision loaded by this client.
+        now: Time captured before the private observation cycle.
+    """
+    for target, previous in await _venue_work(repository, revision, now):
+        if previous is not None and (
+            previous.verdict in _INCIDENTS or now - previous.checked_at < _REFRESH_AGE
+        ):
+            continue
+        try:
+            async with asyncio.timeout(_READ_TIMEOUT):
+                verdict = await _read_venue(client, target, previous)
+        except Exception as exc:
+            logger.warning("One-shot private evidence unavailable: {}", type(exc).__name__)
+            verdict = "waiting"
+        await _record_observation(
+            repository,
+            target.journal_id,
+            VenueObservation(command_id=target.command_id, checked_at=now, verdict=verdict),
+        )
+    await _refresh_buy_probes(repository, client, revision, now)

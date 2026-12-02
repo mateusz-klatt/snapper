@@ -45,6 +45,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.implementations import kraken as kr
 from snapper.infrastructure.exchanges.implementations.kraken import (
@@ -282,7 +283,7 @@ async def test_handle_channel_data_passes_ticker_update_envelope() -> None:
 
     await client._handle_channel_data({"channel": "ticker", "type": "update", "data": data})
 
-    client._handle_ticker_data.assert_called_once_with(data)
+    client._handle_ticker_data.assert_called_once_with(data, None)
 
 
 @pytest.mark.asyncio
@@ -1552,6 +1553,146 @@ class TestKrakenExchangeClient:
             assert order.client_order_id == "client_123"
             assert order.price == float("50000.0")
             mock_client.create_order.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("tick_size", "refusal"),
+        [
+            (0.01, None),
+            (0.1, r"would change from 101\.09 to 101\.1"),
+            (0.2, r"would change from 101\.09 to 101"),
+            (None, "Cannot verify Kraken LIMIT BUY price"),
+        ],
+        ids=["exact-wire-price", "rounds-up", "rounds-down", "cold-market-cache"],
+    )
+    async def test_exact_limit_price_through_real_ccxt(
+        self, kraken_client: KrakenExchangeClient, tick_size: float | None, refusal: str | None
+    ) -> None:
+        """Verify a fenced buy uses its original price or refuses to send.
+
+        Given: The installed CCXT Kraken client with offline market data.
+        When: Its market precision preserves or changes the exact buy limit, or is unavailable.
+        Then: The complete AddOrder payload retains the limit, or no AddOrder call occurs.
+        """
+        ccxt_client = kraken_client._ccxt_client
+        markets = (
+            {
+                "BTC/USD": {
+                    "id": "XXBTZUSD",
+                    "symbol": "BTC/USD",
+                    "precision": {"amount": 0.00000001, "price": tick_size},
+                }
+            }
+            if tick_size is not None
+            else None
+        )
+        request = ExchangeOrderRequest(
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=0.01,
+            price=101.09,
+            client_order_id="019abc00-0000-7000-8000-000000000001",
+            prefer_quote_fee=True,
+            preserve_limit_price=True,
+        )
+        with (
+            patch.object(ccxt_client, "markets", markets),
+            patch.object(ccxt_client, "load_markets", side_effect=AssertionError("offline test")),
+            patch.object(
+                ccxt_client,
+                "privatePostAddOrder",
+                return_value={"result": {"txid": ["test-order"]}},
+            ) as add_order,
+            patch.object(
+                kraken_client, "_create_order_via_native", new_callable=AsyncMock
+            ) as native,
+        ):
+            if refusal is None:
+                response = await kraken_client.create_order(request)
+                assert response.id == "test-order"
+                add_order.assert_called_once()
+                assert add_order.call_args.args[0] == {
+                    "pair": "XXBTZUSD",
+                    "type": "buy",
+                    "ordertype": "limit",
+                    "volume": "0.01",
+                    "price": "101.09",
+                    "cl_ord_id": request.client_order_id,
+                    "oflags": "fciq",
+                }
+            else:
+                with pytest.raises(OrderLimitPriceUnconfirmedError, match=refusal):
+                    await kraken_client.create_order(request)
+                add_order.assert_not_called()
+        native.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("side", "order_type", "price"),
+        [
+            (OrderSideEnum.SELL, ExchangeOrderTypeEnum.LIMIT, 101.09),
+            (OrderSideEnum.BUY, ExchangeOrderTypeEnum.MARKET, 101.09),
+            (OrderSideEnum.BUY, ExchangeOrderTypeEnum.LIMIT, None),
+            (OrderSideEnum.BUY, ExchangeOrderTypeEnum.LIMIT, 0.0),
+            (OrderSideEnum.BUY, ExchangeOrderTypeEnum.LIMIT, -1.0),
+            (OrderSideEnum.BUY, ExchangeOrderTypeEnum.LIMIT, float("nan")),
+        ],
+    )
+    async def test_exact_limit_price_rejects_invalid_order(
+        self,
+        kraken_client: KrakenExchangeClient,
+        side: OrderSideEnum,
+        order_type: ExchangeOrderTypeEnum,
+        price: float | None,
+    ) -> None:
+        """Verify an exact price reservation is valid only for a priced limit buy.
+
+        Given: An order with an exact limit requirement and invalid side, type, or price.
+        When: The client attempts submission.
+        Then: It refuses the request before AddOrder.
+        """
+        request = ExchangeOrderRequest(
+            symbol="BTC-USD",
+            side=side,
+            type=order_type,
+            amount=0.01,
+            price=price,
+            client_order_id="exact-limit-invalid-order",
+            preserve_limit_price=True,
+        )
+        with (
+            patch.object(kraken_client._ccxt_client, "privatePostAddOrder") as add_order,
+            pytest.raises(OrderLimitPriceUnconfirmedError, match="positive finite LIMIT BUY price"),
+        ):
+            await kraken_client.create_order(request)
+        add_order.assert_not_called()
+
+    async def test_exact_limit_price_refuses_unmapped_symbol_without_native_fallback(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """Verify native fallback requires a request without an exact limit requirement.
+
+        Given: A fenced buy for a symbol that lacks a CCXT mapping.
+        When: The client attempts submission.
+        Then: It refuses the request before the native fallback can send it.
+        """
+        request = ExchangeOrderRequest(
+            symbol="AAPLx-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=0.01,
+            price=101.09,
+            client_order_id="exact-limit-unmapped-symbol",
+            preserve_limit_price=True,
+        )
+        with (
+            patch.object(kr, "native_to_ccxt", side_effect=ValueError("Unknown native symbol")),
+            patch.object(
+                kraken_client, "_create_order_via_native", new_callable=AsyncMock
+            ) as native,
+            pytest.raises(OrderLimitPriceUnconfirmedError, match="unmapped symbol AAPLx-USD"),
+        ):
+            await kraken_client.create_order(request)
+        native.assert_not_called()
 
     @patch("snapper.infrastructure.exchanges.implementations.kraken.ccxt")
     async def test_create_order_empty_id_skips_db_logging(

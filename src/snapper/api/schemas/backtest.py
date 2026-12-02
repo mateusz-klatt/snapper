@@ -74,12 +74,7 @@ class BacktestCreateBody(StrictBody):
         Returns:
             Validated strategy class name.
         """
-        if v not in StrategyFactory.STRATEGY_CLASSES:
-            available = ", ".join(sorted(StrategyFactory.STRATEGY_CLASSES.keys()))
-            raise ValueError(
-                f"Unknown strategy class '{v}'. Available: {available or 'none registered'}"
-            )
-        return v
+        return StrategyFactory.require_backtest_class(v)
 
     @field_validator("initial_cash")
     @classmethod

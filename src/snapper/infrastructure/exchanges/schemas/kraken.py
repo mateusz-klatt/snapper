@@ -249,6 +249,7 @@ class KrakenTickerSchema(ExchangeResponse):
     high: float | None = None
     change: float | None = None
     change_pct: float | None = None
+    timestamp: str | None = None
 
 
 class KrakenTickerEventEnvelope(ExchangeResponse):

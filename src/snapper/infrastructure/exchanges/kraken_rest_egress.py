@@ -30,7 +30,9 @@ from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
 from snapper.infrastructure.network.egress_pool import warn_executor_vpn_fallback
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 
-KrakenRestOperationKind = Literal["public_read", "private_idempotent_read", "private_mutation"]
+KrakenRestOperationKind = Literal[
+    "public_read", "private_idempotent_read", "private_direct_read", "private_mutation"
+]
 KrakenRestIdempotency = Literal["idempotent_read", "mutation"]
 
 _KRAKEN_REST_CONNECT_ERROR_QUARANTINE_S = 60.0
@@ -56,7 +58,7 @@ class KrakenRestOperationClassification:
         operation: Stable operation name used by call sites.
         traffic_class: Public market-data or private authenticated traffic.
         idempotency: Whether the call is an idempotent read or a mutation.
-        private_fallback_allowed: True only for private idempotent reads.
+        private_fallback_allowed: Whether this private read may use pool fallback.
     """
 
     operation: str
@@ -112,6 +114,12 @@ _CLASSIFICATION_BY_KIND: dict[KrakenRestOperationKind, KrakenRestOperationClassi
         traffic_class="private",
         idempotency="idempotent_read",
         private_fallback_allowed=True,
+    ),
+    "private_direct_read": KrakenRestOperationClassification(
+        operation="private_direct_read",
+        traffic_class="private",
+        idempotency="idempotent_read",
+        private_fallback_allowed=False,
     ),
     "private_mutation": KrakenRestOperationClassification(
         operation="private_mutation",
@@ -253,7 +261,7 @@ def route_kraken_rest_sync_call[ResultT](
                 proxy_lock=proxy_lock,
                 sync_call=sync_call,
             )
-        return _run_private_mutation(
+        return _run_private_direct(
             exchange=exchange,
             target=target,
             proxy_lock=proxy_lock,
@@ -296,7 +304,7 @@ def _route_under_active_private_identity[ResultT](
             proxy_lock=proxy_lock,
             sync_call=sync_call,
         )
-    return _run_private_mutation(
+    return _run_private_direct(
         exchange=exchange,
         target=target,
         proxy_lock=proxy_lock,
@@ -497,22 +505,6 @@ def _run_private_idempotent_read[ResultT](
             )
         finally:
             fallback.release()
-
-
-def _run_private_mutation[ResultT](
-    *,
-    exchange: str,
-    target: RestProxyTarget,
-    proxy_lock: AbstractContextManager[object],
-    sync_call: Callable[[], ResultT],
-) -> ResultT:
-    """Execute a private mutation direct only, without fallback."""
-    return _run_private_direct(
-        exchange=exchange,
-        target=target,
-        proxy_lock=proxy_lock,
-        sync_call=sync_call,
-    )
 
 
 def _run_private_direct[ResultT](

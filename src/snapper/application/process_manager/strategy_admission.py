@@ -197,16 +197,17 @@ async def resolve_live_signal_policy(
     """
     current = await read_current_process_configs(repository)
     wallet = UUID(signal.wallet_public_id)
-    owners: list[LiveStrategyScope] = []
+    owners: list[tuple[LiveStrategyScope, str]] = []
     for name, config in current.items():
         contender = await _live_shard_contender(
             repository, name, config, signal.exchange, {signal.instrument}
         )
         if contender is not None and contender.wallet == wallet:
-            owners.append(contender)
+            owners.append((contender, strategy_registry_name(name, config.get("template"))))
     if len(owners) != 1:
         raise StrategyScopeError(f"Expected one live shard owner, found {len(owners)}")
-    parameters = owners[0].parameters
+    scope, registry_name = owners[0]
+    parameters = scope.parameters
     if (parameters.name, parameters.operator_public_id) != (
         signal.strategy_name,
         signal.operator_public_id,
@@ -220,4 +221,5 @@ async def resolve_live_signal_policy(
         parameters.wallet_public_id,
         parameters.operator_public_id,
         Decimal(str(cap)),
+        registry_name,
     )

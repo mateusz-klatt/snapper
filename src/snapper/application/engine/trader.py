@@ -50,6 +50,8 @@ from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import StrategySignalOrderOptions
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.oneshot_roundtrip.records import SignalRefusal
+from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
@@ -7015,7 +7017,9 @@ class TraderCoordinator(RegisterableProcess):
             ShardOwnershipError,
             RuntimeError,
         ) as exc:
-            self._log_signal_refusal(signal, str(exc) or type(exc).__name__)
+            reason = str(exc) or type(exc).__name__
+            self._log_signal_refusal(signal, reason)
+            await self._refuse_claimed_oneshot_signal(signal, reason)
 
     @staticmethod
     def _log_signal_refusal(signal: SignalData, reason: str) -> None:
@@ -7028,28 +7032,85 @@ class TraderCoordinator(RegisterableProcess):
             reason,
         )
 
+    async def _refuse_claimed_oneshot_signal(
+        self,
+        signal: SignalData,
+        reason: str,
+        shard_key: str | None = None,
+    ) -> None:
+        """Close an unclaimed one-shot leg when routing, sizing, or execution refuses it."""
+        if (
+            not signal.strategy_name
+            or not signal.public_id
+            or not signal.wallet_public_id.strip()
+            or signal.exchange == ExchangeEnum.PAPER
+            or signal.exchange not in get_args(OrderExchange)
+            or not isinstance(self.repository, SQLAlchemyRepository)
+        ):
+            return
+        resolved_shard = shard_key or compute_shard_key(
+            instrument=signal.instrument,
+            exchange=cast(OrderExchange, signal.exchange),
+            mode=ExecutionModeEnum.LIVE,
+            wallet_public_id=signal.wallet_public_id,
+            strategy_tag=None,
+        )
+        ownership = getattr(self, "_ownership", None)
+        if ownership is not None and not ownership.owns(resolved_shard):
+            return
+        refusal = SignalRefusal(
+            strategy_name=signal.strategy_name,
+            signal_public_id=signal.public_id,
+            wallet_public_id=signal.wallet_public_id,
+            exchange=signal.exchange,
+            instrument=signal.instrument,
+            shard_key=resolved_shard,
+            reason=reason,
+            ownership=ownership,
+        )
+        try:
+            await refuse_oneshot_signal(self.repository, refusal)
+        except SQLAlchemyError, ShardOwnershipError, RuntimeError:
+            logger.exception(
+                "TraderCoordinator: failed to close refused one-shot signal {}",
+                signal.public_id,
+            )
+
+    async def _routing_guard_outcome(
+        self, signal: SignalData, context: SignalRoutingContext
+    ) -> tuple[bool, str | None]:
+        """Run pre-execution routing guards in original order and return incident reason."""
+        if self._refuse_unowned_fill_execution(context.exchange, signal.instrument):
+            return True, "unowned-fill"
+        if self._refuse_failed_recovery_shard(context.shard_key):
+            return True, "recovery-shard"
+        if self._should_drop_signal_for_foreign_shard(context.shard_key):
+            return True, None
+        if self._should_drop_signal_for_unhealthy_executor(context):
+            return True, "executor-unhealthy"
+        halt_key = self._resolve_signal_halt_key(context)
+        if self.trade_service.is_halted(halt_key):
+            logger.warning(f"ZMQTrader: shard {halt_key} is halted, dropping signal")
+            return True, "shard-halted"
+        if await self._grouped_signal_blocked_by_halt(signal):
+            return True, "paired-halt"
+        return False, None
+
     async def _route_signal(self, signal: SignalData) -> None:
         """Validate routing and submit one eligible strategy signal."""
         if self._refuse_uncertified_order_execution(
             f"strategy signal {signal.public_id} for {signal.instrument}"
         ):
+            await self._refuse_claimed_oneshot_signal(signal, "recovery-uncertified")
             return
         context = self._build_signal_routing_context(signal)
         if context is None:
+            await self._refuse_claimed_oneshot_signal(signal, "routing-invalid")
             return
-        if self._refuse_unowned_fill_execution(
-            context.exchange, signal.instrument
-        ) or self._refuse_failed_recovery_shard(context.shard_key):
-            return
-        if self._should_drop_signal_for_foreign_shard(context.shard_key):
-            return
-        if self._should_drop_signal_for_unhealthy_executor(context):
-            return
-        halt_key = self._resolve_signal_halt_key(context)
-        if self.trade_service.is_halted(halt_key):
-            logger.warning(f"ZMQTrader: shard {halt_key} is halted, dropping signal")
-            return
-        if await self._grouped_signal_blocked_by_halt(signal):
+        blocked, refusal_reason = await self._routing_guard_outcome(signal, context)
+        if blocked:
+            if refusal_reason is not None:
+                await self._refuse_claimed_oneshot_signal(signal, refusal_reason, context.shard_key)
             return
         assert (
             self.execution_publisher is not None
@@ -7077,10 +7138,15 @@ class TraderCoordinator(RegisterableProcess):
             "replay_window_start": signal.replay_window_start,
             "replay_window_end": signal.replay_window_end,
         }
+        if policy is not None and policy.registry_name == "oneshot_roundtrip":
+            options["signal_side"] = signal.side
+            options["signal_strength"] = signal.strength
         if context.exchange != ExchangeEnum.PAPER:
             engine._check_in_flight_timeout()
             prepared = engine.prepare_desired_units(desired_units, price, policy)
             if prepared is None:
+                reason = getattr(engine, "last_sizing_refusal_reason", None) or "sizing"
+                await self._refuse_claimed_oneshot_signal(signal, reason, context.shard_key)
                 return
             options["policy"] = policy
             options["prepared"] = prepared
