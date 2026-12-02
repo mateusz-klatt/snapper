@@ -28593,6 +28593,24 @@ class SQLAlchemyRepository(Repository):
         return applied
 
     @staticmethod
+    def _armed_outbox_leg() -> ColumnElement[bool]:
+        """Match a command bound to a current leg of a current armed group."""
+        return exists(
+            select(PairedExecutionLeg.id)
+            .join(
+                PairedExecutionGroup,
+                PairedExecutionLeg.group_public_id == PairedExecutionGroup.public_id,
+            )
+            .where(
+                PairedExecutionGroup.public_id == TradeCommand.correlation_id,
+                PairedExecutionGroup.status == PairedExecutionGroupStatusEnum.ARMED,
+                PairedExecutionLeg.command_public_id == TradeCommand.public_id,
+                PairedExecutionGroup.known_to == KNOWN_TO_MAX,
+                PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+            )
+        )
+
+    @staticmethod
     def _undispatched_command_filters(as_of: datetime) -> list[ColumnElement[bool]]:
         """Build the current eligibility filters shared by outbox scans.
 
@@ -28618,20 +28636,7 @@ class SQLAlchemyRepository(Repository):
                     PairedExecutionGroup.public_id == TradeCommand.correlation_id,
                 )
             ),
-            exists(
-                select(PairedExecutionLeg.id)
-                .join(
-                    PairedExecutionGroup,
-                    PairedExecutionLeg.group_public_id == PairedExecutionGroup.public_id,
-                )
-                .where(
-                    PairedExecutionGroup.public_id == TradeCommand.correlation_id,
-                    PairedExecutionGroup.status == PairedExecutionGroupStatusEnum.ARMED,
-                    PairedExecutionLeg.command_public_id == TradeCommand.public_id,
-                    PairedExecutionGroup.known_to == KNOWN_TO_MAX,
-                    PairedExecutionLeg.known_to == KNOWN_TO_MAX,
-                )
-            ),
+            SQLAlchemyRepository._armed_outbox_leg(),
         )
         return [
             TradeCommand.status == "created",
@@ -28664,7 +28669,7 @@ class SQLAlchemyRepository(Repository):
             bindparam(f"{name}_id", row_id, type_=TradeCommand.id.type),
         )
 
-    async def get_older_undispatched_cancels(
+    async def get_older_ready_outbox_commands(
         self,
         as_of: datetime,
         through: tuple[datetime, str, int],
@@ -28672,21 +28677,27 @@ class SQLAlchemyRepository(Repository):
         after: tuple[datetime, str, int] | None = None,
         limit: int = 1,
     ) -> list[TradeCommandRow]:
-        """Get a bounded page of current cancels behind an outbox sweep cursor.
+        """Get a bounded page of ready cancels and armed legs behind the sweep.
 
         Args:
             as_of: Visibility cutoff for the current command version.
-            through: Inclusive upper key for this cancel scan.
+            through: Inclusive upper key for the readiness scan.
             after: Exclusive lower key for continuation.
             limit: Maximum number of returned rows.
 
         Returns:
-            Eligible cancel rows in ascending outbox key order.
+            Eligible safety cancels and original armed legs in ascending key order.
         """
         filters = self._undispatched_command_filters(as_of)
         filters.extend(
             (
-                TradeCommand.command_type == "cancel",
+                or_(
+                    TradeCommand.command_type == "cancel",
+                    and_(
+                        TradeCommand.supersedes_command_id.is_(None),
+                        self._armed_outbox_leg(),
+                    ),
+                ),
                 self._outbox_key() <= self._outbox_bound(through, "through"),
             )
         )

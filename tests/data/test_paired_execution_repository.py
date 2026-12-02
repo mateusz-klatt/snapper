@@ -21,6 +21,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedExecutionPolicyEnum
@@ -850,22 +852,23 @@ async def _insert_created_command(
     public_id: str,
     correlation_id: str,
     supersedes_command_id: str | None = None,
-    now: datetime = _T0,
+    creation: tuple[datetime, str] = (_T0, "BTC-USD"),
 ) -> None:
     """Insert a 'created' submit command with an explicit public_id.
 
     Inserts the ORM row directly (rather than via ``insert_trade_command``)
     so the outbox-gate tests can pin the command's ``public_id`` and bind a
-    paired-execution leg to it.
+    paired-execution leg to it. ``creation`` sets its timestamp and instrument.
     """
+    now, instrument = creation
     async with repo.session() as session:
         session.add(
             TradeCommand(
                 public_id=public_id,
                 command_type="submit",
-                shard_key="kraken.BTC-USD.live",
+                shard_key=f"kraken.{instrument}.live",
                 exchange="kraken",
-                instrument="BTC-USD",
+                instrument=instrument,
                 mode="live",
                 strategy_id="engine",
                 client_order_id=public_id,
@@ -1114,6 +1117,66 @@ async def test_outbox_releases_current_armed_pair_ahead_of_poll_clock(
     assert versions[0].known_to == versions[1].timestamp == _T2
     rows = await _repo.get_undispatched_commands(as_of=_T1)
     assert [row["public_id"] for row in rows] == [_pid(300), _pid(301)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instance_count", [1, 2])
+@pytest.mark.parametrize("notify", [False, True])
+async def test_outbox_releases_both_newly_armed_legs_during_capped_sweep(
+    _repo: SQLAlchemyRepository, instance_count: int, notify: bool
+) -> None:
+    """Keep the shared dispatch window when arming makes older legs visible.
+
+    Given: Two held legs on different shards straddling a capped sweep cursor,
+    When: The pair arms between polls, with or without a local notification,
+    Then: The older leg dispatches promptly and the tail still makes progress.
+    """
+    group_id = _pid(100)
+    early, late, standalone, tail = (_pid(slot) for slot in range(300, 304))
+    await _seed_two_leg_group(
+        _repo, group_public_id=group_id, leg0_command=early, leg1_command=late
+    )
+    await _insert_created_command(_repo, public_id=early, correlation_id=group_id)
+    await _insert_created_command(
+        _repo, public_id=late, correlation_id=group_id, creation=(_T2, "ETH-USD")
+    )
+    await _insert_created_command(
+        _repo, public_id=standalone, correlation_id=_pid(400), creation=(_T1, "BTC-USD")
+    )
+    await _insert_created_command(
+        _repo, public_id=tail, correlation_id=_pid(401), creation=(_T3, "BTC-USD")
+    )
+    publish = AsyncMock()
+    dispatchers = [
+        OutboxDispatcher(
+            repository=_repo,
+            publish_fn=publish,
+            ownership=ShardOwnership(instance_id, instance_count),
+            batch_size=2,
+            max_scan_rows=1,
+        )
+        for instance_id in reversed(range(instance_count))
+    ]
+    await dispatchers[0]._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [standalone]
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    for dispatcher in dispatchers:
+        if notify:
+            dispatcher.notify()
+        await dispatcher._dispatch_batch()
+    expected = [standalone, early] if instance_count == 1 else [standalone, early, late]
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == expected
+    for _ in range(2):
+        for dispatcher in dispatchers:
+            await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [
+        standalone,
+        early,
+        late,
+        tail,
+    ]
 
 
 @pytest.mark.asyncio

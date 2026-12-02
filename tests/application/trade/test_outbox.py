@@ -873,7 +873,7 @@ def _make_queue_repo(rows_ref: list[list[TradeCommandRow]]) -> MagicMock:
         ][:limit]
 
     repo.get_undispatched_commands = AsyncMock(side_effect=_get_cmds)
-    repo.get_older_undispatched_cancels = AsyncMock(side_effect=_get_older_cancels)
+    repo.get_older_ready_outbox_commands = AsyncMock(side_effect=_get_older_cancels)
     repo.require_consistent_trade_command_material = AsyncMock(return_value=None)
     repo.has_order_submit_evidence = AsyncMock(return_value=False)
     repo.cas_trade_command_status = AsyncMock(return_value=True)

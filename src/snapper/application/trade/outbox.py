@@ -142,12 +142,12 @@ class _ScanState:
 
 
 @dataclass(frozen=True)
-class _CancelProbe:
-    """Bounded keyset scan of cancels already passed by the main sweep.
+class _ReadinessProbe:
+    """Bounded scan for commands that can become ready after the sweep passes.
 
     Attributes:
-        through: Stable inclusive upper key for this cancel scan.
-        after: Exclusive key of the last cancel considered, if any.
+        through: Stable inclusive upper key for this readiness scan.
+        after: Exclusive key of the last command considered, if any.
     """
 
     through: tuple[datetime, str, int]
@@ -163,15 +163,15 @@ class _ScanSweep:
         through: Inclusive queue-tail key fixed when the first poll is capped.
         deferred_shards: Shard keys blocked before ``cursor`` in this sweep.
         started_at: Monotonic timestamp when this sweep started from the queue head.
-        cancel_probe: Separate bounded scan of cancels behind the main cursor.
-        normal_next: Run the normal scan next after selecting a priority cancel.
+        readiness_probe: Bounded scan for late readiness behind the main cursor.
+        normal_next: Run the normal scan next after selecting priority work.
     """
 
     cursor: tuple[datetime, str, int]
     through: tuple[datetime, str, int]
     deferred_shards: frozenset[str]
     started_at: float
-    cancel_probe: _CancelProbe | None = None
+    readiness_probe: _ReadinessProbe | None = None
     normal_next: bool = False
 
 
@@ -238,8 +238,8 @@ class OutboxDispatcher:
     after that cursor up to the original queue tail, preserving per-shard
     FIFO for expirable commands across polls while letting healthy shards
     and safety cancels behind the cap make progress before wrapping back to
-    the queue head. A separate cancel-only probe checks up to one batch of
-    older keys, at most ``max_scan_rows`` if set, during a resumed sweep.
+    the queue head. A separate readiness probe checks up to one batch of
+    older cancels and armed legs, at most ``max_scan_rows`` if set.
     A create held by the durable material barrier backs off
     without blocking its shard: the barrier runs before TTL expiry, so such
     a hold can persist indefinitely, and later commands on the shard never
@@ -568,30 +568,30 @@ class OutboxDispatcher:
             through=through,
             deferred_shards=frozenset(state.deferred_shards),
             started_at=state.now_mono if sweep is None else sweep.started_at,
-            cancel_probe=None if sweep is None else sweep.cancel_probe,
+            readiness_probe=None if sweep is None else sweep.readiness_probe,
         )
         return None
 
-    async def _fetch_priority_cancel(
+    async def _fetch_priority_command(
         self, state: _ScanState, sweep: _ScanSweep | None
     ) -> _FetchedBatch | None:
-        """Recheck a bounded cancel page without moving the normal sweep cursor.
+        """Recheck older cancels and armed legs without moving the normal cursor.
 
-        A selected cancel gets a dedicated tick. The following tick always
+        A selected command gets a dedicated tick. The following tick always
         advances the ordinary sweep, even with a batch size of one. If no
-        cancel is ready, the ordinary scan can proceed in the current tick.
+        command is ready, the ordinary scan can proceed in the current tick.
 
         Args:
             state: Current poll clock, blockers, and dispatch accumulator.
             sweep: Active normal sweep, before processing this tick.
 
         Returns:
-            A single-cancel batch when a cancel was selected, otherwise None.
+            A dispatch or expiry batch when work was selected, otherwise None.
         """
         if sweep is None or sweep.normal_next or sweep.cursor >= sweep.through:
             return None
-        probe = sweep.cancel_probe or _CancelProbe(through=sweep.cursor)
-        page = await self._repo.get_older_undispatched_cancels(
+        probe = sweep.readiness_probe or _ReadinessProbe(through=sweep.cursor)
+        page = await self._repo.get_older_ready_outbox_commands(
             state.now,
             probe.through,
             after=probe.after,
@@ -606,15 +606,17 @@ class OutboxDispatcher:
             if self._classify_owned_row(command, state):
                 break
         next_probe = None if after is None else replace(probe, after=after)
+        found_work = bool(state.dispatch or state.expire_only)
         self._scan_sweep = replace(
             sweep,
-            cancel_probe=next_probe,
+            readiness_probe=next_probe,
             deferred_shards=frozenset(state.deferred_shards),
-            normal_next=bool(state.dispatch),
+            normal_next=found_work,
         )
-        if state.dispatch:
-            return _FetchedBatch(dispatch=state.dispatch, expire_only=[])
+        if found_work:
+            return _FetchedBatch(dispatch=state.dispatch, expire_only=state.expire_only)
         state.considered = 0
+        state.shard_skipped = 0
         return None
 
     async def _fetch_owned_batch(self, now: datetime) -> _FetchedBatch:
@@ -636,8 +638,8 @@ class OutboxDispatcher:
         dispatcher stores a :class:`_ScanSweep` resume cursor plus all deferred
         shards and resumes after that cursor on subsequent polls up to the
         original tail key, wrapping immediately on an empty tail so
-        no poll tick is wasted. While resuming, a bounded cancel probe can
-        dispatch a newly eligible older cancel before the normal tail scan.
+        no poll tick is wasted. While resuming, a bounded readiness probe can
+        dispatch an older cancel or an armed leg before the normal tail scan.
 
         Args:
             now: Temporal visibility cutoff passed as ``as_of``.
@@ -662,7 +664,7 @@ class OutboxDispatcher:
             now=now,
             now_mono=now_mono,
         )
-        priority = await self._fetch_priority_cancel(state, sweep)
+        priority = await self._fetch_priority_command(state, sweep)
         if priority is not None:
             return priority
         sweep = self._scan_sweep
