@@ -1370,6 +1370,63 @@ async def test_outbox_clears_only_committed_shard_blockers(
 
 
 @pytest.mark.asyncio
+async def test_outbox_expires_retried_blocker_before_fresh_shard_command(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retire a shard blocker when its retried expiry commits durably.
+
+    Given: A stale armed leg whose first evidence read fails during a capped scan,
+    When: A readiness retry wins the real CREATED-to-EXPIRED transition,
+    Then: The next ordinary poll can publish the fresh command on that shard.
+    """
+    group_id, early, _, standalone, _ = await _seed_pair_across_sweep(_repo)
+    assert await _repo.try_arm_paired_execution_group_if_complete(
+        group_id, _T2, _NEXT_SESSION_ID, 2
+    )
+    wall_time = _T3 + timedelta(seconds=1)
+    mono_time = 0.0
+    monkeypatch.setattr(
+        "snapper.application.trade.outbox.datetime", SimpleNamespace(now=lambda tz: wall_time)
+    )
+    monkeypatch.setattr(
+        "snapper.application.trade.outbox.time", SimpleNamespace(monotonic=lambda: mono_time)
+    )
+    read_evidence = _repo.has_order_submit_evidence
+    fail_read = True
+
+    async def _read_evidence(client_order_id: str) -> bool:
+        nonlocal fail_read
+        if fail_read:
+            fail_read = False
+            raise RuntimeError("initial evidence lookup failed")
+        return await read_evidence(client_order_id)
+
+    monkeypatch.setattr(_repo, "has_order_submit_evidence", _read_evidence)
+    publish = AsyncMock()
+    dispatcher = OutboxDispatcher(
+        repository=_repo,
+        publish_fn=publish,
+        ownership=ShardOwnership(0, 1),
+        batch_size=2,
+        max_scan_rows=1,
+        dispatch_ttl_s=3.5,
+    )
+    await dispatcher._dispatch_batch()
+    publish.assert_not_awaited()
+    mono_time = 1.0
+    await dispatcher._dispatch_batch()
+    async with _repo.session() as reader:
+        status = await reader.scalar(
+            select(TradeCommand.status).where(
+                TradeCommand.public_id == early, TradeCommand.known_to == KNOWN_TO_MAX
+            )
+        )
+    assert status == TradeCommandStatusEnum.EXPIRED.value
+    await dispatcher._dispatch_batch()
+    assert [call.args[0]["public_id"] for call in publish.await_args_list] == [standalone]
+
+
+@pytest.mark.asyncio
 async def test_outbox_dispatches_non_grouped_command(_repo: SQLAlchemyRepository) -> None:
     """A command whose correlation_id names no group is always dispatchable.
 

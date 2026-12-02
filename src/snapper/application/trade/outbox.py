@@ -959,6 +959,7 @@ class OutboxDispatcher:
                 f"(status moved concurrently); skipping this cycle"
             )
             return _ExpiryOutcome.HANDLED
+        self._retire_sweep_blockers({cmd["shard_key"]: frozenset({_command_order(cmd)})})
         logger.warning(
             f"OutboxDispatcher: EXPIRED stale command {cmd['public_id']} "
             f"({cmd['client_order_id']}, age {age_s:.1f}s > TTL {ttl:.1f}s) — never published"
@@ -1120,6 +1121,20 @@ class OutboxDispatcher:
                 _record_shard_command(dispatched_shards, cmd)
         return success_updates, dispatched_shards
 
+    def _retire_sweep_blockers(self, confirmed: _ShardOrders) -> None:
+        """Remove only shard blockers confirmed to have moved out of CREATED."""
+        sweep = self._scan_sweep
+        if sweep is None:
+            return
+        deferred_shards = dict(sweep.deferred_shards)
+        for shard, committed in confirmed.items():
+            remaining = deferred_shards.get(shard, frozenset()) - committed
+            if remaining:
+                deferred_shards[shard] = remaining
+            else:
+                deferred_shards.pop(shard, None)
+        self._scan_sweep = replace(sweep, deferred_shards=deferred_shards)
+
     async def _commit_dispatched_updates(
         self,
         success_updates: list[TradeCommandDispatchUpdate],
@@ -1142,16 +1157,8 @@ class OutboxDispatcher:
                 "duplicate-submit guard is the dedup boundary"
             )
             return
-        sweep = self._scan_sweep
-        if sweep is not None and applied == len(success_updates):
-            deferred_shards = dict(sweep.deferred_shards)
-            for shard, committed in dispatched_shards.items():
-                remaining = deferred_shards.get(shard, frozenset()) - committed
-                if remaining:
-                    deferred_shards[shard] = remaining
-                else:
-                    deferred_shards.pop(shard, None)
-            self._scan_sweep = replace(sweep, deferred_shards=deferred_shards)
+        if applied == len(success_updates):
+            self._retire_sweep_blockers(dispatched_shards)
         for update in success_updates:
             logger.debug(f"OutboxDispatcher: dispatched command {update['public_id']}")
 
