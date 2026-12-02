@@ -878,10 +878,11 @@ class OrderReplaceData(StrictDataSchema[Literal["order_replace"]]):
 
 
 class OrderEventData(StrictDataSchema[Literal["order_event"]]):
-    """Lightweight order event for cancel/replace confirmations.
+    """Lightweight order event for cancel/replace outcomes and stream terminals.
 
     Used for publishing order lifecycle events that don't require full order
-    details. Preferred for cancel/replace results because those commands
+    details. Preferred for cancel/replace results (including ambiguous
+    cancel ``unknown`` outcomes) and stream terminals because those paths
     don't carry side/order_type information.
 
     Published on: orders.events.{exchange}.{instrument}.{event}
@@ -894,7 +895,7 @@ class OrderEventData(StrictDataSchema[Literal["order_event"]]):
         exchange: Exchange where the order exists.
         instrument: Trading pair symbol.
         event: Event type matching topic suffix (OrderEventType).
-        reason: Optional rejection/cancellation reason.
+        reason: Optional rejection, cancellation, or ambiguity diagnostic reason.
     """
 
     type: Literal["order_event"] = "order_event"

@@ -4043,7 +4043,7 @@ the scoped prefixes documented in the WebSocket auth section above.
 - `orders.events.{exchange}.{instrument}.cancelled` -- Order cancelled
 - `orders.events.{exchange}.{instrument}.expired` -- Order expired
 - `orders.events.{exchange}.{instrument}.replaced` -- Order replaced
-- `orders.events.{exchange}.{instrument}.unknown` -- Ambiguous venue submit outcome (non-terminal; resolved to accepted or rejected via venue verification)
+- `orders.events.{exchange}.{instrument}.unknown` -- Ambiguous venue submit (`OrderData`) or cancel (`OrderEventData`) outcome (non-terminal until venue verification resolves it)
 
 #### Order Commands
 
