@@ -225,6 +225,28 @@ def _require_stop_price(request: ExchangeOrderRequest) -> float:
     return float(request.stop_price)
 
 
+def _validate_spot_reduce_only(request: ExchangeOrderRequest) -> None:
+    """Refuse Kraken Spot cash orders that request reduce_only without leverage.
+
+    Kraken Spot binds ``reduce_only`` to a leveraged margin position; a cash
+    order (``leverage is None``) has no margin position for the venue to clamp
+    against, and sending the flag risks an unclassified ``ccxt.ExchangeError``
+    that parks the submit as ``UNKNOWN``. Raising ``ValueError`` before any
+    network call keeps the failure provably-not-placed.
+
+    Args:
+        request: Order parameters about to be sent to Kraken Spot.
+
+    Raises:
+        ValueError: When ``reduce_only`` is True and ``leverage`` is None.
+    """
+    if request.reduce_only and request.leverage is None:
+        raise ValueError(
+            f"Kraken spot order refused for {request.symbol}: "
+            "reduce_only requires leverage (margin orders only)"
+        )
+
+
 _WS_CLIENT_CONNECTED_MSG = "WebSocket client should be connected"
 _REPLAY_CLIENT_REPLACED_MSG = "WebSocket client replaced during subscription replay"
 _CONNECT_OWNERSHIP_LOST_MSG = "WebSocket client replaced during connect"
@@ -1523,6 +1545,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             ValueError: Propagates symbol mapping or stop-price validation failures.
         """
+        _validate_spot_reduce_only(request)
         ccxt_symbol = native_to_ccxt(request.symbol)
         ccxt_params: dict[str, Any] = {"clientOrderId": request.client_order_id}
         if request.leverage is not None:
@@ -1753,11 +1776,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             Created order snapshot.
 
         Raises:
-            ValueError: If a stop-typed request carries no ``stop_price``
+            ValueError: If a stop-typed request carries no ``stop_price``, or
+                if ``reduce_only`` is requested without ``leverage``
                 (pre-send, provably-not-placed).
             Exception: If native API order creation fails.
         """
         try:
+            _validate_spot_reduce_only(request)
             kraken_rest_symbol = native_to_kraken_rest(request.symbol)
             trade_client = self._get_trade_client()
             kraken_params: dict[str, Any] = {

@@ -2913,10 +2913,108 @@ class TestCheckCapabilitiesWithRows:
 
         _EVALUATOR_REGISTRY["_test_cap"] = _FakeEval
         try:
-            missing = await service._check_capabilities("_test_cap", "kraken", "inst-1")
-            assert missing == []
+            missing_futures = await service._check_capabilities(
+                "_test_cap", "kraken_futures", "inst-1"
+            )
+            assert missing_futures == []
+            missing_margin = await service._check_capabilities(
+                "_test_cap", "kraken", "inst-1", leverage=2
+            )
+            assert missing_margin == []
         finally:
             del _EVALUATOR_REGISTRY["_test_cap"]
+
+    @pytest.mark.asyncio
+    @patch("snapper.application.plans.service.get_settings")
+    @patch("snapper.application.plans.service.get_repository")
+    async def test_kraken_cash_fails_supports_reduce_only_even_when_row_true(
+        self, mock_repo_fn: MagicMock, mock_settings: MagicMock
+    ) -> None:
+        """Kraken Spot cash (leverage=None) fails supports_reduce_only even if row is True."""
+        mock_repo = AsyncMock()
+        mock_repo.get_instrument_capabilities = AsyncMock(
+            return_value=[{"supports_reduce_only": True, "supports_post_only": True}]
+        )
+        mock_repo_fn.return_value = mock_repo
+        service = PlanExecutorService()
+
+        class _PostOnlyEval(ManualOnceEvaluator):
+            def requires_capabilities(self) -> list[str]:
+                return ["supports_post_only"]
+
+        _EVALUATOR_REGISTRY["_test_post_only"] = _PostOnlyEval
+        try:
+            assert await service._check_capabilities("bracket", "kraken", "inst-1") == [
+                "supports_reduce_only"
+            ]
+            assert await service._check_capabilities("trailing_stop", "kraken", "inst-1") == [
+                "supports_reduce_only"
+            ]
+            assert await service._check_capabilities("_test_post_only", "kraken", "inst-1") == []
+        finally:
+            del _EVALUATOR_REGISTRY["_test_post_only"]
+
+    @pytest.mark.asyncio
+    @patch("snapper.application.plans.service.get_settings")
+    @patch("snapper.application.plans.service.get_repository")
+    async def test_fire_time_capability_check_uses_plan_leverage(
+        self, mock_repo_fn: MagicMock, mock_settings: MagicMock
+    ) -> None:
+        """Fire-time dispatch fails Kraken cash plans and admits leveraged Kraken plans."""
+        mock_repo = AsyncMock()
+        mock_repo.get_instrument_capabilities = AsyncMock(
+            return_value=[{"supports_reduce_only": True}]
+        )
+        mock_repo_fn.return_value = mock_repo
+        service = PlanExecutorService()
+        service._transition_plan = AsyncMock()
+
+        cash_plan = _cast(
+            ExecutionPlanRow,
+            {
+                "public_id": "plan-cash",
+                "plan_type": "bracket",
+                "exchange": "kraken",
+                "instrument_public_id": "inst-1",
+                "params": {"native_instrument": "BTC-USD", "leverage": True},
+            },
+        )
+        assert await service._fail_dispatch_for_missing_capabilities("plan-cash", cash_plan) is True
+        service._transition_plan.assert_awaited_once()
+
+        service._transition_plan.reset_mock()
+        zero_leverage_plan = _cast(
+            ExecutionPlanRow,
+            {
+                "public_id": "plan-zero",
+                "plan_type": "bracket",
+                "exchange": "kraken",
+                "instrument_public_id": "inst-1",
+                "params": {"native_instrument": "BTC-USD", "leverage": 0},
+            },
+        )
+        assert (
+            await service._fail_dispatch_for_missing_capabilities("plan-zero", zero_leverage_plan)
+            is True
+        )
+        service._transition_plan.assert_awaited_once()
+
+        service._transition_plan.reset_mock()
+        margin_plan = _cast(
+            ExecutionPlanRow,
+            {
+                "public_id": "plan-margin",
+                "plan_type": "trailing_stop",
+                "exchange": "kraken",
+                "instrument_public_id": "inst-1",
+                "params": {"native_instrument": "BTC-USD", "leverage": 2},
+            },
+        )
+        assert (
+            await service._fail_dispatch_for_missing_capabilities("plan-margin", margin_plan)
+            is False
+        )
+        service._transition_plan.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("snapper.application.plans.service.get_settings")

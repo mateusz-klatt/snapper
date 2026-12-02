@@ -30,6 +30,7 @@ from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.partitioning import ShardOwnership
@@ -726,6 +727,8 @@ class TradingEngineService:
                 size=stop_size,
                 price=last_close,
                 reason="engine-stop",
+                leverage=self.cfg.leverage,
+                reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
             )
             if dispatch is None:
                 return False
@@ -1158,10 +1161,15 @@ class TradingEngineService:
         if size is None:
             return None
         side = TradeSideEnum.BUY if delta > 0 else TradeSideEnum.SELL
+        reduce_only = (
+            closing > 0
+            and opening <= 0
+            and venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage)
+        )
         return PreparedStrategyOrder(
             side,
             size,
-            closing > 0 and opening <= 0,
+            reduce_only,
             position,
             self.pending_client_order_id,
             peak,

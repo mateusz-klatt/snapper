@@ -44,6 +44,7 @@ from snapper.application.trade.cancel_target import cancel_target_exchange_order
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -1348,6 +1349,19 @@ class PlanExecutorService(RegisterableProcess):
         self._unregister_plan(plan_public_id)
         return True
 
+    @staticmethod
+    def _plan_leverage(plan: ExecutionPlanRow) -> int | None:
+        """Return an explicit positive integer leverage from plan params, or None."""
+        params = plan.get("params") or {}
+        raw_leverage = params.get("leverage")
+        if (
+            isinstance(raw_leverage, int)
+            and not isinstance(raw_leverage, bool)
+            and raw_leverage > 0
+        ):
+            return raw_leverage
+        return None
+
     async def _fail_dispatch_for_missing_capabilities(
         self,
         plan_public_id: str,
@@ -1355,7 +1369,10 @@ class PlanExecutorService(RegisterableProcess):
     ) -> bool:
         """Fail the plan when required capabilities are no longer available."""
         missing_caps = await self._check_capabilities(
-            plan["plan_type"], plan["exchange"], plan["instrument_public_id"]
+            plan["plan_type"],
+            plan["exchange"],
+            plan["instrument_public_id"],
+            leverage=self._plan_leverage(plan),
         )
         if not missing_caps:
             return False
@@ -1543,6 +1560,8 @@ class PlanExecutorService(RegisterableProcess):
         plan_type: str,
         exchange: str,
         instrument_public_id: str,
+        *,
+        leverage: int | None = None,
     ) -> list[str]:
         """Check if the venue supports capabilities required by a plan type.
 
@@ -1550,6 +1569,8 @@ class PlanExecutorService(RegisterableProcess):
             plan_type: Plan type string (e.g. 'bracket').
             exchange: Exchange identifier.
             instrument_public_id: Instrument UUID.
+            leverage: Margin leverage carried by the plan, or ``None`` for
+                cash/unlevered orders.
 
         Returns:
             List of missing capability flag names (empty = all satisfied).
@@ -1570,7 +1591,10 @@ class PlanExecutorService(RegisterableProcess):
         cap_row = rows[0]
         missing: list[str] = []
         for flag in required:
-            if not cap_row.get(flag, False):
+            if not cap_row.get(flag, False) or (
+                flag == "supports_reduce_only"
+                and not venue_supports_reduce_only(exchange, leverage=leverage)
+            ):
                 missing.append(flag)
         return missing
 

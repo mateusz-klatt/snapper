@@ -7215,6 +7215,37 @@ class TestCcxtOrderLeverageAndPostOnly:
             assert "reduce_only" not in params
             assert result.id == "reduce-id"
 
+    @pytest.mark.asyncio
+    async def test_ccxt_order_refuses_reduce_only_without_leverage(
+        self, client: KrakenExchangeClient
+    ) -> None:
+        """Verify cash Kraken Spot orders cannot send reduce_only without leverage.
+
+        Given: An ExchangeOrderRequest with reduce_only=True and leverage=None.
+        When: create_order is called for a CCXT-supported symbol.
+        Then: ValueError is raised pre-send without touching CCXT or native fallback.
+        """
+        with (
+            patch.object(client, "_ccxt_client") as mock_ccxt,
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken.Trade"
+            ) as mock_trade_class,
+        ):
+            mock_ccxt.create_order = AsyncMock()
+            request = ExchangeOrderRequest(
+                symbol="BTC-USD",
+                side=OrderSideEnum.SELL,
+                type=ExchangeOrderTypeEnum.MARKET,
+                amount=0.1,
+                client_order_id="coid-cash-reduce-only-ccxt",
+                leverage=None,
+                reduce_only=True,
+            )
+            with pytest.raises(ValueError, match="reduce_only requires leverage"):
+                await client.create_order(request)
+            mock_ccxt.create_order.assert_not_awaited()
+            mock_trade_class.assert_not_called()
+
 
 class TestNativeOrderLeverageAndPostOnly:
     """Tests for leverage and post_only in _create_order_via_native."""
@@ -7361,6 +7392,39 @@ class TestNativeOrderLeverageAndPostOnly:
             call_kwargs = mock_trade_client.create_order.call_args.kwargs
             assert call_kwargs["reduce_only"] == "true"
             assert result.id == "NAT-REDUCE"
+
+    @pytest.mark.asyncio
+    async def test_native_order_refuses_reduce_only_without_leverage(
+        self, client: KrakenExchangeClient
+    ) -> None:
+        """Verify the native Kraken Spot fallback also refuses cash reduce_only pre-send.
+
+        Given: An ExchangeOrderRequest with reduce_only=True and leverage=None.
+        When: _create_order_via_native is called directly (or via create_order fallback).
+        Then: ValueError is raised pre-send before calling Trade.create_order.
+        """
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken.native_to_kraken_rest",
+                return_value="AAPLx/USD",
+            ),
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken.Trade"
+            ) as mock_trade_class,
+        ):
+            request = ExchangeOrderRequest(
+                symbol="AAPL",
+                side=OrderSideEnum.SELL,
+                type=ExchangeOrderTypeEnum.LIMIT,
+                amount=10.0,
+                client_order_id="coid-cash-reduce-only-native",
+                price=150.0,
+                leverage=None,
+                reduce_only=True,
+            )
+            with pytest.raises(ValueError, match="reduce_only requires leverage"):
+                await client._create_order_via_native(request)
+            mock_trade_class.assert_not_called()
 
 
 class TestKrakenLiveFixtures:

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from snapper.application.plans.service import PlanExecutorService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.auth.dependencies import require_authentication
@@ -228,6 +229,22 @@ class TestCreateBracket:
         client.app.state.plan_executor._check_capabilities = AsyncMock(
             return_value=["supports_reduce_only"]
         )
+        response = client.post("/api/execution-plans", json=_create_bracket_body())
+        assert response.status_code == 422
+        assert "supports_reduce_only" in response.json()["detail"]
+        client.close()
+
+    def test_create_bracket_kraken_cash_refused_422_even_with_cap_row(self) -> None:
+        """Given Kraken Spot cash cycle and supports_reduce_only=True row, Then 422."""
+        repo = AsyncMock()
+        cycle = _make_cycle_row()
+        cycle["exchange"] = "kraken"
+        repo.get_position_cycle_by_public_id = AsyncMock(return_value=cycle)
+        repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
+        client = _create_client(repo)
+        real_executor = PlanExecutorService.__new__(PlanExecutorService)
+        real_executor.repository = repo
+        client.app.state.plan_executor._check_capabilities = real_executor._check_capabilities
         response = client.post("/api/execution-plans", json=_create_bracket_body())
         assert response.status_code == 422
         assert "supports_reduce_only" in response.json()["detail"]

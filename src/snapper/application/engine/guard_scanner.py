@@ -43,6 +43,7 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.application.risk.models import RiskEvaluator
+from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
@@ -715,6 +716,8 @@ class PairedExecutionGuardScanner:
         exposure, so dust is left for an operator).
         """
         if instrument_public_id is None:
+            return None
+        if not venue_supports_reduce_only(leg["exchange"], leverage=None):
             return None
         caps = await self._repo.get_instrument_capabilities(
             None, exchange=leg["exchange"], instrument_public_id=instrument_public_id
