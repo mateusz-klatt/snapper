@@ -28669,38 +28669,26 @@ class SQLAlchemyRepository(Repository):
             bindparam(f"{name}_id", row_id, type_=TradeCommand.id.type),
         )
 
-    async def get_older_ready_outbox_commands(
+    async def _older_outbox_page(
         self,
-        as_of: datetime,
+        filters: list[ColumnElement[bool]],
         through: tuple[datetime, str, int],
         *,
         after: tuple[datetime, str, int] | None = None,
         limit: int = 1,
     ) -> list[TradeCommandRow]:
-        """Get a bounded page of ready cancels and armed legs behind the sweep.
+        """Apply bounded keyset pagination to one class of ready outbox rows.
 
         Args:
-            as_of: Visibility cutoff for the current command version.
+            filters: Current eligibility and command-class predicates.
             through: Inclusive upper key for the readiness scan.
             after: Exclusive lower key for continuation.
             limit: Maximum number of returned rows.
 
         Returns:
-            Eligible safety cancels and original armed legs in ascending key order.
+            Matching outbox rows in ascending key order.
         """
-        filters = self._undispatched_command_filters(as_of)
-        filters.extend(
-            (
-                or_(
-                    TradeCommand.command_type == "cancel",
-                    and_(
-                        TradeCommand.supersedes_command_id.is_(None),
-                        self._armed_outbox_leg(),
-                    ),
-                ),
-                self._outbox_key() <= self._outbox_bound(through, "through"),
-            )
-        )
+        filters.append(self._outbox_key() <= self._outbox_bound(through, "through"))
         if after is not None:
             filters.append(self._outbox_key() > self._outbox_bound(after, "after"))
         async with self.session() as s:
@@ -28711,6 +28699,58 @@ class SQLAlchemyRepository(Repository):
                 .limit(limit)
             )
             return [self._trade_command_to_row(cmd) for cmd in result.scalars().all()]
+
+    async def get_older_undispatched_cancels(
+        self,
+        as_of: datetime,
+        through: tuple[datetime, str, int],
+        *,
+        after: tuple[datetime, str, int] | None = None,
+        limit: int = 1,
+    ) -> list[TradeCommandRow]:
+        """Get a keyset page of currently eligible cancels behind the sweep.
+
+        Args:
+            as_of: Visibility cutoff for the current command version.
+            through: Inclusive upper key for this cancel scan.
+            after: Exclusive lower key for continuation.
+            limit: Maximum number of returned rows.
+
+        Returns:
+            Eligible cancels in ascending outbox key order.
+        """
+        filters = self._undispatched_command_filters(as_of)
+        filters.append(TradeCommand.command_type == "cancel")
+        return await self._older_outbox_page(filters, through, after=after, limit=limit)
+
+    async def get_older_armed_outbox_legs(
+        self,
+        as_of: datetime,
+        through: tuple[datetime, str, int],
+        *,
+        after: tuple[datetime, str, int] | None = None,
+        limit: int = 1,
+    ) -> list[TradeCommandRow]:
+        """Get a keyset page of currently eligible original legs behind the sweep.
+
+        Args:
+            as_of: Visibility cutoff for the current command version.
+            through: Inclusive upper key for this armed-leg scan.
+            after: Exclusive lower key for continuation.
+            limit: Maximum number of returned rows.
+
+        Returns:
+            Registered original armed legs in ascending outbox key order.
+        """
+        filters = self._undispatched_command_filters(as_of)
+        filters.extend(
+            (
+                TradeCommand.command_type != "cancel",
+                TradeCommand.supersedes_command_id.is_(None),
+                self._armed_outbox_leg(),
+            )
+        )
+        return await self._older_outbox_page(filters, through, after=after, limit=limit)
 
     async def get_undispatched_commands(
         self,

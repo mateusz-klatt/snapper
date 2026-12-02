@@ -873,7 +873,8 @@ def _make_queue_repo(rows_ref: list[list[TradeCommandRow]]) -> MagicMock:
         ][:limit]
 
     repo.get_undispatched_commands = AsyncMock(side_effect=_get_cmds)
-    repo.get_older_ready_outbox_commands = AsyncMock(side_effect=_get_older_cancels)
+    repo.get_older_undispatched_cancels = AsyncMock(side_effect=_get_older_cancels)
+    repo.get_older_armed_outbox_legs = AsyncMock(return_value=[])
     repo.require_consistent_trade_command_material = AsyncMock(return_value=None)
     repo.has_order_submit_evidence = AsyncMock(return_value=False)
     repo.cas_trade_command_status = AsyncMock(return_value=True)
@@ -2743,7 +2744,9 @@ class TestOutboxFairScanCursor:
         await dispatcher._dispatch_batch()
         assert published == []
         assert dispatcher._scan_sweep is not None
-        assert dispatcher._scan_sweep.deferred_shards == frozenset({"kraken.BTC-USD.live"})
+        assert dispatcher._scan_sweep.deferred_shards == {
+            "kraken.BTC-USD.live": (head["created_at"], head["public_id"])
+        }
 
         clock.advance(0.05)
         await dispatcher._dispatch_batch()
