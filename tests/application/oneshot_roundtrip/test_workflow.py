@@ -17,6 +17,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.workflow import _commit_session
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
@@ -377,8 +378,6 @@ async def test_failed_sell_halt_and_bad_fee_are_incidents(repo: SQLAlchemyReposi
 
 async def _admitted_buy(repository: SQLAlchemyRepository) -> tuple[str, str]:
     """Claim and admit the buy, returning the client id and instrument id."""
-    from snapper.data.models import Instrument
-
     claimed = await advance_oneshot(repository, request())
     assert claimed.envelope is not None
     admitted = await admit_oneshot(repository, admission(claimed.envelope.public_id))

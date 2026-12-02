@@ -1,4 +1,4 @@
-"""Static-hash shard partitioning primitives for the trade runtime.
+"""Canonical shard keys and static-hash partitioning for the trade runtime.
 
 This module provides :class:`ShardOwnership` which decides — given a
 process-level ``(instance_id, instance_count)`` tuple — whether this
@@ -34,7 +34,48 @@ Raises
 import hashlib
 from dataclasses import dataclass
 
-__all__ = ["ShardOwnership", "ShardOwnershipError"]
+from snapper.core.types import ExecutionMode
+from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderExchange
+from snapper.core.wallet_short import compute_wallet_short
+
+__all__ = ["ShardOwnership", "ShardOwnershipError", "compute_shard_key"]
+
+
+def compute_shard_key(
+    *,
+    instrument: str,
+    exchange: OrderExchange,
+    mode: ExecutionMode,
+    wallet_public_id: str,
+    strategy_tag: str | None,
+) -> str:
+    """Build the canonical shard key shared by trade command producers.
+
+    The engine, executor, and manual order paths use the same key before
+    checking shard ownership. Changing its format would split ownership
+    across instances.
+
+    Args:
+        instrument: The traded symbol, such as ``"BTC-USD"``.
+        exchange: Order-capable exchange identifier.
+        mode: Live or paper execution mode.
+        wallet_public_id: Wallet id owning the position. An empty id omits
+            the wallet segment.
+        strategy_tag: Paper strategy discriminator. Omitted for live mode
+            or when the tag is empty.
+
+    Returns:
+        The base exchange, instrument, and mode, followed by any wallet
+        and paper strategy segments.
+    """
+    base = f"{exchange}.{instrument}.{mode}"
+    if wallet_public_id:
+        wallet_short = compute_wallet_short(wallet_public_id)
+        base = f"{base}.w{wallet_short}"
+    if mode == ExecutionModeEnum.PAPER and strategy_tag:
+        return f"{base}.{strategy_tag}"
+    return base
 
 
 @dataclass(frozen=True)

@@ -22,6 +22,7 @@ import zmq
 from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
+from snapper.application.oneshot_roundtrip import workflow
 from snapper.application.oneshot_roundtrip.constants import projection_matches
 from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
@@ -43,6 +44,7 @@ from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
+from snapper.core.partitioning import compute_shard_key
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -53,7 +55,6 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
-from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.interface.websocket.schemas import ExecutionMode
@@ -62,6 +63,15 @@ from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.topics.builders import order_command_topic
+
+__all__ = [
+    "InstrumentSpec",
+    "InstrumentSpecMissingError",
+    "PreparedStrategyOrder",
+    "StrategySignalOrderOptions",
+    "TradingEngineService",
+    "compute_shard_key",
+]
 
 
 @dataclass(frozen=True)
@@ -214,52 +224,6 @@ class InstrumentSpecMissingError(RuntimeError):
     the guard. Non-AI strategy emits remain tolerant of a missing
     ``public_id``.
     """
-
-
-def compute_shard_key(
-    *,
-    instrument: str,
-    exchange: OrderExchange,
-    mode: ExecutionMode,
-    wallet_public_id: str,
-    strategy_tag: str | None,
-) -> str:
-    """Build the canonical ``shard_key`` for a trading engine.
-
-    This is the single source of truth for shard-key construction, shared
-    by the engine, the executor, and the REST and MCP manual-order paths.
-    The formula MUST be byte-identical across every call site, because
-    ownership checks (``TraderCoordinator._on_signal`` /
-    ``_recover_engine_state``) compute the key BEFORE the engine is
-    constructed and compare hashes against
-    :class:`snapper.core.partitioning.ShardOwnership`. Drift between call
-    sites would split ownership across instances.
-
-    Structure: base ``{exchange}.{instrument}.{mode}``; a wallet segment
-    ``.w{short}`` is appended when ``wallet_public_id`` is set (``short``
-    is the last 12 lowercase hex characters of the wallet id with dashes
-    stripped); a ``.{strategy_tag}`` segment is appended for paper mode
-    only, when non-empty.
-
-    Args:
-        instrument: The traded symbol (e.g., ``"BTC-USD"``).
-        exchange: Order-capable exchange identifier.
-        mode: Execution mode — ``"live"`` or ``"paper"``.
-        wallet_public_id: Wallet id owning the engine's position.
-            Empty string to omit the wallet segment.
-        strategy_tag: Strategy discriminator for paper sharding.
-            Ignored for ``live`` mode. ``None`` / empty omits the tag.
-
-    Returns:
-        The canonical shard key string.
-    """
-    base = f"{exchange}.{instrument}.{mode}"
-    if wallet_public_id:
-        wallet_short = compute_wallet_short(wallet_public_id)
-        base = f"{base}.w{wallet_short}"
-    if mode == ExecutionModeEnum.PAPER and strategy_tag:
-        return f"{base}.{strategy_tag}"
-    return base
 
 
 class TradingEngineService:
@@ -936,7 +900,6 @@ class TradingEngineService:
             or not self.wallet_public_id
         ):
             return False
-        from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 
         refusal = SignalRefusal(
             strategy_name=policy.strategy_name,
@@ -949,7 +912,7 @@ class TradingEngineService:
             ownership=self._ownership,
         )
         try:
-            return await refuse_oneshot_signal(self._repository, refusal)
+            return await workflow.refuse_oneshot_signal(self._repository, refusal)
         except (ShardOwnershipError, RoundtripStoreError):
             return False
 
@@ -1122,8 +1085,6 @@ class TradingEngineService:
         Returns:
             The admission result, or None when the store or shard check fails.
         """
-        from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
-
         policy = options.get("policy")
         provenance = options.get("provenance") or _StrategyOrderProvenance()
         if policy is None or self._repository is None:
@@ -1157,7 +1118,7 @@ class TradingEngineService:
             identity_factory=self._oneshot_command_identity,
         )
         try:
-            return await admit_oneshot(self._repository, request)
+            return await workflow.admit_oneshot(self._repository, request)
         except (ShardOwnershipError, RoundtripStoreError) as error:
             self._log_live_refusal(policy, Decimal(str(quantity)), "one-shot admission failed")
             if isinstance(error, RoundtripStoreError):
