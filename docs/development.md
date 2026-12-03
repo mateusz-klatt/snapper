@@ -715,19 +715,28 @@ For debugging a failing `make check-all` locally, the equivalent steps are:
 6.  `make cov` — Backend tests with coverage
 7.  `make ui-cov` — Frontend tests with coverage
 
-### Mobile compatibility before backend rollout
+### Paired mobile releases and backend compatibility
 
-Every backend release must preserve the HTTP and WebSocket contracts used by the
-latest iOS build distributed in the App Store and the latest Android build
-distributed on the Google Play production track. Identify each baseline by its
-store version, build number and corresponding source tag or commit. Record the
-distribution evidence with the release checks. Internal or beta builds can add
-coverage while a platform has no production release.
+Each iOS release distributed through the App Store must have a corresponding
+Android release with the same user-facing functionality. Verify both clients
+against the same backend and record each version, build number, and source tag
+or commit with the release checks.
 
-Verify the exact backend candidate with those released clients or their exact
+A release tag in `snapper-android` at the verified build's source commit fulfils
+the Android release requirement. Record the corresponding build artifact. If
+that build is also published through Google Play, record the track and version
+code.
+
+Every backend release must preserve the HTTP and WebSocket contracts used by
+the latest App Store iOS build and its Android release counterpart. Continue
+supporting the Android build currently in Google Play production if that track
+still serves a different release. Before the first paired Android release, the
+latest distributed test build provides supplemental compatibility coverage.
+
+Verify the exact backend candidate with the released clients or their exact
 response decoders. Cover sign-in, session refresh, WebSocket authorization and
-reconnection, and the affected API reads. Include response enum values as well as
-required fields. For a client-specific response adapter, test both the released
+reconnection, and the affected API reads. Include response enum values as well
+as required fields. For a client-specific response adapter, test both the released
 client's representation and the canonical response received by other clients.
 Response compatibility must preserve stored data and authorization.
 
