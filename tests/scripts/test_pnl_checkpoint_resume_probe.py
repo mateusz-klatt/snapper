@@ -854,8 +854,11 @@ def test_postgres_shaped_statement_allowlist_and_duration_parsing() -> None:
     assert probe._parse_pg_duration_ms("2min") == 120_000
     assert probe._parse_pg_duration_ms("1h") == 3_600_000
     assert probe._parse_pg_duration_ms("1min 30s") == 90_000
+    assert probe._parse_pg_duration_ms(" 1H2 min 3S4ms ") == 3_723_004
     assert probe._parse_pg_duration_ms("") is None
     assert probe._parse_pg_duration_ms("off") is None
+    assert probe._parse_pg_duration_ms("1min invalid 30s") is None
+    assert probe._parse_pg_duration_ms("1min 30") is None
 
 
 def test_local_timeout_allowlist_enforces_positive_caps() -> None:
@@ -872,6 +875,7 @@ def test_local_timeout_allowlist_enforces_positive_caps() -> None:
         "SET LOCAL statement_timeout = '20s'",
         "SET LOCAL statement_timeout = '20000'",
         "SET LOCAL statement_timeout = '30000ms'",
+        "SET LOCAL statement_timeout TO '20s'",
         "SET LOCAL lock_timeout = 500",
         "SET LOCAL lock_timeout = '500ms'",
         "SET LOCAL lock_timeout = '1s'",

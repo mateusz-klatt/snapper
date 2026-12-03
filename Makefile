@@ -363,8 +363,19 @@ cov: $(TEST_DB_PREREQUISITE)
 cov-serial: $(TEST_DB_PREREQUISITE)
 	$(WITH_TEST_DB) $(PYRUN) pytest --cov $(PYTEST_TIMEOUT)
 
+COVERAGE_XML_SCRIPT := \
+	from coverage import Coverage; \
+	from coverage.results import should_fail_under; \
+	report = Coverage(); \
+	report.set_option('run:source', ['.']); \
+	report.load(); \
+	total = report.xml_report(outfile='coverage.xml'); \
+	minimum = report.get_option('report:fail_under'); \
+	precision = report.get_option('report:precision'); \
+	raise SystemExit(2 if should_fail_under(total, minimum, precision) else 0)
+
 cov-xml:
-	$(PYRUN) coverage xml -o coverage.xml
+	$(VENV_PY) -c "$(COVERAGE_XML_SCRIPT)"
 
 check: fmt lint typecheck check-docstrings check-no-comments check-main-guard check-init-files check-temporal-mutations check-vendor-neutral check-pydantic-routes check-egress-compose check-delegate-boundary check-read-visibility-boundary
 

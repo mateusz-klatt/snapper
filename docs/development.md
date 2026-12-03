@@ -33,7 +33,7 @@ and are optional for the public checkout.
 
 The native Android client has its own build and device tests. Open `android/` in
 Android Studio, or run `make android-check` with JDK 17 and Android SDK Platform
-37.0 / Build Tools 36.0.0. See the [Android README](https://github.com/mateusz-klatt/snapper-android#readme)
+37.1 / Build Tools 36.0.0. See the [Android README](https://github.com/mateusz-klatt/snapper-android#readme)
 for backend configuration, ADB setup and APK installation. The backend's
 `make check-all` does not require an Android SDK.
 
