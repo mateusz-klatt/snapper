@@ -23,6 +23,7 @@ Example:
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from threading import Lock
 from typing import NamedTuple
 
 from loguru import logger
@@ -174,6 +175,12 @@ def register_invalidation_callback(callback: Callable[[], None]) -> None:
         _invalidation_callbacks.append(callback)
 
 
+def _notify_invalidation_callbacks() -> None:
+    """Notify downstream caches after the mapper's data is ready."""
+    for callback in _invalidation_callbacks:
+        callback()
+
+
 class SymbolMapperService:
     """Singleton service for symbol mapping across exchanges.
 
@@ -220,31 +227,32 @@ class SymbolMapperService:
     """
 
     _instance: SymbolMapperService | None = None
-    _initialized: bool = False
+    _instance_lock = Lock()
 
     def __new__(cls) -> SymbolMapperService:
-        """Create or return the singleton instance.
+        """Create the singleton only after its cache is ready.
 
         Returns:
             The singleton SymbolMapperService instance.
+
+        Raises:
+            Exception: If the initial database warm-up fails.
         """
-        if cls._instance is None:
+        with cls._instance_lock:
+            if cls._instance is not None:
+                return cls._instance
             instance = super().__new__(cls)
+            instance._initialize()
             cls._instance = instance
-        return cls._instance
+        _notify_invalidation_callbacks()
+        return instance
 
-    def __init__(self) -> None:
-        """Initialize the service with database aliases.
-
-        Loads symbol aliases from the database on first initialization.
-        Subsequent calls are no-ops due to singleton pattern.
+    def _initialize(self) -> None:
+        """Initialize the service and warm the cache before publishing it.
 
         Raises:
             Exception: If database connection or alias load fails.
         """
-        if self._initialized:
-            return
-        self._initialized = True
         settings = _get_bootstrap_settings()
         self.repository = DatabaseRepository(settings.db_url)
         self.forward: dict[tuple[str, str], dict[str, str]] = {}
@@ -270,12 +278,13 @@ class SymbolMapperService:
         self.channel_capabilities: dict[tuple[str, str, str], ChannelCapabilityInfo] = {}
         self._cache_loaded = False
         try:
-            self.trigger_cache_invalidation(fail_fast=True)
+            self.load_cache_if_needed(fail_fast=True)
             logger.info(
                 f"SymbolMapperService warm-up: loaded {len(self.native_to_kraken_ws)} symbols"
             )
         except Exception as e:
             logger.error(f"SymbolMapperService warm-up failed: {e}")
+            self._dispose_repository()
             raise
 
     def load_mappings_from_db(self) -> list[tuple[str, str, str, str]]:
@@ -658,8 +667,7 @@ class SymbolMapperService:
         """
         self._cache_loaded = False
         self.load_cache_if_needed(fail_fast=fail_fast)
-        for callback in _invalidation_callbacks:
-            callback()
+        _notify_invalidation_callbacks()
 
     @classmethod
     def get_instance(cls) -> SymbolMapperService:
@@ -668,9 +676,8 @@ class SymbolMapperService:
         Returns:
             The singleton SymbolMapperService instance.
         """
-        if cls._instance is None:
-            cls._instance = SymbolMapperService()
-        return cls._instance
+        instance = cls._instance
+        return cls() if instance is None else instance
 
     @classmethod
     def clear_instance(cls) -> None:
@@ -679,15 +686,15 @@ class SymbolMapperService:
         Resets the singleton state, allowing a fresh instance to be created
         on next access. Useful for testing.
         """
-        instance = cls._instance
-        cls._instance = None
-        cls._initialized = False
-        if instance is None:
-            return
-        repository = getattr(instance, "repository", None)
-        dispose = getattr(repository, "dispose", None)
-        if callable(dispose):
-            try:
-                dispose()
-            except Exception as exc:
-                logger.warning(f"Failed to dispose SymbolMapperService repository: {exc}")
+        with cls._instance_lock:
+            instance = cls._instance
+            cls._instance = None
+        if instance is not None:
+            instance._dispose_repository()
+
+    def _dispose_repository(self) -> None:
+        """Release the database pool of a failed or cleared mapper."""
+        try:
+            self.repository.dispose()
+        except Exception as exc:
+            logger.warning(f"Failed to dispose SymbolMapperService repository: {exc}")

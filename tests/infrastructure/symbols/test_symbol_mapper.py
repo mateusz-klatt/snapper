@@ -584,7 +584,7 @@ def _call_original_load_cache_if_needed(
 
 def _make_mapper_with_empty_cache() -> SymbolMapperService:
     SymbolMapperService.clear_instance()
-    mapper = SymbolMapperService.__new__(SymbolMapperService)
+    mapper = object.__new__(SymbolMapperService)
     mapper.repository = MagicMock()
     mapper.forward = {}
     mapper.reverse = {}
@@ -619,7 +619,7 @@ def test_clear_instance_logs_warning_on_repository_dispose_error(
     When: clear_instance is called,
     Then: The instance is cleared and the warning is emitted.
     """
-    mapper = SymbolMapperService.__new__(SymbolMapperService)
+    mapper = object.__new__(SymbolMapperService)
     repository = Mock()
     repository.dispose.side_effect = RuntimeError("dispose failed")
     mapper.repository = repository
