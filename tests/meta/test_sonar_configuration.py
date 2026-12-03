@@ -53,7 +53,12 @@ _PARENT_SUBMODULE_EXCLUSIONS = frozenset(
     }
 )
 _PARENT_TEMPORARY_SOURCE_EXCLUSIONS = frozenset({"src/snapper/data/repository.py"})
-_PARENT_EXCLUSIONS = _PARENT_SUBMODULE_EXCLUSIONS | _PARENT_TEMPORARY_SOURCE_EXCLUSIONS
+_PARENT_BINARY_ASSET_EXCLUSION = "docs/assets/snapper-showcase.gif"
+_PARENT_EXCLUSIONS = (
+    _PARENT_SUBMODULE_EXCLUSIONS
+    | _PARENT_TEMPORARY_SOURCE_EXCLUSIONS
+    | {_PARENT_BINARY_ASSET_EXCLUSION}
+)
 _INDEPENDENT_DELEGATE_SOURCE_WITNESS = (
     "integrations/snapper-delegate/src/snapper_delegate/runner.py"
 )
@@ -227,11 +232,13 @@ def test_sonar_configs_analyze_the_full_checked_out_scope(
             item.strip() for item in properties["sonar.exclusions"].split(",") if item.strip()
         )
         assert exclusions == _PARENT_EXCLUSIONS, (
-            "only independently analyzed projects and the temporary oversized repository "
-            "module may be excluded; each public submodule must have independent analysis"
+            "only independently analyzed projects, the temporary oversized repository "
+            "module, and the binary showcase GIF may be excluded"
         )
         assert (_REPO_ROOT / _INDEPENDENT_DELEGATE_SOURCE_WITNESS).is_file()
         assert (_REPO_ROOT / next(iter(_PARENT_TEMPORARY_SOURCE_EXCLUSIONS))).is_file()
+        with (_REPO_ROOT / _PARENT_BINARY_ASSET_EXCLUSION).open("rb") as asset:
+            assert asset.read(6) in {b"GIF87a", b"GIF89a"}
         assert any(
             fnmatchcase(_INDEPENDENT_DELEGATE_SOURCE_WITNESS, pattern) for pattern in exclusions
         )
