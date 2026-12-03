@@ -10,6 +10,9 @@ from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
+from asyncpg.exceptions import LockNotAvailableError
+from asyncpg.exceptions import QueryCanceledError
+from sqlalchemy.exc import DBAPIError
 from typer.testing import CliRunner
 
 import snapper.application.updaters.historical.csv_loader as csv_loader_module
@@ -17,6 +20,8 @@ import snapper.cli.app as app_module
 from snapper.application.updaters.historical.csv_loader import PolygonCsvLoaderService
 from snapper.cli.app import app
 from snapper.core.types import ExchangeEnum
+from snapper.data.repository import Repository
+from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.historical.polygon.loader import AggregateCandle
 
 
@@ -480,8 +485,9 @@ def test_resolve_targets_dispatches_to_requested(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lock_timeout", [False, True])
 async def test_load_archive_symbol_batches_and_filters(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lock_timeout: bool
 ) -> None:
     """Read in-range cache files, skip markers, and batch upserts.
 
@@ -489,7 +495,8 @@ async def test_load_archive_symbol_batches_and_filters(
         one out of range) and a batch size of 2,
     When: _load_archive_symbol runs,
     Then: Only in-range data rows are upserted, the marker is skipped, and
-          rows are split into batches.
+          rows are split into batches. A lock timeout retries only the
+          affected batch with the same original candle identities.
     """
     monkeypatch.setattr(csv_loader_module, "_CACHE_ROOT", tmp_path)
     service = _build_service(
@@ -529,10 +536,71 @@ async def test_load_archive_symbol_batches_and_filters(
         assert ticker == "BTC-USD"
         return read_results[path]
 
+    attempted_batches: list[list[CandleUpsertRow]] = []
+    original_upsert = async_repo.upsert_candles
+    backoff = AsyncMock()
+
+    async def upsert(rows: list[CandleUpsertRow]) -> int:
+        attempted_batches.append([row.copy() for row in rows])
+        if lock_timeout and len(attempted_batches) == 2:
+            rows[0]["public_id"] = "rolled-back"
+            rows[0]["known_to"] = datetime(2099, 1, 1, tzinfo=UTC)
+            raise DBAPIError(None, None, LockNotAvailableError("candle fence busy"))
+        return await original_upsert(rows)
+
     monkeypatch.setattr(csv_loader_module, "read_aggregate_csv", _fake_read)
+    monkeypatch.setattr(csv_loader_module, "sleep", backoff)
+    monkeypatch.setattr(async_repo, "upsert_candles", upsert)
+
     await service._load_archive_symbol("BTC-USD", "pid-btc")
+
     assert async_repo.ensure_calls == ["pid-btc"]
     assert async_repo.upsert_batches == [2, 1]
+    if lock_timeout:
+        assert len(attempted_batches) == 3
+        assert attempted_batches[1] == attempted_batches[2]
+        assert "public_id" not in attempted_batches[2][0]
+        assert "known_to" not in attempted_batches[2][0]
+        backoff.assert_awaited_once_with(0.25)
+    else:
+        assert len(attempted_batches) == 2
+        backoff.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("driver_error", "invalidated", "delays"),
+    [
+        (LockNotAvailableError("still locked"), False, (0.25, 0.5, 1.0)),
+        (LockNotAvailableError("connection lost"), True, ()),
+        (QueryCanceledError("statement timed out"), False, ()),
+        (RuntimeError("no SQLSTATE"), False, ()),
+    ],
+)
+async def test_archive_batch_propagates_terminal_database_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    driver_error: Exception,
+    invalidated: bool,
+    delays: tuple[float, ...],
+) -> None:
+    """Re-raise the database error when retry is exhausted or unsafe.
+
+    Given: A repository repeatedly raises the supplied database failure,
+    When: The archive writer submits the batch,
+    Then: Only an intact lock timeout is retried and the original error propagates.
+    """
+    error = DBAPIError(None, None, driver_error, connection_invalidated=invalidated)
+    repository = AsyncMock(spec=Repository)
+    repository.upsert_candles.side_effect = error
+    backoff = AsyncMock()
+    monkeypatch.setattr(csv_loader_module, "sleep", backoff)
+
+    with pytest.raises(DBAPIError) as failure:
+        await csv_loader_module._write_archive_batch(cast(Repository, repository), [])
+
+    assert failure.value is error
+    assert repository.upsert_candles.await_count == len(delays) + 1
+    assert tuple(call.args[0] for call in backoff.await_args_list) == delays
 
 
 @pytest.mark.asyncio
