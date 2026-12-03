@@ -37,7 +37,8 @@ jobs:
         run: make system-deps
 
       - name: Setup development environment
-        run: make setup
+        # Keep the interpreter inside the workspace for the Sonar scan.
+        run: make setup VENV_ARGS=--copies
 
       - name: UI setup
         run: make ui-setup

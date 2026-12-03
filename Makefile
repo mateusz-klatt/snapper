@@ -182,6 +182,7 @@ DOCKER_NAME := snapper
 IMAGE_NAME := klattm/snapper
 IMAGE_TAG := latest
 PYRUN := $(VENV_PY) -m
+VENV_ARGS ?=
 
 ifeq ($(OS),Windows_NT)
   PYTEST_TIMEOUT := --timeout=60
@@ -229,7 +230,7 @@ endif
 
 setup:
 	$(info Setting up development environment...)
-	$(PYTHON) -m venv .venv
+	$(PYTHON) -m venv $(VENV_ARGS) .venv
 	$(PYRUN) pip install --upgrade pip
 	$(VENV_PY) scripts/pin_locked_charset_normalizer.py
 	$(PYRUN) pip install --upgrade poetry
