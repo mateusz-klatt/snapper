@@ -30,6 +30,7 @@ plane without letting a read grant author the ledger's starting point.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -65,8 +66,10 @@ from snapper.api.schemas.pnl_timeline import PnlTimelinePointData
 from snapper.api.schemas.pnl_timeline import PnlTimelineResponse
 from snapper.application.portfolio.pnl_carry import carry_valuation_enabled
 from snapper.application.portfolio.pnl_read_timing import observe_pnl_read
+from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReason
 from snapper.application.portfolio.pnl_timeline import PnlTimelinePoint
 from snapper.application.portfolio.pnl_timeline import PnlTimelineWorkBudgetError
+from snapper.application.portfolio.pnl_timeline import canonical_incompleteness_reasons
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MARK_SOURCE
 from snapper.application.portfolio.pnl_timeline_service import PnlEquityCoverage
@@ -78,6 +81,8 @@ from snapper.application.portfolio.pnl_timeline_service import PnlTimelineMarker
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_timeline
+from snapper.auth.client_compatibility import is_legacy_ios_client
+from snapper.auth.client_compatibility import set_client_contract_response_headers
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
@@ -121,6 +126,12 @@ _PNL_TIMELINE_STREAM: Final[str] = "rest.portfolio_pnl_timeline"
 _INTERNAL_ERROR_DETAIL: Final[str] = "Failed to build P&L series"
 
 _INTERNAL_TIMELINE_ERROR_DETAIL: Final[str] = "Failed to build P&L timeline"
+
+_LEGACY_IOS_PNL_REASONS: Final[dict[PnlIncompletenessReason, PnlIncompletenessReason]] = {
+    "instrument_sum_unrepresentable": "instrument_reconciliation_failed",
+    "attribution_sum_unrepresentable": "attribution_reconciliation_failed",
+}
+"""Closest reconciliation labels understood by the closed iOS build 30 decoder."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,8 +366,18 @@ async def _validate_timeline_request(
 def _point_payload(
     point: PnlTimelinePoint,
     overlay: PnlPointEquityOverlay,
+    *,
+    legacy_ios: bool = False,
 ) -> PnlTimelinePointData:
     """Project one pure point plus its equity overlay into a strict point model."""
+    reasons = point.incompleteness_reasons
+    if legacy_ios:
+        reasons = canonical_incompleteness_reasons(
+            [
+                replace(entry, reason=_LEGACY_IOS_PNL_REASONS.get(entry.reason, entry.reason))
+                for entry in reasons
+            ]
+        )
     return PnlTimelinePointData(
         point_time=point.point_time,
         realized_pnl=point.realized_pnl,
@@ -376,7 +397,7 @@ def _point_payload(
                 withholding_scope=entry.withholding_scope,
                 trigger_instrument_public_id=entry.trigger_instrument_public_id,
             )
-            for entry in point.incompleteness_reasons
+            for entry in reasons
         ],
         per_instrument=[
             PnlInstrumentContributionData(
@@ -427,10 +448,13 @@ def _point_payload(
     )
 
 
-def _point_data(result: PnlWalletSeriesResult) -> list[PnlTimelinePointData]:
+def _point_data(
+    result: PnlWalletSeriesResult, *, legacy_ios: bool = False
+) -> list[PnlTimelinePointData]:
     """Project the pure series result plus its equity overlay into transport points."""
     return [
-        _point_payload(point, result.equity_overlay_at(point.point_time)) for point in result.points
+        _point_payload(point, result.equity_overlay_at(point.point_time), legacy_ios=legacy_ios)
+        for point in result.points
     ]
 
 
@@ -526,6 +550,7 @@ def _marker_data(marker: PnlTimelineMarker) -> PnlTimelineMarkerData:
 
 @router.get(
     "/pnl/series",
+    dependencies=[Depends(set_client_contract_response_headers)],
     responses={
         400: {"description": "Missing or invalid scope/window/horizon parameters"},
         500: {"description": _INTERNAL_ERROR_DETAIL},
@@ -650,7 +675,9 @@ async def get_pnl_series(
             calc_version=PNL_TIMELINE_CALC_VERSION,
             equity_coverage=_coverage_data(result.equity_coverage),
             execution_history=_execution_history_data(result.applied_annulments),
-            points=_point_data(result),
+            points=_point_data(
+                result, legacy_ios=is_legacy_ios_client(request.headers.get("user-agent", ""))
+            ),
         )
         return PnlSeriesResponse(
             public_id=str(uuid7()),

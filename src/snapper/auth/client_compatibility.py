@@ -1,4 +1,4 @@
-"""Response presentation for verified legacy iOS authentication decoders.
+"""Response presentation for verified legacy iOS decoders.
 
 Client identification selects a response contract only. Authentication,
 signed claims, permission ceilings, and persisted accounts remain canonical.
@@ -20,6 +20,18 @@ _LEGACY_IOS_USER_AGENT = re.compile(
 )
 
 
+def is_legacy_ios_client(user_agent: str) -> bool:
+    """Match the complete User-Agent signature of the released iOS build 30.
+
+    Args:
+        user_agent: Complete client hint used for response presentation.
+
+    Returns:
+        Whether to present response values supported by iOS build 30.
+    """
+    return _LEGACY_IOS_USER_AGENT.fullmatch(user_agent) is not None
+
+
 def client_response_role(user_agent: str, role: UserRole) -> UserRole:
     """Adapt the auditor display name for the confirmed legacy iOS build.
 
@@ -30,9 +42,19 @@ def client_response_role(user_agent: str, role: UserRole) -> UserRole:
     Returns:
         Viewer for a build 30 auditor, otherwise the unchanged canonical role.
     """
-    if role is UserRole.AUDITOR and _LEGACY_IOS_USER_AGENT.fullmatch(user_agent) is not None:
+    if role is UserRole.AUDITOR and is_legacy_ios_client(user_agent):
         return UserRole.VIEWER
     return role
+
+
+def set_client_contract_response_headers(response: Response) -> None:
+    """Prevent caching when the response presentation varies by User-Agent.
+
+    Args:
+        response: Outgoing HTTP response whose presentation depends on the client.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    response.headers.append("Vary", "User-Agent")
 
 
 def set_session_response_headers(response: Response, canonical_role: UserRole) -> None:
@@ -43,8 +65,7 @@ def set_session_response_headers(response: Response, canonical_role: UserRole) -
         canonical_role: Authenticated role before any presentation adaptation.
     """
     response.headers["X-Snapper-Canonical-Role"] = canonical_role.value
-    response.headers["Cache-Control"] = "no-store"
-    response.headers.append("Vary", "User-Agent")
+    set_client_contract_response_headers(response)
 
 
 def session_response_profile(
