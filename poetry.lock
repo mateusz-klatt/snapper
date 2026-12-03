@@ -3572,14 +3572,14 @@ files = [
 
 [[package]]
 name = "massive"
-version = "2.12.0"
+version = "2.12.1"
 description = "Official Massive (formerly Polygon.io) REST and Websocket client."
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "massive-2.12.0-py3-none-any.whl", hash = "sha256:e2d2e1f299431828f3ea7b7d7e5e0a69ac9895d3c3d8237cb6e4833ffb859522"},
-    {file = "massive-2.12.0.tar.gz", hash = "sha256:f84a68d912deee911da1b063ccf1abe4cb17cf92f8bfb7026248d4b0b0643b42"},
+    {file = "massive-2.12.1-py3-none-any.whl", hash = "sha256:735b67b5aca3d60c391a019e52a80cf53fcb2f1c12a79699cd15f6a2230a6091"},
+    {file = "massive-2.12.1.tar.gz", hash = "sha256:2a24bc0fa2ba45860bd903df03c3944da7b292d86ff1ca4538aea5a8ce958742"},
 ]
 
 [package.dependencies]
@@ -8272,4 +8272,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "82168e35534913fd2cdfcb8d80d56ef19e3ff13cd93cc3f0083aecd73e094eaf"
+content-hash = "fee77afeae718c99d18cdf50851a06203515ac22e89e91e5d5b75c23bbcdd2d7"
