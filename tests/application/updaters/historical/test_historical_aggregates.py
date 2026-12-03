@@ -36,6 +36,7 @@ from snapper.data.repository import DatabaseRepository
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonAggregateResponse
 from snapper.infrastructure.historical.polygon.loader import AggregateCandle
 from snapper.infrastructure.historical.polygon.loader import PolygonHistoricalLoader
+from snapper.infrastructure.symbols import mapper
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 
 TEST_DB_URL = "sqlite:///:memory:"
@@ -178,6 +179,56 @@ def _metadata_session(*results: object, failure: DBAPIError | None = None) -> Ma
     return session
 
 
+@pytest.mark.real_settings
+@pytest.mark.usefixtures("polygon_metadata_io")
+def test_cold_downloader_recovers_from_mapper_bootstrap_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Make a later downloader attempt initialize and reuse a complete mapper.
+
+    Given: A cold mapper whose initial database read fails before the job starts.
+    When: The downloader is constructed again after the database recovers.
+    Then: The first error propagates and only the populated mapper is reusable.
+    """
+    monkeypatch.setattr(SymbolMapperService, "_instance", None)
+    on_invalidation = Mock(side_effect=SymbolMapperService.get_instance)
+    monkeypatch.setattr(mapper, "_invalidation_callbacks", [on_invalidation])
+    failed_repository = Mock(spec=DatabaseRepository)
+    recovered_repository = Mock(spec=DatabaseRepository)
+    repository_factory = Mock(side_effect=[failed_repository, recovered_repository])
+    monkeypatch.setattr(mapper, "DatabaseRepository", repository_factory)
+    monkeypatch.setattr(
+        mapper, "_get_bootstrap_settings", lambda: SimpleNamespace(db_url=TEST_DB_URL)
+    )
+    failed_repository.get_session.return_value = _metadata_session(
+        failure=OperationalError(None, None, _PostgresMetadataError("57P03"))
+    )
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.execute.return_value.all.return_value = [("G-USD", "polygon", "rest", "X:GUSD")]
+    recovered_repository.get_session.return_value = session
+    monkeypatch.setattr(
+        SymbolMapperService, "load_kraken_asset_classes_from_db", Mock(return_value={})
+    )
+    monkeypatch.setattr(SymbolMapperService, "load_capabilities_from_db", Mock(return_value=[]))
+    monkeypatch.setattr(
+        SymbolMapperService, "load_channel_capabilities_from_db", Mock(return_value=[])
+    )
+
+    with pytest.raises(OperationalError, match="symbol metadata read failed"):
+        PolygonAggregatesBackfillService(symbols=["X:GUSD"])
+
+    assert SymbolMapperService._instance is None
+    failed_repository.dispose.assert_called_once_with()
+    service = PolygonAggregatesBackfillService(symbols=["X:GUSD"])
+
+    assert service._symbol_mapper.to_native("X:GUSD", "polygon", "rest") == "G-USD"
+    assert SymbolMapperService.get_instance() is service._symbol_mapper
+    on_invalidation.assert_called_once_with()
+    assert repository_factory.call_count == 2
+    session.execute.assert_called_once()
+
+
 @pytest.mark.asyncio
 async def test_start_retries_cold_polygon_metadata_before_fetching(
     monkeypatch: pytest.MonkeyPatch,
@@ -190,7 +241,7 @@ async def test_start_retries_cold_polygon_metadata_before_fetching(
     Then: The final lookup succeeds and each symbol is downloaded once in order.
     """
     repository, fetch, delay = polygon_metadata_io
-    cold_mapper = SymbolMapperService.__new__(SymbolMapperService)
+    cold_mapper = object.__new__(SymbolMapperService)
     cold_mapper._cache_loaded = False
     load_aliases = Mock(
         side_effect=[
