@@ -139,16 +139,16 @@ def _snapshot(metrics: PnlCheckpointMetrics) -> PnlCheckpointMetrics:
 
 def _targets(
     scope: PnlCheckpointScope | PnlCheckpointScopeKey | None,
-) -> tuple[PnlCheckpointMetrics, ...]:
+) -> list[PnlCheckpointMetrics]:
     """Return the global bucket and, when ``scope`` is given, the matching scope bucket."""
     if scope is None:
-        return (_METRICS,)
+        return [_METRICS]
     key = checkpoint_scope_key(scope)
     scoped = _SCOPE_METRICS.get(key)
     if scoped is None:
         scoped = PnlCheckpointMetrics()
         _SCOPE_METRICS[key] = scoped
-    return (_METRICS, scoped)
+    return [_METRICS, scoped]
 
 
 def checkpoint_metrics() -> PnlCheckpointMetrics:

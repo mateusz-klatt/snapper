@@ -637,7 +637,7 @@ contract.
 The public Apache-2.0 [Android client](https://github.com/mateusz-klatt/snapper-android#readme) is a separate native
 application in the `android/` submodule. Open that directory in Android Studio
 or use `make android-check` and `make android-build` with JDK 17 and Android SDK
-37.0 / Build Tools 36.0.0 installed. Android build, unit tests, lint and debug
+37.1 / Build Tools 36.0.0 installed. Android build, unit tests, lint and debug
 APK artifacts also run in the client's own GitHub Actions workflow. Its
 [SonarCloud analysis](https://sonarcloud.io/project/overview?id=mateusz-klatt_snapper-android)
 imports combined JVM/device coverage and checks the quality gate in that workflow.

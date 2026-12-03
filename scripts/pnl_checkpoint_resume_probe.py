@@ -195,7 +195,7 @@ _BOUND_TX_CONFIG_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_TIMEOUT_STMT_RE = re.compile(
-    r"^SET\s+LOCAL\s+(STATEMENT_TIMEOUT|LOCK_TIMEOUT)\b(?:\s*(?:=|TO)\s*(.*))?$",
+    r"^SET\s+LOCAL\s+(STATEMENT_TIMEOUT|LOCK_TIMEOUT)\b(?:\s*+(?:=|TO)\s*+(.*))?$",
     re.IGNORECASE,
 )
 _LOCAL_TIMEOUT_VAL_RE = re.compile(
@@ -211,7 +211,7 @@ _LOCAL_TIMEOUT_UNITS: Final[dict[str, int]] = {
     "minute": 60_000,
     "minutes": 60_000,
 }
-_PG_DURATION_TOKEN_RE = re.compile(r"(?:(\d+)\s*(ms|s|min|h))\s*")
+_PG_DURATION_TOKEN_RE = re.compile(r"(\d++)\s*+(ms|s|min|h)\s*+")
 _PG_UNIT_MS: Final[dict[str, int]] = {
     "ms": 1,
     "s": 1_000,
@@ -750,9 +750,17 @@ def _parse_pg_duration_ms(raw: str) -> int | None:
     cleaned = raw.strip().lower()
     if cleaned.isdigit():
         return int(cleaned)
-    if not cleaned or not re.fullmatch(r"(?:\d+\s*(?:ms|s|min|h)\s*)+", cleaned):
+    if not cleaned:
         return None
-    return sum(int(qty) * _PG_UNIT_MS[unit] for qty, unit in _PG_DURATION_TOKEN_RE.findall(cleaned))
+    tokens: list[tuple[str, str]] = []
+    offset = 0
+    while offset < len(cleaned):
+        token = _PG_DURATION_TOKEN_RE.match(cleaned, offset)
+        if token is None:
+            return None
+        tokens.append((token[1], token[2]))
+        offset = token.end()
+    return sum(int(qty) * _PG_UNIT_MS[unit] for qty, unit in tokens)
 
 
 def _apply_sqlite_connection_pragmas(cursor: _CursorProtocol) -> None:

@@ -17,7 +17,6 @@ from datetime import timedelta
 from typing import Annotated
 from typing import Final
 from typing import Literal
-from typing import Protocol
 from typing import Self
 
 from pydantic import AfterValidator
@@ -48,13 +47,6 @@ _STRICT_CHECKPOINT_CONFIG: Final[ConfigDict] = ConfigDict(
     allow_inf_nan=False,
 )
 """Strict immutable Pydantic configuration shared by all checkpoint payload models."""
-
-
-class _ComparableKey(Protocol):
-    """Protocol for deterministic comparison keys used in canonical ordering checks."""
-
-    def __lt__(self, other: Self, /) -> bool:
-        """Compare two keys for strict ascending order."""
 
 
 def _require_nonempty(value: str) -> str:
@@ -237,7 +229,10 @@ def _require_unique_keys[KeyT: Hashable](keys: Sequence[KeyT], label: str) -> No
         raise ValueError(f"duplicate keys in checkpoint {label}")
 
 
-def _require_strictly_sorted[ItemT, SortKeyT: _ComparableKey](
+def _require_strictly_sorted[
+    ItemT,
+    SortKeyT: (str, int, datetime, tuple[str | int | datetime | tuple[str, str], ...]),
+](
     items: Sequence[ItemT],
     key_fn: Callable[[ItemT], SortKeyT],
     label: str,
