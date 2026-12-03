@@ -10,10 +10,13 @@ instrument-identified incompleteness records, including a real multi-cause point
 
 import json
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Literal
+from typing import cast
+from typing import get_args
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 
@@ -23,12 +26,16 @@ from fastapi.testclient import TestClient
 
 from snapper.application.portfolio.pnl_anchor_identity import portfolio_pnl_anchor_public_id
 from snapper.application.portfolio.pnl_timeline import PnlCarriedInput
+from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReason
+from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReasonEntry
 from snapper.application.portfolio.pnl_timeline import PnlTimelinePoint
+from snapper.application.portfolio.pnl_timeline import canonical_incompleteness_reasons
 from snapper.application.portfolio.pnl_timeline_service import PNL_ANCHOR_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PNL_SAMPLE_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MARK_SOURCE
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MARKER_LIMIT
 from snapper.application.portfolio.pnl_timeline_service import PnlPointEquityOverlay
+from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
@@ -1554,6 +1561,125 @@ def test_point_payload_discloses_carried_inputs_and_their_largest_age() -> None:
         ("fx", 9, "EUR/USD@kraken"),
         ("mark", 2, None),
     ]
+
+
+def test_series_preserves_the_released_ios_reason_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deliver build 30's known reason codes without altering the underlying P&L.
+
+    Given: A withheld series point with new and existing reconciliation reasons.
+    When: Released build 30 and a newer iOS build request the same series.
+    Then: Build 30 receives the supported codes and both receive identical P&L.
+    """
+    attributions = PnlIncompletenessReasonEntry(
+        "attribution_sum_unrepresentable", "untrusted", "global", None
+    )
+    instrument = PnlIncompletenessReasonEntry(
+        "instrument_sum_unrepresentable", "untrusted", "instrument", "i1"
+    )
+    existing = PnlIncompletenessReasonEntry(
+        "instrument_reconciliation_failed", "untrusted", "instrument", "i1"
+    )
+    other_scope = PnlIncompletenessReasonEntry(
+        "mark_unavailable", "mark_incomplete", "instrument", "i2"
+    )
+    reasons = canonical_incompleteness_reasons((attributions, instrument, existing, other_scope))
+    point = PnlTimelinePoint(
+        point_time=datetime.fromisoformat(_FROM),
+        realized_pnl=2.0,
+        fee_pnl=-0.5,
+        accrual_pnl=0.25,
+        unrealized_pnl=None,
+        net_pnl=None,
+        valuation_status="incomplete",
+        incompleteness_reasons=reasons,
+        per_instrument=(),
+        attribution=(),
+    )
+    all_codes = cast(tuple[PnlIncompletenessReason, ...], get_args(PnlIncompletenessReason))
+    all_reasons_point = replace(
+        point,
+        point_time=point.point_time + timedelta(minutes=1),
+        incompleteness_reasons=canonical_incompleteness_reasons(
+            tuple(
+                PnlIncompletenessReasonEntry(code, "untrusted", "global", None)
+                for code in all_codes
+            )
+        ),
+    )
+    result = PnlWalletSeriesResult(
+        points=(point, all_reasons_point),
+        granularity="1m",
+        valuation_ccy="USD",
+        rate_sources=(),
+    )
+    monkeypatch.setattr(
+        portfolio_timeline_routes, "build_wallet_pnl_series", AsyncMock(return_value=result)
+    )
+    client = _create_client(_seeded_repo())
+    legacy = client.get(
+        _url(), headers={"User-Agent": "Snapper/30 CFNetwork/3896.200.61 Darwin/27.2.0"}
+    )
+    modern = client.get(
+        _url(), headers={"User-Agent": "Snapper/31 CFNetwork/3896.200.61 Darwin/27.2.0"}
+    )
+
+    for response in (legacy, modern):
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert "user-agent" in response.headers["vary"].lower()
+
+    legacy_point = legacy.json()["payload"]["points"][0]
+    modern_point = modern.json()["payload"]["points"][0]
+    assert legacy_point.pop("incompleteness_reasons") == [
+        {
+            "reason": "attribution_reconciliation_failed",
+            "withholding_tier": "untrusted",
+            "withholding_scope": "global",
+            "trigger_instrument_public_id": None,
+        },
+        {
+            "reason": "instrument_reconciliation_failed",
+            "withholding_tier": "untrusted",
+            "withholding_scope": "instrument",
+            "trigger_instrument_public_id": "i1",
+        },
+        {
+            "reason": "mark_unavailable",
+            "withholding_tier": "mark_incomplete",
+            "withholding_scope": "instrument",
+            "trigger_instrument_public_id": "i2",
+        },
+    ]
+    assert [entry["reason"] for entry in modern_point.pop("incompleteness_reasons")] == [
+        "attribution_sum_unrepresentable",
+        "instrument_reconciliation_failed",
+        "instrument_sum_unrepresentable",
+        "mark_unavailable",
+    ]
+    assert legacy_point == modern_point
+    assert point.incompleteness_reasons == reasons
+    assert {
+        entry["reason"] for entry in legacy.json()["payload"]["points"][1]["incompleteness_reasons"]
+    } == {
+        "scope_order_regression",
+        "before_activation",
+        "activation_baseline_non_finite",
+        "fill_evidence_gap",
+        "seed_quantity_non_finite",
+        "cost_basis_unavailable",
+        "execution_price_provenance_unproven",
+        "execution_size_invalid",
+        "execution_price_invalid",
+        "fx_conversion_unproven",
+        "mark_unavailable",
+        "cumulative_non_finite",
+        "unrealized_non_finite",
+        "net_non_finite",
+        "attribution_value_non_finite",
+        "attribution_reconciliation_failed",
+        "instrument_reconciliation_failed",
+        "late_pre_activation_execution",
+    }
 
 
 def test_routes_enable_public_read_and_project_adjusted_disclosure(

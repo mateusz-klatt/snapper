@@ -1657,6 +1657,15 @@ reconstruction uses the response's bitemporal `as_of` horizon for source reads;
 first activation additionally certifies independent request-horizon and
 activation-minute execution-prefix cuts before persisting the anchor.
 
+For the App Store iOS build `3.1.0.30` identified by the verified `Snapper/30`
+User-Agent, the series presents `instrument_sum_unrepresentable` as
+`instrument_reconciliation_failed` and `attribution_sum_unrepresentable` as
+`attribution_reconciliation_failed`. These legacy labels cover a numeric
+representation limit and preserve the amounts, withheld values, and reason
+scope. The engine retains the distinct reason codes, which other clients
+receive in the series. Series responses use
+`Cache-Control: no-store` and vary by User-Agent.
+
 ### GET /api/portfolio/pnl/timeline
 
 Return the same P&L series plus bounded attribution markers for fills,
