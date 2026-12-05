@@ -27,13 +27,16 @@ Design choices
     A JSON-RPC batch is handshake only when every member is. A body
     that is absent, larger than :data:`_MAX_PEEK_BYTES`, or not valid
     JSON-RPC is billable, so the peek can never be used to dodge the
-    budget.
+    budget. A body nested deeply enough to exhaust the JSON decoder's
+    recursion limit is billable too, never a server error.
     **Keying** — the per-token key combines the principal with the
       token ``jti`` from the
       :class:`~snapper.auth.schemas.tokens.TokenClaims` stashed on
       ``request.state`` by :class:`BearerAuthMiddleware`, so two
       installs of the same delegate each get their own budget. The
-      principal key prefers ``user_public_id``, then ``sub``. If the
+      principal key prefers ``user_public_id``, then ``sub``. Every
+      token minted today carries ``user_public_id``; only a legacy
+      token without it would land in a separate ``sub:`` backstop. If the
       claims never landed (misordered middleware), both keys fall
       back to the client IP so a misconfigured deployment still has
       some throttling rather than none.
@@ -50,15 +53,18 @@ Design choices
 """
 
 import json
-from typing import Any
+from collections import deque
 from typing import Final
 
 from limits import parse
 from limits.limits import RateLimitItem
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
+from starlette.types import Message
+from starlette.types import Receive
+from starlette.types import Scope
+from starlette.types import Send
 
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.server.rate_limiting import limiter
@@ -182,29 +188,119 @@ def _is_handshake_payload(payload: object) -> bool:
     )
 
 
-async def _is_handshake_request(request: Request) -> bool:
-    """Classify a request as handshake traffic without trusting oversize bodies.
+def _is_handshake_body(body: bytes) -> bool:
+    """Return whether a raw request body holds only handshake calls.
+
+    Args:
+        body: Complete request body of at most :data:`_MAX_PEEK_BYTES`.
+
+    Returns:
+        ``False`` for anything that is not decodable JSON, including a
+        body nested deeply enough to exhaust the decoder's recursion
+        limit, so a malformed body is billed instead of erroring.
+    """
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return _is_handshake_payload(payload)
+
+
+def _declared_length(request: Request) -> int | None:
+    """Return the request's ASCII-decimal ``Content-Length``, if any.
 
     Args:
         request: Inbound Starlette request.
 
     Returns:
-        ``True`` for non-POST session requests and for POST bodies of at
-        most :data:`_MAX_PEEK_BYTES` that hold only handshake methods.
+        The declared length, or ``None`` when absent or not plain
+        ASCII digits (``str.isdigit`` alone accepts digits such as
+        superscripts that ``int`` rejects).
+    """
+    declared = request.headers.get("content-length", "")
+    if declared.isascii() and declared.isdigit():
+        return int(declared)
+    return None
+
+
+async def _peek_body(receive: Receive) -> tuple[list[Message], bytes | None]:
+    """Buffer request messages until the body ends or exceeds the peek bound.
+
+    Reading stops at the first message that takes the running total
+    past :data:`_MAX_PEEK_BYTES`, so an ASGI server delivering more
+    than the declared length cannot make the limiter buffer it all.
+
+    Args:
+        receive: The ASGI receive callable of the inbound request.
+
+    Returns:
+        Every message consumed, for replay downstream, and the complete
+        body, or ``None`` when it exceeded the bound or the client
+        disconnected first.
+    """
+    buffered: list[Message] = []
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        message = await receive()
+        buffered.append(message)
+        if message["type"] != "http.request":
+            return buffered, None
+        chunk: bytes = message.get("body", b"")
+        size += len(chunk)
+        if size > _MAX_PEEK_BYTES:
+            return buffered, None
+        chunks.append(chunk)
+        if not message.get("more_body", False):
+            return buffered, b"".join(chunks)
+
+
+def _replaying_receive(buffered: list[Message], receive: Receive) -> Receive:
+    """Return a receive callable that replays buffered messages first.
+
+    Args:
+        buffered: Messages already consumed by :func:`_peek_body`.
+        receive: The original ASGI receive callable.
+
+    Returns:
+        A receive callable yielding ``buffered`` in order, then
+        delegating to ``receive``, so the downstream app sees the exact
+        original stream.
+    """
+    pending = deque(buffered)
+
+    async def replay() -> Message:
+        if pending:
+            return pending.popleft()
+        return await receive()
+
+    return replay
+
+
+async def _classify_request(request: Request, receive: Receive) -> tuple[bool, Receive]:
+    """Classify a request as handshake traffic with a bounded body peek.
+
+    Args:
+        request: Inbound Starlette request built over the ASGI scope.
+        receive: The original ASGI receive callable.
+
+    Returns:
+        Whether the request is handshake traffic, and the receive
+        callable the downstream app must use. Non-POST session requests
+        are handshake. A POST is peeked only when it declares a
+        ``Content-Length`` of at most :data:`_MAX_PEEK_BYTES`; every
+        other POST is billable and passed through unread.
     """
     if request.method != "POST":
-        return True
-    declared = request.headers.get("content-length", "")
-    if not declared.isdigit() or int(declared) > _MAX_PEEK_BYTES:
-        return False
-    body = await request.body()
-    if len(body) > _MAX_PEEK_BYTES:
-        return False
-    try:
-        payload = json.loads(body)
-    except ValueError:
-        return False
-    return _is_handshake_payload(payload)
+        return True, receive
+    declared = _declared_length(request)
+    if declared is None or declared > _MAX_PEEK_BYTES:
+        return False, receive
+    buffered, body = await _peek_body(receive)
+    replay = _replaying_receive(buffered, receive)
+    if body is None:
+        return False, replay
+    return _is_handshake_body(body), replay
 
 
 def _rate_limited_response() -> JSONResponse:
@@ -225,16 +321,19 @@ def _rate_limited_response() -> JSONResponse:
     )
 
 
-class PrincipalRateLimitMiddleware(BaseHTTPMiddleware):
+class PrincipalRateLimitMiddleware:
     """Throttle MCP requests per token, with a per-principal backstop.
 
-    Sits BELOW :class:`BearerAuthMiddleware` in the composition
-    order so ``request.state.token_claims`` is already populated
-    when the limiter key is derived. The middleware short-circuits
-    the downstream dispatch with a 429 JSON response when the
-    per-principal window is exhausted; successful calls consume
-    one slot via :meth:`limiter.limiter.hit` AFTER
-    :meth:`limiter.limiter.test` passes.
+    A pure ASGI middleware, so the body peek can stop at
+    :data:`_MAX_PEEK_BYTES` and replay exactly what it read to the
+    downstream transport. Sits BELOW :class:`BearerAuthMiddleware` in
+    the composition order so ``request.state.token_claims`` is already
+    populated when the limiter keys are derived.
+
+    Every bucket a request spends is tested before any is hit, so a
+    rejection spends nothing. The test and hit run with no ``await``
+    between them on the process-local in-memory store, so they are
+    atomic within the single event loop that owns that store.
     """
 
     def __init__(
@@ -255,36 +354,47 @@ class PrincipalRateLimitMiddleware(BaseHTTPMiddleware):
             handshake_rate_limit_item: Per-token handshake limit.
             principal_rate_limit_item: Per-principal billable backstop.
         """
-        super().__init__(app)
+        self._app = app
         self._rate_limit_item = rate_limit_item
         self._handshake_rate_limit_item = handshake_rate_limit_item
         self._principal_rate_limit_item = principal_rate_limit_item
 
-    async def dispatch(self, request: Request, call_next: Any) -> Any:
+    def _buckets(self, request: Request, handshake: bool) -> list[tuple[RateLimitItem, str]]:
+        """Return the limit items and keys one request spends.
+
+        Args:
+            request: Inbound Starlette request.
+            handshake: Whether the request is handshake traffic.
+
+        Returns:
+            The handshake bucket, or the per-token and per-principal
+            billable buckets.
+        """
+        token_key = _token_key(request)
+        if handshake:
+            return [(self._handshake_rate_limit_item, f"{token_key}:handshake")]
+        return [
+            (self._rate_limit_item, token_key),
+            (self._principal_rate_limit_item, f"{_principal_key(request)}:all"),
+        ]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Classify the request, spend its buckets, then dispatch or reject.
 
         Args:
-            request: Incoming Starlette request.
-            call_next: Downstream ASGI app callable.
-
-        Returns:
-            Either a 429 :class:`JSONResponse` when a bucket is
-            exhausted, or the downstream response when admitted. The
-            ``Retry-After`` header is set on 429 so clients with an
-            HTTP-compliant backoff strategy see the window reset.
+            scope: ASGI connection scope.
+            receive: ASGI receive callable.
+            send: ASGI send callable.
         """
-        if not limiter.enabled:
-            return await call_next(request)
-        token_key = _token_key(request)
-        if await _is_handshake_request(request):
-            buckets = [(self._handshake_rate_limit_item, f"{token_key}:handshake")]
-        else:
-            buckets = [
-                (self._rate_limit_item, token_key),
-                (self._principal_rate_limit_item, f"{_principal_key(request)}:all"),
-            ]
+        if scope["type"] != "http" or not limiter.enabled:
+            await self._app(scope, receive, send)
+            return
+        request = Request(scope)
+        handshake, downstream_receive = await _classify_request(request, receive)
+        buckets = self._buckets(request, handshake)
         if not all(limiter.limiter.test(item, key) for item, key in buckets):
-            return _rate_limited_response()
+            await _rate_limited_response()(scope, downstream_receive, send)
+            return
         for item, key in buckets:
             limiter.limiter.hit(item, key)
-        return await call_next(request)
+        await self._app(scope, downstream_receive, send)

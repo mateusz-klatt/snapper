@@ -7,11 +7,15 @@ through a minimal Starlette app so the assertions do not depend
 on the heavier MCPServer dispatcher.
 """
 
+import json
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from typing import Any
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,22 +25,30 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from starlette.types import Message
+from starlette.types import Receive
+from starlette.types import Scope
+from starlette.types import Send
 
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
+from snapper.auth.tokens import VerifyOutcome
 from snapper.mcp.rate_limiting import MCP_HANDSHAKE_RATE_LIMIT
 from snapper.mcp.rate_limiting import MCP_PRINCIPAL_RATE_LIMIT
 from snapper.mcp.rate_limiting import MCP_RATE_LIMIT
 from snapper.mcp.rate_limiting import PrincipalRateLimitMiddleware
+from snapper.mcp.rate_limiting import _classify_request
+from snapper.mcp.rate_limiting import _declared_length
 from snapper.mcp.rate_limiting import _is_handshake_payload
-from snapper.mcp.rate_limiting import _is_handshake_request
+from snapper.mcp.rate_limiting import _peek_body
 from snapper.mcp.rate_limiting import _principal_key
 from snapper.mcp.rate_limiting import _token_key
+from snapper.mcp.server import build_mcp_app
 from snapper.server.rate_limiting import limiter
 
 
 @pytest.fixture
-def enabled_limiter() -> Any:
+def enabled_limiter() -> Iterator[None]:
     """Re-enable the slowapi limiter for tests that exercise throttling.
 
     The project-wide ``conftest.py`` auto-disables rate limiting so
@@ -103,7 +115,7 @@ def _build_harness(
 
     async def _echo(request: Request) -> JSONResponse:
         body = await request.body()
-        return JSONResponse({"ok": True, "received": len(body)})
+        return JSONResponse({"ok": True, "received": len(body), "body": body.decode("latin-1")})
 
     app = Starlette(routes=[Route("/t", _echo, methods=["POST", "GET", "DELETE"])])
     app.add_middleware(
@@ -193,14 +205,14 @@ class TestRateLimitMiddleware:
     isolation is simpler and still deterministic.
     """
 
-    def test_within_quota_requests_succeed(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_within_quota_requests_succeed(self) -> None:
         """Requests under the cap pass through with 200.
 
         Given: a 2/minute quota and one authenticated principal,
         When: two sequential POSTs arrive,
         Then: both return 200 and downstream handler executes.
         """
-        _ = enabled_limiter
         app = _build_harness(_claims(user_public_id="rl-under"))
         client = TestClient(app)
         r1 = client.post("/t", json={})
@@ -208,7 +220,8 @@ class TestRateLimitMiddleware:
         assert r1.status_code == 200
         assert r2.status_code == 200
 
-    def test_over_quota_returns_429_error_code(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_over_quota_returns_429_error_code(self) -> None:
         """Third request within window → 429 with vendor-neutral envelope.
 
         Given: a 2/minute quota and three rapid requests,
@@ -218,7 +231,6 @@ class TestRateLimitMiddleware:
             ``Retry-After`` header — pins the wire contract clients
             branch on.
         """
-        _ = enabled_limiter
         app = _build_harness(_claims(user_public_id="rl-over"))
         client = TestClient(app)
         for _ in range(2):
@@ -229,7 +241,8 @@ class TestRateLimitMiddleware:
         assert body["error_code"] == "rate_limit_exceeded"
         assert rejected.headers.get("retry-after") == "60"
 
-    def test_different_principals_get_separate_buckets(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_different_principals_get_separate_buckets(self) -> None:
         """Two delegates with distinct ids do not starve each other.
 
         Given: a 2/minute quota and two principals each sending up
@@ -239,7 +252,6 @@ class TestRateLimitMiddleware:
         Then: it is admitted because the limiter key includes the
             principal id. Pins the per-principal contract.
         """
-        _ = enabled_limiter
         app_a = _build_harness(_claims(user_public_id="rl-alpha"))
         app_b = _build_harness(_claims(user_public_id="rl-beta"))
         client_a = TestClient(app_a)
@@ -354,7 +366,8 @@ class TestHandshakeClassification:
 class TestHandshakeBudget:
     """Handshake traffic is exempt from the billable budget."""
 
-    def test_handshake_does_not_spend_tool_budget(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_handshake_does_not_spend_tool_budget(self) -> None:
         """A client spawn handshake leaves the tool budget intact.
 
         Given: a 2/minute billable and 3/minute handshake quota,
@@ -363,41 +376,41 @@ class TestHandshakeBudget:
         Then: every request is admitted and the body reaches the
             downstream app unchanged.
         """
-        _ = enabled_limiter
         client = TestClient(_build_harness(_claims(user_public_id="hs-free", jti="hs-1")))
         for message in (
             _rpc("initialize"),
             _rpc("notifications/initialized", None),
             _rpc("tools/list", 2),
         ):
-            response = client.post("/t", json=message)
+            sent = json.dumps(message).encode()
+            response = client.post("/t", content=sent, headers={"content-type": "application/json"})
             assert response.status_code == 200
-            assert response.json()["received"] > 0
+            assert response.json()["body"].encode("latin-1") == sent
         for request_id in (3, 4):
             assert client.post("/t", json=_rpc("tools/call", request_id)).status_code == 200
         assert client.post("/t", json=_rpc("tools/call", 5)).status_code == 429
 
-    def test_handshake_has_its_own_cap(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_handshake_has_its_own_cap(self) -> None:
         """A reconnect loop is still bounded by the handshake quota.
 
         Given: a 3/minute handshake quota,
         When: one token sends four initialize requests,
         Then: the fourth is rejected with 429.
         """
-        _ = enabled_limiter
         client = TestClient(_build_harness(_claims(user_public_id="hs-cap", jti="hs-2")))
         for request_id in range(3):
             assert client.post("/t", json=_rpc("initialize", request_id)).status_code == 200
         assert client.post("/t", json=_rpc("initialize", 9)).status_code == 429
 
-    def test_non_post_session_requests_are_handshake(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_non_post_session_requests_are_handshake(self) -> None:
         """GET stream and DELETE session requests spend the handshake quota.
 
         Given: an exhausted billable quota,
         When: the token opens a GET stream and closes with DELETE,
         Then: both are admitted.
         """
-        _ = enabled_limiter
         client = TestClient(_build_harness(_claims(user_public_id="hs-get", jti="hs-3")))
         for request_id in (1, 2):
             assert client.post("/t", json=_rpc("tools/call", request_id)).status_code == 200
@@ -408,22 +421,23 @@ class TestHandshakeBudget:
         ("content", "headers"),
         [
             (b"{not json", {"content-type": "application/json"}),
+            (b"[" * 60000, {"content-type": "application/json"}),
             (
                 b'{"jsonrpc":"2.0","method":"initialize","id":1}' + b" " * (64 * 1024),
                 {"content-type": "application/json"},
             ),
         ],
     )
+    @pytest.mark.usefixtures("enabled_limiter")
     def test_unclassifiable_bodies_are_billable(
-        self, enabled_limiter: Any, content: bytes, headers: dict[str, str]
+        self, content: bytes, headers: dict[str, str]
     ) -> None:
-        """Invalid or oversize bodies never count as handshake.
+        """Invalid, deeply nested or oversize bodies never count as handshake.
 
         Given: a 2/minute billable quota,
         When: a token sends three unparseable or oversize bodies,
         Then: the third is rejected, proving they spent the billable quota.
         """
-        _ = enabled_limiter
         client = TestClient(
             _build_harness(_claims(user_public_id=f"hs-bad-{len(content)}", jti="hs-4"))
         )
@@ -431,14 +445,14 @@ class TestHandshakeBudget:
             assert client.post("/t", content=content, headers=headers).status_code == 200
         assert client.post("/t", content=content, headers=headers).status_code == 429
 
-    def test_chunked_body_without_length_is_billable(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_chunked_body_without_length_is_billable(self) -> None:
         """A body without a Content-Length is never peeked.
 
         Given: a 2/minute billable quota,
         When: a token streams three initialize bodies without a length,
         Then: the third is rejected.
         """
-        _ = enabled_limiter
         client = TestClient(_build_harness(_claims(user_public_id="hs-chunk", jti="hs-5")))
 
         def _stream() -> Iterator[bytes]:
@@ -449,52 +463,233 @@ class TestHandshakeBudget:
         assert client.post("/t", content=_stream()).status_code == 429
 
 
-@pytest.mark.asyncio
-async def test_body_longer_than_declared_length_is_billable() -> None:
-    """A body that overruns its declared length is never trusted.
+class _ScriptedReceive:
+    """ASGI receive callable that serves scripted messages and counts reads."""
 
-    Given: a raw ASGI request declaring a small Content-Length but
-        delivering an initialize body padded past the peek limit,
-    When: it is classified,
-    Then: it is billable rather than handshake.
-    """
-    body = b'{"jsonrpc":"2.0","method":"initialize","id":1}' + b" " * (64 * 1024)
-    delivered = False
+    def __init__(self, messages: list[Message]) -> None:
+        """Store the messages to serve, in order.
 
-    async def _receive() -> dict[str, object]:
-        nonlocal delivered
-        if delivered:
-            return {"type": "http.disconnect"}
-        delivered = True
-        return {"type": "http.request", "body": body, "more_body": False}
+        Args:
+            messages: Messages returned by successive calls.
+        """
+        self._messages = list(messages)
+        self.calls = 0
 
-    scope: dict[str, object] = {
-        "type": "http",
-        "method": "POST",
-        "path": "/t",
-        "headers": [(b"content-length", b"10")],
-    }
-    assert await _is_handshake_request(Request(scope, _receive)) is False
+    async def __call__(self) -> Message:
+        """Return the next scripted message, then disconnects."""
+        self.calls += 1
+        if self._messages:
+            return self._messages.pop(0)
+        return {"type": "http.disconnect"}
+
+
+def _post_request(content_length: bytes | None) -> Request:
+    """Build a bare POST request with an optional raw Content-Length."""
+    headers = [] if content_length is None else [(b"content-length", content_length)]
+    return Request({"type": "http", "method": "POST", "path": "/t", "headers": headers})
+
+
+class TestBoundedPeek:
+    """The body peek is bounded and replays exactly what it read."""
+
+    @pytest.mark.asyncio
+    async def test_peek_stops_reading_past_the_bound(self) -> None:
+        """An overrunning stream is not read past the bound.
+
+        Given: a request declaring 10 bytes whose stream delivers
+            40 KiB chunks with ``more_body`` forever,
+        When: it is classified,
+        Then: reading stops after the chunk that crosses 64 KiB, the
+            request is billable, and the replay yields those chunks
+            first and then continues with the original stream.
+        """
+        chunk = b" " * (40 * 1024)
+        messages: list[Message] = [
+            {"type": "http.request", "body": chunk, "more_body": True} for _ in range(5)
+        ]
+        receive = _ScriptedReceive(messages)
+
+        handshake, replay = await _classify_request(_post_request(b"10"), receive)
+
+        assert handshake is False
+        assert receive.calls == 2
+        replayed = [await replay() for _ in range(3)]
+        assert [m["body"] for m in replayed] == [chunk, chunk, chunk]
+        assert receive.calls == 3
+
+    @pytest.mark.asyncio
+    async def test_peek_replays_a_small_body_exactly(self) -> None:
+        """A complete body in several chunks is replayed unchanged.
+
+        Given: an initialize body split over two messages,
+        When: it is classified,
+        Then: it is handshake and the replay yields both messages.
+        """
+        first: Message = {"type": "http.request", "body": b'{"method":', "more_body": True}
+        second: Message = {
+            "type": "http.request",
+            "body": b'"initialize","id":1,"jsonrpc":"2.0"}',
+            "more_body": False,
+        }
+        receive = _ScriptedReceive([first, second])
+
+        handshake, replay = await _classify_request(_post_request(b"46"), receive)
+
+        assert handshake is True
+        assert [await replay(), await replay()] == [first, second]
+
+    @pytest.mark.asyncio
+    async def test_disconnect_during_peek_is_billable(self) -> None:
+        """A client that disconnects mid-peek is billed.
+
+        Given: a stream that disconnects before the body ends,
+        When: the body is peeked,
+        Then: no body is returned and the disconnect is kept for replay.
+        """
+        receive = _ScriptedReceive([{"type": "http.request", "body": b"{", "more_body": True}])
+
+        buffered, body = await _peek_body(receive)
+
+        assert body is None
+        assert buffered[-1] == {"type": "http.disconnect"}
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (b"123", 123),
+            (None, None),
+            (b"", None),
+            (b"-1", None),
+            (b"1e3", None),
+            ("\u00b2".encode("latin-1"), None),
+        ],
+    )
+    def test_declared_length_accepts_only_ascii_digits(
+        self, raw: bytes | None, expected: int | None
+    ) -> None:
+        """Only an ASCII decimal Content-Length is used.
+
+        Given: a raw Content-Length header value or none,
+        When: it is parsed,
+        Then: only plain ASCII digits produce a length; others, such as
+            a superscript digit that ``int`` rejects, produce ``None``.
+        """
+        assert _declared_length(_post_request(raw)) == expected
+
+    @pytest.mark.asyncio
+    async def test_non_http_scopes_pass_through(self, enabled_limiter: None) -> None:
+        """Lifespan and other non-HTTP scopes are not limited.
+
+        Given: the enabled limiter and a lifespan scope,
+        When: the middleware is called,
+        Then: the downstream app receives the scope untouched.
+        """
+        seen: list[str] = []
+
+        async def _app(scope: Scope, receive: Receive, send: Send) -> None:
+            seen.append(scope["type"])
+
+        async def _receive() -> Message:
+            return {"type": "lifespan.startup"}
+
+        async def _send(message: Message) -> None:
+            return None
+
+        await PrincipalRateLimitMiddleware(_app)({"type": "lifespan"}, _receive, _send)
+
+        assert seen == ["lifespan"]
+
+
+class TestRealTransport:
+    """The limiter in front of the real MCP Streamable HTTP app."""
+
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_handshake_and_tool_call_reach_the_mcp_transport(self) -> None:
+        """Peeked bodies reach the real MCP app and bill correctly.
+
+        Given: the real MCP sub-application with the limiter enabled,
+        When: a token initializes, then calls a tool,
+        Then: the transport answers both from the replayed bodies, the
+            handshake spends only its own bucket, and the tool call
+            spends the per-token bucket.
+        """
+        svc = Mock()
+        svc.get_setting.return_value = True
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        claims = _claims(user_public_id="real-transport", jti="real-1").model_copy(
+            update={"role": UserRole.AI_REVIEWER, "permissions": [], "permission_scope_version": 2}
+        )
+        token_key = "mcp:user:real-transport:token:real-1"
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Authorization": "Bearer placeholder-not-a-secret",
+        }
+        with patch("snapper.mcp.server.get_token_manager") as mock_get:
+            token_manager = Mock()
+            token_manager.verify_token_with_reason = AsyncMock(
+                return_value=VerifyOutcome(claims=claims, rejection_reason=None)
+            )
+            mock_get.return_value = token_manager
+            with TestClient(app) as client:
+                initialized = client.post(
+                    "/",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "pytest", "version": "1"},
+                        },
+                    },
+                )
+                assert initialized.status_code == 200
+                assert '"serverInfo"' in initialized.text
+                handshake_stats = limiter.limiter.get_window_stats(
+                    parse(MCP_HANDSHAKE_RATE_LIMIT), f"{token_key}:handshake"
+                )
+                assert handshake_stats.remaining == parse(MCP_HANDSHAKE_RATE_LIMIT).amount - 1
+                assert (
+                    limiter.limiter.get_window_stats(parse(MCP_RATE_LIMIT), token_key).remaining
+                    == parse(MCP_RATE_LIMIT).amount
+                )
+                called = client.post(
+                    "/",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "list_instruments", "arguments": {"exchange": "kraken"}},
+                    },
+                )
+        assert called.status_code == 200
+        assert "read:market_data" in called.text
+        billable_stats = limiter.limiter.get_window_stats(parse(MCP_RATE_LIMIT), token_key)
+        assert billable_stats.remaining == parse(MCP_RATE_LIMIT).amount - 1
 
 
 class TestPerTokenBudget:
     """Tokens of one principal have separate budgets with a shared backstop."""
 
-    def test_tokens_of_one_principal_get_separate_buckets(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_tokens_of_one_principal_get_separate_buckets(self) -> None:
         """Two installs of one delegate do not starve each other.
 
         Given: a 2/minute per-token quota and one principal with two tokens,
         When: each token sends two tool calls,
         Then: all four are admitted.
         """
-        _ = enabled_limiter
         client_a = TestClient(_build_harness(_claims(user_public_id="tok-shared", jti="a")))
         client_b = TestClient(_build_harness(_claims(user_public_id="tok-shared", jti="b")))
         for request_id in (1, 2):
             assert client_a.post("/t", json=_rpc("tools/call", request_id)).status_code == 200
             assert client_b.post("/t", json=_rpc("tools/call", request_id)).status_code == 200
 
-    def test_principal_backstop_caps_all_tokens(self, enabled_limiter: Any) -> None:
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_principal_backstop_caps_all_tokens(self) -> None:
         """Many tokens of one principal still share the backstop.
 
         Given: a 2/minute per-token quota and a 3/minute principal backstop,
@@ -502,7 +697,6 @@ class TestPerTokenBudget:
             then a fourth token sends one,
         Then: the fourth is rejected and its token budget stays unspent.
         """
-        _ = enabled_limiter
         for jti in ("p1", "p2", "p3"):
             client = TestClient(
                 _build_harness(
@@ -516,7 +710,34 @@ class TestPerTokenBudget:
             )
         )
         assert blocked.post("/t", json=_rpc("tools/call")).status_code == 429
-        assert limiter.limiter.test(parse("2/minute"), "mcp:user:tok-backstop:token:p4")
+        token_item = parse("2/minute")
+        backstop_item = parse("3/minute")
+        p4_stats = limiter.limiter.get_window_stats(token_item, "mcp:user:tok-backstop:token:p4")
+        backstop_stats = limiter.limiter.get_window_stats(
+            backstop_item, "mcp:user:tok-backstop:all"
+        )
+        assert p4_stats.remaining == 2
+        assert backstop_stats.remaining == 0
+
+    @pytest.mark.usefixtures("enabled_limiter")
+    def test_token_rejection_spends_no_backstop(self) -> None:
+        """A per-token rejection leaves the principal backstop untouched.
+
+        Given: a 2/minute per-token quota and a 3/minute backstop,
+        When: one token sends three tool calls,
+        Then: the third is rejected and the backstop has exactly one
+            call left.
+        """
+        client = TestClient(
+            _build_harness(
+                _claims(user_public_id="tok-exact", jti="e1"), principal_limit="3/minute"
+            )
+        )
+        for request_id in (1, 2):
+            assert client.post("/t", json=_rpc("tools/call", request_id)).status_code == 200
+        assert client.post("/t", json=_rpc("tools/call", 3)).status_code == 429
+        stats = limiter.limiter.get_window_stats(parse("3/minute"), "mcp:user:tok-exact:all")
+        assert stats.remaining == 1
 
     def test_default_handshake_and_principal_limits_parse(self) -> None:
         """The new default quotas parse to valid windows.

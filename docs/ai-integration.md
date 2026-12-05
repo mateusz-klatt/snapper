@@ -884,10 +884,17 @@ by a separate middleware on `/api/mcp`, keyed per bearer token (its
 - Handshake traffic spends only its own `600/minute` per-token
   budget, so client restarts never eat the tool budget. That traffic
   is `initialize`, `ping`, `notifications/*`, `tools/list`,
-  `resources/list`, `resources/templates/list`, `prompts/list`, and
-  non-POST session requests. A batch counts as handshake only when
-  every message is one; a body without a `Content-Length`, over
-  64 KiB, or not JSON is billable.
+  `resources/list`, `resources/templates/list` and `prompts/list`
+  POSTs, plus non-POST session requests that reach the limiter.
+- A handshake POST is recognised only when it declares an ASCII
+  `Content-Length` of at most 64 KiB and its body is valid JSON.
+  Without that header, over 64 KiB, or malformed, it is billable.
+  The limiter reads at most 64 KiB and replays exactly what it read
+  to the transport.
+- The transport itself rejects JSON-RPC batches. The limiter bills a
+  batch as handshake only when every message in it is one.
+- Counters live in the process-local in-memory store, so each backend
+  process enforces its own budgets.
 
 The per-delegate `max_cancels_per_minute` cap then applies on top
 inside `cancel_order`. Bursts are served best-effort;
