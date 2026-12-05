@@ -20,18 +20,29 @@ from snapper.data.repository_types import CandleUpsertRow
 
 
 def _row() -> CandleUpsertRow:
-    """Build a minimal candle upsert row.
+    """Build a candle upsert row with the caller-supplied keys.
 
     Returns:
-        Candle row with stable identity fields only.
+        Candle row without the repository-generated ``public_id`` and ``known_to``.
     """
-    return cast(
-        CandleUpsertRow,
-        {
-            "instrument": "BTC-USD",
-            "timeframe": "5m",
-            "open_at": datetime(2024, 1, 1, tzinfo=UTC),
-        },
+    open_at = datetime(2024, 1, 1, tzinfo=UTC)
+    return CandleUpsertRow(
+        instrument_public_id="inst-btc",
+        open_at=open_at,
+        timestamp=open_at,
+        timeframe="5m",
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.5,
+        volume=1.0,
+        vwap=None,
+        trades=None,
+        source="polygon",
+        complete=True,
+        price_basis=None,
+        session_id="session-1",
+        sequence_id=1,
     )
 
 
