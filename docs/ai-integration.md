@@ -889,7 +889,8 @@ by a separate middleware on `/api/mcp`, keyed per bearer token (its
 - A handshake POST is recognised only when it declares an ASCII
   `Content-Length` of at most 64 KiB, delivers no more than it
   declared, and its body is a single JSON-RPC request or notification
-  that passes the MCP SDK's own message validation. Without that
+  that the MCP SDK decodes and validates exactly as the transport
+  does. Without that
   header, over 64 KiB, overrunning its declaration, or invalid, it is
   billable. The limiter reads at most the declared length and
   replays exactly what it read to the transport.

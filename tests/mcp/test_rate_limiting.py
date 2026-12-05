@@ -38,6 +38,7 @@ from snapper.mcp.rate_limiting import MCP_PRINCIPAL_RATE_LIMIT
 from snapper.mcp.rate_limiting import MCP_RATE_LIMIT
 from snapper.mcp.rate_limiting import PrincipalRateLimitMiddleware
 from snapper.mcp.rate_limiting import _classify_request
+from snapper.mcp.rate_limiting import _is_handshake_body
 from snapper.mcp.rate_limiting import _is_handshake_payload
 from snapper.mcp.rate_limiting import _peek_body
 from snapper.mcp.rate_limiting import _peekable_length
@@ -493,6 +494,28 @@ def _post_request(content_length: bytes | None) -> Request:
     return Request({"type": "http", "method": "POST", "path": "/t", "headers": headers})
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b'{"jsonrpc":"2.0","id":1,"method":"ping"}', True),
+        (b'\xef\xbb\xbf{"jsonrpc":"2.0","id":1,"method":"ping"}', False),
+        (b"[" * 60000, False),
+        (b"{bad", False),
+        (b"", False),
+    ],
+)
+def test_is_handshake_body_uses_the_transport_decoder(body: bytes, expected: bool) -> None:
+    """Raw bodies are decoded exactly as the MCP transport decodes them.
+
+    Given: a raw request body, including a UTF-8 BOM the stdlib
+        decoder would accept but the transport rejects,
+    When: it is classified,
+    Then: only a body the transport can decode and validate is
+        handshake traffic.
+    """
+    assert _is_handshake_body(body) is expected
+
+
 class TestBoundedPeek:
     """The body peek is bounded and replays exactly what it read."""
 
@@ -676,6 +699,43 @@ class TestMiddlewareOutcomes:
             parse("2/minute"), "mcp:user:mw-disconnect:token:d1"
         )
         assert stats.remaining == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enabled_limiter")
+    async def test_bom_ping_spends_the_billable_buckets(self) -> None:
+        """A body the transport cannot parse is billed, not handshake.
+
+        Given: a ``ping`` body prefixed with a UTF-8 BOM,
+        When: the middleware admits it,
+        Then: the per-token and principal billable buckets are spent and
+            the handshake bucket is untouched.
+        """
+
+        async def _app(scope: Scope, receive: Receive, send: Send) -> None:
+            await JSONResponse({"ok": True})(scope, receive, send)
+
+        async def _send(message: Message) -> None:
+            return None
+
+        body = b'\xef\xbb\xbf{"jsonrpc":"2.0","id":1,"method":"ping"}'
+        receive = _ScriptedReceive([{"type": "http.request", "body": body, "more_body": False}])
+        claims = _claims(user_public_id="mw-bom", jti="b1")
+
+        await PrincipalRateLimitMiddleware(_app)(
+            _scope_with_claims(claims, str(len(body)).encode()), receive, _send
+        )
+
+        token_key = "mcp:user:mw-bom:token:b1"
+        billable = limiter.limiter.get_window_stats(parse(MCP_RATE_LIMIT), token_key)
+        backstop = limiter.limiter.get_window_stats(
+            parse(MCP_PRINCIPAL_RATE_LIMIT), "mcp:user:mw-bom:all"
+        )
+        handshake = limiter.limiter.get_window_stats(
+            parse(MCP_HANDSHAKE_RATE_LIMIT), f"{token_key}:handshake"
+        )
+        assert billable.remaining == parse(MCP_RATE_LIMIT).amount - 1
+        assert backstop.remaining == parse(MCP_PRINCIPAL_RATE_LIMIT).amount - 1
+        assert handshake.remaining == parse(MCP_HANDSHAKE_RATE_LIMIT).amount
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("enabled_limiter")

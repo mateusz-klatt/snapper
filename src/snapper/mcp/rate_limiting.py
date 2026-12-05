@@ -54,11 +54,11 @@ Design choices
       and the contract tests pin.
 """
 
-import json
 from collections import deque
 from typing import Final
 from typing import NamedTuple
 
+import pydantic_core
 from limits import parse
 from limits.limits import RateLimitItem
 from mcp.types import JSONRPCNotification
@@ -202,19 +202,24 @@ def _is_handshake_payload(payload: object) -> bool:
 
 
 def _is_handshake_body(body: bytes) -> bool:
-    """Return whether a raw request body holds only handshake calls.
+    """Return whether a raw request body holds one handshake message.
+
+    Decodes with ``pydantic_core.from_json``, the decoder the MCP
+    transport uses, so a body the transport would reject as a parse
+    error (for example one with a UTF-8 BOM) never earns handshake
+    treatment.
 
     Args:
         body: Complete request body of at most :data:`_MAX_PEEK_BYTES`.
 
     Returns:
-        ``False`` for anything that is not decodable JSON, including a
-        body nested deeply enough to exhaust the decoder's recursion
-        limit, so a malformed body is billed instead of erroring.
+        ``False`` for anything the transport decoder rejects, including
+        a body nested past its recursion limit, so a malformed body is
+        billed instead of erroring.
     """
     try:
-        payload = json.loads(body)
-    except (ValueError, RecursionError):
+        payload = pydantic_core.from_json(body)
+    except ValueError:
         return False
     return _is_handshake_payload(payload)
 
