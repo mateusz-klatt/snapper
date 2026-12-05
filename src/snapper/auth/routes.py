@@ -394,9 +394,15 @@ async def _apply_wallet_hint(
     global read authority sees every active wallet via
     ``list_active_wallets``; other sets see the READ plane via
     ``list_readable_wallets_for_user`` — their operators' scope grants
-    UNION their personal ``wallet_user_read_grants`` rows. A hint that
-    doesn't match that visibility returns 404 with a uniform message so
-    cross-tenant existence is not leaked.
+    UNION their personal ``wallet_user_read_grants`` rows. An
+    ``active_wallet_public_id`` hint that is not in that visibility set
+    (deleted, hidden, or outside grants/membership) is logged at ``INFO``
+    and ignored so refresh falls back to the carried visible wallet or
+    ``None`` rather than returning 404. Released clients such as iOS
+    3.1.0 (30) persist ``active_wallet_public_id`` across sessions and
+    treat 404 on refresh like 401, logging the user out; ignoring an
+    unreadable hint preserves the session without ever minting a scope
+    for a wallet the caller cannot read.
 
     The READ plane is the right gate here even though this runs under a
     POST, because the hint is validated against what the caller may SEE,
@@ -422,10 +428,11 @@ async def _apply_wallet_hint(
     cannot catch that class: the mint and the consumption are two
     different requests with no call-graph edge between them.
 
-    A hint-less refresh re-validates the CARRIED claim against the same
-    plane and drops it to ``None`` when it no longer resolves. Without
-    that, mint-time validation was the only validation the claim ever
-    got: ``_load_refresh_identity`` copies it onto the freshly built
+    When no hint is supplied (or an invisible hint is ignored), refresh
+    re-validates the CARRIED claim against the same plane and drops it to
+    ``None`` when it no longer resolves. Without that, mint-time
+    validation was the only validation the claim ever got:
+    ``_load_refresh_identity`` copies it onto the freshly built
     principal, the three documented zero-body callers refresh forever,
     and a revoked ``wallet_user_read_grants`` row therefore never
     reached the surfaces reading the claim. Dropping rather than 401-ing
@@ -453,20 +460,38 @@ async def _apply_wallet_hint(
     replaced. That window is the access-token lifetime, not unbounded,
     and it is the same window every WS principal-snapshot family
     carries.
+
+    Args:
+        payload: Parsed optional refresh-token payload carrying any
+            ``active_wallet_public_id`` hint or ``clear_active_wallet``
+            flag.
+        principal: Authenticated principal carrying the provisional
+            wallet claim copied from the verified refresh token.
+        repo: Repository for wallet-visibility lookups.
+
+    Returns:
+        Principal with ``active_wallet_public_id`` set to the visible
+        hinted wallet, cleared to ``None``, preserved if the carried
+        wallet remains readable, or cleared to ``None`` when neither
+        resolves inside caller visibility.
     """
-    if payload.active_wallet_public_id is not None:
-        if payload.active_wallet_public_id not in await _readable_wallet_ids(principal, repo):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="wallet not found",
-            )
-        return principal.model_copy(
-            update={"active_wallet_public_id": payload.active_wallet_public_id}
-        )
     if payload.clear_active_wallet:
         return principal.model_copy(update={"active_wallet_public_id": None})
     carried = principal.active_wallet_public_id
-    if carried is not None and carried not in await _readable_wallet_ids(principal, repo):
+    if payload.active_wallet_public_id is None and carried is None:
+        return principal
+    readable_wallet_ids = await _readable_wallet_ids(principal, repo)
+    if payload.active_wallet_public_id is not None:
+        if payload.active_wallet_public_id in readable_wallet_ids:
+            return principal.model_copy(
+                update={"active_wallet_public_id": payload.active_wallet_public_id}
+            )
+        logger.info(
+            "refresh: ignored invisible wallet hint: user_public_id={} wallet_public_id={}",
+            principal.user_public_id,
+            payload.active_wallet_public_id,
+        )
+    if carried is not None and carried not in readable_wallet_ids:
         return principal.model_copy(update={"active_wallet_public_id": None})
     return principal
 
@@ -597,13 +622,64 @@ def _refresh_permissions(
     )
 
 
+async def _require_visible_winner_wallet(
+    principal: AuthPrincipal,
+    winner_claims: TokenClaims,
+    repo: Repository,
+) -> None:
+    """Refuse to replay a concurrent winner whose wallet is no longer visible.
+
+    The grace-window loser adopts the winner's already-minted pair, so its
+    wallet claim never passes through :func:`_apply_wallet_hint` on this
+    request. A read grant revoked between the two redemptions would
+    otherwise be carried into a fresh wallet-scoped WS ticket. The pair
+    cannot be re-minted here because the old refresh row is already
+    redeemed, so the session must re-authenticate.
+
+    Args:
+        principal: Post-validation principal of the losing request.
+        winner_claims: Verified access-token claims of the winner's pair.
+        repo: Repository for the wallet visibility lookup.
+
+    Raises:
+        HTTPException: 401 when the winner's wallet claim is not visible
+            to the principal at this instant.
+    """
+    wallet_public_id = winner_claims.active_wallet_public_id
+    if wallet_public_id is None:
+        return
+    if wallet_public_id in await _readable_wallet_ids(principal, repo):
+        return
+    logger.info(
+        "refresh: refused grace replay of invisible wallet: user_public_id={} wallet_public_id={}",
+        principal.user_public_id,
+        wallet_public_id,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=_SESSION_AUTHORITY_CHANGED,
+    )
+
+
 async def _rotate_refresh_tokens(
     identity: _RefreshIdentity,
     principal: AuthPrincipal,
     permissions: set[Permission] | None,
     repo: Repository,
 ) -> _RefreshRotation:
-    """Rotate once or adopt the idempotent winner of a concurrent rotation."""
+    """Rotate once or adopt the idempotent winner of a concurrent rotation.
+
+    A grace-window loser re-serves the winner's pair only when that pair
+    still verifies locally and its wallet claim is still visible. An
+    expired, corrupted or blacklisted winner yields 401, so the loser never
+    sets those cookies or mints a WS ticket under its own authority for a
+    pair the server would reject.
+
+    Raises:
+        HTTPException: 401 when the refresh token was already redeemed
+            without a replayable winner, or the winner cannot be verified
+            or names a wallet that is no longer visible.
+    """
     new_token_pair = identity.token_manager.create_tokens(
         principal,
         session_id=identity.claims.sid,
@@ -628,12 +704,17 @@ async def _rotate_refresh_tokens(
         identity.token_manager.blacklist_token(identity.claims.jti)
     else:
         winner_claims = identity.token_manager.verify_token(rotated_pair.access_token)
-        if winner_claims is not None:
-            principal = principal.model_copy(
-                update={"active_wallet_public_id": winner_claims.active_wallet_public_id}
+        if winner_claims is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=_SESSION_AUTHORITY_CHANGED,
             )
-            permission_values = winner_claims.permissions
-            permission_scope_version = winner_claims.permission_scope_version
+        await _require_visible_winner_wallet(principal, winner_claims, repo)
+        principal = principal.model_copy(
+            update={"active_wallet_public_id": winner_claims.active_wallet_public_id}
+        )
+        permission_values = winner_claims.permissions
+        permission_scope_version = winner_claims.permission_scope_version
     return _RefreshRotation(
         rotated_pair,
         principal,
@@ -659,8 +740,9 @@ async def refresh_token(
     2. Parse optional body (422 on malformed UUID7 or mutually
        exclusive fields — fires before any DB work via Pydantic
        field + model validators on ``RefreshTokenPayload``).
-    3. Role-branched wallet-membership validation (404 when the
-       hinted wallet is outside the caller's visibility).
+    3. Role-branched wallet-membership validation (an invisible wallet
+       hint is logged at ``INFO`` and ignored, keeping a still-visible
+       carried wallet or falling back to ``None``).
     4. Mint new tokens from the post-validation principal, then
        call :meth:`TokenManager.rotate_tokens` which revokes the
        old refresh row AND inserts the new pair inside a SINGLE DB
@@ -709,7 +791,6 @@ async def refresh_token(
     Raises:
         HTTPException: 401 if refresh token invalid / missing OR
             the refresh JTI has already been redeemed (replay).
-            404 when the wallet hint is outside caller visibility.
         Exception: DB errors during ``rotate_tokens`` (integrity
             violation on the new pair, connection reset, etc.)
             propagate out — the atomic transaction has already

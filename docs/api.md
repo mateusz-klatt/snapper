@@ -293,9 +293,19 @@ The refresh handler returns the `UserProfile` from
 `active_wallet_public_id` onto it — that value is seeded from
 `token_data.active_wallet_public_id` (and may be swapped via an
 optional `RefreshTokenPayload` wallet hint), so the refresh
-response generally carries the active wallet (it is only `null`
-when the refresh JWT itself carries no wallet claim and no hint
-is supplied). Operator memberships are still NOT resolved here
+response carries the minted active wallet (`null` when neither a
+visible carried claim nor a visible hint resolves). If the supplied
+`active_wallet_public_id` hint is outside the caller's read visibility
+(for example a deleted, hidden, or ungranted wallet), the hint is
+ignored and logged at `INFO` (`refresh: ignored invisible wallet hint`),
+keeping any still-visible carried wallet or falling back to `null`
+instead of returning `404` and logging out released clients such as iOS
+3.1.0 (30). A concurrent refresh that loses the rotation race inside the
+grace window replays the winner's already-minted pair; its wallet claim
+is re-checked against the same read visibility, and an invisible one
+(for example a read grant revoked between the two redemptions) returns
+`401` (`Session authority changed; sign in again`) instead of a
+wallet-scoped WS ticket. Operator memberships are still NOT resolved here
 (`operator_public_ids` = `[]`, `primary_operator_public_id` =
 `null`); use `GET /api/auth/me` for the enriched view.
 
@@ -455,8 +465,10 @@ two surfaces (`operator_public_ids` = `[]`,
 `primary_operator_public_id` = `null`). Active-wallet semantics differ
 between the two: login lands `active_wallet_public_id = null` because no
 wallet is selected at first authentication; refresh propagates whatever
-wallet the refresh JWT carries or the request hint. Clients should call
-`/api/auth/me` to get a fully resolved profile.
+visible wallet the refresh JWT carries or the request hint selects
+(ignoring an invisible hint and falling back to the visible carried
+wallet or `null`). Clients should call `/api/auth/me` to get a fully
+resolved profile.
 
 ### POST /api/auth/me/update
 
