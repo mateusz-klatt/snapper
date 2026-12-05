@@ -667,7 +667,19 @@ async def _rotate_refresh_tokens(
     permissions: set[Permission] | None,
     repo: Repository,
 ) -> _RefreshRotation:
-    """Rotate once or adopt the idempotent winner of a concurrent rotation."""
+    """Rotate once or adopt the idempotent winner of a concurrent rotation.
+
+    A grace-window loser re-serves the winner's pair only when that pair
+    still verifies locally and its wallet claim is still visible. An
+    expired, corrupted or blacklisted winner yields 401, so the loser never
+    sets those cookies or mints a WS ticket under its own authority for a
+    pair the server would reject.
+
+    Raises:
+        HTTPException: 401 when the refresh token was already redeemed
+            without a replayable winner, or the winner cannot be verified
+            or names a wallet that is no longer visible.
+    """
     new_token_pair = identity.token_manager.create_tokens(
         principal,
         session_id=identity.claims.sid,
@@ -692,13 +704,17 @@ async def _rotate_refresh_tokens(
         identity.token_manager.blacklist_token(identity.claims.jti)
     else:
         winner_claims = identity.token_manager.verify_token(rotated_pair.access_token)
-        if winner_claims is not None:
-            await _require_visible_winner_wallet(principal, winner_claims, repo)
-            principal = principal.model_copy(
-                update={"active_wallet_public_id": winner_claims.active_wallet_public_id}
+        if winner_claims is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=_SESSION_AUTHORITY_CHANGED,
             )
-            permission_values = winner_claims.permissions
-            permission_scope_version = winner_claims.permission_scope_version
+        await _require_visible_winner_wallet(principal, winner_claims, repo)
+        principal = principal.model_copy(
+            update={"active_wallet_public_id": winner_claims.active_wallet_public_id}
+        )
+        permission_values = winner_claims.permissions
+        permission_scope_version = winner_claims.permission_scope_version
     return _RefreshRotation(
         rotated_pair,
         principal,
