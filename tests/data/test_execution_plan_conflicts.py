@@ -88,6 +88,21 @@ def _asyncpg_adapter_error(constraint_name: str) -> BaseException:
             False,
         ),
         (_PgError("duplicate key value violates unique constraint uq_ep_idempotency_key"), False),
+        (
+            _PgError(
+                'duplicate key value violates unique constraint "uq_other"\n'
+                'DETAIL:  Key (note)=(unique constraint "uq_ep_idempotency_key") already exists.'
+            ),
+            False,
+        ),
+        (
+            _PgError(
+                'duplicate key value violates unique constraint "uq_ep_idempotency_key"\n'
+                "DETAIL:  Key (idempotency_key)=(k) already exists."
+            ),
+            True,
+        ),
+        (_PgError(""), False),
         (_SqliteError("UNIQUE constraint failed: execution_plans.idempotency_key"), True),
         (
             _SqliteError(

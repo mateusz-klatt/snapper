@@ -12,9 +12,10 @@ Detection is structured and driver-specific:
   plus the violated ``constraint_name``. SQLAlchemy 2.1 wraps the asyncpg
   exception in an adapter ``Error`` exposed as ``IntegrityError.orig``; the
   asyncpg exception carrying ``constraint_name`` is that adapter's ``orig``.
-  When no driver layer reports a constraint name, the fallback requires the
-  exact quoted identifier ``constraint "uq_ep_idempotency_key"`` in the
-  driver message, so a longer constraint name containing it never matches.
+  When no driver layer reports a constraint name, the fallback reads only the
+  primary message line (never DETAIL or HINT) and requires it to end with
+  ``unique constraint "uq_ep_idempotency_key"``, so a longer constraint name
+  or a value that merely mentions the index never matches.
 - SQLite (aiosqlite): extended result code ``2067``
   (``SQLITE_CONSTRAINT_UNIQUE``). SQLite names the violated columns, not the
   index, so the whole message must be exactly
@@ -30,7 +31,7 @@ IDEMPOTENCY_KEY_REUSED_MESSAGE = "Idempotency key already used"
 
 _PG_UNIQUE_VIOLATION_SQLSTATE = "23505"
 _SQLITE_CONSTRAINT_UNIQUE_EXTCODE = 2067
-_PG_IDEMPOTENCY_MESSAGE_FRAGMENT = f'constraint "{EXECUTION_PLAN_IDEMPOTENCY_INDEX}"'
+_PG_IDEMPOTENCY_MESSAGE_SUFFIX = f'unique constraint "{EXECUTION_PLAN_IDEMPOTENCY_INDEX}"'
 _SQLITE_IDEMPOTENCY_MESSAGE = "UNIQUE constraint failed: execution_plans.idempotency_key"
 
 
@@ -66,6 +67,19 @@ def _postgres_constraint_name(orig: BaseException) -> str | None:
     return None
 
 
+def _primary_message_line(orig: BaseException) -> str:
+    """Return the first line of a driver message, without DETAIL or HINT.
+
+    Args:
+        orig: ``IntegrityError.orig`` raised by the database layer.
+
+    Returns:
+        The stripped primary message line, or an empty string.
+    """
+    lines = str(orig).splitlines()
+    return lines[0].strip() if lines else ""
+
+
 def is_execution_plan_idempotency_conflict(exc: IntegrityError) -> bool:
     """Return whether an insert failed only because its idempotency key exists.
 
@@ -82,7 +96,7 @@ def is_execution_plan_idempotency_conflict(exc: IntegrityError) -> bool:
         name = _postgres_constraint_name(orig)
         if name is not None:
             return name == EXECUTION_PLAN_IDEMPOTENCY_INDEX
-        return _PG_IDEMPOTENCY_MESSAGE_FRAGMENT in str(orig)
+        return _primary_message_line(orig).endswith(_PG_IDEMPOTENCY_MESSAGE_SUFFIX)
     if getattr(orig, "sqlite_errorcode", None) == _SQLITE_CONSTRAINT_UNIQUE_EXTCODE:
         return str(orig).strip() == _SQLITE_IDEMPOTENCY_MESSAGE
     return False
