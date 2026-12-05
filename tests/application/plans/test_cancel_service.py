@@ -9,6 +9,7 @@ in isolation against an in-memory mock repository.
 
 import asyncio
 import datetime as dt
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC
@@ -18,6 +19,8 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from asyncpg.exceptions import UniqueViolationError
+from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 from sqlalchemy.exc import IntegrityError
 
 from snapper.application.plans.cancel_service import PlanAlreadyTerminalError
@@ -35,6 +38,33 @@ from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+
+def _real_sqlite_cancel_key_violation() -> sqlite3.IntegrityError:
+    """Return the error real SQLite raises for a duplicate active cancel key.
+
+    Returns:
+        The driver error from a partial unique index shaped like
+        ``uq_ep_active_cancel_idempotency_key``.
+    """
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        "CREATE TABLE execution_plans "
+        "(id INTEGER, operator_public_id TEXT, cancel_idempotency_key TEXT, status TEXT)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX uq_ep_active_cancel_idempotency_key "
+        "ON execution_plans (operator_public_id, cancel_idempotency_key) "
+        "WHERE cancel_idempotency_key IS NOT NULL AND status = 'active'"
+    )
+    connection.execute("INSERT INTO execution_plans VALUES (1, 'op', 'key', 'active')")
+    try:
+        connection.execute("INSERT INTO execution_plans VALUES (2, 'op', 'key', 'active')")
+    except sqlite3.IntegrityError as error:
+        return error
+    finally:
+        connection.close()
+    raise AssertionError("SQLite accepted a duplicate active cancel key")
 
 
 def _make_plan(
@@ -724,7 +754,7 @@ class TestPlansCancelServiceR1:
             claim_raises=IntegrityError(
                 "stmt",
                 {},
-                Exception("UNIQUE constraint failed: uq_ep_active_cancel_idempotency_key"),
+                _real_sqlite_cancel_key_violation(),
             ),
         )
         repo.get_execution_plan.side_effect = [plan_pre, plan_post]
@@ -1121,7 +1151,7 @@ class TestPlansCancelServiceR1:
             claim_raises=IntegrityError(
                 "stmt",
                 {},
-                Exception("UNIQUE constraint failed: uq_ep_active_cancel_idempotency_key"),
+                _real_sqlite_cancel_key_violation(),
             ),
         )
         repo.get_execution_plan.side_effect = [plan_pre, plan_post]
@@ -1208,10 +1238,51 @@ class TestPlansCancelServiceR1:
             )
 
 
+class _PgUniqueError(Exception):
+    """Driver error exposing only SQLSTATE ``23505``, like a bare adapter error."""
+
+    pgcode = "23505"
+
+
+class _PsycopgDiag:
+    """psycopg-style diagnostics naming the cancel index."""
+
+    constraint_name = "uq_ep_active_cancel_idempotency_key"
+
+
+class _PsycopgUniqueError(_PgUniqueError):
+    """psycopg-style unique violation carrying ``diag.constraint_name``."""
+
+    diag = _PsycopgDiag()
+
+
+class _Psycopg3UniqueError(Exception):
+    """psycopg 3-style unique violation: ``sqlstate`` only, plus ``diag``."""
+
+    sqlstate = "23505"
+    diag = _PsycopgDiag()
+
+
+def _asyncpg_adapter_error(constraint_name: str) -> BaseException:
+    """Build SQLAlchemy 2.1's asyncpg adapter error around a real asyncpg error.
+
+    Args:
+        constraint_name: Constraint reported by asyncpg.
+
+    Returns:
+        Adapter ``IntegrityError`` whose ``orig`` is the asyncpg exception.
+    """
+    driver = UniqueViolationError("duplicate key value violates unique constraint")
+    driver.constraint_name = constraint_name
+    adapter = AsyncAdapt_asyncpg_dbapi.IntegrityError("duplicate key", driver)
+    assert getattr(adapter, "constraint_name", None) is None
+    return adapter
+
+
 class TestIsCancelIdempotencyKeyUniqueViolation:
     """Coverage for the unique-violation classifier helper.
 
-    Drives the three driver-specific branches that
+    Drives the driver-specific shapes that
     :meth:`PlansCancelService._reclassify_race_loser` consults to
     decide whether an :class:`IntegrityError` is the partial-unique
     cancel-idempotency-key violation rather than an unrelated
@@ -1228,58 +1299,59 @@ class TestIsCancelIdempotencyKeyUniqueViolation:
         exc = IntegrityError("stmt", {}, None)
         assert _is_cancel_idempotency_key_unique_violation(exc) is False
 
-    def test_matches_psycopg_constraint_name_attribute(self) -> None:
-        """Lock the asyncpg/psycopg attribute branch.
-
-        Given: an asyncpg/psycopg-style ``orig.constraint_name``,
-        When: the classifier inspects it,
-        Then: returns ``True`` for the partial-unique cancel index name.
-        """
-
-        class _OrigError(Exception):
-            constraint_name = "uq_ep_active_cancel_idempotency_key"
-
-        exc = IntegrityError("stmt", {}, _OrigError())
-        assert _is_cancel_idempotency_key_unique_violation(exc) is True
-
-    def test_matches_psycopg_diag_constraint_name(self) -> None:
-        """Lock the psycopg ``diag`` attribute branch.
-
-        Given: a psycopg-style ``orig.diag.constraint_name`` (no top-level attr),
-        When: the classifier inspects it,
-        Then: returns ``True`` for the partial-unique cancel index name.
-        """
-
-        class _Diag:
-            constraint_name = "uq_ep_active_cancel_idempotency_key"
-
-        class _OrigError(Exception):
-            diag = _Diag()
-
-        exc = IntegrityError("stmt", {}, _OrigError())
-        assert _is_cancel_idempotency_key_unique_violation(exc) is True
-
-    def test_matches_sqlite_via_errorcode_and_column_name(self) -> None:
-        """Lock the SQLite branch using errorcode + column-name substring.
-
-        Given: an aiosqlite-style payload with ``sqlite_errorcode=2067``
-            and the offending column listed in the error message
-            (SQLite's unique-violation reports columns, not index name),
-        When: the classifier inspects it,
-        Then: returns ``True``.
-        """
-
-        class _SqliteOrigError(Exception):
-            sqlite_errorcode = 2067
-
-        exc = IntegrityError(
-            "stmt",
-            {},
-            _SqliteOrigError(
-                "UNIQUE constraint failed: execution_plans.operator_public_id, "
-                "execution_plans.cancel_idempotency_key"
+    @pytest.mark.parametrize(
+        ("orig", "expected"),
+        [
+            (_asyncpg_adapter_error("uq_ep_active_cancel_idempotency_key"), True),
+            (_asyncpg_adapter_error("uq_ep_idempotency_key"), False),
+            (_PsycopgUniqueError("duplicate key"), True),
+            (_Psycopg3UniqueError("duplicate key"), True),
+            (
+                _PgUniqueError(
+                    "duplicate key value violates unique constraint "
+                    '"uq_ep_active_cancel_idempotency_key"'
+                ),
+                True,
             ),
-        )
+            (
+                _PgUniqueError(
+                    "duplicate key value violates unique constraint "
+                    '"uq_ep_active_cancel_idempotency_key_v2"'
+                ),
+                False,
+            ),
+            (
+                Exception(
+                    "duplicate key value violates unique constraint "
+                    '"uq_ep_active_cancel_idempotency_key"'
+                ),
+                False,
+            ),
+            (Exception("FOREIGN KEY constraint failed"), False),
+        ],
+    )
+    def test_postgres_shapes(self, orig: BaseException, expected: bool) -> None:
+        """Only a 23505 violation of the cancel index matches on PostgreSQL.
+
+        Given: the SQLAlchemy 2.1 asyncpg adapter error (constraint on
+            ``orig.orig``), a psycopg ``diag`` error, a message-only
+            23505 error, or an error without SQLSTATE,
+        When: the classifier inspects it,
+        Then: only the cancel index, named exactly, is a match. The
+            adapter case proves the constraint is read through the
+            adapter layer rather than the old substring fallback.
+        """
+        exc = IntegrityError("stmt", {}, orig)
+        assert _is_cancel_idempotency_key_unique_violation(exc) is expected
+
+    def test_matches_real_sqlite_violation_of_the_cancel_index(self) -> None:
+        """Lock the SQLite branch with the message the real driver produces.
+
+        Given: a real SQLite partial unique index shaped like production,
+        When: a duplicate active cancel key is inserted,
+        Then: the classifier recognises the driver error.
+        """
+        exc = IntegrityError("stmt", {}, _real_sqlite_cancel_key_violation())
         assert _is_cancel_idempotency_key_unique_violation(exc) is True
 
     def test_returns_false_when_sqlite_unique_on_unrelated_column(self) -> None:
@@ -1298,26 +1370,4 @@ class TestIsCancelIdempotencyKeyUniqueViolation:
             {},
             _SqliteOrigError("UNIQUE constraint failed: trade_commands.client_order_id"),
         )
-        assert _is_cancel_idempotency_key_unique_violation(exc) is False
-
-    def test_matches_pg_via_message_substring_when_no_constraint_name(self) -> None:
-        """Lock the PG-non-asyncpg fallback path: index name in message string."""
-        exc = IntegrityError(
-            "stmt",
-            {},
-            Exception(
-                "duplicate key value violates unique constraint "
-                '"uq_ep_active_cancel_idempotency_key"'
-            ),
-        )
-        assert _is_cancel_idempotency_key_unique_violation(exc) is True
-
-    def test_returns_false_for_unrelated_integrity_error(self) -> None:
-        """Lock the conservative-fall-through branch.
-
-        Given: a generic IntegrityError (e.g., FK violation),
-        When: the classifier inspects it,
-        Then: returns ``False`` so cross-plan inference is skipped.
-        """
-        exc = IntegrityError("stmt", {}, Exception("FOREIGN KEY constraint failed"))
         assert _is_cancel_idempotency_key_unique_violation(exc) is False
