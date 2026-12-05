@@ -136,6 +136,7 @@ to the type violation). Rows stamp ``tracker.session_id`` (UUID7) and
 advance ``tracker.next_sequence(_MCP_TOOL_STREAM)``.
 """
 
+_PLAN_INSERT_FAILED_DETAIL = "Failed to create order"
 _ORDER_STATUS_VALUES: frozenset[str] = frozenset(member.value for member in OrderStatusEnum)
 _MANUAL_ORDER_EVALUATOR = ManualOnceEvaluator()
 _REVIEW_AFTERMATH_NOT_FOUND_MESSAGE = (
@@ -1033,15 +1034,19 @@ async def _insert_execution_plan_or_raise_conflict(
 ) -> str:
     """Insert a plan row and map idempotency conflicts to HTTP 409.
 
-    Only a violation of ``uq_ep_idempotency_key`` is a reused key; any other
-    integrity failure is re-raised verbatim so it surfaces as a server error.
+    Only a violation of ``uq_ep_idempotency_key`` is a reused key. Any other
+    integrity failure is logged in full server-side and surfaced to the MCP
+    client as a fixed HTTP 500 message: the raw ``IntegrityError`` text
+    carries SQL and bound parameters, which must never reach the
+    LLM-facing tool result.
     """
     try:
         _plan_id, plan_public_id = await repo.insert_execution_plan(plan_row)
     except IntegrityError as exc:
         if is_execution_plan_idempotency_conflict(exc):
             raise HTTPException(status_code=409, detail=idempotency_key_reused_detail()) from exc
-        raise
+        logger.error("MCP manual order plan insert failed: {}", exc)
+        raise HTTPException(status_code=500, detail=_PLAN_INSERT_FAILED_DETAIL) from exc
     return plan_public_id
 
 
