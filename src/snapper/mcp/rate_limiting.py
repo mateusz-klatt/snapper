@@ -24,7 +24,8 @@ Design choices
       :data:`MCP_PRINCIPAL_RATE_LIMIT` backstop per principal, so one
       principal holding many tokens still has a ceiling.
 
-    A JSON-RPC batch is handshake only when every member is. A body
+    A message counts only as a JSON-RPC 2.0 envelope (``"jsonrpc":
+    "2.0"``), and a batch is handshake only when every member is. A body
     that is absent, larger than :data:`_MAX_PEEK_BYTES`, or not valid
     JSON-RPC is billable, so the peek can never be used to dodge the
     budget. A body nested deeply enough to exhaust the JSON decoder's
@@ -55,6 +56,7 @@ Design choices
 import json
 from collections import deque
 from typing import Final
+from typing import NamedTuple
 
 from limits import parse
 from limits.limits import RateLimitItem
@@ -177,13 +179,16 @@ def _is_handshake_payload(payload: object) -> bool:
         payload: Decoded JSON body: one message or a batch.
 
     Returns:
-        ``True`` when every message names a handshake method.
+        ``True`` when every message is a JSON-RPC 2.0 envelope naming a
+        handshake method.
     """
     messages = payload if isinstance(payload, list) else [payload]
     if not messages:
         return False
     return all(
-        isinstance(message, dict) and _is_handshake_method(message.get("method"))
+        isinstance(message, dict)
+        and message.get("jsonrpc") == "2.0"
+        and _is_handshake_method(message.get("method"))
         for message in messages
     )
 
@@ -206,37 +211,55 @@ def _is_handshake_body(body: bytes) -> bool:
     return _is_handshake_payload(payload)
 
 
-def _declared_length(request: Request) -> int | None:
-    """Return the request's ASCII-decimal ``Content-Length``, if any.
+def _peekable_length(request: Request) -> int | None:
+    """Return the declared body length when it allows a peek.
+
+    The header is compared as a normalised digit string before any
+    integer conversion, so an arbitrarily long (for example
+    zero-padded) value can never make ``int`` raise.
 
     Args:
         request: Inbound Starlette request.
 
     Returns:
-        The declared length, or ``None`` when absent or not plain
-        ASCII digits (``str.isdigit`` alone accepts digits such as
-        superscripts that ``int`` rejects).
+        The declared length when it is plain ASCII digits and at most
+        :data:`_MAX_PEEK_BYTES`, otherwise ``None``.
     """
     declared = request.headers.get("content-length", "")
-    if declared.isascii() and declared.isdigit():
-        return int(declared)
-    return None
+    if not (declared.isascii() and declared.isdigit()):
+        return None
+    normalized = declared.lstrip("0") or "0"
+    if len(normalized) > len(str(_MAX_PEEK_BYTES)):
+        return None
+    length = int(normalized)
+    return length if length <= _MAX_PEEK_BYTES else None
 
 
-async def _peek_body(receive: Receive) -> tuple[list[Message], bytes | None]:
-    """Buffer request messages until the body ends or exceeds the peek bound.
+class _Peek(NamedTuple):
+    """Outcome of a bounded body peek."""
+
+    buffered: list[Message]
+    """Every message consumed, for replay downstream."""
+    body: bytes | None
+    """The complete body, or ``None`` when it was not fully read."""
+    disconnected: bool
+    """Whether the client disconnected during the peek."""
+
+
+async def _peek_body(receive: Receive, limit: int) -> _Peek:
+    """Buffer request messages until the body ends or exceeds ``limit``.
 
     Reading stops at the first message that takes the running total
-    past :data:`_MAX_PEEK_BYTES`, so an ASGI server delivering more
-    than the declared length cannot make the limiter buffer it all.
+    past ``limit`` (the declared length), so a stream delivering more
+    than it declared is neither buffered whole nor trusted.
 
     Args:
         receive: The ASGI receive callable of the inbound request.
+        limit: Declared body length, at most :data:`_MAX_PEEK_BYTES`.
 
     Returns:
-        Every message consumed, for replay downstream, and the complete
-        body, or ``None`` when it exceeded the bound or the client
-        disconnected first.
+        The consumed messages, the body when it ended within ``limit``,
+        and whether the client disconnected first.
     """
     buffered: list[Message] = []
     chunks: list[bytes] = []
@@ -245,14 +268,14 @@ async def _peek_body(receive: Receive) -> tuple[list[Message], bytes | None]:
         message = await receive()
         buffered.append(message)
         if message["type"] != "http.request":
-            return buffered, None
+            return _Peek(buffered, None, message["type"] == "http.disconnect")
         chunk: bytes = message.get("body", b"")
         size += len(chunk)
-        if size > _MAX_PEEK_BYTES:
-            return buffered, None
+        if size > limit:
+            return _Peek(buffered, None, False)
         chunks.append(chunk)
         if not message.get("more_body", False):
-            return buffered, b"".join(chunks)
+            return _Peek(buffered, b"".join(chunks), False)
 
 
 def _replaying_receive(buffered: list[Message], receive: Receive) -> Receive:
@@ -277,7 +300,18 @@ def _replaying_receive(buffered: list[Message], receive: Receive) -> Receive:
     return replay
 
 
-async def _classify_request(request: Request, receive: Receive) -> tuple[bool, Receive]:
+class _Classified(NamedTuple):
+    """How one request is billed and what the downstream app receives."""
+
+    handshake: bool
+    """Whether the request spends only the handshake bucket."""
+    receive: Receive
+    """Receive callable the downstream app must use."""
+    disconnected: bool
+    """Whether the client disconnected while the body was peeked."""
+
+
+async def _classify_request(request: Request, receive: Receive) -> _Classified:
     """Classify a request as handshake traffic with a bounded body peek.
 
     Args:
@@ -285,22 +319,39 @@ async def _classify_request(request: Request, receive: Receive) -> tuple[bool, R
         receive: The original ASGI receive callable.
 
     Returns:
-        Whether the request is handshake traffic, and the receive
-        callable the downstream app must use. Non-POST session requests
-        are handshake. A POST is peeked only when it declares a
-        ``Content-Length`` of at most :data:`_MAX_PEEK_BYTES`; every
-        other POST is billable and passed through unread.
+        The classification. Non-POST session requests are handshake. A
+        POST is peeked only when :func:`_peekable_length` allows it;
+        every other POST is billable and passed through unread.
     """
     if request.method != "POST":
-        return True, receive
-    declared = _declared_length(request)
-    if declared is None or declared > _MAX_PEEK_BYTES:
-        return False, receive
-    buffered, body = await _peek_body(receive)
-    replay = _replaying_receive(buffered, receive)
-    if body is None:
-        return False, replay
-    return _is_handshake_body(body), replay
+        return _Classified(True, receive, False)
+    limit = _peekable_length(request)
+    if limit is None:
+        return _Classified(False, receive, False)
+    peek = await _peek_body(receive, limit)
+    replay = _replaying_receive(peek.buffered, receive)
+    handshake = peek.body is not None and _is_handshake_body(peek.body)
+    return _Classified(handshake, replay, peek.disconnected)
+
+
+def _spend(buckets: list[tuple[RateLimitItem, str]]) -> bool:
+    """Spend every bucket when all have room; report whether admitted.
+
+    All buckets are tested before any is hit, so a rejection spends
+    nothing on the process-local store. A failed ``hit`` (possible only
+    when a shared store races another worker between test and hit)
+    rejects the request rather than admitting it over quota.
+
+    Args:
+        buckets: Limit items and keys the request spends.
+
+    Returns:
+        ``True`` when every bucket was spent successfully.
+    """
+    if not all(limiter.limiter.test(item, key) for item, key in buckets):
+        return False
+    spent = [limiter.limiter.hit(item, key) for item, key in buckets]
+    return all(spent)
 
 
 def _rate_limited_response() -> JSONResponse:
@@ -313,9 +364,7 @@ def _rate_limited_response() -> JSONResponse:
         status_code=429,
         content={
             "error_code": "rate_limit_exceeded",
-            "detail": (
-                "Per-principal MCP rate limit exceeded. Retry once the sliding window resets."
-            ),
+            "detail": "MCP rate limit exceeded. Retry after the window resets.",
         },
         headers={"Retry-After": "60"},
     )
@@ -330,10 +379,9 @@ class PrincipalRateLimitMiddleware:
     the composition order so ``request.state.token_claims`` is already
     populated when the limiter keys are derived.
 
-    Every bucket a request spends is tested before any is hit, so a
-    rejection spends nothing. The test and hit run with no ``await``
-    between them on the process-local in-memory store, so they are
-    atomic within the single event loop that owns that store.
+    Buckets are spent by :func:`_spend`, which fails closed. A client
+    that disconnects during the body peek is billed but not
+    dispatched, since there is nobody left to answer.
     """
 
     def __init__(
@@ -390,11 +438,11 @@ class PrincipalRateLimitMiddleware:
             await self._app(scope, receive, send)
             return
         request = Request(scope)
-        handshake, downstream_receive = await _classify_request(request, receive)
-        buckets = self._buckets(request, handshake)
-        if not all(limiter.limiter.test(item, key) for item, key in buckets):
-            await _rate_limited_response()(scope, downstream_receive, send)
+        classified = await _classify_request(request, receive)
+        admitted = _spend(self._buckets(request, classified.handshake))
+        if classified.disconnected:
             return
-        for item, key in buckets:
-            limiter.limiter.hit(item, key)
-        await self._app(scope, downstream_receive, send)
+        if not admitted:
+            await _rate_limited_response()(scope, classified.receive, send)
+            return
+        await self._app(scope, classified.receive, send)

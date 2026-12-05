@@ -38,9 +38,9 @@ from snapper.mcp.rate_limiting import MCP_PRINCIPAL_RATE_LIMIT
 from snapper.mcp.rate_limiting import MCP_RATE_LIMIT
 from snapper.mcp.rate_limiting import PrincipalRateLimitMiddleware
 from snapper.mcp.rate_limiting import _classify_request
-from snapper.mcp.rate_limiting import _declared_length
 from snapper.mcp.rate_limiting import _is_handshake_payload
 from snapper.mcp.rate_limiting import _peek_body
+from snapper.mcp.rate_limiting import _peekable_length
 from snapper.mcp.rate_limiting import _principal_key
 from snapper.mcp.rate_limiting import _token_key
 from snapper.mcp.server import build_mcp_app
@@ -240,6 +240,7 @@ class TestRateLimitMiddleware:
         body = rejected.json()
         assert body["error_code"] == "rate_limit_exceeded"
         assert rejected.headers.get("retry-after") == "60"
+        assert body["detail"] == "MCP rate limit exceeded. Retry after the window resets."
 
     @pytest.mark.usefixtures("enabled_limiter")
     def test_different_principals_get_separate_buckets(self) -> None:
@@ -348,6 +349,8 @@ class TestHandshakeClassification:
             ([], False),
             ({"jsonrpc": "2.0", "method": 7, "id": 1}, False),
             ({"jsonrpc": "2.0", "id": 1, "result": {}}, False),
+            ({"method": "ping", "id": 1}, False),
+            ({"jsonrpc": "1.0", "method": "initialize", "id": 1}, False),
             (["initialize"], False),
             ("initialize", False),
             (None, False),
@@ -493,15 +496,15 @@ class TestBoundedPeek:
     """The body peek is bounded and replays exactly what it read."""
 
     @pytest.mark.asyncio
-    async def test_peek_stops_reading_past_the_bound(self) -> None:
-        """An overrunning stream is not read past the bound.
+    async def test_peek_stops_reading_past_the_declared_length(self) -> None:
+        """An overrunning stream is not read past its declared length.
 
         Given: a request declaring 10 bytes whose stream delivers
             40 KiB chunks with ``more_body`` forever,
         When: it is classified,
-        Then: reading stops after the chunk that crosses 64 KiB, the
-            request is billable, and the replay yields those chunks
-            first and then continues with the original stream.
+        Then: reading stops after the first chunk, the request is
+            billable, and the replay yields that chunk first and then
+            continues with the original stream.
         """
         chunk = b" " * (40 * 1024)
         messages: list[Message] = [
@@ -509,13 +512,30 @@ class TestBoundedPeek:
         ]
         receive = _ScriptedReceive(messages)
 
-        handshake, replay = await _classify_request(_post_request(b"10"), receive)
+        classified = await _classify_request(_post_request(b"10"), receive)
 
-        assert handshake is False
-        assert receive.calls == 2
-        replayed = [await replay() for _ in range(3)]
+        assert classified.handshake is False
+        assert classified.disconnected is False
+        assert receive.calls == 1
+        replayed = [await classified.receive() for _ in range(3)]
         assert [m["body"] for m in replayed] == [chunk, chunk, chunk]
         assert receive.calls == 3
+
+    @pytest.mark.asyncio
+    async def test_overrun_below_the_cap_is_billable(self) -> None:
+        """A complete handshake body longer than declared is not trusted.
+
+        Given: a request declaring 10 bytes that delivers a complete
+            46-byte initialize body, well under 64 KiB,
+        When: it is classified,
+        Then: it is billable.
+        """
+        body = b'{"jsonrpc":"2.0","method":"initialize","id":1}'
+        receive = _ScriptedReceive([{"type": "http.request", "body": body, "more_body": False}])
+
+        classified = await _classify_request(_post_request(b"10"), receive)
+
+        assert classified.handshake is False
 
     @pytest.mark.asyncio
     async def test_peek_replays_a_small_body_exactly(self) -> None:
@@ -533,30 +553,37 @@ class TestBoundedPeek:
         }
         receive = _ScriptedReceive([first, second])
 
-        handshake, replay = await _classify_request(_post_request(b"46"), receive)
+        classified = await _classify_request(_post_request(b"46"), receive)
 
-        assert handshake is True
-        assert [await replay(), await replay()] == [first, second]
+        assert classified.handshake is True
+        assert [await classified.receive(), await classified.receive()] == [first, second]
 
     @pytest.mark.asyncio
-    async def test_disconnect_during_peek_is_billable(self) -> None:
-        """A client that disconnects mid-peek is billed.
+    async def test_disconnect_during_peek_is_reported(self) -> None:
+        """A client that disconnects mid-peek is reported as disconnected.
 
         Given: a stream that disconnects before the body ends,
         When: the body is peeked,
-        Then: no body is returned and the disconnect is kept for replay.
+        Then: no body is returned, the disconnect is flagged and kept
+            for replay.
         """
         receive = _ScriptedReceive([{"type": "http.request", "body": b"{", "more_body": True}])
 
-        buffered, body = await _peek_body(receive)
+        peek = await _peek_body(receive, 64)
 
-        assert body is None
-        assert buffered[-1] == {"type": "http.disconnect"}
+        assert peek.body is None
+        assert peek.disconnected is True
+        assert peek.buffered[-1] == {"type": "http.disconnect"}
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
             (b"123", 123),
+            (b"65536", 65536),
+            (b"0" * 5000 + b"10", 10),
+            (b"0", 0),
+            (b"65537", None),
+            (b"9" * 5000, None),
             (None, None),
             (b"", None),
             (b"-1", None),
@@ -564,17 +591,18 @@ class TestBoundedPeek:
             ("\u00b2".encode("latin-1"), None),
         ],
     )
-    def test_declared_length_accepts_only_ascii_digits(
+    def test_peekable_length_accepts_only_bounded_ascii_digits(
         self, raw: bytes | None, expected: int | None
     ) -> None:
-        """Only an ASCII decimal Content-Length is used.
+        """Only an ASCII decimal Content-Length within the cap allows a peek.
 
         Given: a raw Content-Length header value or none,
         When: it is parsed,
-        Then: only plain ASCII digits produce a length; others, such as
-            a superscript digit that ``int`` rejects, produce ``None``.
+        Then: plain ASCII digits within 64 KiB give a length, even when
+            zero-padded far past ``int``'s digit limit. Anything else,
+            including over-long values, gives ``None`` without raising.
         """
-        assert _declared_length(_post_request(raw)) == expected
+        assert _peekable_length(_post_request(raw)) == expected
 
     @pytest.mark.asyncio
     async def test_non_http_scopes_pass_through(self, enabled_limiter: None) -> None:
@@ -598,6 +626,90 @@ class TestBoundedPeek:
         await PrincipalRateLimitMiddleware(_app)({"type": "lifespan"}, _receive, _send)
 
         assert seen == ["lifespan"]
+
+
+def _scope_with_claims(claims: TokenClaims, content_length: bytes) -> Scope:
+    """Build a POST scope with claims already stashed by the auth layer."""
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": "/t",
+        "headers": [(b"content-length", content_length)],
+        "state": {"token_claims": claims},
+    }
+
+
+class TestMiddlewareOutcomes:
+    """Middleware decisions observed at the ASGI boundary."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enabled_limiter")
+    async def test_disconnect_during_peek_is_billed_but_not_dispatched(self) -> None:
+        """A client gone mid-upload gets no dispatch and no response.
+
+        Given: a client that disconnects while its body is peeked,
+        When: the middleware handles it,
+        Then: the downstream app is not called, nothing is sent, and the
+            billable bucket is spent once.
+        """
+        dispatched: list[Scope] = []
+        sent: list[Message] = []
+
+        async def _app(scope: Scope, receive: Receive, send: Send) -> None:
+            dispatched.append(scope)
+
+        async def _send(message: Message) -> None:
+            sent.append(message)
+
+        receive = _ScriptedReceive([{"type": "http.request", "body": b"{", "more_body": True}])
+        middleware = PrincipalRateLimitMiddleware(_app, rate_limit_item=parse("2/minute"))
+        claims = _claims(user_public_id="mw-disconnect", jti="d1")
+
+        await middleware(_scope_with_claims(claims, b"40"), receive, _send)
+
+        assert dispatched == []
+        assert sent == []
+        stats = limiter.limiter.get_window_stats(
+            parse("2/minute"), "mcp:user:mw-disconnect:token:d1"
+        )
+        assert stats.remaining == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enabled_limiter")
+    async def test_failed_hit_rejects_instead_of_admitting(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A hit lost to a shared-store race fails closed.
+
+        Given: buckets that test as available but whose hit fails, as
+            when another worker wins a race on a shared store,
+        When: the middleware handles a tool call,
+        Then: it answers 429 with the neutral detail and does not
+            dispatch.
+        """
+        monkeypatch.setattr(limiter.limiter, "hit", lambda *_args: False)
+        dispatched: list[Scope] = []
+        sent: list[Message] = []
+
+        async def _app(scope: Scope, receive: Receive, send: Send) -> None:
+            dispatched.append(scope)
+
+        async def _send(message: Message) -> None:
+            sent.append(message)
+
+        body = json.dumps(_rpc("tools/call")).encode()
+        receive = _ScriptedReceive([{"type": "http.request", "body": body, "more_body": False}])
+        claims = _claims(user_public_id="mw-race", jti="r1")
+
+        await PrincipalRateLimitMiddleware(_app)(
+            _scope_with_claims(claims, str(len(body)).encode()), receive, _send
+        )
+
+        assert dispatched == []
+        assert sent[0]["status"] == 429
+        assert json.loads(sent[1]["body"])["detail"] == (
+            "MCP rate limit exceeded. Retry after the window resets."
+        )
 
 
 class TestRealTransport:

@@ -887,14 +887,19 @@ by a separate middleware on `/api/mcp`, keyed per bearer token (its
   `resources/list`, `resources/templates/list` and `prompts/list`
   POSTs, plus non-POST session requests that reach the limiter.
 - A handshake POST is recognised only when it declares an ASCII
-  `Content-Length` of at most 64 KiB and its body is valid JSON.
-  Without that header, over 64 KiB, or malformed, it is billable.
-  The limiter reads at most 64 KiB and replays exactly what it read
-  to the transport.
+  `Content-Length` of at most 64 KiB, delivers no more than it
+  declared, and its body is a valid JSON-RPC 2.0 envelope. Without
+  that header, over 64 KiB, overrunning its declaration, or malformed,
+  it is billable. The limiter reads at most the declared length and
+  replays exactly what it read to the transport.
+- A client that disconnects while its body is being read is billed
+  but not dispatched.
 - The transport itself rejects JSON-RPC batches. The limiter bills a
   batch as handshake only when every message in it is one.
 - Counters live in the process-local in-memory store, so each backend
-  process enforces its own budgets.
+  process enforces its own budgets. If a shared store is configured
+  and another worker wins the race for the last slot, the request is
+  rejected rather than admitted over quota.
 
 The per-delegate `max_cancels_per_minute` cap then applies on top
 inside `cancel_order`. Bursts are served best-effort;
