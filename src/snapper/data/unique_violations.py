@@ -7,7 +7,9 @@ surface unchanged, or a client may believe a row exists when it does not.
 
 Detection is structured and driver-specific:
 
-- PostgreSQL: SQLSTATE ``23505`` is required. SQLAlchemy 2.1 wraps the asyncpg
+- PostgreSQL: SQLSTATE ``23505`` is required, read from ``sqlstate``
+  (asyncpg, psycopg 3, SQLAlchemy's adapter) or ``pgcode`` (psycopg 2,
+  SQLAlchemy's adapter). SQLAlchemy 2.1 wraps the asyncpg
   exception in an adapter ``Error`` exposed as ``IntegrityError.orig``. The
   adapter carries ``pgcode`` but not the constraint; the asyncpg exception
   carrying ``constraint_name`` is the adapter's own ``orig``. Both layers are
@@ -26,6 +28,23 @@ from sqlalchemy.exc import IntegrityError
 
 PG_UNIQUE_VIOLATION_SQLSTATE = "23505"
 SQLITE_CONSTRAINT_UNIQUE_EXTCODE = 2067
+
+
+def _sqlstate(orig: BaseException) -> str | None:
+    """Return the SQLSTATE a driver error reports, if any.
+
+    Args:
+        orig: ``IntegrityError.orig`` raised by the database layer.
+
+    Returns:
+        ``sqlstate`` when it is a string, else ``pgcode`` when it is a
+        string, else ``None``.
+    """
+    for attribute in ("sqlstate", "pgcode"):
+        value = getattr(orig, attribute, None)
+        if isinstance(value, str):
+            return value
+    return None
 
 
 def _driver_layers(orig: BaseException) -> list[BaseException]:
@@ -109,7 +128,7 @@ def is_unique_violation_of(exc: IntegrityError, *, index_name: str, sqlite_messa
     orig = exc.orig
     if orig is None:
         return False
-    if getattr(orig, "pgcode", None) == PG_UNIQUE_VIOLATION_SQLSTATE:
+    if _sqlstate(orig) == PG_UNIQUE_VIOLATION_SQLSTATE:
         name = _postgres_constraint_name(orig)
         if name is not None:
             return name == index_name

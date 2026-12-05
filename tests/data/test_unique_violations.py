@@ -43,6 +43,28 @@ class _PsycopgError(_PgError):
         self.diag = _Diag(constraint_name)
 
 
+class _Psycopg3Error(Exception):
+    """psycopg 3-style error exposing ``sqlstate`` (no ``pgcode``) and ``diag``."""
+
+    sqlstate = "23505"
+
+    def __init__(self, constraint_name: str) -> None:
+        """Attach diagnostics.
+
+        Args:
+            constraint_name: Constraint reported through ``diag``.
+        """
+        super().__init__("duplicate key")
+        self.diag = _Diag(constraint_name)
+
+
+class _CheckViolationError(Exception):
+    """Non-unique error whose ``sqlstate`` differs from 23505."""
+
+    sqlstate = "23514"
+    constraint_name = _INDEX
+
+
 class _SqliteError(Exception):
     """Driver error carrying ``SQLITE_CONSTRAINT_UNIQUE``."""
 
@@ -61,6 +83,21 @@ def _adapter_error(constraint_name: str) -> BaseException:
     driver = UniqueViolationError("duplicate key value violates unique constraint")
     driver.constraint_name = constraint_name
     return AsyncAdapt_asyncpg_dbapi.IntegrityError("duplicate key", driver)
+
+
+def _native_asyncpg_error(constraint_name: str) -> BaseException:
+    """Return a bare asyncpg unique violation, as an unwrapped ``orig``.
+
+    Args:
+        constraint_name: Constraint reported by asyncpg.
+
+    Returns:
+        asyncpg error carrying ``sqlstate`` and ``constraint_name``.
+    """
+    driver = UniqueViolationError("duplicate key value violates unique constraint")
+    driver.constraint_name = constraint_name
+    error: BaseException = driver
+    return error
 
 
 @pytest.mark.parametrize(
@@ -82,6 +119,11 @@ def _adapter_error(constraint_name: str) -> BaseException:
             False,
         ),
         (_PgError(""), False),
+        (_Psycopg3Error(_INDEX), True),
+        (_Psycopg3Error("uq_other"), False),
+        (_native_asyncpg_error(_INDEX), True),
+        (_native_asyncpg_error("uq_other"), False),
+        (_CheckViolationError("check"), False),
         (_SqliteError(_SQLITE_MESSAGE), True),
         (_SqliteError(f"{_SQLITE_MESSAGE}, widgets.owner"), False),
         (Exception(f'duplicate key value violates unique constraint "{_INDEX}"'), False),
@@ -91,7 +133,8 @@ def _adapter_error(constraint_name: str) -> BaseException:
 def test_is_unique_violation_of(orig: BaseException | None, expected: bool) -> None:
     """Match only the named index on PostgreSQL and the exact message on SQLite.
 
-    Given: driver errors from the asyncpg adapter, psycopg, a message-only
+    Given: driver errors from the asyncpg adapter, bare asyncpg, psycopg 2
+        (``pgcode``), psycopg 3 (``sqlstate`` only), a message-only
         PostgreSQL error, SQLite, an error without codes, or none,
     When: they are classified against one index,
     Then: only a unique violation of that exact index matches.

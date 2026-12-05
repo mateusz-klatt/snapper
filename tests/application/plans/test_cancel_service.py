@@ -1256,6 +1256,13 @@ class _PsycopgUniqueError(_PgUniqueError):
     diag = _PsycopgDiag()
 
 
+class _Psycopg3UniqueError(Exception):
+    """psycopg 3-style unique violation: ``sqlstate`` only, plus ``diag``."""
+
+    sqlstate = "23505"
+    diag = _PsycopgDiag()
+
+
 def _asyncpg_adapter_error(constraint_name: str) -> BaseException:
     """Build SQLAlchemy 2.1's asyncpg adapter error around a real asyncpg error.
 
@@ -1298,6 +1305,7 @@ class TestIsCancelIdempotencyKeyUniqueViolation:
             (_asyncpg_adapter_error("uq_ep_active_cancel_idempotency_key"), True),
             (_asyncpg_adapter_error("uq_ep_idempotency_key"), False),
             (_PsycopgUniqueError("duplicate key"), True),
+            (_Psycopg3UniqueError("duplicate key"), True),
             (
                 _PgUniqueError(
                     "duplicate key value violates unique constraint "
