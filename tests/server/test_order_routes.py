@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
@@ -34,6 +35,12 @@ from snapper.server.order_routes import router as order_router
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Disable application lifespan for endpoint-only tests."""
     yield
+
+
+class _SqliteUniqueError(Exception):
+    """Fake sqlite3 driver error carrying ``SQLITE_CONSTRAINT_UNIQUE``."""
+
+    sqlite_errorcode = 2067
 
 
 def _ts() -> datetime:
@@ -537,14 +544,60 @@ class TestCreateOrder:
         client.close()
 
     def test_create_order_idempotency_conflict(self) -> None:
-        """Given duplicate idempotency key, When creating, Then 409."""
+        """Map a reused idempotency key to 409 with a stable error code.
+
+        Given: The plan insert violates ``uq_ep_idempotency_key``,
+        When: The order is created,
+        Then: The route returns 409 with ``error_code=idempotency_key_reused``.
+        """
         repo = AsyncMock()
-        repo.insert_execution_plan = AsyncMock(side_effect=Exception("UNIQUE constraint failed"))
+        repo.insert_execution_plan = AsyncMock(
+            side_effect=IntegrityError(
+                "INSERT failed",
+                params=None,
+                orig=_SqliteUniqueError(
+                    "UNIQUE constraint failed: execution_plans.idempotency_key"
+                ),
+            )
+        )
         repo.list_accessible_wallets_for_operators = AsyncMock(return_value=None)
         _arm_execution_venue(repo)
         client = _create_client(repo)
         response = client.post("/api/orders", json=_create_order_body())
         assert response.status_code == 409
+        assert response.json()["detail"] == {
+            "error_code": "idempotency_key_reused",
+            "message": "Idempotency key already used",
+        }
+        client.close()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            IntegrityError(
+                "INSERT failed",
+                params=None,
+                orig=_SqliteUniqueError("UNIQUE constraint failed: execution_plans.public_id"),
+            ),
+            Exception("UNIQUE constraint failed: execution_plans.idempotency_key"),
+            Exception("duplicate key value violates unique constraint"),
+        ],
+    )
+    def test_create_order_other_insert_failures_are_500(self, error: Exception) -> None:
+        """Never report an unrelated insert failure as a reused key.
+
+        Given: The plan insert fails with another unique index, or with a
+            non-integrity error whose text merely mentions uniqueness,
+        When: The order is created,
+        Then: The route returns 500, not 409.
+        """
+        repo = AsyncMock()
+        repo.insert_execution_plan = AsyncMock(side_effect=error)
+        repo.list_accessible_wallets_for_operators = AsyncMock(return_value=None)
+        _arm_execution_venue(repo)
+        client = _create_client(repo)
+        response = client.post("/api/orders", json=_create_order_body())
+        assert response.status_code == 500
         client.close()
 
     def test_create_order_command_failure_marks_plan_failed(self) -> None:

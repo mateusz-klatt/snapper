@@ -1677,13 +1677,15 @@ class TestSubmitManualOrderTool:
             :class:`fastapi.HTTPException` as its cause — on the
             JSON-RPC tool path no ASGI handler exists, so the message
             is the only channel a retrying client can read. Detection
-            uses structured inspection of ``orig.pgcode``, NOT
+            uses structured inspection of ``orig.pgcode`` and the
+            violated ``constraint_name``, NOT
             substring matching — a reformatted message from a psycopg
             version bump won't silently break this.
         """
 
         class _PgOrigError(Exception):
             pgcode = "23505"
+            constraint_name = "uq_ep_idempotency_key"
 
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(
@@ -1735,7 +1737,11 @@ class TestSubmitManualOrderTool:
 
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(
-            side_effect=IntegrityError("INSERT failed", params=None, orig=_SqliteOrigError())
+            side_effect=IntegrityError(
+                "INSERT failed",
+                params=None,
+                orig=_SqliteOrigError("UNIQUE constraint failed: execution_plans.idempotency_key"),
+            )
         )
         repo.insert_trade_command = AsyncMock()
         _allow_wallet(repo)

@@ -101,6 +101,8 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_resolution import resolve_wallet_or_default
+from snapper.data.execution_plan_conflicts import idempotency_key_reused_detail
+from snapper.data.execution_plan_conflicts import is_execution_plan_idempotency_conflict
 from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import ExecutionPlanInsertRow
@@ -134,8 +136,6 @@ to the type violation). Rows stamp ``tracker.session_id`` (UUID7) and
 advance ``tracker.next_sequence(_MCP_TOOL_STREAM)``.
 """
 
-_PG_UNIQUE_VIOLATION_SQLSTATE = "23505"
-_SQLITE_CONSTRAINT_UNIQUE_EXTCODE = 2067
 _ORDER_STATUS_VALUES: frozenset[str] = frozenset(member.value for member in OrderStatusEnum)
 _MANUAL_ORDER_EVALUATOR = ManualOnceEvaluator()
 _REVIEW_AFTERMATH_NOT_FOUND_MESSAGE = (
@@ -211,47 +211,6 @@ class _PreparedManualOrder:
     client_order_id: str
     tracker: SequenceTracker
     inert_flags: tuple[str, ...]
-
-
-def _is_unique_constraint_violation(exc: IntegrityError) -> bool:
-    """Return ``True`` when ``exc`` is a named unique-constraint violation.
-
-    Structured inspection, driver-specific:
-
-        - PostgreSQL (asyncpg / psycopg3): SQLSTATE ``23505``
-          is the standard unique-violation code. Both drivers
-          surface it on the underlying exception as ``pgcode``.
-        - SQLite (aiosqlite): extended result code ``2067``
-          (``SQLITE_CONSTRAINT_UNIQUE``) identifies a unique
-          violation. Surfaced as ``sqlite_errorcode`` on the
-          ``sqlite3.IntegrityError`` instance Python's sqlite3
-          module raises.
-
-    Fragile free-text substring matching is deliberately avoided:
-    driver message formats change across versions, and unrelated
-    constraint failures could contain words like "unique" by
-    accident.
-
-    Args:
-        exc: The :class:`sqlalchemy.exc.IntegrityError` raised by
-            an insert. ``exc.orig`` is the driver-specific
-            exception carrying the structured error codes above.
-
-    Returns:
-        ``True`` only when the error codes match one of the
-        recognized unique-violation codes. Any unknown driver +
-        any non-unique integrity error (CHECK, FK, NOT NULL)
-        returns ``False`` and the caller re-raises verbatim so
-        upstream observability sees the real root cause.
-    """
-    orig = exc.orig
-    if orig is None:
-        return False
-    pgcode = getattr(orig, "pgcode", None)
-    if pgcode == _PG_UNIQUE_VIOLATION_SQLSTATE:
-        return True
-    sqlite_errorcode = getattr(orig, "sqlite_errorcode", None)
-    return sqlite_errorcode == _SQLITE_CONSTRAINT_UNIQUE_EXTCODE
 
 
 def _require_permission(claims: TokenClaims, permission: Permission) -> None:
@@ -1072,12 +1031,16 @@ async def _insert_execution_plan_or_raise_conflict(
     repo: Repository,
     plan_row: ExecutionPlanInsertRow,
 ) -> str:
-    """Insert a plan row and map idempotency conflicts to HTTP 409."""
+    """Insert a plan row and map idempotency conflicts to HTTP 409.
+
+    Only a violation of ``uq_ep_idempotency_key`` is a reused key; any other
+    integrity failure is re-raised verbatim so it surfaces as a server error.
+    """
     try:
         _plan_id, plan_public_id = await repo.insert_execution_plan(plan_row)
     except IntegrityError as exc:
-        if _is_unique_constraint_violation(exc):
-            raise HTTPException(status_code=409, detail="Idempotency key already used") from exc
+        if is_execution_plan_idempotency_conflict(exc):
+            raise HTTPException(status_code=409, detail=idempotency_key_reused_detail()) from exc
         raise
     return plan_public_id
 
