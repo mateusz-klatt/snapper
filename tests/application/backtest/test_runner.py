@@ -11,6 +11,8 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from asyncpg.exceptions import UniqueViolationError
+from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 from sqlalchemy.exc import IntegrityError
 
 import snapper.data.repository as repo_module
@@ -198,9 +200,9 @@ class TestBacktestRunnerProcess:
         mock_config.strategy_class = "sma_cross"
         mock_config_cls.model_validate.return_value = mock_config
 
-        orig = MagicMock()
-        orig.constraint_name = SINGLE_RUNNING_INDEX
-        orig.sqlstate = "23505"
+        driver = UniqueViolationError("duplicate key value violates unique constraint")
+        driver.constraint_name = SINGLE_RUNNING_INDEX
+        orig = AsyncAdapt_asyncpg_dbapi.IntegrityError("duplicate key", driver)
         conflict = IntegrityError("UPDATE backtest_runs", {}, orig)
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
