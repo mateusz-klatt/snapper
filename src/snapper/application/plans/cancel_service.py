@@ -56,49 +56,41 @@ from snapper.data.repository import Repository
 from snapper.data.repository_types import CancelClaimResult
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.data.unique_violations import is_unique_violation_of
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _TERMINAL_STATUSES: frozenset[str] = TERMINAL_EXECUTION_PLAN_STATUSES
 _CANCEL_REQUESTED_STATUS = "cancel_requested"
 _CANCEL_STREAM = "service.cancel"
 _CANCEL_IDEMPOTENCY_KEY_INDEX = "uq_ep_active_cancel_idempotency_key"
-_CANCEL_IDEMPOTENCY_KEY_COLUMN = "cancel_idempotency_key"
-_SQLITE_CONSTRAINT_UNIQUE_EXTCODE = 2067
+_SQLITE_CANCEL_IDEMPOTENCY_MESSAGE = (
+    "UNIQUE constraint failed: execution_plans.operator_public_id, "
+    "execution_plans.cancel_idempotency_key"
+)
 
 
 def _is_cancel_idempotency_key_unique_violation(exc: IntegrityError) -> bool:
     """Return ``True`` when ``exc`` is a unique-violation on the cancel key index.
 
-    Both PostgreSQL and SQLite surface unique-constraint violations
-    with stable error codes; distinguishing the offending index
-    requires inspecting the driver-specific error payload:
+    Delegates to :func:`snapper.data.unique_violations.is_unique_violation_of`:
 
-    - PG (asyncpg / psycopg3): ``orig.constraint_name`` (or
-      ``orig.diag.constraint_name``) matches
-      ``uq_ep_active_cancel_idempotency_key``.
-    - SQLite (aiosqlite): ``orig.sqlite_errorcode == 2067`` AND the
-      formatted error mentions the ``cancel_idempotency_key`` column.
-      SQLite's unique-violation message lists the offending columns
-      rather than the index name, so we match on the column instead.
+    - PostgreSQL: SQLSTATE ``23505`` and the constraint
+      ``uq_ep_active_cancel_idempotency_key``, read through SQLAlchemy
+      2.1's asyncpg adapter (``orig.orig.constraint_name``), with an
+      exact quoted-identifier fallback on the primary message line.
+    - SQLite: code ``2067`` and exactly the message SQLite produces for
+      the ``(operator_public_id, cancel_idempotency_key)`` index.
 
     Errs on the conservative side: returns ``False`` for any other
     IntegrityError so the caller falls through to
     :class:`PlanConcurrentChangeError` (retryable) rather than
     declaring a permanent ``idempotency_key_conflict``.
     """
-    orig = exc.orig
-    if orig is None:
-        return False
-    constraint_name = getattr(orig, "constraint_name", None)
-    if constraint_name == _CANCEL_IDEMPOTENCY_KEY_INDEX:
-        return True
-    diag = getattr(orig, "diag", None)
-    if diag is not None and getattr(diag, "constraint_name", None) == _CANCEL_IDEMPOTENCY_KEY_INDEX:
-        return True
-    sqlite_errorcode = getattr(orig, "sqlite_errorcode", None)
-    if sqlite_errorcode == _SQLITE_CONSTRAINT_UNIQUE_EXTCODE:
-        return _CANCEL_IDEMPOTENCY_KEY_COLUMN in str(exc)
-    return _CANCEL_IDEMPOTENCY_KEY_INDEX in str(exc)
+    return is_unique_violation_of(
+        exc,
+        index_name=_CANCEL_IDEMPOTENCY_KEY_INDEX,
+        sqlite_message=_SQLITE_CANCEL_IDEMPOTENCY_MESSAGE,
+    )
 
 
 class PlanCancelError(Exception):
