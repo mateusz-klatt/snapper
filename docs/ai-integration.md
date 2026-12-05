@@ -876,9 +876,21 @@ Outgoing exchange REST traffic is measured by the process-local
 `RestCallTracker`, exposed through `GET /api/metrics/rest-rate`. Call paths
 using its `acquire()` method also wait for local per-exchange capacity; this
 is not a deployment-wide quota shared by every container. MCP-specific rate limits are enforced
-by a separate per-principal middleware on `/api/mcp` (default
-`60/minute`); the per-delegate `max_cancels_per_minute` cap then
-applies on top inside `cancel_order`. Bursts are served best-effort;
+by a separate middleware on `/api/mcp`, keyed per bearer token (its
+`jti`):
+
+- Billable calls (chiefly `tools/call`) spend `60/minute` per token,
+  plus a `600/minute` backstop shared by all tokens of one principal.
+- Handshake traffic spends only its own `600/minute` per-token
+  budget, so client restarts never eat the tool budget. That traffic
+  is `initialize`, `ping`, `notifications/*`, `tools/list`,
+  `resources/list`, `resources/templates/list`, `prompts/list`, and
+  non-POST session requests. A batch counts as handshake only when
+  every message is one; a body without a `Content-Length`, over
+  64 KiB, or not JSON is billable.
+
+The per-delegate `max_cancels_per_minute` cap then applies on top
+inside `cancel_order`. Bursts are served best-effort;
 sustained abuse over published exchange limits (Walutomat 20 req/s,
 Kraken 15 req/s, Polygon 5/min) surfaces as
 `REST utilization …% of limit` log entries — WARNING at 80% and ERROR
@@ -903,7 +915,7 @@ migrated.
 | Status | `error_code`               | When it fires                                    | Client action                                         |
 | ------ | -------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
 | 503    | `feature_disabled`         | Flag explicitly set to false                     | Show "AI Integration disabled" banner                 |
-| 429    | `rate_limit_exceeded`      | Per-principal MCP middleware quota exhausted     | Back off and retry after `Retry-After` seconds        |
+| 429    | `rate_limit_exceeded`      | Per-token MCP quota or principal backstop hit    | Back off and retry after `Retry-After` seconds        |
 | 503    | `mcp_unavailable`          | Repository dep unavailable (lifespan not ready)  | Retry with backoff                                    |
 | 401    | `missing_bearer_token`     | No `Authorization: Bearer …` header              | Prompt user to authenticate                           |
 | 401    | `invalid_bearer_token`     | JWT signature/expiry/blacklist/inventory failure | Long-lived AI-principal tokens have no refresh token; deactivate and recreate the principal, then update the client's bearer token. Interactive sessions can use `POST /api/auth/refresh`. |
