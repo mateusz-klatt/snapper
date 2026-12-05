@@ -888,14 +888,15 @@ by a separate middleware on `/api/mcp`, keyed per bearer token (its
   POSTs, plus non-POST session requests that reach the limiter.
 - A handshake POST is recognised only when it declares an ASCII
   `Content-Length` of at most 64 KiB, delivers no more than it
-  declared, and its body is a valid JSON-RPC 2.0 envelope. Without
-  that header, over 64 KiB, overrunning its declaration, or malformed,
-  it is billable. The limiter reads at most the declared length and
+  declared, and its body is a single JSON-RPC request or notification
+  that passes the MCP SDK's own message validation. Without that
+  header, over 64 KiB, overrunning its declaration, or invalid, it is
+  billable. The limiter reads at most the declared length and
   replays exactly what it read to the transport.
 - A client that disconnects while its body is being read is billed
-  but not dispatched.
-- The transport itself rejects JSON-RPC batches. The limiter bills a
-  batch as handshake only when every message in it is one.
+  but not dispatched. The request is closed out with a
+  `client_disconnected` 400 that no client receives.
+- JSON-RPC batches are billable; the transport rejects them anyway.
 - Counters live in the process-local in-memory store, so each backend
   process enforces its own budgets. If a shared store is configured
   and another worker wins the race for the last slot, the request is

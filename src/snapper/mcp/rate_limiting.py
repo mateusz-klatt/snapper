@@ -24,8 +24,9 @@ Design choices
       :data:`MCP_PRINCIPAL_RATE_LIMIT` backstop per principal, so one
       principal holding many tokens still has a ceiling.
 
-    A message counts only as a JSON-RPC 2.0 envelope (``"jsonrpc":
-    "2.0"``), and a batch is handshake only when every member is. A body
+    A body counts only when the MCP SDK validates it as a single
+    JSON-RPC request or notification, exactly as the transport does;
+    batches are billable. A body
     that is absent, larger than :data:`_MAX_PEEK_BYTES`, or not valid
     JSON-RPC is billable, so the peek can never be used to dodge the
     budget. A body nested deeply enough to exhaust the JSON decoder's
@@ -60,6 +61,10 @@ from typing import NamedTuple
 
 from limits import parse
 from limits.limits import RateLimitItem
+from mcp.types import JSONRPCNotification
+from mcp.types import JSONRPCRequest
+from mcp.types import jsonrpc_message_adapter
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
@@ -158,39 +163,42 @@ def _token_key(request: Request) -> str:
     return principal
 
 
-def _is_handshake_method(method: object) -> bool:
+def _is_handshake_method(method: str) -> bool:
     """Return whether a JSON-RPC method name is handshake traffic.
 
     Args:
-        method: The ``method`` member of one JSON-RPC message.
+        method: Method of one validated JSON-RPC request or notification.
 
     Returns:
         ``True`` for the discovery, ping and notification methods.
     """
-    if not isinstance(method, str):
-        return False
     return method in _HANDSHAKE_METHODS or method.startswith(_NOTIFICATION_PREFIX)
 
 
 def _is_handshake_payload(payload: object) -> bool:
-    """Return whether a decoded JSON-RPC body contains only handshake calls.
+    """Return whether a decoded body is one valid handshake message.
+
+    Validation uses the MCP SDK's own ``jsonrpc_message_adapter``, the
+    same check the Streamable HTTP transport applies, so only a message
+    the transport would accept can earn handshake treatment. Batches
+    are billable because the transport rejects them.
 
     Args:
-        payload: Decoded JSON body: one message or a batch.
+        payload: Decoded JSON body.
 
     Returns:
-        ``True`` when every message is a JSON-RPC 2.0 envelope naming a
-        handshake method.
+        ``True`` for a single valid JSON-RPC request or notification
+        naming a handshake method.
     """
-    messages = payload if isinstance(payload, list) else [payload]
-    if not messages:
+    if isinstance(payload, list):
         return False
-    return all(
-        isinstance(message, dict)
-        and message.get("jsonrpc") == "2.0"
-        and _is_handshake_method(message.get("method"))
-        for message in messages
-    )
+    try:
+        message = jsonrpc_message_adapter.validate_python(payload, by_name=False)
+    except ValidationError:
+        return False
+    if not isinstance(message, JSONRPCRequest | JSONRPCNotification):
+        return False
+    return _is_handshake_method(message.method)
 
 
 def _is_handshake_body(body: bytes) -> bool:
@@ -354,6 +362,25 @@ def _spend(buckets: list[tuple[RateLimitItem, str]]) -> bool:
     return all(spent)
 
 
+def _client_disconnected_response() -> JSONResponse:
+    """Build the response that closes out a request whose client left.
+
+    Nobody receives it; the ASGI server drops writes to a closed
+    connection. It exists so enclosing middleware always sees a
+    response instead of failing with "No response returned".
+
+    Returns:
+        JSON 400 with ``error_code='client_disconnected'``.
+    """
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error_code": "client_disconnected",
+            "detail": "Client disconnected before the request body was received.",
+        },
+    )
+
+
 def _rate_limited_response() -> JSONResponse:
     """Build the vendor-neutral 429 response.
 
@@ -381,7 +408,8 @@ class PrincipalRateLimitMiddleware:
 
     Buckets are spent by :func:`_spend`, which fails closed. A client
     that disconnects during the body peek is billed but not
-    dispatched, since there is nobody left to answer.
+    dispatched; it gets a ``client_disconnected`` response that only
+    exists to satisfy enclosing middleware.
     """
 
     def __init__(
@@ -440,9 +468,9 @@ class PrincipalRateLimitMiddleware:
         request = Request(scope)
         classified = await _classify_request(request, receive)
         admitted = _spend(self._buckets(request, classified.handshake))
-        if classified.disconnected:
-            return
         if not admitted:
             await _rate_limited_response()(scope, classified.receive, send)
-            return
-        await self._app(scope, classified.receive, send)
+        elif classified.disconnected:
+            await _client_disconnected_response()(scope, classified.receive, send)
+        else:
+            await self._app(scope, classified.receive, send)

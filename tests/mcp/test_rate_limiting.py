@@ -343,13 +343,14 @@ class TestHandshakeClassification:
             (_rpc("prompts/list"), True),
             (_rpc("notifications/initialized", None), True),
             (_rpc("notifications/cancelled", None), True),
-            ([_rpc("initialize"), _rpc("notifications/initialized", None)], True),
+            ([_rpc("initialize"), _rpc("notifications/initialized", None)], False),
             (_rpc("tools/call"), False),
             ([_rpc("tools/list"), _rpc("tools/call", 2)], False),
             ([], False),
             ({"jsonrpc": "2.0", "method": 7, "id": 1}, False),
             ({"jsonrpc": "2.0", "id": 1, "result": {}}, False),
             ({"method": "ping", "id": 1}, False),
+            ({"jsonrpc": "2.0", "method": "ping", "id": 1, "params": 5}, False),
             ({"jsonrpc": "1.0", "method": "initialize", "id": 1}, False),
             (["initialize"], False),
             ("initialize", False),
@@ -645,12 +646,13 @@ class TestMiddlewareOutcomes:
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("enabled_limiter")
     async def test_disconnect_during_peek_is_billed_but_not_dispatched(self) -> None:
-        """A client gone mid-upload gets no dispatch and no response.
+        """A client gone mid-upload is billed but never dispatched.
 
         Given: a client that disconnects while its body is peeked,
         When: the middleware handles it,
-        Then: the downstream app is not called, nothing is sent, and the
-            billable bucket is spent once.
+        Then: the downstream app is not called, a ``client_disconnected``
+            response closes the request out, and the billable bucket is
+            spent once.
         """
         dispatched: list[Scope] = []
         sent: list[Message] = []
@@ -668,7 +670,8 @@ class TestMiddlewareOutcomes:
         await middleware(_scope_with_claims(claims, b"40"), receive, _send)
 
         assert dispatched == []
-        assert sent == []
+        assert sent[0]["status"] == 400
+        assert json.loads(sent[1]["body"])["error_code"] == "client_disconnected"
         stats = limiter.limiter.get_window_stats(
             parse("2/minute"), "mcp:user:mw-disconnect:token:d1"
         )
@@ -859,3 +862,61 @@ class TestPerTokenBudget:
         billable = parse(MCP_RATE_LIMIT).amount
         assert parse(MCP_HANDSHAKE_RATE_LIMIT).amount >= billable
         assert parse(MCP_PRINCIPAL_RATE_LIMIT).amount >= billable
+
+
+class TestComposedDisconnect:
+    """A disconnect mid-peek through the full composed MCP sub-app."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enabled_limiter")
+    async def test_disconnect_through_composed_app_raises_nothing(self) -> None:
+        """Enclosing middleware sees a response, not "No response returned".
+
+        Given: the real MCP sub-application with its authentication
+            middleware, and a client that disconnects mid-body,
+        When: the request is handled at the ASGI boundary,
+        Then: no exception escapes, the limiter's ``client_disconnected``
+            response is what leaves the stack, and no 500 is attempted.
+        """
+        svc = Mock()
+        svc.get_setting.return_value = True
+        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
+        claims = _claims(user_public_id="composed-disconnect", jti="cd-1")
+        sent: list[Message] = []
+
+        async def _send(message: Message) -> None:
+            sent.append(message)
+
+        receive = _ScriptedReceive([{"type": "http.request", "body": b"{", "more_body": True}])
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/",
+            "raw_path": b"/",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"snapper.ch"),
+                (b"authorization", b"Bearer placeholder-not-a-secret"),
+                (b"accept", b"application/json, text/event-stream"),
+                (b"content-type", b"application/json"),
+                (b"content-length", b"40"),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("snapper.ch", 443),
+        }
+        with patch("snapper.mcp.server.get_token_manager") as mock_get:
+            token_manager = Mock()
+            token_manager.verify_token_with_reason = AsyncMock(
+                return_value=VerifyOutcome(claims=claims, rejection_reason=None)
+            )
+            mock_get.return_value = token_manager
+            await app(scope, receive, _send)
+
+        starts = [m for m in sent if m["type"] == "http.response.start"]
+        assert [m["status"] for m in starts] == [400]
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+        assert json.loads(body)["error_code"] == "client_disconnected"
