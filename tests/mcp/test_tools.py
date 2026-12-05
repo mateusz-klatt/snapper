@@ -168,6 +168,27 @@ def _build_server(
     return server
 
 
+class _McpCheckOrigError(Exception):
+    """Fake PostgreSQL driver error for a CHECK constraint violation."""
+
+    pgcode = "23514"
+
+
+class _McpPgUniqueOrigError(Exception):
+    """Fake PostgreSQL unique violation naming a specific constraint."""
+
+    pgcode = "23505"
+
+    def __init__(self, constraint_name: str) -> None:
+        """Store the violated constraint name.
+
+        Args:
+            constraint_name: Constraint reported by the driver.
+        """
+        super().__init__(f'duplicate key value violates unique constraint "{constraint_name}"')
+        self.constraint_name = constraint_name
+
+
 class TestAnticipatedDecorator:
     """The closed rejection vocabulary and the crash-masking opt-in."""
 
@@ -1677,13 +1698,15 @@ class TestSubmitManualOrderTool:
             :class:`fastapi.HTTPException` as its cause — on the
             JSON-RPC tool path no ASGI handler exists, so the message
             is the only channel a retrying client can read. Detection
-            uses structured inspection of ``orig.pgcode``, NOT
+            uses structured inspection of ``orig.pgcode`` and the
+            violated ``constraint_name``, NOT
             substring matching — a reformatted message from a psycopg
             version bump won't silently break this.
         """
 
         class _PgOrigError(Exception):
             pgcode = "23505"
+            constraint_name = "uq_ep_idempotency_key"
 
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(
@@ -1735,7 +1758,11 @@ class TestSubmitManualOrderTool:
 
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(
-            side_effect=IntegrityError("INSERT failed", params=None, orig=_SqliteOrigError())
+            side_effect=IntegrityError(
+                "INSERT failed",
+                params=None,
+                orig=_SqliteOrigError("UNIQUE constraint failed: execution_plans.idempotency_key"),
+            )
         )
         repo.insert_trade_command = AsyncMock()
         _allow_wallet(repo)
@@ -1766,25 +1793,33 @@ class TestSubmitManualOrderTool:
         assert http_cause.status_code == 409
 
     @pytest.mark.asyncio
-    async def test_plan_integrity_error_non_unique_reraises(self) -> None:
-        """IntegrityError with non-unique-violation code → reraises verbatim.
+    @pytest.mark.parametrize(
+        "orig",
+        [
+            _McpCheckOrigError("new row violates check constraint"),
+            _McpPgUniqueOrigError("execution_plans_pkey"),
+            _McpPgUniqueOrigError("uq_ep_idempotency_key_v2"),
+        ],
+    )
+    async def test_plan_integrity_error_other_than_idempotency_is_sanitized(
+        self, orig: Exception
+    ) -> None:
+        """Non-idempotency integrity failures surface as a fixed 500 message.
 
-        Given: ``insert_execution_plan`` raises :class:`IntegrityError`
-            whose ``orig`` has NEITHER ``pgcode=23505`` NOR
-            ``sqlite_errorcode=2067`` (e.g., a CHECK or FK
-            violation — usually a bug, not a user conflict),
+        Given: ``insert_execution_plan`` raises :class:`IntegrityError` for a
+            CHECK constraint or a unique constraint other than
+            ``uq_ep_idempotency_key``, with SQL and bound parameters attached,
         When: the write tool runs,
-        Then: the IntegrityError propagates untouched — we do not
-            squash arbitrary constraint failures into a misleading
-            409, preserving operator alerting signal.
+        Then: the client sees neither a misleading 409 nor the raw SQL or
+            parameters, only the fixed 500 message chained to the original.
         """
-
-        class _CheckOrigError(Exception):
-            pgcode = "23514"
-
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(
-            side_effect=IntegrityError("INSERT failed", params=None, orig=_CheckOrigError())
+            side_effect=IntegrityError(
+                "INSERT INTO execution_plans (idempotency_key) VALUES ($1)",
+                params=("secret-param-value",),
+                orig=orig,
+            )
         )
         _allow_wallet(repo)
         server = _build_server(
@@ -1806,19 +1841,29 @@ class TestSubmitManualOrderTool:
                     "idempotency_key": "idem-broken",
                 },
             )
-        assert "IntegrityError" in str(exc.value) or "INSERT failed" in str(exc.value)
+        message = str(exc.value)
+        assert "Failed to create order" in message
+        assert "INSERT" not in message
+        assert "secret-param-value" not in message
+        assert "Idempotency key already used" not in message
+        anticipated = exc.value.__cause__
+        assert isinstance(anticipated, ToolError)
+        http_cause = anticipated.__cause__
+        assert isinstance(http_cause, HTTPException)
+        assert http_cause.status_code == 500
+        assert isinstance(http_cause.__cause__, IntegrityError)
 
     @pytest.mark.asyncio
-    async def test_integrity_error_with_none_orig_reraises(self) -> None:
-        """IntegrityError without a driver exception reraises verbatim.
+    async def test_integrity_error_with_none_orig_is_sanitized(self) -> None:
+        """IntegrityError without a driver exception surfaces as a fixed 500.
 
         Given: an IntegrityError where ``exc.orig`` is ``None``
             (rare — usually means SQLAlchemy synthesized the error
             itself rather than wrapping a driver-level one),
         When: the write tool runs,
-        Then: reraise — the structured inspection has nothing to
-            check, so we do not speculate about whether it was a
-            unique violation.
+        Then: the structured inspection has nothing to check, so it is
+            not treated as a reused key and the client sees the fixed
+            500 message instead of the raw error.
         """
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(
@@ -1829,7 +1874,7 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError):
+        with pytest.raises(ToolError) as exc:
             await call_raw_tool(
                 server,
                 "submit_manual_order",
@@ -1844,6 +1889,8 @@ class TestSubmitManualOrderTool:
                     "idempotency_key": "idem-none-orig",
                 },
             )
+        assert "Failed to create order" in str(exc.value)
+        assert "synthetic" not in str(exc.value)
 
     @pytest.mark.asyncio
     async def test_command_insert_failure_compensates_plan_to_failed(self) -> None:

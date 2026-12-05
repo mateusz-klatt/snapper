@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi import HTTPException
 from fastapi import Request
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from starlette.types import Scope
 
 import snapper.server.order_routes as order_routes
@@ -85,6 +86,12 @@ class _CancelRaiser:
         """Raise the configured exception when the cancel service is invoked."""
         del kwargs
         raise self._exc
+
+
+class _SqliteUniqueError(Exception):
+    """Fake sqlite3 driver error carrying ``SQLITE_CONSTRAINT_UNIQUE``."""
+
+    sqlite_errorcode = 2067
 
 
 def _make_request() -> Request:
@@ -697,13 +704,19 @@ async def test_create_order_stop_with_leverage_persists_optional_params() -> Non
 async def test_create_order_plan_insert_unique_conflict_returns_409() -> None:
     """Plan idempotency conflicts map to HTTP 409.
 
-    Given: the execution-plan insert raises a duplicate-key error,
+    Given: the execution-plan insert violates ``uq_ep_idempotency_key``,
     When: the create-order handler attempts to persist the plan,
     Then: the handler raises HTTP 409 and does not insert a command.
     """
     repo = _make_repo()
     repo.list_accessible_wallets_for_operators = AsyncMock(return_value=[_make_wallet("wallet-1")])
-    repo.insert_execution_plan = AsyncMock(side_effect=RuntimeError("duplicate key"))
+    repo.insert_execution_plan = AsyncMock(
+        side_effect=IntegrityError(
+            "INSERT failed",
+            params=None,
+            orig=_SqliteUniqueError("UNIQUE constraint failed: execution_plans.idempotency_key"),
+        )
+    )
 
     error_request = _make_request()
     error_principal = _make_principal()
@@ -720,6 +733,10 @@ async def test_create_order_plan_insert_unique_conflict_returns_409() -> None:
         )
 
     assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == {
+        "error_code": "idempotency_key_reused",
+        "message": "Idempotency key already used",
+    }
     repo.insert_trade_command.assert_not_awaited()
 
 

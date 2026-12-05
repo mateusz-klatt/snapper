@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from fastapi import Request
 from fastapi import status
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 
 from snapper.api.schemas.orders import CancelOrderCommand
 from snapper.api.schemas.orders import CreateOrderBody
@@ -67,6 +68,8 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_resolution import resolve_wallet_or_default
+from snapper.data.execution_plan_conflicts import idempotency_key_reused_detail
+from snapper.data.execution_plan_conflicts import is_execution_plan_idempotency_conflict
 from snapper.data.repository import Repository
 from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.data.repository_types import CandleRow
@@ -612,7 +615,8 @@ async def create_order(
 
     Raises:
         HTTPException: 422 if params invalid, 403 if wallet not accessible
-            409 if idempotency key already used, 400 on a mode/wallet/
+            409 with error_code idempotency_key_reused only when the
+            ``uq_ep_idempotency_key`` index rejects the insert, 400 on a mode/wallet/
             exchange consistency violation (see
             :func:`_resolve_execution_venue`).
     """
@@ -749,11 +753,10 @@ async def create_order(
                 }
                 _plan_id, plan_public_id = await repo.insert_execution_plan(plan_row)
             except Exception as exc:
-                err_str = str(exc).lower()
-                if "unique" in err_str or "duplicate" in err_str:
+                if isinstance(exc, IntegrityError) and is_execution_plan_idempotency_conflict(exc):
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
-                        detail="Idempotency key already used",
+                        detail=idempotency_key_reused_detail(),
                     ) from exc
                 logger.error("Failed to create execution plan: {}", exc)
                 raise HTTPException(

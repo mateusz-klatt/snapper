@@ -1172,7 +1172,22 @@ X-CSRF-Token: <csrf_token>
 **Response (200):** `ExecutionPlanResponse` envelope with plan details.
 
 **Errors:** 400 (unsupported execution product or terms), 403 (disabled/forbidden),
-409 (idempotency conflict), 422 (validation or catalog capability denial).
+409 (idempotency conflict), 422 (validation or catalog capability denial),
+500 (plan could not be stored).
+
+The 409 is returned only when `idempotency_key` already belongs to a current
+plan, that is, when the `uq_ep_idempotency_key` index rejects the insert. Its
+`detail` is an object with a stable code:
+
+```json
+{"detail": {"error_code": "idempotency_key_reused", "message": "Idempotency key already used"}}
+```
+
+Any other storage failure, including a different unique constraint, returns
+`500`, so a client never treats an unrelated failure as "this order already
+exists". To reconcile after an unknown create outcome, list execution plans:
+each plan carries its `idempotency_key`. The MCP `submit_manual_order` tool
+applies the same rule.
 
 Tokenized-asset and derivative creation retain explicit accounting refusals,
 including when a stale catalog capability allows the instrument. Cancellation
