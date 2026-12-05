@@ -388,6 +388,95 @@ def _refresh_client(
         yield client, repo, manager
 
 
+class TestRefreshGraceWinnerWalletHTTP:
+    """The grace-window loser must not replay a winner wallet it can no longer see."""
+
+    @staticmethod
+    def _adopt_winner(manager: MagicMock, claims: TokenClaims, wallet: str) -> None:
+        """Make rotation return a concurrent winner pair scoped to ``wallet``."""
+        winner = TokenPair(
+            access_token="winner-access", refresh_token="winner-refresh", expires_in=300
+        )
+        manager.rotate_tokens = AsyncMock(return_value=winner)
+        manager.verify_token.return_value = claims.model_copy(
+            update={"jti": "access_winner", "active_wallet_public_id": wallet}
+        )
+
+    def test_revoked_winner_wallet_requires_sign_in(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A revoked read grant is not carried through the cached winner pair.
+
+        Given: A refresh whose rotation lost the race to a winner pair scoped
+            to a wallet the caller's read plane no longer returns,
+        When: ``POST /auth/refresh`` is called with no body,
+        Then: 401 asks for a fresh sign-in, no cookies or WS ticket are
+            issued, and the refusal is logged at INFO.
+        """
+        claims = _claims(["op-1"], "op-1")
+        with (
+            _capture_info_logs() as logs,
+            _refresh_client(monkeypatch, claims) as (client, _repo_mock, manager),
+        ):
+            self._adopt_winner(manager, claims, _FOREIGN_WALLET)
+            response = client.post("/auth/refresh")
+
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Session authority changed; sign in again"
+        assert "set-cookie" not in response.headers
+        manager.blacklist_token.assert_not_called()
+        assert any(
+            line.startswith("INFO|refresh: refused grace replay of invisible wallet")
+            and _FOREIGN_WALLET in line
+            for line in logs
+        )
+
+    def test_visible_winner_wallet_is_adopted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A still-visible winner wallet is replayed into the WS ticket.
+
+        Given: A refresh whose rotation lost the race to a winner pair scoped
+            to a wallet the caller can still read,
+        When: ``POST /auth/refresh`` is called with no body,
+        Then: 200 returns the winner pair and both the profile and the WS
+            ticket carry the winner's wallet.
+        """
+        claims = _claims(["op-1"], "op-1")
+        with _refresh_client(monkeypatch, claims) as (client, _repo_mock, manager):
+            self._adopt_winner(manager, claims, _OWN_WALLET)
+            response = client.post("/auth/refresh")
+
+        assert response.status_code == 200
+        assert response.cookies["access_token"] == "winner-access"
+        assert response.json()["payload"]["user"]["active_wallet_public_id"] == _OWN_WALLET
+        ticket = WsTokenService.get_instance().verify(
+            response.json()["payload"]["ws_token"],
+            expected_sub=claims.username,
+            expected_sid_hash=compute_sid_hash(claims.sid),
+        )
+        assert ticket.active_wallet_public_id == _OWN_WALLET
+
+    def test_winner_without_wallet_skips_the_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An unscoped winner costs no visibility query.
+
+        Given: A refresh whose rotation lost the race to a winner pair with
+            no wallet claim, and no carried wallet on the refresh token,
+        When: ``POST /auth/refresh`` is called with no body,
+        Then: 200 is returned and no wallet lookup runs.
+        """
+        claims = _claims(["op-1"], "op-1")
+        with _refresh_client(monkeypatch, claims) as (client, repo_mock, manager):
+            winner = TokenPair(
+                access_token="winner-access", refresh_token="winner-refresh", expires_in=300
+            )
+            manager.rotate_tokens = AsyncMock(return_value=winner)
+            manager.verify_token.return_value = claims.model_copy(
+                update={"jti": "access_winner", "active_wallet_public_id": None}
+            )
+            response = client.post("/auth/refresh")
+
+        assert response.status_code == 200
+        repo_mock.list_readable_wallets_for_user.assert_not_called()
+        repo_mock.list_active_wallets.assert_not_called()
+
+
 class TestRefreshPermissionScopeHTTP:
     """Wallet validation and successor minting must share the signed permission scope."""
 

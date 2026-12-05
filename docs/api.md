@@ -300,7 +300,12 @@ visible carried claim nor a visible hint resolves). If the supplied
 ignored and logged at `INFO` (`refresh: ignored invisible wallet hint`),
 keeping any still-visible carried wallet or falling back to `null`
 instead of returning `404` and logging out released clients such as iOS
-3.1.0 (30). Operator memberships are still NOT resolved here
+3.1.0 (30). A concurrent refresh that loses the rotation race inside the
+grace window replays the winner's already-minted pair; its wallet claim
+is re-checked against the same read visibility, and an invisible one
+(for example a read grant revoked between the two redemptions) returns
+`401` (`Session authority changed; sign in again`) instead of a
+wallet-scoped WS ticket. Operator memberships are still NOT resolved here
 (`operator_public_ids` = `[]`, `primary_operator_public_id` =
 `null`); use `GET /api/auth/me` for the enriched view.
 

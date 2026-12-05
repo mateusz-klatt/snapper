@@ -622,6 +622,45 @@ def _refresh_permissions(
     )
 
 
+async def _require_visible_winner_wallet(
+    principal: AuthPrincipal,
+    winner_claims: TokenClaims,
+    repo: Repository,
+) -> None:
+    """Refuse to replay a concurrent winner whose wallet is no longer visible.
+
+    The grace-window loser adopts the winner's already-minted pair, so its
+    wallet claim never passes through :func:`_apply_wallet_hint` on this
+    request. A read grant revoked between the two redemptions would
+    otherwise be carried into a fresh wallet-scoped WS ticket. The pair
+    cannot be re-minted here because the old refresh row is already
+    redeemed, so the session must re-authenticate.
+
+    Args:
+        principal: Post-validation principal of the losing request.
+        winner_claims: Verified access-token claims of the winner's pair.
+        repo: Repository for the wallet visibility lookup.
+
+    Raises:
+        HTTPException: 401 when the winner's wallet claim is not visible
+            to the principal at this instant.
+    """
+    wallet_public_id = winner_claims.active_wallet_public_id
+    if wallet_public_id is None:
+        return
+    if wallet_public_id in await _readable_wallet_ids(principal, repo):
+        return
+    logger.info(
+        "refresh: refused grace replay of invisible wallet: user_public_id={} wallet_public_id={}",
+        principal.user_public_id,
+        wallet_public_id,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=_SESSION_AUTHORITY_CHANGED,
+    )
+
+
 async def _rotate_refresh_tokens(
     identity: _RefreshIdentity,
     principal: AuthPrincipal,
@@ -654,6 +693,7 @@ async def _rotate_refresh_tokens(
     else:
         winner_claims = identity.token_manager.verify_token(rotated_pair.access_token)
         if winner_claims is not None:
+            await _require_visible_winner_wallet(principal, winner_claims, repo)
             principal = principal.model_copy(
                 update={"active_wallet_public_id": winner_claims.active_wallet_public_id}
             )
