@@ -4581,6 +4581,12 @@ def test_refresh_token_concurrent_replay_reserves_winner_pair(
         sid="session-123",
     )
     monkeypatch.setattr(routes, "get_token_manager", lambda: grace_manager)
+
+    async def _readable(principal: AuthPrincipal, repo: object) -> set[str]:
+        """Keep the winner's wallet visible so the grace replay is allowed."""
+        return {"winner-wallet"}
+
+    monkeypatch.setattr(routes, "_readable_wallet_ids", _readable)
     user = UserProfile(
         session_id="test-sid",
         sequence_id=1,
@@ -4751,15 +4757,14 @@ def test_refresh_grace_replay_with_unverifiable_winner_keeps_loser_principal(
     auth_app: AuthAppFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A grace replay whose winner pair fails local verification still succeeds.
+    """A grace replay whose winner pair fails local verification is refused.
 
     Given: ``rotate_tokens`` re-serves a winner pair whose access token
-        does NOT decode (``verify_token`` returns None — e.g. clock skew
-        or a corrupted cache entry),
+        does NOT verify (``verify_token`` returns None — e.g. expired,
+        blacklisted by a logout, or a corrupted cache entry),
     When: Calling the refresh endpoint,
-    Then: 200 with the winner's cookies anyway; the response principal
-        simply keeps the loser's wallet state instead of adopting the
-        winner's claims (best-effort reconciliation, never a failure).
+    Then: 401 asks for a fresh sign-in, and neither the winner's cookies
+        nor a WS ticket signed under the loser's authority are issued.
     """
 
     class _UnverifiableWinnerTokenManager(StubTokenManager):
@@ -4817,9 +4822,10 @@ def test_refresh_grace_replay_with_unverifiable_winner_keeps_loser_principal(
     csrf_manager.token = "csrf-unverifiable"
     client.cookies.set("refresh_token", "raced-refresh-2")
     response = client.post("/auth/refresh")
-    assert response.status_code == 200
-    assert response.cookies.get("access_token") == "undecodable-winner-access"
-    assert response.cookies.get("refresh_token") == "undecodable-winner-refresh"
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Session authority changed; sign in again"
+    assert "set-cookie" not in response.headers
+    assert "ws_token" not in response.text
     assert grace_manager.blacklisted == []
 
 
