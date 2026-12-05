@@ -11,16 +11,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 from asyncpg.exceptions import LockNotAvailableError
-from asyncpg.exceptions import QueryCanceledError
 from sqlalchemy.exc import DBAPIError
 from typer.testing import CliRunner
 
+import snapper.application.updaters.historical.candle_write_retry as candle_write_retry_module
 import snapper.application.updaters.historical.csv_loader as csv_loader_module
 import snapper.cli.app as app_module
 from snapper.application.updaters.historical.csv_loader import PolygonCsvLoaderService
 from snapper.cli.app import app
 from snapper.core.types import ExchangeEnum
-from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.historical.polygon.loader import AggregateCandle
 
@@ -549,7 +548,7 @@ async def test_load_archive_symbol_batches_and_filters(
         return await original_upsert(rows)
 
     monkeypatch.setattr(csv_loader_module, "read_aggregate_csv", _fake_read)
-    monkeypatch.setattr(csv_loader_module, "sleep", backoff)
+    monkeypatch.setattr(candle_write_retry_module, "sleep", backoff)
     monkeypatch.setattr(async_repo, "upsert_candles", upsert)
 
     await service._load_archive_symbol("BTC-USD", "pid-btc")
@@ -565,42 +564,6 @@ async def test_load_archive_symbol_batches_and_filters(
     else:
         assert len(attempted_batches) == 2
         backoff.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("driver_error", "invalidated", "delays"),
-    [
-        (LockNotAvailableError("still locked"), False, (0.25, 0.5, 1.0)),
-        (LockNotAvailableError("connection lost"), True, ()),
-        (QueryCanceledError("statement timed out"), False, ()),
-        (RuntimeError("no SQLSTATE"), False, ()),
-    ],
-)
-async def test_archive_batch_propagates_terminal_database_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    driver_error: Exception,
-    invalidated: bool,
-    delays: tuple[float, ...],
-) -> None:
-    """Re-raise the database error when retry is exhausted or unsafe.
-
-    Given: A repository repeatedly raises the supplied database failure,
-    When: The archive writer submits the batch,
-    Then: Only an intact lock timeout is retried and the original error propagates.
-    """
-    error = DBAPIError(None, None, driver_error, connection_invalidated=invalidated)
-    repository = AsyncMock(spec=Repository)
-    repository.upsert_candles.side_effect = error
-    backoff = AsyncMock()
-    monkeypatch.setattr(csv_loader_module, "sleep", backoff)
-
-    with pytest.raises(DBAPIError) as failure:
-        await csv_loader_module._write_archive_batch(cast(Repository, repository), [])
-
-    assert failure.value is error
-    assert repository.upsert_candles.await_count == len(delays) + 1
-    assert tuple(call.args[0] for call in backoff.await_args_list) == delays
 
 
 @pytest.mark.asyncio

@@ -1483,6 +1483,13 @@ Run this after `polygon-backfill-aggregates` has populated the cache.
 Archive-symbol cache directories with no current `Symbol` identity are
 skipped with a warning, so a stale cache directory never aborts the load.
 
+Each candle batch is written in its own transaction. A batch that hits a
+PostgreSQL lock timeout (SQLSTATE 55P03) on a still-valid connection is rolled
+back and retried up to three times (after 0.25 s, 0.5 s and 1 s). Any other
+database error, or a lock timeout that persists, still stops the command.
+Batches committed before that failure stay written; rerunning is safe because
+the upserts are idempotent.
+
 When neither `--symbol` nor `--all` is given, the symbols default to the
 settings-configured Polygon instruments (the `instruments` setting). The
 wildcard sentinel `["*"]` in that setting is treated like `--all` and
@@ -1955,6 +1962,10 @@ snapper backfill-synthesized-candles --exchange EXCHANGE --start START --end END
 | `--all` | bool | `false` | Backfill all active symbols on the exchange |
 | `--timeframes` | str | `5m,15m,30m,1h,4h,1d` | Comma-separated higher timeframes to synthesize |
 | `--cut-date` | str | None | UTC date (`YYYY-MM-DD`) where synthesized `1d` ownership begins |
+
+Synthesized candles are flushed in batches with the same lock-timeout retry as
+[`polygon-load-csv`](#polygon-load-csv): a batch that hits SQLSTATE 55P03 is
+rolled back and retried up to three times before the command fails.
 
 For operator repairs, `scripts/backfill_synth_candles.py` is the maintained
 bounded synthesis path. Paired `--start` and `--end` require `--insert-only`.

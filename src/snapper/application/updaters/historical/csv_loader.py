@@ -14,7 +14,6 @@ Symbols with no current instrument mapping are skipped with a warning so
 a stale cache directory never crashes the load.
 """
 
-from asyncio import sleep
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import date
@@ -23,7 +22,6 @@ from datetime import timedelta
 from pathlib import Path
 
 from loguru import logger
-from sqlalchemy.exc import DBAPIError
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.process_parameters import CsvLoadParameters
@@ -31,6 +29,9 @@ from snapper.application.process_manager.registry import register_process
 from snapper.application.services.settings import get_settings_service
 from snapper.application.updaters.historical.aggregates import _timeframe_label
 from snapper.application.updaters.historical.candle_rows import build_candle_rows
+from snapper.application.updaters.historical.candle_write_retry import (
+    upsert_candles_with_lock_retry,
+)
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
@@ -41,7 +42,6 @@ from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
-from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.historical.polygon.loader import PolygonHistoricalLoader
 from snapper.infrastructure.historical.polygon.loader import read_aggregate_csv
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
@@ -50,36 +50,6 @@ from snapper.utils.logging import set_log_context
 
 __all__ = ["PolygonCsvLoaderService"]
 _CACHE_ROOT = Path("data/polygon/cache")
-_CANDLE_LOCK_RETRY_DELAYS_S = (0.25, 0.5, 1.0)
-
-
-async def _write_archive_batch(repository: Repository, batch: list[CandleUpsertRow]) -> int:
-    """Retry a rolled-back candle lock timeout in a fresh owned transaction.
-
-    The repository annotates rows while writing. Give each attempt its own
-    copies so an abandoned transaction cannot change the next attempt's input.
-
-    Args:
-        repository: Repository providing one owned transaction per attempt.
-        batch: Original batch with stable candle and provenance fields.
-
-    Returns:
-        The number of rows acknowledged by the committed attempt.
-
-    Raises:
-        DBAPIError: The failure is ineligible for retry or persists after backoff.
-    """
-    delays = iter(_CANDLE_LOCK_RETRY_DELAYS_S)
-    while True:
-        try:
-            return await repository.upsert_candles([row.copy() for row in batch])
-        except DBAPIError as error:
-            if error.connection_invalidated or getattr(error.orig, "sqlstate", None) != "55P03":
-                raise
-            delay = next(delays, None)
-            if delay is None:
-                raise
-        await sleep(delay)
 
 
 @register_process(
@@ -422,7 +392,7 @@ class PolygonCsvLoaderService(RegisterableProcess):
             total_rows += len(rows)
             for i in range(0, len(rows), self.BATCH_COMMIT_SIZE):
                 batch = rows[i : i + self.BATCH_COMMIT_SIZE]
-                inserted = await _write_archive_batch(self._db_async, batch)
+                inserted = await upsert_candles_with_lock_retry(self._db_async, batch)
                 total_inserted += inserted
         logger.info(
             f"Loaded {total_inserted}/{total_rows} candles for {archive_symbol} ({timeframe})",

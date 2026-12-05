@@ -13,8 +13,11 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from asyncpg.exceptions import LockNotAvailableError
+from sqlalchemy.exc import DBAPIError
 from typer.testing import CliRunner
 
+import snapper.application.updaters.historical.candle_write_retry as candle_write_retry_module
 from snapper.application.updaters.historical.synthesized_candle_backfill import (
     SynthesizedCandleBackfillService,
 )
@@ -511,6 +514,41 @@ async def test_flush_skips_empty_forward_filled_windows() -> None:
     await _run_service(service, repo)
     upserts = [row for batch in repo.upsert_batches for row in batch]
     assert [row["open_at"] for row in upserts] == [_dt(0)]
+
+
+@pytest.mark.asyncio
+async def test_flush_retries_lock_timeout_instead_of_aborting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient candle lock timeout no longer aborts the backfill run.
+
+    Given: The first synthesized-candle upsert fails with PostgreSQL ``55P03``,
+    When: The service flushes its batch,
+    Then: The batch is retried after backoff and the rows are persisted once.
+    """
+    repo = FakeRepository(
+        ["BTC-USD"],
+        {"BTC-USD": "inst-btc"},
+        {"BTC-USD": _rows(0, 5)},
+    )
+    record_upsert = repo.upsert_candles
+    failures = [DBAPIError(None, None, LockNotAvailableError("candle fence busy"))]
+
+    async def flaky_upsert(rows: list[CandleUpsertRow], session: object | None = None) -> int:
+        if failures:
+            raise failures.pop()
+        return await record_upsert(rows, session)
+
+    backoff = AsyncMock()
+    monkeypatch.setattr(repo, "upsert_candles", flaky_upsert)
+    monkeypatch.setattr(candle_write_retry_module, "sleep", backoff)
+    service = _make_service(["BTC-USD"], False, end=_dt(5))
+
+    await _run_service(service, repo)
+
+    upserts = [row for batch in repo.upsert_batches for row in batch]
+    assert [row["open_at"] for row in upserts] == [_dt(0)]
+    backoff.assert_awaited_once_with(0.25)
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,9 @@ from snapper.application.process_manager.process_parameters import (
     SynthesizedCandleBackfillParameters,
 )
 from snapper.application.process_manager.registry import register_process
+from snapper.application.updaters.historical.candle_write_retry import (
+    upsert_candles_with_lock_retry,
+)
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.core.types import ExchangeEnum
@@ -434,6 +437,10 @@ class SynthesizedCandleBackfillService(RegisterableProcess):
         Args:
             batch: Mutable pending upsert rows.
 
+        Each flush is an owned repository transaction, so a PostgreSQL lock
+        timeout (``55P03``) is retried with bounded backoff instead of aborting
+        the whole backfill run.
+
         Returns:
             Number of changed rows reported by the repository.
         """
@@ -442,7 +449,7 @@ class SynthesizedCandleBackfillService(RegisterableProcess):
         assert self._db is not None
         rows = list(batch)
         batch.clear()
-        return await self._db.upsert_candles(rows)
+        return await upsert_candles_with_lock_retry(self._db, rows)
 
     def _build_candle_row(
         self,
