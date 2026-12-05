@@ -476,8 +476,9 @@ def build_mcp_app(
           3. :class:`BearerAuthMiddleware` — auth gate; populates
            ``request.state.token_claims`` before tool dispatch.
           4. :class:`AuthContextMiddleware` — binds the verified OAuth user to the SDK context.
-          5. :class:`PrincipalRateLimitMiddleware` — per-principal
-              throttle keyed off the claims set by (3).
+          5. :class:`PrincipalRateLimitMiddleware` — per-token
+              throttle with a per-principal backstop, keyed off the
+              claims set by (3); handshake traffic has its own budget.
           6. Downstream MCPServer Streamable HTTP app with tools
            registered via :func:`register_mcp_tools`.
 

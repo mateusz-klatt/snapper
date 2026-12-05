@@ -12,8 +12,8 @@ Composed layers inside :func:`build_mcp_app` (outermost first)
     2. :class:`BearerAuthMiddleware` — populates
        ``request.state.token_claims`` via the DB-backed
        verify + admin-bus-driven cache eviction.
-    3. :class:`PrincipalRateLimitMiddleware` — per-principal
-       throttle reading ``request.state.token_claims`` set by the
+    3. :class:`PrincipalRateLimitMiddleware` — per-token
+       throttle (per-principal backstop) reading ``request.state.token_claims`` set by the
        middleware above.
     4. Downstream MCPServer Streamable HTTP dispatcher with tools
        registered via :func:`register_mcp_tools`.

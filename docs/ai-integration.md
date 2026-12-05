@@ -876,9 +876,35 @@ Outgoing exchange REST traffic is measured by the process-local
 `RestCallTracker`, exposed through `GET /api/metrics/rest-rate`. Call paths
 using its `acquire()` method also wait for local per-exchange capacity; this
 is not a deployment-wide quota shared by every container. MCP-specific rate limits are enforced
-by a separate per-principal middleware on `/api/mcp` (default
-`60/minute`); the per-delegate `max_cancels_per_minute` cap then
-applies on top inside `cancel_order`. Bursts are served best-effort;
+by a separate middleware on `/api/mcp`, keyed per bearer token (its
+`jti`):
+
+- Billable calls (chiefly `tools/call`) spend `60/minute` per token,
+  plus a `600/minute` backstop shared by all tokens of one principal.
+- Handshake traffic spends only its own `600/minute` per-token
+  budget, so client restarts never eat the tool budget. That traffic
+  is `initialize`, `ping`, `notifications/*`, `tools/list`,
+  `resources/list`, `resources/templates/list` and `prompts/list`
+  POSTs, plus non-POST session requests that reach the limiter.
+- A handshake POST is recognised only when it declares an ASCII
+  `Content-Length` of at most 64 KiB, delivers no more than it
+  declared, and its body is a single JSON-RPC request or notification
+  that the MCP SDK decodes and validates exactly as the transport
+  does. Without that
+  header, over 64 KiB, overrunning its declaration, or invalid, it is
+  billable. The limiter reads at most the declared length and
+  replays exactly what it read to the transport.
+- A client that disconnects while its body is being read is billed
+  but not dispatched. The request is closed out with a
+  `client_disconnected` 400 that no client receives.
+- JSON-RPC batches are billable; the transport rejects them anyway.
+- Counters live in the process-local in-memory store, so each backend
+  process enforces its own budgets. If a shared store is configured
+  and another worker wins the race for the last slot, the request is
+  rejected rather than admitted over quota.
+
+The per-delegate `max_cancels_per_minute` cap then applies on top
+inside `cancel_order`. Bursts are served best-effort;
 sustained abuse over published exchange limits (Walutomat 20 req/s,
 Kraken 15 req/s, Polygon 5/min) surfaces as
 `REST utilization …% of limit` log entries — WARNING at 80% and ERROR
@@ -903,7 +929,7 @@ migrated.
 | Status | `error_code`               | When it fires                                    | Client action                                         |
 | ------ | -------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
 | 503    | `feature_disabled`         | Flag explicitly set to false                     | Show "AI Integration disabled" banner                 |
-| 429    | `rate_limit_exceeded`      | Per-principal MCP middleware quota exhausted     | Back off and retry after `Retry-After` seconds        |
+| 429    | `rate_limit_exceeded`      | Per-token MCP quota or principal backstop hit    | Back off and retry after `Retry-After` seconds        |
 | 503    | `mcp_unavailable`          | Repository dep unavailable (lifespan not ready)  | Retry with backoff                                    |
 | 401    | `missing_bearer_token`     | No `Authorization: Bearer …` header              | Prompt user to authenticate                           |
 | 401    | `invalid_bearer_token`     | JWT signature/expiry/blacklist/inventory failure | Long-lived AI-principal tokens have no refresh token; deactivate and recreate the principal, then update the client's bearer token. Interactive sessions can use `POST /api/auth/refresh`. |
