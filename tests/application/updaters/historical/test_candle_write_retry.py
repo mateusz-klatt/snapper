@@ -129,6 +129,39 @@ async def test_retry_succeeds_with_fresh_row_copies(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("draw", "expected_sleeps"),
+    [
+        (0.0, (0.125, 0.25, 0.5)),
+        (0.999, (0.25 * 1.499, 0.5 * 1.499, 1.0 * 1.499)),
+    ],
+)
+async def test_retry_loop_sleeps_the_jittered_delay(
+    monkeypatch: pytest.MonkeyPatch, draw: float, expected_sleeps: tuple[float, ...]
+) -> None:
+    """Sleep the jittered delay at each retry, not the nominal one.
+
+    Given: A write that hits a lock timeout on every attempt, and the jitter
+        source pinned at its lowest or near its highest draw,
+    When: The helper exhausts its retries,
+    Then: Each sleep is the nominal delay times 0.5 or almost 1.5, and the
+        attempt budget is unchanged, so a revert to ``sleep(delay)`` fails.
+    """
+    monkeypatch.setattr(candle_write_retry_module, "random", lambda: draw)
+    repository = AsyncMock(spec=Repository)
+    repository.upsert_candles.side_effect = DBAPIError(None, None, LockNotAvailableError("busy"))
+    backoff = AsyncMock()
+    monkeypatch.setattr(candle_write_retry_module, "sleep", backoff)
+
+    with pytest.raises(DBAPIError):
+        await upsert_candles_with_lock_retry(cast(Repository, repository), [_row()])
+
+    slept = [call.args[0] for call in backoff.await_args_list]
+    assert slept == pytest.approx(list(expected_sleeps))
+    assert repository.upsert_candles.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("driver_error", "invalidated", "delays"),
     [
         (LockNotAvailableError("still locked"), False, (0.25, 0.5, 1.0)),
