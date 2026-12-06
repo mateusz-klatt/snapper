@@ -194,6 +194,7 @@ from snapper.data.repository_types import ContinuousCandleRow
 from snapper.data.repository_types import InstrumentContractRow
 from snapper.data.repository_types import InstrumentRelatedRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
+from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import UnderlyingAssetRow
 from snapper.infrastructure.network.egress_observability import EgressSnapshotPublisher
 from snapper.infrastructure.network.egress_observability import resolve_egress_container_id
@@ -2669,6 +2670,37 @@ def _translate_endpoint_errors(operation: str, detail: str) -> Iterator[None]:
         raise HTTPException(status_code=500, detail=detail) from exc
 
 
+async def _orders_with_owned_keys(
+    repo: Repository, rows: list[OrderRow], principal: AuthPrincipal, as_of: datetime
+) -> list[OrderData]:
+    """Build order items, adding the idempotency key for the caller's own plans.
+
+    The key lets a mobile client settle a create whose outcome was unknown.
+    It is looked up by creator identity, the same value the create route
+    stores in ``execution_plans.created_by_user_id``, so another reader of
+    the wallet never receives it.
+
+    Args:
+        repo: Database repository.
+        rows: Order rows for the requested page.
+        principal: Authenticated caller.
+        as_of: Point-in-time used for the order query.
+
+    Returns:
+        Order items in row order.
+    """
+    owner = principal.user_public_id or principal.username
+    plan_ids = [row["plan_public_id"] for row in rows if row["plan_public_id"]]
+    keys = await repo.get_owned_idempotency_keys(plan_ids, owner, as_of)
+    return [
+        OrderData(
+            **cast(dict[str, Any], row),
+            idempotency_key=keys.get(row["plan_public_id"] or ""),
+        )
+        for row in rows
+    ]
+
+
 def _create_orders_executions_router() -> APIRouter:
     """Create router for orders, executions, and positions endpoints.
 
@@ -2722,7 +2754,7 @@ def _create_orders_executions_router() -> APIRouter:
                 exchange=exchange,
                 wallet_public_ids=target_wallets,
             )
-            items = [OrderData(**cast(dict[str, Any], r)) for r in rows]
+            items = await _orders_with_owned_keys(repo, rows, _auth, processing_date)
             tracker: SequenceTracker = request.app.state.rest_tracker
             sid = tracker.session_id
             seq = tracker.next_sequence(_REST_DATA_STREAM)

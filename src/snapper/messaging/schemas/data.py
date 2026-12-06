@@ -383,6 +383,10 @@ class OrderData(StrictDataSchema[Literal["order"]]):
         updated_at: Last status update timestamp.
         leverage: Margin leverage (None for spot, integer for margin).
         reduce_only: True when the order may only reduce an existing position.
+        idempotency_key: The idempotency key the caller sent when creating the
+            parent plan. Set only on ``GET /api/orders`` rows and only for the
+            plan's creator, so a mobile client can settle a create whose
+            outcome was unknown. Always None on published order events.
     """
 
     type: Literal["order"] = "order"
@@ -413,6 +417,7 @@ class OrderData(StrictDataSchema[Literal["order"]]):
     paired_group_size: int | None = None
     paired_group_index: int | None = None
     paired_group_policy: PairedExecutionPolicy | None = None
+    idempotency_key: str | None = None
 
 
 _POSITION_DISPLAY_FIELD_NAMES = frozenset({"is_dust", "quantity_decimals", "price_decimals"})

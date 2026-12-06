@@ -13136,3 +13136,57 @@ async def test_upsert_candles_round_trips_price_basis(tmp_path: Path) -> None:
     async with r.session() as s:
         stored = (await s.execute(_sa_select(Candle).order_by(Candle.open_at))).scalars().all()
     assert [row.price_basis for row in stored] == ["quote_mid", None]
+
+
+async def _insert_keyed_plan(
+    r: SQLAlchemyRepository, *, creator: str, key: str | None, seq: int, at: datetime
+) -> str:
+    """Insert a manual plan with an optional idempotency key; return its public ID."""
+    _, pid = await r.insert_execution_plan(
+        {
+            "plan_type": "manual_once",
+            "created_by_user_id": creator,
+            "created_via": "ui",
+            "instrument_public_id": "inst-keys",
+            "exchange": "kraken",
+            "mode": "live",
+            "shard_key": "kraken:KEYS:live",
+            "wallet_public_id": _TEST_WALLET_A,
+            "total_quantity": 1.0,
+            "side": "buy",
+            "params": {},
+            "status": "active",
+            "created_at": at,
+            "session_id": "s1",
+            "sequence_id": seq,
+            "timestamp": at,
+            "idempotency_key": key,
+        }
+    )
+    return pid
+
+
+@pytest.mark.asyncio
+async def test_get_owned_idempotency_keys_returns_only_the_creators_keyed_plans(
+    tmp_path: Path,
+) -> None:
+    """Only plans the caller created and that carry a key are returned (#533).
+
+    Given: A keyed plan by user A, a keyed plan by user B, and an unkeyed
+        plan by user A,
+    When: ``get_owned_idempotency_keys`` is called for user A with all three
+        plan IDs, and separately with no plan IDs,
+    Then: Only A's keyed plan is returned, and an empty list returns {}.
+    """
+    r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'keys.db'}")
+    await r.create_all()
+    at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    own = await _insert_keyed_plan(r, creator="user-a", key="key-a", seq=1, at=at)
+    other = await _insert_keyed_plan(r, creator="user-b", key="key-b", seq=2, at=at)
+    unkeyed = await _insert_keyed_plan(r, creator="user-a", key=None, seq=3, at=at)
+    as_of = at + timedelta(seconds=1)
+
+    keys = await r.get_owned_idempotency_keys([own, other, unkeyed, own], "user-a", as_of)
+
+    assert keys == {own: "key-a"}
+    assert await r.get_owned_idempotency_keys([], "user-a", as_of) == {}

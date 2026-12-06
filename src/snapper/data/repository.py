@@ -6108,6 +6108,30 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def get_owned_idempotency_keys(
+        self, plan_public_ids: Sequence[str], owner_user_id: str, as_of: datetime
+    ) -> dict[str, str]:
+        """Return the idempotency keys of plans the given user created.
+
+        Mobile clients persist a create's idempotency key across process
+        death. When the outcome is unknown, they match the key against the
+        orders list to settle the pending create without asking the user.
+        Only the creator sees a key: another reader of the same wallet gets
+        nothing for that plan.
+
+        Args:
+            plan_public_ids: Parent plan public IDs of the listed orders.
+            owner_user_id: Creator identity, as stored in
+                ``execution_plans.created_by_user_id``.
+            as_of: Point-in-time for temporal query.
+
+        Returns:
+            Mapping of plan public ID to idempotency key, only for plans
+            created by ``owner_user_id`` that carry a key.
+        """
+        ...
+
+    @abstractmethod
     async def get_orders_total_count(
         self,
         as_of: datetime,
@@ -17139,6 +17163,28 @@ class SQLAlchemyRepository(Repository):
                 }
                 for order, inst, sym in result.all()
             ]
+
+    async def get_owned_idempotency_keys(
+        self, plan_public_ids: Sequence[str], owner_user_id: str, as_of: datetime
+    ) -> dict[str, str]:
+        """Return the idempotency keys of plans the given user created.
+
+        One query for the whole page of orders, filtered by creator in SQL,
+        so a key never leaves the database for another user's plan.
+        """
+        wanted = sorted(set(plan_public_ids))
+        if not wanted:
+            return {}
+        async with self.session() as s:
+            result = await s.execute(
+                select(ExecutionPlan.public_id, ExecutionPlan.idempotency_key).where(
+                    ExecutionPlan.public_id.in_(wanted),
+                    ExecutionPlan.created_by_user_id == owner_user_id,
+                    ExecutionPlan.idempotency_key.is_not(None),
+                    *where_active(ExecutionPlan, as_of),
+                )
+            )
+            return {plan_id: key for plan_id, key in result.all() if key is not None}
 
     async def get_orders_total_count(
         self,
