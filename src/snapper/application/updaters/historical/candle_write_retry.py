@@ -10,9 +10,14 @@ connection is intact, and only for batches written in a transaction owned by
 ``Repository.upsert_candles`` (called without a session), so a failed attempt
 is rolled back before the next one. Every other failure, and the last lock
 timeout, propagates unchanged.
+
+Each backoff is jittered to between half and one and a half times its nominal
+delay, so concurrent writers that lose the same lock race do not retry in
+lockstep. The bounds keep the worst-case total wait under three seconds.
 """
 
 from asyncio import sleep
+from random import random
 
 from sqlalchemy.exc import DBAPIError
 
@@ -20,6 +25,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleUpsertRow
 
 CANDLE_LOCK_RETRY_DELAYS_S = (0.25, 0.5, 1.0)
+CANDLE_LOCK_RETRY_JITTER = 0.5
 LOCK_NOT_AVAILABLE_SQLSTATE = "55P03"
 
 
@@ -65,4 +71,16 @@ async def upsert_candles_with_lock_retry(
             delay = next(delays, None)
             if delay is None:
                 raise
-        await sleep(delay)
+        await sleep(jittered_delay(delay))
+
+
+def jittered_delay(delay: float) -> float:
+    """Spread a nominal backoff uniformly around its value.
+
+    Args:
+        delay: Nominal backoff in seconds.
+
+    Returns:
+        A delay in ``[delay * (1 - jitter), delay * (1 + jitter))``.
+    """
+    return delay * (1 + CANDLE_LOCK_RETRY_JITTER * (2 * random() - 1))

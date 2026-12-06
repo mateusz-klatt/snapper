@@ -20,6 +20,7 @@ import pytest
 import zmq
 import zmq.asyncio
 from fastapi import WebSocket
+from starlette.websockets import WebSocketDisconnected
 
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
@@ -1058,6 +1059,24 @@ class TestSubscribeWebsocket:
         mock_websocket.send_text = AsyncMock(side_effect=Exception("Connection closed"))
         result = await bridge.subscribe_websocket(mock_websocket, topic)
         assert result is False
+
+    @pytest.mark.asyncio
+    async def test_subscribe_websocket_invalid_topic_to_closed_client_is_quiet(
+        self, bridge: ZmqWebSocketBridgeService, mock_websocket: AsyncMock
+    ) -> None:
+        """Verify a closed client's invalid-topic error is not logged at ERROR.
+
+        Given: A WebSocket already closed by its client, so the error frame
+            send raises ``WebSocketDisconnected``,
+        When: It subscribes to an invalid topic,
+        Then: Returns False and logs at INFO, not ERROR.
+        """
+        mock_websocket.send_text = AsyncMock(side_effect=WebSocketDisconnected())
+        with patch("snapper.interface.websocket.bridge.logger") as mock_logger:
+            result = await bridge.subscribe_websocket(mock_websocket, "invalid.unknown.topic")
+        assert result is False
+        mock_logger.exception.assert_not_called()
+        mock_logger.info.assert_called_with("WebSocket closed before the invalid-topic error")
 
     @pytest.mark.asyncio
     async def test_subscribe_websocket_already_subscribed(
