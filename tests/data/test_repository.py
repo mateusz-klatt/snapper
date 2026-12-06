@@ -46,6 +46,7 @@ from snapper.core.partitioning import ShardOwnershipError
 from snapper.data import repository as repo_module
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
+from snapper.data.models import ExecutionPlan
 from snapper.data.models import ExecutionPlanCheckpoint
 from snapper.data.models import ExecutionPlanDecisionOutbox
 from snapper.data.models import InstrumentOrderCapability
@@ -13138,10 +13139,14 @@ async def test_upsert_candles_round_trips_price_basis(tmp_path: Path) -> None:
     assert [row.price_basis for row in stored] == ["quote_mid", None]
 
 
+_KEY_OWNER = "0194f000-0000-7000-8000-00000000a001"
+_KEY_OTHER = "0194f000-0000-7000-8000-00000000b002"
+
+
 async def _insert_keyed_plan(
-    r: SQLAlchemyRepository, *, creator: str, key: str | None, seq: int, at: datetime
+    r: SQLAlchemyRepository, *, creator: str | None, key: str | None, seq: int, at: datetime
 ) -> str:
-    """Insert a manual plan with an optional idempotency key; return its public ID."""
+    """Insert a manual plan with an optional creator and key; return its public ID."""
     _, pid = await r.insert_execution_plan(
         {
             "plan_type": "manual_once",
@@ -13166,27 +13171,95 @@ async def _insert_keyed_plan(
     return pid
 
 
+async def _insert_create_command(
+    r: SQLAlchemyRepository,
+    *,
+    client_order_id: str,
+    plan_public_id: str,
+    at: datetime,
+    wallet_public_id: str = _TEST_WALLET_A,
+) -> None:
+    """Insert the ``create`` trade command that links an order to its plan."""
+    async with r.session() as s:
+        s.add(
+            TradeCommand(
+                timestamp=at,
+                known_to=KNOWN_TO_MAX,
+                session_id="s1",
+                sequence_id=1,
+                command_type="create",
+                shard_key="kraken:KEYS:live",
+                wallet_public_id=wallet_public_id,
+                operator_public_id=None,
+                user_public_id=_KEY_OWNER,
+                exchange="kraken",
+                instrument="BTC/USD",
+                mode="live",
+                strategy_id="manual",
+                client_order_id=client_order_id,
+                venue_client_id=client_order_id,
+                side="buy",
+                order_type="limit",
+                quantity=1.0,
+                price=50000.0,
+                status="dispatched",
+                created_at=at,
+                correlation_id=f"corr-{client_order_id}",
+                plan_public_id=plan_public_id,
+            )
+        )
+        await s.commit()
+
+
 @pytest.mark.asyncio
-async def test_get_owned_idempotency_keys_returns_only_the_creators_keyed_plans(
+async def test_get_owned_idempotency_keys_resolves_through_the_create_command(
     tmp_path: Path,
 ) -> None:
-    """Only plans the caller created and that carry a key are returned (#533).
+    """Only orders whose plan the caller created, and that has a key, get one (#533).
 
-    Given: A keyed plan by user A, a keyed plan by user B, and an unkeyed
-        plan by user A,
-    When: ``get_owned_idempotency_keys`` is called for user A with all three
-        plan IDs, and separately with no plan IDs,
-    Then: Only A's keyed plan is returned, and an empty list returns {}.
+    The executor never stamps ``orders.plan_public_id``, so each order is
+    linked to its plan only through its ``create`` command.
+
+    Given: Six executor-style orders (no ``plan_public_id``), each with a
+        create command: on the owner's keyed plan; on another user's keyed
+        plan; on the owner's unkeyed plan; on a creatorless keyed plan; on
+        the owner's keyed plan whose version is closed; and one whose
+        command sits on a different wallet,
+    When: ``get_owned_idempotency_keys`` is called for the owner with every
+        order, and separately with no orders,
+    Then: Only the first order maps to its key, and no orders returns {}.
     """
-    r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'keys.db'}")
-    await r.create_all()
+    r, _, inst_pid = await _seed_full_repo(tmp_path)
     at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
-    own = await _insert_keyed_plan(r, creator="user-a", key="key-a", seq=1, at=at)
-    other = await _insert_keyed_plan(r, creator="user-b", key="key-b", seq=2, at=at)
-    unkeyed = await _insert_keyed_plan(r, creator="user-a", key=None, seq=3, at=at)
+    plans = {
+        "own": await _insert_keyed_plan(r, creator=_KEY_OWNER, key="key-own", seq=1, at=at),
+        "other": await _insert_keyed_plan(r, creator=_KEY_OTHER, key="key-other", seq=2, at=at),
+        "unkeyed": await _insert_keyed_plan(r, creator=_KEY_OWNER, key=None, seq=3, at=at),
+        "nocreator": await _insert_keyed_plan(r, creator=None, key="key-none", seq=4, at=at),
+        "closed": await _insert_keyed_plan(r, creator=_KEY_OWNER, key="key-closed", seq=5, at=at),
+    }
+    async with r.session() as s:
+        await s.execute(
+            sqlalchemy_update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == plans["closed"])
+            .values(known_to=at + timedelta(milliseconds=500))
+        )
+        await s.commit()
+    orders: dict[str, str] = {}
+    for seq, name in enumerate([*plans, "foreign"], start=40):
+        orders[name] = await _insert_order_with_status(
+            r, inst_pid=inst_pid, status="open", seq=seq, now=at
+        )
+        await _insert_create_command(
+            r,
+            client_order_id=f"cid-{seq}",
+            plan_public_id=plans.get(name, plans["own"]),
+            at=at,
+            wallet_public_id=_TEST_WALLET_B if name == "foreign" else _TEST_WALLET_A,
+        )
     as_of = at + timedelta(seconds=1)
 
-    keys = await r.get_owned_idempotency_keys([own, other, unkeyed, own], "user-a", as_of)
+    keys = await r.get_owned_idempotency_keys([*orders.values(), orders["own"]], _KEY_OWNER, as_of)
 
-    assert keys == {own: "key-a"}
-    assert await r.get_owned_idempotency_keys([], "user-a", as_of) == {}
+    assert keys == {orders["own"]: "key-own"}
+    assert await r.get_owned_idempotency_keys([], _KEY_OWNER, as_of) == {}

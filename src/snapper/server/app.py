@@ -51,6 +51,7 @@ from datetime import timedelta
 from typing import Annotated
 from typing import Any
 from typing import cast
+from uuid import UUID
 from uuid import uuid7
 
 import zmq
@@ -2676,9 +2677,11 @@ async def _orders_with_owned_keys(
     """Build order items, adding the idempotency key for the caller's own plans.
 
     The key lets a mobile client settle a create whose outcome was unknown.
-    It is looked up by creator identity, the same value the create route
-    stores in ``execution_plans.created_by_user_id``, so another reader of
-    the wallet never receives it.
+    It is looked up by the caller's ``user_public_id``, the identity the
+    create route stores in ``execution_plans.created_by_user_id``, so another
+    reader of the wallet never receives it. A session without a UUID public
+    ID (a legacy blank claim) gets no keys and no lookup: the column is a
+    UUID, and a username must never stand in for another user's ID.
 
     Args:
         repo: Database repository.
@@ -2689,16 +2692,33 @@ async def _orders_with_owned_keys(
     Returns:
         Order items in row order.
     """
-    owner = principal.user_public_id or principal.username
-    plan_ids = [row["plan_public_id"] for row in rows if row["plan_public_id"]]
-    keys = await repo.get_owned_idempotency_keys(plan_ids, owner, as_of)
-    return [
-        OrderData(
-            **cast(dict[str, Any], row),
-            idempotency_key=keys.get(row["plan_public_id"] or ""),
+    keys: dict[str, str] = {}
+    if rows and _is_uuid(principal.user_public_id):
+        keys = await repo.get_owned_idempotency_keys(
+            [row["public_id"] for row in rows], principal.user_public_id, as_of
         )
+    return [
+        OrderData(**cast(dict[str, Any], row), idempotency_key=keys.get(row["public_id"]))
         for row in rows
     ]
+
+
+def _is_uuid(value: str) -> bool:
+    """Return whether ``value`` is a well-formed UUID string.
+
+    Args:
+        value: Candidate identifier.
+
+    Returns:
+        True only for a parseable UUID.
+    """
+    if not value:
+        return False
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _create_orders_executions_router() -> APIRouter:

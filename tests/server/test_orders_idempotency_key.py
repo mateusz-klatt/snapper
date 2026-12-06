@@ -2,13 +2,15 @@
 
 Mobile clients persist a create's idempotency key across process death and
 use it to settle a create whose outcome was unknown. Only the creator of the
-parent plan may see the key; any other reader of the wallet gets None.
+parent plan may see the key; any other reader of the wallet, and any session
+without a UUID public ID, gets None.
 """
 
 from datetime import UTC
 from datetime import datetime
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from snapper.auth.dependencies import require_authentication
@@ -22,6 +24,8 @@ from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 
 _NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+_OWNER = "0194f000-0000-7000-8000-00000000a001"
+_OTHER = "0194f000-0000-7000-8000-00000000b002"
 
 
 def _order_row(public_id: str, plan_public_id: str | None) -> OrderRow:
@@ -63,47 +67,63 @@ def _order_row(public_id: str, plan_public_id: str | None) -> OrderRow:
     )
 
 
-async def test_keys_are_attached_only_to_the_callers_plans() -> None:
-    """Attach a key to each order whose plan the caller created, None elsewhere.
+async def test_keys_are_attached_only_to_the_callers_orders() -> None:
+    """Attach a key to each order the repository resolves for the caller.
 
-    Given: Three orders: one on the caller's keyed plan, one on another
-        plan, and one without a plan,
+    Given: Three orders, of which the repository resolves only the first to
+        a plan the caller created,
     When: The order items are built for that caller,
-    Then: Only the first carries its key, and the lookup is scoped to the
-        caller's public ID and the listed plan IDs.
+    Then: Only the first carries its key, and the lookup is keyed by the
+        page's order IDs and the caller's UUID public ID.
     """
     repo = AsyncMock(spec=Repository)
-    repo.get_owned_idempotency_keys.return_value = {"plan-own": "key-own"}
-    rows = [
-        _order_row("o1", "plan-own"),
-        _order_row("o2", "plan-other"),
-        _order_row("o3", None),
-    ]
-    principal = AuthPrincipal(username="alice", role=UserRole.OPERATOR, user_public_id="user-a")
+    repo.get_owned_idempotency_keys.return_value = {"o1": "key-own"}
+    rows = [_order_row("o1", None), _order_row("o2", None), _order_row("o3", None)]
+    principal = AuthPrincipal(username="alice", role=UserRole.OPERATOR, user_public_id=_OWNER)
 
     items = await _orders_with_owned_keys(repo, rows, principal, _NOW)
 
     assert [item.idempotency_key for item in items] == ["key-own", None, None]
-    repo.get_owned_idempotency_keys.assert_awaited_once_with(
-        ["plan-own", "plan-other"], "user-a", _NOW
-    )
+    repo.get_owned_idempotency_keys.assert_awaited_once_with(["o1", "o2", "o3"], _OWNER, _NOW)
 
 
-async def test_owner_falls_back_to_the_username_like_the_create_route() -> None:
-    """Use the username as the creator identity when the principal has no public ID.
+@pytest.mark.parametrize(
+    "user_public_id",
+    ["", "legacy-admin", "not-a-uuid"],
+)
+async def test_no_lookup_without_a_uuid_public_id(user_public_id: str) -> None:
+    """Never look up keys for a session without a UUID public ID.
 
-    Given: A principal without ``user_public_id``,
+    ``execution_plans.created_by_user_id`` is a UUID column, so a username
+    fallback would fail on PostgreSQL, and a UUID-shaped username could
+    match another user's plans.
+
+    Given: A principal whose ``user_public_id`` is blank or not a
+        UUID, even with a UUID-shaped username,
     When: The order items are built,
-    Then: The lookup uses the username, the same fallback the create route
-        stores in ``created_by_user_id``.
+    Then: No lookup runs and every order's key is None.
     """
     repo = AsyncMock(spec=Repository)
-    repo.get_owned_idempotency_keys.return_value = {}
-    principal = AuthPrincipal(username="legacy-admin", role=UserRole.ADMIN)
+    principal = AuthPrincipal(username=_OTHER, role=UserRole.ADMIN, user_public_id=user_public_id)
 
-    await _orders_with_owned_keys(repo, [_order_row("o1", "plan-1")], principal, _NOW)
+    items = await _orders_with_owned_keys(repo, [_order_row("o1", None)], principal, _NOW)
 
-    repo.get_owned_idempotency_keys.assert_awaited_once_with(["plan-1"], "legacy-admin", _NOW)
+    assert [item.idempotency_key for item in items] == [None]
+    repo.get_owned_idempotency_keys.assert_not_awaited()
+
+
+async def test_no_lookup_for_an_empty_page() -> None:
+    """Skip the lookup when the page has no orders.
+
+    Given: An empty page and a valid caller,
+    When: The order items are built,
+    Then: The result is empty and no lookup runs.
+    """
+    repo = AsyncMock(spec=Repository)
+    principal = AuthPrincipal(username="alice", role=UserRole.OPERATOR, user_public_id=_OWNER)
+
+    assert await _orders_with_owned_keys(repo, [], principal, _NOW) == []
+    repo.get_owned_idempotency_keys.assert_not_awaited()
 
 
 def test_orders_endpoint_returns_the_key_in_the_payload() -> None:
@@ -116,11 +136,11 @@ def test_orders_endpoint_returns_the_key_in_the_payload() -> None:
     """
     app = create_app()
     repo = AsyncMock(spec=Repository)
-    repo.get_orders.return_value = [_order_row("o1", "plan-own")]
-    repo.get_owned_idempotency_keys.return_value = {"plan-own": "key-own"}
+    repo.get_orders.return_value = [_order_row("o1", None)]
+    repo.get_owned_idempotency_keys.return_value = {"o1": "key-own"}
     app.dependency_overrides[validate_csrf_token] = lambda: None
     app.dependency_overrides[require_authentication] = lambda: AuthPrincipal(
-        username="admin", role=UserRole.ADMIN, user_public_id="user-a"
+        username="admin", role=UserRole.ADMIN, user_public_id=_OWNER
     )
     app.dependency_overrides[get_repository_dependency] = lambda: repo
     try:

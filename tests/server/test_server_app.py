@@ -2759,10 +2759,10 @@ class MockRepository:
         ]
 
     async def get_owned_idempotency_keys(
-        self, plan_public_ids: list[str], owner_user_id: str, as_of: dt.datetime
+        self, order_public_ids: list[str], owner_user_id: str, as_of: dt.datetime
     ) -> dict[str, str]:
-        """Return no keys: the mock orders carry no parent plan."""
-        del plan_public_ids, owner_user_id, as_of
+        """Return no keys: the mock orders have no create command or plan."""
+        del order_public_ids, owner_user_id, as_of
         return {}
 
     async def get_orders(self, **kwargs: Any) -> list[dict[str, Any]]:
