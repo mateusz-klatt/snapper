@@ -13178,8 +13178,11 @@ async def _insert_create_command(
     plan_public_id: str,
     at: datetime,
     wallet_public_id: str = _TEST_WALLET_A,
+    command_type: str = "create",
+    mode: str = "live",
+    exchange: str = "kraken",
 ) -> None:
-    """Insert the ``create`` trade command that links an order to its plan."""
+    """Insert a trade command that links an order's client ID to a plan."""
     async with r.session() as s:
         s.add(
             TradeCommand(
@@ -13187,14 +13190,14 @@ async def _insert_create_command(
                 known_to=KNOWN_TO_MAX,
                 session_id="s1",
                 sequence_id=1,
-                command_type="create",
-                shard_key="kraken:KEYS:live",
+                command_type=command_type,
+                shard_key=f"{exchange}:KEYS:{mode}",
                 wallet_public_id=wallet_public_id,
                 operator_public_id=None,
                 user_public_id=_KEY_OWNER,
-                exchange="kraken",
+                exchange=exchange,
                 instrument="BTC/USD",
-                mode="live",
+                mode=mode,
                 strategy_id="manual",
                 client_order_id=client_order_id,
                 venue_client_id=client_order_id,
@@ -13263,3 +13266,48 @@ async def test_get_owned_idempotency_keys_resolves_through_the_create_command(
 
     assert keys == {orders["own"]: "key-own"}
     assert await r.get_owned_idempotency_keys([], _KEY_OWNER, as_of) == {}
+
+
+@pytest.mark.asyncio
+async def test_get_owned_idempotency_keys_takes_the_newest_matching_create_command(
+    tmp_path: Path,
+) -> None:
+    """Only a live create on the order's exchange links it, and the newest wins.
+
+    Given: One live kraken order, and on its client order ID: an older and a
+        newer live kraken ``create`` (different keyed plans), plus a paper
+        create, a create on another exchange, a cancel and a replace, each
+        newer still and on its own keyed plan of the same owner,
+    When: ``get_owned_idempotency_keys`` resolves the order,
+    Then: It returns the newer live kraken create's key, so dropping the
+        mode, exchange or command-type match, or preferring the oldest row,
+        fails.
+    """
+    r, _, inst_pid = await _seed_full_repo(tmp_path)
+    at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    order = await _insert_order_with_status(r, inst_pid=inst_pid, status="open", seq=60, now=at)
+    decoys = [
+        ("old", "create", "live", "kraken"),
+        ("new", "create", "live", "kraken"),
+        ("paper", "create", "paper", "kraken"),
+        ("venue", "create", "live", "binance"),
+        ("cancel", "cancel", "live", "kraken"),
+        ("replace", "replace", "live", "kraken"),
+    ]
+    for offset, (name, command_type, mode, exchange) in enumerate(decoys):
+        plan = await _insert_keyed_plan(
+            r, creator=_KEY_OWNER, key=f"key-{name}", seq=70 + offset, at=at
+        )
+        await _insert_create_command(
+            r,
+            client_order_id="cid-60",
+            plan_public_id=plan,
+            at=at + timedelta(milliseconds=offset),
+            command_type=command_type,
+            mode=mode,
+            exchange=exchange,
+        )
+
+    keys = await r.get_owned_idempotency_keys([order], _KEY_OWNER, at + timedelta(seconds=1))
+
+    assert keys == {order: "key-new"}
