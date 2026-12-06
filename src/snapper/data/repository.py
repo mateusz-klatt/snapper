@@ -43226,7 +43226,8 @@ class SQLAlchemyRepository(Repository):
         Joins ``Instrument`` + ``Symbol`` so the returned rows carry the
         resolved ``instrument`` ticker and the raw ``signal_envelope``
         payload (``thesis`` + signal metadata), giving the inbox enough
-        context to render a row without a follow-up read.
+        context to render a row without a follow-up read, plus the
+        ``instrument_public_id`` the route needs for its scope re-check.
         """
         predicates = [
             AiReview.selected_delegate_public_id == selected_delegate_public_id,
@@ -43248,6 +43249,7 @@ class SQLAlchemyRepository(Repository):
                         AiReview.fanout_after,
                         Symbol.native_symbol,
                         AiReview.signal_envelope,
+                        AiReview.instrument_public_id,
                     )
                     .outerjoin(
                         Instrument,
@@ -43281,6 +43283,7 @@ class SQLAlchemyRepository(Repository):
                         "fanout_after": r[6],
                         "instrument": r[7],
                         "signal_envelope": r[8],
+                        "instrument_public_id": str(r[9]),
                     },
                 )
                 for r in rows

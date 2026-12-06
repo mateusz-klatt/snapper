@@ -53,6 +53,7 @@ from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Query
 from fastapi import status
+from pydantic import Field
 
 from snapper.api.schemas.ai_review_aftermath import AiReviewAftermathResponse
 from snapper.api.schemas.base import PayloadRequest
@@ -75,6 +76,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.types import AiReviewDecisionEnum
 from snapper.core.types import AiReviewStatusEnum
 from snapper.data.repository import Repository
+from snapper.data.repository_types import PendingReviewSummary
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.json_body import json_body
 from snapper.server.json_body import openapi_schema
@@ -170,7 +172,8 @@ class PendingReviewSummaryItem(StrictBody):
     Carries the resolved ``instrument`` ticker and the raw
     ``signal_envelope`` payload (``thesis``, ``side``, news anchors)
     so the AI delegate inbox can render a meaningful row without a
-    follow-up detail read.
+    follow-up detail read. ``can_decide`` repeats the decision path's scope
+    check, so a client can tell in advance whether a decision is accepted.
     """
 
     review_public_id: str
@@ -182,6 +185,14 @@ class PendingReviewSummaryItem(StrictBody):
     fanout_after: datetime
     instrument: str | None = None
     signal_envelope: JsonObject | None = None
+    can_decide: bool = Field(
+        description=(
+            "True when the delegate still holds a scope grant for the review's "
+            "wallet and instrument, so a decision would be accepted. False when "
+            "the grant was revoked after assignment; clients should disable "
+            "Approve and Reject for that row."
+        ),
+    )
 
 
 class PendingReviewListResponse(StrictBody):
@@ -339,6 +350,40 @@ async def submit_ai_review_decision_route(
     )
 
 
+async def _decidable_scopes(
+    delegate_public_id: str, rows: list[PendingReviewSummary]
+) -> set[tuple[str, str | None]]:
+    """Return the (wallet, instrument) pairs the delegate may still decide on.
+
+    Runs the same current-authority scope check as the decision path, once
+    per distinct pair on the page. A row without an instrument public ID is
+    never decidable, so the check fails closed.
+
+    Args:
+        delegate_public_id: The caller's ``ai_delegates.public_id``.
+        rows: Pending review rows for the page.
+
+    Returns:
+        The pairs for which the delegate holds an active grant.
+    """
+    pairs = {
+        (row["wallet_public_id"], instrument)
+        for row in rows
+        if (instrument := row.get("instrument_public_id")) is not None
+    }
+    service = get_scope_grant_service()
+    allowed: set[tuple[str, str | None]] = set()
+    for wallet, instrument in sorted(pairs):
+        if await service.has_grant_for_delegate(
+            delegate_public_id=delegate_public_id,
+            wallet_public_id=wallet,
+            instrument_public_id=instrument,
+            as_of=None,
+        ):
+            allowed.add((wallet, instrument))
+    return allowed
+
+
 @router.get(
     "/pending",
     responses={
@@ -399,6 +444,7 @@ async def list_pending_ai_reviews(
         wallet_public_id=wallet_public_id,
         limit=limit,
     )
+    decidable = await _decidable_scopes(principal.delegate_public_id, rows)
     items = [
         PendingReviewSummaryItem(
             review_public_id=row["public_id"],
@@ -410,6 +456,7 @@ async def list_pending_ai_reviews(
             wallet_public_id=row["wallet_public_id"],
             instrument=row.get("instrument"),
             signal_envelope=row.get("signal_envelope"),
+            can_decide=(row["wallet_public_id"], row.get("instrument_public_id")) in decidable,
         )
         for row in rows
     ]
