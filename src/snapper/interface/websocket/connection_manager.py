@@ -13,6 +13,7 @@ from fastapi import WebSocket
 from pydantic import BaseModel
 
 from snapper.interface.websocket.bridge import ZmqWebSocketBridgeService
+from snapper.interface.websocket.client_gone import CLIENT_GONE_ERRORS
 from snapper.interface.websocket.models import SERVER_CONTROL_SEQ
 from snapper.interface.websocket.models import ConnectionStats
 from snapper.interface.websocket.models import WsStatsSnapshot
@@ -236,6 +237,9 @@ class WebSocketConnectionManager:
         """
         try:
             await websocket.send_text(message)
+        except CLIENT_GONE_ERRORS:
+            logger.info("WebSocket closed before a personal message")
+            await self.disconnect(websocket)
         except Exception as e:
             logger.exception(f"Failed to send personal message: {e}")
             await self.disconnect(websocket)
@@ -255,6 +259,9 @@ class WebSocketConnectionManager:
                 continue
             try:
                 await connection.send_text(message_str)
+            except CLIENT_GONE_ERRORS:
+                logger.info("WebSocket closed before a broadcast")
+                disconnected.append(connection)
             except Exception as e:
                 logger.exception(f"Failed to broadcast to client: {e}")
                 disconnected.append(connection)
@@ -280,6 +287,9 @@ class WebSocketConnectionManager:
                 continue
             try:
                 await websocket.send_text(message_str)
+            except CLIENT_GONE_ERRORS:
+                logger.info(f"WebSocket closed before a topic {topic} message")
+                disconnected.append(websocket)
             except Exception as e:
                 logger.exception(f"Failed to send to topic {topic} subscriber: {e}")
                 disconnected.append(websocket)
@@ -292,6 +302,8 @@ class WebSocketConnectionManager:
         for websocket in self.active_connections[:]:
             try:
                 await websocket.close()
+            except CLIENT_GONE_ERRORS:
+                logger.info("WebSocket already closed during cleanup")
             except Exception as e:
                 logger.exception(f"Error closing websocket: {e}")
         self.active_connections.clear()
@@ -311,6 +323,9 @@ class WebSocketConnectionManager:
         """
         try:
             await websocket.send_text(response.model_dump_json())
+        except CLIENT_GONE_ERRORS:
+            logger.info("WebSocket closed before a response")
+            await self.disconnect(websocket)
         except Exception as exc:
             logger.exception(f"Failed to send response: {exc}")
             await self.disconnect(websocket)

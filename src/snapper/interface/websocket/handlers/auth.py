@@ -5,6 +5,8 @@ initial authentication, re-authentication, and token expiration handling.
 """
 
 import asyncio
+from collections.abc import Callable
+from collections.abc import Coroutine
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -22,6 +24,7 @@ from snapper.api.auth.services.ws_token_service import compute_sid_hash
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.websocket_auth import WebSocketAuthManager
 from snapper.data.repository import Repository
+from snapper.interface.websocket.client_gone import CLIENT_GONE_ERRORS
 from snapper.interface.websocket.models import SERVER_CONTROL_SEQ
 from snapper.interface.websocket.schemas import WSAuthenticateRequest
 from snapper.interface.websocket.schemas import WSAuthExpiredResponse
@@ -108,43 +111,58 @@ def create_deadline_tasks(
     expiration = datetime.fromtimestamp(exp_timestamp, UTC)
 
     async def send_warning() -> None:
-        try:
-            delay = (expiration - datetime.now(UTC) - REAUTH_WARN_OFFSET).total_seconds()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            reauth_msg = WSReauthRequiredResponse(
-                deadline=expiration,
-                session_id=tracker.session_id,
-                sequence_id=tracker.next_sequence(SERVER_CONTROL_SEQ),
-                public_id=str(uuid7()),
-                timestamp=datetime.now(UTC),
-            )
-            await websocket.send_text(reauth_msg.model_dump_json())
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.error("Failed to send reauth warning: {}", exc)
+        delay = (expiration - datetime.now(UTC) - REAUTH_WARN_OFFSET).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        reauth_msg = WSReauthRequiredResponse(
+            deadline=expiration,
+            session_id=tracker.session_id,
+            sequence_id=tracker.next_sequence(SERVER_CONTROL_SEQ),
+            public_id=str(uuid7()),
+            timestamp=datetime.now(UTC),
+        )
+        await websocket.send_text(reauth_msg.model_dump_json())
 
     async def enforce_expiration() -> None:
-        try:
-            delay = (expiration - datetime.now(UTC) + REAUTH_GRACE_PERIOD).total_seconds()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            expired_msg = WSAuthExpiredResponse(
-                session_id=tracker.session_id,
-                sequence_id=tracker.next_sequence(SERVER_CONTROL_SEQ),
-                public_id=str(uuid7()),
-                timestamp=datetime.now(UTC),
-            )
-            await websocket.send_text(expired_msg.model_dump_json())
-            await asyncio.sleep(0.3)
-            await websocket.close(code=4401, reason="Authorization expired")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.error("Failed to enforce WebSocket expiration: {}", exc)
+        delay = (expiration - datetime.now(UTC) + REAUTH_GRACE_PERIOD).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        expired_msg = WSAuthExpiredResponse(
+            session_id=tracker.session_id,
+            sequence_id=tracker.next_sequence(SERVER_CONTROL_SEQ),
+            public_id=str(uuid7()),
+            timestamp=datetime.now(UTC),
+        )
+        await websocket.send_text(expired_msg.model_dump_json())
+        await asyncio.sleep(0.3)
+        await websocket.close(code=4401, reason="Authorization expired")
 
-    return asyncio.create_task(send_warning()), asyncio.create_task(enforce_expiration())
+    return (
+        asyncio.create_task(_run_deadline_step(send_warning, "send reauth warning")),
+        asyncio.create_task(_run_deadline_step(enforce_expiration, "enforce WebSocket expiration")),
+    )
+
+
+async def _run_deadline_step(step: Callable[[], Coroutine[None, None, None]], action: str) -> None:
+    """Run one deadline step, treating a departed client as a normal outcome.
+
+    Cancellation propagates so the auth manager can stop the task. A client
+    that closed first is logged at INFO; any other failure stays at ERROR.
+
+    Args:
+        step: Coroutine function for the warning or expiry; it is only
+            called inside the task, so a task cancelled before it starts
+            leaves no un-awaited coroutine behind.
+        action: Lower-case description used in the log line.
+    """
+    try:
+        await step()
+    except asyncio.CancelledError:
+        raise
+    except CLIENT_GONE_ERRORS:
+        logger.info("WebSocket closed before the deadline step could {}", action)
+    except Exception as exc:
+        logger.error("Failed to {}: {}", action, exc)
 
 
 async def authenticate_websocket(
