@@ -35,7 +35,6 @@ python-dotenv = "^1.2.4"
 loguru = "^0.8.0"
 alembic = "^1.20.1"
 fastapi = "^0.165.2"
-opentelemetry-api = ">=1.45.3,<1.46"
 uvicorn = {extras = ["standard"], version = "^0.55.0"}
 pyzmq = "^27.3.0"
 pyjwt = "^2.15.1"
