@@ -1428,6 +1428,14 @@ to `true`. `mark_as_of` is the candle evidence time and matches the existing
 `marked_at` field. A missing or unusable candle yields a null current mark and
 evidence time. An explicit `as_of` reads the stored historical projection.
 
+On a current read each position carries `can_protect`. It is `true` only when
+the position's cycle is open, the caller holds `create:orders`, and the
+cycle's wallet and owning operator pass the same trade-plane check as the
+bracket and trailing-stop create routes. On a shared wallet, a cycle owned by
+another operator is therefore `false`, and clients should hide those actions
+rather than meet a `403`. Point-in-time reads (`as_of` set) and published
+position events leave it `null`.
+
 **Request:**
 
 ```http

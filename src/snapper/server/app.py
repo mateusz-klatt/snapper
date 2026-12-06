@@ -221,6 +221,7 @@ from snapper.messaging.schemas.data import FrontMonthData
 from snapper.messaging.schemas.data import InstrumentCapabilityData
 from snapper.messaging.schemas.data import InstrumentDetailData
 from snapper.messaging.schemas.data import OrderData
+from snapper.messaging.schemas.data import PositionData
 from snapper.messaging.schemas.data import RelatedInstrumentData
 from snapper.messaging.schemas.data import RelatedInstrumentsGroup
 from snapper.messaging.schemas.data import RelatedInstrumentsPayloadData
@@ -275,6 +276,7 @@ from snapper.server.rate_limiting import limiter
 from snapper.server.remote_summary_cache import RemoteSummaryCache
 from snapper.server.scope_grant_routes import router as scope_grant_router
 from snapper.server.scoping import resolve_readable_wallets
+from snapper.server.scoping import tradable_wallet_operator_pairs
 from snapper.server.strategy_routes import router as strategy_router
 from snapper.server.trailing_stop_routes import router as trailing_stop_router
 from snapper.server.wallet_routes import router as wallet_router
@@ -2721,6 +2723,48 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
+async def _with_protect_eligibility(
+    repo: Repository,
+    items: list[PositionData],
+    principal: AuthPrincipal,
+    as_of: datetime | None,
+) -> list[PositionData]:
+    """Set ``can_protect`` on each position from the caller's current authority.
+
+    Mirrors the bracket and trailing-stop create routes: the cycle must be
+    open, and its wallet and operator must pass the trade-plane check. On a
+    shared wallet, a cycle owned by another operator is therefore not
+    protectable, and clients can hide the action instead of meeting a 403.
+    A point-in-time read (``as_of`` set) does not claim present authority,
+    so its payloads are returned unchanged with ``can_protect`` unset.
+
+    Args:
+        repo: Database repository.
+        items: Position payloads for the response.
+        principal: Authenticated caller.
+        as_of: The read's point in time, or None for a current read.
+
+    Returns:
+        The payloads, in order, with ``can_protect`` set on a current read.
+    """
+    if as_of is not None:
+        return items
+    cycle_ids = [item.position_cycle_public_id for item in items if item.position_cycle_public_id]
+    scopes = await repo.get_position_cycle_scopes_by_public_ids(cycle_ids) if cycle_ids else {}
+    open_scopes = {
+        cycle_id: (scope["wallet_public_id"], scope["operator_public_id"])
+        for cycle_id, scope in scopes.items()
+        if scope["status"] == "open"
+    }
+    allowed = await tradable_wallet_operator_pairs(principal, repo, open_scopes.values())
+    return [
+        item.model_copy(
+            update={"can_protect": open_scopes.get(item.position_cycle_public_id or "") in allowed}
+        )
+        for item in items
+    ]
+
+
 def _create_orders_executions_router() -> APIRouter:
     """Create router for orders, executions, and positions endpoints.
 
@@ -2891,7 +2935,9 @@ def _create_orders_executions_router() -> APIRouter:
                 wallet_public_ids=target_wallets,
                 current_marks=as_of is None,
             )
-            items = await build_position_payloads(repo, rows, processing_date)
+            items = await _with_protect_eligibility(
+                repo, await build_position_payloads(repo, rows, processing_date), _auth, as_of
+            )
             tracker: SequenceTracker = request.app.state.rest_tracker
             sid = tracker.session_id
             seq = tracker.next_sequence(_REST_DATA_STREAM)

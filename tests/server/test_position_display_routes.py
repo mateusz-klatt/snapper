@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from typing import cast
 
 import pytest
 from fastapi import FastAPI
@@ -19,6 +20,7 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.data.repository_types import PositionCycleRow
+from snapper.data.repository_types import PositionCycleScopeRow
 from snapper.data.repository_types import PositionRow
 from snapper.messaging.schemas.data import PositionData
 from snapper.server import position_display as position_display_module
@@ -89,6 +91,20 @@ class _SpecRepo:
         """Return the configured open cycles."""
         del as_of, opened_before
         return self.cycles
+
+    async def get_position_cycle_scopes_by_public_ids(
+        self, cycle_public_ids: Sequence[str]
+    ) -> dict[str, PositionCycleScopeRow]:
+        """Return the scope of each configured cycle that was asked for."""
+        return {
+            cycle["public_id"]: {
+                "status": cycle["status"],
+                "wallet_public_id": cycle["wallet_public_id"],
+                "operator_public_id": cycle["operator_public_id"],
+            }
+            for cycle in self.cycles
+            if cycle["public_id"] in cycle_public_ids
+        }
 
 
 def _row(**overrides: object) -> PositionRow:
@@ -666,3 +682,153 @@ def _cycle_row(**overrides: object) -> PositionCycleRow:
     }
     base.update(overrides)
     return base
+
+
+class _ScopedRepo(_SpecRepo):
+    """Spec repository that also answers operator wallet grants."""
+
+    def __init__(self, grants: dict[str, list[str]]) -> None:
+        """Store operator-to-wallet grants."""
+        super().__init__({})
+        self.grants = grants
+
+    async def list_accessible_wallets_for_operators(
+        self, operator_public_ids: list[str], as_of: datetime | None
+    ) -> list[dict[str, str]]:
+        """Return the wallets granted to any of the operators."""
+        del as_of
+        wallets = {w for op in operator_public_ids for w in self.grants.get(op, [])}
+        return [{"public_id": wallet} for wallet in sorted(wallets)]
+
+    async def list_readable_wallets_for_user(
+        self, user_public_id: str, operator_public_ids: list[str], as_of: datetime
+    ) -> list[dict[str, str]]:
+        """Read through the same operator grants."""
+        del user_public_id
+        return await self.list_accessible_wallets_for_operators(operator_public_ids, as_of)
+
+
+def _cycle(public_id: str, status: str, operator: str | None) -> PositionCycleRow:
+    """Build the cycle fields the eligibility projection reads."""
+    return cast(
+        PositionCycleRow,
+        {
+            "public_id": public_id,
+            "status": status,
+            "wallet_public_id": "wallet-shared",
+            "operator_public_id": operator,
+        },
+    )
+
+
+def _protect_repo() -> _ScopedRepo:
+    """Five positions on a wallet shared by operators A and B."""
+    repo = _ScopedRepo({"op-a": ["wallet-shared"], "op-b": ["wallet-shared"]})
+    repo.position_rows = [
+        _row(
+            public_id=f"pos-{name}",
+            position_cycle_public_id=cycle,
+            wallet_public_id="wallet-shared",
+        )
+        for name, cycle in (
+            ("own", "c-own"),
+            ("foreign", "c-foreign"),
+            ("closed", "c-closed"),
+            ("unowned", "c-unowned"),
+            ("none", None),
+        )
+    ]
+    repo.cycles = [
+        _cycle("c-own", "open", "op-a"),
+        _cycle("c-foreign", "open", "op-b"),
+        _cycle("c-closed", "closed", "op-a"),
+        _cycle("c-unowned", "open", None),
+    ]
+    return repo
+
+
+def _protect_flags(response_json: dict[str, object]) -> dict[str, object]:
+    """Map position public ID to its ``can_protect`` value."""
+    payload = cast(list[dict[str, object]], response_json["payload"])
+    return {str(item["public_id"]): item["can_protect"] for item in payload}
+
+
+@pytest.mark.parametrize(
+    ("principal", "expected"),
+    [
+        (
+            AuthPrincipal(
+                username="alice",
+                role=UserRole.OPERATOR,
+                user_public_id="user-a",
+                operator_public_ids=["op-a"],
+            ),
+            {
+                "pos-own": True,
+                "pos-foreign": False,
+                "pos-closed": False,
+                "pos-unowned": True,
+                "pos-none": False,
+            },
+        ),
+        (
+            AuthPrincipal(username="admin", role=UserRole.ADMIN),
+            {
+                "pos-own": True,
+                "pos-foreign": True,
+                "pos-closed": False,
+                "pos-unowned": True,
+                "pos-none": False,
+            },
+        ),
+        (
+            AuthPrincipal(
+                username="vera",
+                role=UserRole.VIEWER,
+                user_public_id="user-v",
+                operator_public_ids=["op-a"],
+            ),
+            {
+                "pos-own": False,
+                "pos-foreign": False,
+                "pos-closed": False,
+                "pos-unowned": False,
+                "pos-none": False,
+            },
+        ),
+    ],
+    ids=["operator-on-shared-wallet", "admin-global", "viewer-without-create-orders"],
+)
+def test_positions_report_protect_eligibility_like_the_trade_routes(
+    principal: AuthPrincipal, expected: dict[str, object]
+) -> None:
+    """``can_protect`` mirrors the bracket and trailing-stop trade-plane check (#538).
+
+    Given: Positions on a wallet shared by operators A and B: on A's open
+        cycle, on B's open cycle, on A's closed cycle, on an open cycle
+        without an operator, and without a cycle,
+    When: An operator of A, a global admin, and a viewer list positions,
+    Then: The operator may protect only A's open cycle and the operatorless
+        one (which falls back to the caller's operators, as the route
+        does); the admin may protect every open cycle; the viewer, who
+        lacks ``create:orders``, may protect none.
+    """
+    response = _client(_protect_repo(), principal).get("/api/positions")
+
+    assert response.status_code == 200
+    assert _protect_flags(response.json()) == expected
+
+
+def test_point_in_time_positions_leave_protect_eligibility_unset() -> None:
+    """A historical read does not claim present-day authority.
+
+    Given: The same positions,
+    When: Positions are listed with ``as_of``,
+    Then: Every ``can_protect`` is null.
+    """
+    response = _client(_protect_repo()).get(
+        "/api/positions", params={"as_of": "2026-12-06T12:00:00Z"}
+    )
+
+    assert response.status_code == 200
+    assert set(_protect_flags(response.json()).values()) == {None}

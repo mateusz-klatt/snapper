@@ -3640,6 +3640,14 @@ class ExecutionPlanDecisionOutboxRow(TypedDict):
     created_at: datetime
 
 
+class PositionCycleScopeRow(TypedDict):
+    """Status and trading scope of one position cycle."""
+
+    status: str
+    wallet_public_id: str
+    operator_public_id: str | None
+
+
 class PositionCycleRow(TypedDict):
     """Read projection for position_cycles queries.
 

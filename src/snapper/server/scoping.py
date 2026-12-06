@@ -92,6 +92,7 @@ wrong plane, and at the wrong time.
 Both docstrings record the escalation they close.
 """
 
+from collections.abc import Iterable
 from datetime import UTC
 from datetime import datetime
 from typing import Annotated
@@ -264,6 +265,47 @@ async def resolve_tradable_wallets(
     if wallet_public_id is not None:
         return _narrow_to_requested_wallet(accessible_ids, wallet_public_id)
     return accessible_ids
+
+
+async def tradable_wallet_operator_pairs(
+    principal: AuthPrincipal,
+    repo: Repository,
+    pairs: Iterable[tuple[str, str | None]],
+) -> set[tuple[str, str | None]]:
+    """Return the (wallet, operator) pairs the caller may trade on.
+
+    A non-raising, batched form of :func:`resolve_tradable_wallets` for
+    list projections such as ``can_protect`` on ``GET /positions``. Each
+    distinct pair runs the very check the trade routes run, so the list
+    can never offer an action the route would refuse. A caller without
+    ``create:orders`` gets no pairs.
+
+    Args:
+        principal: Authenticated caller.
+        repo: Repository for the accessible-wallets lookup.
+        pairs: Wallet and owning-operator pairs to test; the operator may be
+            None, as on a cycle without one.
+
+    Returns:
+        The subset of ``pairs`` that passes the trade-plane check.
+    """
+    if not has_effective_permission(
+        principal.role,
+        principal.permissions,
+        principal.permission_scope_version,
+        Permission.CREATE_ORDERS,
+    ):
+        return set()
+    allowed: set[tuple[str, str | None]] = set()
+    for wallet, operator in sorted(set(pairs), key=lambda pair: (pair[0], pair[1] or "")):
+        try:
+            await resolve_tradable_wallets(
+                principal, repo, operator_public_id=operator, wallet_public_id=wallet
+            )
+        except HTTPException:
+            continue
+        allowed.add((wallet, operator))
+    return allowed
 
 
 async def require_tradable_active_wallet(
