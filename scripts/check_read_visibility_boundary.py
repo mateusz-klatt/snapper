@@ -205,6 +205,7 @@ TRADE_CALL_SITES: Final[frozenset[tuple[str, str]]] = frozenset(
         ("paired_execution_routes", "terminalize_paired_execution_group"),
         ("portfolio_timeline_routes", "_validate_timeline_request"),
         ("scoping", "require_tradable_active_wallet"),
+        ("scoping", "tradable_wallet_operator_pairs"),
     }
 )
 """Enclosing functions permitted to consult the trade plane.
@@ -214,7 +215,13 @@ is NOT a mutation gate. Both P&L endpoints are GETs authorized on the read
 plane, and they consult the trade plane for a second, narrower question: may
 this caller PERSIST the activation anchor this read would otherwise create?
 Pinning it here is what stops that consult being deleted, which would return
-the endpoints to letting any read grant author a scope's P&L origin."""
+the endpoints to letting any read grant author a scope's P&L origin.
+
+``scoping.tradable_wallet_operator_pairs`` is the other non-mutation entry.
+``GET /positions`` uses it to set ``can_protect``, asking the exact question
+``_plan_route_helpers.load_open_accessible_cycle`` asks before a bracket or
+trailing-stop create. It must stay on the trade plane: answering from read
+grants would offer protect actions that the create routes then refuse."""
 
 TRADE_CLAIM_CONSUMERS: Final[frozenset[tuple[str, str]]] = frozenset(
     {

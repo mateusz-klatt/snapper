@@ -751,6 +751,15 @@ async def test_list_pending_for_delegate_wallet_filter(
     assert len(rows_filtered) == 1
     assert rows_filtered[0]["public_id"] == review_a
     assert rows_filtered[0]["wallet_public_id"] == "wal-A"
+    async with repo.session() as s:
+        stored_instrument = (
+            await s.execute(
+                sqlalchemy.select(AiReview.instrument_public_id).where(
+                    AiReview.public_id == review_a
+                )
+            )
+        ).scalar_one()
+    assert rows_filtered[0].get("instrument_public_id") == str(stored_instrument)
     rows_unfiltered = await repo.list_pending_reviews_for_delegate(
         selected_delegate_public_id=delegate_pid, now=now
     )

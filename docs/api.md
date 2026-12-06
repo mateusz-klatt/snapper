@@ -1428,6 +1428,14 @@ to `true`. `mark_as_of` is the candle evidence time and matches the existing
 `marked_at` field. A missing or unusable candle yields a null current mark and
 evidence time. An explicit `as_of` reads the stored historical projection.
 
+On a current read each position carries `can_protect`. It is `true` only when
+the position's cycle is open, the caller holds `create:orders`, and the
+cycle's wallet and owning operator pass the same trade-plane check as the
+bracket and trailing-stop create routes. On a shared wallet, a cycle owned by
+another operator is therefore `false`, and clients should hide those actions
+rather than meet a `403`. Point-in-time reads (`as_of` set) and published
+position events leave it `null`.
+
 **Request:**
 
 ```http
@@ -1470,6 +1478,7 @@ GET /api/positions
             "source_venue_event_id": 4711,
             "mode": "live",
             "position_cycle_public_id": "019e1a2b-4d5e-7f6a-8b9c-0d1e2f3a4b5c",
+            "can_protect": true,
             "is_dust": false,
             "quantity_decimals": 8,
             "price_decimals": 1
@@ -3300,6 +3309,19 @@ unbound delegates. Deactivated delegates are omitted.
 
 **Response (200):** `DelegateListResponse` with `DelegateRead` payload items.
 
+Each `DelegateRead` (here, on the detail endpoint, and in the create,
+caps-update and deactivate responses) carries `token_expires_at`: the
+expiry of the delegate's latest unrevoked personal access token. Delegate
+tokens expire after a fixed 90 days and an expired token silently
+disconnects the delegate's MCP client, so clients can warn ahead of time.
+
+- A future timestamp: the token is live until then.
+- A past timestamp: the token has expired but was never revoked, so the
+  delegate is already cut off and needs a new token.
+- `null`: no unrevoked access token is recorded. The delegate was
+  deactivated, every token was revoked, or the delegate connects only
+  through OAuth, whose tokens are not tracked here.
+
 ### GET /api/ai-delegates/{delegate_public_id}
 
 Fetch one active delegate in the caller's permission-appropriate scope. A
@@ -4475,6 +4497,14 @@ role capability check.
 resolved `instrument` ticker plus the raw `signal_envelope`
 payload (thesis, side, news anchors) so the AI delegate inbox
 can render a meaningful row without a follow-up read.
+
+Each item also carries `can_decide`, the current scope-grant result for
+the review's wallet and instrument, computed with the same check as
+`POST /api/ai-reviews/{review_public_id}/decision`. It is `false` when the
+delegate's grant was revoked after assignment, when the row has no
+instrument identity, or when the check itself fails; clients should then
+disable Approve and Reject. It reflects the grant only: a decision after
+the review's deadline is still refused as expired.
 
 ### GET /api/ai-reviews/{review_public_id}/aftermath
 

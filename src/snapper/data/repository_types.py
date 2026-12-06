@@ -3640,6 +3640,14 @@ class ExecutionPlanDecisionOutboxRow(TypedDict):
     created_at: datetime
 
 
+class PositionCycleScopeRow(TypedDict):
+    """Status and trading scope of one position cycle."""
+
+    status: str
+    wallet_public_id: str
+    operator_public_id: str | None
+
+
 class PositionCycleRow(TypedDict):
     """Read projection for position_cycles queries.
 
@@ -4721,8 +4729,10 @@ class PendingReviewSummary(TypedDict):
     ``wallet_public_id`` plus ``instrument`` (resolved native ticker)
     and ``signal_envelope`` (the raw signal payload — ``thesis``,
     ``side``, ``strength``, anchored news) so dashboards / the bridge
-    can render the review without a follow-up read. Keeping a single
-    shared TypedDict avoids drift between the four callers.
+    can render the review without a follow-up read. It also carries
+    ``instrument_public_id``, so the route can re-check the delegate's
+    scope grant for each row. Keeping a single shared TypedDict avoids
+    drift between the four callers.
     """
 
     public_id: str
@@ -4734,6 +4744,7 @@ class PendingReviewSummary(TypedDict):
     fanout_after: datetime
     instrument: str | None
     signal_envelope: dict[str, Any] | None
+    instrument_public_id: NotRequired[str]
 
 
 class MarketDataCoverageRow(TypedDict):

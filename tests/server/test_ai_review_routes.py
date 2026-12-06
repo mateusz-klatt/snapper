@@ -21,6 +21,7 @@ from datetime import timedelta
 from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 import jwt
 import pytest
@@ -35,6 +36,7 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.scope_grant_service import ScopeGrantService
+from snapper.auth.scope_grant_service import get_scope_grant_service
 from snapper.auth.tokens import TokenManager
 from snapper.core.types import AiReviewResolutionModeEnum
 from snapper.core.types import AiReviewStatusEnum
@@ -726,6 +728,101 @@ class TestListPendingRoute:
         assert body["items"][0]["review_public_id"] == "rev-a"
         assert body["items"][1]["review_public_id"] == "rev-b"
         repo.list_pending_reviews_for_delegate.assert_awaited_once()
+
+    def test_can_decide_reflects_the_current_scope_grant(self) -> None:
+        """Each pending row reports whether a decision would be accepted (#524).
+
+        Given three pending rows: two on a (wallet, instrument) pair the
+            delegate still holds a grant for, one on a pair whose grant was
+            revoked, and one legacy row without an instrument public ID,
+        When GET /api/ai-reviews/pending is called,
+        Then ``can_decide`` is True only on the granted pair's rows, the
+            grant is checked once per distinct pair with current authority,
+            and the row without an instrument fails closed unchecked.
+        """
+        now = datetime(2026, 4, 26, 12, 0, 0, tzinfo=UTC)
+        granted = {**self._make_summary(public_id="rev-a", fanout_after=now)}
+        granted["instrument_public_id"] = "inst-ok"
+        same_pair = {**self._make_summary(public_id="rev-b", fanout_after=now)}
+        same_pair["instrument_public_id"] = "inst-ok"
+        revoked = {**self._make_summary(public_id="rev-c", fanout_after=now)}
+        revoked["instrument_public_id"] = "inst-revoked"
+        legacy = self._make_summary(public_id="rev-d", fanout_after=now)
+        repo = AsyncMock()
+        repo.list_pending_reviews_for_delegate = AsyncMock(
+            return_value=[granted, same_pair, revoked, legacy]
+        )
+        grant_repo = AsyncMock()
+        grant_repo.has_grant_for_delegate = AsyncMock(
+            side_effect=lambda **kw: kw["instrument_public_id"] == "inst-ok"
+        )
+        get_scope_grant_service().repository = grant_repo
+        client = _create_client(repo=repo, principal=_delegate_principal())
+
+        response = client.get("/api/ai-reviews/pending")
+
+        assert response.status_code == 200
+        flags = {i["review_public_id"]: i["can_decide"] for i in response.json()["items"]}
+        assert flags == {"rev-a": True, "rev-b": True, "rev-c": False, "rev-d": False}
+        calls = grant_repo.has_grant_for_delegate.await_args_list
+        assert sorted(c.kwargs["instrument_public_id"] for c in calls) == [
+            "inst-ok",
+            "inst-revoked",
+        ]
+        assert all(
+            c.kwargs["delegate_public_id"] == "del-1"
+            and c.kwargs["wallet_public_id"] == "wal-1"
+            and c.kwargs["as_of"] is None
+            for c in calls
+        )
+
+    def test_can_decide_is_per_wallet_and_fails_closed_on_lookup_errors(self) -> None:
+        """Grants are checked per (wallet, instrument), and errors fail closed.
+
+        Given: Three rows on one instrument across three wallets: one granted,
+            one not granted, and one whose scope check raises,
+        When: GET /api/ai-reviews/pending is called,
+        Then: The response is 200, only the granted wallet's row is
+            decidable, the raising pair is logged and treated as not
+            granted, and each check names its own wallet.
+        """
+        now = datetime(2026, 4, 26, 12, 0, 0, tzinfo=UTC)
+        rows = []
+        for review_id, wallet in (("rev-a", "wal-a"), ("rev-b", "wal-b"), ("rev-c", "wal-c")):
+            row = {
+                **self._make_summary(public_id=review_id, fanout_after=now, wallet_public_id=wallet)
+            }
+            row["instrument_public_id"] = "inst-shared"
+            rows.append(row)
+        repo = AsyncMock()
+        repo.list_pending_reviews_for_delegate = AsyncMock(return_value=rows)
+
+        async def grant(**kwargs: object) -> bool:
+            if kwargs["wallet_public_id"] == "wal-c":
+                raise RuntimeError("grant store unavailable")
+            return kwargs["wallet_public_id"] == "wal-a"
+
+        grant_repo = AsyncMock()
+        grant_repo.has_grant_for_delegate = AsyncMock(side_effect=grant)
+        get_scope_grant_service().repository = grant_repo
+        client = _create_client(repo=repo, principal=_delegate_principal())
+
+        with patch("snapper.server.ai_review_routes.logger") as mock_logger:
+            response = client.get("/api/ai-reviews/pending")
+
+        assert response.status_code == 200
+        flags = {i["review_public_id"]: i["can_decide"] for i in response.json()["items"]}
+        assert flags == {"rev-a": True, "rev-b": False, "rev-c": False}
+        checked = sorted(
+            (c.kwargs["wallet_public_id"], c.kwargs["instrument_public_id"])
+            for c in grant_repo.has_grant_for_delegate.await_args_list
+        )
+        assert checked == [
+            ("wal-a", "inst-shared"),
+            ("wal-b", "inst-shared"),
+            ("wal-c", "inst-shared"),
+        ]
+        mock_logger.warning.assert_called_once()
 
     def test_returns_empty_list_when_no_pending(self) -> None:
         """No matching rows -> 200 + empty items array.
