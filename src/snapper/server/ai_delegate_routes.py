@@ -409,7 +409,8 @@ async def deactivate_delegate(
     fanout + verify-cache eviction that the admin deactivation
     path uses applies here verbatim. This route only enforces
     "caller owns this delegate" and converts the service's
-    bool return into the HTTP shape.
+    bool return into the HTTP shape. Deactivation revokes every token,
+    so the response reports no live token expiry.
     """
     service = _build_service(repo)
     try:
@@ -441,7 +442,7 @@ async def deactivate_delegate(
         sequence_id=tracker.next_sequence(_REST_STREAM),
         public_id=str(uuid7()),
         timestamp=datetime.now(UTC),
-        payload=current.model_copy(update={"is_active": False}),
+        payload=current.model_copy(update={"is_active": False, "token_expires_at": None}),
     )
 
 
