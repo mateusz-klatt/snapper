@@ -549,6 +549,7 @@ async def test_load_archive_symbol_batches_and_filters(
 
     monkeypatch.setattr(csv_loader_module, "read_aggregate_csv", _fake_read)
     monkeypatch.setattr(candle_write_retry_module, "sleep", backoff)
+    monkeypatch.setattr(candle_write_retry_module, "random", lambda: 0.5)
     monkeypatch.setattr(async_repo, "upsert_candles", upsert)
 
     await service._load_archive_symbol("BTC-USD", "pid-btc")

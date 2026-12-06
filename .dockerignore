@@ -57,6 +57,10 @@ tests/
 coverage.xml
 junit*.xml
 
+# Runtime data and local caches at the context root only (data/polygon, dev.db, logs).
+# Docker matches this against the root, so src/snapper/data/ and proprietary/data/ stay in.
+data/
+
 # Temporary files
 *.tmp
 *.temp

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from fastapi import WebSocket
 from pydantic import BaseModel
+from starlette.websockets import WebSocketDisconnected
 
 from snapper.interface.websocket.connection_manager import WebSocketConnectionManager
 from snapper.interface.websocket.models import ConnectionStats
@@ -764,3 +765,58 @@ class TestSendErrorHandling:
         response = MockMessage(type="test", data="value")
         await manager.send_response(mock_websocket, response)
         assert mock_websocket not in manager.active_connections
+
+
+class TestClientGone:
+    """A client that already closed is an ordinary disconnect, not an ERROR."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["personal", "broadcast", "topic", "response"])
+    async def test_send_to_a_closed_client_disconnects_quietly(
+        self,
+        connection_manager: WebSocketConnectionManager,
+        mock_websocket: Mock,
+        operation: str,
+    ) -> None:
+        """Drop a closed client at INFO from every send path.
+
+        Given: A connected client subscribed to a topic whose socket is
+            already closed, so ``send_text`` raises ``WebSocketDisconnected``,
+        When: A personal message, a broadcast, a topic message or a response
+            is sent,
+        Then: The client is disconnected and nothing is logged at ERROR.
+        """
+        await connection_manager.connect(mock_websocket)
+        connection_manager.subscribe_client(mock_websocket, "market.test")
+        mock_websocket.send_text.side_effect = WebSocketDisconnected()
+        message = MockMessage(type="test")
+        with patch("snapper.interface.websocket.connection_manager.logger") as mock_logger:
+            if operation == "personal":
+                await connection_manager.send_personal_message("hello", mock_websocket)
+            elif operation == "broadcast":
+                await connection_manager.broadcast(message)
+            elif operation == "topic":
+                await connection_manager.broadcast_to_topic("market.test", message)
+            else:
+                await connection_manager.send_response(mock_websocket, message)
+        assert mock_websocket not in connection_manager.active_connections
+        mock_logger.exception.assert_not_called()
+        mock_logger.info.assert_called()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_of_an_already_closed_client_is_quiet(
+        self, connection_manager: WebSocketConnectionManager, mock_websocket: Mock
+    ) -> None:
+        """Close an already-closed socket during cleanup without an ERROR.
+
+        Given: A connected client whose ``close`` raises ``WebSocketDisconnected``,
+        When: The manager cleans up,
+        Then: Cleanup completes, the connection list is cleared, and nothing
+            is logged at ERROR.
+        """
+        await connection_manager.connect(mock_websocket)
+        mock_websocket.close.side_effect = WebSocketDisconnected()
+        with patch("snapper.interface.websocket.connection_manager.logger") as mock_logger:
+            await connection_manager.cleanup()
+        assert connection_manager.active_connections == []
+        mock_logger.exception.assert_not_called()
