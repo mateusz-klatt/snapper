@@ -2758,6 +2758,13 @@ class MockRepository:
             for sig, inst, sym in self._session_result
         ]
 
+    async def get_owned_idempotency_keys(
+        self, order_public_ids: list[str], owner_user_id: str, as_of: dt.datetime
+    ) -> dict[str, str]:
+        """Return no keys: the mock orders have no create command or plan."""
+        del order_public_ids, owner_user_id, as_of
+        return {}
+
     async def get_orders(self, **kwargs: Any) -> list[dict[str, Any]]:
         """Return mock order dicts."""
         self._raise_if_error()
@@ -2782,6 +2789,7 @@ class MockRepository:
                 "status": order.status,
                 "time_in_force": order.time_in_force,
                 "error": order.error,
+                "plan_public_id": None,
             }
             for order, inst, sym in self._session_result
         ]

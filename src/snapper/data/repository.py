@@ -6108,6 +6108,35 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def get_owned_idempotency_keys(
+        self, order_public_ids: Sequence[str], owner_user_id: str, as_of: datetime
+    ) -> dict[str, str]:
+        """Return the idempotency keys of the given orders whose plan the user created.
+
+        Mobile clients persist a create's idempotency key across process
+        death. When a create's outcome is unknown, they match the key
+        against the orders list to settle the pending create without asking
+        the user. Only the creator sees a key: another reader of the same
+        wallet gets nothing for that order.
+
+        The executor never stamps ``orders.plan_public_id``, so each order is
+        resolved to its plan through its ``create`` trade command, matched on
+        client order ID, wallet, mode and the instrument's exchange like
+        :meth:`get_order_by_command_public_id`.
+
+        Args:
+            order_public_ids: Public IDs of the listed orders.
+            owner_user_id: The caller's ``users.public_id`` (a UUID), as
+                stored in ``execution_plans.created_by_user_id``.
+            as_of: Point-in-time for temporal query.
+
+        Returns:
+            Mapping of order public ID to idempotency key, only for orders
+            whose plan ``owner_user_id`` created and that carry a key.
+        """
+        ...
+
+    @abstractmethod
     async def get_orders_total_count(
         self,
         as_of: datetime,
@@ -17139,6 +17168,59 @@ class SQLAlchemyRepository(Repository):
                 }
                 for order, inst, sym in result.all()
             ]
+
+    async def get_owned_idempotency_keys(
+        self, order_public_ids: Sequence[str], owner_user_id: str, as_of: datetime
+    ) -> dict[str, str]:
+        """Return the idempotency keys of the given orders whose plan the user created.
+
+        One query for the whole page: order, then its ``create`` command,
+        then the command's plan, filtered by creator in SQL, so a key never
+        leaves the database for another user's plan.
+        """
+        wanted = sorted(set(order_public_ids))
+        if not wanted:
+            return {}
+        async with self.session() as s:
+            result = await s.execute(
+                select(Order.public_id, ExecutionPlan.idempotency_key)
+                .join(
+                    TradeCommand,
+                    and_(
+                        TradeCommand.client_order_id == Order.client_order_id,
+                        TradeCommand.wallet_public_id == Order.wallet_public_id,
+                        TradeCommand.mode == Order.mode,
+                        TradeCommand.command_type == "create",
+                        *where_active(TradeCommand, as_of),
+                    ),
+                )
+                .join(
+                    Instrument,
+                    and_(
+                        Instrument.public_id == Order.instrument_public_id,
+                        Instrument.exchange == TradeCommand.exchange,
+                        *where_active(Instrument, as_of),
+                    ),
+                )
+                .join(
+                    ExecutionPlan,
+                    and_(
+                        ExecutionPlan.public_id == TradeCommand.plan_public_id,
+                        *where_active(ExecutionPlan, as_of),
+                    ),
+                )
+                .where(
+                    Order.public_id.in_(wanted),
+                    ExecutionPlan.created_by_user_id == owner_user_id,
+                    ExecutionPlan.idempotency_key.is_not(None),
+                    *where_active(Order, as_of),
+                )
+                .order_by(desc(TradeCommand.created_at), desc(TradeCommand.id))
+            )
+            keys: dict[str, str] = {}
+            for order_id, key in result.all():
+                keys.setdefault(order_id, cast(str, key))
+            return keys
 
     async def get_orders_total_count(
         self,

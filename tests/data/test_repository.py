@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from types import TracebackType
 from typing import Any
+from typing import NamedTuple
 from typing import Unpack
 from typing import cast
 from unittest.mock import AsyncMock
@@ -46,6 +47,7 @@ from snapper.core.partitioning import ShardOwnershipError
 from snapper.data import repository as repo_module
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
+from snapper.data.models import ExecutionPlan
 from snapper.data.models import ExecutionPlanCheckpoint
 from snapper.data.models import ExecutionPlanDecisionOutbox
 from snapper.data.models import InstrumentOrderCapability
@@ -13136,3 +13138,184 @@ async def test_upsert_candles_round_trips_price_basis(tmp_path: Path) -> None:
     async with r.session() as s:
         stored = (await s.execute(_sa_select(Candle).order_by(Candle.open_at))).scalars().all()
     assert [row.price_basis for row in stored] == ["quote_mid", None]
+
+
+_KEY_OWNER = "0194f000-0000-7000-8000-00000000a001"
+_KEY_OTHER = "0194f000-0000-7000-8000-00000000b002"
+
+
+async def _insert_keyed_plan(
+    r: SQLAlchemyRepository, *, creator: str | None, key: str | None, seq: int, at: datetime
+) -> str:
+    """Insert a manual plan with an optional creator and key; return its public ID."""
+    _, pid = await r.insert_execution_plan(
+        {
+            "plan_type": "manual_once",
+            "created_by_user_id": creator,
+            "created_via": "ui",
+            "instrument_public_id": "inst-keys",
+            "exchange": "kraken",
+            "mode": "live",
+            "shard_key": "kraken:KEYS:live",
+            "wallet_public_id": _TEST_WALLET_A,
+            "total_quantity": 1.0,
+            "side": "buy",
+            "params": {},
+            "status": "active",
+            "created_at": at,
+            "session_id": "s1",
+            "sequence_id": seq,
+            "timestamp": at,
+            "idempotency_key": key,
+        }
+    )
+    return pid
+
+
+class _CommandShape(NamedTuple):
+    """Routing fields of a seeded trade command; defaults match the seeded order."""
+
+    command_type: str = "create"
+    mode: str = "live"
+    exchange: str = "kraken"
+    wallet_public_id: str = _TEST_WALLET_A
+
+
+async def _insert_create_command(
+    r: SQLAlchemyRepository,
+    *,
+    client_order_id: str,
+    plan_public_id: str,
+    at: datetime,
+    shape: _CommandShape = _CommandShape(),
+) -> None:
+    """Insert a trade command that links an order's client ID to a plan."""
+    command_type, mode, exchange, wallet_public_id = shape
+    async with r.session() as s:
+        s.add(
+            TradeCommand(
+                timestamp=at,
+                known_to=KNOWN_TO_MAX,
+                session_id="s1",
+                sequence_id=1,
+                command_type=command_type,
+                shard_key=f"{exchange}:KEYS:{mode}",
+                wallet_public_id=wallet_public_id,
+                operator_public_id=None,
+                user_public_id=_KEY_OWNER,
+                exchange=exchange,
+                instrument="BTC/USD",
+                mode=mode,
+                strategy_id="manual",
+                client_order_id=client_order_id,
+                venue_client_id=client_order_id,
+                side="buy",
+                order_type="limit",
+                quantity=1.0,
+                price=50000.0,
+                status="dispatched",
+                created_at=at,
+                correlation_id=f"corr-{client_order_id}",
+                plan_public_id=plan_public_id,
+            )
+        )
+        await s.commit()
+
+
+@pytest.mark.asyncio
+async def test_get_owned_idempotency_keys_resolves_through_the_create_command(
+    tmp_path: Path,
+) -> None:
+    """Only orders whose plan the caller created, and that has a key, get one (#533).
+
+    The executor never stamps ``orders.plan_public_id``, so each order is
+    linked to its plan only through its ``create`` command.
+
+    Given: Six executor-style orders (no ``plan_public_id``), each with a
+        create command: on the owner's keyed plan; on another user's keyed
+        plan; on the owner's unkeyed plan; on a creatorless keyed plan; on
+        the owner's keyed plan whose version is closed; and one whose
+        command sits on a different wallet,
+    When: ``get_owned_idempotency_keys`` is called for the owner with every
+        order, and separately with no orders,
+    Then: Only the first order maps to its key, and no orders returns {}.
+    """
+    r, _, inst_pid = await _seed_full_repo(tmp_path)
+    at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    plans = {
+        "own": await _insert_keyed_plan(r, creator=_KEY_OWNER, key="key-own", seq=1, at=at),
+        "other": await _insert_keyed_plan(r, creator=_KEY_OTHER, key="key-other", seq=2, at=at),
+        "unkeyed": await _insert_keyed_plan(r, creator=_KEY_OWNER, key=None, seq=3, at=at),
+        "nocreator": await _insert_keyed_plan(r, creator=None, key="key-none", seq=4, at=at),
+        "closed": await _insert_keyed_plan(r, creator=_KEY_OWNER, key="key-closed", seq=5, at=at),
+    }
+    async with r.session() as s:
+        await s.execute(
+            sqlalchemy_update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == plans["closed"])
+            .values(known_to=at + timedelta(milliseconds=500))
+        )
+        await s.commit()
+    orders: dict[str, str] = {}
+    for seq, name in enumerate([*plans, "foreign"], start=40):
+        orders[name] = await _insert_order_with_status(
+            r, inst_pid=inst_pid, status="open", seq=seq, now=at
+        )
+        await _insert_create_command(
+            r,
+            client_order_id=f"cid-{seq}",
+            plan_public_id=plans.get(name, plans["own"]),
+            at=at,
+            shape=_CommandShape(
+                wallet_public_id=_TEST_WALLET_B if name == "foreign" else _TEST_WALLET_A
+            ),
+        )
+    as_of = at + timedelta(seconds=1)
+
+    keys = await r.get_owned_idempotency_keys([*orders.values(), orders["own"]], _KEY_OWNER, as_of)
+
+    assert keys == {orders["own"]: "key-own"}
+    assert await r.get_owned_idempotency_keys([], _KEY_OWNER, as_of) == {}
+
+
+@pytest.mark.asyncio
+async def test_get_owned_idempotency_keys_takes_the_newest_matching_create_command(
+    tmp_path: Path,
+) -> None:
+    """Only a live create on the order's exchange links it, and the newest wins.
+
+    Given: One live kraken order, and on its client order ID: an older and a
+        newer live kraken ``create`` (different keyed plans), plus a paper
+        create, a create on another exchange, a cancel and a replace, each
+        newer still and on its own keyed plan of the same owner,
+    When: ``get_owned_idempotency_keys`` resolves the order,
+    Then: It returns the newer live kraken create's key, so dropping the
+        mode, exchange or command-type match, or preferring the oldest row,
+        fails.
+    """
+    r, _, inst_pid = await _seed_full_repo(tmp_path)
+    at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    order = await _insert_order_with_status(r, inst_pid=inst_pid, status="open", seq=60, now=at)
+    decoys = [
+        ("old", "create", "live", "kraken"),
+        ("new", "create", "live", "kraken"),
+        ("paper", "create", "paper", "kraken"),
+        ("venue", "create", "live", "binance"),
+        ("cancel", "cancel", "live", "kraken"),
+        ("replace", "replace", "live", "kraken"),
+    ]
+    for offset, (name, command_type, mode, exchange) in enumerate(decoys):
+        plan = await _insert_keyed_plan(
+            r, creator=_KEY_OWNER, key=f"key-{name}", seq=70 + offset, at=at
+        )
+        await _insert_create_command(
+            r,
+            client_order_id="cid-60",
+            plan_public_id=plan,
+            at=at + timedelta(milliseconds=offset),
+            shape=_CommandShape(command_type=command_type, mode=mode, exchange=exchange),
+        )
+
+    keys = await r.get_owned_idempotency_keys([order], _KEY_OWNER, at + timedelta(seconds=1))
+
+    assert keys == {order: "key-new"}

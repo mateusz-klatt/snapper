@@ -51,6 +51,7 @@ from datetime import timedelta
 from typing import Annotated
 from typing import Any
 from typing import cast
+from uuid import UUID
 from uuid import uuid7
 
 import zmq
@@ -194,6 +195,7 @@ from snapper.data.repository_types import ContinuousCandleRow
 from snapper.data.repository_types import InstrumentContractRow
 from snapper.data.repository_types import InstrumentRelatedRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
+from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import UnderlyingAssetRow
 from snapper.infrastructure.network.egress_observability import EgressSnapshotPublisher
 from snapper.infrastructure.network.egress_observability import resolve_egress_container_id
@@ -2669,6 +2671,56 @@ def _translate_endpoint_errors(operation: str, detail: str) -> Iterator[None]:
         raise HTTPException(status_code=500, detail=detail) from exc
 
 
+async def _orders_with_owned_keys(
+    repo: Repository, rows: list[OrderRow], principal: AuthPrincipal, as_of: datetime
+) -> list[OrderData]:
+    """Build order items, adding the idempotency key for the caller's own plans.
+
+    The key lets a mobile client settle a create whose outcome was unknown.
+    It is looked up by the caller's ``user_public_id``, the identity the
+    create route stores in ``execution_plans.created_by_user_id``, so another
+    reader of the wallet never receives it. A session without a UUID public
+    ID (a legacy blank claim) gets no keys and no lookup: the column is a
+    UUID, and a username must never stand in for another user's ID.
+
+    Args:
+        repo: Database repository.
+        rows: Order rows for the requested page.
+        principal: Authenticated caller.
+        as_of: Point-in-time used for the order query.
+
+    Returns:
+        Order items in row order.
+    """
+    keys: dict[str, str] = {}
+    if rows and _is_uuid(principal.user_public_id):
+        keys = await repo.get_owned_idempotency_keys(
+            [row["public_id"] for row in rows], principal.user_public_id, as_of
+        )
+    return [
+        OrderData(**cast(dict[str, Any], row), idempotency_key=keys.get(row["public_id"]))
+        for row in rows
+    ]
+
+
+def _is_uuid(value: str) -> bool:
+    """Return whether ``value`` is a well-formed UUID string.
+
+    Args:
+        value: Candidate identifier.
+
+    Returns:
+        True only for a parseable UUID.
+    """
+    if not value:
+        return False
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _create_orders_executions_router() -> APIRouter:
     """Create router for orders, executions, and positions endpoints.
 
@@ -2722,7 +2774,7 @@ def _create_orders_executions_router() -> APIRouter:
                 exchange=exchange,
                 wallet_public_ids=target_wallets,
             )
-            items = [OrderData(**cast(dict[str, Any], r)) for r in rows]
+            items = await _orders_with_owned_keys(repo, rows, _auth, processing_date)
             tracker: SequenceTracker = request.app.state.rest_tracker
             sid = tracker.session_id
             seq = tracker.next_sequence(_REST_DATA_STREAM)
