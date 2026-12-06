@@ -4476,6 +4476,14 @@ resolved `instrument` ticker plus the raw `signal_envelope`
 payload (thesis, side, news anchors) so the AI delegate inbox
 can render a meaningful row without a follow-up read.
 
+Each item also carries `can_decide`, the current scope-grant result for
+the review's wallet and instrument, computed with the same check as
+`POST /api/ai-reviews/{review_public_id}/decision`. It is `false` when the
+delegate's grant was revoked after assignment, when the row has no
+instrument identity, or when the check itself fails; clients should then
+disable Approve and Reject. It reflects the grant only: a decision after
+the review's deadline is still refused as expired.
+
 ### GET /api/ai-reviews/{review_public_id}/aftermath
 
 Return a terminal review and the exact wallet+instrument activity that became

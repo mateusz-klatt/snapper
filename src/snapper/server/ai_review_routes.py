@@ -53,6 +53,7 @@ from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Query
 from fastapi import status
+from loguru import logger
 from pydantic import Field
 
 from snapper.api.schemas.ai_review_aftermath import AiReviewAftermathResponse
@@ -187,10 +188,11 @@ class PendingReviewSummaryItem(StrictBody):
     signal_envelope: JsonObject | None = None
     can_decide: bool = Field(
         description=(
-            "True when the delegate still holds a scope grant for the review's "
-            "wallet and instrument, so a decision would be accepted. False when "
-            "the grant was revoked after assignment; clients should disable "
-            "Approve and Reject for that row."
+            "Current scope-grant result: true when the delegate still holds a "
+            "grant for the review's wallet and instrument. False when the grant "
+            "was revoked after assignment or could not be checked; clients "
+            "should then disable Approve and Reject. It covers the grant only: "
+            "a decision after the deadline is still refused as expired."
         ),
     )
 
@@ -356,8 +358,10 @@ async def _decidable_scopes(
     """Return the (wallet, instrument) pairs the delegate may still decide on.
 
     Runs the same current-authority scope check as the decision path, once
-    per distinct pair on the page. A row without an instrument public ID is
-    never decidable, so the check fails closed.
+    per distinct pair on the page. Every failure is closed: a row without
+    an instrument public ID is never decidable, and a pair whose check
+    raises is logged and treated as not granted, so one bad lookup neither
+    enables a button nor fails the whole inbox.
 
     Args:
         delegate_public_id: The caller's ``ai_delegates.public_id``.
@@ -374,12 +378,23 @@ async def _decidable_scopes(
     service = get_scope_grant_service()
     allowed: set[tuple[str, str | None]] = set()
     for wallet, instrument in sorted(pairs):
-        if await service.has_grant_for_delegate(
-            delegate_public_id=delegate_public_id,
-            wallet_public_id=wallet,
-            instrument_public_id=instrument,
-            as_of=None,
-        ):
+        try:
+            granted = await service.has_grant_for_delegate(
+                delegate_public_id=delegate_public_id,
+                wallet_public_id=wallet,
+                instrument_public_id=instrument,
+                as_of=None,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Scope check failed for delegate {} on wallet {} instrument {}: {}",
+                delegate_public_id,
+                wallet,
+                instrument,
+                exc,
+            )
+            continue
+        if granted:
             allowed.add((wallet, instrument))
     return allowed
 
