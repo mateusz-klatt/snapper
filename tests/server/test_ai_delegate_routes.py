@@ -905,6 +905,60 @@ class TestDelegateReadScopes:
             )
 
     @pytest.mark.asyncio
+    async def test_reads_carry_the_latest_live_token_expiry(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Every read reports the delegate's latest unrevoked token expiry (#520).
+
+        Given: Two delegates, one of whose access tokens was then revoked,
+        When: The delegates are listed and fetched through every read path,
+        Then: The live one reports its token's expiry about 90 days out, the
+            revoked one reports None, and an empty scope stays empty.
+        """
+        await _seed_owner(repo, public_id="manager-x", username="manager-x")
+        service = DelegateService(repository=repo, token_manager=_fresh_manager())
+        monkeypatch.setattr(
+            "snapper.application.ai_delegates.service._now_for_join",
+            lambda: datetime.now(UTC) + _td(minutes=1),
+        )
+        owner = _make_owner_principal("manager-x", operator_public_id="operator-x")
+        live = await service.create_delegate(
+            owner=owner, body=DelegateCreateBody(label="Live Token", caps=DelegateCapsBody())
+        )
+        revoked = await service.create_delegate(
+            owner=owner, body=DelegateCreateBody(label="Revoked Token", caps=DelegateCapsBody())
+        )
+        async with repo.session() as session:
+            await session.execute(
+                _up(UserActiveToken)
+                .where(UserActiveToken.user_public_id == revoked.delegate.public_id)
+                .values(revoked_at=datetime.now(UTC))
+            )
+            await session.commit()
+        live_id = live.delegate.public_id
+        revoked_id = revoked.delegate.public_id
+
+        listed = await service.list_delegates(owner_public_id="manager-x")
+        by_operator = await service.list_delegates(operator_public_ids=["operator-x"])
+        listed_all = await service.list_all_delegates()
+        detailed = await service.get_delegate(public_id=live_id, owner_public_id="manager-x")
+        detailed_any = await service.get_any_delegate(revoked_id)
+
+        for reads in (listed, by_operator, listed_all):
+            expiry = {d.public_id: d.token_expires_at for d in reads}
+            assert expiry[revoked_id] is None
+            live_expiry = expiry[live_id]
+            assert live_expiry is not None
+            assert _td(days=89) < live_expiry - datetime.now(UTC) <= _td(days=90)
+        assert (
+            detailed.token_expires_at == {d.public_id: d for d in listed}[live_id].token_expires_at
+        )
+        assert detailed_any.token_expires_at is None
+        assert await service.list_delegates(owner_public_id="nobody-x") == []
+
+    @pytest.mark.asyncio
     async def test_read_scope_lists_and_gets_matching_operator_delegates(
         self,
         repo: SQLAlchemyRepository,

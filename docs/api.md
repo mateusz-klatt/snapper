@@ -3300,6 +3300,12 @@ unbound delegates. Deactivated delegates are omitted.
 
 **Response (200):** `DelegateListResponse` with `DelegateRead` payload items.
 
+Each `DelegateRead` (here and on the detail endpoint) carries
+`token_expires_at`: the expiry of the delegate's latest unrevoked access
+token, or `null` when it has none. Delegate tokens expire after a fixed
+90 days and an expired token silently disconnects the delegate's MCP
+client, so clients can warn ahead of time.
+
 ### GET /api/ai-delegates/{delegate_public_id}
 
 Fetch one active delegate in the caller's permission-appropriate scope. A

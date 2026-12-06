@@ -132,6 +132,9 @@ class DelegateRead(StrictBody):
         is_active: Flipped to ``False`` on
             ``POST /api/ai-delegates/{id}/deactivate``.
         caps: Current trading caps (always populated).
+        token_expires_at: Expiry of the delegate's latest unrevoked access
+            token, so clients can warn before the MCP client is cut off.
+            None when the delegate has no live token record.
     """
 
     public_id: str
@@ -141,6 +144,7 @@ class DelegateRead(StrictBody):
     created_at: datetime
     is_active: bool
     caps: DelegateCapsBody
+    token_expires_at: datetime | None = None
 
 
 class DelegateCreatedPayload(StrictBody):

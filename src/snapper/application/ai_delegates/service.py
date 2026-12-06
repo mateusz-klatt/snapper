@@ -688,14 +688,17 @@ class DelegateService:
         """
         async with self.repository.session() as session:
             rows = (await session.execute(self._global_delegate_read_query())).all()
-            return [
-                self._delegate_read_from_rows(
-                    user_row=user,
-                    caps_row=caps,
-                    label=self._label_from_username(user.username),
-                )
-                for user, caps in rows
-            ]
+            return await self._with_token_expiry(
+                session,
+                [
+                    self._delegate_read_from_rows(
+                        user_row=user,
+                        caps_row=caps,
+                        label=self._label_from_username(user.username),
+                    )
+                    for user, caps in rows
+                ],
+            )
 
     async def get_any_delegate(self, public_id: str) -> DelegateRead:
         """Read one active delegate under externally enforced global read authority.
@@ -717,11 +720,17 @@ class DelegateService:
             row = (await session.execute(statement)).first()
             if row is None:
                 raise DelegateNotFoundError(public_id)
-            return self._delegate_read_from_rows(
-                user_row=row[0],
-                caps_row=row[1],
-                label=self._label_from_username(row[0].username),
+            (delegate,) = await self._with_token_expiry(
+                session,
+                [
+                    self._delegate_read_from_rows(
+                        user_row=row[0],
+                        caps_row=row[1],
+                        label=self._label_from_username(row[0].username),
+                    )
+                ],
             )
+            return delegate
 
     async def list_delegates(
         self,
@@ -792,7 +801,7 @@ class DelegateService:
                         label=self._label_from_username(user_row.username),
                     )
                 )
-            return delegates
+            return await self._with_token_expiry(session, delegates)
 
     async def get_delegate(
         self,
@@ -837,11 +846,17 @@ class DelegateService:
                     public_id,
                     operator_public_ids,
                 )
-        return self._delegate_read_from_rows(
-            user_row=user_row,
-            caps_row=caps_row,
-            label=self._label_from_username(user_row.username),
-        )
+            (delegate,) = await self._with_token_expiry(
+                session,
+                [
+                    self._delegate_read_from_rows(
+                        user_row=user_row,
+                        caps_row=caps_row,
+                        label=self._label_from_username(user_row.username),
+                    )
+                ],
+            )
+        return delegate
 
     async def update_caps(
         self,
@@ -1090,6 +1105,43 @@ class DelegateService:
         if row is None:
             raise DelegateNotFoundError(public_id)
         return row[0], row[1]
+
+    @staticmethod
+    async def _with_token_expiry(
+        session: AsyncSession, delegates: list[DelegateRead]
+    ) -> list[DelegateRead]:
+        """Attach each delegate's latest live access-token expiry.
+
+        Delegate access tokens expire after a fixed lifetime, and an expired
+        token silently disconnects the delegate's MCP client (#520). The
+        expiry shown is the latest ``expires_at`` among the delegate user's
+        unrevoked access tokens, so a rotated token supersedes the old one.
+        A delegate without one (all revoked, or none recorded) gets None.
+        One grouped query covers the whole list.
+
+        Args:
+            session: Open session of the calling read.
+            delegates: Delegate projections to enrich.
+
+        Returns:
+            The projections, in order, with ``token_expires_at`` set.
+        """
+        if not delegates:
+            return delegates
+        rows = await session.execute(
+            select(UserActiveToken.user_public_id, func.max(UserActiveToken.expires_at))
+            .where(
+                UserActiveToken.user_public_id.in_([d.public_id for d in delegates]),
+                UserActiveToken.token_type == TOKEN_TYPE_ACCESS,
+                UserActiveToken.revoked_at.is_(None),
+            )
+            .group_by(UserActiveToken.user_public_id)
+        )
+        expiry: dict[str, datetime] = dict(rows.all())
+        return [
+            delegate.model_copy(update={"token_expires_at": expiry.get(delegate.public_id)})
+            for delegate in delegates
+        ]
 
     def _delegate_read_from_rows(
         self,
