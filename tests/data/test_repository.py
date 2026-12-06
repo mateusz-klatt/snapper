@@ -13332,7 +13332,8 @@ async def test_get_position_cycle_scopes_by_public_ids(
     When: get_position_cycle_scopes_by_public_ids resolves them, and is also
         called with no ids,
     Then: both cycles come back with their stored scope across two chunks,
-        the unknown id is omitted, and no ids returns {}.
+        the unknown id is omitted, no ids returns {}, and a read before the
+        version's timestamp sees nothing, as ``where_active`` requires.
     """
     monkeypatch.setattr("snapper.data.repository._POSITION_CYCLE_LOOKUP_CHUNK_SIZE", 1)
     r, _, inst_pid = await _seed_full_repo(tmp_path)
@@ -13353,7 +13354,7 @@ async def test_get_position_cycle_scopes_by_public_ids(
     assert stored is not None
 
     result = await r.get_position_cycle_scopes_by_public_ids(
-        [pids["open"], pids["closed"], pids["open"], "nonexistent"]
+        [pids["open"], pids["closed"], pids["open"], "nonexistent"], now
     )
 
     assert set(result) == {pids["open"], pids["closed"]}
@@ -13363,4 +13364,8 @@ async def test_get_position_cycle_scopes_by_public_ids(
         "operator_public_id": stored["operator_public_id"],
     }
     assert result[pids["closed"]]["status"] == "closed"
-    assert await r.get_position_cycle_scopes_by_public_ids([]) == {}
+    assert await r.get_position_cycle_scopes_by_public_ids([], now) == {}
+    before = await r.get_position_cycle_scopes_by_public_ids(
+        [pids["open"]], now - timedelta(seconds=1)
+    )
+    assert before == {}

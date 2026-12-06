@@ -1478,6 +1478,7 @@ GET /api/positions
             "source_venue_event_id": 4711,
             "mode": "live",
             "position_cycle_public_id": "019e1a2b-4d5e-7f6a-8b9c-0d1e2f3a4b5c",
+            "can_protect": true,
             "is_dust": false,
             "quantity_decimals": 8,
             "price_decimals": 1

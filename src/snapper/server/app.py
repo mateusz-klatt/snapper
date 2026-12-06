@@ -2727,7 +2727,7 @@ async def _with_protect_eligibility(
     repo: Repository,
     items: list[PositionData],
     principal: AuthPrincipal,
-    as_of: datetime | None,
+    current_at: datetime | None,
 ) -> list[PositionData]:
     """Set ``can_protect`` on each position from the caller's current authority.
 
@@ -2742,15 +2742,21 @@ async def _with_protect_eligibility(
         repo: Database repository.
         items: Position payloads for the response.
         principal: Authenticated caller.
-        as_of: The read's point in time, or None for a current read.
+        current_at: The current read's processing time, which the cycle
+            lookup uses as the create routes do, or None for a point-in-time
+            read.
 
     Returns:
         The payloads, in order, with ``can_protect`` set on a current read.
     """
-    if as_of is not None:
+    if current_at is None:
         return items
     cycle_ids = [item.position_cycle_public_id for item in items if item.position_cycle_public_id]
-    scopes = await repo.get_position_cycle_scopes_by_public_ids(cycle_ids) if cycle_ids else {}
+    scopes = (
+        await repo.get_position_cycle_scopes_by_public_ids(cycle_ids, current_at)
+        if cycle_ids
+        else {}
+    )
     open_scopes = {
         cycle_id: (scope["wallet_public_id"], scope["operator_public_id"])
         for cycle_id, scope in scopes.items()
@@ -2936,7 +2942,10 @@ def _create_orders_executions_router() -> APIRouter:
                 current_marks=as_of is None,
             )
             items = await _with_protect_eligibility(
-                repo, await build_position_payloads(repo, rows, processing_date), _auth, as_of
+                repo,
+                await build_position_payloads(repo, rows, processing_date),
+                _auth,
+                None if as_of is not None else processing_date,
             )
             tracker: SequenceTracker = request.app.state.rest_tracker
             sid = tracker.session_id

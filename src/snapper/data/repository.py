@@ -9416,20 +9416,24 @@ class Repository(ABC):
 
     @abstractmethod
     async def get_position_cycle_scopes_by_public_ids(
-        self, cycle_public_ids: Sequence[str]
+        self, cycle_public_ids: Sequence[str], as_of: datetime
     ) -> dict[str, PositionCycleScopeRow]:
-        """Return the current status, wallet and operator of each given cycle.
+        """Return the status, wallet and operator of each given cycle at ``as_of``.
 
         Feeds the per-position ``can_protect`` projection on
         ``GET /positions``, which mirrors the bracket and trailing-stop
-        routes' trade-plane check for every listed cycle in one query.
+        routes' trade-plane check for every listed cycle in one query. It
+        reads with ``where_active(as_of)``, the predicate
+        ``get_position_cycle_by_public_id`` uses for those routes, so a tip
+        version stamped ahead of the API clock is judged the same way.
 
         Args:
             cycle_public_ids: Cycle public identifiers to resolve.
+            as_of: Point in time of the read.
 
         Returns:
-            Mapping of cycle public ID to its current scope. Cycles without
-            a current version are absent.
+            Mapping of cycle public ID to its scope at ``as_of``. Cycles
+            without a version active then are absent.
         """
         ...
 
@@ -38579,9 +38583,9 @@ class SQLAlchemyRepository(Repository):
         return result
 
     async def get_position_cycle_scopes_by_public_ids(
-        self, cycle_public_ids: Sequence[str]
+        self, cycle_public_ids: Sequence[str], as_of: datetime
     ) -> dict[str, PositionCycleScopeRow]:
-        """Return the current status, wallet and operator of each given cycle."""
+        """Return the status, wallet and operator of each given cycle at ``as_of``."""
         wanted = sorted(set(cycle_public_ids))
         result: dict[str, PositionCycleScopeRow] = {}
         async with self.session() as s:
@@ -38595,7 +38599,7 @@ class SQLAlchemyRepository(Repository):
                         PositionCycle.operator_public_id,
                     ).where(
                         PositionCycle.public_id.in_(chunk),
-                        PositionCycle.known_to == KNOWN_TO_MAX,
+                        *where_active(PositionCycle, as_of),
                     )
                 )
                 for public_id, cycle_status, wallet, operator in rows.all():

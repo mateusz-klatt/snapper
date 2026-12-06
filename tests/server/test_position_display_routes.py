@@ -51,6 +51,7 @@ class _SpecRepo:
         self.calls: list[tuple[str, ...]] = []
         self.position_rows: list[PositionRow] = []
         self.cycles: list[PositionCycleRow] = []
+        self.scope_reads: list[datetime] = []
 
     async def get_position_display_facts(
         self,
@@ -93,9 +94,10 @@ class _SpecRepo:
         return self.cycles
 
     async def get_position_cycle_scopes_by_public_ids(
-        self, cycle_public_ids: Sequence[str]
+        self, cycle_public_ids: Sequence[str], as_of: datetime
     ) -> dict[str, PositionCycleScopeRow]:
         """Return the scope of each configured cycle that was asked for."""
+        self.scope_reads.append(as_of)
         return {
             cycle["public_id"]: {
                 "status": cycle["status"],
@@ -811,12 +813,18 @@ def test_positions_report_protect_eligibility_like_the_trade_routes(
     Then: The operator may protect only A's open cycle and the operatorless
         one (which falls back to the caller's operators, as the route
         does); the admin may protect every open cycle; the viewer, who
-        lacks ``create:orders``, may protect none.
+        lacks ``create:orders``, may protect none. The cycle scopes are read
+    once, at the request's processing time, as the create routes read them.
     """
-    response = _client(_protect_repo(), principal).get("/api/positions")
+    repo = _protect_repo()
+    before = datetime.now(UTC)
+    response = _client(repo, principal).get("/api/positions")
+    after = datetime.now(UTC)
 
     assert response.status_code == 200
     assert _protect_flags(response.json()) == expected
+    assert len(repo.scope_reads) == 1
+    assert before <= repo.scope_reads[0] <= after
 
 
 def test_point_in_time_positions_leave_protect_eligibility_unset() -> None:
@@ -824,11 +832,11 @@ def test_point_in_time_positions_leave_protect_eligibility_unset() -> None:
 
     Given: The same positions,
     When: Positions are listed with ``as_of``,
-    Then: Every ``can_protect`` is null.
+    Then: Every ``can_protect`` is null, and no cycle scope is looked up.
     """
-    response = _client(_protect_repo()).get(
-        "/api/positions", params={"as_of": "2026-12-06T12:00:00Z"}
-    )
+    repo = _protect_repo()
+    response = _client(repo).get("/api/positions", params={"as_of": "2026-12-06T12:00:00Z"})
 
     assert response.status_code == 200
     assert set(_protect_flags(response.json()).values()) == {None}
+    assert repo.scope_reads == []

@@ -288,6 +288,11 @@ async def tradable_wallet_operator_pairs(
 
     Returns:
         The subset of ``pairs`` that passes the trade-plane check.
+
+    Raises:
+        HTTPException: Any non-403 error from the trade-plane check. Only a
+            refusal means "not tradable"; anything else must not turn into a
+            silent ``false`` on a 200 response.
     """
     if not has_effective_permission(
         principal.role,
@@ -302,7 +307,9 @@ async def tradable_wallet_operator_pairs(
             await resolve_tradable_wallets(
                 principal, repo, operator_public_id=operator, wallet_public_id=wallet
             )
-        except HTTPException:
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_403_FORBIDDEN:
+                raise
             continue
         allowed.add((wallet, operator))
     return allowed

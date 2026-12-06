@@ -26,6 +26,7 @@ from snapper.server.scoping import require_tradable_active_wallet
 from snapper.server.scoping import resolve_readable_active_wallet
 from snapper.server.scoping import resolve_readable_wallets
 from snapper.server.scoping import resolve_tradable_wallets
+from snapper.server.scoping import tradable_wallet_operator_pairs
 
 
 def _wallet_row(public_id: str) -> WalletRow:
@@ -818,3 +819,36 @@ class TestResolveReadableActiveWallet:
 
         assert result == "wallet-any"
         mock_repo.list_readable_wallets_for_user.assert_not_called()
+
+
+class TestTradableWalletOperatorPairs:
+    """The batched trade-plane check behind ``can_protect``."""
+
+    @pytest.mark.asyncio
+    async def test_refusal_drops_the_pair_but_other_errors_propagate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a 403 means "not tradable".
+
+        Given: an admin (who holds ``create:orders``) and a trade-plane
+            check that refuses one wallet with 403 and fails another with 503,
+        When: the pairs are checked,
+        Then: the refused pair is dropped from the result, and the 503
+            propagates instead of becoming a silent ``false``.
+        """
+        principal = AuthPrincipal(username="root", role=UserRole.ADMIN)
+        check = AsyncMock(
+            side_effect=HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="no")
+        )
+        monkeypatch.setattr("snapper.server.scoping.resolve_tradable_wallets", check)
+        assert (
+            await tradable_wallet_operator_pairs(principal, AsyncMock(), [("w-1", "op-1")]) == set()
+        )
+        check.assert_awaited_once()
+
+        check.side_effect = HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="down"
+        )
+        with pytest.raises(HTTPException) as error:
+            await tradable_wallet_operator_pairs(principal, AsyncMock(), [("w-2", "op-1")])
+        assert error.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
