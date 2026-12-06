@@ -1713,12 +1713,25 @@ async def test_deadline_step_logs_a_departed_client_at_info(raised: Exception, l
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["accept", "origin"])
-async def test_websocket_endpoint_client_gone_before_handshake_is_quiet(stage: str) -> None:
-    """A client that closes during accept or the origin check is not an ERROR.
+@pytest.mark.parametrize(
+    ("send_error", "close_error"),
+    [
+        (WebSocketDisconnected(), None),
+        (WebSocketDisconnect(code=1006), None),
+        (None, WebSocketDisconnected()),
+        (None, WebSocketDisconnect(code=1006)),
+    ],
+    ids=["send-disconnected", "send-1006", "close-disconnected", "close-1006"],
+)
+async def test_websocket_endpoint_client_gone_during_origin_rejection_is_quiet(
+    send_error: Exception | None, close_error: Exception | None
+) -> None:
+    """A client that leaves while its origin is rejected is not an ERROR.
 
-    Given: A client that disconnects during ``accept`` or during the origin
-        check's rejection send,
+    Given: A disallowed origin, and a client that is gone when the real
+        ``validate_origin`` sends its ``auth_failed`` frame or closes the
+        socket, surfacing as either client-gone type (Starlette turns a
+        transport ``OSError`` into ``WebSocketDisconnect(1006)``),
     When: The endpoint runs,
     Then: It logs at INFO, logs nothing at ERROR, and returns without
         raising into the ASGI server.
@@ -1734,25 +1747,58 @@ async def test_websocket_endpoint_client_gone_before_handshake_is_quiet(stage: s
             manager = ConnectionManagerStub()
             router = create_authenticated_websocket_router(manager)
             websocket = WebSocketStub(
-                headers={"origin": "http://localhost:8000"},
+                headers={"origin": "https://not-allowed.example"},
                 cookies={"access_token": "valid_token"},
                 messages=[],
             )
-            accept_error = WebSocketDisconnected() if stage == "accept" else None
-            origin_error = WebSocketDisconnected() if stage == "origin" else None
             with (
-                patch.object(websocket, "accept", AsyncMock(side_effect=accept_error)),
-                patch(
-                    "snapper.server.authenticated_websocket.validate_origin",
-                    AsyncMock(side_effect=origin_error),
-                ) as mock_validate,
+                patch.object(
+                    websocket, "send_text", AsyncMock(side_effect=send_error)
+                ) as mock_send,
+                patch.object(websocket, "close", AsyncMock(side_effect=close_error)) as mock_close,
                 patch("snapper.server.authenticated_websocket.logger") as mock_logger,
             ):
                 endpoint = router.routes[0].endpoint
                 await endpoint(websocket)
+    assert websocket.accepted is True
+    mock_send.assert_awaited_once()
+    assert mock_close.await_count == (0 if send_error else 1)
     mock_logger.exception.assert_not_called()
-    mock_logger.info.assert_called_once_with("WebSocket closed by the client before the handshake")
-    assert mock_validate.await_count == (0 if stage == "accept" else 1)
+    mock_logger.info.assert_called_once_with(
+        "WebSocket closed by the client during the origin check"
+    )
+    WebSocketAuthManager.clear_instance()
+
+
+@pytest.mark.asyncio
+async def test_websocket_endpoint_lets_accept_failures_propagate() -> None:
+    """An ``accept`` failure is not treated as an ordinary disconnect.
+
+    Starlette never raises the client-gone types from ``accept`` on a fresh
+    socket, and uvicorn already handles a peer lost mid-accept. Swallowing
+    an error there would leave the handshake incomplete, so it must reach
+    the ASGI server.
+
+    Given: An ``accept`` that raises,
+    When: The endpoint runs,
+    Then: The error propagates and the origin check never runs.
+    """
+    WebSocketAuthManager.clear_instance()
+    with patch("snapper.server.authenticated_websocket.get_ws_auth_manager") as mock_auth:
+        mock_auth.return_value = MagicMock()
+        with patch("snapper.server.authenticated_websocket.get_ws_token_service") as mock_token_svc:
+            mock_token_svc.return_value = MagicMock()
+            router = create_authenticated_websocket_router(ConnectionManagerStub())
+            websocket = WebSocketStub(headers={}, cookies={}, messages=[])
+            with (
+                patch.object(websocket, "accept", AsyncMock(side_effect=WebSocketDisconnected())),
+                patch(
+                    "snapper.server.authenticated_websocket.validate_origin", AsyncMock()
+                ) as mock_validate,
+                pytest.raises(WebSocketDisconnected),
+            ):
+                await router.routes[0].endpoint(websocket)
+    mock_validate.assert_not_awaited()
     WebSocketAuthManager.clear_instance()
 
 
