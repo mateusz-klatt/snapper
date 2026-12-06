@@ -22,6 +22,7 @@ from fastapi import WebSocketDisconnect
 from loguru import logger
 from pydantic import TypeAdapter
 from pydantic import ValidationError
+from starlette.websockets import WebSocketDisconnected
 
 from snapper.api.auth.schemas.ws_token import WsTokenPayload
 from snapper.api.auth.services.ws_token_service import WsTokenService
@@ -394,7 +395,7 @@ async def dispatch_messages(
             )
             if not should_continue:
                 break
-    except WebSocketDisconnect:
+    except WebSocketDisconnect, WebSocketDisconnected:
         logger.info(f"WebSocket disconnected for user {username}")
     except Exception as exc:
         logger.exception("WebSocket error: {}", exc)

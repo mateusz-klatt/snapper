@@ -34,6 +34,7 @@ from fastapi import APIRouter
 from fastapi import WebSocket
 from fastapi import WebSocketDisconnect
 from loguru import logger
+from starlette.websockets import WebSocketDisconnected
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
 from snapper.api.auth.services.ws_token_service import get_ws_token_service
@@ -192,7 +193,7 @@ def create_authenticated_websocket_router(manager: WebSocketConnectionManager) -
                 authenticated,
                 db_url=settings.db_url,
             )
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, WebSocketDisconnected):
             logger.info("WebSocket disconnected for user unauthenticated")
         except Exception as exc:
             logger.exception("WebSocket error: {}", exc)

@@ -25,6 +25,7 @@ from fastapi import WebSocket
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from sqlalchemy import select as _select
+from starlette.websockets import WebSocketDisconnected
 
 import snapper.interface.websocket.handlers.auth as auth_handlers
 import snapper.server.authenticated_websocket as auth_ws
@@ -1641,6 +1642,47 @@ async def test_websocket_endpoint_handles_disconnect_during_auth() -> None:
                 await endpoint(websocket)
     assert websocket.accepted
     assert len(manager.disconnected) == 0
+    mock_auth_manager.disconnect.assert_called_once_with(websocket)
+    WebSocketAuthManager.clear_instance()
+
+
+@pytest.mark.asyncio
+async def test_websocket_endpoint_treats_send_after_close_as_disconnect() -> None:
+    """WebSocket endpoint treats a send-after-close as an ordinary disconnect.
+
+    Given: A WebSocket connection from an allowed origin,
+    When: The flow raises Starlette's send-side ``WebSocketDisconnected``
+        because the client already closed,
+    Then: The endpoint logs at INFO, logs nothing at ERROR, and still cleans
+        up the auth-manager entry.
+
+    Regression for #525.
+    """
+    WebSocketAuthManager.clear_instance()
+    with patch("snapper.server.authenticated_websocket.get_ws_auth_manager") as mock_auth:
+        mock_auth_manager = MagicMock()
+        mock_auth.return_value = mock_auth_manager
+        with patch("snapper.server.authenticated_websocket.get_ws_token_service") as mock_token_svc:
+            mock_token_svc.return_value = MagicMock()
+            manager = ConnectionManagerStub()
+            router = create_authenticated_websocket_router(manager)
+            websocket = WebSocketStub(
+                headers={"origin": "http://localhost:8000"},
+                cookies={"access_token": "valid_token"},
+                messages=[],
+            )
+            with (
+                patch(
+                    "snapper.server.authenticated_websocket.authenticate_websocket",
+                    new_callable=AsyncMock,
+                ) as mock_authenticate,
+                patch("snapper.server.authenticated_websocket.logger") as mock_logger,
+            ):
+                mock_authenticate.side_effect = WebSocketDisconnected()
+                endpoint = router.routes[0].endpoint
+                await endpoint(websocket)
+    mock_logger.exception.assert_not_called()
+    mock_logger.info.assert_called_once_with("WebSocket disconnected for user unauthenticated")
     mock_auth_manager.disconnect.assert_called_once_with(websocket)
     WebSocketAuthManager.clear_instance()
 
