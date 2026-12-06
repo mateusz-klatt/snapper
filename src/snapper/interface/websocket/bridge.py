@@ -31,6 +31,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.models import Control
 from snapper.data.repository import get_repository
+from snapper.interface.websocket.client_gone import CLIENT_GONE_ERRORS
 from snapper.interface.websocket.models import SERVER_CONTROL_SEQ
 from snapper.interface.websocket.models import ConnectionStats
 from snapper.interface.websocket.models import SubscriptionStatsSnapshot
@@ -424,6 +425,8 @@ class ZmqWebSocketBridgeService:
                 timestamp=datetime.now(UTC),
             )
             await websocket.send_text(error_response.model_dump_json())
+        except CLIENT_GONE_ERRORS:
+            logger.info("WebSocket closed before the invalid-topic error")
         except Exception as e:
             logger.exception(f"Failed to send error to client: {e}")
         await self._record_bridge_control(

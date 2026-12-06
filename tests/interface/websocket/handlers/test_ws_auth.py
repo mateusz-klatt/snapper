@@ -83,6 +83,7 @@ from snapper.interface.websocket.handlers.auth import AUTH_TIMEOUT_SECONDS
 from snapper.interface.websocket.handlers.auth import REAUTH_GRACE_PERIOD
 from snapper.interface.websocket.handlers.auth import REAUTH_WARN_OFFSET
 from snapper.interface.websocket.handlers.auth import AuthResult
+from snapper.interface.websocket.handlers.auth import _run_deadline_step
 from snapper.interface.websocket.handlers.auth import authenticate_websocket
 from snapper.interface.websocket.handlers.auth import create_deadline_tasks
 from snapper.interface.websocket.handlers.auth import handle_reauth
@@ -1684,6 +1685,74 @@ async def test_websocket_endpoint_treats_send_after_close_as_disconnect() -> Non
     mock_logger.exception.assert_not_called()
     mock_logger.info.assert_called_once_with("WebSocket disconnected for user unauthenticated")
     mock_auth_manager.disconnect.assert_called_once_with(websocket)
+    WebSocketAuthManager.clear_instance()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "level"),
+    [(WebSocketDisconnected(), "info"), (WebSocketDisconnect(), "info"), (OSError("io"), "error")],
+)
+async def test_deadline_step_logs_a_departed_client_at_info(raised: Exception, level: str) -> None:
+    """A deadline step whose client already left logs INFO; other failures ERROR.
+
+    Given: A warning or expiry step that raises,
+    When: The deadline wrapper runs it,
+    Then: A client-gone error is logged at INFO and any other error at ERROR,
+        and neither propagates.
+    """
+
+    async def step() -> None:
+        raise raised
+
+    with patch("snapper.interface.websocket.handlers.auth.logger") as mock_logger:
+        await _run_deadline_step(step, "send reauth warning")
+    assert getattr(mock_logger, level).call_count == 1
+    other = "error" if level == "info" else "info"
+    assert getattr(mock_logger, other).call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["accept", "origin"])
+async def test_websocket_endpoint_client_gone_before_handshake_is_quiet(stage: str) -> None:
+    """A client that closes during accept or the origin check is not an ERROR.
+
+    Given: A client that disconnects during ``accept`` or during the origin
+        check's rejection send,
+    When: The endpoint runs,
+    Then: It logs at INFO, logs nothing at ERROR, and returns without
+        raising into the ASGI server.
+
+    Regression for #525 (ordinary disconnects must not reach uvicorn's
+    "Exception in ASGI application" ERROR log).
+    """
+    WebSocketAuthManager.clear_instance()
+    with patch("snapper.server.authenticated_websocket.get_ws_auth_manager") as mock_auth:
+        mock_auth.return_value = MagicMock()
+        with patch("snapper.server.authenticated_websocket.get_ws_token_service") as mock_token_svc:
+            mock_token_svc.return_value = MagicMock()
+            manager = ConnectionManagerStub()
+            router = create_authenticated_websocket_router(manager)
+            websocket = WebSocketStub(
+                headers={"origin": "http://localhost:8000"},
+                cookies={"access_token": "valid_token"},
+                messages=[],
+            )
+            accept_error = WebSocketDisconnected() if stage == "accept" else None
+            origin_error = WebSocketDisconnected() if stage == "origin" else None
+            with (
+                patch.object(websocket, "accept", AsyncMock(side_effect=accept_error)),
+                patch(
+                    "snapper.server.authenticated_websocket.validate_origin",
+                    AsyncMock(side_effect=origin_error),
+                ) as mock_validate,
+                patch("snapper.server.authenticated_websocket.logger") as mock_logger,
+            ):
+                endpoint = router.routes[0].endpoint
+                await endpoint(websocket)
+    mock_logger.exception.assert_not_called()
+    mock_logger.info.assert_called_once_with("WebSocket closed by the client before the handshake")
+    assert mock_validate.await_count == (0 if stage == "accept" else 1)
     WebSocketAuthManager.clear_instance()
 
 

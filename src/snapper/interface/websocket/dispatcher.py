@@ -18,11 +18,9 @@ from typing import Any
 from uuid import uuid7
 
 from fastapi import WebSocket
-from fastapi import WebSocketDisconnect
 from loguru import logger
 from pydantic import TypeAdapter
 from pydantic import ValidationError
-from starlette.websockets import WebSocketDisconnected
 
 from snapper.api.auth.schemas.ws_token import WsTokenPayload
 from snapper.api.auth.services.ws_token_service import WsTokenService
@@ -34,6 +32,7 @@ from snapper.core.redact import redact
 from snapper.data.models import Control
 from snapper.data.models import Telemetry
 from snapper.data.repository import get_repository
+from snapper.interface.websocket.client_gone import CLIENT_GONE_ERRORS
 from snapper.interface.websocket.connection_manager import WebSocketConnectionManager
 from snapper.interface.websocket.gap_detection import WsClientGapDetector
 from snapper.interface.websocket.handlers.auth import handle_reauth
@@ -395,7 +394,7 @@ async def dispatch_messages(
             )
             if not should_continue:
                 break
-    except WebSocketDisconnect, WebSocketDisconnected:
+    except CLIENT_GONE_ERRORS:
         logger.info(f"WebSocket disconnected for user {username}")
     except Exception as exc:
         logger.exception("WebSocket error: {}", exc)
@@ -406,7 +405,10 @@ async def dispatch_messages(
             public_id=str(uuid7()),
             timestamp=datetime.now(UTC),
         )
-        await websocket.send_text(error_msg.model_dump_json())
+        try:
+            await websocket.send_text(error_msg.model_dump_json())
+        except CLIENT_GONE_ERRORS:
+            logger.info(f"WebSocket closed before the error frame for user {username}")
         await _record_ws_control(
             db_url,
             manager.tracker,
