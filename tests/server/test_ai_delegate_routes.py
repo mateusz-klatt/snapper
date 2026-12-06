@@ -7,6 +7,7 @@ routes against a real in-memory SQLite DB so the SCD2 + caps
 
 import asyncio
 import json as _json_mod
+import uuid
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta as _td
@@ -957,6 +958,79 @@ class TestDelegateReadScopes:
         )
         assert detailed_any.token_expires_at is None
         assert await service.list_delegates(owner_public_id="nobody-x") == []
+
+    @pytest.mark.asyncio
+    async def test_token_expiry_rules_and_write_responses(
+        self,
+        repo: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Only unrevoked access tokens count, the latest wins, and writes report it.
+
+        Given: A delegate whose create response carried its minted token's
+            expiry, then a later refresh row, a later second access row, and
+            for another delegate only an expired but unrevoked access row,
+        When: Both are read through the membership detail and the global
+            detail, and the first one's caps are updated,
+        Then: The refresh row is ignored, the later access row wins, the
+            expired one is reported as a past timestamp (not null), and the
+            caps-update response carries the same expiry.
+        """
+        await _seed_owner(repo, public_id="manager-y", username="manager-y")
+        service = DelegateService(repository=repo, token_manager=_fresh_manager())
+        monkeypatch.setattr(
+            "snapper.application.ai_delegates.service._now_for_join",
+            lambda: datetime.now(UTC) + _td(minutes=1),
+        )
+        owner = _make_owner_principal("manager-y", operator_public_id="operator-y")
+        created = await service.create_delegate(
+            owner=owner, body=DelegateCreateBody(label="Rotating", caps=DelegateCapsBody())
+        )
+        stale = await service.create_delegate(
+            owner=owner, body=DelegateCreateBody(label="Stale", caps=DelegateCapsBody())
+        )
+        minted = created.delegate.token_expires_at
+        assert minted is not None
+        now = datetime.now(UTC)
+        latest = now + _td(days=100)
+        expired = now - _td(days=1)
+        async with repo.session() as session:
+            for token_type, expires_at in (
+                ("refresh", now + _td(days=120)),
+                (TOKEN_TYPE_ACCESS, latest),
+            ):
+                session.add(
+                    UserActiveToken(
+                        public_id=str(uuid.uuid7()),
+                        user_public_id=created.delegate.public_id,
+                        jti=str(uuid.uuid4()),
+                        token_hash=hash_token(str(uuid.uuid4())),
+                        token_type=token_type,
+                        issued_at=now,
+                        expires_at=expires_at,
+                    )
+                )
+            await session.execute(
+                _up(UserActiveToken)
+                .where(UserActiveToken.user_public_id == stale.delegate.public_id)
+                .values(expires_at=expired)
+            )
+            await session.commit()
+
+        by_membership = await service.get_delegate(
+            public_id=created.delegate.public_id, operator_public_ids=["operator-y"]
+        )
+        by_global = await service.get_any_delegate(stale.delegate.public_id)
+        updated = await service.update_caps(
+            public_id=created.delegate.public_id,
+            owner_public_id="manager-y",
+            body=DelegateCapsUpdateBody(caps=DelegateCapsBody(max_open_orders=3)),
+        )
+
+        assert minted - now > _td(days=89)
+        assert by_membership.token_expires_at == latest
+        assert by_global.token_expires_at == expired
+        assert updated.token_expires_at == latest
 
     @pytest.mark.asyncio
     async def test_read_scope_lists_and_gets_matching_operator_delegates(
@@ -2310,6 +2384,7 @@ class TestRouteHandlers:
             created_at=datetime.now(UTC),
             is_active=True,
             caps=DelegateCapsBody(),
+            token_expires_at=datetime.now(UTC) + _td(days=30),
         )
 
         class _FoundService:
@@ -2341,6 +2416,7 @@ class TestRouteHandlers:
             _csrf=None,
         )
         assert response.payload.is_active is False
+        assert response.payload.token_expires_at is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("conflict", [False, True])

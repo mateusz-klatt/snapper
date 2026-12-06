@@ -373,7 +373,7 @@ class DelegateService:
             identity.user_row.username,
         )
         return DelegateCreatedPayload(
-            delegate=identity.delegate,
+            delegate=identity.delegate.model_copy(update={"token_expires_at": pat.expires_at}),
             access_token=pat.access_token,
             expires_in=pat.expires_in,
         )
@@ -913,11 +913,17 @@ class DelegateService:
                 bus_time=now,
             )
             await session.commit()
-        return self._delegate_read_from_rows(
-            user_row=user_row,
-            caps_row=refreshed,
-            label=self._label_from_username(user_row.username),
-        )
+            (delegate,) = await self._with_token_expiry(
+                session,
+                [
+                    self._delegate_read_from_rows(
+                        user_row=user_row,
+                        caps_row=refreshed,
+                        label=self._label_from_username(user_row.username),
+                    )
+                ],
+            )
+        return delegate
 
     @staticmethod
     async def _guard_proliferation(session: AsyncSession, owner_public_id: str) -> None:

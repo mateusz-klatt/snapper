@@ -132,9 +132,12 @@ class DelegateRead(StrictBody):
         is_active: Flipped to ``False`` on
             ``POST /api/ai-delegates/{id}/deactivate``.
         caps: Current trading caps (always populated).
-        token_expires_at: Expiry of the delegate's latest unrevoked access
-            token, so clients can warn before the MCP client is cut off.
-            None when the delegate has no live token record.
+        token_expires_at: Expiry of the delegate's latest unrevoked
+            personal access token, so clients can warn before the MCP client
+            is cut off. A past value means that token has already expired.
+            None means no unrevoked access token is recorded: the delegate
+            was deactivated, every token was revoked, or it connects only
+            through OAuth, whose tokens are not tracked here.
     """
 
     public_id: str
