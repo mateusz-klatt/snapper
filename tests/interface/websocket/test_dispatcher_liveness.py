@@ -13,10 +13,12 @@ from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 from fastapi import WebSocket
 from fastapi import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnected
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
 from snapper.auth.domain.roles import UserRole
@@ -168,3 +170,82 @@ async def test_dispatch_ping_routes_through_liveness_hook() -> None:
     assert len(websocket.sent) == 1
     assert json.loads(websocket.sent[0])["type"] == "pong"
     ws_auth_manager.on_client_ping.assert_awaited_once_with(user)
+
+
+class ClosedOnSendWebSocket(RecordingWebSocket):
+    """Fake WebSocket whose client closed before the server could send."""
+
+    def __init__(self, messages: list[str]) -> None:
+        """Initialize the instance with queued client frames."""
+        super().__init__(messages=messages)
+        self.send_attempts = 0
+
+    async def send_text(self, data: str) -> None:
+        """Raise Starlette's send-after-close error, as a closed socket does."""
+        self.send_attempts += 1
+        raise WebSocketDisconnected()
+
+
+@pytest.mark.asyncio
+async def test_send_after_client_close_is_a_quiet_disconnect() -> None:
+    """Verify a client closing mid-ping ends the loop without an ERROR or a reply.
+
+    Given: A delegate whose client closed while a ping was in flight, so the
+        pong send raises Starlette's ``WebSocketDisconnected``,
+    When: dispatch_messages handles the ping,
+    Then: The loop ends at INFO, nothing is logged at ERROR, and no error
+        frame is sent to the closed socket.
+
+    Regression for #525: the send-side exception fell into the generic
+    handler, which logged ``WebSocket error`` and then tried to send an error
+    reply to the same closed socket, raising a second time.
+    """
+    websocket = ClosedOnSendWebSocket(messages=[_ping_payload()])
+    manager = StubConnectionManager()
+    ws_auth_manager = MagicMock(
+        on_client_ping=AsyncMock(),
+        get_authenticated_user=MagicMock(return_value=_delegate_principal()),
+    )
+    with patch("snapper.interface.websocket.dispatcher.logger") as mock_logger:
+        await dispatch_messages(
+            cast(WebSocket, websocket),
+            cast(WebSocketConnectionManager, manager),
+            cast(WebSocketAuthManager, ws_auth_manager),
+            cast(WsTokenService, MagicMock()),
+        )
+    assert websocket.send_attempts == 1
+    mock_logger.exception.assert_not_called()
+    mock_logger.info.assert_called_once_with("WebSocket disconnected for user delegate-x")
+
+
+@pytest.mark.asyncio
+async def test_error_frame_to_a_closed_client_still_records_the_control_row() -> None:
+    """Verify a genuine error is still recorded when its error frame cannot be sent.
+
+    Given: A message whose handling raises a real server error, and a client
+        that closed before the error frame could be sent,
+    When: dispatch_messages handles it,
+    Then: The error is logged once at ERROR, the failed error-frame send is
+        logged at INFO instead of raising, and the control row is recorded.
+    """
+    websocket = ClosedOnSendWebSocket(messages=[_ping_payload()])
+    manager = StubConnectionManager()
+    ws_auth_manager = MagicMock(
+        get_authenticated_user=MagicMock(side_effect=RuntimeError("registry broken")),
+    )
+    with (
+        patch("snapper.interface.websocket.dispatcher.logger") as mock_logger,
+        patch(
+            "snapper.interface.websocket.dispatcher._record_ws_control", AsyncMock()
+        ) as mock_record,
+    ):
+        await dispatch_messages(
+            cast(WebSocket, websocket),
+            cast(WebSocketConnectionManager, manager),
+            cast(WebSocketAuthManager, ws_auth_manager),
+            cast(WsTokenService, MagicMock()),
+        )
+    assert websocket.send_attempts == 1
+    mock_logger.exception.assert_called_once()
+    mock_logger.info.assert_called_once()
+    mock_record.assert_awaited_once()

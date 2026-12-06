@@ -32,7 +32,6 @@ Example:
 
 from fastapi import APIRouter
 from fastapi import WebSocket
-from fastapi import WebSocketDisconnect
 from loguru import logger
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
@@ -43,6 +42,7 @@ from snapper.config.settings import get_settings
 from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
 from snapper.interface.websocket.bridge import ZmqWebSocketBridgeService
+from snapper.interface.websocket.client_gone import CLIENT_GONE_ERRORS
 from snapper.interface.websocket.connection_manager import WebSocketConnectionManager
 from snapper.interface.websocket.dispatcher import dispatch_messages
 from snapper.interface.websocket.dispatcher import send_auth_complete
@@ -173,11 +173,15 @@ def create_authenticated_websocket_router(manager: WebSocketConnectionManager) -
 
     @router.websocket("/ws")
     async def authenticated_websocket_endpoint(websocket: WebSocket) -> None:
-        await websocket.accept()
         allowed_origins = _resolve_allowed_origins(
             websocket, static_allowed_origins, settings.server_port
         )
-        if not await validate_origin(websocket, allowed_origins, manager.tracker):
+        try:
+            await websocket.accept()
+            if not await validate_origin(websocket, allowed_origins, manager.tracker):
+                return
+        except CLIENT_GONE_ERRORS:
+            logger.info("WebSocket closed by the client before the handshake")
             return
         _ensure_zmq_bridge(manager)
         authenticated: list[bool] = [False]
@@ -192,7 +196,7 @@ def create_authenticated_websocket_router(manager: WebSocketConnectionManager) -
                 authenticated,
                 db_url=settings.db_url,
             )
-        except WebSocketDisconnect:
+        except CLIENT_GONE_ERRORS:
             logger.info("WebSocket disconnected for user unauthenticated")
         except Exception as exc:
             logger.exception("WebSocket error: {}", exc)
