@@ -601,6 +601,12 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
             UI clients can wallet-scope the position list without an
             extra position-cycle join (the wallet-scoped position-cycle
             join shortcut).
+        can_protect: Whether the caller may arm a bracket or trailing stop on
+            this position's cycle right now: true only when the cycle is
+            open, the caller holds ``create:orders``, and the cycle's wallet
+            and operator pass the same trade-plane check those routes
+            enforce. Set only on current ``GET /positions`` reads; None on
+            published events and point-in-time reads.
         is_dust: Inherited display flag. True when a non-zero quantity
             lot-rounds to zero, the lot-rounded absolute quantity is
             below the venue minimum order size, or the USD notional is
@@ -629,6 +635,7 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
     source_venue_event_id: int | None = None
     position_cycle_public_id: str | None = None
     wallet_public_id: str = ""
+    can_protect: bool | None = None
 
 
 class AccountBalanceEntry(StrictBody):

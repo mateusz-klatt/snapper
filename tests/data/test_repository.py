@@ -13319,3 +13319,53 @@ async def test_get_owned_idempotency_keys_takes_the_newest_matching_create_comma
     keys = await r.get_owned_idempotency_keys([order], _KEY_OWNER, at + timedelta(seconds=1))
 
     assert keys == {order: "key-new"}
+
+
+@pytest.mark.asyncio
+async def test_get_position_cycle_scopes_by_public_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Batch scope lookup returns each current cycle's status, wallet and operator.
+
+    Given: an open and a closed cycle, a chunk size of 1, and a duplicate and
+        an unknown id in the request,
+    When: get_position_cycle_scopes_by_public_ids resolves them, and is also
+        called with no ids,
+    Then: both cycles come back with their stored scope across two chunks,
+        the unknown id is omitted, no ids returns {}, and a read before the
+        version's timestamp sees nothing, as ``where_active`` requires.
+    """
+    monkeypatch.setattr("snapper.data.repository._POSITION_CYCLE_LOOKUP_CHUNK_SIZE", 1)
+    r, _, inst_pid = await _seed_full_repo(tmp_path)
+    now = datetime(2024, 1, 1, tzinfo=UTC)
+    pids: dict[str, str] = {}
+    for seq, cycle_status in enumerate(("open", "closed"), start=1):
+        _, pids[cycle_status] = await r.insert_position_cycle(
+            _make_cycle_row(
+                instrument_public_id=inst_pid,
+                shard_key=f"kraken.BTC-USD.live.scope{seq}",
+                status=cycle_status,
+                opened_at=now,
+                timestamp=now,
+                sequence_id=seq,
+            )
+        )
+    stored = await r.get_position_cycle_by_public_id(pids["open"], as_of=now)
+    assert stored is not None
+
+    result = await r.get_position_cycle_scopes_by_public_ids(
+        [pids["open"], pids["closed"], pids["open"], "nonexistent"], now
+    )
+
+    assert set(result) == {pids["open"], pids["closed"]}
+    assert result[pids["open"]] == {
+        "status": "open",
+        "wallet_public_id": stored["wallet_public_id"],
+        "operator_public_id": stored["operator_public_id"],
+    }
+    assert result[pids["closed"]]["status"] == "closed"
+    assert await r.get_position_cycle_scopes_by_public_ids([], now) == {}
+    before = await r.get_position_cycle_scopes_by_public_ids(
+        [pids["open"]], now - timedelta(seconds=1)
+    )
+    assert before == {}

@@ -529,6 +529,7 @@ from snapper.data.repository_types import PortfolioReconciliationReadContextRow
 from snapper.data.repository_types import PortfolioReconciliationStateRow
 from snapper.data.repository_types import PositionCycleInsertRow
 from snapper.data.repository_types import PositionCycleRow
+from snapper.data.repository_types import PositionCycleScopeRow
 from snapper.data.repository_types import PositionDisplayFactRow
 from snapper.data.repository_types import PositionProjectionUpsertRow
 from snapper.data.repository_types import PositionRow
@@ -9410,6 +9411,29 @@ class Repository(ABC):
 
         Returns:
             Mapping of cycle public_id -> status for cycles active at ``as_of``.
+        """
+        ...
+
+    @abstractmethod
+    async def get_position_cycle_scopes_by_public_ids(
+        self, cycle_public_ids: Sequence[str], as_of: datetime
+    ) -> dict[str, PositionCycleScopeRow]:
+        """Return the status, wallet and operator of each given cycle at ``as_of``.
+
+        Feeds the per-position ``can_protect`` projection on
+        ``GET /positions``, which mirrors the bracket and trailing-stop
+        routes' trade-plane check for every listed cycle in one query. It
+        reads with ``where_active(as_of)``, the predicate
+        ``get_position_cycle_by_public_id`` uses for those routes, so a tip
+        version stamped ahead of the API clock is judged the same way.
+
+        Args:
+            cycle_public_ids: Cycle public identifiers to resolve.
+            as_of: Point in time of the read.
+
+        Returns:
+            Mapping of cycle public ID to its scope at ``as_of``. Cycles
+            without a version active then are absent.
         """
         ...
 
@@ -38558,6 +38582,34 @@ class SQLAlchemyRepository(Repository):
                 result.update(rows)
         return result
 
+    async def get_position_cycle_scopes_by_public_ids(
+        self, cycle_public_ids: Sequence[str], as_of: datetime
+    ) -> dict[str, PositionCycleScopeRow]:
+        """Return the status, wallet and operator of each given cycle at ``as_of``."""
+        wanted = sorted(set(cycle_public_ids))
+        result: dict[str, PositionCycleScopeRow] = {}
+        async with self.session() as s:
+            for offset in range(0, len(wanted), _POSITION_CYCLE_LOOKUP_CHUNK_SIZE):
+                chunk = wanted[offset : offset + _POSITION_CYCLE_LOOKUP_CHUNK_SIZE]
+                rows = await s.execute(
+                    select(
+                        PositionCycle.public_id,
+                        PositionCycle.status,
+                        PositionCycle.wallet_public_id,
+                        PositionCycle.operator_public_id,
+                    ).where(
+                        PositionCycle.public_id.in_(chunk),
+                        *where_active(PositionCycle, as_of),
+                    )
+                )
+                for public_id, cycle_status, wallet, operator in rows.all():
+                    result[public_id] = {
+                        "status": cycle_status,
+                        "wallet_public_id": wallet,
+                        "operator_public_id": operator,
+                    }
+        return result
+
     async def flip_position_cycle(
         self,
         close_cycle_public_id: str,
@@ -43226,7 +43278,8 @@ class SQLAlchemyRepository(Repository):
         Joins ``Instrument`` + ``Symbol`` so the returned rows carry the
         resolved ``instrument`` ticker and the raw ``signal_envelope``
         payload (``thesis`` + signal metadata), giving the inbox enough
-        context to render a row without a follow-up read.
+        context to render a row without a follow-up read, plus the
+        ``instrument_public_id`` the route needs for its scope re-check.
         """
         predicates = [
             AiReview.selected_delegate_public_id == selected_delegate_public_id,
@@ -43248,6 +43301,7 @@ class SQLAlchemyRepository(Repository):
                         AiReview.fanout_after,
                         Symbol.native_symbol,
                         AiReview.signal_envelope,
+                        AiReview.instrument_public_id,
                     )
                     .outerjoin(
                         Instrument,
@@ -43281,6 +43335,7 @@ class SQLAlchemyRepository(Repository):
                         "fanout_after": r[6],
                         "instrument": r[7],
                         "signal_envelope": r[8],
+                        "instrument_public_id": str(r[9]),
                     },
                 )
                 for r in rows
