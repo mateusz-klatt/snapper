@@ -1069,14 +1069,21 @@ class TestSubscribeWebsocket:
         Given: A WebSocket already closed by its client, so the error frame
             send raises ``WebSocketDisconnected``,
         When: It subscribes to an invalid topic,
-        Then: Returns False and logs at INFO, not ERROR.
+        Then: Returns False, logs at INFO, not ERROR, and still records the
+            invalid-topic control row.
         """
         mock_websocket.send_text = AsyncMock(side_effect=WebSocketDisconnected())
-        with patch("snapper.interface.websocket.bridge.logger") as mock_logger:
+        with (
+            patch("snapper.interface.websocket.bridge.logger") as mock_logger,
+            patch.object(bridge, "_record_bridge_control", AsyncMock()) as mock_record,
+        ):
             result = await bridge.subscribe_websocket(mock_websocket, "invalid.unknown.topic")
         assert result is False
         mock_logger.exception.assert_not_called()
         mock_logger.info.assert_called_with("WebSocket closed before the invalid-topic error")
+        mock_record.assert_awaited_once_with(
+            "zmq_subscribe", "error", detail="Invalid topic: invalid.unknown.topic"
+        )
 
     @pytest.mark.asyncio
     async def test_subscribe_websocket_already_subscribed(

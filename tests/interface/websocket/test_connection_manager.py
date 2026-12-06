@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from fastapi import WebSocket
 from pydantic import BaseModel
+from starlette.websockets import WebSocketDisconnect
 from starlette.websockets import WebSocketDisconnected
 
 from snapper.interface.websocket.connection_manager import WebSocketConnectionManager
@@ -772,23 +773,38 @@ class TestClientGone:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ["personal", "broadcast", "topic", "response"])
+    @pytest.mark.parametrize(
+        ("error", "client_gone"),
+        [
+            (WebSocketDisconnected(), True),
+            (WebSocketDisconnect(code=1006), True),
+            (RuntimeError("send failed"), False),
+        ],
+        ids=["send-after-close", "peer-dropped", "genuine-error"],
+    )
     async def test_send_to_a_closed_client_disconnects_quietly(
         self,
         connection_manager: WebSocketConnectionManager,
         mock_websocket: Mock,
         operation: str,
+        error: Exception,
+        client_gone: bool,
     ) -> None:
-        """Drop a closed client at INFO from every send path.
+        """Drop a departed client at INFO, and any other failure at ERROR.
 
-        Given: A connected client subscribed to a topic whose socket is
-            already closed, so ``send_text`` raises ``WebSocketDisconnected``,
+        Given: A connected client subscribed to a topic whose ``send_text``
+            raises either a client-gone error (send after close, or a peer
+            drop surfaced as ``WebSocketDisconnect(1006)``) or a genuine
+            ``RuntimeError``,
         When: A personal message, a broadcast, a topic message or a response
             is sent,
-        Then: The client is disconnected and nothing is logged at ERROR.
+        Then: The client is disconnected either way; a client-gone error
+            logs nothing at ERROR, while a genuine error is still logged
+            with ``logger.exception``.
         """
         await connection_manager.connect(mock_websocket)
         connection_manager.subscribe_client(mock_websocket, "market.test")
-        mock_websocket.send_text.side_effect = WebSocketDisconnected()
+        mock_websocket.send_text.side_effect = error
         message = MockMessage(type="test")
         with patch("snapper.interface.websocket.connection_manager.logger") as mock_logger:
             if operation == "personal":
@@ -800,8 +816,7 @@ class TestClientGone:
             else:
                 await connection_manager.send_response(mock_websocket, message)
         assert mock_websocket not in connection_manager.active_connections
-        mock_logger.exception.assert_not_called()
-        mock_logger.info.assert_called()
+        assert mock_logger.exception.called is not client_gone
 
     @pytest.mark.asyncio
     async def test_cleanup_of_an_already_closed_client_is_quiet(

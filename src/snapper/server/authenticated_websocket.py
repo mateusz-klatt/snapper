@@ -176,12 +176,12 @@ def create_authenticated_websocket_router(manager: WebSocketConnectionManager) -
         allowed_origins = _resolve_allowed_origins(
             websocket, static_allowed_origins, settings.server_port
         )
+        await websocket.accept()
         try:
-            await websocket.accept()
             if not await validate_origin(websocket, allowed_origins, manager.tracker):
                 return
         except CLIENT_GONE_ERRORS:
-            logger.info("WebSocket closed by the client before the handshake")
+            logger.info("WebSocket closed by the client during the origin check")
             return
         _ensure_zmq_bridge(manager)
         authenticated: list[bool] = [False]
