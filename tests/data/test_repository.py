@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from types import TracebackType
 from typing import Any
+from typing import NamedTuple
 from typing import Unpack
 from typing import cast
 from unittest.mock import AsyncMock
@@ -13171,18 +13172,25 @@ async def _insert_keyed_plan(
     return pid
 
 
+class _CommandShape(NamedTuple):
+    """Routing fields of a seeded trade command; defaults match the seeded order."""
+
+    command_type: str = "create"
+    mode: str = "live"
+    exchange: str = "kraken"
+    wallet_public_id: str = _TEST_WALLET_A
+
+
 async def _insert_create_command(
     r: SQLAlchemyRepository,
     *,
     client_order_id: str,
     plan_public_id: str,
     at: datetime,
-    wallet_public_id: str = _TEST_WALLET_A,
-    command_type: str = "create",
-    mode: str = "live",
-    exchange: str = "kraken",
+    shape: _CommandShape = _CommandShape(),
 ) -> None:
     """Insert a trade command that links an order's client ID to a plan."""
+    command_type, mode, exchange, wallet_public_id = shape
     async with r.session() as s:
         s.add(
             TradeCommand(
@@ -13258,7 +13266,9 @@ async def test_get_owned_idempotency_keys_resolves_through_the_create_command(
             client_order_id=f"cid-{seq}",
             plan_public_id=plans.get(name, plans["own"]),
             at=at,
-            wallet_public_id=_TEST_WALLET_B if name == "foreign" else _TEST_WALLET_A,
+            shape=_CommandShape(
+                wallet_public_id=_TEST_WALLET_B if name == "foreign" else _TEST_WALLET_A
+            ),
         )
     as_of = at + timedelta(seconds=1)
 
@@ -13303,9 +13313,7 @@ async def test_get_owned_idempotency_keys_takes_the_newest_matching_create_comma
             client_order_id="cid-60",
             plan_public_id=plan,
             at=at + timedelta(milliseconds=offset),
-            command_type=command_type,
-            mode=mode,
-            exchange=exchange,
+            shape=_CommandShape(command_type=command_type, mode=mode, exchange=exchange),
         )
 
     keys = await r.get_owned_idempotency_keys([order], _KEY_OWNER, at + timedelta(seconds=1))
