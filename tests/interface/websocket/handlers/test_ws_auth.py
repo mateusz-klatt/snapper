@@ -1713,11 +1713,25 @@ async def test_deadline_step_logs_a_departed_client_at_info(raised: Exception, l
 
 
 @pytest.mark.asyncio
-async def test_websocket_endpoint_client_gone_during_origin_rejection_is_quiet() -> None:
+@pytest.mark.parametrize(
+    ("send_error", "close_error"),
+    [
+        (WebSocketDisconnected(), None),
+        (WebSocketDisconnect(code=1006), None),
+        (None, WebSocketDisconnected()),
+        (None, WebSocketDisconnect(code=1006)),
+    ],
+    ids=["send-disconnected", "send-1006", "close-disconnected", "close-1006"],
+)
+async def test_websocket_endpoint_client_gone_during_origin_rejection_is_quiet(
+    send_error: Exception | None, close_error: Exception | None
+) -> None:
     """A client that leaves while its origin is rejected is not an ERROR.
 
-    Given: A disallowed origin, and a client already gone when the real
-        ``validate_origin`` sends its ``auth_failed`` frame,
+    Given: A disallowed origin, and a client that is gone when the real
+        ``validate_origin`` sends its ``auth_failed`` frame or closes the
+        socket, surfacing as either client-gone type (Starlette turns a
+        transport ``OSError`` into ``WebSocketDisconnect(1006)``),
     When: The endpoint runs,
     Then: It logs at INFO, logs nothing at ERROR, and returns without
         raising into the ASGI server.
@@ -1739,14 +1753,16 @@ async def test_websocket_endpoint_client_gone_during_origin_rejection_is_quiet()
             )
             with (
                 patch.object(
-                    websocket, "send_text", AsyncMock(side_effect=WebSocketDisconnected())
+                    websocket, "send_text", AsyncMock(side_effect=send_error)
                 ) as mock_send,
+                patch.object(websocket, "close", AsyncMock(side_effect=close_error)) as mock_close,
                 patch("snapper.server.authenticated_websocket.logger") as mock_logger,
             ):
                 endpoint = router.routes[0].endpoint
                 await endpoint(websocket)
     assert websocket.accepted is True
     mock_send.assert_awaited_once()
+    assert mock_close.await_count == (0 if send_error else 1)
     mock_logger.exception.assert_not_called()
     mock_logger.info.assert_called_once_with(
         "WebSocket closed by the client during the origin check"
