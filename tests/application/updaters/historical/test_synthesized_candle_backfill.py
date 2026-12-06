@@ -542,6 +542,7 @@ async def test_flush_retries_lock_timeout_instead_of_aborting(
     backoff = AsyncMock()
     monkeypatch.setattr(repo, "upsert_candles", flaky_upsert)
     monkeypatch.setattr(candle_write_retry_module, "sleep", backoff)
+    monkeypatch.setattr(candle_write_retry_module, "random", lambda: 0.5)
     service = _make_service(["BTC-USD"], False, end=_dt(5))
 
     await _run_service(service, repo)
