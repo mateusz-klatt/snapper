@@ -58,7 +58,7 @@ The `Default` column reflects the Pydantic defaults on
 the server / encryption / ZMQ / coordinator / trade-safety rows. The
 observability rows further down (`SYSTEM_METRICS_*`, `RETENTION_*`,
 `DB_METRICS_*`, `DB_POOL_*`, `TRADE_INTEGRITY_*`,
-`SNAPPER_*_PROBE`) and the notify-sidecar
+`SNAPPER_*_PROBE`), `SNAPPER_LOG_FILE`, and the notify-sidecar
 `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` row are NOT loaded
 through that class.
 `application/system_metrics/snapshotter.py` and
@@ -187,6 +187,12 @@ underlying snapshots and the retention window math.
 The two probe variables flush one log line roughly every 10 seconds
 with per-stage `count`, `rate`, `p50`, `p95`, `p99`, and `max`.
 Leave them unset outside targeted throughput investigations.
+
+### Logging
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `SNAPPER_LOG_FILE` | `data/log/<service>/<service>.log` | Optional `.log` file path override read from the process environment at CLI/subprocess startup (`src/snapper/utils/logging.py`). Unset selects the per-service path (such as `data/log/snapper/snapper.log`). Host-side CLI runs against container-owned `data/log/` directories can point this at a writable path such as `/tmp/snapper.log`. Invalid or traversal-bearing values fall back to the per-service default. If the resolved path cannot be created or opened for append, Snapper logs one warning to `stderr` and continues with console logging only. |
 
 ### Indicators
 
@@ -851,6 +857,9 @@ DB_METRICS_DISABLED=false
 # Publisher hot-path probes, disabled by default
 # SNAPPER_TICK_PROBE=1
 # SNAPPER_TRADE_PROBE=1
+
+# Logging file override (unset keeps per-service data/log/<service>/<service>.log)
+# SNAPPER_LOG_FILE=/tmp/snapper.log
 ```
 
 ## Accessing Configuration in Code

@@ -40,6 +40,7 @@ import zlib
 from collections.abc import Callable
 from collections.abc import Mapping
 from typing import Any
+from typing import Final
 from typing import Protocol
 from typing import cast
 
@@ -55,6 +56,7 @@ __all__ = [
     "resolve_subprocess_logfile",
     "LOGFILE_ENV_VAR",
     "DEFAULT_LOGFILE",
+    "ENV_VARS",
 ]
 _MSG_ONLY_FMT = "{message}"
 _RESET = "\033[0m"
@@ -405,15 +407,34 @@ def _colorized_stderr_sink(message: Any) -> None:
     print(formatted, end="", file=sys.stderr)
 
 
-def _add_file_logging(level: str, logfile: str, *, diagnose: bool) -> None:
-    """Add an append-only file sink.
+def _add_file_logging(level: str, logfile: str, *, diagnose: bool) -> bool:
+    """Add an append-only file sink when the destination is writable.
+
+    Probes parent-directory creation and append open at setup time so an
+    unwritable logfile (for example a container-owned ``data/log/...``
+    file accessed by an unprivileged host CLI user) emits a single
+    warning to ``sys.stderr`` and leaves file logging disabled instead
+    of failing on every log record.
 
     Args:
         level: Minimum log level.
         logfile: Destination file path.
         diagnose: Whether exception traces may display variable values.
+
+    Returns:
+        ``True`` when the file sink was registered, ``False`` when the
+        path could not be created or opened for append.
     """
-    os.makedirs(os.path.dirname(logfile) or ".", exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(logfile) or ".", exist_ok=True)
+        with open(logfile, "a", encoding="utf-8"):
+            pass
+    except OSError as exc:
+        print(
+            f"WARNING: Cannot open log file {logfile}: {exc}; continuing without file logging",
+            file=sys.stderr,
+        )
+        return False
     _add_plain_sink(
         _file_sink(logfile),
         level=level,
@@ -421,6 +442,7 @@ def _add_file_logging(level: str, logfile: str, *, diagnose: bool) -> None:
         log_filter=_filter_cancelled_errors,
         diagnose=diagnose,
     )
+    return True
 
 
 def _file_sink(logfile: str) -> Callable[[Any], None]:
@@ -488,13 +510,19 @@ def setup_logging(
     else:
         _add_text_logging(level, console_to_stderr, diagnose=diagnose)
     if logfile:
-        _add_file_logging(level, logfile, diagnose=diagnose)
-        _FILE_SINK_READY[0] = True
+        _FILE_SINK_READY[0] = _add_file_logging(level, logfile, diagnose=diagnose)
 
 
 LOGFILE_ENV_VAR = "SNAPPER_LOG_FILE"
 DEFAULT_LOGFILE = "data/log/snapper/snapper.log"
 _LOGFILE_PATH_MAX_LENGTH = 4096
+ENV_VARS: Final[frozenset[str]] = frozenset({LOGFILE_ENV_VAR})
+"""Subsystem env-var allowlist consumed by :mod:`snapper.config.env_contract`.
+
+Without this frozenset, placing ``SNAPPER_LOG_FILE`` into ``.env`` trips
+the bootstrap-time ``UnknownEnvKeyError`` because the validator only
+recognises keys it has been told about.
+"""
 
 
 def _is_valid_logfile_path(logfile: str) -> bool:

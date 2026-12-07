@@ -12,6 +12,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from typing import TextIO
 from typing import cast
 
 import pytest
@@ -118,6 +119,7 @@ def test_setup_logging_json_and_file(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     def fake_makedirs(path: str, *, exist_ok: bool) -> None:
         made_directories.append(path)
         assert exist_ok
+        Path(path).mkdir(parents=True, exist_ok=exist_ok)
 
     monkeypatch.setattr("snapper.utils.logging.os.makedirs", fake_makedirs)
     log_file: Path = tmp_path / "logs" / "snapper.log"
@@ -899,3 +901,131 @@ def test_resolve_subprocess_logfile_defaults_when_unset(
     monkeypatch.delenv(log_utils.LOGFILE_ENV_VAR, raising=False)
     assert log_utils.resolve_subprocess_logfile() == log_utils.DEFAULT_LOGFILE
     assert log_utils.DEFAULT_LOGFILE == "data/log/snapper/snapper.log"
+
+
+def test_setup_logging_permission_error_warns_once_and_skips_file_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Unwritable logfile emits one stderr warning and omits the file sink.
+
+    Given: a logfile path whose append open raises ``PermissionError``,
+    When: ``setup_logging`` configures logging and multiple records are emitted,
+    Then: standard error receives one warning naming the path and reason,
+        ``is_file_sink_ready()`` stays ``False``, and no Loguru handler
+        error repeats per record.
+    """
+    saved_ready = log_utils._FILE_SINK_READY[0]
+    log_file = tmp_path / "snapper.log"
+
+    def _deny_log_open(file: str, mode: str = "r", encoding: str | None = None) -> TextIO:
+        del file, mode, encoding
+        raise PermissionError(13, "Permission denied", str(log_file))
+
+    monkeypatch.setattr("snapper.utils.logging.open", _deny_log_open, raising=False)
+    try:
+        log_utils.setup_logging(
+            level="INFO",
+            json_logs=False,
+            logfile=str(log_file),
+            console_to_stderr=True,
+        )
+        assert log_utils.is_file_sink_ready() is False
+        logger.info("first-record")
+        logger.warning("second-record")
+        logger.error("third-record")
+        captured = capsys.readouterr()
+        warning_lines = [
+            line for line in captured.err.splitlines() if "Cannot open log file" in line
+        ]
+        assert len(warning_lines) == 1
+        assert str(log_file) in warning_lines[0]
+        assert "Permission denied" in warning_lines[0]
+        assert "Logging error in Loguru" not in captured.err
+        assert "first-record" in captured.err
+        assert "third-record" in captured.err
+    finally:
+        logger.remove()
+        log_utils._FILE_SINK_READY[0] = saved_ready
+
+
+def test_setup_logging_directory_as_logfile_warns_once_without_file_sink(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """An ``OSError`` from a real directory logfile warns once and keeps console logging.
+
+    Given: an existing directory at the configured ``.log`` path so opening
+        for append fails with ``IsADirectoryError`` regardless of UID,
+    When: ``setup_logging`` runs and records are logged,
+    Then: standard error contains one warning naming the path, the file
+        sink is not marked ready, and subsequent log records succeed.
+    """
+    saved_ready = log_utils._FILE_SINK_READY[0]
+    log_dir = tmp_path / "locked.log"
+    log_dir.mkdir()
+    try:
+        log_utils.setup_logging(
+            level="INFO",
+            json_logs=False,
+            logfile=str(log_dir),
+            console_to_stderr=True,
+        )
+        assert log_utils.is_file_sink_ready() is False
+        logger.info("console-record-1")
+        logger.info("console-record-2")
+        captured = capsys.readouterr()
+        warning_lines = [
+            line for line in captured.err.splitlines() if "Cannot open log file" in line
+        ]
+        assert len(warning_lines) == 1
+        assert str(log_dir) in warning_lines[0]
+        assert "Logging error in Loguru" not in captured.err
+        assert "console-record-1" in captured.err
+        assert "console-record-2" in captured.err
+    finally:
+        logger.remove()
+        log_utils._FILE_SINK_READY[0] = saved_ready
+
+
+def test_setup_logging_makedirs_oserror_warns_once_and_skips_file_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Parent-directory creation errors also degrade cleanly to console logging.
+
+    Given: ``os.makedirs`` raises ``PermissionError`` for the logfile parent,
+    When: ``setup_logging`` configures logging,
+    Then: standard error receives one warning naming the path and reason,
+        ``is_file_sink_ready()`` stays ``False``, and console logging works.
+    """
+    saved_ready = log_utils._FILE_SINK_READY[0]
+    log_file = tmp_path / "unwritable-parent" / "snapper.log"
+
+    def _deny_makedirs(path: str, *, exist_ok: bool) -> None:
+        del path, exist_ok
+        raise PermissionError(13, "mkdir denied")
+
+    monkeypatch.setattr("snapper.utils.logging.os.makedirs", _deny_makedirs)
+    try:
+        log_utils.setup_logging(
+            level="INFO",
+            json_logs=False,
+            logfile=str(log_file),
+            console_to_stderr=True,
+        )
+        assert log_utils.is_file_sink_ready() is False
+        logger.info("after-mkdir-failure")
+        captured = capsys.readouterr()
+        warning_lines = [
+            line for line in captured.err.splitlines() if "Cannot open log file" in line
+        ]
+        assert len(warning_lines) == 1
+        assert str(log_file) in warning_lines[0]
+        assert "mkdir denied" in warning_lines[0]
+        assert "after-mkdir-failure" in captured.err
+    finally:
+        logger.remove()
+        log_utils._FILE_SINK_READY[0] = saved_ready
