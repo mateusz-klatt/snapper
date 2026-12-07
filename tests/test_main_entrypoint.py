@@ -738,3 +738,67 @@ def test_json_candle_audit_subprocess_reserves_stdout_for_one_document(tmp_path:
     payload = json.loads(result.stdout)
     assert payload["status"] == "anomalies"
     assert payload["anomalies"][0]["type"] == "empty_window"
+
+
+def test_unwritable_logfile_subprocess_warns_once_and_preserves_stdout(tmp_path: Path) -> None:
+    """An unwritable log path emits one stderr warning and never breaks CLI output.
+
+    Given: a SQLite database and ``SNAPPER_LOG_FILE`` pointing to a directory
+        that cannot be opened as a regular file,
+    When: ``python -m snapper audit-candles --json`` runs as a subprocess,
+    Then: standard output stays one valid JSON document, standard error has
+        one warning naming the logfile path, and zero Loguru handler error
+        blocks appear.
+    """
+    database_url = f"sqlite+aiosqlite:///{(tmp_path / 'unwritable.db').as_posix()}"
+    active_at = datetime(2026, 6, 30, tzinfo=UTC)
+    asyncio.run(_seed_active_aapl(database_url, active_at))
+    unwritable_log = tmp_path / "unwritable.log"
+    unwritable_log.mkdir()
+    env = os.environ.copy()
+    env["DB_URL"] = database_url
+    env["SNAPPER_ENV"] = "test"
+    env[LOGFILE_ENV_VAR] = str(unwritable_log)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            [
+                str(Path(__file__).resolve().parents[1] / "src"),
+                env.get("PYTHONPATH", ""),
+            ],
+        )
+    )
+    run_cwd = tmp_path / "unwritable-runroot"
+    run_cwd.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "snapper",
+            "audit-candles",
+            "--target",
+            "polygon",
+            "AAPL",
+            "--timeframe",
+            "1m",
+            "--window",
+            "2026-07-01T13:30:00+00:00",
+            "2026-07-01T13:31:00+00:00",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        cwd=run_cwd,
+        env=env,
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.count("\n") == 1
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "anomalies"
+    warning_lines = [line for line in result.stderr.splitlines() if "Cannot open log file" in line]
+    assert len(warning_lines) == 1
+    assert str(unwritable_log) in warning_lines[0]
+    assert "Logging error in Loguru" not in result.stderr
