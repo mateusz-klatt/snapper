@@ -13,9 +13,9 @@ matches the action:
 - ``READ_SIGNALS`` for ``list_recent_signals`` and
   ``get_ai_review_aftermath``.
 - ``READ_MARKET_VIEWS`` for ``get_latest_research``.
-- ``SUBMIT_MARKET_VIEW`` for ``submit_market_view``.
+- ``SUBMIT_MARKET_VIEW`` for ``submit_market_view`` and ``list_pending_research_rounds``.
 - ``CREATE_ORDERS`` for ``submit_manual_order``.
-- ``SUBMIT_AI_REVIEW_DECISION`` for ``submit_ai_review_decision``,
+- ``SUBMIT_AI_REVIEW_DECISION`` for ``submit_ai_review_decision`` and ``list_pending_ai_reviews``,
   projected through :func:`is_ai_review_decision_capable` so the call
   gate is the same predicate that decides tool visibility in
   :data:`MCP_TOOL_VISIBILITY_POLICY`.
@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated
 from typing import Any
 from typing import cast
 from uuid import uuid7
@@ -47,6 +48,8 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
+from mcp.types import ToolAnnotations
+from pydantic import Field
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
@@ -54,6 +57,7 @@ from snapper.api.schemas.ai_research import SubmittedMarketView
 from snapper.api.schemas.ai_review_aftermath import AiReviewAftermathResponse
 from snapper.application.ai_review.citation import validate_ai_review_citation
 from snapper.application.ai_review.service import ERROR_DECISION_ALREADY_RECORDED
+from snapper.application.ai_review.service import ERROR_NOT_AUTHORIZED
 from snapper.application.ai_review.service import ERROR_REVIEW_NOT_FOUND
 from snapper.application.ai_review.service import get_ai_review_service
 from snapper.application.engine.service import compute_shard_key
@@ -122,6 +126,8 @@ from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
 from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
+from snapper.mcp.pending_work import serialize_pending_ai_review
+from snapper.mcp.pending_work import serialize_pending_research_round
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _MCP_SOURCE_SURFACE = "mcp"
@@ -2176,6 +2182,87 @@ def _anticipated[**ParamsT, ResultT](
     return surfaced
 
 
+def _register_pending_work_tools(
+    mcp_server: MCPServer,
+    *,
+    repository_getter: Callable[[], Repository | None],
+    claims_getter: Callable[[], TokenClaims],
+) -> None:
+    """Register the permission-scoped wake recovery tools."""
+    read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+
+    @mcp_server.tool(annotations=read_only)
+    @_anticipated
+    async def list_pending_ai_reviews(
+        limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 10,
+    ) -> CallToolResult:
+        """List live CONSULT reviews the calling delegate can decide on.
+
+        Args:
+            limit: Maximum number of reviews to return, earliest deadline first.
+
+        Returns:
+            Canonical envelope with ``details.reviews`` containing consults.
+        """
+        access = _require_ai_review_decision_access(
+            claims_getter=claims_getter, repository_getter=repository_getter
+        )
+        caller_id = access.claims.user_public_id
+        delegate = await access.repo.get_ai_delegate_by_user_public_id(caller_id)
+        if delegate is None:
+            return to_call_tool_result(
+                success=False,
+                error_code=ERROR_NOT_AUTHORIZED,
+                message="Caller is not registered as an AI delegate.",
+                details={"caller_user_public_id": caller_id},
+            )
+        rows = await access.repo.list_decidable_ai_reviews(
+            delegate_public_id=delegate["public_id"], now=datetime.now(UTC), limit=limit
+        )
+        return to_call_tool_result(
+            success=True,
+            error_code=None,
+            message=f"Returned {len(rows)} pending AI reviews.",
+            details=cast(
+                JsonObject,
+                sanitize_output({"reviews": [serialize_pending_ai_review(row) for row in rows]}),
+            ),
+        )
+
+    @mcp_server.tool(annotations=read_only)
+    @_anticipated
+    async def list_pending_research_rounds(
+        limit: Annotated[int, Field(strict=True, ge=1, le=20)] = 5,
+    ) -> CallToolResult:
+        """List research rounds still accepting market views.
+
+        Args:
+            limit: Maximum number of rounds to return, oldest first.
+
+        Returns:
+            Canonical envelope with ``details.rounds`` containing pending rounds.
+        """
+        access = _get_tool_access_or_envelope(
+            claims_getter=claims_getter,
+            repository_getter=repository_getter,
+            permission=Permission.SUBMIT_MARKET_VIEW,
+        )
+        if isinstance(access, CallToolResult):
+            return access
+        rows = await access.repo.list_pending_ai_research_rounds(limit=limit)
+        return to_call_tool_result(
+            success=True,
+            error_code=None,
+            message=f"Returned {len(rows)} pending research rounds.",
+            details=cast(
+                JsonObject,
+                sanitize_output(
+                    {"rounds": [serialize_pending_research_round(row) for row in rows]}
+                ),
+            ),
+        )
+
+
 def register_mcp_tools(
     mcp_server: MCPServer,
     *,
@@ -2498,6 +2585,10 @@ def register_mcp_tools(
             repository_getter=repository_getter,
             claims_getter=claims_getter,
         )
+
+    _register_pending_work_tools(
+        mcp_server, repository_getter=repository_getter, claims_getter=claims_getter
+    )
 
     @mcp_server.tool()
     @_anticipated

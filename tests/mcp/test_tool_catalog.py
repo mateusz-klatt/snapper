@@ -138,6 +138,7 @@ async def test_ai_reviewer_sees_review_tool_without_research_or_trading_mutation
         "list_instruments",
         "get_order_instrument",
         "submit_ai_review_decision",
+        "list_pending_ai_reviews",
         "get_latest_research",
         "list_orders",
         "get_order_status",
@@ -149,6 +150,7 @@ async def test_ai_reviewer_sees_review_tool_without_research_or_trading_mutation
     }
     assert {
         "submit_market_view",
+        "list_pending_research_rounds",
         "web_search",
         "read_source",
         "submit_manual_order",
@@ -176,11 +178,13 @@ async def test_ai_researcher_sees_research_tools_without_review_or_trading_tools
         "list_instruments",
         "get_order_instrument",
         "submit_market_view",
+        "list_pending_research_rounds",
         "get_latest_research",
         "get_ohlcv",
     }
     assert {
         "submit_ai_review_decision",
+        "list_pending_ai_reviews",
         "submit_manual_order",
         "cancel_order",
     }.isdisjoint(visible_names)

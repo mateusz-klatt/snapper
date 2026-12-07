@@ -37,7 +37,7 @@ def test_oauth_scope_policy_covers_catalog_with_ten_base_read_tools() -> None:
 
     Given the authoritative internal tool visibility catalog,
     When OAuth scope mappings are compared and read-only entries counted,
-    Then all 15 tools are covered and exactly ten require only snapper.read.
+    Then every tool is covered and exactly ten require only snapper.read.
     """
     assert set(TOOL_OAUTH_SCOPES) == set(MCP_TOOL_VISIBILITY_POLICY)
     read_tools = {
@@ -50,7 +50,9 @@ def test_oauth_scope_policy_covers_catalog_with_ten_base_read_tools() -> None:
         "submit_manual_order",
         "cancel_order",
         "submit_ai_review_decision",
+        "list_pending_ai_reviews",
         "submit_market_view",
+        "list_pending_research_rounds",
     }.isdisjoint(read_tools)
 
 
