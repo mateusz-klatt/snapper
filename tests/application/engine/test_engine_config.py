@@ -1838,7 +1838,7 @@ async def test_sync_fill_to_trade_service() -> None:
         executed_at=datetime.now(UTC),
     )
     assert engine.apply_fill(fill) is True
-    await coord._sync_fill_to_trade_service(fill, engine)
+    await coord._sync_fill_to_trade_service(fill, engine, coord._live_fill_event(fill, engine))
     pos = coord.trade_service.get_position(engine._shard_key)
     assert engine.position_qty == pytest.approx(20.0)
     assert engine.portfolio.position_qty("EUR-PLN") == pytest.approx(20.0)
@@ -1853,6 +1853,11 @@ def test_engine_futures_base_fee_keeps_contract_quantity() -> None:
     Then: both engine and tracker book five contracts.
     """
     engine, _ = _make_engine(instrument="ETH-USD-PERP", exchange="kraken_futures")
+    engine.instrument_specs["ETH-USD-PERP"] = {
+        "quantity_unit": "contract_count",
+        "contract_payoff_model": "linear",
+        "contract_size": Decimal("0.001"),
+    }
     fill = ExecutionData(
         type="execution",
         public_id="fill-futures-base-fee",

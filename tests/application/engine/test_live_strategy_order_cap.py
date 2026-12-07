@@ -952,14 +952,31 @@ async def test_live_pure_close_reduce_only_follows_venue_and_leverage(
     assert engine._repository is not None
     engine._repository.insert_trade_command.return_value = (1, "order-command")
     engine.position_qty = _QUANTITY
+    quantity = _QUANTITY
+    if exchange == ExchangeEnum.KRAKEN_FUTURES:
+        _use_single_contract_position(engine)
+        quantity = 1.0
 
     assert await engine.execute_desired_units(0.0, 100.0, policy=_policy()) == "order-command"
 
     command = engine._repository.insert_trade_command.call_args.args[0]
-    assert command["quantity"] == _QUANTITY
+    assert command["quantity"] == quantity
     assert command["side"] == "sell"
     assert command["leverage"] == leverage
     assert command["reduce_only"] is expected_reduce_only
+
+
+def _use_single_contract_position(engine: TradingEngineService) -> None:
+    """Set a futures position of one contract whose base amount equals the cap."""
+    engine.position_qty = 1.0
+    engine.instrument_specs[engine.instrument] = {
+        **engine.instrument_specs[engine.instrument],
+        "quantity_unit": "contract_count",
+        "native_order_quantity_unit": "contract_count",
+        "contract_payoff_model": "linear",
+        "contract_size": Decimal(str(_QUANTITY)),
+        "lot_size": 1.0,
+    }
 
 
 @pytest.mark.parametrize(
@@ -989,6 +1006,11 @@ async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
     engine.cfg.leverage = leverage
     engine.position_qty = _QUANTITY
     engine.entry_price = 100.0
+    expected_size: float | Decimal = _QUANTITY
+    if exchange == ExchangeEnum.KRAKEN_FUTURES:
+        _use_single_contract_position(engine)
+        expected_size = Decimal(str(_QUANTITY))
+        monkeypatch.setattr(engine, "_futures_submit_not_enabled", lambda: False)
     capture = AsyncMock(
         return_value=_OrderDispatch(client_order_id="stop-coid", command_public_id="stop-cmd")
     )
@@ -997,7 +1019,7 @@ async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
     assert await engine._maybe_stop(last_close=20.0) is True
     capture.assert_awaited_once_with(
         side="sell",
-        size=_QUANTITY,
+        size=expected_size,
         price=20.0,
         reason="engine-stop",
         leverage=leverage,

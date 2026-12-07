@@ -32,6 +32,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.application.portfolio.models import PortfolioTracker
@@ -246,7 +247,7 @@ class InstrumentSpec(TypedDict, total=False):
 
 
 class InstrumentSpecMissingError(RuntimeError):
-    """Raised when an AI-attributed strategy emit lacks a resolved ``public_id``.
+    """Raised when a money calculation lacks required instrument metadata.
 
     The strategy hot-path's AI gate
     (:meth:`TradingCapsEnforcer.guard_with_ai_review_attribution`)
@@ -256,6 +257,8 @@ class InstrumentSpecMissingError(RuntimeError):
     engine raises this loud, operator-actionable error before invoking
     the guard. Non-AI strategy emits remain tolerant of a missing
     ``public_id``.
+
+    Futures cash and equity require a verified linear contract multiplier.
     """
 
 
@@ -540,7 +543,7 @@ class TradingEngineService:
         self._pending_unknown = False
         return True
 
-    def apply_fill(self, fill: ExecutionData) -> bool:
+    def apply_fill(self, fill: ExecutionData, *, contract_size: Decimal | None = None) -> bool:
         """Apply a confirmed execution fill to engine state.
 
         Uses delta fields (last_size/last_price) for booking. Duplicate
@@ -550,6 +553,7 @@ class TradingEngineService:
 
         Args:
             fill: Execution event with delta fill data.
+            contract_size: Linear multiplier verified at the fill's venue time, if supplied.
 
         Returns:
             True if fill was applied, False if duplicate.
@@ -560,6 +564,7 @@ class TradingEngineService:
         if guard_key in self.seen_exec_ids:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
+        self._sync_portfolio_multiplier(contract_size)
         self.seen_exec_ids[guard_key] = None
         if len(self.seen_exec_ids) > 10_000:
             self.seen_exec_ids.popitem(last=False)
@@ -574,7 +579,6 @@ class TradingEngineService:
             quantity_unit,
         )
         position_size = abs(position_delta)
-        self._sync_portfolio_multiplier()
         self.portfolio.update_fill(
             self.instrument,
             fill.side,
@@ -683,13 +687,23 @@ class TradingEngineService:
             else ExecutionModeEnum.LIVE
         )
 
-    def _sync_portfolio_multiplier(self) -> float:
+    def _sync_portfolio_multiplier(self, contract_size: Decimal | None = None) -> float:
         """Synchronize and return the contract multiplier for monetary calculations."""
-        spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
-        if spec.get("quantity_unit") != "contract_count":
+        if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
             return 1.0
-        multiplier = parse_positive_decimal(spec.get("contract_size"))
-        resolved = float(multiplier) if multiplier is not None else 1.0
+        spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
+        multiplier = (
+            contract_size
+            if contract_size is not None
+            else linear_contract_size(
+                spec.get("quantity_unit"),
+                spec.get("contract_payoff_model"),
+                spec.get("contract_size"),
+            )
+        )
+        if multiplier is None:
+            raise InstrumentSpecMissingError(f"Missing linear contract terms for {self.instrument}")
+        resolved = float(multiplier)
         self.portfolio.set_contract_multiplier(self.instrument, resolved)
         return resolved
 
@@ -739,26 +753,36 @@ class TradingEngineService:
             trigger_ref = stop_ref is not None and last_close <= stop_ref * (1 - stop_pct)
             trigger_fast = prev_close is not None and last_close <= prev_close * (1 - stop_pct)
             stop_side = TradeSideEnum.SELL
-            stop_size = self.position_qty
         else:
             trigger_ref = stop_ref is not None and last_close >= stop_ref * (1 + stop_pct)
             trigger_fast = prev_close is not None and last_close >= prev_close * (1 + stop_pct)
             stop_side = TradeSideEnum.BUY
-            stop_size = abs(self.position_qty)
         if trigger_ref or trigger_fast:
-            dispatch = await self._send_order(
-                side=stop_side,
-                size=stop_size,
-                price=last_close,
-                reason="engine-stop",
-                leverage=self.cfg.leverage,
-                reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
-            )
-            if dispatch is None:
-                return False
-            self._record_order_dispatch(dispatch)
-            return True
+            return await self._dispatch_stop(stop_side, last_close)
         return False
+
+    async def _dispatch_stop(self, side: TradeSide, price: float) -> bool:
+        """Send the stop in base units, respecting the futures submission gate."""
+        size: float | Decimal = abs(self.position_qty)
+        if self.exchange == ExchangeEnum.KRAKEN_FUTURES:
+            base_position = self._live_position_in_base(self.position_qty, Decimal(0), None)
+            if base_position is None or self._refuse_disabled_futures_submit(
+                abs(base_position), None
+            ):
+                return False
+            size = abs(base_position)
+        dispatch = await self._send_order(
+            side=side,
+            size=size,
+            price=price,
+            reason="engine-stop",
+            leverage=self.cfg.leverage,
+            reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
+        )
+        if dispatch is None:
+            return False
+        self._record_order_dispatch(dispatch)
+        return True
 
     async def _insert_strategy_trade_command(
         self,
@@ -860,7 +884,8 @@ class TradingEngineService:
         if not spec.get("public_id") or lot is None:
             return None, "instrument-spec", "missing or unsupported live instrument specs"
         if (
-            spec.get("quantity_unit") == "base_asset"
+            self.exchange != ExchangeEnum.KRAKEN_FUTURES
+            and spec.get("quantity_unit") == "base_asset"
             and spec.get("native_order_quantity_unit") == "base_asset"
         ):
             return _ResolvedLiveSpec(False, lot, Decimal(1)), "", ""
@@ -1027,14 +1052,14 @@ class TradingEngineService:
         )
 
     def _send_quantity(
-        self, size: float | _LiveQuantity, policy: LiveStrategyOrderPolicy | None
+        self, size: float | Decimal | _LiveQuantity, policy: LiveStrategyOrderPolicy | None
     ) -> float | None:
         """Recheck live admission before allocating any order identity."""
         self.last_sizing_refusal_reason = None
         if self.exchange == ExchangeEnum.PAPER:
             if isinstance(size, _LiveQuantity):
                 raise TypeError("Paper orders require a paper quantity")
-            return size
+            return float(size)
         if not isinstance(size, _LiveQuantity):
             quantity = Decimal(str(size))
             if not quantity.is_finite() or quantity <= 0:
@@ -1101,7 +1126,7 @@ class TradingEngineService:
     async def _send_order(
         self,
         side: TradeSide,
-        size: float | _LiveQuantity,
+        size: float | Decimal | _LiveQuantity,
         price: float,
         reason: str,
         signaled_at: float | None = None,
@@ -1543,13 +1568,9 @@ class TradingEngineService:
         self,
         target_qty: Decimal,
         policy: LiveStrategyOrderPolicy | None,
-        *,
-        requires_order_qty: bool = True,
     ) -> bool:
         """Refuse oversized target strength or invalid policy before cash capping."""
-        reason = self._live_refusal_reason(
-            target_qty, policy, requires_order_qty=requires_order_qty
-        )
+        reason = self._live_refusal_reason(target_qty, policy)
         if reason is None:
             return True
         self.last_sizing_refusal_reason = reason
@@ -1585,8 +1606,7 @@ class TradingEngineService:
         self, position: float, desired_decimal: Decimal, policy: LiveStrategyOrderPolicy | None
     ) -> Decimal | None:
         """Resolve the current engine position in base-asset units."""
-        spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
-        if spec.get("quantity_unit") != "contract_count":
+        if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
             return self._live_sizing_position(position, desired_decimal, policy)
         resolved, code, message = self._resolve_live_spec()
         if resolved is None:
@@ -1633,9 +1653,7 @@ class TradingEngineService:
                 return None
             closing, opening = _split_live_delta(exact_position, delta)
             requires_order_qty = opening > Decimal(0)
-            if not self._admit_live_target(
-                abs(desired_decimal), policy, requires_order_qty=requires_order_qty
-            ):
+            if requires_order_qty and not self._admit_live_target(abs(desired_decimal), policy):
                 return None
             gated_opening = self._apply_live_drawdown_gate(opening, closing, equity, policy)
             if gated_opening is None:

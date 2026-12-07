@@ -59,7 +59,10 @@ base-asset units (parsed and preserved as an exact `Decimal` from the raw wire J
 through admission); paper and non-live (`origin != "live"`) signals keep the
 `0.0 <= strength <= 1.0` confidence ceiling. Each enabled live strategy must own its
 wallet, exchange and output instrument combination exclusively. Paper strategies may
-omit both sizing fields.
+omit both sizing fields. RSI, MACD, and the TradFi-to-crypto example use the
+configured base quantity for live entry targets. Cointegration applies its hedge
+ratio to the live base target or paper strength and skips the entire entry if
+the hedge would exceed the applicable limit.
 
 The trading engine reads the persisted policy (`order_base_qty` and
 `max_order_base_qty`) for each live signal:
@@ -70,9 +73,10 @@ The trading engine reads the persisted policy (`order_base_qty` and
   fail-closed without clamping.
 - A signal that only reduces or closes an existing position toward flat (never
   crossing zero) is admitted even when `order_base_qty` is omitted. Its order size is
-  derived strictly from the current position (never exceeding it) and remains bounded
-  by `max_order_base_qty` (while any configured `order_base_qty` must still be valid
-  and `<= max_order_base_qty`).
+  derived strictly from the current position (never exceeding it). The independent
+  `max_order_base_qty` applies to the submitted reduction, and any configured
+  `order_base_qty` must still be valid
+  and `<= max_order_base_qty`.
 - On spot `base_asset` venues, the engine floors the order quantity to the venue lot.
 - On `kraken_futures` `contract_count` instruments, contract conversion requires
   explicit `contract_payoff_model="linear"` metadata (refusing `None` and `"inverse"`)
@@ -80,11 +84,13 @@ The trading engine reads the persisted policy (`order_base_qty` and
   `contract_size`, refusing missing/non-positive multipliers, fractional contract
   counts, or contract counts that floor to zero. Engine and portfolio positions remain
   in contracts while every monetary calculation (cash, realized PnL, mark-to-market
-  equity, notional exposure, leverage, and drawdown) applies `contract_size`.
+  equity, notional exposure, leverage, drawdown, and funding) applies `contract_size`.
+  Fill projection and recovery require linear contract terms at the fill timestamp.
 - While `kraken_futures` order submission is gated off by `product_execution_refusal`,
   the engine refuses `kraken_futures` orders at command creation with
   `futures_execution_not_enabled` before writing any durable `TradeCommand` or
-  paired-execution group.
+  paired-execution group. Futures stops convert their contract position to base
+  units and hit the same submission gate.
 
 A quantity equal to the limit is allowed. Repeated orders can accumulate wallet
 exposure beyond the per-order limit.

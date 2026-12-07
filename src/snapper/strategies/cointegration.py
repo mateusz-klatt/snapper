@@ -5,6 +5,7 @@ cointegration between two correlated instruments.
 """
 
 from datetime import datetime
+from decimal import Decimal
 from typing import NamedTuple
 
 import pandas as pd
@@ -332,36 +333,33 @@ class CointegrationPairs(BaseStrategy, MultiLegSpreadMixin):
         instrument: str,
         price: float,
         z_score: float,
-        primary_side: TradeSide,
-        hedge_side: TradeSide,
-        action: str,
-        strength: float,
-    ) -> StrategySignal:
+        decision: _SpreadDecision,
+    ) -> StrategySignal | None:
         """Build a signal for either the primary or hedge instrument.
 
         Args:
             instrument: The instrument for the signal.
             price: Current price.
             z_score: Current z-score for the reason string.
-            primary_side: Side for instrument1 ('buy' or 'sell').
-            hedge_side: Side for instrument2 ('buy' or 'sell').
-            action: Description for the reason (e.g., 'Enter short spread').
-            strength: StrategySignal strength for instrument1.
+            decision: Spread transition, leg sides, and paper entry strength.
 
         Returns:
-            StrategySignal for the given instrument.
+            Signal for the given instrument when the leg target is admissible.
         """
         is_primary = instrument == self.instrument1
-        side = primary_side if is_primary else hedge_side
+        side = decision.primary_side if is_primary else decision.hedge_side
         hedge_suffix = "" if is_primary else " hedge"
-        actual_strength = strength if is_primary else strength * self.beta
-        return StrategySignal(
+        signal = StrategySignal(
             instrument=instrument,
             side=side,
-            strength=actual_strength,
+            strength=decision.strength,
             price=price,
-            reason=f"Cointegration: {action}{hedge_suffix} (z={z_score:.2f}sigma)",
+            reason=f"Cointegration: {decision.action}{hedge_suffix} (z={z_score:.2f}sigma)",
         )
+        if decision.new_position is None:
+            return signal
+        scale = Decimal(1) if is_primary else Decimal(str(self.beta))
+        return self._size_entry_signal(signal, scale)
 
     def _decide_spread_action(self, z_score: float) -> _SpreadDecision | None:
         """Resolve the entry/exit decision from the z-score and position.
@@ -433,15 +431,7 @@ class CointegrationPairs(BaseStrategy, MultiLegSpreadMixin):
         decision = self._decide_spread_action(z_score)
         if decision is None:
             return None
-        pair = self._build_paired_entry(
-            instrument,
-            price,
-            z_score,
-            decision.primary_side,
-            decision.hedge_side,
-            decision.action,
-            decision.strength,
-        )
+        pair = self._build_paired_entry(instrument, price, z_score, decision)
         if pair is not None:
             self._position = decision.new_position
         return pair
@@ -459,10 +449,7 @@ class CointegrationPairs(BaseStrategy, MultiLegSpreadMixin):
         instrument: str,
         price: float,
         z_score: float,
-        primary_side: TradeSide,
-        hedge_side: TradeSide,
-        action: str,
-        strength: float,
+        decision: _SpreadDecision,
     ) -> list[StrategySignal] | None:
         """Build BOTH spread legs, or ``None`` if the partner price is missing.
 
@@ -477,29 +464,22 @@ class CointegrationPairs(BaseStrategy, MultiLegSpreadMixin):
                 processing.
             price: Current instrument's last close.
             z_score: Spread z-score (used in the reason string).
-            primary_side: Side for ``instrument1``.
-            hedge_side: Side for ``instrument2``.
-            action: Reason prefix (e.g. ``"Enter short spread"``).
-            strength: Signal strength scalar for the primary leg; the
-                hedge leg's strength is scaled by ``self.beta``.
+            decision: Spread transition and primary strength, scaled by beta for the hedge.
 
         Returns:
             ``[current_leg_signal, partner_leg_signal]`` in
             current-instrument-then-partner order, or ``None`` when the
-            partner price is unavailable.
+            partner price or either leg's admissible target is unavailable.
         """
         partner_price = self._partner_price(instrument)
         if partner_price is None:
             return None
         partner = self.instrument2 if instrument == self.instrument1 else self.instrument1
-        return [
-            self._build_signal(
-                instrument, price, z_score, primary_side, hedge_side, action, strength
-            ),
-            self._build_signal(
-                partner, partner_price, z_score, primary_side, hedge_side, action, strength
-            ),
-        ]
+        current_leg = self._build_signal(instrument, price, z_score, decision)
+        partner_leg = self._build_signal(partner, partner_price, z_score, decision)
+        if current_leg is None or partner_leg is None:
+            return None
+        return [current_leg, partner_leg]
 
     async def reset(self) -> None:
         """Reset strategy state for replay."""

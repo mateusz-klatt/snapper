@@ -21,6 +21,7 @@ from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from decimal import localcontext
 from pathlib import Path
 from typing import Any
 from typing import ClassVar
@@ -340,6 +341,36 @@ class BaseStrategy(ABC):
         return resolve_configured_order_base_qty(
             self.config.order_base_qty, self.params, self.config.max_order_base_qty
         )
+
+    def _size_entry_signal(
+        self, signal: StrategySignal, scale: Decimal = Decimal(1)
+    ) -> StrategySignal | None:
+        """Size an entry in base units on live exchanges and as a fraction on paper.
+
+        Args:
+            signal: Entry signal carrying the strategy's paper strength.
+            scale: Per-leg multiplier, bounded by the primary target.
+
+        Returns:
+            The sized signal, or None when its quantity cannot be safely emitted.
+        """
+        if not scale.is_finite() or not Decimal(0) < scale <= Decimal(1):
+            return None
+        target = (
+            Decimal(str(signal.strength))
+            if self.exchange == ExchangeEnum.PAPER
+            else self.order_base_qty
+        )
+        if target is None:
+            return None
+        with localcontext() as context:
+            context.prec = len(target.as_tuple().digits) + len(scale.as_tuple().digits)
+            quantity = target * scale
+        wire_strength = float(quantity)
+        if Decimal(str(wire_strength)) != quantity:
+            return None
+        signal.strength = wire_strength
+        return signal
 
     def _signal_topic_for(self, instrument: str) -> str:
         """Return the output topic a signal on ``instrument`` publishes to.

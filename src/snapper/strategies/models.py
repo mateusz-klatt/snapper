@@ -26,7 +26,7 @@ class StrategySignal:
     Attributes:
         instrument: The trading instrument symbol.
         side: Trade direction ('buy' or 'sell').
-        strength: Signal strength from 0.0 to 1.0.
+        strength: Paper strength from 0.0 to 1.0 or a live target in base-asset units.
         reason: Human-readable reason for the signal.
         price: Price at which signal was generated.
         timestamp: When the signal was generated (UTC datetime).

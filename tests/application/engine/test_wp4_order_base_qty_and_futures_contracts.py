@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import InstrumentSpec
+from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.trader import TraderCoordinator
@@ -588,6 +589,71 @@ def test_pure_unit_kraken_futures_decimal_contract_conversion() -> None:
     )
 
 
+@pytest.mark.parametrize("position, price", [(5.0, 40_000.0), (-5.0, 60_000.0)])
+async def test_futures_stop_refuses_before_submitting_contracts(
+    position: float, price: float
+) -> None:
+    """Keep the futures product gate ahead of stop order creation.
+
+    Given: Five contracts at a 0.001 base multiplier and a breached stop.
+    When: The futures product gate is enabled.
+    Then: The engine refuses without publishing or allocating an order.
+    """
+    engine = _futures_engine()
+    engine.position_qty = position
+    engine.entry_price = 50_000.0
+    assert await engine._maybe_stop(price) is False
+    assert engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    _assert_no_order_side_effects(engine)
+
+
+@pytest.mark.parametrize("payoff, expected", [("linear", Decimal("0.005")), (None, None)])
+async def test_futures_stop_uses_base_quantity_when_checking_conversion(
+    monkeypatch: pytest.MonkeyPatch, payoff: str | None, expected: Decimal | None
+) -> None:
+    """Verify the stop conversion independently of the futures product gate.
+
+    Given: A five-contract position with a 0.001 multiplier and varying payoff evidence.
+    When: A triggered stop reaches the mock dispatcher with the product gate stubbed open.
+    Then: It sizes to five contracts with linear terms and refuses otherwise.
+    """
+    engine = _futures_engine({"contract_payoff_model": payoff})
+    engine.position_qty = 5.0
+    engine.entry_price = 50_000.0
+    submit = AsyncMock(return_value=None)
+    monkeypatch.setattr(engine, "_send_order", submit)
+    monkeypatch.setattr(engine, "_futures_submit_not_enabled", lambda: False)
+    assert await engine._maybe_stop(40_000.0) is False
+    if expected is None:
+        submit.assert_not_awaited()
+        assert engine.last_sizing_refusal_reason == "instrument-spec"
+    else:
+        assert submit.call_args.kwargs["size"] == expected
+        prepared = engine._prepare_live_quantity(expected, _policy())
+        assert prepared is not None
+        assert prepared.exact == Decimal(5)
+    _assert_no_order_side_effects(engine)
+
+
+@pytest.mark.parametrize("direction", [Decimal(1), Decimal(-1)])
+def test_pure_reduce_applies_cap_to_delta_instead_of_remaining_position(direction: Decimal) -> None:
+    """Apply the order cap to the units actually submitted for a reduction.
+
+    Given: An accumulated position whose size is above both configured order limits.
+    When: A target reduces it by more than order_base_qty and leaves a residual above the cap.
+    Then: The reduction is sized from the position delta under the independent maximum cap.
+    """
+    engine = _spot_engine()
+    engine.position_qty = float(direction * Decimal("0.020"))
+    result = engine.prepare_desired_units(
+        direction * Decimal("0.014"), 50_000.0, _policy(order_qty=Decimal("0.002"))
+    )
+    assert result is not None
+    assert isinstance(result.quantity, _LiveQuantity)
+    assert result.quantity.exact == Decimal("0.006")
+    assert not result.quantity.requires_order_qty
+
+
 async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
     wp4_db: _LiveFixture,
 ) -> None:
@@ -665,12 +731,14 @@ async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
 
 
-async def test_missing_order_base_qty_admits_partial_reduce_and_full_close_for_long_and_short(
+@pytest.mark.parametrize("order_qty", [None, 0.002])
+async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     wp4_db: _LiveFixture,
+    order_qty: float | None,
 ) -> None:
     """Admit partial reductions and full closes without order_base_qty for open longs and shorts.
 
-    Given: An enabled live Kraken Spot strategy with max_order_base_qty=0.01 and no order_base_qty.
+    Given: A live strategy with max_order_base_qty=0.01 and an absent or smaller order_base_qty.
     When: An open long (+0.008) and an open short (-0.008) receive partial-reduce and full-close signals.
     Then: Each exit is admitted, sized strictly from the current position (never exceeding it),
         and refuses if the exit itself exceeds max_order_base_qty.
@@ -689,6 +757,7 @@ async def test_missing_order_base_qty_admits_partial_reduce_and_full_close_for_l
             "operator_public_id": "label:live_op",
             "wallet_public_id": "label:live_wallet",
             "max_order_base_qty": 0.01,
+            "order_base_qty": order_qty,
         },
         lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
         role=ProcessRoleEnum.STRATEGY,
@@ -700,6 +769,25 @@ async def test_missing_order_base_qty_admits_partial_reduce_and_full_close_for_l
     )
     engine = next(iter(trader.engines.values()))
 
+    strategy = _DummySizingStrategy(
+        StrategyConfig(
+            name="wp4_strategy",
+            strategy_class="_DummySizingStrategy",
+            inputs=["market.kraken.BTC-EUR.ticks"],
+            outputs=[_SPOT_INSTRUMENT],
+            exchange=ExchangeEnum.KRAKEN,
+            max_order_base_qty=0.01,
+            order_base_qty=order_qty,
+        )
+    )
+    flat = strategy.emit_flat(_SPOT_INSTRUMENT, "wp4 exit", 50_000.0)
+    flat_envelope = _live_signal(
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=flat.instrument,
+        strength=flat.strength,
+        price=flat.price,
+        side=flat.side,
+    )
     engine.position_qty = 0.008
     await trader._on_signal(
         _live_signal(
@@ -712,14 +800,7 @@ async def test_missing_order_base_qty_admits_partial_reduce_and_full_close_for_l
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
     engine.position_qty = 0.003
-    await trader._on_signal(
-        _live_signal(
-            exchange=ExchangeEnum.KRAKEN,
-            instrument=_SPOT_INSTRUMENT,
-            strength=0.0,
-            side=TradeSideEnum.SELL,
-        )
-    )
+    await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
@@ -735,14 +816,7 @@ async def test_missing_order_base_qty_admits_partial_reduce_and_full_close_for_l
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
     engine.position_qty = -0.003
-    await trader._on_signal(
-        _live_signal(
-            exchange=ExchangeEnum.KRAKEN,
-            instrument=_SPOT_INSTRUMENT,
-            strength=0.0,
-            side=TradeSideEnum.BUY,
-        )
-    )
+    await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
@@ -1327,6 +1401,65 @@ async def test_refuse_futures_none_and_inverse_contract_payoff_model() -> None:
     assert omitted_engine.last_sizing_refusal_reason == "instrument-spec"
 
 
+@pytest.mark.parametrize("venue_time", [True, False])
+async def test_futures_shadow_fill_and_replay_use_historical_contract_terms(
+    wp4_db: _LiveFixture, venue_time: bool
+) -> None:
+    """Use the effective linear multiplier across both checkpoint projection folds.
+
+    Given: A stored linear 0.001 spec and a five-contract short fill.
+    When: Live shadow and historical replay resolve the fill's terms.
+    Then: Positions remain in contracts and the short books $250 of cash and turnover.
+    """
+    engine = _futures_engine()
+    trader = _make_trader(wp4_db, "signals.kraken_futures.BTC-USD-PERP.live")
+    fill = _execution_fill(instrument=_FUTURES_INSTRUMENT, side="sell", size=5.0, price=50_000.0)
+    event = trader._live_fill_event(fill, engine)
+    if not venue_time:
+        event["venue_timestamp"] = None
+    await trader._resolve_contract_fill_units([event])
+    assert event["linear_contract_size"] == Decimal("0.001")
+    assert engine.apply_fill(fill, contract_size=event["linear_contract_size"])
+    trader.trade_service.apply_venue_event(event)
+    projection = trader.trade_service.project_fill_state_from_events([event])
+    assert projection["position_qty"] == engine.position_qty == -5.0
+    assert projection["cash"] == engine.portfolio.cash == 10_250.0
+    assert trader.trade_service.get_equity(engine._shard_key) == projection["cash"]
+    assert projection["turnover"] == engine.portfolio.turnover == 250.0
+    checkpoint = trader._build_checkpoint_upsert_row(
+        engine._shard_key,
+        trader.trade_service.snapshot_for_checkpoint(engine._shard_key),
+        now=datetime.now(UTC),
+        watermark=0,
+        wallet_public_id=engine.wallet_public_id,
+        operator_public_id=None,
+    )
+    assert checkpoint["projection_calc_version"] == 3
+
+
+async def test_futures_fill_refuses_when_contract_terms_are_missing(wp4_db: _LiveFixture) -> None:
+    """Refuse monetary fills and historical replay without effective linear terms.
+
+    Given: A futures engine without a payoff model and a fill preceding the symbol history.
+    When: Engine and replay resolve the fill's terms.
+    Then: Both refuse before increasing exposure, writing cash, or consuming the fill identity.
+    """
+    engine = _futures_engine({"contract_payoff_model": None})
+    trader = _make_trader(wp4_db, "signals.kraken_futures.BTC-USD-PERP.live")
+    fill = _execution_fill(instrument=_FUTURES_INSTRUMENT, side="sell", size=5.0, price=50_000.0)
+    event = trader._live_fill_event(fill, engine)
+    event["venue_timestamp"] = datetime(2000, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match="Missing linear contract terms"):
+        await trader._resolve_contract_fill_units([event])
+    with pytest.raises(ValueError, match="Missing linear contract terms"):
+        trader.trade_service.apply_venue_event(event)
+    with pytest.raises(InstrumentSpecMissingError, match="Missing linear contract terms"):
+        engine.apply_fill(fill)
+    assert not engine.seen_exec_ids
+    assert engine.position_qty == 0.0
+    assert trader.trade_service.get_position(engine._shard_key).position_qty == 0.0
+
+
 def test_futures_contract_multiplier_monetary_accounting_short_and_scale_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1451,7 +1584,8 @@ def test_futures_contract_multiplier_monetary_accounting_flip_and_drawdown(
 
     missing_mult_engine = _futures_engine(omit_contract_size=True)
     missing_mult_engine.position_qty = 2.0
-    assert missing_mult_engine._mark_to_market(100.0) == pytest.approx(10_200.0)
+    with pytest.raises(InstrumentSpecMissingError, match="Missing linear contract terms"):
+        missing_mult_engine._mark_to_market(100.0)
 
 
 async def test_raw_json_wire_decimal_strength_preserves_boundary_refusals(

@@ -1279,14 +1279,6 @@
         "PLR0913": 7
       }
     },
-    "src/snapper/strategies/cointegration.py": {
-      "CointegrationPairs._build_paired_entry": {
-        "PLR0913": 7
-      },
-      "CointegrationPairs._build_signal": {
-        "PLR0913": 7
-      }
-    },
     "src/snapper/strategies/process_wrapper.py": {
       "create_strategy_process": {
         "C901": 14
