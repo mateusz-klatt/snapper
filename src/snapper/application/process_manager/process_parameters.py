@@ -21,7 +21,9 @@ from pydantic import model_validator
 
 from snapper.api.schemas.base import StrictBody
 from snapper.core.json_types import JsonObject
+from snapper.core.strategy_order_cap import OrderBaseQuantity
 from snapper.core.strategy_order_cap import OrderBaseQuantityCap
+from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.strategy_order_cap import validate_strategy_order_cap
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
@@ -355,6 +357,7 @@ class StrategyProcessParameters(StrictBody):
         operator_public_id: Trading-identity operator that owns this
             strategy instance. Empty default.
         max_order_base_qty: Maximum base-asset quantity per live order.
+        order_base_qty: Target base-asset quantity per strategy order.
     """
 
     name: str
@@ -365,9 +368,11 @@ class StrategyProcessParameters(StrictBody):
     wallet_public_id: str = ""
     operator_public_id: str = ""
     max_order_base_qty: OrderBaseQuantityCap | None = None
+    order_base_qty: OrderBaseQuantity | None = None
 
     @model_validator(mode="after")
     def _require_live_order_cap(self) -> Self:
         """Require the cap before a live strategy can be configured or launched."""
         validate_strategy_order_cap(self.exchange, self.max_order_base_qty)
+        resolve_configured_order_base_qty(self.order_base_qty, self.params, self.max_order_base_qty)
         return self

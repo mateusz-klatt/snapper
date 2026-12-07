@@ -28,6 +28,7 @@ def _config(**overrides: object) -> StrategyConfig:
         outputs=["BTC-USD"],
         exchange=ExchangeEnum.KRAKEN,
         max_order_base_qty=1.0,
+        order_base_qty=0.125,
         params=params,
     )
 
@@ -107,6 +108,7 @@ class TestCrossoverBehaviour:
         assert signal is not None
         assert signal.instrument == "BTC-USD"
         assert signal.side == "buy"
+        assert signal.strength == pytest.approx(0.125)
 
     @pytest.mark.asyncio
     async def test_emits_sell_on_downward_crossover(self) -> None:

@@ -19,7 +19,9 @@ WALLET = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 
 def live_order_policy(wallet: str = WALLET) -> LiveStrategyOrderPolicy:
     """Use a trusted limit above the quantities in legacy engine tests."""
-    return LiveStrategyOrderPolicy("test_strategy", wallet, "test-operator", Decimal("10"))
+    return LiveStrategyOrderPolicy(
+        "test_strategy", wallet, "test-operator", Decimal("10"), order_base_qty=Decimal("10")
+    )
 
 
 def stub_live_signal_policy(monkeypatch: pytest.MonkeyPatch) -> None:
