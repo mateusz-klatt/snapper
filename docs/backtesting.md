@@ -84,9 +84,8 @@ End-to-end cancel SLA target: ≤ 5 s from the API call
 
 Candles before `config.start_date` feed strategy indicators (so SMA/MACD
 warm up properly) but do **not** generate fills, signals, or equity
-points. The `process_time_batch` helper enforces this with a single
-`if batch[0].open_at < config.start_date: return` guard before fill
-simulation.
+points. The batch processor starts execution and artifact collection
+when a candle opens at or after `config.start_date`.
 
 Both engines honour the gate identically; the parity test
 `tests/integration/test_backtest_hardening.py::TestHardeningIntegration::test_warmup_gating_parity_between_engines`
@@ -96,52 +95,77 @@ tuples and per-point (point_time, equity) tuples between the two engines.
 ## Signal and fill artifacts
 
 `process_time_batch` is the single execution/fill path for both engines.
-For every timestamp batch it updates `latest_closes` for all candles
-first, feeds each candle through the strategy, drops pre-`start_date`
-signals, then records kept signals/trades and one equity point for the
-timestamp.
+For each timestamp batch, the engines settle opening funding and execute
+eligible queued orders, then provide the completed candles to the strategy
+and record equity at closing marks. Direct-DB and ZMQ replay read completed
+bars through the inclusive end-date opening timestamp. Earlier bars warm
+the strategy but produce no signals or orders before the start date.
 
-Each kept signal receives a fresh UUID7 `public_id` before any fill is
-simulated. When a trade is produced, `backtest_trades.signal_public_id`
-carries that same value so Direct-DB and ZMQ replay artifacts are
-FK-linkable in parity tests. The signal row records:
+Each strategy signal receives a UUID7 `public_id`. Its trade, when
+executed, links to that ID through `backtest_trades.signal_public_id`.
+Signal rows retain the source candle's `open_at` as `signal_time`, the
+strategy side and target instrument, the latest observed target close
+(or the strategy's price when the target has no close), and the run's
+`snapshot_as_of` as the bus timestamp. Trade `executed_at` is the actual
+execution bar's opening timestamp under next-open fills. The explicit
+same-close option retains the legacy candle timestamp convention.
 
-- `signal_time` from the candle batch timestamp (`open_at`);
-- `signal_type` from `StrategySignal.side`;
-- `instrument` from `StrategySignal.instrument`;
-- `price` from the resolved target close when fill attribution succeeds,
-  or from `StrategySignal.price` on the missing-target-close fallback;
-- `timestamp` from the run's `snapshot_as_of` bus-time anchor.
+### Execution settings
 
-### Live-execution fidelity boundary
+Use the reserved `strategy_params._backtest` object in a REST create
+request or pass it in the CLI's `--params` JSON. The same object is
+accepted by `BacktestConfig`. These settings are saved with the run and
+copied on rerun. The engine removes the reserved object from the strategy's
+own parameters.
 
-Both backtest engines share the same simulator, but that simulator does not
-implement the live coordinator's absolute-position-target contract. A BUY
-spends a fraction of remaining cash; a SELL closes an existing position and
-cannot open a short from flat. A zero-strength BUY produces no fill. Repeated
-BUY targets can therefore buy repeatedly in a backtest even though the live
-engine would treat an unchanged target as a no-op. Multi-leg signals are
-simulated independently, without the paired-execution guard. Direct-DB/ZMQ
-artifact parity is not evidence of live sizing, shorting, or compensation
-parity.
+```json
+{
+  "_backtest": {
+    "fill_delay_bars": 1,
+    "accrue_funding": false
+  }
+}
+```
 
-The only current fill model is `market`. `simulate_market_fill` executes
-at the relevant close price adjusted by `slippage_bps`; commission is
-charged in basis points. Buy size is
-`signal_strength * cash / cost_per_unit` (default strength `1.0`), and a
-sell flattens the current position quantity. Invalid close prices,
-zero/negative buy strength, no cash, or a sell with no position return
-`None`; the signal is still recorded, but no trade row is written.
+- `fill_delay_bars` defaults to `1`. The first eligible open is on the
+  target feed at or after the signal candle has closed. Larger values
+  count subsequent eligible target bars. A signal without enough later
+  bars remains in the signal history without a fill. Set `0` to opt
+  into the legacy same-bar-close price.
+- `accrue_funding` defaults to `false`. When enabled, the engine loads
+  signed historical `perpetual_funding` rows for mapped perpetual
+  contracts at the candle snapshot. At a funding boundary the existing
+  holder pays a positive rate and receives a negative rate. The
+  simulator uses that boundary's candle open when available and the last
+  observed open between candles. Cash reflects funding through the
+  current bar open before executions, and the final sample settles
+  through the last observed candle's close, bounded by the requested end.
+  The closed trade's PnL includes the funding accrued while it was held.
 
-When a fill exists, the trade row records:
+### Position sizing and trade returns
 
-- `executed_at = fill.fill_at`, which is the candle `open_at` timestamp
-  passed into the fill model;
-- `instrument`, `side`, `quantity`, `price`, `fee`, and `pnl` from the
-  simulated fill (`pnl` is populated on sells from realized PnL delta);
-- `position_after` from the portfolio after the fill;
-- `signal_public_id` linking back to the triggering signal;
-- `timestamp` from the same `snapshot_as_of` bus-time anchor.
+The `market` model adjusts the execution price by `slippage_bps` and
+charges `commission_bps` on each executed fill's notional. A BUY invests
+a fraction of available cash, including its commission. A SELL closes
+the long position. A zero-strength signal from either side closes the
+existing position and is a no-op when flat. Positive BUY signals can
+add to a position, and each leg of a multi-leg signal executes
+independently.
+
+The close trade records realized PnL after entry and exit commissions.
+Win rate, profit factor, average trade PnL, expectancy, and total realized
+PnL all use those net results. Open positions contribute to marked equity
+and have no realized trade PnL. The `fee` field still reports the
+commission on each individual fill.
+
+Sharpe and Sortino annualize from the configured candle interval. Crypto
+uses a continuous 365-day year. When metadata identifies every
+observed Polygon instrument as a US cash equity, the run uses its
+start-year session calendar and a
+6.5-hour standard session. Years outside the repository calendar use
+252 regular sessions. Intraday figures are estimates based on regular
+hours, and mixed or unidentified feeds use the continuous factor. Week
+and month bars use calendar cadence. CAGR uses elapsed calendar time.
 
 ## ZMQ replay implementation notes
 
@@ -232,15 +256,12 @@ every subscribed client.
 
 Every new run persists a `config_hash` via
 `compute_fingerprint(config, for_pairing=True)` — SHA-256 over the
-10 pairing-stable fields
-(`strategy_class`, `instruments`, `start_date`, `end_date`,
-`initial_balance`, `strategy_params`, `timeframe`, `fill_model`,
-`slippage_bps`, `commission_bps`), plus
-`target_execution_exchange` when it is set on the config
-(see "Cross-asset execution" → "Fingerprint + pairing" below —
-default-`None` runs keep their exact prior hash). `execution_mode`,
-`snapshot_as_of`, `warmup_bars`, and `buffer_size` are explicitly
-excluded so Direct-DB and ZMQ replay runs on the same config share
+pairing-stable configuration, including the strategy parameters, fill
+model, commission, slippage, effective execution settings, and optional
+`target_execution_exchange`. A simulation version keeps results from
+before and after the validity changes from auto-pairing.
+`execution_mode`, `snapshot_as_of`, `warmup_bars`, and `buffer_size`
+are excluded so Direct-DB and ZMQ replay runs on the same config share
 a hash.
 
 `GET /api/backtests?config_hash={hash}` returns sibling runs for
@@ -329,81 +350,31 @@ BacktestConfig(
 
 ### Attribution semantics
 
-When `target_execution_exchange is not None`, the batch processor
-substitutes at simulated-fill time:
-
-- `target_exchange = str(config.target_execution_exchange)` — carries
-  the *venue label* only. It is NOT validated against the feed
-  populating `latest_closes[target_instrument]`; the caller is
-  responsible for configuring `instruments` so the target symbol's
-  feed matches the target venue.
-- `target_instrument = signal.instrument` — comes directly from the
-  strategy's `StrategySignal`, unchanged since pre-cross-asset.
-- `target_close = latest_closes[target_instrument]` — the *price* at
-  which the simulated fill executes. The source feed's close price is
-  no longer used on cross-asset runs.
-
-When `target_execution_exchange is None` (default), the simulator passes
-`event.exchange` into the in-memory fill and uses `signal.instrument`
-plus `latest_closes[signal.instrument]` for execution. Persisted backtest
-trade and signal artifacts expose instrument and price only; source
-`exchange` and optional `target_execution_exchange` live on the run row,
-not per trade/signal. The single-leg emitters (`rsi.py`, `macd.py`)
-always set `signal.instrument == event.instrument`, so for those strategies
-the in-memory fill's exchange / instrument / price are byte-identical with
-the pre-v1.2 path. `CointegrationPairs` does not
-follow that convention: its `on_candle` returns a
-`[primary, hedge]` pair whose hedge leg targets the *partner*
-instrument, so that leg is attributed to `event.exchange` plus the
-partner symbol and fills at `latest_closes[partner]` (see
-"Multi-leg signal groups" below).
+The simulator attributes a fill to `target_execution_exchange` when
+set, or to the observing exchange by default. Delayed fills look first
+for the target instrument on that venue. They can also use the observing
+feed for the same instrument, or a uniquely configured feed for a
+different target instrument. When providing a separate execution venue,
+configure its target feed so the simulated price reflects that venue.
+The persisted exchange fields remain on the run row.
 
 ### Multi-leg signal groups
 
-A strategy callback may return a `list[StrategySignal]` (a leg
-group) instead of a single signal. The backtest path handles
-groups as follows:
+The strategy validates all returned legs before the simulator processes
+them. Each leg then gets its own signal ID, target feed and countdown.
+Two legs can fill at different opens or have different execution outcomes
+based on their respective feeds and available cash. In same-close mode
+a hedge leg uses the partner instrument's latest observed close.
 
-- **Fail-closed group preflight** — `_handle_candle_data` runs the
-  whole group through `BaseStrategy._normalize_signal_group` before
-  returning anything: every element must be a `StrategySignal`, no
-  two legs may share an instrument, and every leg must map to a
-  configured output topic. A malformed group raises instead of
-  emitting, so a backtest can never record half a spread.
-- **Per-leg fan-out** — `process_time_batch` pairs each leg with
-  the candle event that produced the group and processes the legs
-  independently: each leg gets its own `signal_public_id`, fill
-  simulation, and signal/trade rows.
-- **Hedge-leg pricing** — the hedge leg fills at
-  `latest_closes[partner]`, the partner instrument's latest close
-  from its own feed, not the observing candle's close. Because
-  `process_time_batch` updates `latest_closes` for every candle in
-  the timestamp batch before feeding the strategy, both legs price
-  off same-timestamp data when both feeds emit. A partner symbol
-  absent from `latest_closes` falls into the missing-target-close
-  policy below.
+`CointegrationPairs` also requires a buffered partner price before it
+emits its paired entry.
 
-`CointegrationPairs` additionally refuses to enter a one-sided
-position at the source: `_build_paired_entry` returns `None` (no
-signals at all) when the partner leg has no buffered price yet.
+### Missing target prices
 
-### Missing-target-close policy
-
-If `signal.instrument` has no entry in `latest_closes` (typically
-during the warmup overlap window where the strategy fires before the
-target feed has primed), the engine:
-
-1. Skips `simulate_market_fill` + the trade row (no fill attempted).
-2. Increments `collector.cross_asset_blocked_fills` by one, logged at
-   DEBUG with `reason='missing_target_close'`.
-3. Still records the signal row with `price = float(signal.price)`
-   (source-close fallback) so downstream analytics see the strategy's
-   intent.
-
-At run end the counter surfaces through
-`BacktestResultInsertRow.extra_metrics["cross_asset_blocked_fills"]`
-*only when positive*. Single-feed runs keep `extra_metrics == {}`
-byte-identical with pre-cross-asset behaviour.
+In next-open mode, a missing or ambiguous configured target feed blocks
+the order. In same-close mode, an unavailable target close blocks the
+fill. Both paths still record the signal. A positive count is exposed
+as `extra_metrics.cross_asset_blocked_fills` on the run result.
 
 ### Scope limits
 
@@ -422,20 +393,15 @@ Two explicit non-goals in the current implementation:
 `POST /api/backtests` accepts an optional `target_execution_exchange`
 field on `BacktestCreateBody`. When set, simulated fills are
 attributed to that order-capable venue while candles still feed from
-`exchange`. When unset, the run stays single-exchange and
-byte-identical to pre-cross-asset behaviour. The same field round-trips
+`exchange`. A run with the field unset keeps the observing exchange
+for attribution. The field round-trips
 through DB persistence + the rerun endpoint, and surfaces on
 `BacktestRunData` for frontend display. Allowed target values:
 `paper` / `kraken` / `kraken_futures` / `walutomat`.
 
 ### Fingerprint + pairing
 
-`compute_fingerprint` includes `target_execution_exchange` in the
-payload **only when non-None**, so default-None runs keep their exact
-pre-cross-asset hash in both the default and
-`for_pairing=True` paths. This preserves dedup cache validity and
-the auto-pair UI grouping logic in the `_resolve_auto_pair` resolver
-in `backtest_routes.py`.
-Explicit cross-asset runs (field set to a concrete venue like
-`"kraken"`) generate distinct fingerprints so they never collide
-with single-venue baselines.
+An explicit `target_execution_exchange` participates in both
+fingerprints along with the effective engine settings. Cross-asset
+runs that set a concrete execution venue can pair with a different
+replay engine using the same configuration.

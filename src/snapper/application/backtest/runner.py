@@ -82,11 +82,12 @@ async def _count_expected_batches(
                 rows = await repository.get_candles(
                     instrument=instrument,
                     timeframe=config.timeframe,
-                    start=None,
+                    start=config.start_date,
                     end=config.end_date,
                     exchange=cast(Any, exchange),
                     as_of=snapshot_as_of,
                     order="asc",
+                    complete=True,
                 )
                 open_times.update(row["open_at"] for row in rows)
     except Exception as exc:
@@ -519,6 +520,7 @@ class BacktestRunnerProcess(RegisterableProcess):
             collector.equity_points,
             collector.trades,
             initial_balance=config.initial_balance,
+            periods_per_year=collector.periods_per_year,
         )
         extra_metrics: dict[str, Any] = {}
         if collector.cross_asset_blocked_fills > 0:

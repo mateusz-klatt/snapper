@@ -38,6 +38,8 @@ from snapper.application.backtest.cancel import CancelProbe
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.drain import DrainCoordinator
 from snapper.application.backtest.endpoints import allocate_replay_endpoints
+from snapper.application.backtest.market import load_market
+from snapper.application.backtest.options import strategy_only_params
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.portfolio.models import PortfolioTracker
@@ -184,6 +186,7 @@ class ZmqReplayEngine:
         if not any(config.instruments.values()):
             raise ValueError("config.instruments is empty — nothing to replay")
 
+        collector.market = await load_market(config, self._repository, self._snapshot_as_of)
         broker = None
         strategy = None
         publisher_task: asyncio.Task[None] | None = None
@@ -206,7 +209,7 @@ class ZmqReplayEngine:
                 inputs=sorted(expected_topics),
                 outputs=all_instruments,
                 exchange=cast(Any, "paper"),
-                params=dict(config.strategy_params),
+                params=strategy_only_params(config.strategy_params),
             )
 
             state = BacktestReplayState(
@@ -280,6 +283,7 @@ class ZmqReplayEngine:
                 )
                 state.pending_batch = []
 
+            collector.finish_funding(config.end_date, state.portfolio)
             return state.portfolio, dict(state.latest_closes)
         finally:
             await self._cleanup(publisher_task, strategy, broker)

@@ -2909,7 +2909,10 @@ def backtest_run(
                 )
 
             metrics = compute_metrics(
-                collector.equity_points, collector.trades, initial_balance=initial_cash
+                collector.equity_points,
+                collector.trades,
+                initial_balance=initial_cash,
+                periods_per_year=collector.periods_per_year,
             )
             await bt_repo.insert_result(
                 BacktestResultInsertRow(

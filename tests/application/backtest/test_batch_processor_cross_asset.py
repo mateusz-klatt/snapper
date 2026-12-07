@@ -63,6 +63,7 @@ def _config(
 ) -> MagicMock:
     """Build a MagicMock BacktestConfig with the carrier field set."""
     config = MagicMock(spec=BacktestConfig)
+    config.strategy_params = {"_backtest": {"fill_delay_bars": 0}}
     config.timeframe = "1h"
     config.start_date = start_date
     config.slippage_bps = 0.0

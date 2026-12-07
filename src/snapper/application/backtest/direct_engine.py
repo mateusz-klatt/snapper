@@ -22,6 +22,8 @@ from snapper.application.backtest.cancel import CancelProbe
 from snapper.application.backtest.candle_stream import merge_sorted_streams
 from snapper.application.backtest.candle_stream import stream_candles_for_instrument
 from snapper.application.backtest.config import BacktestConfig
+from snapper.application.backtest.market import load_market
+from snapper.application.backtest.options import strategy_only_params
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.portfolio.models import PortfolioTracker
@@ -156,6 +158,7 @@ class DirectDbEngine:
         Returns:
             Tuple of (final portfolio state, latest close prices).
         """
+        collector.market = await load_market(config, self._repository, self._snapshot_as_of)
         all_instruments: list[str] = []
         for instruments in config.instruments.values():
             all_instruments.extend(instruments)
@@ -168,7 +171,7 @@ class DirectDbEngine:
                 inputs=[f"candles.{first_exchange}.synthetic.{config.timeframe}"],
                 outputs=all_instruments,
                 exchange=cast(Any, "paper"),
-                params=dict(config.strategy_params),
+                params=strategy_only_params(config.strategy_params),
             )
         )
 
@@ -193,6 +196,7 @@ class DirectDbEngine:
                 tracker,
             )
 
+        collector.finish_funding(config.end_date, portfolio)
         logger.info(
             "Backtest {} complete: {} signals, {} trades, {} equity points",
             run_public_id[:8],

@@ -309,7 +309,6 @@ max-statements = 50
 "tests/application/ai_review/test_supersede_reaper_scanner.py" = ["PLR0913"]
 "tests/application/ai_review/test_watchdog.py" = ["PLR0913"]
 "tests/application/backtest/test_compare.py" = ["PLR0913"]
-"tests/application/backtest/test_cross_asset_reference_strategy.py" = ["PLR0913"]
 "tests/application/backtest/test_runner.py" = ["PLR0915"]
 "tests/application/data_quality/test_candle_audit.py" = ["PLR0913"]
 "tests/application/engine/test_checkpoint_recovery.py" = ["PLR0913"]

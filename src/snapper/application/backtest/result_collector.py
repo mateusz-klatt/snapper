@@ -1,14 +1,17 @@
 """In-memory artifact collector for backtest runs.
 
 Buffers signals, trades, and equity points during engine execution.
-On finalize(), computes aggregate metrics and persists all artifacts
-atomically via BacktestRepository.
+Downstream callers compute metrics and persist the collected artifacts.
 """
 
 import logging
 from datetime import datetime
 
+from snapper.application.backtest.calendar import candle_close_time
 from snapper.application.backtest.fill_model import BacktestFill
+from snapper.application.backtest.fill_model import DelayedFill
+from snapper.application.backtest.market import BacktestMarket
+from snapper.application.backtest.market import MarketKey
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.data.repository_types import BacktestEquityPointInsertRow
 from snapper.data.repository_types import BacktestSignalInsertRow
@@ -21,31 +24,56 @@ class ResultCollector:
     """Buffers backtest artifacts in memory during engine execution.
 
     Signals, trades, and equity points are accumulated in lists.
-    Events are flushed incrementally (not buffered here).
-    finalize() is called by the runner after the engine completes.
+    The collector also holds pending fills and market inputs shared
+    between the replay batch calls.
     """
 
     def __init__(self) -> None:
         """Initialize empty artifact buffers."""
+        self.market: BacktestMarket | None = None
+        self.pending_fills: dict[MarketKey, list[DelayedFill]] = {}
         self.signals: list[BacktestSignalInsertRow] = []
         self.trades: list[BacktestTradeInsertRow] = []
         self.equity_points: list[BacktestEquityPointInsertRow] = []
         self._last_equity_time: datetime | None = None
         self.cross_asset_blocked_fills: int = 0
 
-    def increment_blocked_fill(self, *, reason: str) -> None:
-        """Record a cross-asset fill that was blocked by a missing target close.
+    @property
+    def periods_per_year(self) -> float | None:
+        """Return the annualization factor selected by the engine.
 
-        Called by the batch processor when ``signal.instrument`` has no
-        corresponding latest-close price — typically during the warmup
-        overlap window before the target feed has primed. The signal
-        row is still persisted upstream; only the fill + trade are
-        skipped. The counter is surfaced through
-        ``BacktestResultInsertRow.extra_metrics`` on the runner side.
+        Returns:
+            Expected annual candle periods, or None before engine setup.
+        """
+        return self.market.periods_per_year if self.market is not None else None
+
+    def finish_funding(self, end_date: datetime, portfolio: PortfolioTracker) -> None:
+        """Settle through the final observed bar and reconcile its equity point.
+
+        Args:
+            end_date: Upper bound on the funding observation window.
+            portfolio: Final portfolio whose held positions receive funding.
+        """
+        market = self.market
+        if market is None or not market.funding.rates or not self.equity_points:
+            return
+        point = self.equity_points[-1]
+        cutoff = min(end_date, candle_close_time(point["point_time"], market.interval))
+        market.funding.advance(cutoff, {}, portfolio)
+        point["cash"] = portfolio.cash
+        point["equity"] = portfolio.cash + point["position_value"]
+
+    def increment_blocked_fill(self, *, reason: str) -> None:
+        """Record a cross-asset fill that was blocked by a missing target price feed or close.
+
+        Delayed orders need an identifiable configured feed. Same-close
+        orders need an observed closing price. Both retain the signal
+        artifact when blocked, and the runner exposes the count in
+        ``BacktestResultInsertRow.extra_metrics``.
 
         Args:
             reason: Short structured tag describing the block cause
-                (currently only ``'missing_target_close'``) — logged
+                (for example, ``missing_target_close``) — logged
                 for debugging when runs show unexpected block counts.
         """
         self.cross_asset_blocked_fills += 1
