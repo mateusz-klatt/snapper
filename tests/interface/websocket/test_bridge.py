@@ -1726,30 +1726,47 @@ class TestSubscribeWebsocketBranchCoverage:
         assert result is False
         assert "market." not in bridge.topic_subscriptions
 
+    @pytest.mark.parametrize("batch", [False, True])
     @pytest.mark.asyncio
-    async def test_subscribe_websocket_retires_authority_lost_during_start(self) -> None:
+    async def test_subscribe_websocket_retires_authority_lost_during_start(
+        self, batch: bool
+    ) -> None:
         """Single-topic startup rolls back a registration revoked while awaiting.
 
         Given: The authority survives validation and is revoked during subscriber startup,
         When: The post-start guard observes that revocation,
-        Then: Bridge retirement removes all registration state and returns false.
+        Then: Bridge retirement removes all registration state and reports lost authority.
         """
         bridge = ZmqWebSocketBridgeService(connection_manager=None)
-        bridge.start_zmq_subscriber = AsyncMock()
         bridge._stop_zmq_subscription = AsyncMock()
         websocket = MagicMock()
-        authority_values = iter((True, True, False))
+        authority_is_current = True
+
+        async def _start_and_revoke(_topic: str) -> bool:
+            """Revoke the initiating authority while starting the subscriber."""
+            nonlocal authority_is_current
+            authority_is_current = False
+            return True
 
         def _authority_is_current() -> bool:
-            return next(authority_values)
+            return authority_is_current
 
-        result = await bridge.subscribe_websocket(
-            websocket,
-            "market.",
-            authority_is_current=_authority_is_current,
-        )
+        bridge.start_zmq_subscriber = AsyncMock(side_effect=_start_and_revoke)
+        if batch:
+            assert (
+                await bridge.add_subscription(
+                    websocket, ["market."], authority_is_current=_authority_is_current
+                )
+                is None
+            )
+        else:
+            assert (
+                await bridge.subscribe_websocket(
+                    websocket, "market.", authority_is_current=_authority_is_current
+                )
+                is False
+            )
 
-        assert result is False
         assert websocket not in bridge.client_subscriptions
         assert "market." not in bridge.topic_subscriptions
         bridge._stop_zmq_subscription.assert_awaited_once_with("market.")

@@ -1569,20 +1569,23 @@ class ZmqWebSocketBridgeService:
             scope_grant_service=get_scope_grant_service(),
         )
 
-    async def start_zmq_subscriber(self, topic: str) -> None:
+    async def start_zmq_subscriber(self, topic: str) -> bool:
         """Start a ZMQ subscriber for a specific topic.
 
         Args:
             topic: The topic name to subscribe to.
+
+        Returns:
+            Whether the original receive task is still registered after startup.
         """
         if topic in self.subscriber_tasks:
-            return
+            return True
         config = self.available_topics.get(topic)
         if not config:
             config = self._find_matching_pattern(topic)
         if not config:
             logger.warning(f"Unknown topic: {topic}")
-            return
+            return False
         try:
             if self.context is None:
                 raise RuntimeError("ZMQ context must be initialized in start()")
@@ -1596,7 +1599,9 @@ class ZmqWebSocketBridgeService:
             logger.info(f"Started ZMQ subscriber for topic: {topic}")
         except Exception as e:
             logger.exception(f"Failed to start ZMQ subscriber for {topic}: {e}")
+            return False
         await asyncio.sleep(0)
+        return self.subscriber_tasks.get(topic) is task
 
     async def stop_zmq_subscriber(self, topic: str) -> None:
         """Stop a ZMQ subscriber for a specific topic.
@@ -1672,19 +1677,17 @@ class ZmqWebSocketBridgeService:
             authority_is_current,
         ):
             return False
-        if self._websocket_has_topic_subscription(websocket, topic):
-            logger.debug(f"WebSocket already subscribed to topic: {topic}")
-            return True
-        effective_throttle_ms = self._default_topic_throttle_ms(topic)
-        if throttle_ms is not None:
-            effective_throttle_ms = throttle_ms
-        self._register_topic_subscription(
-            websocket,
-            topic,
-            effective_throttle_ms,
-            throttle_per_topic=self._topic_throttle_per_topic(topic),
-        )
-        await self.start_zmq_subscriber(topic)
+        if not self._websocket_has_topic_subscription(websocket, topic):
+            effective_throttle_ms = self._default_topic_throttle_ms(topic)
+            if throttle_ms is not None:
+                effective_throttle_ms = throttle_ms
+            self._register_topic_subscription(
+                websocket,
+                topic,
+                effective_throttle_ms,
+                throttle_per_topic=self._topic_throttle_per_topic(topic),
+            )
+        subscriber_is_current = await self.start_zmq_subscriber(topic)
         if not self._registration_authority_is_current(
             websocket,
             expected_connection_generation,
@@ -1693,8 +1696,9 @@ class ZmqWebSocketBridgeService:
             retirement = self.retire_client(websocket)
             await self.finalize_retired_client(retirement)
             return False
-        logger.info(f"WebSocket subscribed to topic: {topic} (throttle: {effective_throttle_ms}ms)")
-        return True
+        if not subscriber_is_current and topic not in self.subscriber_tasks:
+            await self.unsubscribe_websocket(websocket, topic)
+        return subscriber_is_current and self._websocket_has_topic_subscription(websocket, topic)
 
     async def unsubscribe_websocket(self, websocket: WebSocket, topic: str) -> bool:
         """Unsubscribe a WebSocket from a topic.
@@ -1869,7 +1873,7 @@ class ZmqWebSocketBridgeService:
         topics: list[str],
         expected_connection_generation: int | None = None,
         authority_is_current: Callable[[], bool] | None = None,
-    ) -> bool:
+    ) -> list[str] | None:
         """Add subscriptions for a WebSocket to multiple topics.
 
         Args:
@@ -1881,26 +1885,36 @@ class ZmqWebSocketBridgeService:
                 principal that initiated the subscription.
 
         Returns:
-            Whether the captured connection authority remained current.
+            Granted topics still registered after the batch, or None if the
+            connection authority became stale.
         """
+        granted: dict[str, asyncio.Task[None] | None] = {}
         for topic in topics:
             if not self._registration_authority_is_current(
                 websocket,
                 expected_connection_generation,
                 authority_is_current,
             ):
-                return False
-            await self.subscribe_websocket(
+                return None
+            if await self.subscribe_websocket(
                 websocket,
                 topic,
                 expected_connection_generation=expected_connection_generation,
                 authority_is_current=authority_is_current,
-            )
-        return self._registration_authority_is_current(
+            ):
+                granted[topic] = self.subscriber_tasks.get(topic)
+        if not self._registration_authority_is_current(
             websocket,
             expected_connection_generation,
             authority_is_current,
-        )
+        ):
+            return None
+        return [
+            topic
+            for topic, task in granted.items()
+            if self.subscriber_tasks.get(topic) is task
+            and self._websocket_has_topic_subscription(websocket, topic)
+        ]
 
     async def remove_subscription(self, websocket: WebSocket, topics: list[str]) -> None:
         """Remove subscriptions for a WebSocket from multiple topics.

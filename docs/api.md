@@ -3814,10 +3814,10 @@ If the client does not reauthenticate in time:
 }
 ```
 
-When a request mixes usable topics with malformed, unknown, or unauthorized
-topics, the server grants the usable topics and returns
-`subscription_success` with `status: "partial"`. The response lists the
-requested grants in `topics` and the rejected entries in `denied_topics`.
+The acknowledgement lists requested subscriptions that remain live in
+`topics`. It lists rejected topics and subscriptions removed during setup
+in `denied_topics`. When both lists have entries, the acknowledgement has
+`status: "partial"`.
 If some topics pass format validation but none can be granted, the status
 is `"denied"`. Requests containing only malformed or unknown topics receive
 an `error` frame.
