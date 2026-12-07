@@ -25,6 +25,7 @@ Two helpers live here so the engine remains a thin loop driver:
 import heapq
 from collections.abc import AsyncIterator
 from collections.abc import Sequence
+from datetime import UTC
 from datetime import datetime
 from typing import cast
 
@@ -46,7 +47,8 @@ async def stream_candles_for_instrument(
     """Yield ``CandleEvent`` rows for one (exchange, instrument) in order.
 
     Wraps ``Repository.get_candles`` so the merge layer can treat each
-    instrument as an independent stream. Emits rows in ascending
+    instrument as an independent stream. Reads completed candles only and
+    keeps pre-start history for strategy warmup. Emits rows in ascending
     ``open_at`` order (the repository contract specifies ``order='asc'``).
 
     The ``exchange`` parameter is typed as ``str`` to match the keys
@@ -71,11 +73,12 @@ async def stream_candles_for_instrument(
     rows = await repository.get_candles(
         instrument=instrument,
         timeframe=timeframe,
-        start=None,
+        start=datetime.min.replace(tzinfo=UTC) if end_date is not None else None,
         end=end_date,
         exchange=cast(AllExchange, exchange),
         as_of=snapshot_as_of,
         order="asc",
+        complete=True,
     )
     for row in rows:
         yield CandleEvent(

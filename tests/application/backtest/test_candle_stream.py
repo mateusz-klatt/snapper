@@ -82,6 +82,23 @@ class TestStreamCandlesForInstrument:
         assert out[0].exchange == "kraken"
 
     @pytest.mark.asyncio
+    async def test_query_bounds_completed_bars_and_preserves_warmup(self) -> None:
+        """Use the repository's bounded completed-candle read.
+
+        Given: A run with an end date and historical candles for warmup.
+        When: The stream queries the candle repository.
+        Then: Both bounds are present and provisional bars are excluded.
+        """
+        repo = AsyncMock()
+        repo.get_candles.return_value = []
+        async for _ in stream_candles_for_instrument(repo, "kraken", "BTC-USD", "1h", NOW, NOW):
+            pass
+        query = repo.get_candles.await_args.kwargs
+        assert query["start"] < NOW
+        assert query["end"] == NOW
+        assert query["complete"] is True
+
+    @pytest.mark.asyncio
     async def test_empty_repository_yields_nothing(self) -> None:
         """Empty repository result yields no events."""
         repo = AsyncMock()

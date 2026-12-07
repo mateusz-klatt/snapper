@@ -42,6 +42,7 @@ from snapper.config.env_contract import parse_env_file
 from snapper.config.env_contract import validate_env_file
 from snapper.config.env_contract import validate_env_keys
 from snapper.data.repository import ENV_VARS as DB_ENGINE_ENV_VARS
+from snapper.utils.logging import ENV_VARS as LOGGING_ENV_VARS
 
 
 class TestKnownEnvKeys:
@@ -140,6 +141,18 @@ class TestKnownEnvKeys:
         assert DB_ENGINE_ENV_VARS.issubset(KNOWN_ENV_KEYS)
         assert "DB_POOL_SIZE" in KNOWN_ENV_KEYS
         assert "DB_MAX_OVERFLOW" in KNOWN_ENV_KEYS
+
+    def test_includes_logging_key(self) -> None:
+        """The logging subsystem contributes ``SNAPPER_LOG_FILE``.
+
+        Given: the logging module's ``ENV_VARS`` frozenset,
+        When: inspecting ``KNOWN_ENV_KEYS`` and validating ``SNAPPER_LOG_FILE``,
+        Then: ``SNAPPER_LOG_FILE`` is registered and accepted without error.
+        """
+        assert LOGGING_ENV_VARS.issubset(KNOWN_ENV_KEYS)
+        assert frozenset({"SNAPPER_LOG_FILE"}) == LOGGING_ENV_VARS
+        assert "SNAPPER_LOG_FILE" in KNOWN_ENV_KEYS
+        validate_env_keys(["SNAPPER_LOG_FILE"])
 
 
 class TestParseEnvFile:

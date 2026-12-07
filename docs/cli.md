@@ -16,6 +16,25 @@ Help for a specific command:
 snapper [COMMAND] --help
 ```
 
+## Logging
+
+By default, CLI commands append to a per-service log file under
+`data/log/<service>/<service>.log` (for example
+`data/log/snapper/snapper.log`, or `data/log/snapper-feed/snapper-feed.log`
+for `feed-engine`).
+
+When running host-side CLI commands alongside containers whose `data/log/`
+directory is owned by the container UID, override the destination with
+`SNAPPER_LOG_FILE` pointing to a writable `.log` path:
+
+```bash
+SNAPPER_LOG_FILE=/tmp/snapper-cli.log .venv/bin/snapper list-users
+```
+
+If the resolved log file cannot be created or opened for append (for
+example due to `PermissionError`), Snapper prints one warning to `stderr`
+naming the path and reason and continues with console logging only.
+
 ## Server and Infrastructure
 
 ### `server`

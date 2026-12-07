@@ -16,6 +16,7 @@ from snapper.api.schemas.base import PayloadRequest
 from snapper.api.schemas.base import PayloadResponse
 from snapper.api.schemas.base import StrictBody
 from snapper.api.schemas.base import StrictDataSchema
+from snapper.application.backtest.options import validate_backtest_params
 from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderExchange
 from snapper.strategies.factory import StrategyFactory
@@ -62,6 +63,8 @@ class BacktestCreateBody(StrictBody):
     slippage_bps: float = 0.0
     commission_bps: float = 0.0
     target_execution_exchange: OrderExchange | None = None
+
+    _validate_backtest_params = field_validator("strategy_params")(validate_backtest_params)
 
     @field_validator("strategy_class")
     @classmethod

@@ -108,12 +108,6 @@
       }
     },
     "src/snapper/application/backtest/batch_processor.py": {
-      "_process_signal": {
-        "PLR0913": 9
-      },
-      "_resolve_target_fill_price": {
-        "PLR0913": 10
-      },
       "process_time_batch": {
         "PLR0913": 10
       }
@@ -1304,11 +1298,6 @@
         "PLR0913": 19
       },
       "_trade": {
-        "PLR0913": 7
-      }
-    },
-    "tests/application/backtest/test_cross_asset_reference_strategy.py": {
-      "_repo_stub.fake_get_candles": {
         "PLR0913": 7
       }
     },
