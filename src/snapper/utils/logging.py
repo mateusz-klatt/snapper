@@ -430,10 +430,7 @@ def _add_file_logging(level: str, logfile: str, *, diagnose: bool) -> bool:
         with open(logfile, "a", encoding="utf-8"):
             pass
     except OSError as exc:
-        print(
-            f"WARNING: Cannot open log file {logfile}: {exc}; continuing without file logging",
-            file=sys.stderr,
-        )
+        _warn_file_logging_unavailable(logfile, exc)
         return False
     _add_plain_sink(
         _file_sink(logfile),
@@ -445,8 +442,21 @@ def _add_file_logging(level: str, logfile: str, *, diagnose: bool) -> bool:
     return True
 
 
-def _file_sink(logfile: str) -> Callable[[Any], None]:
-    """Build a file sink callable for a specific path.
+def _warn_file_logging_unavailable(logfile: str, error: OSError) -> None:
+    """Report a file logging failure directly to standard error.
+
+    Args:
+        logfile: Destination file path.
+        error: Filesystem error that prevented logging.
+    """
+    print(
+        f"WARNING: Cannot open log file {logfile}: {error}; continuing without file logging",
+        file=sys.stderr,
+    )
+
+
+def _file_sink(logfile: str) -> Callable[[_LogMessage], None]:
+    """Build an append-only sink that disables itself after an I/O failure.
 
     Args:
         logfile: Destination file path.
@@ -454,11 +464,24 @@ def _file_sink(logfile: str) -> Callable[[Any], None]:
     Returns:
         Callable sink accepted by Loguru.
     """
+    disabled = False
 
-    def sink(message: Any) -> None:
+    def sink(message: _LogMessage) -> None:
+        """Append one Loguru record while the sink is enabled.
+
+        Args:
+            message: Loguru message carrying the structured record.
+        """
+        nonlocal disabled
+        if disabled:
+            return
         formatted = _format_message(message.record)
-        with open(logfile, "a", encoding="utf-8") as f:
-            f.write(formatted)
+        try:
+            with open(logfile, "a", encoding="utf-8") as stream:
+                stream.write(formatted)
+        except OSError as exc:
+            disabled = True
+            _warn_file_logging_unavailable(logfile, exc)
 
     return sink
 
@@ -501,6 +524,7 @@ def setup_logging(
             traceback local cannot reach the log. True leaves Loguru's own
             defaults, including ``LOGURU_DIAGNOSE``, in place.
     """
+    _LOGGING_SETUP_COMPLETE[0] = False
     _FILE_SINK_READY[0] = False
     _configure_stdlib_logging(level)
     logger.remove()
@@ -511,6 +535,7 @@ def setup_logging(
         _add_text_logging(level, console_to_stderr, diagnose=diagnose)
     if logfile:
         _FILE_SINK_READY[0] = _add_file_logging(level, logfile, diagnose=diagnose)
+    _LOGGING_SETUP_COMPLETE[0] = True
 
 
 LOGFILE_ENV_VAR = "SNAPPER_LOG_FILE"
@@ -588,26 +613,27 @@ def resolve_subprocess_logfile() -> str:
 
 
 _FILE_SINK_READY: list[bool] = [False]
-"""Single-element list flag tracking whether ``setup_logging`` has wired
-the file sink. Read by callers that emit boot-time confirmation logs
-which would otherwise be lost when fired before the file sink existed
-(see :func:`snapper.infrastructure.exchanges.kraken_sdk_patches.log_kraken_sdk_patches_status`).
-"""
+"""Track whether the current configuration registered a file sink."""
+
+_LOGGING_SETUP_COMPLETE: list[bool] = [False]
+"""Track whether the current logging setup has finished."""
 
 
 def is_file_sink_ready() -> bool:
-    """Return ``True`` once ``setup_logging`` has installed the file sink.
-
-    Used by boot-time confirmation helpers that must not emit until the
-    file sink is live. Calling code that has nothing to lose from
-    stderr-only emission can ignore this flag; calling code whose
-    audience is the persistent log file (i.e. anything an operator
-    greps after the fact) should gate emission on this returning
-    ``True``.
+    """Report whether the current logging configuration registered a file sink.
 
     Returns:
-        ``True`` after ``setup_logging(...)`` ran with a non-empty
-        ``logfile``; ``False`` until then (or for the rare invocation
-        that disables file logging entirely).
+        True if the startup probe passed and the sink was registered.
+        False before registration, when no logfile was requested, or
+        when the probe failed.
     """
     return _FILE_SINK_READY[0]
+
+
+def is_logging_setup_complete() -> bool:
+    """Report whether the application logging handlers have been configured.
+
+    Returns:
+        True after setup finishes, including console-only configurations.
+    """
+    return _LOGGING_SETUP_COMPLETE[0]
