@@ -40,6 +40,7 @@ from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.partitioning import ShardOwnership
@@ -118,6 +119,7 @@ class _LiveQuantity:
     exact: Decimal
     serialized: float
     base_qty: Decimal | None = None
+    requires_order_qty: bool = True
 
     @property
     def base_amount(self) -> Decimal:
@@ -212,6 +214,13 @@ def _split_live_delta(exact_position: Decimal, delta: Decimal) -> tuple[Decimal,
     """Split a Decimal position delta into unsigned closing and opening portions."""
     closing = min(abs(exact_position), abs(delta)) if exact_position * delta < 0 else Decimal(0)
     return closing, abs(delta) - closing
+
+
+def _coerce_finite_decimal(value: float | Decimal) -> Decimal | None:
+    """Convert a finite float or Decimal target to an exact Decimal without float rounding."""
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    return Decimal(str(value)) if isfinite(value) else None
 
 
 class InstrumentSpec(TypedDict, total=False):
@@ -565,6 +574,7 @@ class TradingEngineService:
             quantity_unit,
         )
         position_size = abs(position_delta)
+        self._sync_portfolio_multiplier()
         self.portfolio.update_fill(
             self.instrument,
             fill.side,
@@ -673,6 +683,16 @@ class TradingEngineService:
             else ExecutionModeEnum.LIVE
         )
 
+    def _sync_portfolio_multiplier(self) -> float:
+        """Synchronize and return the contract multiplier for monetary calculations."""
+        spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
+        if spec.get("quantity_unit") != "contract_count":
+            return 1.0
+        multiplier = parse_positive_decimal(spec.get("contract_size"))
+        resolved = float(multiplier) if multiplier is not None else 1.0
+        self.portfolio.set_contract_multiplier(self.instrument, resolved)
+        return resolved
+
     def _mark_to_market(self, last_close: float) -> float:
         """Calculate current equity and update peak equity.
 
@@ -685,7 +705,8 @@ class TradingEngineService:
         Returns:
             Current total equity value.
         """
-        equity = self.portfolio.cash + self.position_qty * last_close
+        multiplier = self._sync_portfolio_multiplier()
+        equity = self.portfolio.cash + self.position_qty * multiplier * last_close
         self.peak_equity = max(self.peak_equity, equity)
         logger.debug({"equity": equity, "peak": self.peak_equity})
         return equity
@@ -812,8 +833,25 @@ class TradingEngineService:
             self.exchange == ExchangeEnum.KRAKEN_FUTURES
             and spec.get("quantity_unit") == "contract_count"
             and spec.get("native_order_quantity_unit") == "contract_count"
-            and spec.get("contract_payoff_model") in (None, "linear")
+            and spec.get("contract_payoff_model") == "linear"
         )
+
+    def _futures_submit_not_enabled(self) -> bool:
+        """Return whether Kraken Futures order submission is disabled by the product gate."""
+        return (
+            self.exchange == ExchangeEnum.KRAKEN_FUTURES
+            and product_execution_refusal(self.instrument, self.exchange) is not None
+        )
+
+    def _refuse_disabled_futures_submit(
+        self, base_qty: Decimal, policy: LiveStrategyOrderPolicy | None
+    ) -> bool:
+        """Record and log a refusal when Kraken Futures order submission is disabled."""
+        if not self._futures_submit_not_enabled():
+            return False
+        self.last_sizing_refusal_reason = "futures_execution_not_enabled"
+        self._log_live_refusal(policy, base_qty, "futures_execution_not_enabled")
+        return True
 
     def _resolve_live_spec(self) -> tuple[_ResolvedLiveSpec | None, str, str]:
         """Validate live instrument metadata for base-asset or Kraken Futures contract lots."""
@@ -857,7 +895,10 @@ class TradingEngineService:
         )
 
     def _live_policy_limits(
-        self, policy: LiveStrategyOrderPolicy | None
+        self,
+        policy: LiveStrategyOrderPolicy | None,
+        *,
+        requires_order_qty: bool = True,
     ) -> tuple[Decimal, Decimal | None] | str:
         """Validate live strategy policy caps and return (max_cap, order_base_qty) or refusal."""
         if policy is None or policy.wallet_public_id != self.wallet_public_id:
@@ -868,15 +909,19 @@ class TradingEngineService:
         cap = parse_positive_decimal(raw_cap)
         if cap is None:
             return "invalid live strategy cap"
-        return self._resolve_policy_order_qty(policy, cap)
+        return self._resolve_policy_order_qty(policy, cap, requires_order_qty=requires_order_qty)
 
     def _resolve_policy_order_qty(
-        self, policy: LiveStrategyOrderPolicy, cap: Decimal
+        self,
+        policy: LiveStrategyOrderPolicy,
+        cap: Decimal,
+        *,
+        requires_order_qty: bool = True,
     ) -> tuple[Decimal, Decimal | None] | str:
         """Validate policy.order_base_qty against max_order_base_qty and backend state."""
         raw_order_qty: object = policy.order_base_qty
         if raw_order_qty is None:
-            if policy.registry_name != "oneshot_roundtrip":
+            if requires_order_qty and policy.registry_name != "oneshot_roundtrip":
                 return "missing live strategy order_base_qty"
             order_qty: Decimal | None = None
         else:
@@ -890,16 +935,20 @@ class TradingEngineService:
         return cap, order_qty
 
     def _live_refusal_reason(
-        self, qty: Decimal, policy: LiveStrategyOrderPolicy | None
+        self,
+        qty: Decimal,
+        policy: LiveStrategyOrderPolicy | None,
+        *,
+        requires_order_qty: bool = True,
     ) -> str | None:
         """Check the same live admission conditions before assembly and submit."""
-        limits = self._live_policy_limits(policy)
+        limits = self._live_policy_limits(policy, requires_order_qty=requires_order_qty)
         if isinstance(limits, str):
             return limits
         cap, order_qty = limits
         if qty > cap:
             return "quantity exceeds live strategy cap"
-        if order_qty is not None and qty > order_qty:
+        if requires_order_qty and order_qty is not None and qty > order_qty:
             return "quantity exceeds live strategy order_base_qty"
         return None
 
@@ -908,9 +957,11 @@ class TradingEngineService:
         venue_qty: Decimal,
         base_qty: Decimal,
         policy: LiveStrategyOrderPolicy | None,
+        *,
+        requires_order_qty: bool = True,
     ) -> _LiveQuantity | None:
         """Check policy caps on base_qty and verify lossless Float serialization of venue_qty."""
-        reason = self._live_refusal_reason(base_qty, policy)
+        reason = self._live_refusal_reason(base_qty, policy, requires_order_qty=requires_order_qty)
         if reason is not None:
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, base_qty, reason)
@@ -920,13 +971,15 @@ class TradingEngineService:
             self.last_sizing_refusal_reason = "float-roundtrip"
             self._log_live_refusal(policy, base_qty, "quantity cannot round-trip through Float")
             return None
-        return _LiveQuantity(venue_qty, serialized, base_qty)
+        return _LiveQuantity(venue_qty, serialized, base_qty, requires_order_qty)
 
     def _prepare_futures_contract_quantity(
         self,
         quantity: Decimal,
         resolved: _ResolvedLiveSpec,
         policy: LiveStrategyOrderPolicy | None,
+        *,
+        requires_order_qty: bool = True,
     ) -> _LiveQuantity | None:
         """Convert a base-asset quantity to whole Kraken Futures contracts in Decimal."""
         with localcontext(_LIVE_DECIMAL_CONTEXT):
@@ -943,10 +996,16 @@ class TradingEngineService:
                 )
                 return None
             base_qty = integral_contracts * resolved.contract_size
-        return self._admit_serialized_live_quantity(integral_contracts, base_qty, policy)
+        return self._admit_serialized_live_quantity(
+            integral_contracts, base_qty, policy, requires_order_qty=requires_order_qty
+        )
 
     def _prepare_live_quantity(
-        self, quantity: Decimal, policy: LiveStrategyOrderPolicy | None
+        self,
+        quantity: Decimal,
+        policy: LiveStrategyOrderPolicy | None,
+        *,
+        requires_order_qty: bool = True,
     ) -> _LiveQuantity | None:
         """Snap or convert once and admit the exact quantity that will be serialized."""
         resolved, code, message = self._resolve_live_spec()
@@ -955,13 +1014,17 @@ class TradingEngineService:
             self._log_live_refusal(policy, quantity, message)
             return None
         if resolved.is_contracts:
-            return self._prepare_futures_contract_quantity(quantity, resolved, policy)
+            return self._prepare_futures_contract_quantity(
+                quantity, resolved, policy, requires_order_qty=requires_order_qty
+            )
         snapped = _snap_live_quantity(quantity, resolved.lot)
         if snapped <= 0:
             self.last_sizing_refusal_reason = "lot-zero"
             self._log_live_refusal(policy, quantity, "quantity rounds to zero lots")
             return None
-        return self._admit_serialized_live_quantity(snapped, snapped, policy)
+        return self._admit_serialized_live_quantity(
+            snapped, snapped, policy, requires_order_qty=requires_order_qty
+        )
 
     def _send_quantity(
         self, size: float | _LiveQuantity, policy: LiveStrategyOrderPolicy | None
@@ -979,11 +1042,19 @@ class TradingEngineService:
                 self._log_live_refusal(policy, quantity, "invalid live order quantity")
                 return None
             prepared = self._prepare_live_quantity(quantity, policy)
-            return prepared.serialized if prepared is not None else None
-        reason = self._live_refusal_reason(size.base_amount, policy)
+            if prepared is None or self._refuse_disabled_futures_submit(
+                prepared.base_amount, policy
+            ):
+                return None
+            return prepared.serialized
+        reason = self._live_refusal_reason(
+            size.base_amount, policy, requires_order_qty=size.requires_order_qty
+        )
         if reason is not None:
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, size.base_amount, reason)
+            return None
+        if self._refuse_disabled_futures_submit(size.base_amount, policy):
             return None
         return size.serialized
 
@@ -1341,10 +1412,16 @@ class TradingEngineService:
         Returns:
             Capped and rounded opening quantity (unsigned).
         """
+        self._sync_portfolio_multiplier()
         fee_rate = self.cfg.fee_bps / 10000.0
-        reserve = max(0.01, self.portfolio.cash * 1e-3)
-        cash_avail = max(self.portfolio.cash + closing_proceeds - reserve, 0.0)
         exposure = self.portfolio.notional_exposure(self.instrument, current_price)
+        base_cash = (
+            self.portfolio.cash - exposure
+            if self.position_qty < 0
+            else self.portfolio.cash + closing_proceeds
+        )
+        reserve = max(0.01, base_cash * 1e-3)
+        cash_avail = max(base_cash - reserve, 0.0)
         effective_cash = cash_avail / (1.0 + fee_rate)
         post_close_exposure = max(exposure - closing_proceeds, 0.0)
         opening_qty = self.risk.cap_size_by_leverage(
@@ -1390,7 +1467,7 @@ class TradingEngineService:
 
     def prepare_desired_units(
         self,
-        desired_units: float,
+        desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None = None,
     ) -> PreparedStrategyOrder | None:
@@ -1413,7 +1490,7 @@ class TradingEngineService:
             )
             return None
         if self.exchange == ExchangeEnum.PAPER:
-            return self._prepare_paper_order(desired_units, current_price)
+            return self._prepare_paper_order(float(desired_units), current_price)
         return self._prepare_live_order(desired_units, current_price, policy)
 
     def _prepare_paper_order(
@@ -1458,15 +1535,21 @@ class TradingEngineService:
         if policy is not None and policy.registry_name == "oneshot_roundtrip":
             return opening
         allowed = self._cap_opening_size(
-            float(opening), current_price, float(closing) * current_price
+            float("inf"), current_price, float(closing) * current_price
         )
         return min(opening, Decimal(str(allowed)))
 
     def _admit_live_target(
-        self, target_qty: Decimal, policy: LiveStrategyOrderPolicy | None
+        self,
+        target_qty: Decimal,
+        policy: LiveStrategyOrderPolicy | None,
+        *,
+        requires_order_qty: bool = True,
     ) -> bool:
         """Refuse oversized target strength or invalid policy before cash capping."""
-        reason = self._live_refusal_reason(target_qty, policy)
+        reason = self._live_refusal_reason(
+            target_qty, policy, requires_order_qty=requires_order_qty
+        )
         if reason is None:
             return True
         self.last_sizing_refusal_reason = reason
@@ -1499,48 +1582,69 @@ class TradingEngineService:
         )
 
     def _live_position_in_base(
-        self, position: float, desired_units: float, policy: LiveStrategyOrderPolicy | None
+        self, position: float, desired_decimal: Decimal, policy: LiveStrategyOrderPolicy | None
     ) -> Decimal | None:
         """Resolve the current engine position in base-asset units."""
         spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
         if spec.get("quantity_unit") != "contract_count":
-            return self._live_sizing_position(position, desired_units, policy)
+            return self._live_sizing_position(position, desired_decimal, policy)
         resolved, code, message = self._resolve_live_spec()
         if resolved is None:
             self.last_sizing_refusal_reason = code
-            self._log_live_refusal(policy, abs(Decimal(str(desired_units))), message)
+            self._log_live_refusal(policy, abs(desired_decimal), message)
             return None
+        self.portfolio.set_contract_multiplier(self.instrument, float(resolved.contract_size))
         return Decimal(str(position)) * resolved.contract_size
 
+    def _resolve_live_target_decimal(
+        self,
+        desired_units: float | Decimal,
+        current_price: float,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> Decimal | None:
+        """Validate live sizing operands and return the exact Decimal target."""
+        desired_decimal = _coerce_finite_decimal(desired_units)
+        if desired_decimal is not None and isfinite(self.position_qty) and isfinite(current_price):
+            return desired_decimal
+        self.last_sizing_refusal_reason = "invalid-sizing"
+        self._log_live_refusal(policy, Decimal("NaN"), "invalid live sizing inputs")
+        return None
+
     def _prepare_live_order(
-        self, desired_units: float, current_price: float, policy: LiveStrategyOrderPolicy | None
+        self,
+        desired_units: float | Decimal,
+        current_price: float,
+        policy: LiveStrategyOrderPolicy | None,
     ) -> PreparedStrategyOrder | None:
         """Combine the closing and cash-limited opening quantities before lot snapping."""
-        position = self.position_qty
-        if not all(isfinite(value) for value in (position, desired_units, current_price)):
-            self.last_sizing_refusal_reason = "invalid-sizing"
-            self._log_live_refusal(policy, Decimal("NaN"), "invalid live sizing inputs")
+        desired_decimal = self._resolve_live_target_decimal(desired_units, current_price, policy)
+        if desired_decimal is None:
             return None
-        equity = self.portfolio.cash + position * current_price
-        peak = max(self.peak_equity, equity)
+        position = self.position_qty
         with localcontext(_LIVE_DECIMAL_CONTEXT):
-            exact_position = self._live_position_in_base(position, desired_units, policy)
+            exact_position = self._live_position_in_base(position, desired_decimal, policy)
             if exact_position is None:
                 return None
-            desired_decimal = Decimal(str(desired_units))
+            equity = self.portfolio.cash + float(exact_position) * current_price
+            peak = max(self.peak_equity, equity)
             delta = desired_decimal - exact_position
             if abs(delta) < Decimal("1e-12"):
                 self.last_sizing_refusal_reason = "target-reached"
                 return None
-            if not self._admit_live_target(abs(desired_decimal), policy):
-                return None
             closing, opening = _split_live_delta(exact_position, delta)
+            requires_order_qty = opening > Decimal(0)
+            if not self._admit_live_target(
+                abs(desired_decimal), policy, requires_order_qty=requires_order_qty
+            ):
+                return None
             gated_opening = self._apply_live_drawdown_gate(opening, closing, equity, policy)
             if gated_opening is None:
                 return None
             opening = self._live_opening_qty(gated_opening, closing, current_price, policy)
-            size = self._prepare_live_quantity(closing + opening, policy)
-        if size is None:
+            size = self._prepare_live_quantity(
+                closing + opening, policy, requires_order_qty=requires_order_qty
+            )
+        if size is None or self._refuse_disabled_futures_submit(size.base_amount, policy):
             return None
         side = TradeSideEnum.BUY if delta > 0 else TradeSideEnum.SELL
         return PreparedStrategyOrder(
@@ -1553,11 +1657,11 @@ class TradingEngineService:
         )
 
     def _live_sizing_position(
-        self, position: float, desired_units: float, policy: LiveStrategyOrderPolicy | None
+        self, position: float, desired_decimal: Decimal, policy: LiveStrategyOrderPolicy | None
     ) -> Decimal:
         """Recover a venue lot from float noise when sizing the exact journaled close."""
         projected = Decimal(str(position))
-        if policy is None or policy.registry_name != "oneshot_roundtrip" or desired_units != 0:
+        if policy is None or policy.registry_name != "oneshot_roundtrip" or desired_decimal != 0:
             return projected
         lot = self._live_lot()
         if lot is None:
@@ -1567,7 +1671,7 @@ class TradingEngineService:
 
     async def execute_desired_units(
         self,
-        desired_units: float,
+        desired_units: float | Decimal,
         current_price: float,
         signaled_at: float | None = None,
         **options: Unpack[StrategySignalOrderOptions],

@@ -225,8 +225,6 @@ async def resolve_live_signal_policy(
     if cap is None:
         raise StrategyScopeError("max_order_base_qty must be configured for a live strategy")
     order_qty = resolve_configured_order_base_qty(parameters.order_base_qty, parameters.params, cap)
-    if order_qty is None and registry_name != "oneshot_roundtrip":
-        raise StrategyScopeError("order_base_qty must be configured for a live strategy")
     return LiveStrategyOrderPolicy(
         parameters.name,
         parameters.wallet_public_id,

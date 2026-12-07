@@ -930,17 +930,22 @@ async def test_exact_cap_live_close_and_flip_emit_full_snapped_size(
     ],
 )
 async def test_live_pure_close_reduce_only_follows_venue_and_leverage(
+    monkeypatch: pytest.MonkeyPatch,
     exchange: OrderExchange,
     leverage: int | None,
     expected_reduce_only: bool,
 ) -> None:
     """Live pure closes emit reduce_only only when the venue and leverage support it.
 
-    Given: A live engine with an open long position across cash, margin, and futures venues.
+    Given: A live engine with an open long position across cash, margin, and futures venues
+        with the product execution gate stubbed open to isolate modifier wiring.
     When: A pure close to zero executes.
     Then: The closing quantity stays bounded to the open position and reduce_only
         matches venue_supports_reduce_only(exchange, leverage=leverage).
     """
+    monkeypatch.setattr(
+        "snapper.application.engine.service.product_execution_refusal", lambda *_: None
+    )
     engine = _engine()
     engine.exchange = exchange
     engine.cfg.leverage = leverage

@@ -23,6 +23,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from functools import cached_property
 from typing import Any
 from typing import cast
@@ -7131,7 +7132,10 @@ class TraderCoordinator(RegisterableProcess):
         """Run live admission before creating any paired-execution group."""
         engine = await self._get_or_create_signal_engine(signal, context)
         price = cast(float, signal.price)
-        desired_units = signal.strength if signal.side == TradeSideEnum.BUY else -signal.strength
+        raw_strength: float | Decimal = (
+            signal.strength if context.exchange == ExchangeEnum.PAPER else signal.strength_decimal
+        )
+        desired_units = raw_strength if signal.side == TradeSideEnum.BUY else -raw_strength
         options: StrategySignalOrderOptions = {
             "ai_review_public_id": signal.ai_review_public_id,
             "ai_review_dispatch_version": signal.ai_review_dispatch_version,

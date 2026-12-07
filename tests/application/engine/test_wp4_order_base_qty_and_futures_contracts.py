@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy import select
 
+from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
@@ -24,6 +25,8 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.risk.models import RiskConfigModel
+from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
@@ -39,11 +42,13 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
 from snapper.data.models import Operator
+from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.interface.websocket.schemas import TradeSide
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
@@ -318,6 +323,7 @@ def _live_signal(
     instrument: str,
     strength: float,
     price: float = 50_000.0,
+    side: TradeSide = TradeSideEnum.BUY,
 ) -> SignalData:
     """Construct a live SignalData envelope for routing tests."""
     now = datetime.now(UTC)
@@ -328,7 +334,7 @@ def _live_signal(
         sequence_id=1,
         instrument=instrument,
         exchange=exchange,
-        side=TradeSideEnum.BUY,
+        side=side,
         strength=strength,
         reason="wp4-test",
         price=price,
@@ -336,6 +342,61 @@ def _live_signal(
         fired_at=now,
         wallet_public_id=_WALLET,
         operator_public_id=_OPERATOR,
+    )
+
+
+def _raw_live_signal_json(
+    *,
+    exchange: str,
+    instrument: str,
+    strength_text: str,
+    origin: str = "live",
+    price: float = 50_000.0,
+) -> str:
+    """Build a raw JSON signal frame whose strength token is spliced verbatim."""
+    now_iso = datetime.now(UTC).isoformat()
+    return (
+        f'{{"type":"signal","public_id":"{uuid4()}","timestamp":"{now_iso}",'
+        f'"session_id":"wp4-wire","sequence_id":1,"instrument":"{instrument}",'
+        f'"exchange":"{exchange}","side":"buy","strength":{strength_text},'
+        f'"reason":"wp4-wire","price":{price},"strategy_name":"wp4_strategy",'
+        f'"fired_at":"{now_iso}","wallet_public_id":"{_WALLET}",'
+        f'"operator_public_id":"{_OPERATOR}","origin":"{origin}"}}'
+    )
+
+
+def _execution_fill(
+    *,
+    instrument: str,
+    side: TradeSide,
+    size: float,
+    price: float,
+    fee: float = 0.0,
+) -> ExecutionData:
+    """Build a filled ExecutionData event for portfolio and engine accounting tests."""
+    now = datetime.now(UTC)
+    exchange = (
+        ExchangeEnum.KRAKEN_FUTURES if instrument == _FUTURES_INSTRUMENT else ExchangeEnum.KRAKEN
+    )
+    return ExecutionData(
+        public_id=str(uuid4()),
+        timestamp=now,
+        session_id="wp4-exec",
+        sequence_id=1,
+        instrument=instrument,
+        exchange=exchange,
+        exchange_order_id=f"venue-{uuid4()}",
+        client_order_id=f"coid-{uuid4()}",
+        trade_id=f"fill-{uuid4()}",
+        side=side,
+        status=FillStatusEnum.FILLED,
+        size=size,
+        price=price,
+        last_size=size,
+        last_price=price,
+        fee=fee,
+        fee_asset="USD" if exchange == ExchangeEnum.KRAKEN_FUTURES else "EUR",
+        executed_at=now,
     )
 
 
@@ -428,16 +489,16 @@ async def test_happy_path_spot_order_base_qty_submits_exact_base_size(
         assert cmd.side == "buy"
 
 
-async def test_happy_path_kraken_futures_contract_count_converts_base_qty_to_whole_contracts(
+async def test_refuse_kraken_futures_command_creation_when_execution_not_enabled(
     wp4_db: _LiveFixture,
 ) -> None:
-    """Kraken Futures contract_count converts base units to whole contracts and flattens cleanly.
+    """Refuse Kraken Futures orders before creating any durable command while executor submits are gated.
 
-    Given: An enabled Kraken Futures strategy on BTC-USD-PERP (contract_size=0.001, lot_size=1)
-        with order_base_qty=0.005 and max_order_base_qty=0.01.
-    When: A BUY signal for 0.005 BTC is routed, filled as 5 contracts, reasserted, and flattened.
-    Then: The BUY command submits 5.0 contracts, reassertion is a no-op, and flatten submits
-        5.0 contracts SELL with reduce_only=True.
+    Given: An enabled Kraken Futures strategy on BTC-USD-PERP with valid linear contract metadata
+        and valid order_base_qty <= max_order_base_qty while product_execution_refusal rejects submits.
+    When: A BUY signal is routed through TraderCoordinator and direct engine submit methods run.
+    Then: Every path refuses with 'futures_execution_not_enabled' before creating any TradeCommand
+        or PairedExecutionGroup row.
     """
     await wp4_db.writer.create_process_config(
         name="wp4_futures_proc",
@@ -460,86 +521,83 @@ async def test_happy_path_kraken_futures_contract_count_converts_base_qty_to_who
         tags=(),
     )
     trader = _make_trader(wp4_db, "signals.kraken_futures.BTC-USD-PERP.live")
-    await trader._on_signal(
-        _live_signal(
-            exchange=ExchangeEnum.KRAKEN_FUTURES,
-            instrument=_FUTURES_INSTRUMENT,
-            strength=0.005,
-            price=50_000.0,
+    errors, sink_id = _capture_errors()
+    try:
+        await trader._on_signal(
+            _live_signal(
+                exchange=ExchangeEnum.KRAKEN_FUTURES,
+                instrument=_FUTURES_INSTRUMENT,
+                strength=0.005,
+                price=50_000.0,
+            )
         )
-    )
-    engine = next(iter(trader.engines.values()))
-    assert engine._live_lot() == Decimal("0.001")
-    pending_coid = engine.pending_client_order_id
-    assert pending_coid is not None
-
+    finally:
+        logger.remove(sink_id)
+    routed_engine = next(iter(trader.engines.values()))
+    assert routed_engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    assert not routed_engine.order_in_flight
+    assert routed_engine.pending_client_order_id is None
+    assert any("reason=futures_execution_not_enabled" in msg for msg in errors)
     async with wp4_db.repo.session() as session:
-        open_cmd = (await session.scalars(select(TradeCommand))).one()
-        assert open_cmd.quantity == pytest.approx(5.0)
-        assert open_cmd.side == "buy"
-        assert open_cmd.reduce_only is False
+        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
+        assert await session.scalar(select(func.count()).select_from(PairedExecutionGroup)) == 0
 
-    now = datetime.now(UTC)
-    engine.apply_fill(
-        ExecutionData(
-            public_id=str(uuid4()),
-            timestamp=now,
-            session_id="exec",
-            sequence_id=1,
-            instrument=_FUTURES_INSTRUMENT,
-            exchange=ExchangeEnum.KRAKEN_FUTURES,
-            exchange_order_id="venue-1",
-            client_order_id=pending_coid,
-            trade_id="fill-1",
-            side=TradeSideEnum.BUY,
-            status=FillStatusEnum.FILLED,
-            size=5.0,
-            price=50_000.0,
-            last_size=5.0,
-            last_price=50_000.0,
-            fee=0.0,
-            fee_asset="USD",
-            executed_at=now,
-        )
+    direct_engine = _futures_engine()
+    policy = _policy(max_cap=Decimal("0.01"), order_qty=Decimal("0.005"))
+    prepared_qty = _LiveQuantity(Decimal("5"), 5.0, Decimal("0.005"))
+    assert await direct_engine.execute_desired_units(0.005, 50_000.0, policy=policy) is None
+    assert direct_engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    assert await direct_engine._send_order("buy", 0.005, 50_000.0, "test", policy=policy) is None
+    assert direct_engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    assert (
+        await direct_engine._send_order("buy", prepared_qty, 50_000.0, "test", policy=policy)
+        is None
     )
-    assert engine.position_qty == pytest.approx(5.0)
+    assert direct_engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    _assert_no_order_side_effects(direct_engine)
 
-    await trader._on_signal(
-        _live_signal(
-            exchange=ExchangeEnum.KRAKEN_FUTURES,
-            instrument=_FUTURES_INSTRUMENT,
-            strength=0.005,
-            price=50_000.0,
-        )
+
+def test_pure_unit_kraken_futures_decimal_contract_conversion() -> None:
+    """Convert base-asset targets to exact whole Kraken Futures contracts in Decimal.
+
+    Given: Linear Kraken Futures engines with contract_size=0.001 and lot_size=1.0 or 10.0.
+    When: _live_lot and _prepare_live_quantity convert exact Decimal base quantities.
+    Then: Base lots and whole-contract counts are produced without float drift.
+    """
+    policy = _policy(max_cap=Decimal("0.05"), order_qty=Decimal("0.025"))
+    unit_engine = _futures_engine()
+    assert unit_engine._live_lot() == Decimal("0.001")
+    converted = unit_engine._prepare_live_quantity(Decimal("0.005"), policy)
+    assert converted == _LiveQuantity(
+        exact=Decimal("5"),
+        serialized=5.0,
+        base_qty=Decimal("0.005"),
+        requires_order_qty=True,
     )
-    assert engine.last_sizing_refusal_reason == "target-reached"
-    async with wp4_db.repo.session() as session:
-        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 1
+    assert converted is not None
+    assert converted.base_amount == Decimal("0.005")
 
-    await trader._on_signal(
-        _live_signal(
-            exchange=ExchangeEnum.KRAKEN_FUTURES,
-            instrument=_FUTURES_INSTRUMENT,
-            strength=0.0,
-            price=50_000.0,
-        )
+    ten_lot_engine = _futures_engine({"lot_size": 10.0})
+    assert ten_lot_engine._live_lot() == Decimal("0.010")
+    ten_lot_converted = ten_lot_engine._prepare_live_quantity(Decimal("0.020"), policy)
+    assert ten_lot_converted == _LiveQuantity(
+        exact=Decimal("20"),
+        serialized=20.0,
+        base_qty=Decimal("0.020"),
+        requires_order_qty=True,
     )
-    async with wp4_db.repo.session() as session:
-        cmds = list((await session.scalars(select(TradeCommand).order_by(TradeCommand.id))).all())
-        assert len(cmds) == 2
-        assert cmds[1].quantity == pytest.approx(5.0)
-        assert cmds[1].side == "sell"
-        assert cmds[1].reduce_only is True
 
 
-async def test_refuse_missing_order_base_qty_at_signal_policy_resolution(
+async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
     wp4_db: _LiveFixture,
 ) -> None:
-    """Refuse live signal when persisted strategy omits order_base_qty.
+    """Refuse opening, increasing, or flipping exposure when order_base_qty is omitted.
 
-    Given: An enabled live strategy configured with max_order_base_qty but no order_base_qty.
-    When: A live signal is routed through TraderCoordinator.
-    Then: The signal is refused with 'order_base_qty must be configured for a live strategy'.
+    Given: An enabled live Kraken Spot strategy configured with max_order_base_qty=0.01
+        and no order_base_qty.
+    When: Signals attempt to open a long, open a short, scale in, or flip through zero.
+    Then: Every attempt is refused with 'missing live strategy order_base_qty' and writes
+        zero TradeCommand rows.
     """
     await wp4_db.writer.create_process_config(
         name="wp4_missing_order_qty",
@@ -561,22 +619,147 @@ async def test_refuse_missing_order_base_qty_at_signal_policy_resolution(
         tags=(),
     )
     trader = _make_trader(wp4_db, "signals.kraken.BTC-EUR.live")
-    errors, sink_id = _capture_errors()
-    try:
+    for open_side in (TradeSideEnum.BUY, TradeSideEnum.SELL):
         await trader._on_signal(
             _live_signal(
                 exchange=ExchangeEnum.KRAKEN,
                 instrument=_SPOT_INSTRUMENT,
                 strength=0.005,
+                side=open_side,
             )
         )
-    finally:
-        logger.remove(sink_id)
-    assert any(
-        "reason=order_base_qty must be configured for a live strategy" in msg for msg in errors
-    )
+    engine = next(iter(trader.engines.values()))
+    assert engine.last_sizing_refusal_reason == "missing live strategy order_base_qty"
+
+    engine.position_qty = 0.006
+    for side, strength, peak in (
+        (TradeSideEnum.BUY, 0.009, 10_000.0),
+        (TradeSideEnum.SELL, 0.002, 10_000.0),
+        (TradeSideEnum.SELL, 0.002, 50_000.0),
+    ):
+        engine.peak_equity = peak
+        await trader._on_signal(
+            _live_signal(
+                exchange=ExchangeEnum.KRAKEN,
+                instrument=_SPOT_INSTRUMENT,
+                strength=strength,
+                side=side,
+            )
+        )
+        assert engine.last_sizing_refusal_reason == "missing live strategy order_base_qty"
+
+    engine.position_qty = -0.006
+    engine.peak_equity = 10_000.0
+    for side, strength in ((TradeSideEnum.SELL, 0.009), (TradeSideEnum.BUY, 0.002)):
+        await trader._on_signal(
+            _live_signal(
+                exchange=ExchangeEnum.KRAKEN,
+                instrument=_SPOT_INSTRUMENT,
+                strength=strength,
+                side=side,
+            )
+        )
+        assert engine.last_sizing_refusal_reason == "missing live strategy order_base_qty"
+
     async with wp4_db.repo.session() as session:
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
+
+
+async def test_missing_order_base_qty_admits_partial_reduce_and_full_close_for_long_and_short(
+    wp4_db: _LiveFixture,
+) -> None:
+    """Admit partial reductions and full closes without order_base_qty for open longs and shorts.
+
+    Given: An enabled live Kraken Spot strategy with max_order_base_qty=0.01 and no order_base_qty.
+    When: An open long (+0.008) and an open short (-0.008) receive partial-reduce and full-close signals.
+    Then: Each exit is admitted, sized strictly from the current position (never exceeding it),
+        and refuses if the exit itself exceeds max_order_base_qty.
+    """
+    await wp4_db.writer.create_process_config(
+        name="wp4_exit_without_order_qty",
+        class_path="snapper.strategies.process_wrapper.StrategyProcess",
+        method="start",
+        enabled=True,
+        mode="thread",
+        parameters={
+            "name": "wp4_strategy",
+            "inputs": ["market.kraken.BTC-EUR.ticks"],
+            "outputs": [_SPOT_INSTRUMENT],
+            "exchange": "kraken",
+            "operator_public_id": "label:live_op",
+            "wallet_public_id": "label:live_wallet",
+            "max_order_base_qty": 0.01,
+        },
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.STRATEGY,
+        tags=(),
+    )
+    trader = _make_trader(wp4_db, "signals.kraken.BTC-EUR.live")
+    await trader._on_signal(
+        _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.005)
+    )
+    engine = next(iter(trader.engines.values()))
+
+    engine.position_qty = 0.008
+    await trader._on_signal(
+        _live_signal(
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=_SPOT_INSTRUMENT,
+            strength=0.003,
+            side=TradeSideEnum.BUY,
+        )
+    )
+    assert engine.pending_client_order_id is not None
+    engine.clear_pending_intent(engine.pending_client_order_id)
+    engine.position_qty = 0.003
+    await trader._on_signal(
+        _live_signal(
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=_SPOT_INSTRUMENT,
+            strength=0.0,
+            side=TradeSideEnum.SELL,
+        )
+    )
+    assert engine.pending_client_order_id is not None
+    engine.clear_pending_intent(engine.pending_client_order_id)
+
+    engine.position_qty = -0.008
+    await trader._on_signal(
+        _live_signal(
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=_SPOT_INSTRUMENT,
+            strength=0.003,
+            side=TradeSideEnum.SELL,
+        )
+    )
+    assert engine.pending_client_order_id is not None
+    engine.clear_pending_intent(engine.pending_client_order_id)
+    engine.position_qty = -0.003
+    await trader._on_signal(
+        _live_signal(
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=_SPOT_INSTRUMENT,
+            strength=0.0,
+            side=TradeSideEnum.BUY,
+        )
+    )
+    assert engine.pending_client_order_id is not None
+    engine.clear_pending_intent(engine.pending_client_order_id)
+
+    engine.position_qty = 0.015
+    await trader._on_signal(
+        _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.0)
+    )
+    assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
+
+    async with wp4_db.repo.session() as session:
+        cmds = list((await session.scalars(select(TradeCommand).order_by(TradeCommand.id))).all())
+        assert [(cmd.side, cmd.quantity) for cmd in cmds] == [
+            ("sell", pytest.approx(0.005)),
+            ("sell", pytest.approx(0.003)),
+            ("buy", pytest.approx(0.005)),
+            ("buy", pytest.approx(0.003)),
+        ]
 
 
 async def test_refuse_missing_order_base_qty_in_engine_policy() -> None:
@@ -1046,6 +1229,7 @@ async def test_refuse_futures_contract_count_rounding_to_zero_without_rounding_u
         (ExchangeEnum.WALUTOMAT, {}),
         (ExchangeEnum.KRAKEN_FUTURES, {"native_order_quantity_unit": None}),
         (ExchangeEnum.KRAKEN_FUTURES, {"native_order_quantity_unit": "base_asset"}),
+        (ExchangeEnum.KRAKEN_FUTURES, {"contract_payoff_model": None}),
         (ExchangeEnum.KRAKEN_FUTURES, {"contract_payoff_model": "inverse"}),
         (ExchangeEnum.KRAKEN_FUTURES, {"lot_size": 0.5}),
         (ExchangeEnum.KRAKEN_FUTURES, {"public_id": ""}),
@@ -1117,3 +1301,289 @@ async def test_refuse_futures_contract_order_exceeding_max_cap() -> None:
     assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
     assert any("reason=quantity exceeds live strategy cap" in msg for msg in errors)
     _assert_no_order_side_effects(engine)
+
+
+async def test_refuse_futures_none_and_inverse_contract_payoff_model() -> None:
+    """Refuse Kraken Futures specs when contract_payoff_model is omitted, None, or inverse.
+
+    Given: Kraken Futures contract_count specs with contract_payoff_model omitted, None, or 'inverse'.
+    When: _live_lot, prepare_desired_units, and _send_order evaluate each spec.
+    Then: Only explicit 'linear' is accepted; omitted, None, and 'inverse' all fail closed.
+    """
+    policy = _policy(max_cap=Decimal("0.01"), order_qty=Decimal("0.005"))
+    for payoff in (None, "inverse"):
+        engine = _futures_engine({"contract_payoff_model": payoff})
+        assert engine._live_lot() is None
+        assert engine.prepare_desired_units(Decimal("0.005"), 50_000.0, policy) is None
+        assert engine.last_sizing_refusal_reason == "instrument-spec"
+        assert await engine._send_order("buy", 0.005, 50_000.0, "test", policy=policy) is None
+        assert engine.last_sizing_refusal_reason == "instrument-spec"
+        _assert_no_order_side_effects(engine)
+
+    omitted_engine = _futures_engine()
+    del omitted_engine.instrument_specs[_FUTURES_INSTRUMENT]["contract_payoff_model"]
+    assert omitted_engine._live_lot() is None
+    assert omitted_engine.prepare_desired_units(Decimal("0.005"), 50_000.0, policy) is None
+    assert omitted_engine.last_sizing_refusal_reason == "instrument-spec"
+
+
+def test_futures_contract_multiplier_monetary_accounting_short_and_scale_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep futures positions in contracts while applying contract_size to short and scale-in money math.
+
+    Given: A linear Kraken Futures engine (contract_size=0.001, initial_cash=1000, max_leverage=1.0).
+    When: A 6-contract short fills at 50,000 and then scales in after an adverse move to 52,000.
+    Then: Position stays in contracts (-6, then -10) while cash, notional exposure, equity,
+        drawdown, and leverage capping apply the 0.001 contract multiplier.
+    """
+    monkeypatch.setattr(
+        "snapper.application.engine.service.product_execution_refusal", lambda *_: None
+    )
+    engine = _futures_engine()
+    engine.cfg = EngineConfigModel(initial_cash=1_000.0, fee_bps=0.0)
+    engine.portfolio.cash = 1_000.0
+    engine.peak_equity = 1_000.0
+    engine.risk = RiskEvaluator(RiskConfigModel(max_leverage=1.0, max_drawdown=0.20))
+
+    assert engine.apply_fill(
+        _execution_fill(
+            instrument=_FUTURES_INSTRUMENT,
+            side=TradeSideEnum.SELL,
+            size=6.0,
+            price=50_000.0,
+            fee=1.0,
+        )
+    )
+    assert engine.position_qty == pytest.approx(-6.0)
+    assert engine.portfolio.position_qty(_FUTURES_INSTRUMENT) == pytest.approx(-6.0)
+    assert engine.portfolio.cash == pytest.approx(1_299.0)
+    assert engine.portfolio.turnover == pytest.approx(300.0)
+    assert engine.portfolio.notional_exposure(_FUTURES_INSTRUMENT, 50_000.0) == pytest.approx(300.0)
+    assert engine.portfolio.equity({_FUTURES_INSTRUMENT: 50_000.0}) == pytest.approx(999.0)
+    assert engine._mark_to_market(52_000.0) == pytest.approx(987.0)
+
+    policy = _policy(max_cap=Decimal("0.030"), order_qty=Decimal("0.025"))
+    admitted_scale_in = engine.prepare_desired_units(Decimal("-0.010"), 52_000.0, policy)
+    assert admitted_scale_in is not None
+    assert admitted_scale_in.side == TradeSideEnum.SELL
+    assert isinstance(admitted_scale_in.quantity, _LiveQuantity)
+    assert admitted_scale_in.quantity.exact == Decimal("4")
+
+    assert engine.prepare_desired_units(Decimal("-0.025"), 52_000.0, policy) is None
+    assert engine.last_sizing_refusal_reason == "fractional-contracts"
+
+    assert engine.apply_fill(
+        _execution_fill(
+            instrument=_FUTURES_INSTRUMENT,
+            side=TradeSideEnum.SELL,
+            size=4.0,
+            price=52_000.0,
+        )
+    )
+    assert engine.position_qty == pytest.approx(-10.0)
+    assert engine.entry_price == pytest.approx(50_800.0)
+    assert engine.portfolio.cash == pytest.approx(1_507.0)
+    assert engine._mark_to_market(52_000.0) == pytest.approx(987.0)
+
+
+def test_futures_contract_multiplier_monetary_accounting_flip_and_drawdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Apply contract_size across short-to-long flips, realized PnL, and drawdown gating.
+
+    Given: A linear Kraken Futures engine holding a -10 contract short (VWAP 50,800, cash 1,507).
+    When: A 15-contract BUY fill at 48,800 flips the position to +5 contracts and price later drops.
+    Then: Position flips to +5 contracts, realized PnL and equity conserve multiplier-scaled cash,
+        and drawdown blocks further opening exposure when contract-scaled equity breaches max_drawdown.
+    """
+    monkeypatch.setattr(
+        "snapper.application.engine.service.product_execution_refusal", lambda *_: None
+    )
+    engine = _futures_engine()
+    engine.cfg = EngineConfigModel(initial_cash=1_000.0, fee_bps=0.0)
+    engine.portfolio.cash = 1_000.0
+    engine.peak_equity = 1_000.0
+    engine.risk = RiskEvaluator(RiskConfigModel(max_leverage=1.0, max_drawdown=0.20))
+    engine.apply_fill(
+        _execution_fill(
+            instrument=_FUTURES_INSTRUMENT,
+            side=TradeSideEnum.SELL,
+            size=6.0,
+            price=50_000.0,
+            fee=1.0,
+        )
+    )
+    engine.apply_fill(
+        _execution_fill(
+            instrument=_FUTURES_INSTRUMENT, side=TradeSideEnum.SELL, size=4.0, price=52_000.0
+        )
+    )
+
+    policy = _policy(max_cap=Decimal("0.020"), order_qty=Decimal("0.020"))
+    flip_prepared = engine.prepare_desired_units(Decimal("0.005"), 48_800.0, policy)
+    assert flip_prepared is not None
+    assert flip_prepared.side == TradeSideEnum.BUY
+    assert flip_prepared.reduce_only is False
+    assert isinstance(flip_prepared.quantity, _LiveQuantity)
+    assert flip_prepared.quantity.exact == Decimal("15")
+    assert flip_prepared.peak_equity == pytest.approx(1_019.0)
+
+    engine.apply_fill(
+        _execution_fill(
+            instrument=_FUTURES_INSTRUMENT,
+            side=TradeSideEnum.BUY,
+            size=15.0,
+            price=48_800.0,
+            fee=2.0,
+        )
+    )
+    assert engine.position_qty == pytest.approx(5.0)
+    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(20.0)
+    assert engine.portfolio.cash == pytest.approx(773.0)
+    assert engine._mark_to_market(48_800.0) == pytest.approx(1_017.0)
+    engine.peak_equity = 1_019.0
+
+    assert engine.prepare_desired_units(Decimal("0.008"), 6_000.0, policy) is None
+    assert engine.last_sizing_refusal_reason == "drawdown"
+    assert engine.prepare_desired_units(Decimal("NaN"), 48_800.0, policy) is None
+    assert engine.last_sizing_refusal_reason == "invalid-sizing"
+
+    missing_mult_engine = _futures_engine(omit_contract_size=True)
+    missing_mult_engine.position_qty = 2.0
+    assert missing_mult_engine._mark_to_market(100.0) == pytest.approx(10_200.0)
+
+
+async def test_raw_json_wire_decimal_strength_preserves_boundary_refusals(
+    wp4_db: _LiveFixture,
+) -> None:
+    """Keep exact Decimal strength from raw wire JSON so sub-ULP values cannot bypass refusals.
+
+    Given: Raw JSON frames carrying 0.0049999999999999999 and 0.0050000000000000001 (both equal
+        to 0.005 in IEEE-754 binary64 float).
+    When: Routed through TraderCoordinator._handle_signal_message and futures contract conversion.
+    Then: 0.0050000000000000001 refuses on the 0.005 cap and fractional contracts, and
+        0.0049999999999999999 refuses on a 0.005 lot floor and fractional contracts.
+    """
+    async with wp4_db.repo.session() as session:
+        spot_spec = (
+            await session.scalars(
+                select(InstrumentSpecModel).where(
+                    InstrumentSpecModel.instrument_public_id == _SPOT_INSTRUMENT_ID
+                )
+            )
+        ).one()
+        spot_spec.lot_size = 0.005
+        await session.commit()
+
+    await wp4_db.writer.create_process_config(
+        name="wp4_wire_spot",
+        class_path="snapper.strategies.process_wrapper.StrategyProcess",
+        method="start",
+        enabled=True,
+        mode="thread",
+        parameters={
+            "name": "wp4_strategy",
+            "inputs": ["market.kraken.BTC-EUR.ticks"],
+            "outputs": [_SPOT_INSTRUMENT],
+            "exchange": "kraken",
+            "operator_public_id": "label:live_op",
+            "wallet_public_id": "label:live_wallet",
+            "max_order_base_qty": 0.005,
+            "order_base_qty": 0.005,
+        },
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.STRATEGY,
+        tags=(),
+    )
+    topic = "signals.kraken.BTC-EUR.live"
+    trader = _make_trader(wp4_db, topic)
+
+    over_raw = _raw_live_signal_json(
+        exchange="kraken", instrument=_SPOT_INSTRUMENT, strength_text="0.0050000000000000001"
+    )
+    await trader._handle_signal_message(topic, over_raw.encode("utf-8"))
+    engine = next(iter(trader.engines.values()))
+    assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
+
+    under_raw = _raw_live_signal_json(
+        exchange="kraken", instrument=_SPOT_INSTRUMENT, strength_text="0.0049999999999999999"
+    )
+    await trader._handle_signal_message(topic, under_raw.encode("utf-8"))
+    assert engine.last_sizing_refusal_reason == "lot-zero"
+
+    async with wp4_db.repo.session() as session:
+        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
+
+    fut_engine = _futures_engine()
+    fut_policy = _policy(max_cap=Decimal("0.01"), order_qty=Decimal("0.01"))
+    for raw_frame in (over_raw, under_raw):
+        parsed_sig = SignalData.from_json(raw_frame)
+        assert (
+            fut_engine.prepare_desired_units(parsed_sig.strength_decimal, 50_000.0, fut_policy)
+            is None
+        )
+        assert fut_engine.last_sizing_refusal_reason == "fractional-contracts"
+
+
+async def test_paper_and_replay_wire_signals_enforce_unit_ceiling_separately_from_live(
+    wp4_db: _LiveFixture,
+) -> None:
+    """Refuse paper and replay wire signals above 1.0 while admitting live targets above 1.0.
+
+    Given: Paper (exchange='paper') and replay (origin='replay') wire frames with strength > 1.0,
+        alongside an enabled live Kraken Spot strategy with order_base_qty=2.5.
+    When: TraderCoordinator._handle_signal_message processes all three raw JSON frames.
+    Then: Both non-live frames are rejected at schema validation while the live 2.5 signal executes.
+    """
+    await wp4_db.writer.create_process_config(
+        name="wp4_live_above_one",
+        class_path="snapper.strategies.process_wrapper.StrategyProcess",
+        method="start",
+        enabled=True,
+        mode="thread",
+        parameters={
+            "name": "wp4_strategy",
+            "inputs": ["market.kraken.BTC-EUR.ticks"],
+            "outputs": [_SPOT_INSTRUMENT],
+            "exchange": "kraken",
+            "operator_public_id": "label:live_op",
+            "wallet_public_id": "label:live_wallet",
+            "max_order_base_qty": 3.0,
+            "order_base_qty": 2.5,
+        },
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.STRATEGY,
+        tags=(),
+    )
+    topic = "signals.kraken.BTC-EUR.live"
+    trader = _make_trader(wp4_db, topic)
+    errors, sink_id = _capture_errors()
+    try:
+        paper_over = _raw_live_signal_json(
+            exchange="paper", instrument=_SPOT_INSTRUMENT, strength_text="1.5"
+        )
+        replay_over = _raw_live_signal_json(
+            exchange="kraken",
+            instrument=_SPOT_INSTRUMENT,
+            strength_text="1.5",
+            origin="replay",
+        )
+        await trader._handle_signal_message(
+            "signals.paper.BTC-EUR.wp4_strategy", paper_over.encode("utf-8")
+        )
+        await trader._handle_signal_message(topic, replay_over.encode("utf-8"))
+    finally:
+        logger.remove(sink_id)
+    assert sum("Strategy signal frame refused" in msg for msg in errors) == 2
+
+    live_ok = _raw_live_signal_json(
+        exchange="kraken",
+        instrument=_SPOT_INSTRUMENT,
+        strength_text="2.5",
+        price=1_000.0,
+    )
+    await trader._handle_signal_message(topic, live_ok.encode("utf-8"))
+    async with wp4_db.repo.session() as session:
+        cmd = (await session.scalars(select(TradeCommand))).one()
+        assert cmd.quantity == pytest.approx(2.5)
