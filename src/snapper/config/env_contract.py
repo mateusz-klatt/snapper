@@ -59,6 +59,7 @@ from snapper.config.delegate_profile import ENV_VARS as DELEGATE_PROFILE_ENV_VAR
 from snapper.data.repository import ENV_VARS as DB_ENGINE_ENV_VARS
 from snapper.messaging.infrastructure.tick_probe import ENV_VARS as TICK_PROBE_ENV_VARS
 from snapper.messaging.infrastructure.trade_probe import ENV_VARS as TRADE_PROBE_ENV_VARS
+from snapper.utils.logging import ENV_VARS as LOGGING_ENV_VARS
 
 __all__ = [
     "BOOTSTRAP_ENV_VARS",
@@ -138,6 +139,7 @@ KNOWN_ENV_KEYS: frozenset[str] = (
     | SYSTEM_METRICS_ENV_VARS
     | TICK_PROBE_ENV_VARS
     | TRADE_PROBE_ENV_VARS
+    | LOGGING_ENV_VARS
 )
 """Union of every subsystem's env-var contract."""
 

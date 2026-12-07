@@ -12,6 +12,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from typing import TextIO
 from typing import cast
 
 import pytest
@@ -118,6 +119,7 @@ def test_setup_logging_json_and_file(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     def fake_makedirs(path: str, *, exist_ok: bool) -> None:
         made_directories.append(path)
         assert exist_ok
+        Path(path).mkdir(parents=True, exist_ok=exist_ok)
 
     monkeypatch.setattr("snapper.utils.logging.os.makedirs", fake_makedirs)
     log_file: Path = tmp_path / "logs" / "snapper.log"
@@ -751,12 +753,7 @@ def test_is_file_sink_ready_default_false() -> None:
 
     Given: a process that has not yet wired the file sink,
     When: ``is_file_sink_ready()`` is called,
-    Then: it returns the current value of ``_FILE_SINK_READY[0]`` — the
-        callers that gate boot-time INFO emission on this flag must
-        see ``False`` until ``setup_logging(..., logfile=...)`` flips
-        it. This protects against eager-import ``apply_*`` invocations
-        (publisher module top-level) emitting confirmation lines to
-        stderr-only before the file sink exists.
+    Then: it returns False.
     """
     saved = log_utils._FILE_SINK_READY[0]
     log_utils._FILE_SINK_READY[0] = False
@@ -772,11 +769,8 @@ def test_is_file_sink_ready_true_after_setup_with_logfile(
     """Spec — ``setup_logging(..., logfile=path)`` flips the sink-ready flag.
 
     Given: ``_FILE_SINK_READY[0] = False`` before the call,
-    When: ``setup_logging`` runs with a non-empty ``logfile`` argument,
-    Then: ``is_file_sink_ready()`` returns ``True`` afterwards — the
-        contract relied on by
-        :func:`snapper.infrastructure.exchanges.kraken_sdk_patches.log_kraken_sdk_patches_status`
-        for ungating boot confirmation emission.
+    When: ``setup_logging`` probes a writable logfile and registers the sink,
+    Then: ``is_file_sink_ready()`` returns True.
     """
     saved = log_utils._FILE_SINK_READY[0]
     log_utils._FILE_SINK_READY[0] = False
@@ -801,13 +795,11 @@ def test_is_file_sink_ready_unchanged_when_no_logfile(
     Given: ``_FILE_SINK_READY[0] = False`` before the call,
     When: ``setup_logging`` runs with ``logfile=None`` (the path used
         by tests that exercise text/JSON formatters in isolation),
-    Then: ``is_file_sink_ready()`` still returns ``False`` — only an
-        actual file sink installation counts. The boot-time
-        confirmation helpers correctly stay silent in this
-        configuration; they have no file to write to.
+    Then: setup completes and ``is_file_sink_ready()`` still returns False.
     """
     saved = log_utils._FILE_SINK_READY[0]
     log_utils._FILE_SINK_READY[0] = False
+    monkeypatch.setitem(log_utils.__dict__, "_LOGGING_SETUP_COMPLETE", [False])
 
     def _noop_makedirs(path: str, *, exist_ok: bool) -> None:
         assert exist_ok
@@ -816,6 +808,7 @@ def test_is_file_sink_ready_unchanged_when_no_logfile(
     try:
         log_utils.setup_logging(level="INFO", json_logs=False, logfile=None)
         assert log_utils.is_file_sink_ready() is False
+        assert log_utils.is_logging_setup_complete() is True
     finally:
         log_utils._FILE_SINK_READY[0] = saved
 
@@ -830,13 +823,7 @@ def test_is_file_sink_ready_resets_when_reconfigured_without_logfile(
     When: ``setup_logging`` is invoked again with ``logfile=None``
         (which begins by removing every loguru sink, including the
         previously installed file sink),
-    Then: ``is_file_sink_ready()`` returns ``False`` afterwards — the
-        flag tracks current sink reality, not the high-water mark.
-        Without this reset a later boot-time confirmation hook would
-        see ``True``, emit to a non-file sink, set the per-patch
-        LOGGED flag, and then SKIP the persistent emission once a
-        real file sink came back. Regression coverage for that
-        sink-reset ordering bug.
+    Then: ``is_file_sink_ready()`` returns False for the new configuration.
     """
     saved = log_utils._FILE_SINK_READY[0]
 
@@ -899,3 +886,208 @@ def test_resolve_subprocess_logfile_defaults_when_unset(
     monkeypatch.delenv(log_utils.LOGFILE_ENV_VAR, raising=False)
     assert log_utils.resolve_subprocess_logfile() == log_utils.DEFAULT_LOGFILE
     assert log_utils.DEFAULT_LOGFILE == "data/log/snapper/snapper.log"
+
+
+def test_setup_logging_permission_error_warns_once_and_skips_file_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Unwritable logfile emits one stderr warning and omits the file sink.
+
+    Given: a logfile path whose append open raises ``PermissionError``,
+    When: ``setup_logging`` configures logging and multiple records are emitted,
+    Then: standard error receives one warning naming the path and reason,
+        ``is_file_sink_ready()`` stays ``False``, and no Loguru handler
+        error repeats per record.
+    """
+    saved_ready = log_utils._FILE_SINK_READY[0]
+    log_file = tmp_path / "snapper.log"
+
+    def _deny_log_open(file: str, mode: str = "r", encoding: str | None = None) -> TextIO:
+        del file, mode, encoding
+        raise PermissionError(13, "Permission denied", str(log_file))
+
+    monkeypatch.setattr("snapper.utils.logging.open", _deny_log_open, raising=False)
+    try:
+        log_utils.setup_logging(
+            level="INFO",
+            json_logs=False,
+            logfile=str(log_file),
+            console_to_stderr=True,
+        )
+        assert log_utils.is_file_sink_ready() is False
+        logger.info("first-record")
+        logger.warning("second-record")
+        logger.error("third-record")
+        captured = capsys.readouterr()
+        warning_lines = [
+            line for line in captured.err.splitlines() if "Cannot open log file" in line
+        ]
+        assert len(warning_lines) == 1
+        assert str(log_file) in warning_lines[0]
+        assert "Permission denied" in warning_lines[0]
+        assert "Logging error in Loguru" not in captured.err
+        assert "first-record" in captured.err
+        assert "third-record" in captured.err
+    finally:
+        logger.remove()
+        log_utils._FILE_SINK_READY[0] = saved_ready
+
+
+def test_setup_logging_directory_as_logfile_warns_once_without_file_sink(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """An ``OSError`` from a real directory logfile warns once and keeps console logging.
+
+    Given: an existing directory at the configured ``.log`` path so opening
+        for append fails with ``IsADirectoryError`` regardless of UID,
+    When: ``setup_logging`` runs and records are logged,
+    Then: standard error contains one warning naming the path, the file
+        sink is not marked ready, and subsequent log records succeed.
+    """
+    saved_ready = log_utils._FILE_SINK_READY[0]
+    log_dir = tmp_path / "locked.log"
+    log_dir.mkdir()
+    try:
+        log_utils.setup_logging(
+            level="INFO",
+            json_logs=False,
+            logfile=str(log_dir),
+            console_to_stderr=True,
+        )
+        assert log_utils.is_file_sink_ready() is False
+        logger.info("console-record-1")
+        logger.info("console-record-2")
+        captured = capsys.readouterr()
+        warning_lines = [
+            line for line in captured.err.splitlines() if "Cannot open log file" in line
+        ]
+        assert len(warning_lines) == 1
+        assert str(log_dir) in warning_lines[0]
+        assert "Logging error in Loguru" not in captured.err
+        assert "console-record-1" in captured.err
+        assert "console-record-2" in captured.err
+    finally:
+        logger.remove()
+        log_utils._FILE_SINK_READY[0] = saved_ready
+
+
+def test_setup_logging_makedirs_oserror_warns_once_and_skips_file_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Parent-directory creation errors also degrade cleanly to console logging.
+
+    Given: ``os.makedirs`` raises ``PermissionError`` for the logfile parent,
+    When: ``setup_logging`` configures logging,
+    Then: standard error receives one warning naming the path and reason,
+        ``is_file_sink_ready()`` stays ``False``, and console logging works.
+    """
+    saved_ready = log_utils._FILE_SINK_READY[0]
+    log_file = tmp_path / "unwritable-parent" / "snapper.log"
+
+    def _deny_makedirs(path: str, *, exist_ok: bool) -> None:
+        del path, exist_ok
+        raise PermissionError(13, "mkdir denied")
+
+    monkeypatch.setattr("snapper.utils.logging.os.makedirs", _deny_makedirs)
+    try:
+        log_utils.setup_logging(
+            level="INFO",
+            json_logs=False,
+            logfile=str(log_file),
+            console_to_stderr=True,
+        )
+        assert log_utils.is_file_sink_ready() is False
+        logger.info("after-mkdir-failure")
+        captured = capsys.readouterr()
+        warning_lines = [
+            line for line in captured.err.splitlines() if "Cannot open log file" in line
+        ]
+        assert len(warning_lines) == 1
+        assert str(log_file) in warning_lines[0]
+        assert "mkdir denied" in warning_lines[0]
+        assert "after-mkdir-failure" in captured.err
+    finally:
+        logger.remove()
+        log_utils._FILE_SINK_READY[0] = saved_ready
+
+
+def test_file_sink_warns_once_after_append_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Disable a failing file sink and preserve console logs.
+
+    Given: the startup probe succeeds and the next append open raises OSError,
+    When: several records are logged,
+    Then: one warning is printed, the sink stops attempting appends, and
+        every record still reaches the console without Loguru handler errors.
+    """
+    log_file = tmp_path / "snapper.log"
+    open_calls = 0
+
+    def fail_after_probe(file: str, mode: str, encoding: str) -> TextIO:
+        """Allow the probe and reject later appends.
+
+        Args:
+            file: Path being opened.
+            mode: File access mode.
+            encoding: Text encoding.
+
+        Returns:
+            The open file for the startup probe.
+
+        Raises:
+            OSError: An append was attempted after the probe.
+        """
+        nonlocal open_calls
+        open_calls += 1
+        if open_calls > 1:
+            raise OSError("append failed")
+        return open(file, mode, encoding=encoding)
+
+    monkeypatch.setattr(log_utils, "open", fail_after_probe, raising=False)
+    monkeypatch.setattr(log_utils, "_FILE_SINK_READY", [False])
+    monkeypatch.setattr(log_utils, "_LOGGING_SETUP_COMPLETE", [False])
+    log_utils.setup_logging(logfile=str(log_file), console_to_stderr=True)
+    try:
+        assert log_utils.is_file_sink_ready()
+        assert open_calls == 1
+        assert capsys.readouterr().err == ""
+        for record in ("first-record", "second-record", "third-record"):
+            logger.info(record)
+        err = capsys.readouterr().err
+        warning = f"WARNING: Cannot open log file {log_file}: append failed; continuing without file logging"
+        assert err.splitlines().count(warning) == 1
+        assert "Logging error in Loguru" not in err
+        assert all(record in err for record in ("first-record", "second-record", "third-record"))
+        assert open_calls == 2
+    finally:
+        logger.remove()
+
+
+def test_file_sink_probe_preserves_existing_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Probe an existing log file in append mode.
+
+    Given: a log file containing existing bytes,
+    When: logging setup probes the file,
+    Then: the sink is registered and the file retains its exact content.
+    """
+    log_file = tmp_path / "snapper.log"
+    original = b"previous log entry\r\n\xff"
+    log_file.write_bytes(original)
+    monkeypatch.setattr(log_utils, "_FILE_SINK_READY", [False])
+    monkeypatch.setattr(log_utils, "_LOGGING_SETUP_COMPLETE", [False])
+    log_utils.setup_logging(logfile=str(log_file))
+    try:
+        assert log_utils.is_file_sink_ready()
+        assert log_file.read_bytes() == original
+    finally:
+        logger.remove()

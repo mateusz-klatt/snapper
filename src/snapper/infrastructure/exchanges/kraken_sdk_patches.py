@@ -83,7 +83,7 @@ from snapper.infrastructure.network.egress_pool import report_public_route_avail
 from snapper.infrastructure.network.egress_pool import reserve_executor_vpn
 from snapper.infrastructure.network.egress_pool import wait_for_public_route
 from snapper.infrastructure.network.egress_reservation import EgressReservation
-from snapper.utils.logging import is_file_sink_ready
+from snapper.utils.logging import is_logging_setup_complete
 
 _RETRY_AFTER_MIN_SECONDS: Final[float] = 1.0
 """Floor on Retry-After honoring — protects against zero/negative headers."""
@@ -1616,18 +1616,17 @@ def log_kraken_sdk_patches_status() -> None:
     ``snapper.messaging.publishers.kraken`` at top-level which calls
     ``apply_kraken_retry_after_honoring`` and
     ``apply_kraken_already_subscribed_filter`` at module level) runs
-    BEFORE :func:`snapper.utils.logging.setup_logging` has installed
-    the loguru file sink. The lazy-import path (``importlib.import_module``
+    BEFORE :func:`snapper.utils.logging.setup_logging` has configured
+    the application sinks. The lazy-import path (``importlib.import_module``
     inside the process_manager spawner for futures / equities publishers)
     runs AFTER it.
 
     The function uses two levels of gating to handle both paths
     correctly:
 
-    * ``is_file_sink_ready()`` — early return until ``setup_logging``
-      has wired the file sink. Without this guard, eager invocations
-      from ``apply_*`` would emit to stderr only and the boot log file
-      would still miss the confirmation.
+    * ``is_logging_setup_complete()`` — defer eager invocations until
+      the configured sinks can receive the confirmations. Console
+      logging receives them even if the file probe failed.
     * ``_*_PATCH_LOGGED`` flags — record per-patch emission state so
       multiple invocations (one per ``apply_*`` call PLUS the explicit
       hook in :func:`snapper.__main__.main`) never produce duplicate
@@ -1647,7 +1646,7 @@ def log_kraken_sdk_patches_status() -> None:
     The function is read-only with respect to ``_*_PATCH_APPLIED`` —
     it only inspects the installation flags, never sets them.
     """
-    if not is_file_sink_ready():
+    if not is_logging_setup_complete():
         return
     if _PATCH_APPLIED[0] and not _PATCH_LOGGED[0]:
         logger.info("kraken-sdk Retry-After honoring applied")

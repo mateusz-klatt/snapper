@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace
 from typing import Any
@@ -109,7 +110,8 @@ from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_pool import EgressPool
 from snapper.infrastructure.network.egress_pool import configure_egress_pool
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
-from snapper.utils.logging import _FILE_SINK_READY
+from snapper.utils import logging as log_utils
+from snapper.utils.logging import _LOGGING_SETUP_COMPLETE
 
 
 async def test_kraken_start_pauses_connect_timeout_after_route_refusal(
@@ -3025,9 +3027,9 @@ class TestLogKrakenSdkPatchesStatus:
     """Confirmation logging is decoupled from patch installation.
 
     The ``apply_*`` functions can run at publisher module import time,
-    BEFORE loguru's file sink is configured by ``setup_logging``. The
+    before ``setup_logging`` configures the application sinks. The
     ``log_kraken_sdk_patches_status`` helper bridges the gap: it gates
-    emission on :func:`snapper.utils.logging.is_file_sink_ready` so any
+    emission on :func:`snapper.utils.logging.is_logging_setup_complete` so any
     invocation that happens too early no-ops, and it tracks per-patch
     ``_*_PATCH_LOGGED`` flags so the explicit hook in
     :func:`snapper.__main__.main` (and the equivalent in
@@ -3037,15 +3039,16 @@ class TestLogKrakenSdkPatchesStatus:
     """
 
     @pytest.fixture(autouse=True)
-    def _save_and_restore_flags(self) -> Any:
-        """Snapshot and restore the three pairs of patch flags around each test.
+    def _save_and_restore_flags(self) -> Iterator[None]:
+        """Isolate patch flags and logging setup state around each test.
 
         The flags are process-global module state that other tests may
         mutate; this fixture ensures each test in this class sees a
-        clean baseline (all APPLIED + LOGGED flags False, sink not
-        ready) and leaves the suite untouched on exit. ``_FILE_SINK_READY``
-        from :mod:`snapper.utils.logging` is included because the gate
-        in ``log_kraken_sdk_patches_status`` reads it.
+        baseline with all APPLIED and LOGGED flags False and logging
+        setup marked complete.
+
+        Yields:
+            Control to the test before restoring the original flags.
         """
         saved_applied = (
             _PATCH_APPLIED[0],
@@ -3061,7 +3064,7 @@ class TestLogKrakenSdkPatchesStatus:
             _RESUBSCRIBE_PACE_PATCH_LOGGED[0],
             _TEARDOWN_PATCH_LOGGED[0],
         )
-        saved_sink_ready = _FILE_SINK_READY[0]
+        saved_setup_complete = _LOGGING_SETUP_COMPLETE[0]
         _PATCH_APPLIED[0] = False
         _FUTURES_PATCH_APPLIED[0] = False
         _ALREADY_SUBSCRIBED_PATCH_APPLIED[0] = False
@@ -3072,7 +3075,7 @@ class TestLogKrakenSdkPatchesStatus:
         _ALREADY_SUBSCRIBED_PATCH_LOGGED[0] = False
         _RESUBSCRIBE_PACE_PATCH_LOGGED[0] = False
         _TEARDOWN_PATCH_LOGGED[0] = False
-        _FILE_SINK_READY[0] = True
+        _LOGGING_SETUP_COMPLETE[0] = True
         yield
         _PATCH_APPLIED[0] = saved_applied[0]
         _FUTURES_PATCH_APPLIED[0] = saved_applied[1]
@@ -3084,12 +3087,12 @@ class TestLogKrakenSdkPatchesStatus:
         _ALREADY_SUBSCRIBED_PATCH_LOGGED[0] = saved_logged[2]
         _RESUBSCRIBE_PACE_PATCH_LOGGED[0] = saved_logged[3]
         _TEARDOWN_PATCH_LOGGED[0] = saved_logged[4]
-        _FILE_SINK_READY[0] = saved_sink_ready
+        _LOGGING_SETUP_COMPLETE[0] = saved_setup_complete
 
     def test_all_flags_false_emits_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
         """Spec — no patches active means no log records.
 
-        Given the sink is ready and all three ``_*_PATCH_APPLIED`` flags
+        Given logging setup is complete and all three ``_*_PATCH_APPLIED`` flags
             are False,
         When ``log_kraken_sdk_patches_status`` is invoked,
         Then no INFO log record is emitted — the helper is a pure
@@ -3105,7 +3108,7 @@ class TestLogKrakenSdkPatchesStatus:
     def test_single_flag_emits_matching_line(self, caplog: pytest.LogCaptureFixture) -> None:
         """Spec — Retry-After flag drives exactly one INFO line.
 
-        Given the sink is ready and only ``_PATCH_APPLIED[0] = True``,
+        Given logging setup is complete and only ``_PATCH_APPLIED[0] = True``,
         When ``log_kraken_sdk_patches_status`` is invoked,
         Then exactly one INFO record matching
             ``"kraken-sdk Retry-After honoring applied"`` is emitted —
@@ -3126,7 +3129,7 @@ class TestLogKrakenSdkPatchesStatus:
     def test_teardown_flag_emits_matching_line(self, caplog: pytest.LogCaptureFixture) -> None:
         """Spec — teardown-hardening flag drives exactly one INFO line.
 
-        Given the sink is ready and only ``_TEARDOWN_PATCH_APPLIED[0] = True``,
+        Given logging setup is complete and only ``_TEARDOWN_PATCH_APPLIED[0] = True``,
         When ``log_kraken_sdk_patches_status`` is invoked,
         Then exactly one INFO record matching
             ``"kraken-sdk WS teardown hardening applied"`` is emitted and the
@@ -3145,7 +3148,7 @@ class TestLogKrakenSdkPatchesStatus:
     def test_resubscribe_pacing_flag_emits_line(self, caplog: pytest.LogCaptureFixture) -> None:
         """Spec — the re-subscribe pacing flag drives its own INFO line.
 
-        Given the sink is ready and only ``_RESUBSCRIBE_PACE_PATCH_APPLIED[0]``
+        Given logging setup is complete and only ``_RESUBSCRIBE_PACE_PATCH_APPLIED[0]``
             is True,
         When ``log_kraken_sdk_patches_status`` is invoked,
         Then exactly the pacing ``applied`` line is emitted and its LOGGED
@@ -3167,7 +3170,7 @@ class TestLogKrakenSdkPatchesStatus:
     ) -> None:
         """Spec — all three patches active yields three INFO records.
 
-        Given the sink is ready and every patch flag is True,
+        Given logging setup is complete and every patch flag is True,
         When ``log_kraken_sdk_patches_status`` is invoked,
         Then three INFO records are emitted in the documented order
             (Retry-After → futures pool routing → Already-subscribed),
@@ -3196,7 +3199,7 @@ class TestLogKrakenSdkPatchesStatus:
     def test_call_does_not_mutate_applied_flags(self) -> None:
         """Spec — the helper is read-only with respect to APPLIED flags.
 
-        Given a known starting APPLIED configuration with sink ready,
+        Given a known starting APPLIED configuration with logging configured,
         When ``log_kraken_sdk_patches_status`` is invoked twice,
         Then the APPLIED flag values are unchanged after each call —
             the helper reports installation state but never installs
@@ -3213,21 +3216,21 @@ class TestLogKrakenSdkPatchesStatus:
         assert _FUTURES_PATCH_APPLIED[0] is False
         assert _ALREADY_SUBSCRIBED_PATCH_APPLIED[0] is True
 
-    def test_skip_when_file_sink_not_ready(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Spec — pre-sink invocations are silent no-ops.
+    def test_skip_before_logging_setup(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Spec — invocations before setup are silent no-ops.
 
-        Given ``_FILE_SINK_READY[0] = False`` (the state that exists
+        Given ``_LOGGING_SETUP_COMPLETE[0] = False`` (the state that exists
             before ``setup_logging`` runs) and all APPLIED flags True,
         When ``log_kraken_sdk_patches_status`` is invoked,
         Then NO INFO record is emitted AND no LOGGED flag is set — so
-            a later post-sink invocation will still emit each line
+            a later invocation after setup will still emit each line
             exactly once. This is the eager-import path: ``apply_*``
             calls at publisher module import time happen before
-            ``setup_logging`` wires the file sink, and we must not let
+            ``setup_logging`` configures the logging handlers, and we must not let
             those early invocations consume the LOGGED budget for the
-            real post-sink emission.
+            emission after setup.
         """
-        _FILE_SINK_READY[0] = False
+        _LOGGING_SETUP_COMPLETE[0] = False
         _PATCH_APPLIED[0] = True
         _FUTURES_PATCH_APPLIED[0] = True
         _ALREADY_SUBSCRIBED_PATCH_APPLIED[0] = True
@@ -3244,12 +3247,12 @@ class TestLogKrakenSdkPatchesStatus:
     def test_double_call_does_not_duplicate(self, caplog: pytest.LogCaptureFixture) -> None:
         """Spec — LOGGED tracking suppresses duplicates across invocations.
 
-        Given the sink is ready and one APPLIED flag is True,
+        Given logging setup is complete and one APPLIED flag is True,
         When ``log_kraken_sdk_patches_status`` is invoked twice in a row,
         Then the INFO record is emitted exactly once — the second call
             sees ``_PATCH_LOGGED[0] is True`` and skips the emission.
             This is the contract that makes it safe for both the
-            ``apply_*``-internal call and the explicit post-sink hook
+            ``apply_*``-internal call and the explicit hook after setup
             in ``main()`` to invoke the function without producing two
             ``applied`` lines per patch.
         """
@@ -3263,34 +3266,60 @@ class TestLogKrakenSdkPatchesStatus:
         applied_messages = [r.getMessage() for r in caplog.records if "applied" in r.getMessage()]
         assert applied_messages == ["kraken-sdk Retry-After honoring applied"]
 
-    def test_pre_sink_then_post_sink_emits_exactly_once(
+    def test_emits_exactly_once_after_setup_completes(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Spec — eager-then-explicit flow emits each line exactly once.
 
-        Given the sink starts NOT ready and only Retry-After is APPLIED,
+        Given logging setup is incomplete and only Retry-After is APPLIED,
         When ``log_kraken_sdk_patches_status`` is called (simulating the
-            ``apply_*``-internal call at module import time, pre-sink),
-        And THEN the sink becomes ready and the helper is invoked again
+            ``apply_*``-internal call at module import time),
+        And THEN logging setup completes and the helper is invoked again
             (simulating the explicit hook from
             :func:`snapper.__main__.main` after ``setup_logging``),
-        Then exactly one INFO record lands in the file-bound stream and
+        Then exactly one INFO record lands in the configured sink and
             the LOGGED flag is set — the canonical recovery path that
             this whole decoupling exists to protect.
         """
-        _FILE_SINK_READY[0] = False
+        _LOGGING_SETUP_COMPLETE[0] = False
         _PATCH_APPLIED[0] = True
         handler_id = _logger.add(caplog.handler, format="{message}", level="INFO")
         try:
             log_kraken_sdk_patches_status()
             assert _PATCH_LOGGED[0] is False
-            _FILE_SINK_READY[0] = True
+            _LOGGING_SETUP_COMPLETE[0] = True
             log_kraken_sdk_patches_status()
         finally:
             _logger.remove(handler_id)
         applied_messages = [r.getMessage() for r in caplog.records if "applied" in r.getMessage()]
         assert applied_messages == ["kraken-sdk Retry-After honoring applied"]
         assert _PATCH_LOGGED[0] is True
+
+    def test_confirmation_reaches_console_after_declined_file_probe(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Emit a pending confirmation after logging falls back to the console.
+
+        Given: an active Retry-After patch and a directory at the logfile path,
+        When: real logging setup declines the file probe and the status hook runs twice,
+        Then: the confirmation reaches the console exactly once.
+        """
+        _PATCH_APPLIED[0] = True
+        _LOGGING_SETUP_COMPLETE[0] = False
+        monkeypatch.setattr(log_utils, "_FILE_SINK_READY", [False])
+        logfile = tmp_path / "snapper.log"
+        logfile.mkdir()
+        log_utils.setup_logging(logfile=str(logfile), console_to_stderr=True)
+        try:
+            assert not log_utils.is_file_sink_ready()
+            log_kraken_sdk_patches_status()
+            log_kraken_sdk_patches_status()
+            assert capsys.readouterr().err.count("kraken-sdk Retry-After honoring applied") == 1
+        finally:
+            _logger.remove()
 
 
 class TestKrakenResubscribePacing:
