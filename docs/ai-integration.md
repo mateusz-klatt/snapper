@@ -751,9 +751,10 @@ Integration-owner steps to arm the wake surface:
 
 The standalone delegate runner requests `ai_reviews.` and
 `delegates.<delegate_public_id>.control` in the same subscribe frame. The
-control topic requires the authenticated `ai_delegate` role and the
-connection's own delegate UUID7. Each control subscription uses the full
-topic name.
+control topic requires the connection's own delegate UUID7, effective
+`create:orders` and review-decision authority, and a credential without
+`impersonate:operator`. The legacy decision compatibility rule also applies.
+Each control subscription uses the full topic name.
 
 The runner accepts a partial acknowledgement that still grants
 `ai_reviews.`. It applies boot control state from `auth_complete.control`

@@ -28,8 +28,10 @@ filters must stay on the operator plane; personal read grants must not widen the
 from collections.abc import Iterable
 from datetime import datetime
 
+from snapper.auth.domain.permissions import Permission
+from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.permissions import has_global_read_permission
-from snapper.auth.domain.roles import UserRole
+from snapper.auth.domain.permissions import is_ai_review_decision_capable
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.data.repository import Repository
 from snapper.interface.websocket.helpers import filter_topics
@@ -168,6 +170,30 @@ async def _enforce_ai_delegate_wallet_scope(
     return allowed, denied
 
 
+def _delegate_control_topic(principal: AuthPrincipal) -> str | None:
+    """Return the control topic for an identified delegate review worker.
+
+    The delegate record can outlive a change in permissions. Control frames
+    target the worker that can create orders and submit review decisions for
+    its own delegate identity. Operator impersonation is administrative
+    authority outside this worker boundary.
+    """
+    if principal.delegate_public_id is None:
+        return None
+    permissions = get_effective_permissions(
+        principal.role, principal.permissions, principal.permission_scope_version
+    )
+    if (
+        Permission.CREATE_ORDERS not in permissions
+        or Permission.IMPERSONATE_OPERATOR in permissions
+        or not is_ai_review_decision_capable(
+            principal.role, principal.permissions, principal.permission_scope_version
+        )
+    ):
+        return None
+    return f"{DELEGATE_CONTROL_PREFIX}{principal.delegate_public_id}.control"
+
+
 async def partition_authorized_topics(
     *,
     topics: Iterable[str],
@@ -216,8 +242,9 @@ async def partition_authorized_topics(
             principal.permission_scope_version,
         )
     )
-    if principal.role is UserRole.AI_DELEGATE and principal.delegate_public_id is not None:
-        allowed_set.add(f"{DELEGATE_CONTROL_PREFIX}{principal.delegate_public_id}.control")
+    control_topic = _delegate_control_topic(principal)
+    if control_topic is not None:
+        allowed_set.add(control_topic)
     allowed_categories = role_allowed_categories(
         principal.role,
         principal.permissions,

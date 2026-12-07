@@ -14,6 +14,7 @@ import pytest
 import zmq
 import zmq.asyncio
 from fastapi import WebSocket
+from loguru import logger
 
 from snapper.interface.websocket.bridge import MAX_PENDING_MESSAGES_TRADE
 from snapper.interface.websocket.bridge import BridgeClientRetirement
@@ -139,18 +140,19 @@ async def test_concurrent_disconnects_leave_other_topic_running() -> None:
     draining = asyncio.Event()
     finish = asyncio.Event()
 
-    subscriber = asyncio.create_task(_receive_until_cancelled(started, draining, finish))
-    bridge.subscriber_tasks[topic] = subscriber
     with patch.object(bridge, "_record_bridge_control", new_callable=AsyncMock):
-        await started.wait()
-        first_disconnect = asyncio.create_task(manager.disconnect(websocket))
-        await draining.wait()
-        second_disconnect = asyncio.create_task(manager.disconnect(websocket))
-        await asyncio.sleep(0)
-        finish.set()
-        results = await asyncio.gather(first_disconnect, second_disconnect, return_exceptions=True)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            subscriber = group.create_task(_receive_until_cancelled(started, draining, finish))
+            bridge.subscriber_tasks[topic] = subscriber
+            try:
+                await started.wait()
+                group.create_task(manager.disconnect(websocket))
+                await draining.wait()
+                group.create_task(manager.disconnect(websocket))
+                await asyncio.sleep(0)
+            finally:
+                finish.set()
 
-    assert results == [None, None]
     socket.close.assert_called_once()
     other_socket.close.assert_not_called()
     assert subscriber.cancelled()
@@ -162,9 +164,7 @@ async def test_concurrent_disconnects_leave_other_topic_running() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unsubscribe_continues_after_socket_close_fails(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_unsubscribe_continues_after_socket_close_fails() -> None:
     """Isolate a socket close failure to its own topic.
 
     Given: Two subscriptions and a ZMQ socket that fails to close,
@@ -182,9 +182,16 @@ async def test_unsubscribe_continues_after_socket_close_fails(
     bridge._register_topic_subscription(websocket, failed_topic, 0)
     bridge._register_topic_subscription(websocket, remaining_topic, 0)
 
-    await bridge.unsubscribe_client(websocket, [failed_topic, remaining_topic])
+    captured: list[str] = []
+    sink_id = logger.add(captured.append, format="{message}", level="ERROR")
+    try:
+        await bridge.unsubscribe_client(websocket, [failed_topic, remaining_topic])
+    finally:
+        logger.remove(sink_id)
 
-    assert failed_topic in caplog.text
+    assert any(
+        f"Failed to close ZMQ subscription socket for {failed_topic}" in line for line in captured
+    )
     assert not bridge.client_subscriptions
     assert not bridge.topic_subscriptions
     assert not bridge.zmq_subscribers
@@ -1502,21 +1509,23 @@ class TestRemoveClient:
 
         bridge.topic_subscriptions[topic] = {}
         bridge.zmq_subscribers[topic] = original_socket
-        bridge.subscriber_tasks[topic] = asyncio.create_task(
-            _receive_until_cancelled(started, draining, finish)
-        )
-        await started.wait()
-        retire = asyncio.create_task(
-            bridge.finalize_retired_client(
-                BridgeClientRetirement(topics=(topic,), trailing_tasks=())
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            bridge.subscriber_tasks[topic] = group.create_task(
+                _receive_until_cancelled(started, draining, finish)
             )
-        )
-        await draining.wait()
-        await bridge.stop_zmq_subscriber(topic)
-        bridge._register_topic_subscription(replacement, topic, 0)
-        bridge.zmq_subscribers[topic] = replacement_socket
-        finish.set()
-        await retire
+            try:
+                await started.wait()
+                group.create_task(
+                    bridge.finalize_retired_client(
+                        BridgeClientRetirement(topics=(topic,), trailing_tasks=())
+                    )
+                )
+                await draining.wait()
+                await bridge.stop_zmq_subscriber(topic)
+                bridge._register_topic_subscription(replacement, topic, 0)
+                bridge.zmq_subscribers[topic] = replacement_socket
+            finally:
+                finish.set()
 
         assert set(bridge.topic_subscriptions[topic]) == {replacement}
         assert bridge.zmq_subscribers[topic] is replacement_socket

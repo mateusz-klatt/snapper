@@ -22,6 +22,7 @@ from uuid import uuid7
 import zmq
 import zmq.asyncio
 from fastapi import WebSocket
+from loguru import logger as loguru_logger
 
 from snapper.auth.scope_grant_service import get_scope_grant_service
 from snapper.auth.websocket_auth import WebSocketAuthManager
@@ -618,7 +619,7 @@ class ZmqWebSocketBridgeService:
             try:
                 socket.close(linger=0)
             except Exception:
-                logger.exception("Failed to close ZMQ subscription socket for %s", topic)
+                loguru_logger.exception("Failed to close ZMQ subscription socket for {}", topic)
         if task is not None and task is not asyncio.current_task():
             await asyncio.gather(task, return_exceptions=True)
         logger.info(f"ZMQ subscription stopped for topic: {topic}")

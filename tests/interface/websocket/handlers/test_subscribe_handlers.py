@@ -18,6 +18,7 @@ from fastapi import WebSocket
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.auth.tokens import PERMISSION_SCOPE_VERSION
 from snapper.core.types import SubscriptionActionEnum
 from snapper.core.types import SubscriptionStatusEnum
 from snapper.interface.websocket.connection_manager import WebSocketConnectionManager
@@ -27,6 +28,7 @@ from snapper.interface.websocket.handlers.subscribe import handle_unsubscribe
 from snapper.interface.websocket.schemas import WSSubscribeRequest
 from snapper.interface.websocket.schemas import WSSubscriptionSuccessResponse
 from snapper.interface.websocket.schemas import WSUnsubscribeRequest
+from snapper.interface.websocket.topic_authorization import partition_authorized_topics
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _DELEGATE_ID = "019e1a2b-0000-7000-8000-000000000001"
@@ -45,6 +47,19 @@ def _control_topic_manager() -> WebSocketConnectionManager:
     }
     bridge.context = zmq.asyncio.Context()
     return manager
+
+
+async def _cleanup_control_topic_manager(manager: WebSocketConnectionManager) -> None:
+    """Drain subscriber tasks and close even sockets missing from the registries."""
+    bridge = manager.zmq_bridge
+    context = bridge.context
+    assert context is not None
+    bridge.context = None
+    try:
+        async with asyncio.timeout(5):
+            await bridge.cleanup()
+    finally:
+        context.destroy(linger=0)
 
 
 @pytest.mark.parametrize(
@@ -89,6 +104,8 @@ def _control_topic_manager() -> WebSocketConnectionManager:
             [],
         ),
         (UserRole.OPERATOR, _DELEGATE_ID, [_OWN_CONTROL_TOPIC], SubscriptionStatusEnum.DENIED, []),
+        (UserRole.AUDITOR, _DELEGATE_ID, [_OWN_CONTROL_TOPIC], SubscriptionStatusEnum.DENIED, []),
+        (UserRole.VIEWER, _DELEGATE_ID, [_OWN_CONTROL_TOPIC], SubscriptionStatusEnum.DENIED, []),
         (
             UserRole.AI_DELEGATE,
             _DELEGATE_ID,
@@ -124,7 +141,6 @@ async def test_delegate_control_subscription(
     bridge = manager.zmq_bridge
     assert bridge.context is not None
     publisher = bridge.context.socket(zmq.XPUB)
-    publisher.bind("inproc://test-delegate-control")
     repository = MagicMock(list_scope_grant_instrument_pairs=AsyncMock(return_value=set()))
     principal = AuthPrincipal(username="test", role=role, delegate_public_id=delegate_id)
     message = WSSubscribeRequest(
@@ -135,6 +151,7 @@ async def test_delegate_control_subscription(
         topics=topics,
     )
     try:
+        publisher.bind("inproc://test-delegate-control")
         await manager.connect(websocket, accept=False)
         await handle_subscribe(websocket, message, manager, principal, repository)
 
@@ -151,7 +168,83 @@ async def test_delegate_control_subscription(
         assert filters == {b"\x01" + topic.encode() for topic in granted}
     finally:
         publisher.close(linger=0)
-        await bridge.cleanup()
+        await _cleanup_control_topic_manager(manager)
+
+
+@pytest.mark.parametrize(
+    ("role", "permissions", "scope_version", "granted"),
+    [
+        pytest.param(
+            UserRole.ADMIN,
+            [Permission.CREATE_ORDERS, Permission.SUBMIT_AI_REVIEW_DECISION],
+            PERMISSION_SCOPE_VERSION,
+            False,
+            id="downscoped-admin",
+        ),
+        pytest.param(
+            UserRole.AI_REVIEWER,
+            [Permission.CREATE_ORDERS, Permission.SUBMIT_AI_REVIEW_DECISION],
+            PERMISSION_SCOPE_VERSION,
+            False,
+            id="reviewer-claim-exceeds-ceiling",
+        ),
+        pytest.param(
+            UserRole.AI_DELEGATE,
+            [Permission.CREATE_ORDERS],
+            PERMISSION_SCOPE_VERSION,
+            False,
+            id="order-only-delegate",
+        ),
+        pytest.param(
+            UserRole.AI_DELEGATE,
+            [Permission.SUBMIT_AI_REVIEW_DECISION],
+            PERMISSION_SCOPE_VERSION,
+            False,
+            id="review-only-delegate",
+        ),
+        pytest.param(
+            UserRole.AI_DELEGATE,
+            [Permission.CREATE_ORDERS],
+            None,
+            True,
+            id="legacy-delegate",
+        ),
+        pytest.param(
+            UserRole.AI_DELEGATE,
+            [Permission.CREATE_ORDERS, Permission.SUBMIT_AI_REVIEW_DECISION],
+            PERMISSION_SCOPE_VERSION,
+            True,
+            id="scoped-delegate-worker",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_delegate_control_subscription_uses_effective_permissions(
+    role: UserRole, permissions: list[Permission], scope_version: int | None, granted: bool
+) -> None:
+    """Require effective delegate worker authority even when the identity matches.
+
+    Given: Principals with the same delegate identity and different token grants,
+    When: Each principal requests its matching control topic,
+    Then: The effective worker permissions determine access, including legacy grants.
+    """
+    principal = AuthPrincipal(
+        username="test",
+        role=role,
+        delegate_public_id=_DELEGATE_ID,
+        permissions=[permission.value for permission in permissions],
+        permission_scope_version=scope_version,
+    )
+    repository = MagicMock(list_scope_grant_instrument_pairs=AsyncMock(return_value=set()))
+    allowed, denied = await partition_authorized_topics(
+        topics=[_OWN_CONTROL_TOPIC],
+        principal=principal,
+        repository=repository,
+        as_of=datetime(2026, 12, 7, tzinfo=UTC),
+    )
+    assert (allowed, denied) == (
+        ([_OWN_CONTROL_TOPIC], []) if granted else ([], [_OWN_CONTROL_TOPIC])
+    )
 
 
 @pytest.mark.parametrize(
@@ -191,7 +284,7 @@ async def test_subscribe_ack_excludes_topic_removed_during_subscriber_start(
     )
     try:
         await manager.connect(websocket, accept=False)
-        async with asyncio.TaskGroup() as group:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             subscribing = group.create_task(
                 handle_subscribe(websocket, message, manager, principal, context)
             )
@@ -229,7 +322,7 @@ async def test_subscribe_ack_excludes_topic_removed_during_subscriber_start(
         assert set(bridge.topic_subscriptions) == set(surviving_topics)
         assert set(bridge.zmq_subscribers) == set(surviving_topics)
     finally:
-        await bridge.cleanup()
+        await _cleanup_control_topic_manager(manager)
 
 
 @pytest.mark.asyncio
@@ -256,7 +349,7 @@ async def test_subscribe_ack_does_not_claim_a_replacement_subscriber() -> None:
     )
     try:
         await manager.connect(websocket, accept=False)
-        async with asyncio.TaskGroup() as group:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             original_request = group.create_task(
                 handle_subscribe(websocket, message, manager, principal, repository),
                 eager_start=True,
@@ -284,7 +377,7 @@ async def test_subscribe_ack_does_not_claim_a_replacement_subscriber() -> None:
         assert manager.get_client_subscriptions(websocket) == {_OWN_CONTROL_TOPIC}
         assert bridge.subscriber_tasks[_OWN_CONTROL_TOPIC] is replacement
     finally:
-        await bridge.cleanup()
+        await _cleanup_control_topic_manager(manager)
 
 
 def _principal(
