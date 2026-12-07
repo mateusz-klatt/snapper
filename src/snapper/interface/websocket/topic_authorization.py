@@ -29,12 +29,14 @@ from collections.abc import Iterable
 from datetime import datetime
 
 from snapper.auth.domain.permissions import has_global_read_permission
+from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.data.repository import Repository
 from snapper.interface.websocket.helpers import filter_topics
 from snapper.interface.websocket.helpers import get_allowed_topics_for_role
 from snapper.interface.websocket.helpers import parse_wallet_scoped_topic
 from snapper.interface.websocket.helpers import role_allowed_categories
+from snapper.messaging.topics.schemas import DELEGATE_CONTROL_PREFIX
 
 __all__ = [
     "BACKTEST_PREFIX",
@@ -179,16 +181,16 @@ async def partition_authorized_topics(
 
     1. ``backtest.*`` wallet scope against ``active_wallet_public_id``.
     2. AI-delegate instrument-pair scope from the operator's active grants.
-    3. Role and token-permission category authorization.
+    3. Role and token-permission category authorization, with an exact
+       delegate control topic grant tied to the authenticated delegate ID.
 
     Input order is preserved within each returned list. The denied list is
     ordered category-denied first, then backtest-denied, then delegate-denied,
     matching the envelope order clients have always received from subscribe.
 
-    Shape validation is NOT performed here — callers pass topics that already
-    satisfy :func:`handlers.subscribe._validate_ws_topics`, because an invalid
-    shape is a client protocol error at subscribe time and simply cannot occur
-    for a topic already held in the connection registry.
+    Callers pass topics that already satisfy
+    :func:`handlers.subscribe._validate_ws_topics`. Subscribe reports
+    invalid shapes separately before storing any granted topic.
 
     ``repository`` stays optional to match the subscribe path, where it is only
     required once the principal carries a delegate identity; the reconciliation
@@ -214,6 +216,8 @@ async def partition_authorized_topics(
             principal.permission_scope_version,
         )
     )
+    if principal.role is UserRole.AI_DELEGATE and principal.delegate_public_id is not None:
+        allowed_set.add(f"{DELEGATE_CONTROL_PREFIX}{principal.delegate_public_id}.control")
     allowed_categories = role_allowed_categories(
         principal.role,
         principal.permissions,

@@ -322,15 +322,15 @@ class ZmqWebSocketBridgeService:
         if retirement.trailing_tasks:
             await asyncio.gather(*retirement.trailing_tasks, return_exceptions=True)
         for topic in retirement.topics:
-            subscriptions = self.topic_subscriptions.get(topic)
-            if subscriptions is None or subscriptions:
-                continue
-            await self._stop_zmq_subscription(topic)
-            subscriptions = self.topic_subscriptions.get(topic)
-            if subscriptions:
-                await self.start_zmq_subscriber(topic)
-            elif subscriptions is not None:
-                del self.topic_subscriptions[topic]
+            await self._stop_unused_zmq_subscription(topic)
+
+    async def _stop_unused_zmq_subscription(self, topic: str) -> None:
+        """Claim teardown of an idle topic before another client can register."""
+        subscriptions = self.topic_subscriptions.get(topic)
+        if subscriptions is None or subscriptions:
+            return
+        del self.topic_subscriptions[topic]
+        await self._stop_zmq_subscription(topic)
 
     @staticmethod
     def _get_prefix_subscription_error(topic: str) -> str | None:
@@ -522,23 +522,21 @@ class ZmqWebSocketBridgeService:
         """
         client_id = f"{id(websocket)}"
         logger.info(f"Client {client_id} unsubscribing from topics: {topics}")
-        if websocket not in self.client_subscriptions:
+        client_topics = self.client_subscriptions.get(websocket)
+        if client_topics is None:
             return
         for topic in topics:
-            self.client_subscriptions[websocket].discard(topic)
-            if topic in self.topic_subscriptions:
-                removed = self.topic_subscriptions[topic].pop(websocket, None)
-                if removed is not None:
-                    await self._cancel_account_trailing_for_subscription(websocket, topic)
-                if topic in self.topic_metrics:
-                    self.topic_metrics[topic].active_subscribers = len(
-                        self.topic_subscriptions[topic]
-                    )
-                if not self.topic_subscriptions[topic]:
-                    await self._stop_zmq_subscription(topic)
-                    del self.topic_subscriptions[topic]
-        if not self.client_subscriptions[websocket]:
-            del self.client_subscriptions[websocket]
+            client_topics.discard(topic)
+            subscriptions = self.topic_subscriptions.get(topic)
+            if subscriptions is None:
+                continue
+            removed = subscriptions.pop(websocket, None)
+            if topic in self.topic_metrics:
+                self.topic_metrics[topic].active_subscribers = len(subscriptions)
+            if removed is not None:
+                await self._cancel_account_trailing_for_subscription(websocket, topic)
+            await self._stop_unused_zmq_subscription(topic)
+        self._remove_client_if_empty(websocket)
         logger.info(f"Client {client_id} unsubscribed from {len(topics)} topics")
 
     async def disconnect_client(self, websocket: WebSocket) -> None:
@@ -599,29 +597,30 @@ class ZmqWebSocketBridgeService:
         await asyncio.sleep(0)
 
     async def _stop_zmq_subscription(self, topic: str) -> None:
-        """Stop ZMQ subscription for a topic.
+        """Cancel and close a topic's resources before awaiting its receive task.
+
+        A new subscriber can register while the old task drains. Cleanup
+        releases only the detached resources and resets sequence state before
+        the replacement can start receiving or bridge shutdown terminates ZMQ.
 
         Args:
             topic: The topic name to unsubscribe from.
         """
         logger.info(f"Stopping ZMQ subscription for topic: {topic}")
-        if topic in self.subscriber_tasks:
-            task = self.subscriber_tasks[topic]
-            current = asyncio.current_task()
-            if current is task:
-                logger.debug(f"Self-await detected for {topic}, scheduling deferred cleanup")
-                task.cancel()
-            else:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-            del self.subscriber_tasks[topic]
-        if topic in self.zmq_subscribers:
-            socket = self.zmq_subscribers[topic]
-            socket.setsockopt(zmq.LINGER, 0)
-            socket.close()
-            del self.zmq_subscribers[topic]
+        task = self.subscriber_tasks.pop(topic, None)
+        socket = self.zmq_subscribers.pop(topic, None)
+        if socket in self.zmq_subscribers.values():
+            socket = None
         self._gap_detector.reset_topic(topic)
+        if task is not None:
+            task.cancel()
+        if socket is not None:
+            try:
+                socket.close(linger=0)
+            except Exception:
+                logger.exception("Failed to close ZMQ subscription socket for %s", topic)
+        if task is not None and task is not asyncio.current_task():
+            await asyncio.gather(task, return_exceptions=True)
         logger.info(f"ZMQ subscription stopped for topic: {topic}")
 
     def _check_gap(self, topic: str, received_topic: str, payload_str: str) -> bool:
@@ -1605,16 +1604,7 @@ class ZmqWebSocketBridgeService:
         Args:
             topic: The topic name to unsubscribe from.
         """
-        if topic in self.subscriber_tasks:
-            self.subscriber_tasks[topic].cancel()
-            del self.subscriber_tasks[topic]
-        if topic in self.zmq_subscribers:
-            self.zmq_subscribers[topic].setsockopt(zmq.LINGER, 0)
-            self.zmq_subscribers[topic].close()
-            del self.zmq_subscribers[topic]
-        self._gap_detector.reset_topic(topic)
-        logger.info(f"Stopped ZMQ subscriber for topic: {topic}")
-        await asyncio.sleep(0)
+        await self._stop_zmq_subscription(topic)
 
     async def _handle_zmq_messages(
         self, topic: str, socket: zmq.asyncio.Socket, _config: TopicConfigurationModel
@@ -1733,9 +1723,9 @@ class ZmqWebSocketBridgeService:
             self.client_subscriptions[websocket].discard(topic)
             if not self.client_subscriptions[websocket]:
                 del self.client_subscriptions[websocket]
-        if not self.topic_subscriptions[topic]:
+        if not live_subscriptions:
+            self.topic_subscriptions.pop(topic, None)
             await self.stop_zmq_subscriber(topic)
-            del self.topic_subscriptions[topic]
             logger.info(f"Stopped ZMQ subscriber for topic {topic} (no more clients)")
         return True
 

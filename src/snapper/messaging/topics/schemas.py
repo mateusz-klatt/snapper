@@ -8,6 +8,7 @@ RBAC category for the bridge and connection manager.
 from dataclasses import dataclass
 
 __all__ = [
+    "DELEGATE_CONTROL_PREFIX",
     "TopicSchema",
     "TOPIC_REGISTRY",
     "REGISTRY_ROOTS",
@@ -29,12 +30,18 @@ class TopicSchema:
             throttle another's. Left False for high-cardinality streams
             (``market.``) where the per-subscription throttle is an intentional
             aggregate rate cap.
+        allow_prefix_subscription: Whether clients may subscribe to the
+            whole family using the registry pattern.
     """
 
     pattern: str
     category: str
     throttle_ms: int = 100
     throttle_per_topic: bool = False
+    allow_prefix_subscription: bool = True
+
+
+DELEGATE_CONTROL_PREFIX = "delegates."
 
 
 TOPIC_REGISTRY: tuple[TopicSchema, ...] = (
@@ -62,6 +69,12 @@ TOPIC_REGISTRY: tuple[TopicSchema, ...] = (
     TopicSchema(pattern="plans.decisions.", category="trade", throttle_ms=0),
     TopicSchema(pattern="ai_reviews.", category="ai_reviews", throttle_ms=0),
     TopicSchema(pattern="ai_research.", category="ai_research", throttle_ms=0),
+    TopicSchema(
+        pattern=DELEGATE_CONTROL_PREFIX,
+        category="delegates",
+        throttle_ms=0,
+        allow_prefix_subscription=False,
+    ),
     TopicSchema(pattern="processes.events.summary.", category="system", throttle_ms=500),
     TopicSchema(
         pattern="processes.events.configured.", category="processes_admin", throttle_ms=500
@@ -71,8 +84,10 @@ TOPIC_REGISTRY: tuple[TopicSchema, ...] = (
 )
 
 
-REGISTRY_ROOTS: frozenset[str] = frozenset(schema.pattern for schema in TOPIC_REGISTRY)
-"""Immutable set of all TOPIC_REGISTRY root patterns (e.g. ``"market."``, ``"signals."``).
+REGISTRY_ROOTS: frozenset[str] = frozenset(
+    schema.pattern for schema in TOPIC_REGISTRY if schema.allow_prefix_subscription
+)
+"""Immutable set of subscribable registry roots (e.g. ``"market."``, ``"signals."``).
 
 WS clients may only subscribe to these prefixes — intermediate prefixes
 like ``"market.kraken."`` are rejected.  Used by both the subscribe

@@ -215,7 +215,7 @@ async def handle_subscribe(
     if not lease.is_current():
         return
     topics, invalid_topics = _validate_ws_topics(message.topics)
-    if invalid_topics:
+    if invalid_topics and not topics:
         error_details = [f"{topic}: {error}" for topic, error in invalid_topics]
         error_msg = WSErrorResponse(
             message=f"Invalid topic format: {', '.join(error_details)}",
@@ -232,6 +232,7 @@ async def handle_subscribe(
         repository=context.repository,
         as_of=datetime.now(UTC),
     )
+    denied.extend(dict.fromkeys(topic for topic, _ in invalid_topics))
     if not lease.is_current():
         return
     if not allowed and denied:
