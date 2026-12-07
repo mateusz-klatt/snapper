@@ -92,6 +92,7 @@ def _params(name: str = "process_btc") -> JsonObject:
         "operator_public_id": "label:trader",
         "wallet_public_id": "label:cash",
         "max_order_base_qty": _QUANTITY,
+        "order_base_qty": _QUANTITY,
     }
 
 
@@ -330,7 +331,7 @@ async def test_live_cap_reads_backfilled_policy_before_next_order(live_db: _Conf
     Then: It uses the new cap.
     """
     name = "process_btc"
-    low = {**_params(), "max_order_base_qty": 0.00005}
+    low = {**_params(), "max_order_base_qty": 0.00005, "order_base_qty": 0.00005}
     await _create(live_db, name, enabled=True, parameters=low)
     trader = _trader(live_db)
     await trader._on_signal(_signal())
@@ -706,9 +707,12 @@ def _engine(
     )
 
 
-def _policy(cap: str = "0.00006") -> LiveStrategyOrderPolicy:
+def _policy(cap: str = "0.00006", order_qty: str | None = None) -> LiveStrategyOrderPolicy:
     """Build the typed limit normally delivered by persisted signal admission."""
-    return LiveStrategyOrderPolicy("process_btc", _WALLET, _OPERATOR, Decimal(cap))
+    resolved_order_qty = Decimal(cap if order_qty is None else order_qty)
+    return LiveStrategyOrderPolicy(
+        "process_btc", _WALLET, _OPERATOR, Decimal(cap), order_base_qty=resolved_order_qty
+    )
 
 
 @pytest.mark.parametrize("ai", [None, "review"])
@@ -1138,7 +1142,9 @@ async def test_live_restart_loads_current_cap_from_persistence(
     assert original.parameters["max_order_base_qty"] == _QUANTITY
     await launcher._check_live_config_before_spawn(original)
     await live_db.writer.update_process_config_parameters(
-        name=name, parameters={**_params(), "max_order_base_qty": 0.00004}, updated_by="ops"
+        name=name,
+        parameters={**_params(), "max_order_base_qty": 0.00004, "order_base_qty": 0.00004},
+        updated_by="ops",
     )
     with pytest.raises(StrategyScopeError, match="configuration changed"):
         await launcher._check_live_config_before_spawn(original)

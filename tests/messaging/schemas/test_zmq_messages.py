@@ -468,9 +468,9 @@ class TestMessages:
     def test_signal_strength_validation(self) -> None:
         """Test SignalData strength validation.
 
-        Given: A SignalData with strength value,
-        When: Strength is outside valid range [0, 1],
-        Then: ValueError is raised.
+        Given: A SignalData with strength value in base units,
+        When: Strength is negative or non-finite,
+        Then: ValueError is raised while positive base quantities above 1.0 are accepted.
         """
         msg = SignalData(
             session_id="",
@@ -481,26 +481,27 @@ class TestMessages:
             instrument="BTCUSD",
             exchange="kraken",
             side="buy",
-            strength=0.5,
+            strength=2.5,
             reason="test",
         )
-        assert msg.strength == pytest.approx(0.5)
+        assert msg.strength == pytest.approx(2.5)
         rejected_timestamp = datetime(2024, 1, 1, tzinfo=UTC)
         rejected_fired_at = datetime.now(UTC)
 
-        with pytest.raises(ValueError):
-            SignalData(
-                session_id="",
-                sequence_id=0,
-                public_id="test-public-id",
-                timestamp=rejected_timestamp,
-                fired_at=rejected_fired_at,
-                instrument="BTCUSD",
-                exchange="kraken",
-                side="buy",
-                strength=1.5,
-                reason="test",
-            )
+        for bad_strength in (-0.1, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                SignalData(
+                    session_id="",
+                    sequence_id=0,
+                    public_id="test-public-id",
+                    timestamp=rejected_timestamp,
+                    fired_at=rejected_fired_at,
+                    instrument="BTCUSD",
+                    exchange="kraken",
+                    side="buy",
+                    strength=bad_strength,
+                    reason="test",
+                )
 
     def test_order_quantity_validation(self) -> None:
         """Test OrderRequestData quantity validation.

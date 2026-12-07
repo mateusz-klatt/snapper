@@ -228,7 +228,7 @@ class SignalData(StrictDataSchema[Literal["signal"]]):
     instrument: str
     exchange: OrderExchange
     side: TradeSide
-    strength: float = Field(ge=0.0, le=1.0)
+    strength: float = Field(ge=0.0, allow_inf_nan=False)
     reason: str
     price: float | None = None
     strategy_name: str | None = None

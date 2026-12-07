@@ -46,6 +46,7 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatusEnum
@@ -112,10 +113,25 @@ class _StrategyOrderProvenance:
 
 @dataclass(frozen=True)
 class _LiveQuantity:
-    """One snapped live size and its lossless Float-column representation."""
+    """One admitted live size in venue units, its float representation, and base quantity."""
 
     exact: Decimal
     serialized: float
+    base_qty: Decimal | None = None
+
+    @property
+    def base_amount(self) -> Decimal:
+        """Return the base-asset quantity used for cap evaluation."""
+        return self.exact if self.base_qty is None else self.base_qty
+
+
+@dataclass(frozen=True)
+class _ResolvedLiveSpec:
+    """Validated live sizing parameters in exact Decimal arithmetic."""
+
+    is_contracts: bool
+    lot: Decimal
+    contract_size: Decimal
 
 
 @dataclass(frozen=True)
@@ -192,6 +208,12 @@ def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
         return (quantity // lot) * lot
 
 
+def _split_live_delta(exact_position: Decimal, delta: Decimal) -> tuple[Decimal, Decimal]:
+    """Split a Decimal position delta into unsigned closing and opening portions."""
+    closing = min(abs(exact_position), abs(delta)) if exact_position * delta < 0 else Decimal(0)
+    return closing, abs(delta) - closing
+
+
 class InstrumentSpec(TypedDict, total=False):
     """Per-instrument lookup row carrying lot/tick sizing plus identity.
 
@@ -210,6 +232,8 @@ class InstrumentSpec(TypedDict, total=False):
     lot_size: float
     quantity_unit: str | None
     native_order_quantity_unit: str | None
+    contract_size: Decimal | int | float | None
+    contract_payoff_model: str | None
 
 
 class InstrumentSpecMissingError(RuntimeError):
@@ -782,75 +806,162 @@ class TradingEngineService:
         )
         return command_public_id
 
-    def _live_lot(self) -> Decimal | None:
-        """Return a real positive lot for a base-asset venue operand."""
+    def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:
+        """Return whether the engine uses linear Kraken Futures contract sizing."""
+        return (
+            self.exchange == ExchangeEnum.KRAKEN_FUTURES
+            and spec.get("quantity_unit") == "contract_count"
+            and spec.get("native_order_quantity_unit") == "contract_count"
+            and spec.get("contract_payoff_model") in (None, "linear")
+        )
+
+    def _resolve_live_spec(self) -> tuple[_ResolvedLiveSpec | None, str, str]:
+        """Validate live instrument metadata for base-asset or Kraken Futures contract lots."""
         spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
-        lot = spec.get("lot_size")
+        lot = parse_positive_decimal(spec.get("lot_size"))
+        if not spec.get("public_id") or lot is None:
+            return None, "instrument-spec", "missing or unsupported live instrument specs"
         if (
-            not spec.get("public_id")
-            or spec.get("quantity_unit") != "base_asset"
-            or spec.get("native_order_quantity_unit") != "base_asset"
-            or not isinstance(lot, (int, float))
-            or isinstance(lot, bool)
-            or not isfinite(lot)
-            or lot <= 0
+            spec.get("quantity_unit") == "base_asset"
+            and spec.get("native_order_quantity_unit") == "base_asset"
         ):
+            return _ResolvedLiveSpec(False, lot, Decimal(1)), "", ""
+        if self._is_futures_contract_mode(spec) and lot == lot.to_integral_value():
+            multiplier = parse_positive_decimal(spec.get("contract_size"))
+            if multiplier is None:
+                return None, "contract-multiplier", "missing or invalid contract multiplier"
+            return _ResolvedLiveSpec(True, lot, multiplier), "", ""
+        return None, "instrument-spec", "missing or unsupported live instrument specs"
+
+    def _live_lot(self) -> Decimal | None:
+        """Return a real positive base-asset lot for a supported live venue operand."""
+        resolved, _, _ = self._resolve_live_spec()
+        if resolved is None:
             return None
-        return Decimal(str(lot))
+        with localcontext(_LIVE_DECIMAL_CONTEXT):
+            return resolved.lot * resolved.contract_size
 
     def _log_live_refusal(
         self, policy: LiveStrategyOrderPolicy | None, qty: Decimal, reason: str
     ) -> None:
         """Record the sizing decision and full strategy wallet context."""
         logger.error(
-            "Live strategy order refused: strategy={} instrument={} qty={} cap={} wallet={} reason={}",
+            "Live strategy order refused: strategy={} instrument={} qty={} order_base_qty={} cap={} wallet={} reason={}",
             policy.strategy_name if policy else self._strategy_tag or "engine-stop",
             self.instrument,
             qty,
+            policy.order_base_qty if policy else None,
             policy.max_order_base_qty if policy else None,
             self.wallet_public_id,
             reason,
         )
 
+    def _live_policy_limits(
+        self, policy: LiveStrategyOrderPolicy | None
+    ) -> tuple[Decimal, Decimal | None] | str:
+        """Validate live strategy policy caps and return (max_cap, order_base_qty) or refusal."""
+        if policy is None or policy.wallet_public_id != self.wallet_public_id:
+            return "missing or mismatched live strategy policy"
+        raw_cap: object = policy.max_order_base_qty
+        if raw_cap is None:
+            return "missing live strategy max_order_base_qty"
+        cap = parse_positive_decimal(raw_cap)
+        if cap is None:
+            return "invalid live strategy cap"
+        return self._resolve_policy_order_qty(policy, cap)
+
+    def _resolve_policy_order_qty(
+        self, policy: LiveStrategyOrderPolicy, cap: Decimal
+    ) -> tuple[Decimal, Decimal | None] | str:
+        """Validate policy.order_base_qty against max_order_base_qty and backend state."""
+        raw_order_qty: object = policy.order_base_qty
+        if raw_order_qty is None:
+            if policy.registry_name != "oneshot_roundtrip":
+                return "missing live strategy order_base_qty"
+            order_qty: Decimal | None = None
+        else:
+            order_qty = parse_positive_decimal(raw_order_qty)
+            if order_qty is None:
+                return "invalid live strategy order_base_qty"
+            if order_qty > cap:
+                return "order_base_qty exceeds live strategy cap"
+        if self._repository is None or self._outbox is None:
+            return "live strategy orders require a repository and outbox"
+        return cap, order_qty
+
     def _live_refusal_reason(
         self, qty: Decimal, policy: LiveStrategyOrderPolicy | None
     ) -> str | None:
         """Check the same live admission conditions before assembly and submit."""
-        if policy is None or policy.wallet_public_id != self.wallet_public_id:
-            return "missing or mismatched live strategy policy"
-        cap = policy.max_order_base_qty
-        if not cap.is_finite() or cap <= 0:
-            return "invalid live strategy cap"
-        if self._repository is None or self._outbox is None:
-            return "live strategy orders require a repository and outbox"
+        limits = self._live_policy_limits(policy)
+        if isinstance(limits, str):
+            return limits
+        cap, order_qty = limits
         if qty > cap:
             return "quantity exceeds live strategy cap"
+        if order_qty is not None and qty > order_qty:
+            return "quantity exceeds live strategy order_base_qty"
         return None
+
+    def _admit_serialized_live_quantity(
+        self,
+        venue_qty: Decimal,
+        base_qty: Decimal,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> _LiveQuantity | None:
+        """Check policy caps on base_qty and verify lossless Float serialization of venue_qty."""
+        reason = self._live_refusal_reason(base_qty, policy)
+        if reason is not None:
+            self.last_sizing_refusal_reason = reason
+            self._log_live_refusal(policy, base_qty, reason)
+            return None
+        serialized = float(venue_qty)
+        if Decimal(str(serialized)) != venue_qty:
+            self.last_sizing_refusal_reason = "float-roundtrip"
+            self._log_live_refusal(policy, base_qty, "quantity cannot round-trip through Float")
+            return None
+        return _LiveQuantity(venue_qty, serialized, base_qty)
+
+    def _prepare_futures_contract_quantity(
+        self,
+        quantity: Decimal,
+        resolved: _ResolvedLiveSpec,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> _LiveQuantity | None:
+        """Convert a base-asset quantity to whole Kraken Futures contracts in Decimal."""
+        with localcontext(_LIVE_DECIMAL_CONTEXT):
+            raw_contracts = quantity / resolved.contract_size
+            if raw_contracts < Decimal(1) or (raw_contracts // resolved.lot) <= 0:
+                self.last_sizing_refusal_reason = "contract-zero"
+                self._log_live_refusal(policy, quantity, "contract count rounds to zero")
+                return None
+            integral_contracts = raw_contracts.to_integral_value()
+            if raw_contracts != integral_contracts or (integral_contracts % resolved.lot) != 0:
+                self.last_sizing_refusal_reason = "fractional-contracts"
+                self._log_live_refusal(
+                    policy, quantity, "quantity is not a whole number of contracts"
+                )
+                return None
+            base_qty = integral_contracts * resolved.contract_size
+        return self._admit_serialized_live_quantity(integral_contracts, base_qty, policy)
 
     def _prepare_live_quantity(
         self, quantity: Decimal, policy: LiveStrategyOrderPolicy | None
     ) -> _LiveQuantity | None:
-        """Snap once and admit the exact quantity that will be serialized."""
-        lot = self._live_lot()
-        if lot is None:
-            self.last_sizing_refusal_reason = "instrument-spec"
-            self._log_live_refusal(policy, quantity, "missing or unsupported live instrument specs")
+        """Snap or convert once and admit the exact quantity that will be serialized."""
+        resolved, code, message = self._resolve_live_spec()
+        if resolved is None:
+            self.last_sizing_refusal_reason = code
+            self._log_live_refusal(policy, quantity, message)
             return None
-        snapped = _snap_live_quantity(quantity, lot)
+        if resolved.is_contracts:
+            return self._prepare_futures_contract_quantity(quantity, resolved, policy)
+        snapped = _snap_live_quantity(quantity, resolved.lot)
         if snapped <= 0:
             self.last_sizing_refusal_reason = "lot-zero"
+            self._log_live_refusal(policy, quantity, "quantity rounds to zero lots")
             return None
-        reason = self._live_refusal_reason(snapped, policy)
-        if reason is not None:
-            self.last_sizing_refusal_reason = reason
-            self._log_live_refusal(policy, snapped, reason)
-            return None
-        serialized = float(snapped)
-        if Decimal(str(serialized)) != snapped:
-            self.last_sizing_refusal_reason = "float-roundtrip"
-            self._log_live_refusal(policy, snapped, "quantity cannot round-trip through Float")
-            return None
-        return _LiveQuantity(snapped, serialized)
+        return self._admit_serialized_live_quantity(snapped, snapped, policy)
 
     def _send_quantity(
         self, size: float | _LiveQuantity, policy: LiveStrategyOrderPolicy | None
@@ -869,10 +980,10 @@ class TradingEngineService:
                 return None
             prepared = self._prepare_live_quantity(quantity, policy)
             return prepared.serialized if prepared is not None else None
-        reason = self._live_refusal_reason(size.exact, policy)
+        reason = self._live_refusal_reason(size.base_amount, policy)
         if reason is not None:
             self.last_sizing_refusal_reason = reason
-            self._log_live_refusal(policy, size.exact, reason)
+            self._log_live_refusal(policy, size.base_amount, reason)
             return None
         return size.serialized
 
@@ -1351,6 +1462,56 @@ class TradingEngineService:
         )
         return min(opening, Decimal(str(allowed)))
 
+    def _admit_live_target(
+        self, target_qty: Decimal, policy: LiveStrategyOrderPolicy | None
+    ) -> bool:
+        """Refuse oversized target strength or invalid policy before cash capping."""
+        reason = self._live_refusal_reason(target_qty, policy)
+        if reason is None:
+            return True
+        self.last_sizing_refusal_reason = reason
+        self._log_live_refusal(policy, target_qty, reason)
+        return False
+
+    def _apply_live_drawdown_gate(
+        self,
+        opening: Decimal,
+        closing: Decimal,
+        equity: float,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> Decimal | None:
+        """Block new opening risk during drawdown while preserving pure closes."""
+        peak = max(self.peak_equity, equity)
+        if opening <= 0 or self.risk.can_open_new_trade(equity, peak):
+            return opening
+        if closing <= 0:
+            self.last_sizing_refusal_reason = "drawdown"
+            self._log_live_refusal(policy, opening, "drawdown limit reached")
+            return None
+        return Decimal(0)
+
+    def _live_reduce_only(self, closing: Decimal, opening: Decimal) -> bool:
+        """Return whether a live order is a pure close on a reduce-only-capable venue."""
+        return (
+            closing > 0
+            and opening <= 0
+            and venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage)
+        )
+
+    def _live_position_in_base(
+        self, position: float, desired_units: float, policy: LiveStrategyOrderPolicy | None
+    ) -> Decimal | None:
+        """Resolve the current engine position in base-asset units."""
+        spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
+        if spec.get("quantity_unit") != "contract_count":
+            return self._live_sizing_position(position, desired_units, policy)
+        resolved, code, message = self._resolve_live_spec()
+        if resolved is None:
+            self.last_sizing_refusal_reason = code
+            self._log_live_refusal(policy, abs(Decimal(str(desired_units))), message)
+            return None
+        return Decimal(str(position)) * resolved.contract_size
+
     def _prepare_live_order(
         self, desired_units: float, current_price: float, policy: LiveStrategyOrderPolicy | None
     ) -> PreparedStrategyOrder | None:
@@ -1363,35 +1524,29 @@ class TradingEngineService:
         equity = self.portfolio.cash + position * current_price
         peak = max(self.peak_equity, equity)
         with localcontext(_LIVE_DECIMAL_CONTEXT):
-            exact_position = self._live_sizing_position(position, desired_units, policy)
-            delta = Decimal(str(desired_units)) - exact_position
+            exact_position = self._live_position_in_base(position, desired_units, policy)
+            if exact_position is None:
+                return None
+            desired_decimal = Decimal(str(desired_units))
+            delta = desired_decimal - exact_position
             if abs(delta) < Decimal("1e-12"):
                 self.last_sizing_refusal_reason = "target-reached"
                 return None
-            closing = (
-                min(abs(exact_position), abs(delta)) if exact_position * delta < 0 else Decimal(0)
-            )
-            opening = abs(delta) - closing
-            if opening > 0 and not self.risk.can_open_new_trade(equity, peak):
-                if closing <= 0:
-                    self.last_sizing_refusal_reason = "drawdown"
-                    self._log_live_refusal(policy, opening, "drawdown limit reached")
-                    return None
-                opening = Decimal(0)
-            opening = self._live_opening_qty(opening, closing, current_price, policy)
+            if not self._admit_live_target(abs(desired_decimal), policy):
+                return None
+            closing, opening = _split_live_delta(exact_position, delta)
+            gated_opening = self._apply_live_drawdown_gate(opening, closing, equity, policy)
+            if gated_opening is None:
+                return None
+            opening = self._live_opening_qty(gated_opening, closing, current_price, policy)
             size = self._prepare_live_quantity(closing + opening, policy)
         if size is None:
             return None
         side = TradeSideEnum.BUY if delta > 0 else TradeSideEnum.SELL
-        reduce_only = (
-            closing > 0
-            and opening <= 0
-            and venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage)
-        )
         return PreparedStrategyOrder(
             side,
             size,
-            reduce_only,
+            self._live_reduce_only(closing, opening),
             position,
             self.pending_client_order_id,
             peak,

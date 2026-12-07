@@ -1,5 +1,6 @@
 """Validate ownership of live strategy shards from persisted process configs."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast
@@ -19,6 +20,7 @@ from snapper.application.process_manager.strategy_scope import (
 from snapper.application.process_manager.strategy_scope import strategy_registry_name
 from snapper.core.json_types import JsonObject
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.strategy_order_cap import validate_strategy_order_cap
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
@@ -69,6 +71,12 @@ def live_strategy_parameters(
     try:
         if parameters.get("exchange", ExchangeEnum.PAPER) == ExchangeEnum.PAPER:
             validate_strategy_order_cap(ExchangeEnum.PAPER, parameters.get("max_order_base_qty"))
+            nested_params = parameters.get("params")
+            resolve_configured_order_base_qty(
+                parameters.get("order_base_qty"),
+                nested_params if isinstance(nested_params, Mapping) else None,
+                parameters.get("max_order_base_qty"),
+            )
             return None
         return StrategyProcessParameters.model_validate(parameters)
     except ValueError as exc:
@@ -216,10 +224,14 @@ async def resolve_live_signal_policy(
     cap = parameters.max_order_base_qty
     if cap is None:
         raise StrategyScopeError("max_order_base_qty must be configured for a live strategy")
+    order_qty = resolve_configured_order_base_qty(parameters.order_base_qty, parameters.params, cap)
+    if order_qty is None and registry_name != "oneshot_roundtrip":
+        raise StrategyScopeError("order_base_qty must be configured for a live strategy")
     return LiveStrategyOrderPolicy(
         parameters.name,
         parameters.wallet_public_id,
         parameters.operator_public_id,
         Decimal(str(cap)),
         registry_name,
+        order_qty,
     )

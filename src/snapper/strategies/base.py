@@ -20,6 +20,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from typing import ClassVar
@@ -35,6 +36,7 @@ from snapper.application.ai_review.service import AiReviewDecisionOutcome
 from snapper.application.services.signals.service import signal_service
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.paired_execution import compute_paired_group_key
+from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionMode
 from snapper.core.types import ExecutionModeEnum
@@ -327,6 +329,17 @@ class BaseStrategy(ABC):
         self._is_paper_input = any(StrategyConfig._is_paper_or_replay(inp) for inp in self.inputs)
         self._health_monitor = StrategyHealthMonitor(self)
         self._system_router = SystemMessageRouter(self)
+
+    @property
+    def order_base_qty(self) -> Decimal | None:
+        """Return the validated base-asset target quantity when configured.
+
+        Returns:
+            Exact Decimal order_base_qty, or None when unconfigured.
+        """
+        return resolve_configured_order_base_qty(
+            self.config.order_base_qty, self.params, self.config.max_order_base_qty
+        )
 
     def _signal_topic_for(self, instrument: str) -> str:
         """Return the output topic a signal on ``instrument`` publishes to.

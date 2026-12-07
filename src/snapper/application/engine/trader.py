@@ -4297,6 +4297,8 @@ class TraderCoordinator(RegisterableProcess):
         if not paper:
             sizing["quantity_unit"] = spec.get("quantity_unit")
             sizing["native_order_quantity_unit"] = spec.get("native_order_quantity_unit")
+            sizing["contract_size"] = spec.get("contract_size")
+            sizing["contract_payoff_model"] = spec.get("contract_payoff_model")
 
     async def _create_engine_for_recovery(
         self,

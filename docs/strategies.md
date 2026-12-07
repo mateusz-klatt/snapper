@@ -52,14 +52,22 @@ coverage.
 ## Live order quantity cap
 
 Set `parameters.max_order_base_qty` to a positive finite JSON number in base-asset
-units. Each enabled live strategy must own its wallet, exchange and output
-instrument combination exclusively. Paper strategies may omit the cap.
+units, and configure `parameters.order_base_qty` (or `params.order_base_qty`) to a
+positive finite JSON number at or below `max_order_base_qty`. Signal `strength` is
+interpreted as the target position size in base-asset units. Each enabled live
+strategy must own its wallet, exchange and output instrument combination
+exclusively. Paper strategies may omit both fields.
 
-The trading engine reads the persisted cap for each live signal. It floors the
-combined order quantity to the venue lot and refuses quantities above the cap.
-A quantity equal to the cap is allowed. The same rule applies to openings,
-flips and ordinary closes. Repeated orders can accumulate wallet exposure
-beyond this per-order limit.
+The trading engine reads the persisted policy (`order_base_qty` and
+`max_order_base_qty`) for each live signal. On spot `base_asset` venues, it floors
+the combined order quantity to the venue lot; on linear `kraken_futures`
+`contract_count` instruments, it converts base quantity to contracts via exact
+`Decimal` division by `contract_size`, refusing missing/non-positive multipliers,
+fractional contract counts, or contract counts that floor to zero. Any live order
+with missing, invalid, or exceeded `order_base_qty` or `max_order_base_qty` is
+refused fail-closed without clamping. A quantity equal to the limit is allowed.
+The same rule applies to openings, flips and ordinary closes. Repeated orders can
+accumulate wallet exposure beyond this per-order limit.
 
 If a full close would exceed the cap, the strategy can submit individual
 under-cap reductions. An operator can close the position manually, or an
@@ -275,6 +283,7 @@ class RSIReversion(BaseStrategy):
 | `outputs` | list[str] | List of instruments for signals |
 | `exchange` | string | Target exchange (`paper`, `kraken`, `kraken_futures`, `walutomat`) |
 | `max_order_base_qty` | number | Maximum base-asset quantity per live order, including closes and flips. Required on live venues and optional for paper. |
+| `order_base_qty` | number | Target and per-order base-asset quantity limit (`0 < order_base_qty <= max_order_base_qty`), configurable top-level or in `params.order_base_qty`. Required at live signal admission (except `oneshot_roundtrip`, which pins `params.quantity` in its journal). |
 | `params` | dict | Strategy-specific parameters |
 | `wallet_public_id` | string | Wallet that will execute orders for this strategy. Still defaults to empty and is NOT validated by `StrategyConfig` itself (the dataclass permits unscoped configuration). Process routes validate active operator/wallet grant coverage when both this field and `operator_public_id` are populated; a wallet without an operator is rejected. The trade coordinator drops signals with missing or blank wallet strings before engine/group persistence. Strategies using `create_ai_review_and_await()` also require a non-empty wallet at the caps guard — see "AI delegate consultation" below. |
 | `operator_public_id` | string | Trading-identity operator that owns this strategy instance. Empty default; validated against the launching principal's `operator_public_ids` when populated, and used with `wallet_public_id` for active grant and live-output coverage checks. |
