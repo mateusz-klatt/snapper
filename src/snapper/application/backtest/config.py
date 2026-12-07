@@ -229,7 +229,7 @@ def compute_fingerprint(
     """
     normalized_instruments = {k: sorted(v) for k, v in sorted(config.instruments.items())}
     payload: JsonObject = {
-        "simulation_version": 2,
+        "simulation_version": 3,
         "strategy_class": config.strategy_class,
         "instruments": {venue: list(symbols) for venue, symbols in normalized_instruments.items()},
         "start_date": config.start_date.isoformat(),

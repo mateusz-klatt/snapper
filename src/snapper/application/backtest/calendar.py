@@ -5,6 +5,7 @@ import re
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from math import ceil
 
 from snapper.core.market_hours import US_EQUITY_FULL_CLOSURES
 from snapper.core.market_hours import is_us_equity_market_closed
@@ -72,8 +73,9 @@ def periods_per_year(timeframe: str, equity_year: int | None = None) -> float:
         equity_year: US equity calendar year, or None for a continuous market.
 
     Returns:
-        Expected periods per year. Intraday equities use regular-session
-        hours, and weekly and monthly bars follow the calendar cadence.
+        Expected periods per year. Intraday equities count the final
+        partial bar as a whole bar, and weekly and monthly bars follow
+        the calendar cadence.
     """
     count, unit = parse_timeframe(timeframe)
     if unit == "M":
@@ -84,4 +86,4 @@ def periods_per_year(timeframe: str, equity_year: int | None = None) -> float:
     sessions = _us_equity_sessions(equity_year)
     if unit == "d":
         return sessions / count
-    return sessions * max(1.0, _US_EQUITY_SESSION_SECONDS / seconds)
+    return float(sessions * ceil(_US_EQUITY_SESSION_SECONDS / seconds))

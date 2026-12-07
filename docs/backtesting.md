@@ -82,10 +82,11 @@ End-to-end cancel SLA target: ≤ 5 s from the API call
 
 ## start_date warmup gating
 
-Candles before `config.start_date` feed strategy indicators (so SMA/MACD
-warm up properly) but do **not** generate fills, signals, or equity
-points. The batch processor starts execution and artifact collection
-when a candle opens at or after `config.start_date`.
+Warmup consumes only candles that close at or before
+`config.start_date`. A candle that opens before the start and closes
+after it is skipped entirely, including its OHLC values. The first
+candle opening at or after the start is eligible for strategy signals
+and equity sampling.
 
 Both engines honour the gate identically; the parity test
 `tests/integration/test_backtest_hardening.py::TestHardeningIntegration::test_warmup_gating_parity_between_engines`
@@ -98,8 +99,8 @@ tuples and per-point (point_time, equity) tuples between the two engines.
 For each timestamp batch, the engines settle opening funding and execute
 eligible queued orders, then provide the completed candles to the strategy
 and record equity at closing marks. Direct-DB and ZMQ replay read completed
-bars through the inclusive end-date opening timestamp. Earlier bars warm
-the strategy but produce no signals or orders before the start date.
+bars through the inclusive end-date opening timestamp. Candles that close
+by the start date can warm the strategy without producing artifacts.
 
 Each strategy signal receives a UUID7 `public_id`. Its trade, when
 executed, links to that ID through `backtest_trades.signal_public_id`.
@@ -130,16 +131,19 @@ own parameters.
 - `fill_delay_bars` defaults to `1`. The first eligible open is on the
   target feed at or after the signal candle has closed. Larger values
   count subsequent eligible target bars. A signal without enough later
-  bars remains in the signal history without a fill. Set `0` to opt
-  into the legacy same-bar-close price.
+  bars remains in the signal history without a fill. When a run ends
+  with queued orders, it logs a warning and stores their count in
+  `extra_metrics.unfilled_orders_at_end`. Set `0` to opt into the
+  legacy same-bar-close price.
 - `accrue_funding` defaults to `false`. When enabled, the engine loads
   signed historical `perpetual_funding` rows for mapped perpetual
   contracts at the candle snapshot. At a funding boundary the existing
   holder pays a positive rate and receives a negative rate. The
-  simulator uses that boundary's candle open when available and the last
-  observed open between candles. Cash reflects funding through the
-  current bar open before executions, and the final sample settles
-  through the last observed candle's close, bounded by the requested end.
+  simulator uses the candle open for a print at the opening boundary.
+  With same-close execution it uses the candle close for a print at the
+  closing boundary, before executing closing orders. Between those
+  boundaries it uses the most recent known mark. The final equity sample
+  settles funding through the last observed bar, bounded by the run end.
   The closed trade's PnL includes the funding accrued while it was held.
 
 ### Position sizing and trade returns
@@ -158,14 +162,23 @@ PnL all use those net results. Open positions contribute to marked equity
 and have no realized trade PnL. The `fee` field still reports the
 commission on each individual fill.
 
-Sharpe and Sortino annualize from the configured candle interval. Crypto
-uses a continuous 365-day year. When metadata identifies every
-observed Polygon instrument as a US cash equity, the run uses its
-start-year session calendar and a
-6.5-hour standard session. Years outside the repository calendar use
-252 regular sessions. Intraday figures are estimates based on regular
-hours, and mixed or unidentified feeds use the continuous factor. Week
-and month bars use calendar cadence. CAGR uses elapsed calendar time.
+Sharpe and Sortino annualize from the configured candle interval.
+Continuous feeds use a 365-day year. A confirmed US cash equity selects
+the US session calendar for the whole run, including mixed equity and
+continuous feeds. An equity-like Polygon symbol with missing catalog
+metadata also selects the US session calendar. The result counts those
+warnings in `extra_metrics.annualization_calendar_warnings`, and a
+`metric_warning` event for `periods_per_year` identifies each affected
+feed. Invalid or conflicting Polygon classification data fails the run
+with an error identifying the symbol.
+
+The engine uses the start-year US session count, with 252 sessions for
+years outside the repository calendar. Intraday annualization counts
+whole candle slots in a standard 6.5-hour session, rounding up for the
+final partial bar. That yields seven 1h bars or two 4h bars per session.
+Holidays and data gaps do not change the length of a standard session.
+Weekly and monthly bars follow calendar cadence. CAGR uses elapsed
+calendar time.
 
 ## ZMQ replay implementation notes
 

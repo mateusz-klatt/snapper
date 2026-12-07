@@ -283,7 +283,7 @@ class ZmqReplayEngine:
                 )
                 state.pending_batch = []
 
-            collector.finish_funding(config.end_date, state.portfolio)
+            collector.finish(run_public_id, config.end_date, state.portfolio)
             return state.portfolio, dict(state.latest_closes)
         finally:
             await self._cleanup(publisher_task, strategy, broker)

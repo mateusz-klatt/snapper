@@ -196,7 +196,7 @@ class DirectDbEngine:
                 tracker,
             )
 
-        collector.finish_funding(config.end_date, portfolio)
+        collector.finish(run_public_id, config.end_date, portfolio)
         logger.info(
             "Backtest {} complete: {} signals, {} trades, {} equity points",
             run_public_id[:8],

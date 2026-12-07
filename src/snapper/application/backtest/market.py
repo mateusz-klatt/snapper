@@ -8,6 +8,7 @@ from datetime import datetime
 from snapper.application.backtest.calendar import parse_timeframe
 from snapper.application.backtest.calendar import periods_per_year
 from snapper.application.backtest.config import BacktestConfig
+from snapper.application.backtest.metrics import MetricWarning
 from snapper.application.backtest.options import BacktestOptions
 from snapper.application.backtest.options import backtest_options
 from snapper.application.portfolio.models import PortfolioTracker
@@ -31,25 +32,25 @@ class FundingAccruals:
 
     def advance(
         self,
-        open_at: datetime,
-        opens: dict[MarketKey, float],
+        boundary: datetime,
+        boundary_marks: dict[MarketKey, float],
         portfolio: PortfolioTracker,
     ) -> None:
-        """Settle through this open before orders and refresh the known marks.
+        """Settle through a bar boundary before orders and refresh the known marks.
 
         Args:
-            open_at: The current simulation boundary.
-            opens: Opening marks available at the boundary, keyed by feed.
+            boundary: The current simulation boundary.
+            boundary_marks: Opening or closing marks known at the boundary, keyed by feed.
             portfolio: Portfolio to charge for positions held at each event.
         """
         for market, rates in self.rates.items():
-            while rates and rates[0]["effective_from"] <= open_at:
+            while rates and rates[0]["effective_from"] <= boundary:
                 rate = rates.popleft()
                 mark = self.marks.get(market)
-                if rate["effective_from"] == open_at:
-                    mark = opens.get(market, mark)
+                if rate["effective_from"] == boundary:
+                    mark = boundary_marks.get(market, mark)
                 self._settle(market[1], rate["rate"], mark, portfolio)
-        self.marks.update(opens)
+        self.marks.update(boundary_marks)
 
     def _settle(
         self, instrument: str, rate: float, mark: float | None, portfolio: PortfolioTracker
@@ -71,6 +72,7 @@ class BacktestMarket:
     options: BacktestOptions
     interval: tuple[int, str]
     funding: FundingAccruals
+    warnings: list[MetricWarning] = field(default_factory=list)
 
 
 async def load_market(
@@ -88,27 +90,30 @@ async def load_market(
     """
     options = backtest_options(config.strategy_params)
     funding = FundingAccruals()
-    equity_only = True
+    has_equity_session = False
+    warnings: list[MetricWarning] = []
     for exchange, instruments in config.instruments.items():
         for instrument in instruments:
             market = (exchange, instrument)
             instrument_id = await _resolve_market(repository, market, snapshot_as_of, options)
-            is_equity = await _uses_equity_calendar(
-                repository, market, instrument_id, snapshot_as_of
-            )
-            equity_only = equity_only and is_equity
+            if exchange == ExchangeEnum.POLYGON:
+                uses_sessions = await _uses_equity_calendar(
+                    repository, instrument, instrument_id, snapshot_as_of, warnings
+                )
+                has_equity_session = has_equity_session or uses_sessions
             if options.accrue_funding and instrument_id is not None:
                 rows = await _load_funding(
                     repository, market, instrument_id, config, snapshot_as_of
                 )
                 if rows:
                     funding.rates[market] = deque(rows)
-    equity_year = config.start_date.year if equity_only else None
+    equity_year = config.start_date.year if has_equity_session else None
     return BacktestMarket(
         periods_per_year(config.timeframe, equity_year),
         options,
         parse_timeframe(config.timeframe),
         funding,
+        warnings,
     )
 
 
@@ -125,16 +130,39 @@ async def _resolve_market(
 
 
 async def _uses_equity_calendar(
-    repository: Repository, market: MarketKey, instrument_id: str | None, snapshot_as_of: datetime
+    repository: Repository,
+    instrument: str,
+    instrument_id: str | None,
+    snapshot_as_of: datetime,
+    warnings: list[MetricWarning],
 ) -> bool:
-    """Identify US cash equities from Polygon instrument metadata."""
-    if market[0] != ExchangeEnum.POLYGON or instrument_id is None:
+    """Classify a Polygon feed and warn if the catalog cannot resolve its cadence."""
+    if instrument_id is not None:
+        underlying = await repository.get_underlying_for_instrument(instrument_id, snapshot_as_of)
+        if underlying is not None and underlying["asset_class"] == AssetTypeEnum.EQUITY:
+            return True
+
+        spec = await repository.get_instrument_spec(instrument_id, as_of=snapshot_as_of)
+        if spec is not None and spec["spec_source"] == POLYGON_CASH_PROFILE_SOURCE:
+            if underlying is not None:
+                raise ValueError(f"Conflicting Polygon asset classification for {instrument}")
+            return True
+        if underlying is not None:
+            try:
+                AssetTypeEnum(underlying["asset_class"])
+            except ValueError as exc:
+                raise ValueError(f"Invalid Polygon asset classification for {instrument}") from exc
+            return False
+
+    if instrument.startswith(("X:", "C:", "I:")):
         return False
-    underlying = await repository.get_underlying_for_instrument(instrument_id, snapshot_as_of)
-    if underlying is not None and underlying["asset_class"] == AssetTypeEnum.EQUITY:
-        return True
-    spec = await repository.get_instrument_spec(instrument_id, as_of=snapshot_as_of)
-    return spec is not None and spec["spec_source"] == POLYGON_CASH_PROFILE_SOURCE
+
+    warnings.append(
+        MetricWarning(
+            "periods_per_year", f"Unclassified Polygon feed {instrument}. Using US equity sessions."
+        )
+    )
+    return True
 
 
 async def _load_funding(

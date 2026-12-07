@@ -205,12 +205,12 @@ class TestRunnerCountExceptionFallback:
 class TestCliConfigHashFallback:
     """cli.app backtest command config_hash exception fallback."""
 
-    def test_cli_backtest_run_handles_fingerprint_exception(self, tmp_path: Any) -> None:
-        """Given: compute_fingerprint raises in the CLI path; Then: config_hash=None is stored.
+    def test_cli_backtest_run_handles_fingerprint_exception(self, tmp_path: Path) -> None:
+        """Complete a CLI run that has warnings and a fingerprint fallback.
 
-        Drives the CLI ``backtest-run`` command end-to-end against a fresh
-        SQLite DB with mocked engine + strategy so the only side effect
-        observed is the config-hash fallback branch.
+        Given: A fingerprint error and an engine returning no artifacts.
+        When: The CLI persists the empty result and its metric warnings.
+        Then: The run completes despite the missing fingerprint.
         """
         runner = CliRunner()
         db_path = tmp_path / "cli.db"
@@ -230,7 +230,6 @@ class TestCliConfigHashFallback:
                 side_effect=RuntimeError("fingerprint broke"),
             ),
             patch("snapper.cli.app.DirectDbEngine") as engine_cls,
-            patch("snapper.cli.app.compute_metrics") as compute_metrics_mock,
             patch(
                 "snapper.data.repository.SQLAlchemyRepository.get_instrument_public_id_by_symbol",
                 AsyncMock(return_value="BTC-USD"),
@@ -239,27 +238,6 @@ class TestCliConfigHashFallback:
             engine = AsyncMock()
             engine.run = AsyncMock()
             engine_cls.return_value = engine
-            metrics_mock = MagicMock()
-            metrics_mock.total_trades = 0
-            metrics_mock.winning_trades = 0
-            metrics_mock.losing_trades = 0
-            metrics_mock.total_pnl = 0.0
-            metrics_mock.max_drawdown = 0.0
-            metrics_mock.sharpe_ratio = None
-            metrics_mock.win_rate = None
-            metrics_mock.profit_factor = None
-            metrics_mock.final_equity = 10_000.0
-            metrics_mock.max_equity = 10_000.0
-            metrics_mock.sortino_ratio = None
-            metrics_mock.cagr = None
-            metrics_mock.calmar_ratio = None
-            metrics_mock.expectancy = None
-            metrics_mock.avg_trade_pnl = None
-            metrics_mock.max_drawdown_duration_seconds = None
-            metrics_mock.exposure_ratio = None
-            metrics_mock.turnover_ratio = None
-            metrics_mock.warnings = []
-            compute_metrics_mock.return_value = metrics_mock
             result = runner.invoke(
                 cli_app,
                 [
@@ -278,7 +256,7 @@ class TestCliConfigHashFallback:
                     "2026-02-01",
                 ],
             )
-            assert "Created backtest run" in result.output
+            assert "Backtest completed" in result.output
 
 
 class TestRunnerCancelEmitterBranch:

@@ -12,7 +12,9 @@ from snapper.application.backtest.fill_model import BacktestFill
 from snapper.application.backtest.fill_model import DelayedFill
 from snapper.application.backtest.market import BacktestMarket
 from snapper.application.backtest.market import MarketKey
+from snapper.application.backtest.metrics import MetricWarning
 from snapper.application.portfolio.models import PortfolioTracker
+from snapper.core.json_types import JsonObject
 from snapper.data.repository_types import BacktestEquityPointInsertRow
 from snapper.data.repository_types import BacktestSignalInsertRow
 from snapper.data.repository_types import BacktestTradeInsertRow
@@ -37,6 +39,7 @@ class ResultCollector:
         self.equity_points: list[BacktestEquityPointInsertRow] = []
         self._last_equity_time: datetime | None = None
         self.cross_asset_blocked_fills: int = 0
+        self.unfilled_orders_at_end: int = 0
 
     @property
     def periods_per_year(self) -> float | None:
@@ -46,6 +49,45 @@ class ResultCollector:
             Expected annual candle periods, or None before engine setup.
         """
         return self.market.periods_per_year if self.market is not None else None
+
+    @property
+    def market_warnings(self) -> list[MetricWarning]:
+        """Get the selected market calendar's warnings.
+
+        Returns:
+            Warnings generated while resolving the run's market inputs.
+        """
+        return self.market.warnings if self.market is not None else []
+
+    def result_extra_metrics(self) -> JsonObject:
+        """Collect execution and calendar diagnostics for the persisted result.
+
+        Returns:
+            Positive diagnostic counters keyed by their metric name.
+        """
+        counters = {
+            "annualization_calendar_warnings": len(self.market_warnings),
+            "cross_asset_blocked_fills": self.cross_asset_blocked_fills,
+            "unfilled_orders_at_end": self.unfilled_orders_at_end,
+        }
+        return {key: count for key, count in counters.items() if count > 0}
+
+    def finish(self, run_public_id: str, end_date: datetime, portfolio: PortfolioTracker) -> None:
+        """Reconcile terminal funding and count orders left without eligible candles.
+
+        Args:
+            run_public_id: Run identifier for terminal diagnostics.
+            end_date: Upper bound on the funding observation window.
+            portfolio: Final simulated portfolio.
+        """
+        self.finish_funding(end_date, portfolio)
+        pending = sum(len(orders) for orders in self.pending_fills.values())
+        if pending:
+            self.unfilled_orders_at_end += pending
+            self.pending_fills.clear()
+            logger.warning(
+                "Backtest %s has unfilled orders at end of data (count=%d)", run_public_id, pending
+            )
 
     def finish_funding(self, end_date: datetime, portfolio: PortfolioTracker) -> None:
         """Settle through the final observed bar and reconcile its equity point.

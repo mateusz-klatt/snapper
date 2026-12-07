@@ -25,13 +25,16 @@ from snapper.application.backtest.fill_model import simulate_market_fill
 from snapper.application.backtest.market import load_market
 from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.result_collector import ResultCollector
+from snapper.application.backtest.runner import BacktestRunnerProcess
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderExchange
+from snapper.data.backtest_repository import BacktestRepository
 from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import FundingRateRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.factory import StrategyFactory
 from snapper.strategies.macd import MACDCrossover
@@ -250,6 +253,8 @@ def test_continuous_market_periods(timeframe: str, expected: float) -> None:
     [
         ("1d", 2026, 251.0),
         ("15m", 2026, 251.0 * 26),
+        ("1h", 2026, 251.0 * 7),
+        ("4h", 2026, 251.0 * 2),
         ("1w", 2026, 365 / 7),
         ("1M", 2026, 12.0),
         ("5m", 2024, 252.0 * 78),
@@ -416,7 +421,7 @@ async def test_equity_calendar_is_loaded_from_instrument_metadata() -> None:
     repository.get_instrument_public_id_by_symbol.return_value = "equity-id"
     repository.get_underlying_for_instrument.return_value = {"asset_class": "equity"}
     market = await load_market(_config(instruments={"polygon": ["AAPL"]}), repository, SNAPSHOT)
-    assert market.periods_per_year == pytest.approx(251.0 * 6.5)
+    assert market.periods_per_year == pytest.approx(251.0 * 7)
     repository.get_underlying_for_instrument.assert_awaited_once_with("equity-id", SNAPSHOT)
     repository.get_funding_rates.assert_not_called()
 
@@ -521,24 +526,39 @@ async def test_funding_requires_matching_perpetual_metadata(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("identity", "asset_class", "spec_source", "expected"),
+    ("identity", "asset_class", "spec_source", "expected", "warns"),
     [
-        (None, None, None, 8760.0),
-        ("id", "crypto", None, 8760.0),
-        ("id", None, None, 8760.0),
-        ("id", None, "polygon_rest_ticker_reference", 1631.5),
-        ("id", None, "other", 8760.0),
+        (None, None, None, 1757.0, True),
+        ("id", "crypto", None, 8760.0, False),
+        ("id", None, None, 1757.0, True),
+        ("id", None, "polygon_rest_ticker_reference", 1757.0, False),
+        ("id", None, "other", 1757.0, True),
     ],
 )
-async def test_cash_equity_metadata_and_continuous_fallback(
-    identity: str | None, asset_class: str | None, spec_source: str | None, expected: float
+async def test_polygon_calendar_uses_evidence_or_warns(
+    identity: str | None,
+    asset_class: str | None,
+    spec_source: str | None,
+    expected: float,
+    warns: bool,
 ) -> None:
-    """Select the calendar using equity metadata rather than venue alone.
+    """Use a conservative annualization factor when the catalog is incomplete.
 
     Given: Polygon feeds with varying levels of instrument evidence.
     When: The simulator loads the applicable trading calendar.
-    Then: Verified cash shares use US sessions and the remaining feeds use continuous cadence.
+    Then: Unclassified equity-like feeds use US sessions and produce a warning.
     """
+    repository = _polygon_repository(identity, asset_class, spec_source)
+    market = await load_market(_config(instruments={"polygon": ["TEST"]}), repository, SNAPSHOT)
+
+    assert market.periods_per_year == pytest.approx(expected)
+    assert bool(market.warnings) is warns
+
+
+def _polygon_repository(
+    identity: str | None, asset_class: str | None, spec_source: str | None = None
+) -> AsyncMock:
+    """Return a Polygon metadata repository with the supplied snapshot evidence."""
     repository = AsyncMock(spec=Repository)
     repository.get_instrument_public_id_by_symbol.return_value = identity
     repository.get_underlying_for_instrument.return_value = (
@@ -547,10 +567,67 @@ async def test_cash_equity_metadata_and_continuous_fallback(
     repository.get_instrument_spec.return_value = (
         {"spec_source": spec_source} if spec_source is not None else None
     )
+    return repository
 
-    market = await load_market(_config(instruments={"polygon": ["TEST"]}), repository, SNAPSHOT)
 
-    assert market.periods_per_year == pytest.approx(expected)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("asset_class", "spec_source", "message"),
+    [
+        ("unknown", None, "Invalid Polygon asset classification for AAPL"),
+        (
+            "crypto",
+            "polygon_rest_ticker_reference",
+            "Conflicting Polygon asset classification for AAPL",
+        ),
+    ],
+)
+async def test_polygon_invalid_or_conflicting_evidence_fails_closed(
+    asset_class: str, spec_source: str | None, message: str
+) -> None:
+    """Reject a catalog that supplies unusable or contradictory information.
+
+    Given: A Polygon instrument with invalid or conflicting asset evidence.
+    When: The simulator tries to choose its annualization factor.
+    Then: It fails with an error identifying the Polygon symbol.
+    """
+    config = _config(instruments={"polygon": ["AAPL"]})
+    with pytest.raises(ValueError, match=message):
+        await load_market(config, _polygon_repository("id", asset_class, spec_source), SNAPSHOT)
+
+
+@pytest.mark.asyncio
+async def test_explicit_polygon_crypto_prefix_can_use_continuous_calendar() -> None:
+    """Recognize explicitly namespaced non-equity feeds without equity warnings.
+
+    Given: An explicit Polygon crypto identifier with no catalog entry.
+    When: The simulator selects a calendar.
+    Then: The namespaced feed uses continuous annualization.
+    """
+    config = _config(instruments={"polygon": ["X:BTCUSD"]})
+    market = await load_market(config, _polygon_repository(None, None), SNAPSHOT)
+
+    assert market.periods_per_year == 8760.0
+    assert market.warnings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("equity_first", [True, False])
+async def test_mixed_run_uses_the_equity_calendar(equity_first: bool) -> None:
+    """Choose one conservative factor regardless of feed order.
+
+    Given: A mixed run with confirmed US equity and continuous crypto candles.
+    When: The simulator selects one factor for the portfolio's periodic returns.
+    Then: The equity-session factor applies to the mixed run.
+    """
+    feeds = [("polygon", ["AAPL"]), ("kraken", ["BTC-USD"])]
+    if not equity_first:
+        feeds.reverse()
+    config = _config(instruments=dict(feeds))
+    market = await load_market(config, _polygon_repository("id", "equity"), SNAPSHOT)
+
+    assert market.periods_per_year == 1757.0
+    assert market.warnings == []
 
 
 @pytest.mark.asyncio
@@ -589,3 +666,161 @@ async def test_trade_pnl_reconciles_multiple_commissioned_entries() -> None:
     first, second, close = collector.trades
     assert (first["price"], second["price"], close["price"]) == (101.0, 202.0, 297.0)
     assert close["pnl"] == pytest.approx(portfolio.cash - config.initial_balance)
+
+
+@pytest.mark.asyncio
+async def test_daily_warmup_excludes_the_candle_straddling_start() -> None:
+    """Keep the entire straddling OHLC bar out of strategy warmup.
+
+    Given: A daily run starting at noon, with one fully closed warmup bar and
+        a midnight bar whose close falls after the start.
+    When: A strategy buys on its second observed candle.
+    Then: The strategy sees the prior day and the first full active day, and
+        the buy fills at the following day's open.
+    """
+    config = _config()
+    config.start_date = START + 12 * HOUR
+    config.end_date = START + 72 * HOUR
+    config.timeframe = "1d"
+    strategy = _strategy([[], [_buy()], [], []])
+    bars = [
+        _bar(-24, 80, 90),
+        _bar(0, 100, 999),
+        _bar(24, 101, 105),
+        _bar(48, 150, 200),
+    ]
+
+    collector, _ = await _batches(config, bars, strategy)
+
+    observed = [
+        CandleData.model_validate_json(call.args[1]).open_at
+        for call in strategy._handle_candle_data.await_args_list
+    ]
+    assert observed == [bars[0].open_at, bars[2].open_at, bars[3].open_at]
+    (trade,) = collector.trades
+    assert trade["executed_at"] == START + 48 * HOUR
+    assert trade["price"] == 150.0
+
+
+async def _run_direct(
+    config: BacktestConfig,
+    repository: AsyncMock,
+    bars: list[CandleEvent],
+    strategy: BaseStrategy,
+) -> ResultCollector:
+    """Run the actual direct engine with isolated strategy and instrument fixtures."""
+    repository.get_candles.return_value = [bar.row for bar in bars]
+    collector = ResultCollector()
+    with (
+        patch.dict(
+            StrategyFactory.STRATEGY_CLASSES,
+            {"MACDCrossover": MagicMock(return_value=strategy)},
+        ),
+        patch("snapper.strategies.models.is_tradeable", return_value=True),
+    ):
+        await DirectDbEngine(repository, config.end_date + HOUR).run("run", config, collector)
+    return collector
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeframe", "first_open", "next_open", "factor"),
+    [("4h", -56.0, 14.5, 502.0), ("1h", 14.5, 17.5, 1757.0)],
+)
+async def test_equity_session_gap_does_not_change_annualization_or_fill_delay(
+    timeframe: str, first_open: float, next_open: float, factor: float
+) -> None:
+    """Keep regular-session scaling across weekends and gaps within a session.
+
+    Given: Two equity candles separated by a weekend or missing intraday candles.
+    When: The strategy buys after the first observed bar.
+    Then: It fills on the next observed open and uses the scheduled session factor.
+    """
+    key = ("polygon", "AAPL")
+    config = _config(instruments={key[0]: [key[1]]})
+    config.start_date = START - timedelta(days=3)
+    config.timeframe = timeframe
+    bars = [_bar(first_open, 95, 98, key), _bar(next_open, 120, 121, key)]
+    config.end_date = START + 20 * HOUR
+
+    collector = await _run_direct(
+        config, _polygon_repository("id", "equity"), bars, _strategy([[_buy(key[1])], []])
+    )
+
+    (trade,) = collector.trades
+    assert trade["executed_at"] == bars[1].open_at
+    assert trade["price"] == 120.0
+    assert collector.periods_per_year == factor
+
+
+@pytest.mark.asyncio
+async def test_same_close_funding_uses_the_exact_boundary_close_mark() -> None:
+    """Price a print at the close before executing a same-close sell.
+
+    Given: A position of 10.2 units and an exit bar with open 105 and close 120.
+    When: A 1% funding charge occurs at that bar's close as the position exits.
+    Then: Funding costs 12.24 and reduces the 204.00 gross gain to 191.76.
+    """
+    key = ("kraken_futures", "BTC-USD-PERP")
+    config = _config(
+        {"_backtest": {"accrue_funding": True, "fill_delay_bars": 0}},
+        {key[0]: [key[1]]},
+    )
+    repository = AsyncMock(spec=Repository)
+    repository.get_instrument_public_id_by_symbol.return_value = "perp-id"
+    repository.get_instrument_spec.return_value = None
+    repository.get_funding_rates.return_value = [_rate(2, 0.01)]
+    sell = StrategySignal(key[1], "sell", 1.0, "exit", 120.0)
+
+    collector = await _run_direct(
+        config,
+        repository,
+        [_bar(0, 99, 100, key), _bar(1, 105, 120, key)],
+        _strategy([[_buy(key[1])], [sell]]),
+    )
+
+    assert collector.trades[-1]["pnl"] == pytest.approx(191.76)
+    assert collector.equity_points[-1]["equity"] == pytest.approx(1211.76, abs=2e-6)
+
+
+@pytest.mark.asyncio
+async def test_end_of_data_persists_unfilled_count_and_calendar_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Surface terminal orders and unclassified-calendar assumptions in the persisted result.
+
+    Given: A buy on the last bar of a Polygon run without catalog metadata.
+    When: The engine reaches the end of data and the runner persists the artifacts.
+    Then: The result contains one unfilled order, a calendar warning event, and a log warning.
+    """
+    key = ("polygon", "AAPL")
+    config = _config(instruments={key[0]: [key[1]]})
+    collector = await _run_direct(
+        config,
+        _polygon_repository(None, None),
+        [_bar(0, 100, 101, key)],
+        _strategy([[_buy(key[1])]]),
+    )
+    artifacts = AsyncMock(spec=BacktestRepository)
+    await BacktestRunnerProcess("run", "sqlite+aiosqlite://")._persist_artifacts(
+        artifacts, "run", collector, config
+    )
+
+    assert collector.trades == []
+    assert collector.pending_fills == {}
+    result = artifacts.insert_result.await_args.args[0]
+    assert result["extra_metrics"] == {
+        "annualization_calendar_warnings": 1,
+        "unfilled_orders_at_end": 1,
+    }
+    warnings = [call.kwargs["row"] for call in artifacts.insert_event.await_args_list]
+    assert any(
+        item["event_type"] == "metric_warning"
+        and item["detail"]
+        == {
+            "metric": "periods_per_year",
+            "reason": "Unclassified Polygon feed AAPL. Using US equity sessions.",
+        }
+        for item in warnings
+    )
+    assert "Backtest run has unfilled orders at end of data (count=1)" in caplog.text

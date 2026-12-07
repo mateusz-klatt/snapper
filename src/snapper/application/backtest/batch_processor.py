@@ -71,6 +71,12 @@ class _BatchExecution:
     tracker: SequenceTracker
     snapshot_as_of: datetime
 
+    @property
+    def interval(self) -> tuple[int, str]:
+        """Get the candle interval for this batch."""
+        market = self.collector.market
+        return market.interval if market is not None else parse_timeframe(self.config.timeframe)
+
     def fill_order(self, order: DelayedFill, price: float, when: datetime) -> None:
         """Execute at the supplied bar price and link the trade to its signal."""
         signal = order.signal
@@ -109,7 +115,12 @@ class _BatchExecution:
         if market is not None and market.funding.rates:
             market.funding.advance(when, opens, self.portfolio)
             if market.options.fill_delay_bars == 0:
-                market.funding.advance(candle_close_time(when, market.interval), {}, self.portfolio)
+                closes = {
+                    (event.exchange, event.instrument): float(event.row["close"]) for event in batch
+                }
+                market.funding.advance(
+                    candle_close_time(when, market.interval), closes, self.portfolio
+                )
         for key, price in opens.items():
             pending = self.collector.pending_fills.pop(key, [])
             remaining = []
@@ -163,9 +174,7 @@ class _BatchExecution:
         if exchange is None:
             self.collector.increment_blocked_fill(reason="missing_target_feed")
             return
-        market = self.collector.market
-        interval = market.interval if market is not None else parse_timeframe(self.config.timeframe)
-        order.ready_at = candle_close_time(event.open_at, interval)
+        order.ready_at = candle_close_time(event.open_at, self.interval)
         self.collector.pending_fills.setdefault((exchange, instrument), []).append(order)
 
 
@@ -210,7 +219,10 @@ async def process_time_batch(
     execution = _BatchExecution(
         run_public_id, config, portfolio, collector, tracker, snapshot_as_of
     )
-    active = batch[0].open_at >= config.start_date
+    open_at = batch[0].open_at
+    active = open_at >= config.start_date
+    if not active and candle_close_time(open_at, execution.interval) > config.start_date:
+        return
     if active:
         execution.advance_open(batch)
     for event in batch:

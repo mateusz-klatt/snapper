@@ -522,9 +522,6 @@ class BacktestRunnerProcess(RegisterableProcess):
             initial_balance=config.initial_balance,
             periods_per_year=collector.periods_per_year,
         )
-        extra_metrics: dict[str, Any] = {}
-        if collector.cross_asset_blocked_fills > 0:
-            extra_metrics["cross_asset_blocked_fills"] = collector.cross_asset_blocked_fills
         result_row = BacktestResultInsertRow(
             run_public_id=run_public_id,
             total_trades=metrics.total_trades,
@@ -545,7 +542,7 @@ class BacktestRunnerProcess(RegisterableProcess):
             max_drawdown_duration_seconds=metrics.max_drawdown_duration_seconds,
             exposure_ratio=metrics.exposure_ratio,
             turnover_ratio=metrics.turnover_ratio,
-            extra_metrics=extra_metrics,
+            extra_metrics=collector.result_extra_metrics(),
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
             timestamp=now,
@@ -556,7 +553,7 @@ class BacktestRunnerProcess(RegisterableProcess):
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
         )
-        for warning in metrics.warnings:
+        for warning in [*metrics.warnings, *collector.market_warnings]:
             await bt_repo.insert_event(
                 row={
                     "run_public_id": run_public_id,

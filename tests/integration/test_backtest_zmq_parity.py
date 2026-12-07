@@ -126,14 +126,20 @@ class TestEnginesParity:
     """Both engines produce field-for-field identical artifacts."""
 
     @pytest.mark.timeout(30)
-    async def test_direct_db_and_zmq_replay_match(self) -> None:
-        """20-candle BTC fixture: signals/trades/equity match between engines."""
+    @pytest.mark.parametrize(("num_candles", "unfilled"), [(12, 0), (10, 1)])
+    async def test_direct_db_and_zmq_replay_match(self, num_candles: int, unfilled: int) -> None:
+        """Compare artifacts and orders left at the end of replay.
+
+        Given: Matching candle streams with or without a bar after the last signal.
+        When: Direct-DB and ZMQ replay execute the same strategy.
+        Then: The artifacts match and both engines count the same terminal orders.
+        """
         with patch.dict(
             "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
             {"parity_stub": _DeterministicStrategy},
         ):
             direct_collector = ResultCollector()
-            direct_repo = _make_repo()
+            direct_repo = _make_repo(num_candles)
             direct_engine = DirectDbEngine(direct_repo, NOW)
             await asyncio.wait_for(
                 direct_engine.run("run-direct", _make_config(), direct_collector),
@@ -141,13 +147,15 @@ class TestEnginesParity:
             )
 
             zmq_collector = ResultCollector()
-            zmq_repo = _make_repo()
+            zmq_repo = _make_repo(num_candles)
             zmq_engine = ZmqReplayEngine(zmq_repo, NOW)
             await asyncio.wait_for(
                 zmq_engine.run("run-zmq", _make_config(), zmq_collector),
                 timeout=20.0,
             )
 
+        assert direct_collector.unfilled_orders_at_end == unfilled
+        assert zmq_collector.unfilled_orders_at_end == unfilled
         direct = _summarise(direct_collector)
         zmq = _summarise(zmq_collector)
         assert direct["signals"] == zmq["signals"]
