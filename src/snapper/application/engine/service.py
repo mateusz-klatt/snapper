@@ -217,6 +217,15 @@ def _split_live_delta(exact_position: Decimal, delta: Decimal) -> tuple[Decimal,
     return closing, abs(delta) - closing
 
 
+def _live_limit_excess(qty: Decimal, cap: Decimal, order_qty: Decimal | None) -> str | None:
+    """Return the refusal for a quantity above its applicable live limits."""
+    if qty > cap:
+        return "quantity exceeds live strategy cap"
+    if order_qty is not None and qty > order_qty:
+        return "quantity exceeds live strategy order_base_qty"
+    return None
+
+
 def _coerce_finite_decimal(value: float | Decimal) -> Decimal | None:
     """Convert a finite float or Decimal target to an exact Decimal without float rounding."""
     if isinstance(value, Decimal):
@@ -971,11 +980,7 @@ class TradingEngineService:
         if isinstance(limits, str):
             return limits
         cap, order_qty = limits
-        if qty > cap:
-            return "quantity exceeds live strategy cap"
-        if requires_order_qty and order_qty is not None and qty > order_qty:
-            return "quantity exceeds live strategy order_base_qty"
-        return None
+        return _live_limit_excess(qty, cap, order_qty if requires_order_qty else None)
 
     def _admit_serialized_live_quantity(
         self,
@@ -1564,18 +1569,38 @@ class TradingEngineService:
         )
         return min(opening, Decimal(str(allowed)))
 
-    def _admit_live_target(
+    def _admit_live_opening(
         self,
         target_qty: Decimal,
+        closing: Decimal,
+        opening: Decimal,
         policy: LiveStrategyOrderPolicy | None,
-    ) -> bool:
-        """Refuse oversized target strength or invalid policy before cash capping."""
-        reason = self._live_refusal_reason(target_qty, policy)
+    ) -> Decimal | None:
+        """Validate opening policy and defer reversals that exceed the order target."""
+        if opening <= 0:
+            return opening
+        limits = self._live_policy_limits(policy)
+        if isinstance(limits, str):
+            reason: str | None = limits
+        else:
+            cap, order_qty = limits
+            if closing > 0 and order_qty is not None and closing + opening > order_qty:
+                logger.info(
+                    "reversal_open_leg_deferred: instrument={} wallet={} closing_base_qty={} "
+                    "deferred_open_base_qty={} order_base_qty={}",
+                    self.instrument,
+                    self.wallet_public_id,
+                    closing,
+                    opening,
+                    order_qty,
+                )
+                return Decimal(0)
+            reason = _live_limit_excess(target_qty, cap, order_qty)
         if reason is None:
-            return True
+            return opening
         self.last_sizing_refusal_reason = reason
         self._log_live_refusal(policy, target_qty, reason)
-        return False
+        return None
 
     def _apply_live_drawdown_gate(
         self,
@@ -1652,15 +1677,19 @@ class TradingEngineService:
                 self.last_sizing_refusal_reason = "target-reached"
                 return None
             closing, opening = _split_live_delta(exact_position, delta)
-            requires_order_qty = opening > Decimal(0)
-            if requires_order_qty and not self._admit_live_target(abs(desired_decimal), policy):
+            admitted_opening = self._admit_live_opening(
+                abs(desired_decimal), closing, opening, policy
+            )
+            if admitted_opening is None:
                 return None
-            gated_opening = self._apply_live_drawdown_gate(opening, closing, equity, policy)
+            gated_opening = self._apply_live_drawdown_gate(
+                admitted_opening, closing, equity, policy
+            )
             if gated_opening is None:
                 return None
             opening = self._live_opening_qty(gated_opening, closing, current_price, policy)
             size = self._prepare_live_quantity(
-                closing + opening, policy, requires_order_qty=requires_order_qty
+                closing + opening, policy, requires_order_qty=opening > 0
             )
         if size is None or self._refuse_disabled_futures_submit(size.base_amount, policy):
             return None

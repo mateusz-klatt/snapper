@@ -28,6 +28,7 @@ from snapper.application.process_manager.registry_syncer import ProcessRegistryS
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
+from snapper.application.services.signals.service import signal_service
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
@@ -59,6 +60,7 @@ from snapper.strategies.base import BaseStrategy
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
 from snapper.strategies.process_wrapper import create_strategy_process
+from snapper.strategies.rsi import RSIReversion
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -1112,25 +1114,85 @@ async def test_refuse_signal_target_exceeding_order_base_qty_without_clamping() 
         _assert_no_order_side_effects(engine)
 
 
-async def test_refuse_order_delta_exceeding_order_base_qty_on_flip_or_direct_send() -> None:
-    """Refuse order quantities exceeding order_base_qty on position flips and direct sends.
+@pytest.mark.parametrize("side, direction", [("sell", Decimal(1)), ("buy", Decimal(-1))])
+async def test_reversal_closes_first_and_reassertion_opens_from_flat(
+    side: TradeSide, direction: Decimal
+) -> None:
+    """Close either side before opening the reversed position on a later signal.
 
-    Given: order_base_qty=0.004, max_order_base_qty=0.01, and an open +0.003 position.
-    When: Flipping to -0.003 (delta 0.006 > 0.004) or calling _send_order directly with 0.005.
-    Then: Every attempt is refused with 'quantity exceeds live strategy order_base_qty'.
+    Given: A margin position and an opposite target, each of size order_base_qty.
+    When: The target arrives, the close fills, and the same target arrives again.
+    Then: The commands close and open separately, with reduce-only set only on the close.
     """
-    policy = _policy(max_cap=Decimal("0.01"), order_qty=Decimal("0.004"))
-    flip_engine = _spot_engine()
-    flip_engine.position_qty = 0.003
-    errors, sink_id = _capture_errors()
+    quantity = Decimal("0.004")
+    policy = _policy(max_cap=Decimal("0.01"), order_qty=quantity)
+    engine = _spot_engine()
+    engine.cfg.leverage = 2
+    entry_side = TradeSideEnum.BUY if direction > 0 else TradeSideEnum.SELL
+    engine.apply_fill(
+        _execution_fill(
+            instrument=_SPOT_INSTRUMENT, side=entry_side, size=float(quantity), price=50_000.0
+        )
+    )
+    target = -direction * quantity
+    decisions: list[str] = []
+    sink_id = logger.add(decisions.append, format="{message}", level="INFO")
     try:
-        assert await flip_engine.execute_desired_units(-0.003, 50_000.0, policy=policy) is None
+        assert await engine.execute_desired_units(target, 50_000.0, policy=policy) == "spot-cmd-1"
     finally:
         logger.remove(sink_id)
-    assert flip_engine.last_sizing_refusal_reason == "quantity exceeds live strategy order_base_qty"
-    assert any("reason=quantity exceeds live strategy order_base_qty" in msg for msg in errors)
-    _assert_no_order_side_effects(flip_engine)
+    assert any("reversal_open_leg_deferred" in decision for decision in decisions)
+    assert engine._repository is not None
+    close = engine._repository.insert_trade_command.call_args.args[0]
+    assert (close["side"], close["quantity"], close["reduce_only"]) == (side, float(quantity), True)
+    fill = _execution_fill(
+        instrument=_SPOT_INSTRUMENT, side=side, size=float(quantity), price=50_000.0
+    )
+    assert engine.apply_fill(
+        fill.model_copy(update={"client_order_id": engine.pending_client_order_id})
+    )
+    assert engine.position_qty == 0.0
+    assert await engine.execute_desired_units(target, 50_000.0, policy=policy) == "spot-cmd-1"
+    opened = engine._repository.insert_trade_command.call_args.args[0]
+    assert (opened["side"], opened["quantity"], opened["reduce_only"]) == (
+        side,
+        float(quantity),
+        False,
+    )
 
+
+@pytest.mark.parametrize("position, expected", [(0.007, "spot-cmd-1"), (0.011, None)])
+async def test_deferred_reversal_close_obeys_only_the_independent_maximum(
+    position: float, expected: str | None
+) -> None:
+    """Apply the independent maximum cap to a deferred reversal close.
+
+    Given: An accumulated position larger than order_base_qty.
+    When: A reversal defers its opening leg.
+    Then: The full close may exceed order_base_qty and is refused if above max_order_base_qty.
+    """
+    engine = _spot_engine()
+    engine.position_qty = position
+    policy = _policy(max_cap=Decimal("0.01"), order_qty=Decimal("0.004"))
+    assert (
+        await engine.execute_desired_units(Decimal("-0.004"), 50_000.0, policy=policy) == expected
+    )
+    if expected is None:
+        assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
+        _assert_no_order_side_effects(engine)
+    else:
+        assert engine._repository is not None
+        assert engine._repository.insert_trade_command.call_args.args[0]["quantity"] == position
+
+
+async def test_refuse_direct_order_delta_exceeding_order_base_qty() -> None:
+    """Refuse oversized direct openings in either supported submit representation.
+
+    Given: order_base_qty=0.004, max_order_base_qty=0.01, and a flat position.
+    When: _send_order is called directly with 0.005 base units.
+    Then: Both unprepared and prepared quantities fail the order_base_qty check.
+    """
+    policy = _policy(max_cap=Decimal("0.01"), order_qty=Decimal("0.004"))
     direct_engine = _spot_engine()
     errors, sink_id = _capture_errors()
     try:
@@ -1149,6 +1211,110 @@ async def test_refuse_order_delta_exceeding_order_base_qty_on_flip_or_direct_sen
     )
     assert len(errors) == 2
     _assert_no_order_side_effects(direct_engine)
+
+
+async def test_small_flip_at_order_base_qty_submits_one_order() -> None:
+    """Submit a single reversal when both legs fit the order target.
+
+    Given: A margin long of 0.003 and order_base_qty of 0.004.
+    When: The target becomes a 0.001 short.
+    Then: One sell of 0.004 is submitted with reduce-only unset.
+    """
+    engine = _spot_engine()
+    engine.position_qty = 0.003
+    engine.cfg.leverage = 2
+    policy = _policy(order_qty=Decimal("0.004"))
+    assert (
+        await engine.execute_desired_units(Decimal("-0.001"), 50_000.0, policy=policy)
+        == "spot-cmd-1"
+    )
+    assert engine._repository is not None
+    engine._repository.insert_trade_command.assert_awaited_once()
+    command = engine._repository.insert_trade_command.call_args.args[0]
+    assert (command["side"], command["quantity"], command["reduce_only"]) == ("sell", 0.004, False)
+
+
+async def test_rsi_reversal_signal_closes_short_through_live_coordinator(
+    wp4_db: _LiveFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Route a real RSI reversal through the live signal and order admission path.
+
+    Given: An RSI strategy configured for both directions and a short of one order_base_qty.
+    When: Falling candle closes trigger a BUY target and the emitted envelope reaches the coordinator.
+    Then: The durable command covers the short without opening a long in that order.
+    """
+    config = StrategyConfig(
+        name="wp4_strategy",
+        strategy_class="RSIReversion",
+        inputs=["market.kraken.BTC-EUR.candles.1h"],
+        outputs=[_SPOT_INSTRUMENT],
+        exchange=ExchangeEnum.KRAKEN,
+        params={"period": 2, "long_only": False},
+        wallet_public_id=_WALLET,
+        operator_public_id=_OPERATOR,
+        order_base_qty=0.004,
+        max_order_base_qty=0.01,
+    )
+    await wp4_db.writer.create_process_config(
+        name="wp4_rsi_reversal",
+        class_path="snapper.strategies.process_wrapper.StrategyProcess",
+        method="start",
+        enabled=True,
+        mode="thread",
+        parameters={
+            "name": config.name,
+            "inputs": config.inputs,
+            "outputs": config.outputs,
+            "exchange": config.exchange,
+            "wallet_public_id": "label:live_wallet",
+            "operator_public_id": "label:live_op",
+            "order_base_qty": config.order_base_qty,
+            "max_order_base_qty": config.max_order_base_qty,
+        },
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.STRATEGY,
+        tags=(),
+    )
+    trader = _make_trader(wp4_db, "signals.kraken.BTC-EUR.live")
+    await trader._on_signal(
+        _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.0)
+    )
+    engine = next(iter(trader.engines.values()))
+    engine.apply_fill(
+        _execution_fill(instrument=_SPOT_INSTRUMENT, side="sell", size=0.004, price=50_000.0)
+    )
+    strategy = RSIReversion(config)
+    candle = CandleData(
+        public_id=str(uuid4()),
+        timestamp=datetime.now(UTC),
+        session_id="wp4-rsi",
+        sequence_id=1,
+        instrument=_SPOT_INSTRUMENT,
+        exchange=ExchangeEnum.KRAKEN,
+        timeframe="1h",
+        open_at=datetime.now(UTC),
+        open=50_000.0,
+        high=50_200.0,
+        low=50_000.0,
+        close=50_000.0,
+        volume=1.0,
+    )
+    strategy.candle_buffer[_SPOT_INSTRUMENT] = [
+        candle.model_copy(update={"close": close}) for close in (50_200.0, 50_100.0, 50_000.0)
+    ]
+    signal = await strategy.on_candle(_SPOT_INSTRUMENT, candle)
+    assert signal is not None
+    assert signal.side == TradeSideEnum.BUY
+    assert Decimal(str(signal.strength)) == Decimal("0.004")
+    publisher = MagicMock(spec=MessagePublisher, tracker=SequenceTracker(), send=AsyncMock())
+    strategy.msg_publisher = publisher
+    monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
+    await strategy.emit_signal(signal)
+    topic, envelope = publisher.send.call_args.args
+    await trader._handle_signal_message(topic, envelope.publish_to(topic))
+    async with wp4_db.repo.session() as session:
+        commands = list((await session.scalars(select(TradeCommand))).all())
+    assert [(command.side, command.quantity) for command in commands] == [("buy", 0.004)]
 
 
 async def test_refuse_signal_or_order_exceeding_max_order_base_qty() -> None:

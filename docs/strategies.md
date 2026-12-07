@@ -68,9 +68,12 @@ The trading engine reads the persisted policy (`order_base_qty` and
 `max_order_base_qty`) for each live signal:
 
 - Opening new exposure, scaling in (increasing exposure), and flipping through zero
-  require a valid `order_base_qty` (`0 < order_base_qty <= max_order_base_qty`); any
-  missing, invalid, or exceeded `order_base_qty` or `max_order_base_qty` refuses
-  fail-closed without clamping.
+  require a valid `order_base_qty` (`0 < order_base_qty <= max_order_base_qty`).
+  An oversized opening or scale-in target is refused.
+- A reversal whose closing and opening quantities together fit within `order_base_qty`
+  can execute in one order. If the combined quantity exceeds that limit, the engine
+  logs `reversal_open_leg_deferred` and submits only the close, subject to
+  `max_order_base_qty`. A subsequent signal can open the new position once flat.
 - A signal that only reduces or closes an existing position toward flat (never
   crossing zero) is admitted even when `order_base_qty` is omitted. Its order size is
   derived strictly from the current position (never exceeding it). The independent

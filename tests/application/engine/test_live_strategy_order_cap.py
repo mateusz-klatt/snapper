@@ -717,15 +717,15 @@ def _policy(cap: str = "0.00006", order_qty: str | None = None) -> LiveStrategyO
 
 @pytest.mark.parametrize("ai", [None, "review"])
 @pytest.mark.parametrize(
-    "position,target", [(0.0, 0.00006001), (0.00006001, 0.0), (0.00003, -0.00003001)]
+    "position,target", [(0.0, 0.00006001), (0.00006001, 0.0), (0.00006001, -0.00003)]
 )
 async def test_over_cap_opens_closes_and_flips_leave_order_state_untouched(
     ai: str | None, position: float, target: float
 ) -> None:
-    """Over cap opens closes and flips leave order state untouched.
+    """Leave order state untouched when the submitted leg exceeds the maximum cap.
 
-    Given: An over-cap delta.
-    When: Submitted.
+    Given: An opening or closing leg above the independent maximum cap.
+    When: An open, close, or reversal is submitted.
     Then: Ids and writes are untouched.
     """
     engine = _engine()
