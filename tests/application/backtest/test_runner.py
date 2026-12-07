@@ -424,7 +424,12 @@ class TestBacktestRunnerProcess:
         mock_engine_cls: MagicMock,
         mock_get_repo: MagicMock,
     ) -> None:
-        """Collector artifacts and computed metrics are persisted."""
+        """Persist the collected artifacts and computed performance metrics.
+
+        Given: A completed run with collected signals, trades, and equity.
+        When: The runner persists the simulation result.
+        Then: The stored row contains the computed ratios and empty execution counters.
+        """
         run = _make_run_row()
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
@@ -451,7 +456,7 @@ class TestBacktestRunnerProcess:
             mock_collector.signals = [{"signal": "data"}]
             mock_collector.trades = [{"trade": "data"}]
             mock_collector.equity_points = [{"eq": "data"}]
-            mock_collector.cross_asset_blocked_fills = 0
+            mock_collector.result_extra_metrics.return_value = {}
             mock_collector_cls.return_value = mock_collector
 
             mock_metrics = MagicMock()
@@ -512,7 +517,12 @@ class TestBacktestRunnerProcess:
         mock_engine_cls: MagicMock,
         mock_get_repo: MagicMock,
     ) -> None:
-        """Positive blocked-fill counts are persisted into extra_metrics."""
+        """Persist the collector's additional execution metrics.
+
+        Given: A completed run whose collector reports a blocked-fill count.
+        When: The runner persists the simulation result.
+        Then: The result row contains the collector's positive count.
+        """
         run = _make_run_row()
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
@@ -539,7 +549,7 @@ class TestBacktestRunnerProcess:
             mock_collector.signals = []
             mock_collector.trades = []
             mock_collector.equity_points = []
-            mock_collector.cross_asset_blocked_fills = 3
+            mock_collector.result_extra_metrics.return_value = {"cross_asset_blocked_fills": 3}
             mock_collector_cls.return_value = mock_collector
 
             mock_metrics = MagicMock()

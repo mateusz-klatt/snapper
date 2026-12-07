@@ -2909,7 +2909,10 @@ def backtest_run(
                 )
 
             metrics = compute_metrics(
-                collector.equity_points, collector.trades, initial_balance=initial_cash
+                collector.equity_points,
+                collector.trades,
+                initial_balance=initial_cash,
+                periods_per_year=collector.periods_per_year,
             )
             await bt_repo.insert_result(
                 BacktestResultInsertRow(
@@ -2932,7 +2935,7 @@ def backtest_run(
                     max_drawdown_duration_seconds=metrics.max_drawdown_duration_seconds,
                     exposure_ratio=metrics.exposure_ratio,
                     turnover_ratio=metrics.turnover_ratio,
-                    extra_metrics={},
+                    extra_metrics=collector.result_extra_metrics(),
                     session_id=tracker.session_id,
                     sequence_id=tracker.next_sequence("cli"),
                     timestamp=persist_now,
@@ -2941,7 +2944,7 @@ def backtest_run(
                 session_id=tracker.session_id,
                 sequence_id=tracker.next_sequence("cli"),
             )
-            for warning in metrics.warnings:
+            for warning in [*metrics.warnings, *collector.market_warnings]:
                 await bt_repo.insert_event(
                     row={
                         "run_public_id": public_id,

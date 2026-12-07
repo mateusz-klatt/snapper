@@ -230,7 +230,12 @@ class TestDirectDbEngine:
 
     @pytest.mark.asyncio
     async def test_engine_processes_signals_and_fills(self) -> None:
-        """Engine with buy signal produces trade + signal + equity."""
+        """Persist a trade at the close when the run explicitly selects it.
+
+        Given: A single completed candle, a buy, and a zero-bar delay.
+        When: The direct engine consumes the candle.
+        Then: The signal, same-close trade, and equity sample are recorded.
+        """
         mock_strategy_class = MagicMock()
         mock_instance = MagicMock(spec=BaseStrategy)
         mock_instance.required_candle_history.return_value = 0
@@ -259,7 +264,7 @@ class TestDirectDbEngine:
             config.initial_balance = 10000.0
             config.slippage_bps = 0.0
             config.commission_bps = 0.0
-            config.strategy_params = {}
+            config.strategy_params = {"_backtest": {"fill_delay_bars": 0}}
 
             engine = DirectDbEngine(repo, NOW)
             collector = ResultCollector()
@@ -376,7 +381,12 @@ class TestDirectDbEngine:
 
     @pytest.mark.asyncio
     async def test_process_time_batch_records_signal_when_fill_is_skipped(self) -> None:
-        """Signal artifacts are kept even when no executable fill is produced."""
+        """Keep signal artifacts even without an executable fill.
+
+        Given: A sell from flat in explicit same-close mode.
+        When: The engine processes the signal bar.
+        Then: The signal and equity are recorded and no trade is produced.
+        """
         strategy = MagicMock(spec=BaseStrategy)
         strategy._handle_candle_data = AsyncMock(
             return_value=[
@@ -392,6 +402,7 @@ class TestDirectDbEngine:
 
         config = MagicMock(spec=BacktestConfig)
         config.timeframe = "1h"
+        config.strategy_params = {"_backtest": {"fill_delay_bars": 0}}
         config.target_execution_exchange = None
         config.start_date = NOW
         config.slippage_bps = 0.0

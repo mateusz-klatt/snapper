@@ -51,7 +51,7 @@ class BacktestMetrics:
     """Aggregate backtest performance metrics.
 
     Equity-curve-derived metrics use periodic returns. Trade-derived
-    metrics use per-fill PnL from FIFO matching. The three
+    metrics use each closed position’s net realized PnL. The three
     additions carry ``None`` defaults because they can be legitimately
     degenerate (see edge-case policy in module docstring).
     """
@@ -83,6 +83,8 @@ def compute_metrics(
     trades: list[BacktestTradeInsertRow],
     initial_balance: float = 10_000.0,
     trading_days_per_year: float = 365.0,
+    *,
+    periods_per_year: float | None = None,
 ) -> BacktestMetrics:
     """Compute aggregate metrics from equity curve and trade list.
 
@@ -90,7 +92,9 @@ def compute_metrics(
         equity_points: Equity curve data points.
         trades: Simulated trade fills with PnL.
         initial_balance: Starting cash balance.
-        trading_days_per_year: Annualization factor.
+        trading_days_per_year: Calendar days for CAGR and the legacy
+            periodic-return scaling for callers without a candle cadence.
+        periods_per_year: Annual candle periods for Sharpe and Sortino.
 
     Returns:
         BacktestMetrics with all computed values.
@@ -98,7 +102,13 @@ def compute_metrics(
     metrics = BacktestMetrics()
 
     _populate_trade_metrics(metrics, trades)
-    _populate_equity_metrics(metrics, equity_points, initial_balance, trading_days_per_year)
+    _populate_equity_metrics(
+        metrics,
+        equity_points,
+        initial_balance,
+        trading_days_per_year,
+        trading_days_per_year if periods_per_year is None else periods_per_year,
+    )
 
     metrics.max_drawdown_duration_seconds = _compute_max_drawdown_duration_seconds(
         equity_points, metrics.warnings
@@ -172,6 +182,7 @@ def _populate_equity_metrics(
     equity_points: list[BacktestEquityPointInsertRow],
     initial_balance: float,
     trading_days_per_year: float,
+    periods_per_year: float,
 ) -> None:
     """Fill equity-curve-derived metrics on the aggregate result object."""
     if not equity_points:
@@ -182,8 +193,8 @@ def _populate_equity_metrics(
     metrics.max_drawdown = _compute_max_drawdown(equities)
     if len(equities) >= 2:
         returns = _compute_returns(equities)
-        metrics.sharpe_ratio = _compute_sharpe(returns, trading_days_per_year)
-        metrics.sortino_ratio = _compute_sortino(returns, trading_days_per_year)
+        metrics.sharpe_ratio = _compute_sharpe(returns, periods_per_year)
+        metrics.sortino_ratio = _compute_sortino(returns, periods_per_year)
     _populate_growth_metrics(metrics, equity_points, initial_balance, trading_days_per_year)
 
 

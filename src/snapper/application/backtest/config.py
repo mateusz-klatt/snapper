@@ -8,11 +8,14 @@ import hashlib
 import json
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
 
 from pydantic import field_validator
 
 from snapper.api.schemas.base import StrictBody
+from snapper.application.backtest.calendar import parse_timeframe
+from snapper.application.backtest.options import backtest_options
+from snapper.application.backtest.options import strategy_only_params
+from snapper.application.backtest.options import validate_backtest_params
 from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderExchange
 from snapper.strategies.factory import StrategyFactory
@@ -43,7 +46,7 @@ class BacktestConfig(StrictBody):
         operator_public_id: Optional operator scope.
         execution_mode: Candle feed mode.
         initial_balance: Starting cash balance.
-        strategy_params: Strategy-specific parameters.
+        strategy_params: Strategy parameters and optional reserved engine options.
         timeframe: Candle timeframe (e.g., "1h", "15m").
         fill_model: Simulated fill model.
         slippage_bps: Slippage in basis points.
@@ -51,7 +54,7 @@ class BacktestConfig(StrictBody):
         target_execution_exchange: Optional order-capable venue that
             simulated fills are attributed to in cross-asset runs. When
             ``None`` (default) fills are attributed to the source
-            candle's exchange, preserving byte-identicality.
+            candle's exchange.
             When set, the batch_processor substitutes this venue +
             ``signal.instrument`` at fill time so observe-one /
             trade-another strategies (e.g. MNQU6-CME observation →
@@ -74,6 +77,22 @@ class BacktestConfig(StrictBody):
     commission_bps: float = 0.0
     cancel_poll_ms: int = 500
     target_execution_exchange: OrderExchange | None = None
+
+    _validate_backtest_params = field_validator("strategy_params")(validate_backtest_params)
+
+    @field_validator("timeframe")
+    @classmethod
+    def validate_timeframe(cls, value: str) -> str:
+        """Validate that the interval can drive execution and annualization.
+
+        Args:
+            value: Candle interval string.
+
+        Returns:
+            The validated interval.
+        """
+        parse_timeframe(value)
+        return value
 
     @field_validator("cancel_poll_ms")
     @classmethod
@@ -192,11 +211,9 @@ def compute_fingerprint(
       attribute.
     ``warmup_bars`` / ``buffer_size`` — ephemeral engine knobs.
     ``fill_model``, ``slippage_bps``, and ``commission_bps`` ARE
-    included in the pairing hash because runs that differ only in
-    those three fields are NOT engine-comparable.
-    Default path (``for_pairing=False``) preserves the existing
-    byte-for-byte fingerprint semantics — every existing caller
-    (run provenance, dedup cache, tests) keeps its exact hash.
+    included in both hashes along with the normalized execution options.
+    A simulation version prevents old results from pairing with the
+    next-open and net-PnL engine.
 
     Args:
         config: Backtest configuration.
@@ -211,13 +228,15 @@ def compute_fingerprint(
         Hex SHA-256 digest.
     """
     normalized_instruments = {k: sorted(v) for k, v in sorted(config.instruments.items())}
-    payload: dict[str, Any] = {
+    payload: JsonObject = {
+        "simulation_version": 3,
         "strategy_class": config.strategy_class,
-        "instruments": normalized_instruments,
+        "instruments": {venue: list(symbols) for venue, symbols in normalized_instruments.items()},
         "start_date": config.start_date.isoformat(),
         "end_date": config.end_date.isoformat(),
         "initial_balance": config.initial_balance,
-        "strategy_params": config.strategy_params,
+        "strategy_params": strategy_only_params(config.strategy_params),
+        "execution_options": backtest_options(config.strategy_params).model_dump(mode="json"),
         "timeframe": config.timeframe,
         "fill_model": config.fill_model,
         "slippage_bps": config.slippage_bps,

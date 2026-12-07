@@ -21,7 +21,6 @@ the cross-asset attribution invariants.
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
-from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -32,6 +31,7 @@ from snapper.application.backtest.batch_processor import simulate_market_fill
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.result_collector import ResultCollector
+from snapper.data.repository_types import CandleRow
 from snapper.strategies.examples.tradfi_observe_crypto_execute import TradFiObserveCryptoExecute
 
 NOW = datetime(2026, 4, 22, 12, 0, 0, tzinfo=UTC)
@@ -47,7 +47,7 @@ def _candle_row(
     open_at: datetime,
     close: float,
     seq: int,
-) -> dict[str, Any]:
+) -> CandleRow:
     """Build a minimal deterministic CandleRow dict."""
     return {
         "open_at": open_at,
@@ -59,6 +59,8 @@ def _candle_row(
         "volume": 1.0,
         "vwap": None,
         "trades": None,
+        "source": "native",
+        "complete": True,
         "public_id": f"candle-{seq}",
         "timestamp": open_at,
         "session_id": "bt",
@@ -66,7 +68,7 @@ def _candle_row(
     }
 
 
-def _build_two_feed_fixture() -> tuple[list[dict[str, Any]], list[dict[str, Any]], BacktestConfig]:
+def _build_two_feed_fixture() -> tuple[list[CandleRow], list[CandleRow], BacktestConfig]:
     """Build MNQU6-CME + BTC-USD candles + a cross-asset BacktestConfig.
 
     Design:
@@ -83,8 +85,8 @@ def _build_two_feed_fixture() -> tuple[list[dict[str, Any]], list[dict[str, Any]
         (mnqu6_rows, btc_rows, config) — ready for repository stub +
         engine.run invocation.
     """
-    mnqu6_rows: list[dict[str, Any]] = []
-    btc_rows: list[dict[str, Any]] = []
+    mnqu6_rows: list[CandleRow] = []
+    btc_rows: list[CandleRow] = []
     seq = 0
     for hours_offset in range(-5, 0):
         seq += 1
@@ -114,20 +116,11 @@ def _build_two_feed_fixture() -> tuple[list[dict[str, Any]], list[dict[str, Any]
     return mnqu6_rows, btc_rows, config
 
 
-def _repo_stub(mnqu6_rows: list[dict[str, Any]], btc_rows: list[dict[str, Any]]) -> AsyncMock:
+def _repo_stub(mnqu6_rows: list[CandleRow], btc_rows: list[CandleRow]) -> AsyncMock:
     """Repository stub that returns per-instrument rows per engine call."""
 
-    def fake_get_candles(
-        *,
-        instrument: str,
-        timeframe: str,
-        start: datetime | None,
-        end: datetime,
-        exchange: str,
-        as_of: datetime,
-        order: str,
-    ) -> list[dict[str, Any]]:
-        _ = (timeframe, start, end, exchange, as_of, order)
+    def fake_get_candles(*, instrument: str, **_filters: object) -> list[CandleRow]:
+        """Return the fixture for the queried instrument."""
         if instrument == _SOURCE_INSTRUMENT:
             return mnqu6_rows
         if instrument == _TARGET_INSTRUMENT:
@@ -164,7 +157,7 @@ class TestCrossAssetReferenceStrategy:
             * cross_asset_blocked_fills == 0 because both feeds are
               primed before the first post-warmup candle.
         """
-        fill_calls: list[dict[str, Any]] = []
+        fill_calls: list[dict[str, object]] = []
 
         def _capture(*args: object, **kwargs: object) -> object:
             fill_calls.append(dict(kwargs))

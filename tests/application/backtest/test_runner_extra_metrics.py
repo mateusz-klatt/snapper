@@ -15,7 +15,6 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -42,31 +41,23 @@ class TestExtraMetricsShape:
 
         Given: a ResultCollector with cross_asset_blocked_fills=0
             (default after __init__),
-        When: the runner builds extra_metrics via its conditional
-            insert,
+        When: the collector builds the persisted extra_metrics,
         Then: the dict is ``{}`` exactly — no key written. Legacy
             dedup + response-schema fixtures unchanged.
         """
         collector = ResultCollector()
-        extra: dict[str, object] = {}
-        if collector.cross_asset_blocked_fills > 0:
-            extra["cross_asset_blocked_fills"] = collector.cross_asset_blocked_fills
-        assert extra == {}
+        assert collector.result_extra_metrics() == {}
 
     def test_carries_counter_when_positive(self) -> None:
         """Non-zero counter surfaces under 'cross_asset_blocked_fills' key.
 
-        Given: a collector with cross_asset_blocked_fills=3 (simulated
-            via MagicMock with attr fixed),
-        When: the runner conditional writes the field,
+        Given: a collector that recorded three blocked fills,
+        When: the collector builds the persisted extra_metrics,
         Then: extra_metrics == {'cross_asset_blocked_fills': 3}.
         """
-        collector = MagicMock(spec=ResultCollector)
+        collector = ResultCollector()
         collector.cross_asset_blocked_fills = 3
-        extra: dict[str, object] = {}
-        if collector.cross_asset_blocked_fills > 0:
-            extra["cross_asset_blocked_fills"] = collector.cross_asset_blocked_fills
-        assert extra == {"cross_asset_blocked_fills": 3}
+        assert collector.result_extra_metrics() == {"cross_asset_blocked_fills": 3}
 
 
 class TestExtraMetricsRoundtrip:
