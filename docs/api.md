@@ -1120,6 +1120,10 @@ with `cap_type: live_caps_row_required`. The per-order EUR notional check
 uses the lot-rounded size and applies to the full notional, including
 leveraged orders. The route returns `cap_type: live_order_notional_cap_exceeded`
 when the order exceeds the bound or the bound cannot be established.
+Live Kraken spot orders also share a wallet-level gross exposure cap.
+HTTP 422 returns `cap_type: live_wallet_exposure_cap_exceeded` when the
+order would exceed it, or `cap_type: live_wallet_exposure_unverifiable`
+when Snapper cannot verify the wallet evidence.
 See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
 
 **Request:**

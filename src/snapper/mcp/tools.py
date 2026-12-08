@@ -81,6 +81,7 @@ from snapper.application.trade.execution_modifiers import modifier_refusal
 from snapper.application.trade.execution_venue import ExecutionVenueError
 from snapper.application.trade.execution_venue import derive_manual_execution_mode
 from snapper.application.trade.execution_venue import resolve_execution_venue
+from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.order_terms import ManualOrderTerms
 from snapper.application.trade.order_terms import manual_order_execution_refusal
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -2481,8 +2482,8 @@ def register_mcp_tools(
                 submitted_notional_usd=caps_guard.submitted_notional_usd,
             )
             try:
-                _cmd_id, command_public_id = await prepared.repo.insert_trade_command(
-                    cmd_row, ownership=None
+                _cmd_id, command_public_id = await insert_wallet_admitted_command(
+                    prepared.repo, cmd_row, ownership=None
                 )
             except Exception as exc:
                 await _compensate_failed_plan_insert(

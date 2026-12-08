@@ -2,6 +2,8 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid7
@@ -19,6 +21,8 @@ from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
@@ -77,6 +81,34 @@ async def test_buy_above_wallet_cap_incidents_before_insert(repo: SQLAlchemyRepo
     assert row is not None
     assert row.buy_command_public_id is None
     assert row.incident_reason == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+
+
+@pytest.mark.parametrize("missing_policy", [False, True])
+async def test_oneshot_wallet_refusal_records_journal_incident(
+    repo: SQLAlchemyRepository, missing_policy: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record an account-evidence refusal in the transaction that would insert a leg.
+
+    Given: A claimed buy which has a valid order notional and an invalidated wallet observation.
+    When: The one-shot command writer checks the wallet.
+    Then: The journal records the refusal and the order never becomes dispatchable.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    if missing_policy:
+        monkeypatch.setattr(
+            "snapper.application.oneshot_roundtrip.workflow.wallet_command_admission",
+            lambda *_: None,
+        )
+    else:
+        async with repo.live_wallet_writer(WALLET) as session:
+            store = await LiveWalletStore.open(session, WALLET)
+            store.record_observation(datetime.now(UTC), None)
+            await session.commit()
+    result = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert result.handled and result.command_public_id is None
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 
 
 async def test_sell_above_wallet_cap_incidents_before_insert(repo: SQLAlchemyRepository) -> None:

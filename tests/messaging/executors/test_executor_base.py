@@ -55,6 +55,7 @@ from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
@@ -342,6 +343,14 @@ def _enable_live_trading[ClientT: ExchangeClientBase](
     executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
+        executor._place_wallet_checked_order = AsyncMock(side_effect=_place_with_test_client)
+
+
+async def _place_with_test_client(
+    client: ExchangeClientBase, request: ExchangeOrderRequest
+) -> ExchangeOrderSnapshot:
+    """Pass placement tests through their venue doubles after mocking risk admission."""
+    return await client.create_order(request)
 
 
 class _IntentMaterial(TypedDict, total=False):
@@ -471,6 +480,7 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
     executor.wallet_public_id = _INTENT_WALLET
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
+        executor._place_wallet_checked_order = AsyncMock(side_effect=_place_with_test_client)
 
 
 def make_order(**overrides: Any) -> OrderRequestData:
@@ -8460,6 +8470,9 @@ class TestDuplicateSubmitGuard:
         )
         command["leverage"] = 5
         _given_durable_intent(executor, command, repository=repo, check_notional=True)
+        monkeypatch.setattr(
+            executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+        )
         order = make_order(
             exchange="kraken",
             mode="live",

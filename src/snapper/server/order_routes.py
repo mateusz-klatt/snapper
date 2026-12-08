@@ -16,6 +16,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated
 from typing import Any
+from typing import Never
 from typing import cast
 from uuid import uuid7
 
@@ -49,6 +50,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import modifier_refusal
 from snapper.application.trade.execution_venue import ExecutionVenueError
 from snapper.application.trade.execution_venue import resolve_execution_venue
+from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.order_terms import ManualOrderTerms
 from snapper.application.trade.order_terms import manual_order_execution_refusal
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -806,21 +808,9 @@ async def create_order(
                     "ai_review_public_id": body.ai_review_public_id,
                     "submitted_notional_usd": caps_guard.submitted_notional_usd,
                 }
-                await repo.insert_trade_command(cmd_row, ownership=None)
+                await insert_wallet_admitted_command(repo, cmd_row, ownership=None)
             except Exception as exc:
-                logger.error("Failed to create trade command for plan {}: {}", plan_public_id, exc)
-                await repo.update_execution_plan_status(
-                    public_id=plan_public_id,
-                    new_status="failed",
-                    bus_time=ts,
-                    session_id=sid,
-                    sequence_id=tracker.next_sequence(_REST_STREAM),
-                    last_error=f"TradeCommand creation failed: {exc}",
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Failed to create order command",
-                ) from exc
+                await _fail_manual_order_plan(repo, tracker, plan_public_id, ts, exc)
     except CapsViolationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -848,6 +838,31 @@ async def create_order(
         timestamp=ts,
         payload=plan_data,
     )
+
+
+async def _fail_manual_order_plan(
+    repo: Repository, tracker: SequenceTracker, plan_id: str, now: datetime, error: Exception
+) -> Never:
+    """Record command insertion failure and keep wallet refusals in the caps response."""
+    logger.error("Failed to create trade command for plan {}: {}", plan_id, error)
+    await repo.update_execution_plan_status(
+        public_id=plan_id,
+        new_status="failed",
+        bus_time=now,
+        session_id=tracker.session_id,
+        sequence_id=tracker.next_sequence(_REST_STREAM),
+        last_error=(
+            error.cap_type
+            if isinstance(error, CapsViolationError)
+            else f"TradeCommand creation failed: {error}"
+        ),
+    )
+    if isinstance(error, CapsViolationError):
+        raise error
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to create order command",
+    ) from error
 
 
 async def _cancel_plan(

@@ -2167,8 +2167,7 @@ async def test_claim_leg_and_insert_flatten_command_claims_and_inserts(
         new_compensation_seq=1,
         command_row=cast(Any, command_row),
         bus_time=_T1,
-        session_id=_SESSION,
-        sequence_id=3,
+        leg_event=(_SESSION, 3),
     )
     assert inserted is not None
     legs = await _repo.get_paired_execution_legs("grp-1", _FUTURE)
@@ -2230,8 +2229,7 @@ async def test_claim_leg_and_insert_flatten_command_status_mismatch_is_noop(
         new_compensation_seq=1,
         command_row=cast(Any, command_row),
         bus_time=_T1,
-        session_id=_SESSION,
-        sequence_id=3,
+        leg_event=(_SESSION, 3),
     )
     assert inserted is None
     assert len(await _flatten_commands(_repo, "grp-1")) == 0
@@ -2267,8 +2265,7 @@ async def test_claim_leg_and_insert_flatten_command_requires_idempotency_key(
             new_compensation_seq=1,
             command_row=keyless_flatten_row,
             bus_time=_T1,
-            session_id=_SESSION,
-            sequence_id=3,
+            leg_event=(_SESSION, 3),
         )
 
 
@@ -2408,6 +2405,28 @@ async def test_live_compensation_above_notional_cap_escalates(
         }
     )
     await _seed_flatten_leg(_repo)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None
+    assert group["status"] == PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION
+    assert await _flatten_commands(_repo, "grp-1") == []
+
+
+async def test_kraken_compensation_without_wallet_evidence_escalates(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the paired leg halted when the wallet transaction cannot prove exposure.
+
+    Given: A broken Kraken leg eligible for a hypothetical reduce-only flatten.
+    When: Its wallet admission finds no authenticated account evidence.
+    Then: The claim rolls back and the scanner escalates the group without an order.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    monkeypatch.setattr(
+        "snapper.application.engine.guard_scanner.venue_supports_reduce_only",
+        lambda *_args, **_kwargs: True,
+    )
+    await _seed_flatten_leg(_repo, exchange="kraken")
     await _scanner(_repo)._scan_cycle(_T0)
     group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
     assert group is not None
@@ -2750,8 +2769,7 @@ async def test_claim_leg_and_insert_flatten_command_idempotency_collision_is_noo
         new_compensation_seq=1,
         command_row=cast(Any, _flatten_claim_row(key)),
         bus_time=_T1,
-        session_id=_SESSION,
-        sequence_id=3,
+        leg_event=(_SESSION, 3),
     )
     assert inserted is None
     legs = await _repo.get_paired_execution_legs("grp-1", _FUTURE)
@@ -2791,8 +2809,7 @@ async def test_claim_leg_and_insert_flatten_command_reraises_other_integrity_err
             new_compensation_seq=1,
             command_row=not_null_breach_flatten_row,
             bus_time=_T1,
-            session_id=_SESSION,
-            sequence_id=3,
+            leg_event=(_SESSION, 3),
         )
 
 
@@ -2865,8 +2882,7 @@ async def test_sweep_compensating_backstop_settles_durably_terminal_flatten(
         new_compensation_seq=1,
         command_row=cast(Any, command_row),
         bus_time=_T1,
-        session_id=_SESSION,
-        sequence_id=3,
+        leg_event=(_SESSION, 3),
     )
     await _repo.insert_venue_event(
         cast(

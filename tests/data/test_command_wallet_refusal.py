@@ -78,8 +78,7 @@ async def _insert(
         new_compensation_seq=1,
         command_row=row,
         bus_time=_NOW,
-        session_id=_WALLET,
-        sequence_id=3,
+        leg_event=(_WALLET, 3),
     )
 
 

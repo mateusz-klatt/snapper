@@ -305,10 +305,10 @@ class TradingCapsEnforcer:
         async with lock:
             try:
                 admitted, quoted_notional = await self._evaluate_caps(submission)
+                yield self._admitted_guard(admitted, quoted_notional)
             except CapsViolationError as exc:
                 await self._publish_caps_violation_after_ai_approve(submission, exc)
                 raise
-            yield self._admitted_guard(admitted, quoted_notional)
 
     @asynccontextmanager
     async def guard_service_principal(

@@ -61,10 +61,14 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.config.credentials import CredentialVersion
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings_service
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -110,7 +114,12 @@ class LiveOrderProbe:
             raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
 
     async def submit(
-        self, exchange: str, client: ExchangeClientBase, request: ExchangeOrderRequest
+        self,
+        exchange: str,
+        client: ExchangeClientBase,
+        request: ExchangeOrderRequest,
+        *,
+        credential: CredentialVersion | None = None,
     ) -> ExchangeOrderSnapshot:
         """Use fresh EUR notional and mode evidence before submitting this request.
 
@@ -118,6 +127,7 @@ class LiveOrderProbe:
             exchange: Venue selected by the scenario runner.
             client: Connected venue client.
             request: Exact order terms selected for the probe.
+            credential: Exact row used to configure a Kraken probe client.
 
         Returns:
             The venue's response to the admitted order.
@@ -135,14 +145,32 @@ class LiveOrderProbe:
         quantity = await executable_live_quantity(self.repository, terms)
         await require_live_order_notional(self.repository, replace(terms, quantity=quantity))
         await self.require_enabled()
+        prepared = replace(
+            request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
+        )
         try:
-            return await client.create_order(
-                replace(
-                    request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
-                )
-            )
+            if exchange == "kraken":
+                return await self._submit_kraken(client, prepared, credential)
+            return await client.create_order(prepared)
         except OrderLimitPriceUnconfirmedError as exc:
             raise OrderNotionalWireBoundError(str(exc)) from exc
+
+    async def _submit_kraken(
+        self,
+        client: ExchangeClientBase,
+        request: ExchangeOrderRequest,
+        credential: CredentialVersion | None,
+    ) -> ExchangeOrderSnapshot:
+        """Use the same wallet fence and durable send claim for an explicit probe."""
+        if (
+            credential is None
+            or not isinstance(client, KrakenExchangeClient)
+            or not isinstance(self.repository, SQLAlchemyRepository)
+        ):
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        return await KrakenWalletAdmission(self.repository, client, credential).submit(
+            replace(request, wallet_public_id=credential.wallet_public_id), probe=True
+        )
 
 
 @dataclass
@@ -156,6 +184,7 @@ class ProbeSettings:
     kraken_futures_api_key: str = ""
     kraken_futures_api_secret: str = ""
     live_orders: LiveOrderProbe | None = None
+    kraken_credential: CredentialVersion | None = None
 
 
 async def _submit_live_order(
@@ -167,6 +196,10 @@ async def _submit_live_order(
     """Keep direct runner calls closed unless an explicit probe policy is wired."""
     if settings.live_orders is None:
         raise LiveSubmitRefusalError(f"Live order probes require {_LIVE_ORDERS_FLAG}")
+    if exchange == "kraken":
+        return await settings.live_orders.submit(
+            exchange, client, request, credential=settings.kraken_credential
+        )
     return await settings.live_orders.submit(exchange, client, request)
 
 
@@ -239,8 +272,17 @@ async def get_settings() -> ProbeSettings:
         envelope = json.loads(encryption.decrypt(row["encrypted_payload"]))
         exchange = row["exchange"]
         if exchange == "kraken":
+            if credentials.kraken_credential is not None:
+                raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
             credentials.kraken_api_key = envelope.get("api_key", "")
             credentials.kraken_api_secret = envelope.get("api_secret", "")
+            credentials.kraken_credential = CredentialVersion(
+                row["public_id"],
+                row["wallet_public_id"],
+                exchange,
+                row["credential_type"],
+                row["timestamp"],
+            )
         elif exchange == "kraken_futures":
             credentials.kraken_futures_api_key = envelope.get("api_key", "")
             credentials.kraken_futures_api_secret = envelope.get("api_secret", "")
@@ -414,6 +456,7 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
     client = KrakenExchangeClient(
         api_key=settings.kraken_api_key,
         api_secret=settings.kraken_api_secret,
+        repository=None if settings.live_orders is None else settings.live_orders.repository,
     )
     async with client:
         ticker = await safe_get_ticker(client, "BTC-EUR")
@@ -694,10 +737,10 @@ async def _run() -> int:
     policy = LiveOrderProbe(get_repository(bootstrap.db_url), settings_service)
     try:
         await policy.require_enabled()
+        settings = await get_settings()
     except LiveSubmitRefusalError as exc:
         logger.error("Live order probe refused: {}", exc.refusal_reason)
         return 1
-    settings = await get_settings()
     settings.live_orders = policy
     prefer_vpn = await initialize_executor_egress(settings_service)
     runners = (

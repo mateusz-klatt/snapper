@@ -147,3 +147,9 @@ key = "kimi_api_key"
 value = ""
 category = "api"
 description = "Moonshot Kimi K3 API key (OpenAI-compat, api.moonshot.ai/v1). Placeholder: real value lives in the environment seed, never this skeleton."
+
+[[settings]]
+key = "live_wallet_max_exposure_eur"
+value = "100"
+category = "risk"
+description = "Maximum gross EUR exposure per live Kraken wallet."

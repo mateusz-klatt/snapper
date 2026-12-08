@@ -42,6 +42,7 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
+from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -846,15 +847,15 @@ class TradingEngineService:
             ) as guard:
                 insert_row["user_public_id"] = guard.submission.user_public_id
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
-                _, command_public_id = await repository.insert_trade_command(
-                    insert_row, ownership=self._ownership
+                _, command_public_id = await insert_wallet_admitted_command(
+                    repository, insert_row, ownership=self._ownership
                 )
             return command_public_id
         if self._caps_enforcer is not None:
             async with self._caps_enforcer.guard_service_principal(submission) as guard:
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
-                _, command_public_id = await repository.insert_trade_command(
-                    insert_row, ownership=self._ownership
+                _, command_public_id = await insert_wallet_admitted_command(
+                    repository, insert_row, ownership=self._ownership
                 )
             return command_public_id
         if self.exchange != ExchangeEnum.PAPER:

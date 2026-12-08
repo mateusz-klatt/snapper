@@ -66,19 +66,24 @@ def require_live_submit_caps(caps: UserTradingCapsRow | None) -> None:
         raise LiveSubmitRefusalError(LIVE_CAPS_ROW_REQUIRED)
 
 
-async def require_live_order_notional(repository: Repository, terms: LiveOrderTerms) -> None:
+async def require_live_order_notional(
+    repository: Repository, terms: LiveOrderTerms
+) -> Decimal | None:
     """Admit an order only when its fresh EUR upper bound fits the configured cap.
 
     Args:
         repository: Current settings, instrument catalog and candle evidence.
         terms: Executable order terms and their resolved venue.
+
+    Returns:
+        The proved EUR upper bound, or no bound for paper orders.
     """
     if terms.exchange == ExchangeEnum.PAPER:
-        return
+        return None
     try:
         async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
             cap = await _setting(repository, LIVE_MAX_ORDER_NOTIONAL_EUR)
-            notional = await _order_notional_eur(repository, terms)
+            notional = await current_live_notional_eur(repository, terms)
     except Exception as exc:
         logger.warning(
             "Live notional unproven for {} on {}: {}",
@@ -90,6 +95,7 @@ async def require_live_order_notional(repository: Repository, terms: LiveOrderTe
     if notional > cap:
         logger.warning("Live EUR notional {} exceeds configured cap {}", notional, cap)
         raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+    return notional
 
 
 async def executable_live_quantity(repository: Repository, terms: LiveOrderTerms) -> Decimal:
@@ -128,8 +134,16 @@ async def _setting(repository: Repository, key: str) -> Decimal:
     return parse_live_risk_setting(key, decrypt_if_encrypted(*row))
 
 
-async def _order_notional_eur(repository: Repository, terms: LiveOrderTerms) -> Decimal:
-    """Resolve execution identity and convert quote notional to EUR."""
+async def current_live_notional_eur(repository: Repository, terms: LiveOrderTerms) -> Decimal:
+    """Resolve execution identity and price the order without enforcing the per-order cap.
+
+    Args:
+        repository: Current market and instrument evidence.
+        terms: Executable order terms known at admission or retained in a reservation.
+
+    Returns:
+        The EUR upper bound using current FX and applicable market marks.
+    """
     quantity = _parse_positive_decimal(terms.quantity)
     instrument_id = terms.instrument_public_id
     if quantity is None or not instrument_id:
@@ -164,11 +178,35 @@ async def _order_price(
     if terms.order_type != "market":
         raise ValueError(f"Order type {terms.order_type} has no supported notional bound")
     buffer = await _setting(repository, LIVE_MARKET_ORDER_NOTIONAL_BUFFER)
+    return await _mark(repository, instrument_id), buffer
+
+
+async def marked_kraken_notional(
+    repository: Repository, instrument_id: str, quantity: Decimal
+) -> Decimal:
+    """Value gross Kraken spot base units at a fresh mark and fresh EUR FX.
+
+    Args:
+        repository: Current market and instrument evidence.
+        instrument_id: Exact Kraken instrument for the base quantity.
+        quantity: Gross positive position size in base units.
+
+    Returns:
+        Gross marked position notional in EUR.
+    """
+    mark = await _mark(repository, instrument_id)
+    return await current_live_notional_eur(
+        repository, LiveOrderTerms(ExchangeEnum.KRAKEN, instrument_id, "limit", quantity, mark)
+    )
+
+
+async def _mark(repository: Repository, instrument_id: str) -> Decimal:
+    """Load the current instrument close and reject absent or stale evidence."""
     candle = await repository.get_active_latest_1m_candle_price(instrument_id)
     now = datetime.now(UTC)
     if candle is None:
         raise ValueError("Market order lacks a mark")
-    return _fresh_close(candle["close"], candle["open_at"], now), buffer
+    return _fresh_close(candle["close"], candle["open_at"], now)
 
 
 def _fresh_close(close: float | None, open_at: datetime, now: datetime) -> Decimal:

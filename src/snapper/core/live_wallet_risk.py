@@ -1,0 +1,171 @@
+"""Gross EUR exposure policy for a Kraken spot wallet."""
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from decimal import ROUND_CEILING
+from decimal import Context
+from decimal import Decimal
+from decimal import localcontext
+from uuid import UUID
+
+from snapper.core.json_types import JsonObject
+
+LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
+LIVE_WALLET_EXPOSURE_CAP_EXCEEDED = "live_wallet_exposure_cap_exceeded"
+LIVE_WALLET_EXPOSURE_UNVERIFIABLE = "live_wallet_exposure_unverifiable"
+_EXPOSURE_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
+
+
+@dataclass(frozen=True)
+class WalletOrderIntent:
+    """The executable material bound to one wallet reservation."""
+
+    wallet_id: str
+    client_id: str
+    instrument: str
+    side: str
+    order_type: str
+    quantity: float
+    price: float | None
+    leverage: int | None
+
+    def __post_init__(self) -> None:
+        """Canonicalize the wallet so UUID aliases cannot split the fence."""
+        object.__setattr__(self, "wallet_id", str(UUID(self.wallet_id)))
+        if not self.client_id or not self.instrument or self.side not in {"buy", "sell"}:
+            raise ValueError("Invalid live wallet order identity")
+
+    def document(self) -> JsonObject:
+        """Return the immutable material checked again before the send claim.
+
+        Returns:
+            The executable terms encoded for durable retention.
+        """
+        return {
+            "instrument": self.instrument,
+            "side": self.side,
+            "order_type": self.order_type,
+            "quantity": str(self.quantity),
+            "price": (
+                str(float(self.price))
+                if self.order_type == "limit" and self.price is not None
+                else None
+            ),
+            "leverage": self.leverage,
+        }
+
+
+@dataclass(frozen=True)
+class WalletEvidence:
+    """Account quantities and venue-confirmed working remainders from one read."""
+
+    inventory: dict[str, Decimal]
+    margin: dict[str, Decimal]
+    working: dict[str, Decimal]
+
+    def document(self) -> JsonObject:
+        """Serialize quantities without a binary floating-point conversion.
+
+        Returns:
+            Native account and working order quantities as exact decimal strings.
+        """
+        return {
+            "inventory": {key: str(value) for key, value in self.inventory.items()},
+            "margin": {key: str(value) for key, value in self.margin.items()},
+            "working": {key: str(value) for key, value in self.working.items()},
+        }
+
+    @classmethod
+    def from_document(cls, document: JsonObject) -> WalletEvidence:
+        """Decode only finite nonnegative quantities from the durable observation.
+
+        Args:
+            document: Retained account and working order quantities.
+
+        Returns:
+            Validated wallet evidence for exposure calculation.
+        """
+        return cls(*(_decimal_values(document[key]) for key in ("inventory", "margin", "working")))
+
+
+@dataclass(frozen=True)
+class WalletVenueOrder:
+    """Native identity, material and cumulative size from a Kraken working order."""
+
+    exchange_id: str
+    client_id: str
+    instrument: str
+    side: str
+    quantity: Decimal
+    filled: Decimal
+    order_type: str
+    price: Decimal | None
+    leverage: int | None
+
+
+def wallet_decimal(value: object) -> Decimal:
+    """Reject absent, negative and nonfinite sizes before exposure accounting.
+
+    Args:
+        value: Raw venue or persisted numeric evidence.
+
+    Returns:
+        The exact finite nonnegative quantity.
+    """
+    if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
+        raise ValueError("Missing or invalid wallet quantity")
+    result = Decimal(str(value))
+    if not result.is_finite() or result < 0:
+        raise ValueError("Negative or nonfinite wallet quantity")
+    return result
+
+
+def _decimal_values(value: object) -> dict[str, Decimal]:
+    """Parse one quantity mapping from an observation."""
+    if not isinstance(value, dict):
+        raise ValueError("Wallet observation quantity map is missing")
+    return {str(key): wallet_decimal(raw) for key, raw in value.items()}
+
+
+@dataclass(frozen=True)
+class WalletWorkingOrder:
+    """One pending or confirmed working order, with its gross bound in EUR."""
+
+    asset: str
+    quantity: Decimal
+    remaining: Decimal
+    upper_eur: Decimal
+    can_reduce_spot: bool
+
+
+def wallet_exposure_eur(
+    gross_positions: Decimal,
+    inventory: dict[str, Decimal],
+    working: Iterable[WalletWorkingOrder],
+) -> Decimal:
+    """Value working remainders without promising the same inventory twice.
+
+    Give held inventory to the cheapest eligible sells first. This leaves the
+    most expensive possible short remainder charged to the wallet regardless
+    of the order in which the pending sells actually fill.
+
+    Args:
+        gross_positions: Fresh EUR value of held spot and gross margin positions.
+        inventory: Held base quantities eligible to offset spot sells.
+        working: Outstanding order quantities and their EUR ceilings.
+
+    Returns:
+        Gross EUR exposure including outstanding orders.
+    """
+    available = inventory.copy()
+    with localcontext(_EXPOSURE_CONTEXT):
+        total = gross_positions
+        for order in sorted(working, key=lambda item: item.upper_eur / item.quantity):
+            remainder = order.remaining
+            if order.can_reduce_spot:
+                held = available.get(order.asset, Decimal(0))
+                offset = min(remainder, held)
+                available[order.asset] = held - offset
+                remainder -= offset
+            total += order.upper_eur * remainder / order.quantity
+        return total

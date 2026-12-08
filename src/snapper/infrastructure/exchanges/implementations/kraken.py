@@ -60,6 +60,8 @@ from pydantic import ValidationError
 from snapper.config.settings import get_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
@@ -641,6 +643,18 @@ def _resolve_kraken_user_fee_currency(
     if fee is None:
         return None
     return _native_fee_currency(native_symbol, oflags)
+
+
+def _wallet_order_leverage(value: object) -> int | None:
+    """Require Kraken's explicit spot or whole-ratio margin leverage field."""
+    if value == "none":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Missing Kraken working-order leverage")
+    numerator, _, denominator = value.partition(":")
+    if not numerator.isdecimal() or denominator != "1" or int(numerator) < 2:
+        raise ValueError("Unsupported Kraken working-order leverage")
+    return int(numerator)
 
 
 def _strict_native_balance_field(currency: str, data: dict[str, Any], field: str) -> float:
@@ -2629,6 +2643,107 @@ class KrakenExchangeClient(ExchangeClientBase):
             "privatePostLedgers",
             parse_ledgers_payload,
         )
+
+    async def read_wallet_open_orders(self) -> dict[str, WalletVenueOrder]:
+        """Read the complete native Kraken working set without CCXT status filtering.
+
+        Returns:
+            Authenticated working orders keyed by venue transaction ID.
+        """
+        result = await self._read_oneshot_private_result("OpenOrders", {})
+        raw_orders = self._native_order_set(result, "open", "wallet exposure")
+        working = (self._wallet_open_order(txid, row) for txid, row in raw_orders.items())
+        return {order.exchange_id: order for order in working}
+
+    def _wallet_open_order(self, txid: object, row: object) -> WalletVenueOrder:
+        """Reject unknown identity, units and status before computing a remainder."""
+        if not isinstance(txid, str) or not txid or not isinstance(row, dict):
+            raise ValueError("Malformed Kraken wallet order")
+        descr = _kraken_user_order_descr(row)
+        native = self._resolve_oneshot_open_order_pair(_mapping_string_value(descr, "pair"))
+        client_id = row.get("cl_ord_id")
+        side = descr.get("type")
+        order_type = descr.get("ordertype")
+        if (
+            not native
+            or not isinstance(client_id, str)
+            or not client_id
+            or side not in ("buy", "sell")
+            or order_type not in ("limit", "market")
+        ):
+            raise ValueError("Unidentified Kraken wallet order")
+        flags = row.get("oflags")
+        if (
+            row.get("status") not in ("open", "pending")
+            or not isinstance(flags, str)
+            or "viqc" in flags.split(",")
+            or descr.get("close")
+        ):
+            raise ValueError("Kraken working order status, units or attached order are unsupported")
+        return WalletVenueOrder(
+            txid,
+            client_id,
+            native,
+            str(side),
+            wallet_decimal(row.get("vol")),
+            wallet_decimal(row.get("vol_exec")),
+            str(order_type),
+            wallet_decimal(descr.get("price")) if order_type == "limit" else None,
+            _wallet_order_leverage(descr.get("leverage")),
+        )
+
+    async def read_wallet_spot_totals(self) -> dict[str, Decimal]:
+        """Read exact authenticated native balance totals and reject negative inventory.
+
+        Returns:
+            Total held balances by canonical currency, including reserved units.
+        """
+        client = self._get_ledger_ccxt_client()
+        result = await self._read_private_ledger_payload(
+            client.privatePostBalance,
+            {},
+            "privatePostBalance",
+            parse_kraken_private_result,
+            egress_kind="private_direct_read",
+        )
+        balances: dict[str, Decimal] = {}
+        for raw_asset, raw_amount in result.items():
+            asset = self._oneshot_currency_code(raw_asset)
+            if not asset or asset in balances:
+                raise ValueError("Ambiguous Kraken balance asset")
+            balances[asset] = wallet_decimal(raw_amount)
+        return balances
+
+    async def read_wallet_margin_sizes(self) -> dict[str, Decimal]:
+        """Read exact remaining margin quantities, gross across both directions.
+
+        Returns:
+            Gross outstanding position sizes keyed by native spot pair.
+        """
+        client = self._get_ledger_ccxt_client()
+        result = await self._read_private_ledger_payload(
+            client.privatePostOpenPositions,
+            {},
+            "privatePostOpenPositions",
+            parse_kraken_private_result,
+            egress_kind="private_direct_read",
+        )
+        sizes: dict[str, Decimal] = {}
+        for raw in result.values():
+            native, size = self._wallet_margin_position(raw)
+            sizes[native] = sizes.get(native, Decimal(0)) + size
+        return sizes
+
+    def _wallet_margin_position(self, raw: object) -> tuple[str, Decimal]:
+        """Resolve one margin pair and its native remaining base quantity."""
+        if not isinstance(raw, dict) or raw.get("type") not in ("buy", "sell"):
+            raise ValueError("Malformed Kraken margin position")
+        native = self._resolve_oneshot_open_order_pair(_mapping_string_value(raw, "pair"))
+        opened = wallet_decimal(raw.get("vol"))
+        closed = wallet_decimal(raw.get("vol_closed"))
+        if not native or opened <= closed:
+            raise ValueError("Kraken margin position quantity or pair is unavailable")
+        return native, opened - closed
 
     async def has_oneshot_open_orders(
         self, instrument: str, filled_order_id: str | None = None

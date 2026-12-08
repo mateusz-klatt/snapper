@@ -1,0 +1,1249 @@
+"""Exercise live Kraken wallet admission on real isolated database connections."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import cast
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import ccxt
+import pytest
+from sqlalchemy import event
+from sqlalchemy import select
+from sqlalchemy import update
+from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.schema import CreateSchema
+from sqlalchemy.schema import DropSchema
+
+from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
+from snapper.application.trade.live_wallet_admission import claim_wallet_send
+from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
+from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.config.credentials import CredentialVersion
+from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletOrderIntent
+from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import wallet_decimal
+from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import Base
+from snapper.data.models import Candle
+from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
+from snapper.data.models import LiveWalletObservation
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import Order
+from snapper.data.models import Setting
+from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
+from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken import _wallet_order_leverage
+from snapper.messaging.executors.kraken import KrakenOrderExecutor
+from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
+from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
+
+_PAIR = "BTC-EUR"
+
+
+@dataclass(frozen=True)
+class WalletCase:
+    """One actual wallet with a mocked authenticated venue and two independent repositories."""
+
+    primary: SQLAlchemyRepository
+    rival: SQLAlchemyRepository
+    credential: CredentialVersion
+    venue: AsyncMock
+    instrument_id: str
+
+    def gate(self, repository: SQLAlchemyRepository | None = None) -> KrakenWalletAdmission:
+        """Bind a fresh gate to the selected repository and the same venue account."""
+        return KrakenWalletAdmission(
+            repository or self.primary, cast(KrakenExchangeClient, self.venue), self.credential
+        )
+
+    async def command(
+        self,
+        request: ExchangeOrderRequest,
+        repository: SQLAlchemyRepository | None = None,
+        *,
+        exchange: str = "kraken",
+    ) -> str:
+        """Insert a live command and its co-committed reservation through the normal writer."""
+        _, command_id = await insert_wallet_admitted_command(
+            repository or self.primary, self.command_row(request, exchange=exchange), ownership=None
+        )
+        return command_id
+
+    def command_row(
+        self, request: ExchangeOrderRequest, *, exchange: str = "kraken"
+    ) -> TradeCommandInsertRow:
+        """Build an attributed live command for the requested venue and terms."""
+        now = datetime.now(UTC)
+        return {
+            "command_type": "create",
+            "shard_key": "wallet-test",
+            "exchange": exchange,
+            "instrument": request.symbol,
+            "mode": "live",
+            "strategy_id": "manual",
+            "client_order_id": request.client_order_id,
+            "venue_client_id": request.client_order_id,
+            "side": request.side.value,
+            "order_type": request.type.value,
+            "quantity": request.amount,
+            "price": request.price,
+            "leverage": request.leverage,
+            "status": "created",
+            "created_at": now,
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "timestamp": now,
+            "wallet_public_id": self.credential.wallet_public_id,
+            "user_public_id": str(uuid7()),
+        }
+
+    def request(
+        self, amount: float, side: OrderSideEnum = OrderSideEnum.BUY
+    ) -> ExchangeOrderRequest:
+        """Prepare an executable limit order with a unique venue client identifier."""
+        return ExchangeOrderRequest(
+            _PAIR,
+            side,
+            ExchangeOrderTypeEnum.LIMIT,
+            amount,
+            str(uuid7()),
+            price=100.0,
+            wallet_public_id=self.credential.wallet_public_id,
+        )
+
+    async def write_order(
+        self, request: ExchangeOrderRequest, exchange_id: str, *, status: str = "open"
+    ) -> None:
+        """Persist the exact local order identity normally recorded by the adapter."""
+        now = datetime.now(UTC)
+        async with self.primary.session() as session:
+            session.add(
+                Order(
+                    instrument_public_id=self.instrument_id,
+                    wallet_public_id=request.wallet_public_id,
+                    client_order_id=request.client_order_id,
+                    exchange_order_id=exchange_id,
+                    created_at=now,
+                    side=request.side.value,
+                    order_type=request.type.value,
+                    price=request.price,
+                    size=request.amount,
+                    status=status,
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=now,
+                )
+            )
+            await session.commit()
+
+    async def observation(self, held: str, *, margin: str = "0") -> None:
+        """Publish a stable authenticated account observation for producer admission."""
+        self.venue.read_wallet_spot_totals.return_value = {"BTC": Decimal(held)}
+        self.venue.read_wallet_margin_sizes.return_value = {_PAIR: Decimal(margin)}
+        await self.gate().refresh()
+
+
+@pytest.fixture
+async def wallet_case(tmp_path: Path) -> AsyncIterator[WalletCase]:
+    """Seed one live wallet and its pricing catalog in an isolated file-backed SQLite DB."""
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'wallet.db').as_posix()}"
+    primary, rival = SQLAlchemyRepository(url), SQLAlchemyRepository(url)
+    try:
+        await primary.create_all()
+        yield await _seed_wallet_case(primary, rival)
+    finally:
+        await primary.engine.dispose()
+        await rival.engine.dispose()
+
+
+async def _seed_wallet_case(
+    primary: SQLAlchemyRepository, rival: SQLAlchemyRepository
+) -> WalletCase:
+    """Write dedicated durable wallet, credential, policy and 100 EUR mark rows."""
+    now = datetime.now(UTC)
+    clock = {"session_id": str(uuid7()), "sequence_id": 1, "timestamp": now}
+    wallet_id, instrument_id, symbol_id, credential_id = (str(uuid7()) for _ in range(4))
+    credential = CredentialVersion(credential_id, wallet_id, "kraken", "api_key_secret", now)
+    async with primary.session() as session:
+        session.add_all(
+            (
+                Wallet(public_id=wallet_id, label="live test", is_paper=False, **clock),
+                WalletCredential(
+                    public_id=credential_id,
+                    wallet_public_id=wallet_id,
+                    exchange="kraken",
+                    credential_type="api_key_secret",
+                    encrypted_payload="fixture",
+                    **clock,
+                ),
+                Symbol(
+                    public_id=symbol_id,
+                    native_symbol=_PAIR,
+                    base="BTC",
+                    quote="EUR",
+                    created_at=now,
+                    **clock,
+                ),
+                Instrument(
+                    public_id=instrument_id, symbol_public_id=symbol_id, exchange="kraken", **clock
+                ),
+                Candle(
+                    instrument_public_id=instrument_id,
+                    open_at=now - timedelta(minutes=1),
+                    timeframe="1m",
+                    open=100.0,
+                    high=100.0,
+                    low=100.0,
+                    close=100.0,
+                    volume=1.0,
+                    **clock,
+                ),
+            )
+        )
+        session.add_all(
+            Setting(key=key, value=value, category="risk", **clock)
+            for key, value in {
+                **LIVE_NOTIONAL_DEFAULTS,
+                LIVE_WALLET_MAX_EXPOSURE_EUR: "100",
+                "live_trading_mode": "enabled",
+            }.items()
+        )
+        await session.commit()
+    venue = AsyncMock(spec=KrakenExchangeClient)
+    venue.read_wallet_open_orders.return_value = {}
+    venue.read_wallet_spot_totals.return_value = {}
+    venue.read_wallet_margin_sizes.return_value = {}
+    venue.find_order_by_client_id.return_value = None
+    return WalletCase(primary, rival, credential, venue, instrument_id)
+
+
+@pytest.mark.parametrize("amount,permitted", [(0.2, True), (0.20001, False)])
+async def test_wallet_cap_boundary(wallet_case: WalletCase, amount: float, permitted: bool) -> None:
+    """Enforce the last tick of wallet exposure.
+
+    Given: Existing inventory worth 80 EUR and a 100 EUR wallet cap.
+    When: A buy would bring exposure exactly to or just above the cap.
+    Then: The exact boundary commits and the excess refuses without a command.
+    """
+    await wallet_case.observation("0.8")
+    request = wallet_case.request(amount)
+    if permitted:
+        command_id = await wallet_case.command(request)
+        assert command_id
+    else:
+        with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+            await wallet_case.command(request)
+        async with wallet_case.primary.session() as session:
+            assert await session.scalar(select(TradeCommand)) is None
+
+
+async def test_two_principals_share_one_database_fence(wallet_case: WalletCase) -> None:
+    """Serialize real admission across independent database sessions.
+
+    Given: Two actors can submit different commands against the same wallet.
+    When: Two independent connections compete for its last 20 EUR.
+    Then: Exactly one command and its reservation commit.
+    """
+    await wallet_case.observation("0.8")
+    first_row = wallet_case.command_row(wallet_case.request(0.2))
+    admission = wallet_command_admission(wallet_case.primary, first_row)
+    assert admission is not None
+    winner_staged = asyncio.Event()
+    rival_started = asyncio.Event()
+
+    async def hold_winner(session: AsyncSession) -> None:
+        """Keep the reservation transaction open until the independent writer attempts admission."""
+        assert admission is not None
+        await admission(session)
+        winner_staged.set()
+        await rival_started.wait()
+        await asyncio.sleep(0.1)
+
+    async def admit_rival() -> str:
+        """Race a distinct principal while the first reservation is still uncommitted."""
+        await winner_staged.wait()
+        rival_started.set()
+        return await wallet_case.command(wallet_case.request(0.2), wallet_case.rival)
+
+    outcomes = await asyncio.gather(
+        wallet_case.primary.insert_trade_command(first_row, wallet_admission=hold_winner),
+        admit_rival(),
+        return_exceptions=True,
+    )
+    assert isinstance(outcomes[0], tuple)
+    errors = [outcome for outcome in outcomes if isinstance(outcome, CapsViolationError)]
+    assert [exc.cap_type for exc in errors] == [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED]
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_two_principals_share_the_postgresql_wallet_fence() -> None:
+    """Exercise the same concurrent admission through real PostgreSQL advisory locks.
+
+    Given: Two independent engines on an opt-in scratch database with an isolated schema.
+    When: Two principals compete for the last 20 EUR in a single wallet.
+    Then: The wallet fence serializes them and exactly one commits.
+    """
+    assert _WITNESS_URL is not None
+    url = _WITNESS_URL.render_as_string(hide_password=False)
+    control, primary, rival = (SQLAlchemyRepository(url) for _ in range(3))
+    schema = f"wallet_{uuid7().hex}"
+    try:
+        async with control.engine.begin() as connection:
+            await connection.execute(CreateSchema(schema))
+        _use_witness_schema(primary, schema)
+        _use_witness_schema(rival, schema)
+        tables = [
+            model.__table__
+            for model in (
+                Wallet,
+                WalletCredential,
+                Setting,
+                Instrument,
+                InstrumentSpec,
+                Symbol,
+                Candle,
+                Order,
+                TradeCommand,
+                LiveWalletReservation,
+                LiveWalletReservationFact,
+                LiveWalletObservation,
+            )
+        ]
+        async with primary.engine.begin() as connection:
+            await connection.run_sync(lambda sync: Base.metadata.create_all(sync, tables=tables))
+        wallet = await _seed_wallet_case(primary, rival)
+        await test_two_principals_share_one_database_fence(wallet)
+    finally:
+        await primary.engine.dispose()
+        await rival.engine.dispose()
+        try:
+            async with control.engine.begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
+        finally:
+            await control.engine.dispose()
+
+
+def _use_witness_schema(repository: SQLAlchemyRepository, schema: str) -> None:
+    """Confine both opt-in PostgreSQL engines to a unique scratch schema."""
+
+    @event.listens_for(repository.engine.sync_engine, "connect")
+    def select_schema(connection: DBAPIConnection, _record: ConnectionPoolEntry) -> None:
+        """Set search_path before the repository begins its admission transaction."""
+        cursor = connection.cursor()
+        try:
+            cursor.execute(f'SET search_path TO "{schema}"')
+        finally:
+            cursor.close()
+        connection.commit()
+
+
+async def test_submit_timeout_survives_restart(wallet_case: WalletCase) -> None:
+    """Retain ambiguous submit liability across executor restart.
+
+    Given: A durably reserved order reaches the submit boundary.
+    When: The venue times out and a restarted gate finds no order.
+    Then: Its claim persists, retry cannot submit again and the next buy exceeds the cap.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    restarted = wallet_case.gate(wallet_case.rival)
+    await restarted.refresh()
+    with pytest.raises(LiveWalletSubmitAlreadyStartedError):
+        await restarted.submit(request)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(wallet_case.request(0.01), wallet_case.rival)
+    wallet_case.venue.create_order.assert_awaited_once_with(request)
+
+
+async def test_partial_fill_then_cancel(wallet_case: WalletCase) -> None:
+    """Fold a partial fill into position exposure and retire only confirmed cancellation.
+
+    Given: An accepted buy used the wallet's remaining 20 EUR.
+    When: Half fills, the order disappears, and the venue later confirms cancellation.
+    Then: Its working remainder is counted once until the confirmation releases it.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    await wallet_case.write_order(request, "known")
+    wallet_case.venue.read_wallet_open_orders.return_value = {
+        "known": WalletVenueOrder(
+            "known",
+            request.client_order_id,
+            _PAIR,
+            "buy",
+            Decimal("0.2"),
+            Decimal("0.1"),
+            "limit",
+            Decimal(100),
+            None,
+        ),
+    }
+    await wallet_case.observation("0.9")
+    async with wallet_case.primary.session() as session:
+        store = await LiveWalletStore.open(session, request.wallet_public_id)
+        assert (await store.observation()).working == {request.client_order_id: Decimal("0.1")}
+    wallet_case.venue.read_wallet_open_orders.return_value = {}
+    wallet_case.venue.get_order.side_effect = TimeoutError
+    await wallet_case.gate().refresh()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.1))
+    wallet_case.venue.get_order.side_effect = None
+    wallet_case.venue.get_order.return_value = ExchangeOrderSnapshot(
+        "known",
+        request.client_order_id,
+        _PAIR,
+        request.side,
+        request.type,
+        0.2,
+        100.0,
+        ExchangeOrderStatusEnum.CANCELED,
+        0.1,
+        0.1,
+        0.0,
+    )
+    await wallet_case.gate().refresh()
+    assert await wallet_case.command(wallet_case.request(0.1))
+
+
+async def test_final_boundary_refuses_missing_reservation_or_unknown_order(
+    wallet_case: WalletCase,
+) -> None:
+    """Require both a matching local hold and a reconciled whole-wallet working set.
+
+    Given: A request with no reservation or a subsequently observed untracked venue order.
+    When: A request reaches the final placement gate.
+    Then: The executor cannot submit in either case.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0")
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.gate().submit(request)
+    await wallet_case.command(request)
+    wallet_case.venue.read_wallet_open_orders.return_value = {
+        "outside": WalletVenueOrder(
+            "outside",
+            "foreign",
+            _PAIR,
+            "buy",
+            Decimal("0.1"),
+            Decimal(0),
+            "limit",
+            Decimal(100),
+            None,
+        ),
+    }
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("unknown_order", [False, True])
+async def test_executor_durably_records_wallet_refusal(
+    wallet_case: WalletCase, unknown_order: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record the final wallet refusal before publishing the failed order.
+
+    Given: A durably reserved order and later excess exposure or an unknown venue order.
+    When: The Kraken executor attempts its final submit.
+    Then: The exact refusal is persisted and the request never reaches Kraken.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    if unknown_order:
+        wallet_case.venue.read_wallet_open_orders.return_value = {
+            "unknown": WalletVenueOrder(
+                "unknown",
+                "external",
+                _PAIR,
+                "buy",
+                Decimal("0.1"),
+                Decimal(0),
+                "limit",
+                Decimal(100),
+                None,
+            )
+        }
+    else:
+        wallet_case.venue.read_wallet_spot_totals.return_value = {"BTC": Decimal("0.9")}
+    executor = _wallet_executor(wallet_case)
+    monkeypatch.setattr(executor, "_refuse_before_live_submit", AsyncMock(return_value=False))
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(executor, "_publish_order_status", AsyncMock(return_value=True))
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    await executor._process_order(order_request_from_command(command))
+    expected = (
+        LIVE_WALLET_EXPOSURE_UNVERIFIABLE if unknown_order else LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+    )
+    stored = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert stored is not None and (stored["status"], stored["last_error"]) == ("failed", expected)
+    events = await wallet_case.primary.get_order_lifecycle_events([request.client_order_id])
+    assert [(event["event_type"], event["error"]) for event in events] == [
+        ("order_interlock_blocked", expected)
+    ]
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_executor_preserves_the_original_send_claim(wallet_case: WalletCase) -> None:
+    """Reject redelivery without rejecting the original venue order.
+
+    Given: A command already holds a durable send claim.
+    When: The same order reaches a second executor's final placement boundary.
+    Then: Neither another venue submit nor a fabricated rejection is emitted.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    executor = _wallet_executor(wallet_case)
+    with pytest.raises(TradeCommandMaterialUnavailableError):
+        await executor._place_wallet_checked_order(
+            cast(KrakenExchangeClient, wallet_case.venue), request
+        )
+    wallet_case.venue.create_order.assert_awaited_once_with(request)
+
+
+def _wallet_executor(wallet_case: WalletCase) -> KrakenOrderExecutor:
+    """Select the fixture venue's exact persisted credential in the real executor."""
+    executor = KrakenOrderExecutor(wallet_case.credential.wallet_public_id)
+    executor.repository = wallet_case.primary
+    executor._credential_version = wallet_case.credential
+    executor.exchange_client = cast(KrakenExchangeClient, wallet_case.venue)
+    executor.running = True
+    return executor
+
+
+async def test_executor_refuses_missing_selected_wallet_credential(wallet_case: WalletCase) -> None:
+    """Require the actual selected credential at the final venue boundary.
+
+    Given: A live order request and a client without a proven credential revision.
+    When: The final executor placement boundary is called.
+    Then: It refuses the request before contacting the exchange.
+    """
+    executor = _wallet_executor(wallet_case)
+    executor._credential_version = None
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await executor._place_wallet_checked_order(
+            cast(KrakenExchangeClient, wallet_case.venue), wallet_case.request(0.2)
+        )
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_reducing_sell_uses_inventory_once(wallet_case: WalletCase) -> None:
+    """Allow a genuine spot reduction at the cap.
+
+    Given: Held spot and gross margin positions already mark to 100 EUR.
+    When: Two unlevered orders compete to sell the same held spot inventory.
+    Then: The first uses that inventory at the cap and the second would add exposure.
+    """
+    await wallet_case.observation("0.25", margin="0.75")
+    assert await wallet_case.command(wallet_case.request(0.25, OrderSideEnum.SELL))
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(wallet_case.request(0.01, OrderSideEnum.SELL), wallet_case.rival)
+
+
+@pytest.mark.parametrize("amount,leverage", [(0.2, None), (0.1, 2)])
+async def test_oversell_and_explicit_margin_add_exposure(
+    wallet_case: WalletCase, amount: float, leverage: int | None
+) -> None:
+    """Value sells that can open short risk.
+
+    Given: 10 EUR in spot inventory and 90 EUR in gross margin positions.
+    When: A sale exceeds held inventory or explicitly uses margin.
+    Then: The nonreducing quantity counts against the wallet cap.
+    """
+    await wallet_case.observation("0.1", margin="0.9")
+    request = replace(wallet_case.request(amount, OrderSideEnum.SELL), leverage=leverage)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(request)
+
+
+async def test_stale_position_mark_refuses(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse when the existing position cannot be marked.
+
+    Given: A valid limit candidate and observed inventory with a stale mark.
+    When: The cap is evaluated.
+    Then: The wallet returns an unverifiable exposure refusal.
+    """
+    await wallet_case.observation("0.3")
+    monkeypatch.setattr(
+        wallet_case.primary,
+        "get_active_latest_1m_candle_price",
+        AsyncMock(
+            return_value={
+                "close": 100.0,
+                "open_at": datetime.now(UTC) - timedelta(minutes=6),
+            }
+        ),
+    )
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.2))
+
+
+async def test_venue_rejection_releases_once(wallet_case: WalletCase) -> None:
+    """Release a positively classified venue rejection.
+
+    Given: A claim that occupies the remaining cap.
+    When: Kraken definitively refuses the request.
+    Then: The release is durable and another intent can take the same capacity.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    wallet_case.venue.create_order.side_effect = ccxt.InsufficientFunds
+    with pytest.raises(ccxt.InsufficientFunds):
+        await wallet_case.gate().submit(request)
+    async with wallet_case.rival.session() as session:
+        facts = await session.scalars(select(LiveWalletReservationFact.fact))
+        assert set(facts) == {"started", "released"}
+    assert await wallet_case.command(wallet_case.request(0.2))
+
+
+async def test_probe_creates_its_own_reservation(wallet_case: WalletCase) -> None:
+    """Reserve and claim direct probe intent together.
+
+    Given: A verified wallet with capacity and a direct operator probe.
+    When: The probe reaches the common final wallet boundary.
+    Then: Its send claim survives an ambiguous response even without a command row.
+    """
+    request = wallet_case.request(0.2)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request, probe=True)
+    async with wallet_case.rival.session() as session:
+        store = await LiveWalletStore.open(session, request.wallet_public_id)
+        assert (await store.reservations())[request.client_order_id].started
+        assert await session.scalar(select(TradeCommand)) is None
+
+
+@pytest.mark.parametrize("drift", ["mode", "wallet", "side", "quantity", "mark", "credential"])
+async def test_send_refuses_changed_evidence(
+    wallet_case: WalletCase, drift: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bind the send claim to the reserved terms and current operating evidence.
+
+    Given: A valid reservation and mutable account or execution evidence.
+    When: Its wallet, terms, credential revision, valuation or mode changes.
+    Then: The exchange receives no request and the premature send claim rolls back.
+    """
+    request = replace(wallet_case.request(0.2), type=ExchangeOrderTypeEnum.MARKET, price=None)
+    await wallet_case.observation("0")
+    await wallet_case.command(request)
+    request = await _change_send_evidence(wallet_case, request, drift, monkeypatch)
+    message = (
+        "live_trading_mode_blocks_submit" if drift == "mode" else LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+    )
+    with pytest.raises(LiveSubmitRefusalError, match=message):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_not_awaited()
+    async with wallet_case.primary.session() as session:
+        assert await session.scalar(select(LiveWalletReservationFact)) is None
+
+
+async def _change_send_evidence(
+    wallet_case: WalletCase,
+    request: ExchangeOrderRequest,
+    drift: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> ExchangeOrderRequest:
+    """Apply one simulated post-admission change to a fresh request and local store."""
+    if drift == "wallet":
+        return replace(request, wallet_public_id=str(uuid7()))
+    if drift == "side":
+        return replace(request, side=OrderSideEnum.SELL)
+    if drift == "quantity":
+        return replace(request, amount=0.1)
+    if drift == "mark":
+        monkeypatch.setattr(
+            wallet_case.primary,
+            "get_active_latest_1m_candle_price",
+            AsyncMock(
+                return_value={
+                    "close": 110.0,
+                    "open_at": datetime.now(UTC) - timedelta(minutes=1),
+                }
+            ),
+        )
+        return request
+    async with wallet_case.primary.session() as session:
+        if drift == "mode":
+            await session.execute(
+                update(Setting).where(Setting.key == "live_trading_mode").values(value="halted")
+            )
+        else:
+            await session.execute(update(WalletCredential).values(timestamp=datetime.now(UTC)))
+        await session.commit()
+    return request
+
+
+@pytest.mark.parametrize("age", [timedelta(seconds=91), timedelta(seconds=-1)])
+async def test_stale_or_future_wallet_observation_refuses(
+    wallet_case: WalletCase, age: timedelta
+) -> None:
+    """Reject temporally invalid account evidence.
+
+    Given: A prior fresh account observation and a later database write with a skewed time.
+    When: The command writer requests current evidence.
+    Then: The latest committed observation refuses irrespective of wall-clock ordering.
+    """
+    await wallet_case.observation("0")
+    async with wallet_case.primary.live_wallet_writer(
+        wallet_case.credential.wallet_public_id
+    ) as session:
+        store = await LiveWalletStore.open(session, wallet_case.credential.wallet_public_id)
+        store.record_observation(datetime.now(UTC) - age, WalletEvidence({}, {}, {}))
+        await session.commit()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
+@pytest.mark.parametrize("value", [None, True, "-0.1", "NaN", "Infinity"])
+def test_wallet_decimal_rejects_bad_evidence(value: object) -> None:
+    """Reject corrupt quantities at the evidence boundary.
+
+    Given: A missing, nonnumeric or unexpected negative venue quantity.
+    When: Its numeric value is parsed into exposure evidence.
+    Then: Admission cannot treat it as available inventory or zero exposure.
+    """
+    with pytest.raises(ValueError):
+        wallet_decimal(value)
+
+
+@pytest.mark.parametrize("local", [False, True])
+async def test_started_full_fill_recovers(wallet_case: WalletCase, local: bool) -> None:
+    """Use a positive full-fill lookup following an ambiguous submit.
+
+    Given: A submitted buy timed out before its local order row could be written.
+    When: Kraken returns the exact closed order and the bracketed balances include its fill.
+    Then: The original reservation retires and the wallet marks the bought inventory.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.7")
+    await wallet_case.command(request)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    terminal = ExchangeOrderSnapshot(
+        "filled",
+        request.client_order_id,
+        _PAIR,
+        request.side,
+        request.type,
+        0.2,
+        100.0,
+        ExchangeOrderStatusEnum.CLOSED,
+        0.2,
+        0.0,
+        0.0,
+    )
+    if local:
+        await wallet_case.write_order(request, "filled", status="filled")
+        wallet_case.venue.get_order.return_value = terminal
+    else:
+        wallet_case.venue.find_order_by_client_id.return_value = terminal
+    await wallet_case.observation("0.9")
+    assert await wallet_case.command(wallet_case.request(0.1))
+
+
+async def test_refused_command_without_send_claim_can_retire(wallet_case: WalletCase) -> None:
+    """Prevent a terminal local refusal from holding capacity forever.
+
+    Given: A durable command reserved capacity and failed before any send claim.
+    When: The authenticated wallet observation reconciles its terminal intent.
+    Then: The reservation retires and its capacity is available to another order.
+    """
+    await wallet_case.observation("0.8")
+    first = await wallet_case.command(wallet_case.request(0.2))
+    await wallet_case.primary.update_trade_command_status(
+        public_id=first,
+        new_status="failed",
+        bus_time=datetime.now(UTC),
+        session_id=str(uuid7()),
+        sequence_id=2,
+    )
+    await wallet_case.gate().refresh()
+    assert await wallet_case.command(wallet_case.request(0.2))
+
+
+def _native_open_order() -> JsonObject:
+    """Return an exact Kraken OpenOrders datum for a partially filled limit."""
+    return {
+        "cl_ord_id": "client",
+        "status": "open",
+        "oflags": "fciq",
+        "vol": "0.2",
+        "vol_exec": "0.1",
+        "descr": {
+            "pair": "XBTEUR",
+            "type": "buy",
+            "ordertype": "limit",
+            "price": "100",
+            "leverage": "none",
+        },
+    }
+
+
+async def test_native_kraken_wallet_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read exact balances, working volume and gross positions from Kraken payloads.
+
+    Given: Spot inventory, a working order and opposing margin positions.
+    When: The authenticated wallet adapters decode their native responses.
+    Then: The stored sizes preserve source decimals and margin positions are never netted.
+    """
+    client = KrakenExchangeClient("fixture-key", "fixture-secret")
+    monkeypatch.setattr(client, "_resolve_oneshot_open_order_pair", lambda _pair: _PAIR)
+    monkeypatch.setattr(client, "_oneshot_currency_code", lambda _asset: "BTC")
+    order = _native_open_order()
+    leverage_market = {
+        **order,
+        "descr": {"pair": "XBTEUR", "type": "sell", "ordertype": "market", "leverage": "2:1"},
+    }
+    read = AsyncMock(
+        side_effect=[
+            {"open": {"working": order, "market": leverage_market}},
+            {"XXBT": "0.123456789012345678"},
+            {
+                "long": {"pair": "XBTEUR", "type": "buy", "vol": "0.2", "vol_closed": "0.05"},
+                "short": {"pair": "XBTEUR", "type": "sell", "vol": "0.3", "vol_closed": "0"},
+            },
+        ]
+    )
+    monkeypatch.setattr(client, "_read_private_ledger_payload", read)
+    orders = await client.read_wallet_open_orders()
+    assert orders["working"].filled == Decimal("0.1")
+    assert orders["market"].price is None and orders["market"].leverage == 2
+    assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
+    assert await client.read_wallet_margin_sizes() == {_PAIR: Decimal("0.45")}
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"cl_ord_id": None},
+        {"status": "closed"},
+        {"oflags": None},
+        {"oflags": "viqc"},
+        {"descr": {}},
+        {"vol": "NaN"},
+        {
+            "descr": {
+                "ordertype": "limit",
+                "type": "buy",
+                "leverage": "none",
+                "close": "sell at stop",
+            }
+        },
+    ],
+)
+async def test_native_kraken_wallet_refuses_corrupt_working_set(
+    monkeypatch: pytest.MonkeyPatch, patch: JsonObject
+) -> None:
+    """Fail rather than silently dropping an unpriceable working order.
+
+    Given: A complete native open set with a row containing unverifiable material.
+    When: The adapter prepares it for wallet reconciliation.
+    Then: It refuses the whole observation.
+    """
+    client = KrakenExchangeClient("fixture-key", "fixture-secret")
+    monkeypatch.setattr(client, "_resolve_oneshot_open_order_pair", lambda _pair: _PAIR)
+    monkeypatch.setattr(
+        client,
+        "_read_oneshot_private_result",
+        AsyncMock(
+            return_value={
+                "open": {"working": {**_native_open_order(), **patch}},
+            }
+        ),
+    )
+    with pytest.raises(ValueError):
+        await client.read_wallet_open_orders()
+
+
+async def test_negative_native_balance_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject unexpected negative balances, including settlement currency.
+
+    Given: An authenticated Kraken balance with a negative currency quantity.
+    When: Exact venue balances are decoded.
+    Then: There is no usable wallet observation.
+    """
+    client = KrakenExchangeClient("fixture-key", "fixture-secret")
+    monkeypatch.setattr(client, "_oneshot_currency_code", lambda _asset: "EUR")
+    monkeypatch.setattr(
+        client, "_read_private_ledger_payload", AsyncMock(return_value={"ZEUR": "-0.01"})
+    )
+    with pytest.raises(ValueError, match="Negative"):
+        await client.read_wallet_spot_totals()
+
+
+@pytest.mark.parametrize("value", [None, "1:1", "3:2", "bad"])
+def test_native_working_leverage_must_be_explicit(value: object) -> None:
+    """Reject leverage evidence that cannot distinguish margin from held spot.
+
+    Given: A working order with missing or unsupported leverage metadata.
+    When: The wallet parses the venue's leverage field.
+    Then: The order cannot earn reducing-inventory credit.
+    """
+    with pytest.raises(ValueError):
+        _wallet_order_leverage(value)
+
+
+async def test_native_wallet_rejects_empty_order_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Require a venue identity for every working order.
+
+    Given: A plausible working order with no transaction ID.
+    When: The account adapter decodes the book.
+    Then: The whole observation fails.
+    """
+    client = KrakenExchangeClient("fixture-key", "fixture-secret")
+    monkeypatch.setattr(
+        client,
+        "_read_oneshot_private_result",
+        AsyncMock(return_value={"open": {"": _native_open_order()}}),
+    )
+    with pytest.raises(ValueError, match="Malformed Kraken wallet order"):
+        await client.read_wallet_open_orders()
+
+
+async def test_native_wallet_rejects_duplicate_balance_asset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Require an unambiguous canonical asset total.
+
+    Given: A venue returns two balances mapping to the same asset.
+    When: The wallet adapter normalizes the currency identifiers.
+    Then: It refuses instead of dropping or double-counting a balance.
+    """
+    client = KrakenExchangeClient("fixture-key", "fixture-secret")
+    monkeypatch.setattr(client, "_oneshot_currency_code", lambda _asset: "EUR")
+    monkeypatch.setattr(
+        client, "_read_private_ledger_payload", AsyncMock(return_value={"ZEUR": "1", "EUR": "1"})
+    )
+    with pytest.raises(ValueError, match="Ambiguous Kraken balance asset"):
+        await client.read_wallet_spot_totals()
+
+
+@pytest.mark.parametrize(
+    "position", [None, {"pair": "XBTEUR", "type": "buy", "vol": "0.1", "vol_closed": "0.1"}]
+)
+async def test_native_wallet_refuses_invalid_margin_quantity(
+    monkeypatch: pytest.MonkeyPatch, position: JsonObject | None
+) -> None:
+    """Require a known positive remaining size for each open margin position.
+
+    Given: A malformed open position or a row with no outstanding size.
+    When: The adapter prepares gross margin evidence.
+    Then: It refuses the complete account observation.
+    """
+    client = KrakenExchangeClient("fixture-key", "fixture-secret")
+    monkeypatch.setattr(client, "_resolve_oneshot_open_order_pair", lambda _pair: _PAIR)
+    monkeypatch.setattr(
+        client, "_read_private_ledger_payload", AsyncMock(return_value={"position": position})
+    )
+    with pytest.raises(ValueError, match="Kraken margin position"):
+        await client.read_wallet_margin_sizes()
+
+
+@pytest.mark.parametrize("local", [False, True])
+async def test_unreserved_legacy_intent_blocks(wallet_case: WalletCase, local: bool) -> None:
+    """Block a working order or pending command left over from before migration.
+
+    Given: A legacy Kraken order or create intent with no durable reservation.
+    When: The executor refreshes exposure evidence.
+    Then: No new live command can be admitted until the exposure is reconciled.
+    """
+    request = wallet_case.request(0.2)
+    if local:
+        await wallet_case.write_order(request, "legacy")
+    else:
+        await wallet_case.primary.insert_trade_command(wallet_case.command_row(request))
+    await wallet_case.gate().refresh()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
+@pytest.mark.parametrize("status", ["canceled", "closed"])
+async def test_terminal_legacy_order_uses_wire_status(wallet_case: WalletCase, status: str) -> None:
+    """Settle a legacy venue-terminal order through the authenticated account observation.
+
+    Given: A historical local Kraken order with a terminal wire status and no reservation.
+    When: The authenticated working set is empty and the account totals are fresh.
+    Then: The historical row does not block unrelated new exposure.
+    """
+    await wallet_case.write_order(wallet_case.request(0.2), "legacy", status=status)
+    await wallet_case.observation("0.8")
+    assert await wallet_case.command(wallet_case.request(0.2))
+
+
+@pytest.mark.parametrize(
+    "variation", ["duplicate", "local-size", "symbol", "fill", "leverage", "price", "book-moved"]
+)
+async def test_unreconciled_working_material_blocks(
+    wallet_case: WalletCase, variation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold admission when working order identity or executable risk cannot be proven.
+
+    Given: A reserved order with an authenticated working record and a local order row.
+    When: A venue identifier, quantity, order term or account-read bracket contradicts it.
+    Then: The complete wallet observation is discarded.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    await wallet_case.write_order(request, "known")
+    native = WalletVenueOrder(
+        "known",
+        request.client_order_id,
+        _PAIR,
+        "buy",
+        Decimal("0.2"),
+        Decimal(0),
+        "limit",
+        Decimal(100),
+        None,
+    )
+    _set_unreconciled_book(wallet_case, native, variation, monkeypatch)
+    await wallet_case.gate().refresh()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
+def _set_unreconciled_book(
+    wallet_case: WalletCase,
+    order: WalletVenueOrder,
+    variation: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Install one inconsistent Kraken working-book scenario."""
+    if variation == "duplicate":
+        local_orders = LiveWalletStore.local_orders
+
+        async def repeated_local_client(store: LiveWalletStore) -> dict[str, Order]:
+            """Simulate a duplicated local client linkage from separate venue IDs."""
+            local = await local_orders(store)
+            return {**local, "other": local["known"]}
+
+        monkeypatch.setattr(LiveWalletStore, "local_orders", repeated_local_client)
+        wallet_case.venue.read_wallet_open_orders.return_value = {
+            "known": order,
+            "other": replace(order, exchange_id="other"),
+        }
+    elif variation == "book-moved":
+        wallet_case.venue.read_wallet_open_orders.side_effect = [{"known": order}, {}]
+    else:
+        changed = {
+            "local-size": replace(order, quantity=Decimal("0.21")),
+            "symbol": replace(order, instrument="ETH-EUR"),
+            "fill": replace(order, filled=Decimal("0.2")),
+            "leverage": replace(order, leverage=2),
+            "price": replace(order, price=Decimal(101)),
+        }[variation]
+        wallet_case.venue.read_wallet_open_orders.return_value = {"known": changed}
+
+
+@pytest.mark.parametrize("variation", ["wrong-order", "still-open", "wrong-client"])
+async def test_uncertain_terminal_retains_reservation(
+    wallet_case: WalletCase, variation: str
+) -> None:
+    """Never release a disappeared order on contradictory terminal evidence.
+
+    Given: A known venue order disappears from the working set.
+    When: Its exact terminal query returns inconsistent identity or a still-working status.
+    Then: The reservation survives and a new submit cannot use the capacity.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    await wallet_case.write_order(request, "known")
+    wallet_case.venue.get_order.return_value = ExchangeOrderSnapshot(
+        "wrong" if variation == "wrong-order" else "known",
+        "wrong" if variation == "wrong-client" else request.client_order_id,
+        _PAIR,
+        request.side,
+        request.type,
+        0.2,
+        100.0,
+        (
+            ExchangeOrderStatusEnum.OPEN
+            if variation == "still-open"
+            else ExchangeOrderStatusEnum.CANCELED
+        ),
+        0.0,
+        0.2,
+        0.0,
+    )
+    await wallet_case.gate().refresh()
+    async with wallet_case.primary.session() as session:
+        store = await LiveWalletStore.open(session, request.wallet_public_id)
+        assert (await store.reservations())[request.client_order_id].started
+        with pytest.raises(ValueError, match="Missing complete wallet observation"):
+            await store.observation()
+
+
+async def test_bad_request_identity_refuses_before_wallet_io(wallet_case: WalletCase) -> None:
+    """Report a durable wallet refusal for malformed order scope.
+
+    Given: A request missing its instrument identity.
+    When: The final Kraken placement boundary receives it.
+    Then: It refuses without consulting authenticated venue endpoints.
+    """
+    request = replace(wallet_case.request(0.2), symbol="")
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.read_wallet_open_orders.assert_not_awaited()
+
+
+async def test_claim_cannot_be_acquired_twice_in_store(wallet_case: WalletCase) -> None:
+    """Enforce send uniqueness even for a caller already inside the database fence.
+
+    Given: A request that has committed its once-only send claim.
+    When: Its intent is passed again to the claim writer.
+    Then: It detects the already-started reservation.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    intent = WalletOrderIntent(
+        request.wallet_public_id, request.client_order_id, _PAIR, "buy", "limit", 0.2, 100.0, None
+    )
+    async with wallet_case.primary.live_wallet_writer(request.wallet_public_id) as session:
+        store = await LiveWalletStore.open(session, request.wallet_public_id)
+        with pytest.raises(LiveWalletSubmitAlreadyStartedError):
+            await claim_wallet_send(wallet_case.primary, store, intent, await store.observation())
+
+
+@pytest.mark.parametrize("variation", ["shape", "size", "client"])
+async def test_corrupt_persisted_evidence_refuses(wallet_case: WalletCase, variation: str) -> None:
+    """Block on invalid persisted observation or reservation evidence.
+
+    Given: A current observation with a corrupted document or working quantity.
+    When: A successor buy requests admission.
+    Then: The transaction refuses rather than substituting a zero.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await wallet_case.command(request)
+    async with wallet_case.primary.session() as session:
+        evidence = {
+            "shape": {"inventory": []},
+            "size": WalletEvidence({}, {}, {request.client_order_id: Decimal("0.3")}).document(),
+            "client": WalletEvidence({}, {}, {"unknown": Decimal("0.1")}).document(),
+        }[variation]
+        session.add(
+            LiveWalletObservation(
+                wallet_id=request.wallet_public_id,
+                observed_at=datetime.now(UTC),
+                credential_id=wallet_case.credential.public_id,
+                credential_at=wallet_case.credential.timestamp,
+                evidence=evidence,
+            )
+        )
+        await session.commit()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
+async def test_non_kraken_commands_leave_exposure_ledger_empty(wallet_case: WalletCase) -> None:
+    """Keep the wallet admission scoped to Kraken spot.
+
+    Given: A command for a separately governed venue.
+    When: It passes through the common command writer.
+    Then: The ordinary command persists without claiming Kraken capacity.
+    """
+    assert await wallet_case.command(wallet_case.request(0.2), exchange="paper")
+    async with wallet_case.primary.session() as session:
+        assert await session.scalar(select(LiveWalletReservation)) is None
+
+
+async def test_missing_bound_from_order_gate_refuses(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require a positive risk witness from the shared order gate.
+
+    Given: Fresh wallet evidence and a pricing gate that returns no live bound.
+    When: The wallet admission computes prospective exposure.
+    Then: The candidate remains unreserved.
+    """
+    await wallet_case.observation("0")
+    monkeypatch.setattr(
+        "snapper.application.trade.live_wallet_admission.require_live_order_notional",
+        AsyncMock(return_value=None),
+    )
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.2))
+
+
+async def test_definitive_release_is_idempotent(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handle retried terminal receipt writes without releasing unresolved orders.
+
+    Given: A definitively rejected claim that was already released.
+    When: Its release is retried and a later retry cannot open the writer.
+    Then: The existing release is preserved and the retry performs no venue write.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    wallet_case.venue.create_order.side_effect = ccxt.InsufficientFunds
+    gate = wallet_case.gate()
+    with pytest.raises(ccxt.InsufficientFunds):
+        await gate.submit(request)
+    intent = WalletOrderIntent(
+        request.wallet_public_id, request.client_order_id, _PAIR, "buy", "limit", 0.2, 100.0, None
+    )
+    await gate._record_rejection(intent)
+    monkeypatch.setattr(
+        wallet_case.primary, "live_wallet_writer", MagicMock(side_effect=RuntimeError("fixture"))
+    )
+    await gate._record_rejection(intent)
+    wallet_case.venue.create_order.assert_awaited_once()

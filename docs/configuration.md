@@ -575,6 +575,7 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. |
 | `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
+| `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
 
 The executor interlock (`src/snapper/messaging/executors/base.py`) reads
 this setting fresh from the database on every non-paper submit — never
@@ -612,10 +613,36 @@ submit cap, otherwise admission returns `live_caps_row_required`. The
 executor repeats these checks and records its refusal before publishing
 REJECTED. Paper venues are exempt from these live checks.
 
+For Kraken spot, admission also checks the sum of gross spot and margin
+positions, working order remainders, unresolved submits, and the proposed
+order. Spot EUR and USD settlement balances are treated as cash. A sell
+can offset held base-asset inventory once across all working and pending
+sells. Any excess and all margin orders are measured on gross notional.
+Exactly 100 EUR is allowed at the default cap.
+
+The order command and its reservation commit together under the wallet
+fence. The executor checks authenticated balances, margin positions and
+the complete working order set again and records a one-time send claim
+before it submits. A confirmed partial fill moves that portion into the
+account exposure observed at fresh marks. Confirmed cancellation, rejection
+or full fill retires the reservation. A timeout or missing venue response
+keeps it reserved across restart.
+
+The executor refuses missing, stale or unreconciled account evidence and
+unexpected negative inventory with `live_wallet_exposure_unverifiable`.
+The cap refusal is `live_wallet_exposure_cap_exceeded`. Command writers
+require account evidence at most 90 seconds old. The executor refreshes
+it at startup, during reconciliation, and before each submit. Use
+one configured live wallet per Kraken account, and route orders for that
+account through Snapper so its working orders can be reconciled.
+Migration 0080 refuses a schema downgrade while durable reservation rows exist.
+
 The standalone `scripts/test_live_orders.py` probe requires
 `--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
 proven EUR notional bound for each submit. It rejects orders whose
 instrument or price evidence cannot support the shared valuation.
+Kraken spot probes use the same wallet reservation and require a unique
+configured Kraken credential.
 Walutomat verifies both signed form operands before sending. Kraken
 spot verifies CCXT volume and limit-price formatting before AddOrder.
 
