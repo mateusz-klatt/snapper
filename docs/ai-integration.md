@@ -237,11 +237,11 @@ details to revoke its credentials and close its sessions.
 
 Settings control the limits independently. `max_ai_researchers_per_owner`
 defaults to 5 and `max_ai_delegates_per_owner` defaults to 10. Both accept
-integers from 1 to 50 and apply on the next creation attempt. Provisioning
-persists only `users` and
-`user_active_tokens` rows: no `user_trading_caps`, operator membership, or
-`ai_delegates` row is created, so researchers never enter consult admission
-accounting.
+integers from 1 to 50 and apply on the next creation attempt. If a setting
+row is absent, its default cap applies. Provisioning persists only `users`
+and `user_active_tokens` rows: no `user_trading_caps`, operator membership,
+or `ai_delegates` row is created, so researchers never enter consult
+admission accounting.
 
 ---
 
@@ -260,10 +260,17 @@ switch. The 90-day `exp` is a ceiling, not a commitment; integration owners
 are expected to rotate delegate tokens on the cadence that fits
 their key-management hygiene.
 
-Researcher tokens use the same active-token inventory and shared user
-deactivation enforcement. The dedicated researcher surface currently provisions
-principals only; a caller with `manage:users` uses the standard user-deactivation
-route to revoke one.
+Use `GET /api/ai-researchers` to list active researchers and
+`GET /api/ai-researchers/{id}` to read one. Both routes require
+`read:ai_integration` and return researcher details and token expiry.
+The access token itself is available only in the creation response.
+
+To revoke a researcher you created, use **Revoke** in its AI Integration
+detail view or call `POST /api/ai-researchers/{id}/deactivate` with
+`manage:ai_integration`. The shared user-deactivation flow marks the
+researcher inactive, revokes its access tokens, and publishes
+`admin.user_deactivated` to close active sessions. A deactivated researcher
+drops out of the active list and frees a slot for its owner.
 
 ---
 

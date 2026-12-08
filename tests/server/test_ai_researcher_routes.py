@@ -37,6 +37,7 @@ from snapper.auth.user_service import UserService
 from snapper.config.ai_principal_limits import DELEGATE_LIMIT
 from snapper.config.ai_principal_limits import RESEARCHER_LIMIT
 from snapper.config.ai_principal_limits import AiPrincipalLimit
+from snapper.config.ai_principal_limits import load_ai_principal_limit
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiDelegate
 from snapper.data.models import Setting
@@ -504,6 +505,22 @@ async def _write_limit(repo: SQLAlchemyRepository, setting: AiPrincipalLimit, va
         else:
             existing.value = value
         await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("setting", "expected"), [(DELEGATE_LIMIT, 10), (RESEARCHER_LIMIT, 5)])
+async def test_missing_ai_principal_limit_uses_bounded_default(
+    repo: SQLAlchemyRepository, setting: AiPrincipalLimit, expected: int
+) -> None:
+    """Keep the per-owner cap in force when its configuration row is absent.
+
+    Given: A settings table without a row for the requested AI principal limit.
+    When: Provisioning or a management list reads the current limit.
+    Then: The loader returns the built-in cap for that principal kind.
+    """
+    async with repo.session() as session:
+        assert await session.scalar(select(Setting.key).where(Setting.key == setting.key)) is None
+        assert await load_ai_principal_limit(session, setting) == expected
 
 
 @pytest.mark.asyncio
