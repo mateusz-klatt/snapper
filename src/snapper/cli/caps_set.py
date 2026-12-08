@@ -36,6 +36,8 @@ import typer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.auth.domain.permissions import Permission
+from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.roles import UserRole
 from snapper.cli.operator_support import database_identity
 from snapper.cli.operator_support import failure_text
@@ -72,16 +74,6 @@ _CAP_FIELDS: Final[tuple[str, ...]] = (
     "max_cancels_per_minute",
 )
 """Stable diff order for the four cap axes."""
-
-_HUMAN_ROLES: Final[frozenset[str]] = frozenset(
-    {
-        UserRole.ADMIN.value,
-        UserRole.AUDITOR.value,
-        UserRole.OPERATOR.value,
-        UserRole.VIEWER.value,
-    }
-)
-"""Roles this command may edit. AI principals keep their own provisioning path."""
 
 _SUBMIT_CAP_REQUIRED: Final[str] = (
     "refused: at least one of --max-order-qty, --max-open-orders, or "
@@ -627,20 +619,28 @@ async def _resolve_user(session: AsyncSession, key: str, *, lock: bool) -> User:
 
 
 def _require_human(user: User) -> None:
-    """Refuse AI principals.
+    """Require the target's account-state read capability.
+
+    The CLI evaluates the target account's full effective grant because it
+    has no target token. The supported human accounts have account-state
+    access, while the AI integration accounts are managed by provisioning.
 
     Args:
         user: Resolved active user.
 
     Raises:
-        CapsSetRefusalError: When the user is not a human role.
+        CapsSetRefusalError: When the account lacks the required capability.
     """
-    if user.role in _HUMAN_ROLES:
-        return
-    raise CapsSetRefusalError(
+    refusal = (
         "refused: caps-set edits human users only. "
         "Delegate caps use the delegate provisioning path."
     )
+    try:
+        role = UserRole(user.role)
+    except ValueError:
+        raise CapsSetRefusalError(refusal) from None
+    if not has_effective_permission(role, None, None, Permission.READ_ACCOUNT_STATE):
+        raise CapsSetRefusalError(refusal)
 
 
 async def _require_instruments(

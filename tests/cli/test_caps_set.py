@@ -405,7 +405,12 @@ def test_refuses_invalid_values(args: list[str]) -> None:
     assert "refused:" in text
 
 
-def test_creates_caps_when_no_row_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "role", [UserRole.ADMIN, UserRole.AUDITOR, UserRole.OPERATOR, UserRole.VIEWER]
+)
+def test_creates_caps_when_no_row_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: UserRole
+) -> None:
     """The first caps version is inserted for a username.
 
     Given an active human user and no caps row,
@@ -413,7 +418,7 @@ def test_creates_caps_when_no_row_exists(tmp_path: Path, monkeypatch: pytest.Mon
     Then one open caps version stores that cap and the other axes stay unbounded.
     """
     url = _url(tmp_path / "caps.db")
-    _prepare(url, _Seed())
+    _prepare(url, _Seed(role=role.value))
     result = _invoke(
         monkeypatch,
         url,
@@ -593,14 +598,14 @@ def test_refuses_unknown_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, k
 
 
 @pytest.mark.parametrize(
-    "role", [UserRole.AI_DELEGATE, UserRole.AI_REVIEWER, UserRole.AI_RESEARCHER]
+    "role", [UserRole.AI_DELEGATE, UserRole.AI_REVIEWER, UserRole.AI_RESEARCHER, "unmapped"]
 )
-def test_refuses_an_ai_principal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: UserRole
+def test_refuses_a_principal_without_account_state_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
 ) -> None:
-    """AI principals stay on their provisioning path.
+    """AI and unrecognized principals cannot use human caps management.
 
-    Given an active AI principal,
+    Given an active user without account-state read access,
     When the operator tries to set that principal's caps,
     Then the command refuses and writes no caps row.
     """
@@ -609,8 +614,8 @@ def test_refuses_an_ai_principal(
         url,
         _Seed(
             public_id=DELEGATE_ID,
-            username="ai-principal-one",
-            role=role.value,
+            username="out-of-scope-user",
+            role=role,
         ),
     )
     result = _invoke(
