@@ -29,9 +29,11 @@ from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.permissions import has_global_read_permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.auth.schemas.user import UserDirectoryProfile
 from snapper.auth.schemas.user import UserProfile
 from snapper.auth.tokens import get_token_manager
 from snapper.config.settings import get_settings
+from snapper.data.models import AiDelegate
 from snapper.data.models import OAuthGrant
 from snapper.data.models import User
 from snapper.data.models import UserActiveToken
@@ -604,7 +606,7 @@ class UserService:
         self,
         include_inactive: bool = False,
         as_of: datetime | None = None,
-    ) -> list[UserProfile]:
+    ) -> list[UserDirectoryProfile]:
         """Get all users.
 
         Args:
@@ -612,15 +614,40 @@ class UserService:
             as_of: Optional point-in-time query (UTC). Defaults to now.
 
         Returns:
-            List of UserProfile instances.
+            Directory profiles with account permissions and reviewer registration status.
         """
         processing_date = as_of or datetime.now(UTC)
         async with self.repository.session() as session:
-            base = select(User).where(*where_active(User, processing_date))
+            registration = (
+                select(1)
+                .select_from(AiDelegate)
+                .where(
+                    AiDelegate.user_public_id == User.public_id,
+                    AiDelegate.created_at <= processing_date,
+                    User.is_active,
+                )
+                .exists()
+            )
+            base = select(User, registration).where(*where_active(User, processing_date))
             stmt = base if include_inactive else base.where(User.is_active)
             result = await session.execute(stmt)
-            db_users = result.scalars().all()
-            return [self._db_user_to_auth_user(db_user) for db_user in db_users]
+            return [
+                UserDirectoryProfile(
+                    public_id=db_user.public_id,
+                    timestamp=db_user.timestamp,
+                    session_id=db_user.session_id,
+                    sequence_id=db_user.sequence_id,
+                    username=db_user.username,
+                    email=db_user.email,
+                    role=UserRole(db_user.role),
+                    is_active=db_user.is_active,
+                    created_at=db_user.created_at,
+                    default_language=db_user.default_language,
+                    effective_permissions=sorted(get_effective_permissions(UserRole(db_user.role))),
+                    has_active_delegate_registration=has_registration,
+                )
+                for db_user, has_registration in result.all()
+            ]
 
     async def create_user(
         self,

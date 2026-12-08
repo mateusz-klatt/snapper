@@ -371,7 +371,11 @@ class TestSettingsRoutes:
         assert result.payload == ["auth", "system"]
 
     @pytest.mark.asyncio
-    async def test_set_setting_found(self) -> None:
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [("existing_key", "updated_value"), ("max_ai_researchers_per_owner", "50")],
+    )
+    async def test_set_setting_found(self, key: str, value: str) -> None:
         """Verify set_setting updates existing setting.
 
         Given: An existing setting in database,
@@ -386,8 +390,8 @@ class TestSettingsRoutes:
         mock_repository = MockRepository()
         mock_session = MockSession()
         mock_setting = self._make_mock_setting(
-            key="existing_key",
-            value="updated_value",
+            key=key,
+            value=value,
             category="updated_category",
             description="Updated description",
             updated_by="test_user",
@@ -400,7 +404,7 @@ class TestSettingsRoutes:
             public_id="test-pid",
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
             payload=SettingUpdateBody(
-                value="updated_value",
+                value=value,
                 category="updated_category",
                 description="Updated description",
             ),
@@ -415,20 +419,20 @@ class TestSettingsRoutes:
         ):
             result = await set_setting(
                 http_request=self._make_rest_request(),
-                key="existing_key",
+                key=key,
                 body=request,
                 user=mock_user,
                 _csrf=None,
             )
         mock_settings_service.update_setting.assert_called_once_with(
-            key="existing_key",
-            value="updated_value",
+            key=key,
+            value=value,
             category="updated_category",
             description="Updated description",
             updated_by="test_user",
         )
-        assert result.payload.key == "existing_key"
-        assert result.payload.value == "updated_value"
+        assert result.payload.key == key
+        assert result.payload.value == value
 
     @pytest.mark.asyncio
     async def test_set_setting_not_found(self) -> None:
@@ -774,3 +778,31 @@ class TestPushBetaUsersRoutes:
         assert update_call.kwargs["value"] == '{"enabled":true,"user_public_ids":[]}'
         assert response.payload.enabled is True
         assert response.payload.user_public_ids == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["0", "51", "1.5", "true", ""])
+async def test_set_ai_principal_limit_rejects_invalid_values(value: str) -> None:
+    """Return 422 before attempting to persist a value outside the integer range.
+
+    Given: An administrator proposes a limit outside the supported integer range.
+    When: The settings route validates the request.
+    Then: It returns 422 before attempting persistence.
+    """
+    user = AuthPrincipal(username="admin", role=UserRole.ADMIN)
+    request = SettingUpdate(
+        session_id="test-sid",
+        sequence_id=1,
+        public_id="test-pid",
+        timestamp=datetime.now(UTC),
+        payload=SettingUpdateBody(value=value),
+    )
+    with pytest.raises(HTTPException) as error:
+        await set_setting(
+            http_request=TestSettingsRoutes()._make_rest_request(),
+            key="max_ai_delegates_per_owner",
+            body=request,
+            user=user,
+            _csrf=None,
+        )
+    assert error.value.status_code == 422

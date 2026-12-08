@@ -516,7 +516,9 @@ through the Settings API/UI:
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `ai_integration_enabled` | `true` | Feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers`; `false` returns `503 {"error_code":"feature_disabled"}` from `/api/mcp` and hides AI integration in the frontend |
+| `ai_integration_enabled` | `true` | Feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers/*`; `false` returns `503 {"error_code":"feature_disabled"}` from `/api/mcp` and hides AI integration in the frontend |
+| `max_ai_delegates_per_owner` | `10` | Maximum active AI delegates per creator, including OAuth-created delegates. Integer from 1 to 50. |
+| `max_ai_researchers_per_owner` | `5` | Maximum active AI researchers per creator. Integer from 1 to 50. |
 | `feed_egress_enabled` | `false` | Load each feed publisher’s process-local VPN routes at startup. Public feeds wait when an eligible route is unavailable. |
 | `public_direct_allowed` | `false` | Dev hosts only. The JSON boolean `true` permits a direct public reservation when no public VPN is usable. Production never sets this. Hosts without an `egress_pool` wait for a VPN route unless the dev opt-in is enabled. |
 | `executor_egress_via_vpn_pool` | `false` | The JSON boolean `true` prefers the VPN for executor traffic. If no VPN route can be reserved, the executor uses the private whitelisted route. A proven VPN connection-setup failure permits one private HTTP attempt. Restart executors after changing this setting. |
@@ -536,6 +538,15 @@ through the Settings API/UI:
 | `rest_circuit_reset_timeout` | `30` | Seconds before the REST circuit attempts reset |
 | `zmq_heartbeat_interval_ms` | `1000` | ZMQ heartbeat interval |
 | `recon_balance_threshold` | `1.0` | Absolute balance mismatch threshold for reconciliation warnings |
+
+Migration `0079` adds both limit settings under `ai_integration` in Settings.
+The migration owns the initial rows and preserves existing values on upgrade.
+Fresh databases receive these rows before `db-seed` applies the profile.
+Downgrading to `0078` deletes both settings and their version history, including
+operator edits. Re-upgrading to `0079` recreates the defaults.
+Changes apply on the next provisioning attempt. Lowering a limit leaves existing
+principals active. Deactivation frees a slot, and removing a limit setting
+restores its default.
 
 The API, feed publishers, and snapshot commands read `public_direct_allowed`
 as a standalone DB setting at startup. Only the JSON boolean `true` enables
