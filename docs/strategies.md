@@ -164,11 +164,18 @@ The EUR cap values the buy at its journaled limit and the sell at a
 fresh mark with the market buffer. A refused leg records a journal
 incident.
 
-The executor publishes the credential revision it loaded at startup. Verify
-that margin and borrow are disabled for that key in Kraken and run
-[`snapper oneshot-attest-cash`](cli.md#oneshot-attest-cash) before enabling the
-strategy. The buy claim pins the attested revision, and both legs check the
-loaded revision again before venue submit. The buy requires a current private
+The executor publishes the credential revision it loaded at startup. Before
+enabling the strategy, record an attestation for that exact revision with
+[`snapper oneshot-attest-cash`](cli.md#oneshot-attest-cash). Use
+`--confirm-margin-and-borrow-disabled` after verifying in Kraken that the key
+cannot use margin or borrow. Use `--owner-waiver-margin-capable-key` for the
+margin-capable key covered by the owner's 2026-12-08 leverage allowance.
+That record stores the key capability and the owner's verbatim allowance.
+Pass exactly one of those flags. The buy
+claim pins the attested revision, and both legs check the loaded revision
+again before venue submit. Either attestation kind satisfies that check for
+the loaded revision. A stale or different credential revision still refuses.
+The gate logs which kind it used. The buy requires a current private
 account observation taken after the attestation, with free quote funds, zero
 base inventory and no margin positions. The sell requires the same attested
 revision and absence of leverage or borrow evidence.
