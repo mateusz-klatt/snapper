@@ -48,6 +48,7 @@ from snapper.application.updaters.historical.candle_repair import canonical_json
 from snapper.application.updaters.historical.candle_repair import sha256_hex
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -384,7 +385,9 @@ def _existing_terminal(events: Sequence[VenueEventRow]) -> Decision | None:
 
 def _walutomat_decision(evidence: CancelEvidence, target: TradeCommandRow) -> Decision:
     """Stage G: the local no-submit proof of a Walutomat target."""
-    if target["status"] != TradeCommandStatusEnum.FAILED or target["last_error"] != INTERLOCK_CODE:
+    if target["status"] != TradeCommandStatusEnum.FAILED or target["last_error"] not in (
+        LIVE_SUBMIT_REFUSAL_CODES | {INTERLOCK_CODE}
+    ):
         return _refuse("target_not_interlock_blocked")
     if any(version["exchange_order_id"] is not None for version in evidence.order_versions):
         return _refuse("target_has_exchange_order_id")

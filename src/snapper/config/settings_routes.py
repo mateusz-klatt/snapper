@@ -73,6 +73,7 @@ from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.ai_principal_limits import parse_ai_principal_limit
 from snapper.config.settings import get_settings
 from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
+from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
 from snapper.data.models import Setting
 from snapper.data.repository import get_repository
@@ -278,13 +279,16 @@ async def set_setting(
         settings.db_url,
         settings.zmq_broker_xsub,
     )
-    await settings_service.update_setting(
-        key=key,
-        value=body.payload.value,
-        category=body.payload.category,
-        description=body.payload.description,
-        updated_by=user.username,
-    )
+    try:
+        await settings_service.update_setting(
+            key=key,
+            value=body.payload.value,
+            category=body.payload.category,
+            description=body.payload.description,
+            updated_by=user.username,
+        )
+    except LiveRiskSettingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     repository = get_repository(settings.db_url)
     tracker: SequenceTracker = http_request.app.state.rest_tracker
     sid = tracker.session_id

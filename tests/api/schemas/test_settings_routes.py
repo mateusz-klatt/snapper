@@ -26,6 +26,8 @@ from snapper.config.settings_routes import get_setting_categories
 from snapper.config.settings_routes import remove_setting
 from snapper.config.settings_routes import set_push_beta_users
 from snapper.config.settings_routes import set_setting
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 
@@ -158,6 +160,36 @@ class TestSettingsRoutes:
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         return mock_request
+
+    async def test_invalid_live_notional_setting_returns_422(self) -> None:
+        """Report an invalid live policy value as a validation error.
+
+        Given: Settings validation refuses a zero EUR cap.
+        When: An administrator submits the setting.
+        Then: The route reports HTTP 422 without reading a changed row.
+        """
+        service = AsyncMock()
+        service.update_setting.side_effect = LiveRiskSettingError("cap must be positive")
+        request = SettingUpdate(
+            session_id="test-sid",
+            sequence_id=1,
+            public_id="test-pid",
+            timestamp=datetime.now(UTC),
+            payload=SettingUpdateBody(value="0", category="risk"),
+        )
+        with (
+            patch("snapper.config.settings_routes.get_settings", return_value=MagicMock()),
+            patch("snapper.config.settings_routes.get_settings_service", return_value=service),
+            pytest.raises(HTTPException) as refusal,
+        ):
+            await set_setting(
+                self._make_rest_request(),
+                LIVE_MAX_ORDER_NOTIONAL_EUR,
+                self._make_user(),
+                None,
+                request,
+            )
+        assert refusal.value.status_code == 422
 
     @pytest.mark.parametrize("mutation", ["set", "remove"])
     @pytest.mark.parametrize(

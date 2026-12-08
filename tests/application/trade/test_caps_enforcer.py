@@ -87,6 +87,7 @@ def _submission(
 ) -> TradeCommandSubmission:
     """Construct a minimal :class:`TradeCommandSubmission` for tests."""
     return TradeCommandSubmission(
+        execution_exchange="paper",
         user_public_id=user,
         operator_public_id="op-1",
         wallet_public_id="wallet-1",
@@ -663,6 +664,7 @@ def _ai_review_submission(
 ) -> TradeCommandSubmission:
     """Submission carrying ``ai_review_public_id`` so the enforcer publishes."""
     return TradeCommandSubmission(
+        execution_exchange="paper",
         user_public_id="user-1",
         operator_public_id="op-1",
         wallet_public_id="wallet-1",
@@ -1017,6 +1019,7 @@ class TestGuardWithAiReviewAttribution:
         repo.get_ai_review = AsyncMock()
         enforcer = TradingCapsEnforcer(cast(Repository, repo), _stub_pricing(), now=lambda: _NOW)
         empty_wallet = TradeCommandSubmission(
+            execution_exchange="paper",
             user_public_id=None,
             operator_public_id="op-1",
             wallet_public_id="",

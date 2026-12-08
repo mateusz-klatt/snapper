@@ -64,6 +64,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import SignalData
 from snapper.strategies.models import StrategyConfig
+from tests.helpers.live_admission import admitting_caps_enforcer
 
 _INSTRUMENT = "BTC-EUR"
 _WALLET = "8b60e3ff-eb15-4fcb-9159-aa751edbb28d"
@@ -236,6 +237,7 @@ def _signal(*, strength: float = _QUANTITY, grouped: bool = False) -> SignalData
 def _trader(config: _Config) -> TraderCoordinator:
     """Wire the real trader, repository and outbox without a broker socket."""
     trader = TraderCoordinator()
+    trader._caps_enforcer = admitting_caps_enforcer()
     trader.msg_publisher = MagicMock(spec=MessagePublisher)
     trader.msg_publisher.tracker = SequenceTracker()
     trader.msg_publisher.send = AsyncMock()
@@ -591,8 +593,7 @@ async def test_signal_listener_survives_ai_cap_refusal(
     """
     await _create(live_db, "process_btc", enabled=True)
     trader = _trader(live_db)
-    enforcer = trader._build_caps_enforcer()
-    assert enforcer is not None
+    enforcer = admitting_caps_enforcer()
     trader._caps_enforcer = enforcer
     guard = MagicMock()
     guard.return_value.__aenter__.side_effect = CapsViolationError("max_open_orders")
@@ -692,6 +693,7 @@ def _engine(
         wallet_public_id=_WALLET,
         repository=MagicMock(spec=SQLAlchemyRepository),
         outbox=MagicMock(spec=OutboxDispatcher),
+        caps_enforcer=admitting_caps_enforcer(),
         instrument_specs={
             _INSTRUMENT: (
                 spec

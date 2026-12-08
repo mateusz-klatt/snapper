@@ -1,4 +1,4 @@
-"""Seed operator-configurable AI principal limits. Revises 0077."""
+"""Seed operator-configurable AI principal limits. Revises 0078."""
 
 from collections.abc import Sequence
 from datetime import UTC
@@ -12,8 +12,8 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
-revision: str = "0078"
-down_revision: str | None = "0077"
+revision: str = "0079"
+down_revision: str | None = "0078"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -61,6 +61,7 @@ from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
 from snapper.strategies.process_wrapper import create_strategy_process
 from snapper.strategies.rsi import RSIReversion
+from tests.helpers.live_admission import admitting_caps_enforcer
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -130,6 +131,7 @@ def _spot_engine(spec_override: dict[str, object] | None = None) -> TradingEngin
         wallet_public_id=_WALLET,
         repository=repository,
         outbox=MagicMock(spec=OutboxDispatcher),
+        caps_enforcer=admitting_caps_enforcer(),
         instrument_specs={_SPOT_INSTRUMENT: spec},
     )
 
@@ -167,6 +169,7 @@ def _futures_engine(
         wallet_public_id=_WALLET,
         repository=repository,
         outbox=MagicMock(spec=OutboxDispatcher),
+        caps_enforcer=admitting_caps_enforcer(),
         instrument_specs={_FUTURES_INSTRUMENT: spec},
     )
 
@@ -311,6 +314,7 @@ async def wp4_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
 def _make_trader(fixture: _LiveFixture, topic: str) -> TraderCoordinator:
     """Wire a TraderCoordinator to the SQLite repository and outbox without broker sockets."""
     trader = TraderCoordinator()
+    trader._caps_enforcer = admitting_caps_enforcer()
     trader.msg_publisher = MagicMock(spec=MessagePublisher)
     trader.msg_publisher.tracker = SequenceTracker()
     trader.msg_publisher.send = AsyncMock()

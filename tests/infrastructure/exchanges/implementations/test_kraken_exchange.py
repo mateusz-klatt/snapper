@@ -46,6 +46,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.implementations import kraken as kr
 from snapper.infrastructure.exchanges.implementations.kraken import (
@@ -1665,6 +1666,93 @@ class TestKrakenExchangeClient:
         ):
             await kraken_client.create_order(request)
         add_order.assert_not_called()
+
+    @pytest.mark.parametrize("price", ["101.08", "101.10"])
+    def test_limit_notional_bound_refuses_upward_wire_rounding(
+        self, kraken_client: KrakenExchangeClient, price: str
+    ) -> None:
+        """Guard the approved limit against venue formatting.
+
+        Given: A normal live limit with an authorized price of 101.09.
+        When: Kraken CCXT formats a lower or higher price.
+        Then: Only the lower price can proceed to AddOrder.
+        """
+        submit = MagicMock(return_value={"id": "test-order"})
+        with patch.object(kraken_client._ccxt_client, "price_to_precision", return_value=price):
+            if price == "101.10":
+                with pytest.raises(OrderLimitPriceUnconfirmedError):
+                    kraken_client._submit_ccxt_bounded_limit("BTC/USD", 101.09, submit, exact=False)
+                submit.assert_not_called()
+            else:
+                assert kraken_client._submit_ccxt_bounded_limit(
+                    "BTC/USD", 101.09, submit, exact=False
+                ) == {"id": "test-order"}
+                submit.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        ("order_type", "amount", "forced_volume"),
+        [
+            (ExchangeOrderTypeEnum.LIMIT, 0.25, None),
+            (ExchangeOrderTypeEnum.LIMIT, 0.249999999, None),
+            (ExchangeOrderTypeEnum.LIMIT, 0.25, "0.25000001"),
+            (ExchangeOrderTypeEnum.MARKET, 0.25, "0.25000001"),
+            (ExchangeOrderTypeEnum.MARKET, 0.25, "invalid"),
+        ],
+    )
+    async def test_live_wire_volume_never_exceeds_checked_lots(
+        self,
+        kraken_client: KrakenExchangeClient,
+        order_type: ExchangeOrderTypeEnum,
+        amount: float,
+        forced_volume: str | None,
+    ) -> None:
+        """Audit the installed CCXT formatter and refuse an unsafe formatted amount.
+
+        Given: A checked amount at or below EUR 25 for a limit priced at EUR 100.
+        When: CCXT truncates the amount normally or unexpectedly enlarges it.
+        Then: Only the exact or smaller wire amount can reach AddOrder.
+        """
+        ccxt = kraken_client._ccxt_client
+        formatter = ccxt.amount_to_precision
+        markets = {
+            "BTC/EUR": {
+                "id": "XXBTZEUR",
+                "symbol": "BTC/EUR",
+                "precision": {"amount": 0.00000001, "price": 0.01},
+            }
+        }
+        request = ExchangeOrderRequest(
+            symbol="BTC-EUR",
+            side=OrderSideEnum.BUY,
+            type=order_type,
+            amount=amount,
+            price=100 if order_type is ExchangeOrderTypeEnum.LIMIT else None,
+            client_order_id="bounded-volume",
+            enforce_notional_bound=True,
+        )
+        with (
+            patch.object(ccxt, "markets", markets),
+            patch.object(
+                ccxt,
+                "amount_to_precision",
+                side_effect=(
+                    formatter if forced_volume is None else lambda _symbol, _amount: forced_volume
+                ),
+            ),
+            patch.object(
+                ccxt, "privatePostAddOrder", return_value={"result": {"txid": ["ok"]}}
+            ) as send,
+        ):
+            if forced_volume is None:
+                await kraken_client.create_order(request)
+                expected = "0.25" if amount == 0.25 else "0.24999999"
+                assert send.call_args.args[0]["volume"] == expected
+            else:
+                with pytest.raises(
+                    OrderNotionalWireBoundError, match="live_order_notional_cap_exceeded"
+                ):
+                    await kraken_client.create_order(request)
+                send.assert_not_called()
 
     async def test_exact_limit_price_refuses_unmapped_symbol_without_native_fallback(
         self, kraken_client: KrakenExchangeClient

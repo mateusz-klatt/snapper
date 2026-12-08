@@ -31,6 +31,7 @@ from sqlalchemy.exc import IntegrityError
 
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.plans import cancel_service
+from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
@@ -41,6 +42,8 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.ids import is_uuid7
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
 from snapper.data.models import Symbol
@@ -384,6 +387,71 @@ def _price_fields_for(order_type: str) -> dict[str, float]:
 
 class TestSubmitManualOrderTool:
     """Coverage for the ``submit_manual_order`` MCP tool."""
+
+    @pytest.mark.parametrize(
+        ("has_caps", "price"), [(False, 25100.0), (True, 25100.0), (True, 25000.0)]
+    )
+    async def test_live_submit_uses_wallet_and_principal_caps(
+        self, has_caps: bool, price: float
+    ) -> None:
+        """Check delegate and wallet caps before creating durable intent.
+
+        Given: A delegate order at or above the cap with or without a caps row.
+        When: The MCP tool receives the submit.
+        Then: Only the admitted quantity is written to both intent rows.
+        """
+        repo = AsyncMock()
+        _allow_wallet(repo)
+        repo.get_user_trading_caps.return_value = (
+            {
+                "max_open_orders": 2,
+                "max_daily_notional_usd": None,
+                "max_order_quantity_per_instrument": None,
+            }
+            if has_caps
+            else None
+        )
+        repo.get_active_setting_value.return_value = ("25", False)
+        repo.get_instrument_spec.return_value = {"lot_size": 0.00000001}
+        repo.get_active_instrument_valuation_metadata.return_value = {
+            "exchange": "kraken",
+            "base": "BTC",
+            "quote": "EUR",
+            "spec": None,
+        }
+        repo.resolve_source_instrument_public_id.return_value = {
+            "valuation_public_id": "inst-1",
+            "is_paper": False,
+            "mapped": False,
+        }
+        repo.count_user_open_commands.return_value = 0
+        repo.insert_execution_plan.return_value = (1, "plan-pid")
+        repo.insert_trade_command.return_value = (2, "cmd-pid")
+        server = _build_server(
+            repository=repo, caps_enforcer=TradingCapsEnforcer(repo, USDConverter(repo))
+        )
+        arguments = {
+            "exchange": "kraken",
+            "instrument": "BTC-EUR",
+            "instrument_public_id": "inst-1",
+            "side": "sell",
+            "order_type": "limit",
+            "quantity": 0.001000009,
+            "price": price,
+            "wallet_public_id": "wallet-1",
+            "idempotency_key": "test-eur-cap",
+        }
+        if price == 25000:
+            result = await call_raw_tool(server, "submit_manual_order", arguments)
+            assert result["command_public_id"] == "cmd-pid"
+            assert repo.insert_trade_command.await_args.args[0]["quantity"] == 0.001
+            assert repo.insert_execution_plan.await_args.args[0]["total_quantity"] == 0.001
+            return
+        reason = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED if has_caps else LIVE_CAPS_ROW_REQUIRED
+        with pytest.raises(ToolError, match=reason):
+            await call_raw_tool(server, "submit_manual_order", arguments)
+        repo.insert_execution_plan.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
 
     def _make_enforcer_admit(self) -> MagicMock:
         """Build an enforcer whose ``guard`` is a pass-through async ctx."""

@@ -44,6 +44,8 @@ from snapper.application.trade.execution_modifiers import venue_supports_reduce_
 from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -816,10 +818,10 @@ class TradingEngineService:
                would evade the rolling-notional and open-order
                history on every subsequent cap evaluation.
             2. caps_enforcer wired but no AI attribution →
-               ``guard_service_principal`` (existing audit-bypass
-               behaviour for non-AI strategy emits; still snapshots
-               the best-effort admission notional).
-            3. No caps_enforcer (test fixture) → direct insert.
+               ``guard_service_principal`` (applies the live wallet
+               order cap and snapshots the best-effort USD admission
+               notional).
+            3. No caps enforcer → direct insert for paper only.
 
         Args:
             submission: The constructed
@@ -855,6 +857,10 @@ class TradingEngineService:
                     insert_row, ownership=self._ownership
                 )
             return command_public_id
+        if self.exchange != ExchangeEnum.PAPER:
+            raise CapsViolationError(
+                LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Live caps enforcer unavailable"
+            )
         _, command_public_id = await repository.insert_trade_command(
             insert_row, ownership=self._ownership
         )
@@ -1225,9 +1231,11 @@ class TradingEngineService:
                     )
                     return None
             notional = await self._quote_oneshot_notional(side, quantity, policy, limit_price)
-        except CapsViolationError:
+        except CapsViolationError as exc:
             await self.refuse_claimed_oneshot_signal(
-                policy, provenance.signal_public_id, "caps-violation"
+                policy,
+                provenance.signal_public_id,
+                exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation",
             )
             raise
         result = await self._admit_oneshot_order(side, quantity, price, options, notional)
@@ -1271,6 +1279,7 @@ class TradingEngineService:
             price=None if limit_price is None else Decimal(str(limit_price)),
             source_surface="strategy",
             idempotency_key=None,
+            execution_exchange=self.exchange,
             ai_review_public_id=None,
             ai_review_dispatch_version=None,
         )
@@ -1374,6 +1383,7 @@ class TradingEngineService:
             price=None,
             source_surface="strategy",
             idempotency_key=None,
+            execution_exchange=self.exchange,
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
         )

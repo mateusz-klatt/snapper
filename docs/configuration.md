@@ -539,7 +539,7 @@ through the Settings API/UI:
 | `zmq_heartbeat_interval_ms` | `1000` | ZMQ heartbeat interval |
 | `recon_balance_threshold` | `1.0` | Absolute balance mismatch threshold for reconciliation warnings |
 
-Migration `0078` adds both limit settings under `ai_integration` in Settings.
+Migration `0079` adds both limit settings under `ai_integration` in Settings.
 The migration owns the initial rows and preserves existing values on upgrade.
 Fresh databases receive these rows before `db-seed` applies the profile.
 Changes apply on the next provisioning attempt. Lowering a limit leaves existing
@@ -582,6 +582,8 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | Key | Default | Description |
 | --- | ------- | ----------- |
 | `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. |
+| `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
+| `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 
 The executor interlock (`src/snapper/messaging/executors/base.py`) reads
 this setting fresh from the database on every non-paper submit — never
@@ -600,6 +602,31 @@ gets a durable `order_interlock_blocked` disposition and is then
 REJECTED, so a replayed frame can never execute after the mode later
 flips to `enabled`. Flipping to `enabled` is an explicit operator
 money-risk action.
+
+The database migration installs the two notional settings in the `risk`
+category. Live admission reads the applicable values fresh. A limit order
+uses the executable quantity and limit price. A market order uses the
+executable quantity and the latest one-minute mark increased by the
+configured buffer. The buffer defines the admission estimate. Actual
+market fills can exceed it. USD-quoted orders use fresh USD/EUR FX evidence.
+The mark and FX evidence may be at most five minutes old, measured from
+the end of the source interval or the current time for an open interval.
+
+The cap applies to the full notional after lot sizing, including leveraged
+orders, implicit shorts, and automated closes. Live orders with missing
+or invalid settings, unsupported terms, unavailable evidence, or a bound
+above the cap are refused with `live_order_notional_cap_exceeded`. A human
+or delegate also needs an active caps row with at least one configured
+submit cap, otherwise admission returns `live_caps_row_required`. The
+executor repeats these checks and records its refusal before publishing
+REJECTED. Paper venues are exempt from these live checks.
+
+The standalone `scripts/test_live_orders.py` probe requires
+`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
+proven EUR notional bound for each submit. It rejects orders whose
+instrument or price evidence cannot support the shared valuation.
+Walutomat verifies both signed form operands before sending. Kraken
+spot verifies CCXT volume and limit-price formatting before AddOrder.
 
 The one-shot round trip reads this same row. It claims a buy only while the
 mode is `enabled`. If the mode changes, or a halt is recorded for that

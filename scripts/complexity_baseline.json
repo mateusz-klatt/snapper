@@ -238,9 +238,6 @@
       "PlanExecutorService._apply_fill_update_locally": {
         "PLR0913": 6
       },
-      "PlanExecutorService._emit_trade_command": {
-        "PLR0913": 6
-      },
       "PlanExecutorService._log_decision": {
         "PLR0913": 8
       }

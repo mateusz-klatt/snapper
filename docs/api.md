@@ -1118,6 +1118,14 @@ GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0
 Create a manual order via a `manual_once` execution plan. Requires
 `create:orders` permission.
 
+Live submissions require a configured user trading-caps row for every
+role. A missing row or a row with every submit cap unset returns HTTP 422
+with `cap_type: live_caps_row_required`. The per-order EUR notional check
+uses the lot-rounded size and applies to the full notional, including
+leveraged orders. The route returns `cap_type: live_order_notional_cap_exceeded`
+when the order exceeds the bound or the bound cannot be established.
+See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
+
 **Request:**
 
 ```http
