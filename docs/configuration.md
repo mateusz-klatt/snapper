@@ -612,8 +612,12 @@ submit cap, otherwise admission returns `live_caps_row_required`. The
 executor repeats these checks and records its refusal before publishing
 REJECTED. Paper venues are exempt from these live checks.
 
-Standalone scripts that call venue clients directly, such as
-`scripts/test_live_orders.py`, operate outside Snapper's command pipeline.
+The standalone `scripts/test_live_orders.py` probe requires
+`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
+proven EUR notional bound for each submit. It rejects orders whose
+instrument or price evidence cannot support the shared valuation.
+Walutomat verifies both signed form operands before sending. Kraken
+spot verifies CCXT volume and limit-price formatting before AddOrder.
 
 The one-shot round trip reads this same row. It claims a buy only while the
 mode is `enabled`. If the mode changes, or a halt is recorded for that

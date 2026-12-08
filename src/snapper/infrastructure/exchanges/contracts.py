@@ -326,8 +326,8 @@ class ExchangeOrderRequest:
         prefer_quote_fee: Whether to request that fees be charged in the quote asset.
         preserve_limit_price: Whether to refuse a buy if the venue adapter cannot
             submit the exact authorized limit price.
-        enforce_limit_price_bound: Whether venue formatting must preserve the
-            limit price as a notional ceiling.
+        enforce_notional_bound: Whether venue formatting must preserve the
+            checked amount and limit price as ceilings.
     """
 
     symbol: str
@@ -345,7 +345,7 @@ class ExchangeOrderRequest:
     operator_public_id: str | None = None
     prefer_quote_fee: bool = False
     preserve_limit_price: bool = False
-    enforce_limit_price_bound: bool = False
+    enforce_notional_bound: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an order that cannot be correlated back to its command.

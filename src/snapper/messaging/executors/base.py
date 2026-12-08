@@ -168,6 +168,7 @@ from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
@@ -2673,7 +2674,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
             await self._publish_order_status(order, OrderEventEnum.SUBMITTED)
             exchange_order_id = await self._execute_live_order(order)
-        except LiveSubmitRefusalError as exc:
+        except (LiveSubmitRefusalError, OrderNotionalWireBoundError) as exc:
             await self._handle_interlock_blocked_submit(order, exc.reason)
             return
         except TradeCommandMaterialUnavailableError as exc:
@@ -4393,10 +4394,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             raise ValueError(f"{refusal.error_code}: {refusal.message}")
         await self._require_consistent_command_material(order)
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
-        order_request.enforce_limit_price_bound = (
-            exchange_name == ExchangeEnum.KRAKEN
-            and order_request.type is ExchangeOrderTypeEnum.LIMIT
-        )
+        order_request.enforce_notional_bound = exchange_name == ExchangeEnum.KRAKEN
         repository = self.repository
         if isinstance(repository, SQLAlchemyRepository):
             version = self.loaded_credential_revision()
@@ -4447,7 +4445,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self, request: ExchangeOrderRequest, error: OrderLimitPriceUnconfirmedError
     ) -> None:
         """Route an unproven wire price to the risk or one-shot refusal."""
-        if request.enforce_limit_price_bound and not request.preserve_limit_price:
+        if request.enforce_notional_bound and not request.preserve_limit_price:
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from error
         repository = self.repository
         if not isinstance(repository, SQLAlchemyRepository):

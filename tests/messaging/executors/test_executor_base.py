@@ -64,6 +64,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
 from snapper.infrastructure.network.egress_context import current_egress_identity
@@ -8407,10 +8408,19 @@ class TestDuplicateSubmitGuard:
         ex._execute_live_order.assert_not_awaited()
 
     @pytest.mark.parametrize(
-        ("price", "wire_refusal"), [(25_000.0, False), (25_001.0, False), (25_000.0, True)]
+        ("price", "wire_refusal"),
+        [
+            (25_000.0, None),
+            (25_001.0, None),
+            (25_000.0, OrderLimitPriceUnconfirmedError),
+            (25_000.0, OrderNotionalWireBoundError),
+        ],
     )
     async def test_live_executor_caps_full_leveraged_sell_before_venue(
-        self, monkeypatch: pytest.MonkeyPatch, price: float, wire_refusal: bool
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        price: float,
+        wire_refusal: type[OrderLimitPriceUnconfirmedError | OrderNotionalWireBoundError] | None,
     ) -> None:
         """Leverage and an unattributed sell do not reduce its EUR notional.
 
@@ -8426,7 +8436,7 @@ class TestDuplicateSubmitGuard:
             return_value=MagicMock(id="ex-live", db_order_id=None, db_order_public_id=None)
         )
         if wire_refusal:
-            submit.side_effect = OrderLimitPriceUnconfirmedError("Limit would round up")
+            submit.side_effect = wire_refusal("Wire terms would round up")
         status = AsyncMock(return_value=True)
         event = AsyncMock()
         executor.exchange_client = MagicMock(spec=MergedDummyClient, create_order=submit)
@@ -8465,7 +8475,7 @@ class TestDuplicateSubmitGuard:
             submitted = submit.await_args
             assert submitted is not None
             assert submitted.args[0].leverage == 5
-            assert submitted.args[0].enforce_limit_price_bound
+            assert submitted.args[0].enforce_notional_bound
         else:
             if wire_refusal:
                 submit.assert_awaited_once()
@@ -13013,6 +13023,7 @@ class TestVenueDuplicateIdRejectionDisposition:
         client = KrakenExchangeClient(api_key="test_key", api_secret="test_secret", sandbox=False)
         ccxt_client = MagicMock()
         ccxt_client.price_to_precision = MagicMock(side_effect=lambda _symbol, price: str(price))
+        ccxt_client.amount_to_precision = MagicMock(side_effect=lambda _symbol, amount: str(amount))
         ccxt_client.create_order.side_effect = venue_error
         client._ccxt_client = ccxt_client
         client.find_order_by_client_id = AsyncMock()
