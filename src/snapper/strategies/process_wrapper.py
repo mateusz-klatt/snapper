@@ -29,11 +29,12 @@ from snapper.utils.logging import set_log_context
 
 
 class _StrategyProcessScope(TypedDict, total=False):
-    """Optional wallet identity and live quantity cap for the wrapper."""
+    """Optional wallet identity and live quantity caps for the wrapper."""
 
     wallet_public_id: str
     operator_public_id: str
     max_order_base_qty: int | float | None
+    order_base_qty: int | float | None
 
 
 def _supervised_strategy_tasks(strategy: BaseStrategy | None) -> set[asyncio.Task[None]]:

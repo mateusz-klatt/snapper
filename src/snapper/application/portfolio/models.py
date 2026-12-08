@@ -58,7 +58,21 @@ class PortfolioTracker:
         """
         self.cash = cash
         self.positions: dict[str, PositionStateModel] = {}
+        self.contract_multipliers: dict[str, float] = {}
         self.turnover: float = 0.0
+
+    def set_contract_multiplier(self, instrument: str, multiplier: float) -> None:
+        """Register the base-asset contract multiplier for an instrument.
+
+        Args:
+            instrument: Symbol whose positions are denominated in contracts.
+            multiplier: Base-asset units represented by one contract.
+        """
+        self.contract_multipliers[instrument] = multiplier
+
+    def _contract_multiplier(self, instrument: str) -> float:
+        """Return the registered contract multiplier for an instrument."""
+        return self.contract_multipliers.get(instrument, 1.0)
 
     def position_qty(self, instrument: str) -> float:
         """Get current position quantity for an instrument.
@@ -82,7 +96,7 @@ class PortfolioTracker:
             Absolute notional value of position.
         """
         qty = self.position_qty(instrument)
-        return abs(qty) * price
+        return abs(qty) * self._contract_multiplier(instrument) * price
 
     def equity(self, prices: dict[str, float] | None = None) -> float:
         """Calculate total portfolio equity.
@@ -99,7 +113,7 @@ class PortfolioTracker:
             for inst, pos in self.positions.items():
                 px = prices.get(inst)
                 if px is not None:
-                    eq += pos.quantity * px
+                    eq += pos.quantity * self._contract_multiplier(inst) * px
         return eq
 
     def _clamp_cash(self) -> None:
@@ -165,7 +179,9 @@ class PortfolioTracker:
                 position quantity and cash.
         """
         pos = self.positions.setdefault(instrument, PositionStateModel())
-        self.turnover += size * price
+        multiplier = self._contract_multiplier(instrument)
+        unit_price = price * multiplier
+        self.turnover += size * unit_price
         signed_delta = size if side == TradeSideEnum.BUY else -size
         if position_delta is not None:
             signed_delta = position_delta
@@ -176,16 +192,16 @@ class PortfolioTracker:
         if is_increasing:
             self._increase_position(pos, position_size, price)
         else:
-            self._decrease_position(pos, position_size, price)
+            self._decrease_position(pos, position_size, price, multiplier)
         pos.quantity += signed_delta
         if abs(pos.quantity) < EPSILON_PICO:
             pos.quantity = 0.0
             pos.average_price = 0.0
         charged_fee = fee if cash_fee is None else cash_fee
         if side == TradeSideEnum.BUY:
-            self.cash -= size * price + charged_fee
+            self.cash -= size * unit_price + charged_fee
         else:
-            self.cash += size * price - charged_fee
+            self.cash += size * unit_price - charged_fee
         self._clamp_cash()
 
     @staticmethod
@@ -205,13 +221,19 @@ class PortfolioTracker:
             pos.average_price = fill_price
 
     @staticmethod
-    def _decrease_position(pos: PositionStateModel, fill_size: float, fill_price: float) -> None:
+    def _decrease_position(
+        pos: PositionStateModel,
+        fill_size: float,
+        fill_price: float,
+        multiplier: float = 1.0,
+    ) -> None:
         """Realize PnL and handle overshoot for a position-decreasing fill.
 
         Args:
             pos: Current position state.
             fill_size: Unsigned fill quantity.
             fill_price: Fill execution price.
+            multiplier: Base-asset contract multiplier for realized PnL.
         """
         close_qty = min(fill_size, abs(pos.quantity))
         overshoot = fill_size - close_qty
@@ -219,6 +241,6 @@ class PortfolioTracker:
             pnl_per_unit = fill_price - pos.average_price
             if pos.quantity < 0:
                 pnl_per_unit = pos.average_price - fill_price
-            pos.realized_pnl += close_qty * pnl_per_unit
+            pos.realized_pnl += close_qty * multiplier * pnl_per_unit
         if overshoot > EPSILON_PICO:
             pos.average_price = fill_price

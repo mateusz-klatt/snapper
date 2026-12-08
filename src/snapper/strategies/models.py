@@ -10,6 +10,7 @@ from dataclasses import field
 from datetime import datetime
 from typing import Any
 
+from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.strategy_order_cap import validate_strategy_order_cap
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
@@ -25,7 +26,7 @@ class StrategySignal:
     Attributes:
         instrument: The trading instrument symbol.
         side: Trade direction ('buy' or 'sell').
-        strength: Signal strength from 0.0 to 1.0.
+        strength: Paper strength from 0.0 to 1.0 or a live target in base-asset units.
         reason: Human-readable reason for the signal.
         price: Price at which signal was generated.
         timestamp: When the signal was generated (UTC datetime).
@@ -77,6 +78,7 @@ class StrategyConfig:
             populated, process routes validate it against the launching
             principal's ``operator_public_ids``.
         max_order_base_qty: Maximum base-asset quantity per live order.
+        order_base_qty: Target base-asset quantity per strategy order.
     """
 
     name: str
@@ -88,6 +90,7 @@ class StrategyConfig:
     wallet_public_id: str = ""
     operator_public_id: str = ""
     max_order_base_qty: int | float | None = None
+    order_base_qty: int | float | None = None
 
     @staticmethod
     def _is_paper_or_replay(topic: str) -> bool:
@@ -137,6 +140,7 @@ class StrategyConfig:
         self._validate_output_instruments()
         self._validate_paper_inputs()
         validate_strategy_order_cap(self.exchange, self.max_order_base_qty)
+        resolve_configured_order_base_qty(self.order_base_qty, self.params, self.max_order_base_qty)
 
     def _validate_output_instruments(self) -> None:
         """Validate that output instruments are tradeable on the configured exchange.

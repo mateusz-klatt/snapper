@@ -23,8 +23,10 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from functools import cached_property
 from typing import Any
+from typing import Literal
 from typing import cast
 from typing import get_args
 from uuid import uuid7
@@ -52,7 +54,9 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.process_manager.models import RegisterableProcess
@@ -75,6 +79,7 @@ from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import FillProjection
+from snapper.application.trade.trade_service import PositionProjection
 from snapper.application.trade.trade_service import ShardState
 from snapper.application.trade.trade_service import TradeService
 from snapper.config.settings import AppSettings
@@ -222,10 +227,38 @@ def _compute_pending_boundaries(
 
 _ACCRUAL_POLL_SECONDS: float = 60.0
 
-_FUNDING_TYPE_TO_ACCRUAL_TYPE: dict[str, str] = {
+_FUNDING_TYPE_TO_ACCRUAL_TYPE: dict[str, Literal["funding", "rollover", "borrow"]] = {
     "spot_margin_rollover": "rollover",
     "perpetual_funding": "funding",
 }
+
+
+def _projection_calc_version(exchange: str) -> int:
+    """Return the checkpoint fold version for an execution venue."""
+    if exchange == ExchangeEnum.KRAKEN_FUTURES:
+        return FUTURES_PROJECTION_CALC_VERSION
+    return PROJECTION_CALC_VERSION
+
+
+def _funding_charge(
+    exchange: str, spec: InstrumentSpecRow, position: PositionProjection, rate: float
+) -> tuple[float, float] | None:
+    """Calculate quote notional and signed funding using explicit contract terms."""
+    mark_price = position.entry_price or 0.0
+    short_perpetual = spec["funding_type"] == "perpetual_funding" and position.position_qty < 0
+    if exchange != ExchangeEnum.KRAKEN_FUTURES:
+        notional = abs(position.position_qty) * mark_price
+        return notional, notional * (-rate if short_perpetual else rate)
+    multiplier = linear_contract_size(
+        spec["quantity_unit"], spec.get("contract_payoff_model"), spec["contract_size"]
+    )
+    if multiplier is None:
+        return None
+    contract_notional = (
+        abs(Decimal(str(position.position_qty))) * multiplier * Decimal(str(mark_price))
+    )
+    charge = contract_notional * Decimal(str(rate))
+    return float(contract_notional), float(-charge if short_perpetual else charge)
 
 
 @dataclass(frozen=True)
@@ -1158,6 +1191,7 @@ class TraderCoordinator(RegisterableProcess):
         if delta_events is None:
             return None
         await self._validate_checkpoint_delta(context, checkpoint, delta_events)
+        await self._resolve_contract_fill_units(delta_events)
         self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events)
         self._checkpoint_recovered_shard_keys.add(shard_key)
         if context.wallet_public_id:
@@ -1195,17 +1229,18 @@ class TraderCoordinator(RegisterableProcess):
     ) -> bool:
         """Apply the checkpoint calculation-version recovery policy."""
         version = checkpoint["projection_calc_version"]
+        current_version = _projection_calc_version(context.exchange)
         genuine_integer = isinstance(version, int) and not isinstance(version, bool)
-        if genuine_integer and version == PROJECTION_CALC_VERSION:
+        if genuine_integer and version == current_version:
             return True
-        known_older = version is None or (genuine_integer and 0 < version < PROJECTION_CALC_VERSION)
+        known_older = version is None or (genuine_integer and 0 < version < current_version)
         if known_older and not await self._checkpoint_shard_has_accruals(
             context, checkpoint["checkpoint_at"]
         ):
             logger.warning(
                 f"ZMQTrader: checkpoint {context.shard_key} uses projection calc "
                 f"version {version!r}; replaying the authoritative ledger under "
-                f"current version {PROJECTION_CALC_VERSION}"
+                f"current version {current_version}"
             )
             return False
         reason = (
@@ -1744,6 +1779,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"overlaying unattributed fills"
             )
             return False
+        await self._resolve_contract_fill_units(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         self.trade_service.overlay_fill_state(context.shard_key, projection)
         self._consumed_venue_event_watermarks[context.shard_key] = (
@@ -1977,6 +2013,7 @@ class TraderCoordinator(RegisterableProcess):
         Unsupported histories retain the strict fill-only comparison and the
         existing accrual-certainty refusal.
         """
+        await self._resolve_contract_fill_units(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         try:
             repository = cast(SQLAlchemyRepository, self.repository)
@@ -2254,6 +2291,7 @@ class TraderCoordinator(RegisterableProcess):
         if resolved_engine is None:
             return False
         engine, created = resolved_engine
+        await self._resolve_contract_fill_units(context.events)
         self._apply_gap_recovery(context, engine, created=created)
         return True
 
@@ -3192,6 +3230,7 @@ class TraderCoordinator(RegisterableProcess):
             for offset, fill_row in enumerate(fills)
         ]
         if self._fill_events_sound(replay_events):
+            await self._resolve_contract_fill_units(replay_events)
             return replay_events
         logger.warning(
             f"ZMQTrader: {shard_key} execution-replay bucket carries malformed or "
@@ -4297,6 +4336,8 @@ class TraderCoordinator(RegisterableProcess):
         if not paper:
             sizing["quantity_unit"] = spec.get("quantity_unit")
             sizing["native_order_quantity_unit"] = spec.get("native_order_quantity_unit")
+            sizing["contract_size"] = spec.get("contract_size")
+            sizing["contract_payoff_model"] = spec.get("contract_payoff_model")
 
     async def _create_engine_for_recovery(
         self,
@@ -4753,7 +4794,11 @@ class TraderCoordinator(RegisterableProcess):
         if fill.status == FillStatusEnum.FILLED:
             self._retire_rearmable_cid(fill.client_order_id)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
-        applied = engine.apply_fill(engine_fill)
+        venue_event = self._live_fill_event(fill, engine)
+        await self._resolve_contract_fill_units([venue_event])
+        applied = engine.apply_fill(
+            engine_fill, contract_size=venue_event.get("linear_contract_size")
+        )
         if applied:
             logger.info(
                 f"ZMQTrader: Fill applied - {fill.client_order_id} "
@@ -4761,7 +4806,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"{fill.instrument} on {parsed.exchange} "
                 f"(pos={engine.position_qty:.6f}, status={fill.status})"
             )
-            await self._sync_fill_to_trade_service(fill, engine)
+            await self._sync_fill_to_trade_service(fill, engine, venue_event)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
@@ -5075,12 +5120,11 @@ class TraderCoordinator(RegisterableProcess):
             )
 
     async def _sync_fill_to_trade_service(
-        self, fill: ExecutionData, engine: TradingEngineService
+        self, fill: ExecutionData, engine: TradingEngineService, venue_event: VenueEventRow
     ) -> None:
         """Shadow-write fill to TradeService and persist checkpoint.
 
-        Constructs a VenueEventRow-like dict from the ZMQ ExecutionData,
-        applies it to TradeService, syncs the
+        Applies the enriched venue event to TradeService, syncs the
         position cycle lifecycle to DB, and writes a checkpoint for
         durable recovery. ``old_qty`` is sampled BEFORE
         :meth:`TradeService.apply_venue_event` and ``new_qty`` AFTER so
@@ -5090,10 +5134,10 @@ class TraderCoordinator(RegisterableProcess):
         Args:
             fill: Execution fill data from ZMQ.
             engine: Engine that processed the fill (for shard_key).
+            venue_event: Fill economics with contract terms resolved where required.
         """
         shard_key = engine._shard_key
         old_qty = self.trade_service.get_position(shard_key).position_qty
-        venue_event = self._live_fill_event(fill, engine)
         await self._resolve_live_fill_aliases(venue_event)
         self.trade_service.apply_venue_event(venue_event)
         await self._project_paired_execution_leg_fill(fill, venue_event)
@@ -5101,6 +5145,35 @@ class TraderCoordinator(RegisterableProcess):
         new_qty = pos.position_qty
         await self._sync_position_cycle_on_fill(engine, old_qty, new_qty, fill)
         await self._persist_checkpoint(shard_key, consumed_fill=fill)
+
+    async def _resolve_contract_fill_units(self, events: list[VenueEventRow]) -> None:
+        """Attach linear contract terms effective at each futures fill's venue time."""
+        for event in events:
+            if (
+                event["exchange"] != ExchangeEnum.KRAKEN_FUTURES
+                or event["event_type"] != "fill_observed"
+            ):
+                continue
+            as_of = event["venue_timestamp"] or event["received_at"]
+            instrument = event["instrument"]
+            public_id = await self.repository.get_instrument_public_id_by_symbol(
+                native_symbol=instrument, exchange=ExchangeEnum.KRAKEN_FUTURES, as_of=as_of
+            )
+            spec = (
+                await self.repository.get_instrument_spec(public_id, as_of=as_of)
+                if public_id
+                else None
+            )
+            multiplier = (
+                linear_contract_size(
+                    spec["quantity_unit"], spec.get("contract_payoff_model"), spec["contract_size"]
+                )
+                if spec is not None
+                else None
+            )
+            if multiplier is None:
+                raise ValueError(f"Missing linear contract terms for {instrument} at {as_of}")
+            event["linear_contract_size"] = multiplier
 
     async def _engine_fill_with_durable_alias(
         self, fill: ExecutionData, engine: TradingEngineService
@@ -5870,7 +5943,7 @@ class TraderCoordinator(RegisterableProcess):
         opened_at = snap.get("position_opened_at")
         return {
             "shard_key": shard_key,
-            "projection_calc_version": PROJECTION_CALC_VERSION,
+            "projection_calc_version": _projection_calc_version(shard_key.partition(".")[0]),
             "wallet_public_id": wallet_public_id,
             "operator_public_id": operator_public_id,
             "position_qty": cast(float, snap["position_qty"]),
@@ -6844,38 +6917,39 @@ class TraderCoordinator(RegisterableProcess):
         self,
         engine: TradingEngineService,
         instrument_public_id: str,
-        spec: Any,
-        accrual_type: str,
+        spec: InstrumentSpecRow,
+        accrual_type: Literal["funding", "rollover", "borrow"],
         boundary: datetime,
-        position: Any,
+        position: PositionProjection,
         now: datetime,
     ) -> None:
         """Apply a model boundary only when native postings are not required."""
-        if self._requires_native_rollover(engine, spec["funding_type"]):
+        funding_type = spec["funding_type"]
+        if funding_type is None or self._requires_native_rollover(engine, funding_type):
             return
         direction = "long" if position.position_qty > 0 else "short"
-        rate_direction = "both" if spec["funding_type"] == "perpetual_funding" else direction
+        rate_direction = "both" if funding_type == "perpetual_funding" else direction
+        rate_as_of = (
+            boundary if funding_type == "perpetual_funding" else position.position_opened_at
+        )
+        if rate_as_of is None:
+            return
         rate_rows = await self.repository.get_funding_rates(
             instrument_public_id=instrument_public_id,
             exchange=engine.exchange,
-            rate_type=spec["funding_type"],
+            rate_type=funding_type,
             direction=rate_direction,
-            as_of=(
-                boundary
-                if spec["funding_type"] == "perpetual_funding"
-                else position.position_opened_at
-            ),
+            as_of=rate_as_of,
             range_end=boundary,
         )
         if not rate_rows:
             return
         rate_row = rate_rows[-1]
-        mark_price = position.entry_price or 0.0
-        notional = abs(position.position_qty) * mark_price
-        if spec["funding_type"] == "perpetual_funding":
-            signed_charge = notional * rate_row["rate"] * (1 if position.position_qty > 0 else -1)
-        else:
-            signed_charge = notional * rate_row["rate"]
+        charge = _funding_charge(engine.exchange, spec, position, rate_row["rate"])
+        if charge is None:
+            logger.warning(f"Cannot value funding for {engine._shard_key} without linear terms")
+            return
+        notional, signed_charge = charge
         row: AccrualLedgerInsertRow = {
             "instrument_public_id": instrument_public_id,
             "mode": engine.mode,
@@ -6910,7 +6984,7 @@ class TraderCoordinator(RegisterableProcess):
                 instrument=engine.instrument,
                 exchange=engine.exchange,
                 mode=engine.mode,
-                accrual_type=cast(Any, accrual_type),
+                accrual_type=accrual_type,
                 accrued_at=boundary,
                 amount=signed_charge,
                 amount_asset=rate_row["notional_asset"],
@@ -7129,7 +7203,10 @@ class TraderCoordinator(RegisterableProcess):
         """Run live admission before creating any paired-execution group."""
         engine = await self._get_or_create_signal_engine(signal, context)
         price = cast(float, signal.price)
-        desired_units = signal.strength if signal.side == TradeSideEnum.BUY else -signal.strength
+        raw_strength: float | Decimal = (
+            signal.strength if context.exchange == ExchangeEnum.PAPER else signal.strength_decimal
+        )
+        desired_units = raw_strength if signal.side == TradeSideEnum.BUY else -raw_strength
         options: StrategySignalOrderOptions = {
             "ai_review_public_id": signal.ai_review_public_id,
             "ai_review_dispatch_version": signal.ai_review_dispatch_version,

@@ -8,6 +8,7 @@ import time
 import warnings
 from collections.abc import Callable
 from collections.abc import Coroutine
+from dataclasses import replace
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -4464,6 +4465,51 @@ def strategy(coint_strategy_config: StrategyConfig) -> CointegrationPairs:
     return CointegrationPairs(config=coint_strategy_config)
 
 
+@pytest.mark.parametrize("beta", [1.01, 0.0, float("nan")])
+@pytest.mark.parametrize("instrument", ["BTC-USD", "ETH-USD"])
+def test_cointegration_rejects_entire_paper_entry_for_invalid_hedge(
+    strategy: CointegrationPairs, beta: float, instrument: str
+) -> None:
+    """Reject the pair before its first leg can escape the paper ceiling.
+
+    Given: Buffered leg prices and a beta that cannot produce an admissible paper hedge.
+    When: Either leg triggers an entry.
+    Then: No signal group is returned and the spread position remains flat.
+    """
+    strategy.beta = beta
+    prefill_candle_buffer(strategy, "BTC-USD", [50_000.0])
+    prefill_candle_buffer(strategy, "ETH-USD", [3_000.0])
+    assert strategy._generate_signal_from_zscore(3.0, instrument, 50_000.0) is None
+    assert strategy._position is None
+
+
+def test_cointegration_live_hedge_scales_configured_base_target(
+    coint_strategy_config: StrategyConfig,
+) -> None:
+    """Size both live legs in base units while retaining the configured hedge ratio.
+
+    Given: A 2.5-base configured target and a hedge ratio of 0.05.
+    When: The primary leg triggers a spread entry.
+    Then: The two targets are 2.5 and 0.125 base units, respectively.
+    """
+    strategy = CointegrationPairs(
+        replace(
+            coint_strategy_config,
+            inputs=["market.kraken.BTC-USD.candles.1h", "market.kraken.ETH-USD.candles.1h"],
+            exchange="kraken",
+            max_order_base_qty=3,
+            order_base_qty=2.5,
+        )
+    )
+    prefill_candle_buffer(strategy, "ETH-USD", [3_000.0])
+    signals = strategy._generate_signal_from_zscore(3.0, "BTC-USD", 50_000.0)
+    assert signals is not None
+    assert [(signal.instrument, Decimal(str(signal.strength))) for signal in signals] == [
+        ("BTC-USD", Decimal("2.5")),
+        ("ETH-USD", Decimal("0.125")),
+    ]
+
+
 class TestCointegrationInitialization:
     """Test suite for CointegrationPairs initialization."""
 
@@ -5437,25 +5483,46 @@ async def test_macd_insufficient_data(macd_strategy: MACDCrossover) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exchange, expected", [("paper", Decimal("0.3")), ("kraken", Decimal("2.5"))]
+)
 async def test_macd_bullish_crossover(
-    macd_strategy: MACDCrossover, monkeypatch: pytest.MonkeyPatch
+    macd_strategy: MACDCrossover,
+    monkeypatch: pytest.MonkeyPatch,
+    exchange: OrderExchange,
+    expected: Decimal,
 ) -> None:
     """Verify bullish crossover with fixture.
 
     Given: MACD histogram goes from negative to positive,
     When: Crossover detected,
-    Then: Buy signal generated.
+    Then: The BUY envelope carries the paper fraction or the configured live base quantity.
     """
     closes = [100.0 + i * 0.5 for i in range(50)]
-    monkeypatch.setattr("snapper.strategies.macd.macd", _stub_macd_sequence([-0.2, 0.3]))
-    prefill_candle_buffer(macd_strategy, INSTRUMENT_BTC, closes)
-    first = await feed_bar_to_strategy(macd_strategy, INSTRUMENT_BTC, 125.0)
+    macd_strategy = MACDCrossover(
+        replace(macd_strategy.config, exchange=exchange, max_order_base_qty=3, order_base_qty=2.5)
+    )
+    monkeypatch.setattr("snapper.strategies.macd.macd", _stub_macd_sequence([-0.2, 0.03]))
+    prefill_candle_buffer(macd_strategy, "BTC-USD", closes)
+    first = await feed_bar_to_strategy(macd_strategy, "BTC-USD", 125.0)
     assert first is None
-    signal = await feed_bar_to_strategy(macd_strategy, INSTRUMENT_BTC, 125.5)
+    signal = await feed_bar_to_strategy(macd_strategy, "BTC-USD", 125.5)
     assert signal is not None
-    assert signal.instrument == INSTRUMENT_BTC
+    assert signal.instrument == "BTC-USD"
     assert signal.side == "buy"
-    assert 0.0 <= signal.strength <= 1.0
+    await _assert_emitted_strength(macd_strategy, signal, expected)
+
+
+async def _assert_emitted_strength(
+    strategy: BaseStrategy, signal: StrategySignal, expected: Decimal
+) -> None:
+    """Check the exact wire strength produced by the real emission path."""
+    publisher = MagicMock(tracker=SequenceTracker(), send=AsyncMock())
+    strategy.msg_publisher = publisher
+    set_frame_provenance("live", None, None)
+    await strategy.emit_signal(signal)
+    topic, envelope = publisher.send.call_args.args
+    assert SignalData.model_validate_json(envelope.publish_to(topic)).strength_decimal == expected
 
 
 @pytest.mark.asyncio
@@ -5838,19 +5905,45 @@ class TestRSIReversion:
         assert strategy._cool == {}
 
     @pytest.mark.asyncio
-    async def test_buy_signal_oversold(self, strategy: RSIReversion) -> None:
+    @pytest.mark.parametrize(
+        "exchange, configured, expected",
+        [
+            ("paper", None, Decimal(1)),
+            ("kraken", 2.5, Decimal("2.5")),
+            ("kraken", None, None),
+            ("kraken", 9_007_199_254_740_993, None),
+        ],
+    )
+    async def test_buy_signal_oversold(
+        self,
+        config: StrategyConfig,
+        exchange: OrderExchange,
+        configured: int | float | None,
+        expected: Decimal | None,
+    ) -> None:
         """Verify oversold generates buy signal.
 
         Given: Declining prices,
         When: RSI below lower threshold,
-        Then: Buy signal with strength 1.0.
+        Then: The envelope carries paper strength or the exact live base target, with unsafe live entries suppressed.
         """
         closes = [100.0] * 10 + [95.0, 90.0, 85.0, 80.0, 75.0]
+        strategy = RSIReversion(
+            replace(
+                config,
+                exchange=exchange,
+                max_order_base_qty=configured or 3,
+                order_base_qty=configured,
+            )
+        )
         signal = await feed_closes_to_strategy(strategy, TEST_INSTRUMENT, closes)
+        if expected is None:
+            assert signal is None
+            return
         assert signal is not None
         assert signal.instrument == TEST_INSTRUMENT
         assert signal.side == "buy"
-        assert signal.strength == pytest.approx(1.0)
+        await _assert_emitted_strength(strategy, signal, expected)
         assert "RSI" in signal.reason
         assert "period=14" in signal.reason
 
