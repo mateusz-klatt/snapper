@@ -1,4 +1,4 @@
-"""AI researcher principal provisioning.
+"""AI researcher principal lifecycle management.
 
 Researcher creation intentionally persists only authentication identity
 and token inventory rows. It does not create trading caps, operator
@@ -15,6 +15,7 @@ from uuid import uuid7
 
 import bcrypt
 from loguru import logger
+from sqlalchemy import and_
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,20 +28,23 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import hash_token
+from snapper.config.ai_principal_limits import RESEARCHER_LIMIT
+from snapper.config.ai_principal_limits import load_ai_principal_limit
 from snapper.data.models import User
 from snapper.data.models import UserActiveToken
 from snapper.data.repository import Repository
 from snapper.data.repository import where_active
+from snapper.data.repository import where_active_now
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _RESEARCHERS_TOPIC = "ai_researchers"
 
-MAX_AI_RESEARCHERS_PER_OWNER: int = 2
-"""Maximum number of active researchers owned by one operator.
+_ACTIVE_RESEARCHER_IDENTITY = and_(User.role == UserRole.AI_RESEARCHER.value, User.is_active)
+"""Identify active researcher users for lifecycle reads and owner quotas."""
 
-Two slots allow one live principal and one overlapping credential or
-model rotation while bounding credential proliferation.
-"""
+
+class ResearcherNotFoundError(Exception):
+    """Raised when an active researcher is absent from the requested scope."""
 
 
 class ResearcherProliferationError(Exception):
@@ -52,7 +56,7 @@ class InvalidResearcherOwnerPrincipalError(Exception):
 
 
 class ResearcherService:
-    """Provision research-only automation principals."""
+    """Provision and read research-only automation principals."""
 
     _owner_locks: ClassVar[dict[str, asyncio.Lock]] = {}
 
@@ -106,8 +110,8 @@ class ResearcherService:
         Raises:
             InvalidResearcherOwnerPrincipalError: If the owner has no stable
                 user public identifier.
-            ResearcherProliferationError: If the owner already has two active
-                researcher principals.
+            ResearcherProliferationError: If the owner reaches their configured
+                active researcher limit.
             PermissionScopeError: If the requested token scope exceeds the
                 AI researcher role ceiling.
         """
@@ -180,6 +184,7 @@ class ResearcherService:
                 created_by_user_public_id=owner.user_public_id,
                 created_at=researcher_user.created_at,
                 is_active=researcher_user.is_active,
+                token_expires_at=token.expires_at,
             )
         logger.info(
             "create_researcher: owner={} researcher={} username={}",
@@ -192,6 +197,72 @@ class ResearcherService:
             access_token=token.access_token,
             expires_in=token.expires_in,
         )
+
+    async def list_researchers(self, owner_public_id: str | None) -> list[ResearcherRead]:
+        """List active researchers in a creator scope or the global read scope.
+
+        Args:
+            owner_public_id: Creator identity, or None for a globally authorized reader.
+
+        Returns:
+            Token-free projections ordered newest first.
+        """
+        return await self._read_researchers(owner_public_id)
+
+    async def get_researcher(self, public_id: str, owner_public_id: str | None) -> ResearcherRead:
+        """Fetch an active researcher in the same scope as the list.
+
+        Args:
+            public_id: Stable researcher identity.
+            owner_public_id: Creator identity, or None for a globally authorized reader.
+
+        Returns:
+            Token-free projection for the requested researcher.
+
+        Raises:
+            ResearcherNotFoundError: If the researcher is absent or out of scope.
+        """
+        researchers = await self._read_researchers(owner_public_id, public_id)
+        if not researchers:
+            raise ResearcherNotFoundError(public_id)
+        return researchers[0]
+
+    async def _read_researchers(
+        self, owner_public_id: str | None, public_id: str | None = None
+    ) -> list[ResearcherRead]:
+        """Query active researchers and the expiry of their latest unrevoked access tokens."""
+        expiry = (
+            select(func.max(UserActiveToken.expires_at))
+            .where(
+                UserActiveToken.user_public_id == User.public_id,
+                UserActiveToken.token_type == TOKEN_TYPE_ACCESS,
+                UserActiveToken.revoked_at.is_(None),
+            )
+            .scalar_subquery()
+        )
+        stmt = select(User, expiry).where(
+            _ACTIVE_RESEARCHER_IDENTITY,
+            *where_active_now(User),
+        )
+        if owner_public_id is not None:
+            self._guard_owner(owner_public_id)
+            stmt = stmt.where(User.created_by_user_public_id == owner_public_id)
+        if public_id is not None:
+            stmt = stmt.where(User.public_id == public_id)
+        async with self.repository.session() as session:
+            rows = await session.execute(stmt.order_by(User.created_at.desc(), User.public_id))
+            return [
+                ResearcherRead(
+                    public_id=user.public_id,
+                    username=user.username,
+                    label=user.username.removeprefix("ai-research-").rsplit("-", 1)[0],
+                    created_by_user_public_id=user.created_by_user_public_id or "",
+                    created_at=user.created_at,
+                    is_active=user.is_active,
+                    token_expires_at=expires_at,
+                )
+                for user, expires_at in rows.all()
+            ]
 
     @staticmethod
     async def _guard_proliferation(session: AsyncSession, owner_public_id: str) -> None:
@@ -222,16 +293,16 @@ class ResearcherService:
             .select_from(User)
             .where(
                 User.created_by_user_public_id == owner_public_id,
-                User.role == UserRole.AI_RESEARCHER.value,
-                User.is_active,
+                _ACTIVE_RESEARCHER_IDENTITY,
                 User.known_to > now,
             )
         )
         current_count = (await session.execute(count_stmt)).scalar_one()
-        if current_count >= MAX_AI_RESEARCHERS_PER_OWNER:
+        limit = await load_ai_principal_limit(session, RESEARCHER_LIMIT)
+        if current_count >= limit:
             raise ResearcherProliferationError(
                 f"Operator {owner_public_id} already owns {current_count} active "
-                f"AI researchers (limit {MAX_AI_RESEARCHERS_PER_OWNER}). Deactivate an "
+                f"AI researchers (limit {limit}). Deactivate an "
                 "existing researcher before creating a new one."
             )
 

@@ -29,9 +29,11 @@ from snapper.auth.routes import router
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.responses import LoginResponse
 from snapper.auth.schemas.responses import RefreshResponse
+from snapper.auth.schemas.responses import UserDirectoryResponse
 from snapper.auth.schemas.responses import UserListResponse
 from snapper.auth.schemas.responses import UserResponse
 from snapper.auth.schemas.tokens import TokenClaims
+from snapper.auth.schemas.user import UserDirectoryProfile
 from snapper.auth.schemas.user import UserProfile
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import TOKEN_TYPE_REFRESH
@@ -329,7 +331,15 @@ async def test_readable_profile_lists_apply_the_same_legacy_contract(
     principal = AuthPrincipal(username="auditor", role=UserRole.AUDITOR)
     profiles = [_profile(role) for role in UserRole]
     service = Mock()
-    service.get_all_users = AsyncMock(return_value=profiles)
+    service.get_all_users = AsyncMock(
+        return_value=[
+            UserDirectoryProfile.model_validate(
+                profile.model_dump(exclude={"delegate_public_id"})
+                | {"has_active_delegate_registration": False}
+            )
+            for profile in profiles
+        ]
+    )
     service.list_desk_members = AsyncMock(return_value=profiles)
     monkeypatch.setattr("snapper.auth.routes.get_user_service", Mock(return_value=service))
     app = _app(Mock())
@@ -339,7 +349,8 @@ async def test_readable_profile_lists_apply_the_same_legacy_contract(
             path, headers={"user-agent": _OBSERVED_LEGACY_UA if legacy else _CHROME_UA}
         )
     assert response.status_code == 200, response.text
-    projected = UserListResponse.model_validate_json(response.text).payload
+    envelope = UserListResponse if path.endswith("/members") else UserDirectoryResponse
+    projected = envelope.model_validate_json(response.text).payload
     expected = [
         UserRole.VIEWER if legacy and role is UserRole.AUDITOR else role for role in UserRole
     ]

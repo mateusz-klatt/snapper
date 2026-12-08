@@ -1019,6 +1019,12 @@ async def test_seed_rejects_a_database_behind_schema_head(
         "UPDATE settings SET updated_by = 'tester' WHERE key = 'live_trading_mode'",
         "UPDATE settings SET known_to = '2030-01-01 00:00:00+00:00' WHERE key = 'ui_origin'",
         "UPDATE settings SET value = 'not-a-token' WHERE key = 'gemini_api_key'",
+        "UPDATE settings SET value = '6' WHERE key = 'max_ai_researchers_per_owner'",
+        "DELETE FROM settings WHERE key = 'max_ai_delegates_per_owner'",
+        (
+            "UPDATE settings SET session_id = (SELECT session_id FROM settings "
+            "WHERE key = 'live_max_order_notional_eur') WHERE category = 'ai_integration'"
+        ),
         "UPDATE symbols SET base = 'XBT' WHERE native_symbol = 'BTC-USD'",
         (
             "UPDATE symbols SET known_to = '2030-01-01 00:00:00+00:00' "

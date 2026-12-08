@@ -76,8 +76,12 @@ from snapper.auth.tokens import WebSocketTokenRotator
 from snapper.auth.user_service import UserService
 from snapper.auth.websocket_auth import WebSocketAuthManager
 from snapper.config import settings
+from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
+from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.repository import DatabaseRepository
@@ -485,8 +489,13 @@ def _sqlite_contract_rows(
 
 
 def _require_fresh_seed_fixture(db_path: Path) -> None:
-    """Verify an isolated SQLite copy exactly matches the resolved dev seed."""
+    """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
+
+    Migrations 0078 and 0079 insert the risk and AI limit rows before the
+    profile runs. The seed loader keeps them if the profile repeats their keys.
+    """
     profile = load_seed_profile("dev")
+    migrated_setting_keys = AI_PRINCIPAL_LIMIT_KEYS | LIVE_NOTIONAL_DEFAULTS.keys()
     declared_wallets = profile.wallets
     expected_wallets = Counter(
         (
@@ -705,6 +714,43 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                 1,
             )
             for setting in profile.settings
+            if setting.key not in migrated_setting_keys
+        )
+        + Counter(
+            {
+                (
+                    LIVE_MAX_ORDER_NOTIONAL_EUR,
+                    LIVE_NOTIONAL_DEFAULTS[LIVE_MAX_ORDER_NOTIONAL_EUR],
+                    "risk",
+                    "Maximum EUR notional per live order.",
+                    0,
+                    1,
+                ): 1,
+                (
+                    LIVE_MARKET_ORDER_NOTIONAL_BUFFER,
+                    LIVE_NOTIONAL_DEFAULTS[LIVE_MARKET_ORDER_NOTIONAL_BUFFER],
+                    "risk",
+                    "Fraction added to the live market order mark.",
+                    0,
+                    1,
+                ): 1,
+                (
+                    "max_ai_delegates_per_owner",
+                    "10",
+                    "ai_integration",
+                    "Maximum active AI delegates per owner (1–50).",
+                    0,
+                    1,
+                ): 1,
+                (
+                    "max_ai_researchers_per_owner",
+                    "5",
+                    "ai_integration",
+                    "Maximum active AI researchers per owner (1–50).",
+                    0,
+                    1,
+                ): 1,
+            }
         ),
         "grants": Counter({(0, 0): 1}),
         "alembic_heads": expected_heads,

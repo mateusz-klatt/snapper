@@ -10,6 +10,7 @@ from typing import Literal
 from snapper.api.schemas.base import PayloadListResponse
 from snapper.api.schemas.base import PayloadResponse
 from snapper.api.schemas.base import StrictDataSchema
+from snapper.auth.schemas.user import UserDirectoryProfile
 from snapper.auth.schemas.user import UserProfile
 
 
@@ -139,5 +140,11 @@ class UserListResponse(PayloadListResponse[Literal["user_list"], UserProfile]):
         payload: List of user profiles.
         count: Total number of users.
     """
+
+    type: Literal["user_list"] = "user_list"
+
+
+class UserDirectoryResponse(PayloadListResponse[Literal["user_list"], UserDirectoryProfile]):
+    """User directory envelope with registration status for each account."""
 
     type: Literal["user_list"] = "user_list"

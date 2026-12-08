@@ -69,6 +69,8 @@ from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
+from snapper.config.ai_principal_limits import parse_ai_principal_limit
 from snapper.config.settings import get_settings
 from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.live_order_risk import LiveRiskSettingError
@@ -270,6 +272,8 @@ async def set_setting(
         HTTPException: If setting not found after update.
     """
     _require_general_setting(key)
+    if key in AI_PRINCIPAL_LIMIT_KEYS and parse_ai_principal_limit(body.payload.value) is None:
+        raise HTTPException(status_code=422, detail=f"{key} must be an integer from 1 to 50")
     settings = get_settings()
     settings_service = await get_settings_service(
         settings.db_url,
