@@ -194,11 +194,34 @@ snapper executor --exchange walutomat
 
 ### `oneshot-attest-cash`
 
-Records the operator's verification that margin and borrow are disabled in
-Kraken for the exact credential revision loaded by the wallet's executor.
-Read the revision from the current `loaded-cred-<wallet-public-id>` setting.
-Use the `public_id` and offset-qualified `timestamp` in its `kraken` entry,
-then verify the corresponding key in Kraken before confirming.
+Records one operator attestation for the exact Kraken credential revision
+loaded by the wallet's executor. Read the revision from the current
+`loaded-cred-<wallet-public-id>` setting. Use the `public_id` and
+offset-qualified `timestamp` in its `kraken` entry. Exactly one of the two
+confirmations is required. Passing both, or neither, is an error. The
+command uses the configured database and refuses when the expected revision
+differs from the executor's witness. Repeat the attestation after the
+executor loads a new credential revision. A stale or different revision is
+refused for either confirmation.
+
+`--confirm-margin-and-borrow-disabled` records that the operator verified in
+Kraken that this key cannot use margin or borrow. Use it only when that
+verification is true. The stored value begins with
+`margin-and-borrow-disabled` and is bound to the public revision.
+
+`--owner-waiver-margin-capable-key` records the owner waiver for a key that
+permits margin or borrow. Use it when the owner is deliberately keeping a
+margin-capable Kraken API key and has allowed leverage. The owner allowed
+leverage on 2026-12-08. The verbatim statement stored with the record is
+`zezwalam na dźwignię`. The operator stored with the record is the operating
+system account that ran the command. The stored JSON has an explicit `kind`
+of `owner-waiver-margin-capable-key` and records the key's margin or borrow
+capability.
+
+The one-shot gate accepts either kind when it is bound to the credential
+revision the executor currently has loaded, and it logs which kind it used.
+It still refuses a mismatched or stale revision, and it still refuses when
+leverage or borrow evidence is present.
 
 ```bash
 snapper oneshot-attest-cash --wallet <wallet-public-id> \
@@ -206,9 +229,11 @@ snapper oneshot-attest-cash --wallet <wallet-public-id> \
   --confirm-margin-and-borrow-disabled
 ```
 
-The command uses the configured database and refuses if the expected revision
-differs from the executor's witness. It stores only the public revision and
-the attestation time. Repeat the verification and attestation after rotation.
+```bash
+snapper oneshot-attest-cash --wallet <wallet-public-id> \
+  --credential <credential-public-id> --credential-timestamp <timestamp> \
+  --owner-waiver-margin-capable-key
+```
 
 ### `feed`
 
