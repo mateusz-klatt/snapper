@@ -1291,6 +1291,54 @@ verification path. It prints correlation IDs and lifecycle diagnostics, but
 neither the JWT nor its hash. Exit `0` means accepted; `1` means rejected or
 unreadable input. This does not prove permissions for a particular endpoint.
 
+### `caps-set`
+
+Sets the active trading caps for one human user. Omitted cap flags keep the
+active value. When the user has no caps row, omitted flags are unbounded.
+The merged row must keep at least one submit cap: a per-instrument quantity,
+`max_open_orders`, or `max_daily_notional_usd`. `max_cancels_per_minute` alone
+does not satisfy that rule.
+
+The write closes the active `user_trading_caps` version and inserts the
+successor in one transaction. It also inserts one `control` audit row
+(`transport=cli`, `message_type=caps-set`) with the operator name, the user,
+and the old and new caps. Delegate, reviewer, and researcher principals are
+refused; their caps belong to the delegate provisioning path.
+
+`--dry-run` prints the diff and writes neither row. The command prints the
+user public id, the diff, and a database identity with credentials removed.
+
+```bash
+snapper caps-set --user USER --operator NAME [OPTIONS]
+```
+
+**Options:**
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `--user` | string | (required) | User public id or username |
+| `--operator` | string | (required) | Operator name stored on the audit row |
+| `--max-open-orders` | integer | keep active | Positive in-flight submit cap |
+| `--max-daily-notional-usd` | decimal | keep active | Positive rolling 24h USD notional cap, stored to the cent |
+| `--max-order-qty` | `INSTRUMENT_PUBLIC_ID=QTY` | keep active | Repeatable. Replaces the whole quantity map. Each quantity is a positive decimal and each id must be an active instrument |
+| `--max-cancels-per-minute` | integer | keep active | Positive sliding one-minute cancel cap |
+| `--dry-run` | flag | off | Print the diff and write nothing |
+
+**Example:**
+
+```bash
+snapper caps-set --user ada --operator ops --max-open-orders 5 --dry-run
+snapper caps-set --user ada --operator ops --max-open-orders 5 \
+  --max-order-qty 00000000-0000-7000-8000-0000000000b1=1.5
+```
+
+**Exit codes:**
+
+- `0` — The diff was printed. A run without `--dry-run` also committed the new caps version and its audit row.
+- `1` — The user is unknown, the user is not a human principal, a value is not positive, an instrument does not exist, or the merged row would have no submit cap.
+
+Errors are printed to stderr.
+
 ## Symbol Synchronization
 
 ### `update-kraken-symbols`
