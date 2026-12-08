@@ -1004,6 +1004,16 @@ async def test_seed_rejects_a_database_behind_schema_head(
         "UPDATE users SET known_to = '2030-01-01 00:00:00+00:00' WHERE username = 'admin'",
         "UPDATE settings SET key = 'unexpected_uat_key' WHERE key = 'ui_origin'",
         "UPDATE settings SET value = 'enabled' WHERE key = 'live_trading_mode'",
+        "UPDATE settings SET value = '26' WHERE key = 'live_max_order_notional_eur'",
+        "UPDATE settings SET value = '0.02' WHERE key = 'live_market_order_notional_buffer'",
+        (
+            "UPDATE settings SET session_id = (SELECT session_id FROM users WHERE id = 1) "
+            "WHERE key = 'live_max_order_notional_eur'"
+        ),
+        (
+            "UPDATE settings SET session_id = '00000000-0000-7000-8000-00000000f099' "
+            "WHERE key = 'live_market_order_notional_buffer'"
+        ),
         "UPDATE settings SET category = 'unsafe' WHERE key = 'live_trading_mode'",
         "UPDATE settings SET description = 'changed' WHERE key = 'live_trading_mode'",
         "UPDATE settings SET updated_by = 'tester' WHERE key = 'live_trading_mode'",
