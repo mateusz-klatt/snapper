@@ -636,10 +636,13 @@ quantity that could open exposure counts on gross notional. Exactly
 The order command and its reservation commit together under the wallet
 fence. The executor checks authenticated balances, margin positions and
 the complete working order set again and records a one-time send claim
-before it submits. A fill moves into marked account exposure only when
-the same observation confirms its effect on spot inventory or margin.
-If the quantities cannot be reconciled, new admissions are refused and
-the reservation is retained. A confirmed cancellation, a definitive
+before it submits. The executor verifies each new fill against Kraken
+ledger postings linked through its exact order and trade IDs. The same
+observation must reconcile those postings against the cash balances and
+the change in signed margin size. The wallet records the credited trade
+IDs so a later lookup cannot credit them again. If venue permissions or
+evidence are insufficient, new admissions are refused and the reservation
+is retained. A confirmed cancellation, a definitive
 rejection, or a full fill with reconciled account evidence retires the
 reservation. A provably unsent order releases capacity without allowing
 another send of that command. A timeout or missing venue response keeps

@@ -74,6 +74,7 @@ class WalletEvidence:
     margin: dict[str, WalletMarginSize]
     working: dict[str, Decimal]
     fills: dict[str, Decimal] = field(default_factory=dict)
+    fill_trade_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def document(self) -> JsonObject:
         """Serialize quantities without a binary floating-point conversion.
@@ -89,6 +90,7 @@ class WalletEvidence:
             },
             "working": {key: str(value) for key, value in self.working.items()},
             "fills": {key: str(value) for key, value in self.fills.items()},
+            "fill_trade_ids": {key: list(ids) for key, ids in self.fill_trade_ids.items()},
         }
 
     @classmethod
@@ -101,11 +103,18 @@ class WalletEvidence:
         Returns:
             Validated wallet evidence for exposure calculation.
         """
+        fills = _decimal_values(document["fills"])
+        trade_ids = _fill_trade_ids(document.get("fill_trade_ids", {}))
+        if {key for key, filled in fills.items() if filled} != {
+            key for key, ids in trade_ids.items() if ids
+        }:
+            raise ValueError("Positive wallet fill lacks an attributed trade watermark")
         return cls(
             _decimal_values(document["inventory"]),
             _margin_values(document["margin"]),
             _decimal_values(document["working"]),
-            _decimal_values(document["fills"]),
+            fills,
+            trade_ids,
         )
 
 
@@ -156,6 +165,21 @@ def _margin_values(value: object) -> dict[str, WalletMarginSize]:
     for key, raw in value.items():
         sizes = _decimal_values(raw)
         result[str(key)] = WalletMarginSize(sizes["long"], sizes["short"])
+    return result
+
+
+def _fill_trade_ids(value: object) -> dict[str, tuple[str, ...]]:
+    """Keep the exact credited trade IDs for each durable fill watermark."""
+    if not isinstance(value, dict):
+        raise ValueError("Missing wallet fill trade watermark")
+    result: dict[str, tuple[str, ...]] = {}
+    for key, raw in value.items():
+        if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+            raise ValueError("Invalid wallet fill trade watermark")
+        ids = tuple(str(item) for item in raw)
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate wallet fill trade watermark")
+        result[str(key)] = ids
     return result
 
 

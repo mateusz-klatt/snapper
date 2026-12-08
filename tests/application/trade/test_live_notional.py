@@ -120,6 +120,26 @@ async def test_marketable_sell_limit_uses_buffered_mark(risk_repository: AsyncMo
         await require_live_order_notional(risk_repository, replace(limit, side="sell"))
 
 
+async def test_marketable_sell_limit_buffer_alone_crosses_cap(risk_repository: AsyncMock) -> None:
+    """Require the sell-limit buffer when the unbuffered mark exactly fits the cap.
+
+    Given: A quarter unit limited at EUR 50 against a fresh EUR 100 mark.
+    When: The EUR 25 order cap is checked with zero and with the default buffer.
+    Then: The raw mark fits and the default buffer produces a refusal at EUR 25.25.
+    """
+    risk_repository.get_active_latest_1m_candle_price.return_value = _mark(100)
+    terms = replace(_LIMIT, quantity=Decimal("0.25"), price=Decimal(50), side="sell")
+    unbuffered = LIVE_NOTIONAL_DEFAULTS | {LIVE_MARKET_ORDER_NOTIONAL_BUFFER: "0"}
+    risk_repository.get_active_setting_value.side_effect = lambda key: (unbuffered[key], False)
+    assert await require_live_order_notional(risk_repository, terms) == Decimal(25)
+    risk_repository.get_active_setting_value.side_effect = lambda key: (
+        LIVE_NOTIONAL_DEFAULTS[key],
+        False,
+    )
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await require_live_order_notional(risk_repository, terms)
+
+
 @pytest.mark.parametrize(
     ("quantity", "spec"),
     [

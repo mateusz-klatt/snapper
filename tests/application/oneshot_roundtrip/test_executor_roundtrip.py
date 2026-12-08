@@ -34,6 +34,9 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletFillQuery
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletPosting
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import RecordVenueEventParams
@@ -78,12 +81,15 @@ class _Venue:
         self.executor = executor
         self.client = client
         self.orders: list[ExchangeOrderSnapshot] = []
+        self.balances = {"BTC": Decimal(0), "EUR": Decimal(100)}
+        self.posted_trades: dict[str, dict[str, KrakenWalletTrade]] = {}
         monkeypatch.setattr(self.client, "create_order", self.create)
         monkeypatch.setattr(self.client, "has_oneshot_open_orders", AsyncMock(return_value=False))
         monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
         monkeypatch.setattr(self.client, "read_wallet_open_orders", self.open_orders)
         monkeypatch.setattr(self.client, "read_wallet_spot_totals", self.spot_totals)
         monkeypatch.setattr(self.client, "read_wallet_margin_sizes", AsyncMock(return_value={}))
+        monkeypatch.setattr(self.client, "read_wallet_fill_postings", self.fill_postings)
         monkeypatch.setattr(self.client, "get_order", self.get_order)
 
     async def open_orders(self) -> dict[str, WalletVenueOrder]:
@@ -105,16 +111,26 @@ class _Venue:
         }
 
     async def spot_totals(self) -> dict[str, Decimal]:
-        """Return the base inventory created by simulated venue fills."""
-        return {
-            "BTC": sum(
-                (
-                    Decimal(str(order.filled)) * (1 if order.side.value == "buy" else -1)
-                    for order in self.orders
-                ),
-                Decimal(0),
-            )
-        }
+        """Return the cash balances produced by the simulated venue ledger."""
+        return self.balances.copy()
+
+    async def fill_postings(self, query: KrakenWalletFillQuery) -> dict[str, KrakenWalletTrade]:
+        """Return only postings for the exact order requested by the wallet gate."""
+        return self.posted_trades[query.order_id].copy()
+
+    def _post_fill(self, order: ExchangeOrderSnapshot, trade_id: str, quantity: Decimal) -> None:
+        """Post both cash legs and the simulated quote fee before publishing the fill."""
+        base = quantity if order.side.value == "buy" else -quantity
+        changes = {"BTC": base, "EUR": -100 * base - Decimal("0.01")}
+        for asset, change in changes.items():
+            self.balances[asset] += change
+        self.posted_trades.setdefault(order.id, {})[trade_id] = KrakenWalletTrade(
+            quantity,
+            tuple(
+                KrakenWalletPosting(asset, change, self.balances[asset])
+                for asset, change in changes.items()
+            ),
+        )
 
     async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
         """Look up an accepted or terminal order by its venue identity."""
@@ -159,6 +175,8 @@ class _Venue:
         status = ExchangeOrderStatusEnum.CLOSED if terminal else ExchangeOrderStatusEnum.OPEN
         order.filled = float(cumulative)
         order.status = status
+        trade_id = f"{order.id}:{cumulative}"
+        self._post_fill(order, trade_id, Decimal(delta))
         await self.executor._process_execution(
             ExecutionUpdate(
                 order_id=order.id,
@@ -168,7 +186,7 @@ class _Venue:
                 order_type=order.type,
                 order_status=status,
                 timestamp=datetime.now(UTC),
-                exec_id=f"{order.id}:{cumulative}",
+                exec_id=trade_id,
                 cum_qty=float(cumulative),
                 cum_qty_decimal=cumulative,
                 last_qty=float(delta),

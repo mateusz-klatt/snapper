@@ -3,6 +3,7 @@
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -36,11 +37,33 @@ from snapper.infrastructure.exchanges.errors import KrakenOrderNotSentError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletFillQuery
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletPosting
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _OBSERVATION_TIMEOUT_S = 15
 _VENUE_TERMINALS = frozenset({ExchangeOrderStatusEnum.CANCELED, ExchangeOrderStatusEnum.EXPIRED})
 _FULL_FILL = frozenset({ExchangeOrderStatusEnum.CLOSED, ExchangeOrderStatusEnum.FILLED})
+
+
+@dataclass(frozen=True)
+class _ObservedFill:
+    """The venue order identity and cumulative executed quantity in this observation."""
+
+    exchange_id: str
+    quantity: Decimal
+
+
+@dataclass
+class _FillProof:
+    """New trade-linked account changes and the durable watermarks they advance."""
+
+    prior: WalletEvidence
+    fills: dict[str, Decimal]
+    trade_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    cash: dict[str, list[KrakenWalletPosting]] = field(default_factory=lambda: defaultdict(list))
+    margin: dict[str, list[Decimal]] = field(default_factory=lambda: defaultdict(list))
 
 
 @dataclass(frozen=True)
@@ -174,16 +197,76 @@ class KrakenWalletAdmission:
         working = _working_remainders(before, local, reservations)
         await store.require_reserved_local_orders(local)
         finished = await self._confirmed_releases(store, reservations, local, working)
+        fills = {
+            order.client_id: _ObservedFill(order.exchange_id, order.filled)
+            for order in before.values()
+        } | finished
+        proof = await self._read_fill_proof(store, reservations, fills)
         inventory = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
         if before != await self.client.read_wallet_open_orders():
             raise ValueError("Kraken working orders changed during the account observation")
-        fills = {order.client_id: order.filled for order in before.values()} | finished
-        evidence = WalletEvidence(inventory, margin, working, fills)
-        await _require_fills_reflected(store, reservations, evidence)
+        evidence = WalletEvidence(inventory, margin, working, proof.fills, proof.trade_ids)
+        _require_fills_reflected(proof, evidence)
         for client_id in finished:
             store.record_fact(client_id, "released")
         return evidence
+
+    async def _read_fill_proof(
+        self,
+        store: LiveWalletStore,
+        reservations: dict[str, WalletReservation],
+        observed: dict[str, _ObservedFill],
+    ) -> _FillProof:
+        """Locate new order postings before reading the balances they must explain."""
+        started = [reservation.row for reservation in reservations.values() if reservation.started]
+        fills = {client_id: fill.quantity for client_id, fill in observed.items()}
+        if not started:
+            return _FillProof(WalletEvidence({}, {}, {}), fills)
+        proof = _FillProof(await store.verified_observation(), fills)
+        pairs = {native: (base, quote) for _, native, base, quote in await store.instruments()}
+        for row in started:
+            await self._attribute_order_fills(proof, row, observed, pairs)
+        return proof
+
+    async def _attribute_order_fills(
+        self,
+        proof: _FillProof,
+        row: LiveWalletReservation,
+        observed: dict[str, _ObservedFill],
+        pairs: dict[str, tuple[str, str]],
+    ) -> None:
+        """Keep old credits and attribute only the new cumulative quantity to this order."""
+        client_id = row.client_id
+        before = proof.prior.fills.get(client_id, Decimal(0))
+        after = proof.fills.setdefault(client_id, before)
+        old_ids = proof.prior.fill_trade_ids.get(client_id, ())
+        if after < before:
+            raise ValueError("Kraken cumulative fill regressed")
+        instrument = str(row.intent["instrument"])
+        leveraged = row.intent["leverage"] is not None
+        base, quote = pairs[instrument]
+        proof.cash.setdefault(quote, [])
+        if leveraged:
+            proof.margin.setdefault(instrument, [])
+        else:
+            proof.cash.setdefault(base, [])
+        proof.trade_ids[client_id] = old_ids
+        if after > before:
+            side = str(row.intent["side"])
+            query = KrakenWalletFillQuery(
+                observed[client_id].exchange_id, instrument, side, after, leveraged
+            )
+            trades = await self.client.read_wallet_fill_postings(query)
+            new = _new_trade_postings(trades, old_ids, before, after)
+            proof.trade_ids[client_id] = tuple(sorted(trades))
+            if leveraged:
+                proof.margin[instrument].append(
+                    (after - before) if side == "buy" else (before - after)
+                )
+            for trade in new:
+                for posting in trade.postings:
+                    proof.cash[posting.asset].append(posting)
 
     async def _confirmed_releases(
         self,
@@ -191,9 +274,9 @@ class KrakenWalletAdmission:
         reservations: dict[str, WalletReservation],
         local: dict[str, Order],
         working: dict[str, Decimal],
-    ) -> dict[str, Decimal]:
+    ) -> dict[str, _ObservedFill]:
         """Collect final cumulative fills before verifying their balance effects."""
-        confirmed: dict[str, Decimal] = {}
+        confirmed: dict[str, _ObservedFill] = {}
         by_client = {order.client_order_id: exchange_id for exchange_id, order in local.items()}
         for client_id, reservation in reservations.items():
             row = reservation.row
@@ -206,12 +289,12 @@ class KrakenWalletAdmission:
 
     async def _terminal_fill(
         self, store: LiveWalletStore, reservation: WalletReservation, exchange_id: str | None
-    ) -> Decimal | None:
+    ) -> _ObservedFill | None:
         """Use a positive terminal response with cumulative size, even for cancels."""
         row = reservation.row
         if not reservation.started:
             if exchange_id is None and await store.command_failed_before_send(row.client_id):
-                return Decimal(0)
+                return _ObservedFill("", Decimal(0))
             return None
         native = str(row.intent["instrument"])
         if exchange_id is None:
@@ -222,7 +305,7 @@ class KrakenWalletAdmission:
             order = await self.client.get_order(exchange_id, native)
             if order.id != exchange_id:
                 raise ValueError("Kraken terminal query returned a different venue order")
-        return _require_terminal_fill(order, row)
+        return _ObservedFill(order.id, _require_terminal_fill(order, row))
 
     async def _record_rejection(self, intent: WalletOrderIntent) -> None:
         """Release a claimed send only when the caller has a definitive refusal."""
@@ -309,40 +392,49 @@ def _require_terminal_fill(
     raise ValueError("Missing or inconsistent Kraken terminal confirmation")
 
 
-async def _require_fills_reflected(
-    store: LiveWalletStore, reservations: dict[str, WalletReservation], evidence: WalletEvidence
-) -> None:
-    """Move fills into position exposure only when the same account read proves their effect."""
-    started = [reservation.row for reservation in reservations.values() if reservation.started]
-    if not started:
-        return
-    prior = await store.verified_observation()
-    bases = {native: base for _, native, base, _ in await store.instruments()}
-    deltas: dict[tuple[str, bool], list[Decimal]] = defaultdict(list)
-    for row in started:
-        before = prior.fills.get(row.client_id, Decimal(0))
-        after = evidence.fills.setdefault(row.client_id, before)
-        if after < before:
-            raise ValueError("Kraken cumulative fill regressed")
-        instrument = str(row.intent["instrument"])
-        margin = row.intent["leverage"] is not None
-        key = (instrument if margin else bases[instrument], margin)
-        size = after - before
-        deltas[key].append(size if row.intent["side"] == "buy" else -size)
-    for (asset, margin), changes in deltas.items():
-        change = sum(changes, Decimal(0))
-        if abs(change) != sum(map(abs, changes), Decimal(0)):
-            raise ValueError("Opposing Kraken fills cannot be verified from net account balances")
-        if (
-            _account_quantity(evidence, asset, margin) - _account_quantity(prior, asset, margin)
-            != change
-        ):
-            raise ValueError("Kraken fill is not reflected in the same wallet observation")
+def _new_trade_postings(
+    trades: dict[str, KrakenWalletTrade], old_ids: tuple[str, ...], before: Decimal, after: Decimal
+) -> list[KrakenWalletTrade]:
+    """Ensure successive cumulative lookups include the exact previously credited trades."""
+    old = set(old_ids)
+    if old - trades.keys() or sum((trades[key].quantity for key in old), Decimal(0)) != before:
+        raise ValueError("Previously credited Kraken trades are missing or changed")
+    new = [trade for key, trade in trades.items() if key not in old]
+    if sum((trade.quantity for trade in new), Decimal(0)) != after - before:
+        raise ValueError("Attributed Kraken trades do not match the new fill quantity")
+    return new
 
 
-def _account_quantity(evidence: WalletEvidence, asset: str, margin: bool) -> Decimal:
-    """Compare native spot balances or signed margin size against fill direction."""
-    if margin:
-        position = evidence.margin.get(asset, WalletMarginSize())
-        return position.long - position.short
-    return evidence.inventory.get(asset, Decimal(0))
+def _require_fills_reflected(proof: _FillProof, evidence: WalletEvidence) -> None:
+    """Require both posted account changes and a matching observation before crediting fills."""
+    for asset, postings in proof.cash.items():
+        before = proof.prior.inventory.get(asset, Decimal(0))
+        after = evidence.inventory.get(asset, Decimal(0))
+        change = _require_matching_change(after - before, [posting.change for posting in postings])
+        direction = -1 if change < 0 else 1
+        for posting in sorted(postings, key=lambda row: (direction * row.balance, not row.change)):
+            before += posting.change
+            if before != posting.balance:
+                raise ValueError(
+                    "Attributed Kraken ledger postings do not span the observed balance"
+                )
+    for native, deltas in proof.margin.items():
+        after = _signed_margin(evidence, native)
+        before = _signed_margin(proof.prior, native)
+        _require_matching_change(after - before, deltas)
+
+
+def _require_matching_change(observed: Decimal, changes: list[Decimal]) -> Decimal:
+    """Require exact agreement without treating offsetting movements as proof."""
+    change = sum(changes, Decimal(0))
+    if abs(change) != sum(map(abs, changes), Decimal(0)):
+        raise ValueError("Opposing Kraken fills cannot be verified from net account balances")
+    if observed != change:
+        raise ValueError("Attributed Kraken postings differ from the observed account change")
+    return change
+
+
+def _signed_margin(evidence: WalletEvidence, native: str) -> Decimal:
+    """Read signed base units for one margin pair."""
+    position = evidence.margin.get(native, WalletMarginSize())
+    return position.long - position.short

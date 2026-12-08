@@ -120,11 +120,14 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletFillQuery
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
 from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
 from snapper.infrastructure.exchanges.kraken_ledger import read_oneshot_quote_fee_evidence
+from snapper.infrastructure.exchanges.kraken_ledger import read_wallet_trade_postings
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
@@ -2665,6 +2668,21 @@ class KrakenExchangeClient(ExchangeClientBase):
         raw_orders = self._native_order_set(result, "open", "wallet exposure")
         working = (self._wallet_open_order(txid, row) for txid, row in raw_orders.items())
         return {order.exchange_id: order for order in working}
+
+    async def read_wallet_fill_postings(
+        self, query: KrakenWalletFillQuery
+    ) -> dict[str, KrakenWalletTrade]:
+        """Read order-linked trade and ledger records using the selected wallet credential.
+
+        Args:
+            query: Exact order and cumulative fill to verify.
+
+        Returns:
+            Trade IDs and their verified cash postings.
+        """
+        return await read_wallet_trade_postings(
+            self._read_oneshot_private_result, query, self._oneshot_currency_code
+        )
 
     def _wallet_open_order(self, txid: object, row: object) -> WalletVenueOrder:
         """Reject unknown identity, units and status before computing a remainder."""
