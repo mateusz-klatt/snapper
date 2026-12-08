@@ -96,26 +96,36 @@ async def _register_live_subscriptions(
     lease: _SubscriptionAuthorityLease,
     topics: list[str],
     bridge: ZmqWebSocketBridgeService,
-) -> bool:
-    """Register manager and bridge topics while enforcing the captured lease."""
+) -> list[str] | None:
+    """Return topics registered by the bridge, or None if the lease is lost."""
     for topic in topics:
         if not lease.register_manager_topic(topic):
-            return False
+            return None
     if lease.auth_manager is None:
-        bridge_current = await bridge.add_subscription(lease.websocket, topics)
+        granted = await bridge.add_subscription(lease.websocket, topics)
     else:
-        bridge_current = await bridge.add_subscription(
+        granted = await bridge.add_subscription(
             lease.websocket,
             topics,
             expected_connection_generation=lease.connection_generation,
             authority_is_current=lease.is_current,
         )
-    if bridge_current and lease.is_current():
-        return True
+    if granted is not None and lease.is_current():
+        for topic in set(topics).difference(granted):
+            if lease.websocket not in bridge.topic_subscriptions.get(topic, {}):
+                lease.manager.unsubscribe_client(lease.websocket, topic)
+        return granted
     lease.manager.retire_connection(lease.websocket)
     retirement = bridge.retire_client(lease.websocket)
     await bridge.finalize_retired_client(retirement)
-    return False
+    return None
+
+
+def _subscribe_status(granted: list[str], denied: list[str]) -> SubscriptionStatusEnum:
+    """Classify the acknowledgement from the granted and denied topics."""
+    if granted:
+        return SubscriptionStatusEnum.PARTIAL if denied else SubscriptionStatusEnum.SUBSCRIBED
+    return SubscriptionStatusEnum.DENIED if denied else SubscriptionStatusEnum.NO_TOPICS
 
 
 def _invalid_registry_root_error(topic: str) -> str | None:
@@ -215,7 +225,7 @@ async def handle_subscribe(
     if not lease.is_current():
         return
     topics, invalid_topics = _validate_ws_topics(message.topics)
-    if invalid_topics:
+    if invalid_topics and not topics:
         error_details = [f"{topic}: {error}" for topic, error in invalid_topics]
         error_msg = WSErrorResponse(
             message=f"Invalid topic format: {', '.join(error_details)}",
@@ -232,56 +242,35 @@ async def handle_subscribe(
         repository=context.repository,
         as_of=datetime.now(UTC),
     )
+    denied.extend(dict.fromkeys(topic for topic, _ in invalid_topics))
     if not lease.is_current():
         return
-    if not allowed and denied:
-        response = WSSubscriptionSuccessResponse(
-            action=SubscriptionActionEnum.SUBSCRIBE,
-            status=SubscriptionStatusEnum.DENIED,
-            topics=[],
-            denied_topics=denied,
-            active_subscriptions=list(manager.get_client_subscriptions(websocket)),
-            session_id=manager.tracker.session_id,
-            sequence_id=manager.tracker.next_sequence(SERVER_CONTROL_SEQ),
-            public_id=str(uuid7()),
-            timestamp=datetime.now(UTC),
-        )
-        await websocket.send_text(response.model_dump_json())
-        return
-    if not allowed:
-        response = WSSubscriptionSuccessResponse(
-            action=SubscriptionActionEnum.SUBSCRIBE,
-            status=SubscriptionStatusEnum.NO_TOPICS,
-            topics=[],
-            denied_topics=denied,
-            active_subscriptions=list(manager.get_client_subscriptions(websocket)),
-            session_id=manager.tracker.session_id,
-            sequence_id=manager.tracker.next_sequence(SERVER_CONTROL_SEQ),
-            public_id=str(uuid7()),
-            timestamp=datetime.now(UTC),
-        )
-        await websocket.send_text(response.model_dump_json())
-        return
-    bridge = manager.zmq_bridge
-    if bridge is None:
-        error_msg = WSErrorResponse(
-            message="ZMQ bridge is not available",
-            session_id=manager.tracker.session_id,
-            sequence_id=manager.tracker.next_sequence(SERVER_CONTROL_SEQ),
-            public_id=str(uuid7()),
-            timestamp=datetime.now(UTC),
-        )
-        await websocket.send_text(error_msg.model_dump_json())
-        return
-    if not await _register_live_subscriptions(lease, allowed, bridge):
-        return
+    granted: list[str] = []
+    if allowed:
+        bridge = manager.zmq_bridge
+        if bridge is None:
+            error_msg = WSErrorResponse(
+                message="ZMQ bridge is not available",
+                session_id=manager.tracker.session_id,
+                sequence_id=manager.tracker.next_sequence(SERVER_CONTROL_SEQ),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+            )
+            await websocket.send_text(error_msg.model_dump_json())
+            return
+        live_topics = await _register_live_subscriptions(lease, allowed, bridge)
+        if live_topics is None:
+            return
+        granted = live_topics
+        granted_set = set(granted)
+        denied.extend(topic for topic in allowed if topic not in granted_set)
     response = WSSubscriptionSuccessResponse(
         action=SubscriptionActionEnum.SUBSCRIBE,
-        status=SubscriptionStatusEnum.PARTIAL if denied else SubscriptionStatusEnum.SUBSCRIBED,
-        topics=allowed,
+        status=_subscribe_status(granted, denied),
+        topics=granted,
         denied_topics=denied,
         active_subscriptions=list(manager.get_client_subscriptions(websocket)),
-        message=f"Access denied to topics: {denied}" if denied else None,
+        message=f"Access denied to topics: {denied}" if granted and denied else None,
         session_id=manager.tracker.session_id,
         sequence_id=manager.tracker.next_sequence(SERVER_CONTROL_SEQ),
         public_id=str(uuid7()),

@@ -144,17 +144,17 @@ class _TestZmqBridge:
         topics: list[str],
         expected_connection_generation: int | None = None,
         authority_is_current: Callable[[], bool] | None = None,
-    ) -> bool:
+    ) -> list[str] | None:
         """Record subscriptions while honoring the production authority guard."""
         if expected_connection_generation is not None and expected_connection_generation < 1:
-            return False
+            return None
         if authority_is_current is not None and not authority_is_current():
-            return False
+            return None
         client_topics = self.client_subscriptions.setdefault(websocket, set())
         for topic in topics:
             client_topics.add(topic)
             self.topic_subscriptions.setdefault(topic, set()).add(websocket)
-        return authority_is_current is None or authority_is_current()
+        return topics if authority_is_current is None or authority_is_current() else None
 
     async def remove_subscription(self, websocket: WebSocket, topics: list[str]) -> None:
         """Remove subscriptions from in-memory state."""
@@ -2447,13 +2447,13 @@ class BridgeStub:
 
     def __init__(self) -> None:
         """Initialize the instance."""
-        self.added: list[tuple[Any, list[str]]] = []
+        self.added: list[tuple[object, list[str]]] = []
         self.removed: list[tuple[Any, list[str]]] = []
 
-    async def add_subscription(self, websocket: Any, topics: list[str]) -> bool:
+    async def add_subscription(self, websocket: object, topics: list[str]) -> list[str]:
         """Record subscription addition."""
         self.added.append((websocket, topics))
-        return True
+        return topics
 
     async def remove_subscription(self, websocket: Any, topics: list[str]) -> None:
         """Record subscription removal."""

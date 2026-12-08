@@ -763,6 +763,21 @@ Integration-owner steps to arm the wake surface:
     `HeartbeatConsult`); the strategy resumes with the outcome, and a
     `decision_ack` frame follows on the same `ai_reviews.` family.
 
+The standalone delegate runner requests `ai_reviews.` and
+`delegates.<delegate_public_id>.control` in the same subscribe frame. The
+control topic requires the connection's own delegate UUID7, effective
+`create:orders` and review-decision authority, and a credential without
+`impersonate:operator`. The legacy decision compatibility rule also applies.
+Each control subscription uses the full topic name.
+
+The runner accepts a partial acknowledgement that still grants
+`ai_reviews.`. It applies boot control state from `auth_complete.control`
+only when the acknowledgement also lists its control topic in `topics`.
+The runner's control contract expects a top-level `delegate.control` frame
+with `state` (`active` or `on_hold`) and a non-negative integer `revision`.
+It echoes applied state in a `delegate.control_applied` frame with
+`protocol: "delegate-control-v1"`, `state`, and `applied_revision`.
+
 The request is published once to every delegate whose grant passes the bridge
 scope filter. Before the persisted `fanout_after` instant, only the selected
 delegate may resolve it; another granted delegate receives
