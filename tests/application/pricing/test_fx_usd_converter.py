@@ -560,6 +560,7 @@ async def capped_eur_order(repo: SQLAlchemyRepository) -> TradeCommandSubmission
         )
         await session.commit()
     return TradeCommandSubmission(
+        execution_exchange="paper",
         user_public_id="user",
         operator_public_id="operator",
         wallet_public_id="wallet",

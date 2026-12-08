@@ -23,6 +23,7 @@ from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
+from snapper.data.models import Candle
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
@@ -64,6 +65,7 @@ from tests.application.oneshot_roundtrip.test_venue_events import venue_event
 
 _MODELS = (
     AccrualLedger,
+    Candle,
     Execution,
     Instrument,
     InstrumentSpec,

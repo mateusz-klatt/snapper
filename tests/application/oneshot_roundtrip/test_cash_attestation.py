@@ -1,6 +1,10 @@
 """Cash-only permission attestation and private balance proof for one-shot entry."""
 
+import json
+import logging
+from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
@@ -12,12 +16,14 @@ import pytest
 from sqlalchemy import select
 
 from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
+from snapper.application.oneshot_roundtrip.cash_attestation import CashAttestationKind
 from snapper.application.oneshot_roundtrip.cash_attestation import CashAttestationRefusedError
 from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
 from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
 from snapper.application.oneshot_roundtrip.constants import BUY_CASH_BUFFER_RATE
 from snapper.application.oneshot_roundtrip.constants import BUY_FEE_RATE
 from snapper.application.oneshot_roundtrip.evidence import _flat_funded_balances
+from snapper.application.oneshot_roundtrip.evidence import cash_close_allowed
 from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
 from snapper.application.oneshot_roundtrip.evidence import marketable_buy_limit
 from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
@@ -108,7 +114,9 @@ async def test_attestation_is_exact_and_idempotent(
     with pytest.raises(CashAttestationRefusedError, match="not loaded"):
         await attest_cash_credential(repo, WALLET, (str(uuid7()), NOW), rotated_at)
     async with repo.session() as session:
-        assert await cash_attested_at(session, WALLET, original) == NOW
+        recorded = await cash_attested_at(session, WALLET, original)
+        assert recorded is not None and recorded.attested_at == NOW
+        assert recorded.kind is CashAttestationKind.MARGIN_AND_BORROW_DISABLED
         assert not await positive_cash_proof(
             session, replace(request(), exchange="walutomat"), original
         )
@@ -121,7 +129,9 @@ async def test_attestation_is_exact_and_idempotent(
     await attest_cash_credential(repo, WALLET, new_revision, rotated_at)
     async with repo.session() as session:
         assert await cash_attested_at(session, WALLET, original) is None
-        assert await cash_attested_at(session, WALLET, new_revision) == rotated_at
+        recorded = await cash_attested_at(session, WALLET, new_revision)
+        assert recorded is not None and recorded.attested_at == rotated_at
+        assert recorded.kind is CashAttestationKind.MARGIN_AND_BORROW_DISABLED
     assert (await advance_oneshot(repo, later)).envelope is None
     async with repo.session() as session:
         account = await session.scalar(select(VenueAccountState))
@@ -135,6 +145,190 @@ async def test_attestation_is_exact_and_idempotent(
     client.has_oneshot_open_orders = AsyncMock(return_value=False)
     await refresh_venue_evidence(repo, client, revision, rotated_at)
     assert (await advance_oneshot(repo, later)).envelope is not None
+
+
+async def _loaded_revision(repo: SQLAlchemyRepository) -> tuple[str, datetime]:
+    """Return the credential revision the fixture executor loaded."""
+    async with repo.session() as session:
+        revision = await read_loaded_credential_witness(session, WALLET, EXCHANGE)
+    assert revision is not None
+    return revision
+
+
+def _waiver_document(revision: tuple[str, datetime], operator: object) -> dict[str, object]:
+    """Return owner-waiver JSON for one revision and operator value."""
+    public_id, stamp = revision
+    return {
+        "kind": CashAttestationKind.OWNER_WAIVER_MARGIN_CAPABLE_KEY.value,
+        "credential_public_id": public_id,
+        "credential_timestamp": stamp.astimezone(UTC).isoformat(),
+        "key_permits_margin_or_borrow": True,
+        "owner_allowed_leverage_on": "2026-12-08",
+        "owner_statement": "zezwalam na dźwignię",
+        "operator": operator,
+    }
+
+
+async def _replace_attestation(repo: SQLAlchemyRepository, value: str) -> None:
+    """Store one current attestation value for the fixture wallet."""
+    async with repo.session() as session:
+        row = await session.scalar(
+            select(Setting).where(
+                Setting.key == f"{CASH_ATTESTATION_KEY_PREFIX}{WALLET}",
+                Setting.known_to == KNOWN_TO_MAX,
+            )
+        )
+        assert row is not None
+        row.value = value
+        await session.commit()
+
+
+async def test_owner_waiver_is_recorded_and_accepted(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A margin-capable key is attested without claiming that margin is disabled.
+
+    Given: The loaded Kraken revision and the owner's leverage allowance.
+    When: The operator records the owner waiver and the strategy polls.
+    Then: The stored kind is the waiver, the gate logs that kind, and the buy is claimed.
+    """
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.cash_attestation.getuser", lambda: "operator"
+    )
+    revision = await _loaded_revision(repo)
+    attested_at = NOW + timedelta(seconds=1)
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: attested_at
+    )
+    kind = CashAttestationKind.OWNER_WAIVER_MARGIN_CAPABLE_KEY
+    await attest_cash_credential(repo, WALLET, revision, attested_at, kind=kind)
+    await attest_cash_credential(
+        repo, WALLET, revision, attested_at + timedelta(seconds=5), kind=kind
+    )
+    async with repo.session() as session:
+        waiver = await session.scalar(
+            select(Setting).where(
+                Setting.key == f"{CASH_ATTESTATION_KEY_PREFIX}{WALLET}",
+                Setting.known_to == KNOWN_TO_MAX,
+            )
+        )
+        accepted = await cash_attested_at(session, WALLET, revision)
+        account = await session.scalar(select(VenueAccountState))
+        assert waiver is not None and account is not None and accepted is not None
+        assert accepted.attested_at == attested_at
+        assert accepted.kind is kind
+        assert "disabled" not in waiver.value.casefold()
+        assert json.loads(waiver.value) == _waiver_document(revision, "operator")
+        account.balance_observed_at = attested_at
+        account.position_observed_at = attested_at
+        await session.commit()
+    caplog.set_level(logging.INFO, logger="snapper.application.oneshot_roundtrip.evidence")
+    result = await advance_oneshot(repo, request(Poll(now=attested_at)))
+    assert result.envelope is not None
+    row = await journal(repo)
+    assert row is not None
+    async with repo.session() as session:
+        assert await cash_close_allowed(session, row)
+    gate_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "snapper.application.oneshot_roundtrip.evidence"
+    ]
+    assert gate_logs
+    assert all("disabled" not in message.casefold() for message in gate_logs)
+    assert any(f"kind={kind}" in message for message in gate_logs)
+
+
+@pytest.mark.parametrize("kind", list(CashAttestationKind))
+async def test_revision_mismatch_is_refused_for_both_attestation_kinds(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, kind: CashAttestationKind
+) -> None:
+    """Each attestation kind refuses a revision the executor has not loaded.
+
+    Given: A loaded credential and one selected attestation kind.
+    When: The operator names a different revision, or the executor loads another one.
+    Then: Writing is refused and the gate does not claim the buy.
+    """
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.cash_attestation.getuser", lambda: "operator"
+    )
+    revision = await _loaded_revision(repo)
+    rotated_at = NOW + timedelta(seconds=1)
+    await attest_cash_credential(repo, WALLET, revision, rotated_at, kind=kind)
+    with pytest.raises(CashAttestationRefusedError, match="not loaded"):
+        await attest_cash_credential(repo, WALLET, (str(uuid7()), NOW), rotated_at, kind=kind)
+    await write_loaded_credential_witness(repo, WALLET, EXCHANGE, revision[0], rotated_at)
+    assert (await advance_oneshot(repo, request(Poll(now=rotated_at)))).envelope is None
+    with pytest.raises(CashAttestationRefusedError, match="not loaded"):
+        await attest_cash_credential(repo, WALLET, revision, rotated_at, kind=kind)
+    async with repo.session() as session:
+        assert await cash_attested_at(session, WALLET, (revision[0], rotated_at)) is None
+
+
+async def test_waiver_with_a_finite_knowledge_end_is_refused(repo: SQLAlchemyRepository) -> None:
+    """Require an open-ended waiver even when its closed version overlaps the current time.
+
+    Given: A matching plaintext waiver with a finite future knowledge end.
+    When: The gate looks up the current attestation.
+    Then: The closed version cannot authorize the loaded revision.
+    """
+    revision = await _loaded_revision(repo)
+    await _replace_attestation(repo, json.dumps(_waiver_document(revision, "operator")))
+    async with repo.session() as session:
+        waiver = await session.scalar(
+            select(Setting).where(Setting.key == f"{CASH_ATTESTATION_KEY_PREFIX}{WALLET}")
+        )
+        assert waiver is not None
+        waiver.known_to = datetime.now(UTC) + timedelta(days=1)
+        await session.commit()
+        assert await cash_attested_at(session, WALLET, revision) is None
+
+
+@pytest.mark.parametrize(
+    "value_for",
+    [
+        lambda _revision: "{",
+        lambda _revision: "[]",
+        lambda revision: json.dumps(
+            {**_waiver_document(revision, "operator"), "kind": "other-kind"}
+        ),
+        lambda revision: json.dumps(
+            {**_waiver_document(revision, "operator"), "owner_statement": "other words"}
+        ),
+        lambda revision: json.dumps(
+            {**_waiver_document(revision, "operator"), "key_permits_margin_or_borrow": False}
+        ),
+        lambda revision: json.dumps(
+            {**_waiver_document(revision, "operator"), "key_permits_margin_or_borrow": 1}
+        ),
+        lambda revision: json.dumps({**_waiver_document(revision, "operator"), "extra": "field"}),
+        lambda revision: json.dumps(_waiver_document(revision, "")),
+        lambda revision: json.dumps(_waiver_document(revision, 1)),
+        lambda revision: json.dumps(
+            {
+                key: item
+                for key, item in _waiver_document(revision, "operator").items()
+                if key != "operator"
+            }
+        ),
+    ],
+)
+async def test_unbound_waiver_records_are_refused(
+    repo: SQLAlchemyRepository,
+    value_for: Callable[[tuple[str, datetime]], str],
+) -> None:
+    """Only a complete owner waiver for the loaded revision is accepted.
+
+    Given: The loaded revision and an attestation value that is not that waiver.
+    When: The gate reads the stored attestation.
+    Then: The revision has no accepted attestation.
+    """
+    revision = await _loaded_revision(repo)
+    await _replace_attestation(repo, value_for(revision))
+    async with repo.session() as session:
+        assert await cash_attested_at(session, WALLET, revision) is None
 
 
 async def test_buy_admission_rechecks_private_balances(repo: SQLAlchemyRepository) -> None:

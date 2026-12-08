@@ -55,6 +55,7 @@ from snapper.application.trade import cancel_target as cancel_target_module
 from snapper.application.trade.cancel_target import VenueEventTimeReader
 from snapper.application.trade.cancel_target import target_end_time
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data import plan_settlement_reads as plan_settlement_reads_module
@@ -121,6 +122,7 @@ _PRE_VENUE_REFUSAL_EVENTS: Final[frozenset[str]] = frozenset(
 _FAILED_REFUSAL_EVENT_BY_REASON: Final[dict[str, str]] = {
     "order_interlock_blocked": "order_interlock_blocked",
     "circuit_breaker_open": "order_breaker_open",
+    **dict.fromkeys(LIVE_SUBMIT_REFUSAL_CODES, "order_interlock_blocked"),
 }
 
 _OUTBOX_EXPIRY_PREFIX: Final[str] = "expired by outbox dispatch TTL"

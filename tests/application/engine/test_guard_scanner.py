@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
@@ -22,7 +23,9 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
+from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
@@ -34,6 +37,8 @@ from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
+from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_ETL_VERSION
+from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_SOURCE
 
 _T0 = datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
 _T1 = _T0 + timedelta(seconds=1)
@@ -2103,6 +2108,9 @@ def _stub_instrument_lookups(
         else None
     )
     monkeypatch.setattr(repo, "get_instrument_spec", AsyncMock(return_value=spec))
+    monkeypatch.setattr(
+        "snapper.application.engine.guard_scanner.require_live_order_notional", AsyncMock()
+    )
 
 
 async def test_claim_leg_and_insert_flatten_command_claims_and_inserts(
@@ -2351,6 +2359,60 @@ async def test_sweep_compensating_flattens_short_leg_with_buy(
     flattens = await _flatten_commands(_repo, "grp-1")
     assert len(flattens) == 1
     assert flattens[0].side == "buy"
+
+
+async def test_live_compensation_above_notional_cap_escalates(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave an exposed paired leg halted when compensation exceeds EUR 25.
+
+    Given: A broken group with a terminal, exposed live leg.
+    When: A proven contract lot and fresh market mark exceed the notional cap.
+    Then: The group needs manual intervention and no order is inserted.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    monkeypatch.setattr(
+        "snapper.application.engine.guard_scanner.require_live_order_notional",
+        require_live_order_notional,
+    )
+    now = datetime.now(UTC)
+    _repo.get_active_setting_value = AsyncMock(
+        side_effect=lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+    )
+    _repo.get_active_latest_1m_candle_price = AsyncMock(
+        return_value={"close": 50.0, "open_at": now.replace(second=0, microsecond=0)}
+    )
+    _repo.get_active_usd_fx_candle_candidates = AsyncMock(
+        return_value=[{"base": "USD", "quote": "EUR", "close": 0.8, "open_at": now}]
+    )
+    _repo.get_active_instrument_valuation_metadata = AsyncMock(
+        return_value={
+            "exchange": "kraken_futures",
+            "base": "BTC",
+            "quote": "USD",
+            "spec": {
+                "instrument_public_id": "inst-btc",
+                "spec_source": FUTURES_SPEC_SOURCE,
+                "spec_version": f"{FUTURES_SPEC_ETL_VERSION}:test",
+                "spec_observed_at": now,
+                "unit_certified": True,
+                "expiry_at": None,
+                "instrument_kind": "perpetual",
+                "quantity_unit": "contract_count",
+                "native_order_quantity_unit": "contract_count",
+                "contract_size": Decimal(1),
+                "contract_payoff_model": "linear",
+                "contract_value_currency": "BTC",
+                "settlement_currency": "USD",
+            },
+        }
+    )
+    await _seed_flatten_leg(_repo)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None
+    assert group["status"] == PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION
+    assert await _flatten_commands(_repo, "grp-1") == []
 
 
 async def test_sweep_compensating_escalates_when_no_reduce_only(

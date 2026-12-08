@@ -26,6 +26,8 @@ from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -1216,6 +1218,28 @@ def test_settings_service_skip_reinit_if_already_initialized() -> None:
 
 
 @pytest.mark.asyncio
+async def test_live_cap_setting_validates_and_persists_exact_risk_decimal() -> None:
+    """Validate before storage and assign the risk settings category.
+
+    Given: The live maximum notional setting and a stub write transaction.
+    When: An invalid value and a positive decimal are submitted.
+    Then: Only the exact positive decimal reaches the risk settings write.
+    """
+    service = SettingsService(
+        db_url="sqlite+aiosqlite:///:memory:", zmq_broker_xsub="tcp://127.0.0.1:7500"
+    )
+    store = AsyncMock()
+    with patch.object(service, "_close_and_insert_setting", store):
+        with pytest.raises(LiveRiskSettingError):
+            await service.update_setting(LIVE_MAX_ORDER_NOTIONAL_EUR, "0")
+        store.assert_not_awaited()
+        await service.update_setting(LIVE_MAX_ORDER_NOTIONAL_EUR, "12.000000000000000001")
+    call = store.await_args
+    assert call is not None
+    assert call.kwargs["value"] == "12.000000000000000001"
+    assert call.kwargs["category"] == "risk"
+
+
 async def test_update_setting_with_force_encrypt_cleartext_false() -> None:
     """Verify update_setting works with force_encrypt_cleartext=False.
 

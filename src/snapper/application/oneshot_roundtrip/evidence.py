@@ -1,6 +1,7 @@
 """Clock-free durable evidence for one one-shot round trip."""
 
 import json
+import logging
 import math
 from collections.abc import Mapping
 from datetime import UTC
@@ -58,6 +59,8 @@ from snapper.data.repository import oneshot_open_specs
 from snapper.data.repository import oneshot_scope_venue_max_id
 from snapper.data.repository import oneshot_setting_values
 from snapper.data.repository import read_loaded_credential_witness
+
+logger = logging.getLogger(__name__)
 
 _COMMAND_TERMINAL = tuple(sorted(TERMINAL_COMMAND_STATUSES))
 _ORDER_TERMINAL = tuple(sorted(TERMINAL_ORDER_STATUSES))
@@ -987,15 +990,17 @@ async def positive_cash_proof(
 
 
 async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
-    """Return whether margin and borrow are proven disabled for the loaded revision.
+    """Return whether the loaded revision has an accepted cash attestation.
 
     Args:
         session: Caller-owned transaction.
         row: Journal row pinning the credential revision.
 
     Returns:
-        True when the loaded revision still matches the attested pin and
-        no leverage or borrow evidence exists.
+        True when that revision is still loaded, the stored attestation is
+        the disabled-margin confirmation or the owner waiver, and no leverage
+        or borrow evidence exists. The waiver does not claim that margin is
+        disabled.
     """
     revision = (row.credential_public_id, row.credential_timestamp)
     return await _cash_revision(session, row.wallet_public_id, row.exchange, revision) is not None
@@ -1016,20 +1021,29 @@ async def _cash_revision(
         revision: Public id and timestamp pinned by the journal.
 
     Returns:
-        The attestation time when the witness matches and margin evidence is absent.
+        The attestation time when the witness matches an accepted kind and
+        margin evidence is absent. The accepted kind is logged.
     """
     if exchange != ExchangeEnum.KRAKEN.value:
         return None
     witness = await read_loaded_credential_witness(session, wallet_public_id, exchange)
     if witness != revision:
         return None
-    attested_at = await cash_attested_at(session, wallet_public_id, revision)
-    if attested_at is None:
+    accepted = await cash_attested_at(session, wallet_public_id, revision)
+    if accepted is None:
         return None
     if await oneshot_margin_count(session, wallet_public_id, exchange):
         return None
     anchors = await oneshot_anchor_statuses(session, wallet_public_id, exchange)
-    return attested_at if anchors in ([], ["cash"]) else None
+    if anchors not in ([], ["cash"]):
+        return None
+    logger.info(
+        "oneshot cash gate using attestation kind=%s wallet=%s credential=%s",
+        accepted.kind,
+        wallet_public_id,
+        revision[0],
+    )
+    return accepted.attested_at
 
 
 def _flat_funded_balances(raw: str, instrument: str, required_quote: Decimal | None = None) -> bool:

@@ -37,9 +37,12 @@ import snapper.messaging.executors.base as base_module
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
@@ -60,6 +63,8 @@ from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
 from snapper.infrastructure.network.egress_context import current_egress_identity
@@ -324,7 +329,9 @@ class MergedDummyExecutor(ExchangeExecutorService[Any]):
         return "kraken"
 
 
-def _enable_live_trading(executor: Any) -> None:
+def _enable_live_trading[ClientT: ExchangeClientBase](
+    executor: ExchangeExecutorService[ClientT], *, check_notional: bool = False
+) -> None:
     """Wire the live-trading interlock to report ``enabled``.
 
     The interlock reads ``live_trading_mode`` fresh per non-paper submit
@@ -332,9 +339,9 @@ def _enable_live_trading(executor: Any) -> None:
     submit-path tests that must reach the venue call point the settings
     service at an ``enabled`` fresh read.
     """
-    executor._settings_service = SimpleNamespace(
-        get_setting_fresh=AsyncMock(return_value="enabled")
-    )
+    executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
+    if not check_notional:
+        executor._require_final_live_notional = AsyncMock()
 
 
 class _IntentMaterial(TypedDict, total=False):
@@ -413,6 +420,8 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
     executor: ExchangeExecutorService[ClientT],
     command: TradeCommandRow,
     repository: MagicMock | None = None,
+    *,
+    check_notional: bool = False,
 ) -> None:
     """Configure keyed lineage and historical proof for previously authored intent.
 
@@ -420,6 +429,7 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
         executor: Actual executor whose scope must agree with the fixed intent.
         command: Complete previously authored command, never a processing frame.
         repository: Optional existing contract double with separately configured evidence.
+        check_notional: Exercise the real risk policy when the test supplies its evidence.
     """
     original = command.copy()
     if repository is None:
@@ -459,6 +469,8 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=_proof)
     executor.repository = cast(Repository, repository)
     executor.wallet_public_id = _INTENT_WALLET
+    if not check_notional:
+        executor._require_final_live_notional = AsyncMock()
 
 
 def make_order(**overrides: Any) -> OrderRequestData:
@@ -8350,9 +8362,9 @@ class TestDuplicateSubmitGuard:
         assert statuses == ["rejected"]
         ex._execute_live_order.assert_not_awaited()
 
-    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", [None, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED])
     async def test_interlock_evidence_replay_reruns_disposition(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, reason: str | None
     ) -> None:
         """A replay with interlock-blocked evidence reruns the terminal release.
 
@@ -8375,6 +8387,14 @@ class TestDuplicateSubmitGuard:
 
         repo.has_venue_event = AsyncMock(side_effect=_has_event)
         repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
+        repo.get_order_lifecycle_events = AsyncMock(
+            return_value=[
+                {"event_type": "order_created", "error": None},
+                {"event_type": "order_interlock_blocked", "error": "order_interlock_blocked"},
+                {"event_type": "order_interlock_blocked", "error": None},
+                {"event_type": "order_interlock_blocked", "error": reason},
+            ]
+        )
         ex.repository = repo
         ex._record_venue_event = AsyncMock()
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
@@ -8382,7 +8402,140 @@ class TestDuplicateSubmitGuard:
         ex._record_venue_event.assert_not_awaited()
         statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
         assert statuses == ["rejected"]
+        assert ex._publish_order_status.await_args.kwargs["reason"] == (
+            reason or "live_trading_mode_unavailable"
+        )
         ex._execute_live_order.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("price", "wire_refusal"),
+        [
+            (25_000.0, None),
+            (25_001.0, None),
+            (25_000.0, OrderLimitPriceUnconfirmedError),
+            (25_000.0, OrderNotionalWireBoundError),
+        ],
+    )
+    async def test_live_executor_caps_full_leveraged_sell_before_venue(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        price: float,
+        wire_refusal: type[OrderLimitPriceUnconfirmedError | OrderNotionalWireBoundError] | None,
+    ) -> None:
+        """Leverage and an unattributed sell do not reduce its EUR notional.
+
+        Given: A leveraged sell with durable matching intent.
+        When: It reaches the executor at or above the cap, or price formatting raises the limit.
+        Then: Only the proven bound permits submission, and any refusal is durable.
+        """
+        executor = MergedDummyExecutor()
+        executor.running = True
+        _enable_live_trading(executor, check_notional=True)
+        monkeypatch.setattr(base_module, "is_tradeable", lambda _symbol, _venue: True)
+        submit = AsyncMock(
+            return_value=MagicMock(id="ex-live", db_order_id=None, db_order_public_id=None)
+        )
+        if wire_refusal:
+            submit.side_effect = wire_refusal("Wire terms would round up")
+        status = AsyncMock(return_value=True)
+        event = AsyncMock()
+        executor.exchange_client = MagicMock(spec=MergedDummyClient, create_order=submit)
+        monkeypatch.setattr(base_module, "require_unrotated_submit", AsyncMock(return_value=False))
+        monkeypatch.setattr(executor, "_publish_order_status", status)
+        monkeypatch.setattr(executor, "_record_venue_event", event)
+        repo = MagicMock(spec=SQLAlchemyRepository)
+        repo.has_order_submit_evidence.return_value = False
+        repo.has_venue_event.return_value = False
+        repo.get_active_setting_value.return_value = ("25", False)
+        repo.get_instrument_public_id_by_symbol.return_value = "btc-eur"
+        repo.get_active_instrument_valuation_metadata.return_value = {
+            "exchange": "kraken",
+            "base": "BTC",
+            "quote": "EUR",
+            "spec": None,
+        }
+        repo.advance_trade_command_lifecycle.return_value = True
+        command = _durable_command(
+            material={"instrument": "BTC-EUR", "side": "sell", "quantity": 0.001, "price": price},
+        )
+        command["leverage"] = 5
+        _given_durable_intent(executor, command, repository=repo, check_notional=True)
+        order = make_order(
+            exchange="kraken",
+            mode="live",
+            instrument="BTC-EUR",
+            side="sell",
+            quantity=0.001,
+            price=price,
+            leverage=5,
+            wallet_public_id=_INTENT_WALLET,
+        )
+        await executor._process_order(order)
+        if price == 25_000 and not wire_refusal:
+            submitted = submit.await_args
+            assert submitted is not None
+            assert submitted.args[0].leverage == 5
+            assert submitted.args[0].enforce_notional_bound
+        else:
+            if wire_refusal:
+                submit.assert_awaited_once()
+            else:
+                submit.assert_not_awaited()
+            recorded = event.await_args
+            assert recorded is not None
+            assert recorded.args[0]["event_type"] == "order_interlock_blocked"
+            assert recorded.args[0]["error"] == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+            assert (
+                repo.advance_trade_command_lifecycle.await_args.kwargs["last_error"]
+                == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+            )
+            status.assert_awaited_with(order, "rejected", reason=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+
+    @pytest.mark.parametrize("author", ["direct", "legacy-plan", "missing-plan", "missing-manual"])
+    async def test_live_executor_requires_current_principal_caps(self, author: str) -> None:
+        """Refuse an attributed live order after losing its caps row.
+
+        Given: A user-authored order, including a retained child missing frame attribution.
+        When: Current cap evidence or legacy plan attribution is absent.
+        Then: The final executor check refuses the order.
+        """
+        executor = MergedDummyExecutor()
+        repo = MagicMock(spec=SQLAlchemyRepository)
+        executor.repository = repo
+        order = make_order(exchange="kraken", mode="live")
+        command = _durable_command()
+        command["source_surface"] = "rest" if author == "missing-manual" else "strategy"
+        if author in {"legacy-plan", "missing-plan"}:
+            command["plan_public_id"] = "plan"
+        if author == "direct":
+            order = order.model_copy(update={"user_public_id": "person"})
+        repo.get_active_create_command_by_client_order_id.return_value = command
+        repo.get_execution_plan.return_value = (
+            {"created_by_user_id": "person"} if author == "legacy-plan" else None
+        )
+        repo.get_user_trading_caps.return_value = None
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_CAPS_ROW_REQUIRED):
+            await executor._require_final_live_notional(order, "kraken")
+        repo.get_active_setting_value.assert_not_awaited()
+
+    @pytest.mark.parametrize("has_repository", [True, False])
+    async def test_live_executor_refuses_missing_durable_notional_context(
+        self, has_repository: bool
+    ) -> None:
+        """Stop the final submit when the verified intent becomes unavailable.
+
+        Given: A request without an accessible repository or current command row.
+        When: The final risk check tries to prove the live notional bound.
+        Then: It raises the durable notional refusal.
+        """
+        executor = MergedDummyExecutor()
+        if has_repository:
+            repo = MagicMock(spec=SQLAlchemyRepository)
+            repo.get_active_create_command_by_client_order_id.return_value = None
+            executor.repository = repo
+        order = make_order(exchange="kraken", mode="live")
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+            await executor._require_final_live_notional(order, "kraken")
 
     @pytest.mark.asyncio
     async def test_no_evidence_proceeds_with_normal_submit(
@@ -12868,7 +13021,9 @@ class TestVenueDuplicateIdRejectionDisposition:
         ex._record_venue_event = AsyncMock()
         ex._reconcile_disappeared_order = AsyncMock()
         client = KrakenExchangeClient(api_key="test_key", api_secret="test_secret", sandbox=False)
-        ccxt_client = AsyncMock()
+        ccxt_client = MagicMock()
+        ccxt_client.price_to_precision = MagicMock(side_effect=lambda _symbol, price: str(price))
+        ccxt_client.amount_to_precision = MagicMock(side_effect=lambda _symbol, amount: str(amount))
         ccxt_client.create_order.side_effect = venue_error
         client._ccxt_client = ccxt_client
         client.find_order_by_client_id = AsyncMock()
