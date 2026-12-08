@@ -1,55 +1,103 @@
 """Verify AI principal defaults and operator settings across migration 0079."""
 
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
+from uuid import uuid7
 
 from alembic import command
 from alembic.migration import MigrationContext
+from sqlalchemy import Connection
 from sqlalchemy import create_engine
+from sqlalchemy import insert
 from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.data.models import Setting
 from tests.data.conftest import make_alembic_config
 
+_LIMIT_DEFAULTS = [
+    ("max_ai_delegates_per_owner", "10", "ai_integration"),
+    ("max_ai_researchers_per_owner", "5", "ai_integration"),
+]
+_LIMIT_KEYS = tuple(key for key, _, _ in _LIMIT_DEFAULTS)
 
-def test_0079_seeds_and_preserves_ai_principal_limits(migrated_db_path: Path) -> None:
-    """Upgrade seeds both rows and downgrade or re-upgrade preserves owner edits.
 
-    Given: A scratch database upgraded to Alembic head.
-    When: The data migration downgrades to 0078 and upgrades after an owner edit.
-    Then: Both defaults are seeded once and the configured value is retained.
+def _edit_limits(connection: Connection) -> None:
+    """Close both default versions and create operator-edited successors."""
+    old_rows = connection.execute(
+        select(Setting.key, Setting.public_id).where(Setting.key.in_(_LIMIT_KEYS))
+    ).all()
+    now = datetime.now(UTC)
+    session_id = str(uuid7())
+    connection.execute(update(Setting).where(Setting.key.in_(_LIMIT_KEYS)).values(known_to=now))
+    connection.execute(
+        insert(Setting),
+        [
+            {
+                "key": key,
+                "public_id": public_id,
+                "value": "12",
+                "category": "ai_integration",
+                "updated_by": "operator",
+                "timestamp": now,
+                "session_id": session_id,
+                "sequence_id": sequence,
+            }
+            for sequence, (key, public_id) in enumerate(old_rows, start=1)
+        ],
+    )
+
+
+def test_0079_downgrade_removes_only_ai_limit_history(migrated_db_path: Path) -> None:
+    """Keep upgrade idempotent and clear both limits on a real downgrade.
+
+    Given: Both limits have operator-edited versions and an unrelated setting shares their category.
+    When: The upgrade is retried, then the migration is downgraded and reapplied.
+    Then: The retry preserves edits, the downgrade removes all limit versions, and re-upgrade seeds defaults.
     """
     url = f"sqlite:///{migrated_db_path}"
     config = make_alembic_config(url)
     engine = create_engine(url)
     select_limits = (
         select(Setting.key, Setting.value, Setting.category)
-        .where(Setting.category == "ai_integration")
+        .where(Setting.key.in_(_LIMIT_KEYS))
         .order_by(Setting.id)
+    )
+    select_other_settings = (
+        select(Setting).where(Setting.key.not_in(_LIMIT_KEYS)).order_by(Setting.id)
     )
     try:
         with engine.begin() as connection:
             assert MigrationContext.configure(connection).get_current_revision() == "0079"
-            assert connection.execute(select_limits).all() == [
-                ("max_ai_delegates_per_owner", "10", "ai_integration"),
-                ("max_ai_researchers_per_owner", "5", "ai_integration"),
-            ]
+            assert connection.execute(select_limits).all() == _LIMIT_DEFAULTS
+            _edit_limits(connection)
+            edited = connection.execute(select_limits).all()
+            assert len(edited) == 4
             connection.execute(
-                update(Setting)
-                .where(Setting.key == "max_ai_researchers_per_owner")
-                .values(value="12")
+                insert(Setting).values(
+                    key="unrelated_ai_setting",
+                    value="keep",
+                    category="ai_integration",
+                    timestamp=datetime.now(UTC),
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                )
             )
-        expected = [
-            ("max_ai_delegates_per_owner", "10", "ai_integration"),
-            ("max_ai_researchers_per_owner", "12", "ai_integration"),
-        ]
+            other_settings = connection.execute(select_other_settings).all()
+        command.stamp(config, "0078")
+        command.upgrade(config, "0079")
+        with engine.connect() as connection:
+            assert connection.execute(select_limits).all() == edited
         command.downgrade(config, "0078")
         with engine.connect() as connection:
             assert MigrationContext.configure(connection).get_current_revision() == "0078"
-            assert connection.execute(select_limits).all() == expected
+            assert connection.execute(select_limits).all() == []
+            assert connection.execute(select_other_settings).all() == other_settings
         command.upgrade(config, "0079")
         with engine.connect() as connection:
             assert MigrationContext.configure(connection).get_current_revision() == "0079"
-            assert connection.execute(select_limits).all() == expected
+            assert connection.execute(select_limits).all() == _LIMIT_DEFAULTS
+            assert connection.execute(select_other_settings).all() == other_settings
     finally:
         engine.dispose()

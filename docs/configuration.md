@@ -542,6 +542,8 @@ through the Settings API/UI:
 Migration `0079` adds both limit settings under `ai_integration` in Settings.
 The migration owns the initial rows and preserves existing values on upgrade.
 Fresh databases receive these rows before `db-seed` applies the profile.
+Downgrading to `0078` deletes both settings and their version history, including
+operator edits. Re-upgrading to `0079` recreates the defaults.
 Changes apply on the next provisioning attempt. Lowering a limit leaves existing
 principals active. Deactivation frees a slot, and removing a limit setting
 restores its default.

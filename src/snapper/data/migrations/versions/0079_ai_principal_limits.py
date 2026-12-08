@@ -57,4 +57,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Keep operator settings and their history when rolling back the application."""
+    """Remove both keys and their history, including operator edits.
+
+    Upgrading again recreates the defaults.
+    """
+    settings = sa.table("settings", sa.column("key", sa.String))
+    keys = [key for key, _, _ in _DEFAULTS]
+    op.execute(settings.delete().where(settings.c.key.in_(keys)))
