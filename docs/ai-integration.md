@@ -670,6 +670,25 @@ to `caps_enforcer_getter` at registration.
     by the caps enforcer (the underlying review-decision path does
     its own SCD2 close-and-insert + bus fanout).
 
+| Wake recovery tool | Required permission | Result |
+| --- | --- | --- |
+| `list_pending_ai_reviews(limit=10)` | `submit:ai_review_decision` | `details.reviews`, up to 50 CONSULT reviews in deadline order. Each item includes the review, strategy, wallet, and instrument public IDs, side, strength, the WebSocket consult's `signal_envelope` and `instrument_metadata`, `created_at`, and `deadline`. |
+| `list_pending_research_rounds(limit=5)` | `submit:market_view` | `details.rounds`, up to 20 rounds in creation order. Each item includes `round_public_id`, `trigger`, `created_at`, `expires_at`, and `superseded`. |
+
+Both tools require a positive integer limit and return a successful empty
+list when no work is eligible. Review discovery uses the same decision
+capability and current wallet/instrument grant as submission. While the
+review is pending and its fanout window has yet to open, only the selected
+delegate can see it. Once the window opens or the row reaches
+`fanout_dispatched`, any delegate with the grant can see it until it reaches
+its deadline or a terminal state. Side and strength are null when absent
+from the stored signal.
+
+Research rounds use the same latest-wins lifecycle as `submit_market_view`.
+Only the pending round can accept a submission. Completed, superseded, and
+expired rounds are excluded. Pending rounds report `superseded: false` and
+`expires_at: null` because the lifecycle currently has no wall-clock expiry.
+
 The tool catalog is discoverable via the MCP `tools/list` JSON-RPC
 method:
 
@@ -684,6 +703,15 @@ curl -X POST http://localhost:8000/api/mcp/ \
 ---
 
 ## CONSULT wake path (runbook)
+
+When a wake-driven MCP client receives a generic prompt without event IDs,
+call `list_pending_ai_reviews` with a delegate token or
+`list_pending_research_rounds` with a researcher token. Use the returned
+`review_public_id` as `review_id` for `submit_ai_review_decision`, or use
+`round_public_id` as `research_round_public_id` for `submit_market_view`.
+Listing leaves review and round state unchanged and writes no audit events.
+Work can resolve or be superseded between discovery and submission, so
+handle the submit tool's normal lifecycle errors.
 
 A strategy issues a CONSULT round via the `create_ai_review_and_await`
 primitive; the service admits it only when an eligible delegate's
@@ -748,6 +776,21 @@ Integration-owner steps to arm the wake surface:
     MCP tool before the review deadline (default 25s for
     `HeartbeatConsult`); the strategy resumes with the outcome, and a
     `decision_ack` frame follows on the same `ai_reviews.` family.
+
+The standalone delegate runner requests `ai_reviews.` and
+`delegates.<delegate_public_id>.control` in the same subscribe frame. The
+control topic requires the connection's own delegate UUID7, effective
+`create:orders` and review-decision authority, and a credential without
+`impersonate:operator`. The legacy decision compatibility rule also applies.
+Each control subscription uses the full topic name.
+
+The runner accepts a partial acknowledgement that still grants
+`ai_reviews.`. It applies boot control state from `auth_complete.control`
+only when the acknowledgement also lists its control topic in `topics`.
+The runner's control contract expects a top-level `delegate.control` frame
+with `state` (`active` or `on_hold`) and a non-negative integer `revision`.
+It echoes applied state in a `delegate.control_applied` frame with
+`protocol: "delegate-control-v1"`, `state`, and `applied_revision`.
 
 The request is published once to every delegate whose grant passes the bridge
 scope filter. Before the persisted `fanout_after` instant, only the selected

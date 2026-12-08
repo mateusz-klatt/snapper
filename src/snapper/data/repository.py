@@ -154,6 +154,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import Mapper
 from sqlalchemy.orm import Session as SyncSession
@@ -232,6 +233,7 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
+from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import AllExchange
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -10983,6 +10985,34 @@ class Repository(ABC):
         book's reviews; ``None`` (admin) returns every operator's rows.
         An empty list matches nothing (an operator with no memberships
         sees no reviews).
+        """
+        ...
+
+    @abstractmethod
+    async def list_decidable_ai_reviews(
+        self, *, delegate_public_id: str, now: datetime, limit: int
+    ) -> list[AiReviewRow]:
+        """List live CONSULT reviews the specified delegate may decide on.
+
+        Args:
+            delegate_public_id: Operational ID of the authenticated delegate.
+            now: Clock used for the deadline and fanout comparisons.
+            limit: Maximum number of matching reviews.
+
+        Returns:
+            Submittable reviews ordered by earliest deadline.
+        """
+        ...
+
+    @abstractmethod
+    async def list_pending_ai_research_rounds(self, *, limit: int) -> list[AiResearchRoundRow]:
+        """List research rounds still accepting market views.
+
+        Args:
+            limit: Maximum number of matching rounds.
+
+        Returns:
+            Pending rounds ordered by creation time.
         """
         ...
 
@@ -41840,23 +41870,14 @@ class SQLAlchemyRepository(Repository):
             ).scalar_one_or_none()
             return membership_id is not None
 
-    async def has_grant_for_delegate(
-        self,
-        *,
+    @staticmethod
+    def _delegate_scope_grant_exists(
         delegate_public_id: str,
-        wallet_public_id: str,
-        instrument_public_id: str,
+        wallet_public_id: str | InstrumentedAttribute[str],
+        instrument_public_id: str | InstrumentedAttribute[str],
         as_of: datetime | None,
-    ) -> bool:
-        """AI delegate scope check with underlying expansion.
-
-        Resolves ``ai_delegates.public_id -> users.public_id``,
-        joins on ``UserOperatorMembership`` for operator memberships,
-        then checks ``WalletOperatorScopeGrant`` for matching
-        ``scope_kind='instrument'`` (direct match) OR
-        ``scope_kind='underlying'`` expanded via
-        ``InstrumentUnderlyingMapping``.
-        """
+    ) -> ColumnElement[bool]:
+        """Match a current or historical delegate grant, including underlying expansion."""
         membership_filters = (
             (UserOperatorMembership.known_to == KNOWN_TO_MAX,)
             if as_of is None
@@ -41872,68 +41893,59 @@ class SQLAlchemyRepository(Repository):
             if as_of is None
             else where_active(InstrumentUnderlyingMapping, as_of)
         )
-        async with self.session() as s:
-            delegate_user_id = (
-                await s.execute(
-                    select(AiDelegate.user_public_id).where(
-                        AiDelegate.public_id == delegate_public_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if delegate_user_id is None:
-                return False
-
-            operator_ids = (
-                (
-                    await s.execute(
-                        select(UserOperatorMembership.operator_public_id).where(
-                            UserOperatorMembership.user_public_id == delegate_user_id,
-                            *membership_filters,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
+        operator_ids = (
+            select(UserOperatorMembership.operator_public_id)
+            .join(AiDelegate, AiDelegate.user_public_id == UserOperatorMembership.user_public_id)
+            .where(AiDelegate.public_id == delegate_public_id, *membership_filters)
+        )
+        grants = (
+            select(WalletOperatorScopeGrant.id)
+            .where(
+                WalletOperatorScopeGrant.operator_public_id.in_(operator_ids),
+                WalletOperatorScopeGrant.wallet_public_id == wallet_public_id,
+                *grant_filters,
             )
-            if not operator_ids:
-                return False
+            .correlate(AiReview)
+        )
+        direct_grant = grants.where(
+            WalletOperatorScopeGrant.scope_kind == "instrument",
+            WalletOperatorScopeGrant.instrument_public_id == instrument_public_id,
+        )
+        underlying_grant = grants.join(
+            InstrumentUnderlyingMapping,
+            InstrumentUnderlyingMapping.underlying_public_id
+            == WalletOperatorScopeGrant.underlying_public_id,
+        ).where(
+            WalletOperatorScopeGrant.scope_kind == "underlying",
+            InstrumentUnderlyingMapping.instrument_public_id == instrument_public_id,
+            *mapping_filters,
+        )
+        return or_(direct_grant.exists(), underlying_grant.exists())
 
-            direct_grant = (
-                await s.execute(
-                    select(WalletOperatorScopeGrant.id)
-                    .where(
-                        WalletOperatorScopeGrant.operator_public_id.in_(operator_ids),
-                        WalletOperatorScopeGrant.wallet_public_id == wallet_public_id,
-                        WalletOperatorScopeGrant.scope_kind == "instrument",
-                        WalletOperatorScopeGrant.instrument_public_id == instrument_public_id,
-                        *grant_filters,
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if direct_grant is not None:
-                return True
+    async def has_grant_for_delegate(
+        self,
+        *,
+        delegate_public_id: str,
+        wallet_public_id: str,
+        instrument_public_id: str,
+        as_of: datetime | None,
+    ) -> bool:
+        """Check delegate authority on a wallet and instrument.
 
-            underlying_grant = (
-                await s.execute(
-                    select(WalletOperatorScopeGrant.id)
-                    .join(
-                        InstrumentUnderlyingMapping,
-                        InstrumentUnderlyingMapping.underlying_public_id
-                        == WalletOperatorScopeGrant.underlying_public_id,
-                    )
-                    .where(
-                        WalletOperatorScopeGrant.operator_public_id.in_(operator_ids),
-                        WalletOperatorScopeGrant.wallet_public_id == wallet_public_id,
-                        WalletOperatorScopeGrant.scope_kind == "underlying",
-                        InstrumentUnderlyingMapping.instrument_public_id == instrument_public_id,
-                        *grant_filters,
-                        *mapping_filters,
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            return underlying_grant is not None
+        Args:
+            delegate_public_id: Operational delegate identifier.
+            wallet_public_id: Wallet covered by the grant.
+            instrument_public_id: Instrument covered directly or via an underlying.
+            as_of: Historical lookup instant, or ``None`` for current authority.
+
+        Returns:
+            Whether the delegate holds a matching grant.
+        """
+        grant_exists = self._delegate_scope_grant_exists(
+            delegate_public_id, wallet_public_id, instrument_public_id, as_of
+        )
+        async with self.session() as s:
+            return bool(await s.scalar(select(grant_exists)))
 
     async def cancel_pending_deliveries_for_scope(
         self,
@@ -42626,6 +42638,66 @@ class SQLAlchemyRepository(Repository):
             rows = (await s.execute(query)).scalars().all()
             return [self._ai_review_row_from_orm(row) for row in rows]
 
+    async def list_decidable_ai_reviews(
+        self, *, delegate_public_id: str, now: datetime, limit: int
+    ) -> list[AiReviewRow]:
+        """Apply the decision path's grant, deadline, and fanout rules before limiting.
+
+        Args:
+            delegate_public_id: Operational ID of the authenticated delegate.
+            now: Clock used for the deadline and fanout comparisons.
+            limit: Maximum number of matching reviews.
+
+        Returns:
+            Submittable reviews ordered by earliest deadline.
+        """
+        grant_exists = self._delegate_scope_grant_exists(
+            delegate_public_id, AiReview.wallet_public_id, AiReview.instrument_public_id, None
+        )
+        query = (
+            select(AiReview)
+            .where(
+                AiReview.status.in_(
+                    (AiReviewStatusEnum.PENDING.value, AiReviewStatusEnum.FANOUT_DISPATCHED.value)
+                ),
+                AiReview.deadline > now,
+                or_(
+                    AiReview.selected_delegate_public_id == delegate_public_id,
+                    AiReview.status == AiReviewStatusEnum.FANOUT_DISPATCHED.value,
+                    AiReview.fanout_after <= now,
+                ),
+                grant_exists,
+            )
+            .order_by(AiReview.deadline, AiReview.public_id)
+            .limit(limit)
+        )
+        async with self.session() as s:
+            return [self._ai_review_row_from_orm(row) for row in (await s.scalars(query)).all()]
+
+    async def list_pending_ai_research_rounds(self, *, limit: int) -> list[AiResearchRoundRow]:
+        """List the latest-wins round while its lifecycle status allows submission.
+
+        Args:
+            limit: Maximum number of matching rounds.
+
+        Returns:
+            Pending rounds ordered by creation time.
+        """
+        query = (
+            self._pending_research_rounds()
+            .order_by(AiResearchRound.created_at, AiResearchRound.public_id)
+            .limit(limit)
+        )
+        async with self.session() as s:
+            return [
+                self._ai_research_round_row_from_orm(row) for row in (await s.scalars(query)).all()
+            ]
+
+    @staticmethod
+    def _pending_research_rounds() -> Select[AiResearchRound]:
+        """Select rounds that can accept a new market-view artifact."""
+        return select(AiResearchRound).where(AiResearchRound.status == "pending")
+
     async def insert_ai_review(self, row: AiReviewInsertRow) -> str:
         """INSERT new :class:`AiReview` row; returns ``public_id``."""
         async with self.session() as s:
@@ -42829,12 +42901,12 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as s:
             research_round = (
                 await s.execute(
-                    select(AiResearchRound)
+                    self._pending_research_rounds()
                     .where(AiResearchRound.public_id == row["research_round_public_id"])
                     .with_for_update()
                 )
             ).scalar_one_or_none()
-            if research_round is None or research_round.status != "pending":
+            if research_round is None:
                 raise ValueError("market view requires a pending AI-research round")
 
             market_view_public_id = str(uuid7())
