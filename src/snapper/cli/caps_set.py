@@ -47,14 +47,12 @@ from snapper.data.models import Control
 from snapper.data.models import Instrument
 from snapper.data.models import User
 from snapper.data.models import UserTradingCaps
-from snapper.data.models import is_open_ended_version
 from snapper.data.plan_settlement_reads import filter_open_versions
 from snapper.data.repository import Repository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
-from snapper.data.repository import where_active
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 CAPS_SET_CONTEXT: Final[dict[str, object]] = {
@@ -599,7 +597,7 @@ def _empty_caps() -> _Caps:
 
 
 async def _resolve_user(session: AsyncSession, key: str, *, lock: bool) -> User:
-    """Resolve an active user by public id, then by username.
+    """Resolve the open version of an enabled user by public id, then by username.
 
     Args:
         session: Reserved write session.
@@ -612,25 +610,20 @@ async def _resolve_user(session: AsyncSession, key: str, *, lock: bool) -> User:
     Raises:
         CapsSetRefusalError: When no active user matches.
     """
-    active = select(User).where(User.is_active.is_(True), *where_active(User, datetime.now(UTC)))
+    versions = select(User).order_by(User.id)
     if lock:
-        active = active.with_for_update()
+        versions = versions.with_for_update()
+    user: User | None = None
     public_id = _public_id(key)
     if public_id is not None:
-        by_public_id = await session.scalar(active.where(User.public_id == public_id))
-        if by_public_id is not None:
-            return _require_current_user(by_public_id)
-    by_username = await session.scalar(active.where(User.username == key))
-    if by_username is None:
+        rows = await session.scalars(versions.where(User.public_id == public_id))
+        user = next(iter(filter_open_versions(rows.all())), None)
+    if user is None:
+        rows = await session.scalars(versions.where(User.username == key))
+        user = next(iter(filter_open_versions(rows.all())), None)
+    if user is None or not user.is_active:
         raise CapsSetRefusalError("refused: unknown user")
-    return _require_current_user(by_username)
-
-
-def _require_current_user(user: User) -> User:
-    """Refuse a historical user version that was closed while the lock was acquired."""
-    if is_open_ended_version(user.known_to):
-        return user
-    raise CapsSetRefusalError("refused: user version changed; retry with the current user")
+    return user
 
 
 def _require_human(user: User) -> None:
@@ -666,18 +659,10 @@ async def _require_instruments(
         return
     if any(_public_id(key) is None for key in instrument_public_ids):
         raise CapsSetRefusalError("refused: unknown instrument public_id")
-    found = set(
-        (
-            await session.execute(
-                select(Instrument.public_id).where(
-                    Instrument.public_id.in_(instrument_public_ids),
-                    *where_active(Instrument, datetime.now(UTC)),
-                )
-            )
-        )
-        .scalars()
-        .all()
+    rows = await session.scalars(
+        select(Instrument).where(Instrument.public_id.in_(instrument_public_ids))
     )
+    found = {row.public_id for row in filter_open_versions(rows.all())}
     if found != set(instrument_public_ids):
         raise CapsSetRefusalError("refused: unknown instrument public_id")
 

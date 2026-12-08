@@ -49,6 +49,7 @@ CAPS_ID = "00000000-0000-7000-8000-00000000c001"
 OPERATOR = "ops-lead"
 SESSION_ID = "00000000-0000-7000-8000-0000000000e1"
 SEED_AT = datetime(2026, 1, 1, tzinfo=UTC)
+FUTURE_AT = datetime(2099, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,11 @@ class _Seed:
         cancels: Active cancel cap.
         quantity: Active quantity cap.
         caps_at: Timestamp of the active cap version.
-        user_known_to: End of knowledge for the user version.
+        user_known_to: End of knowledge for the first user version.
+        user_is_active: Whether the user account is enabled.
+        add_user_successor: Whether to add an open human successor at the first version's end.
+        instrument_at: Timestamp of the instrument version.
+        instrument_known_to: End of knowledge for the instrument version.
     """
 
     public_id: str = USER_ID
@@ -80,6 +85,10 @@ class _Seed:
     quantity: dict[str, str] | str | None = None
     caps_at: datetime = SEED_AT
     user_known_to: datetime = KNOWN_TO_MAX
+    user_is_active: bool = True
+    add_user_successor: bool = False
+    instrument_at: datetime = SEED_AT
+    instrument_known_to: datetime = KNOWN_TO_MAX
 
 
 @dataclass(frozen=True)
@@ -165,6 +174,25 @@ def _money(value: object) -> str | None:
     return format(Decimal(str(value)).quantize(Decimal("0.01")), "f")
 
 
+def _user_version(
+    seed: _Seed, timestamp: datetime, known_to: datetime, sequence_id: int, role: str
+) -> User:
+    """Build a temporal user fixture with the given bounds and role."""
+    return User(
+        public_id=seed.public_id,
+        session_id=SESSION_ID,
+        sequence_id=sequence_id,
+        timestamp=timestamp,
+        known_to=known_to,
+        username=seed.username,
+        email=SECRET_EMAIL,
+        password_hash=SECRET_HASH,
+        role=role,
+        is_active=seed.user_is_active,
+        created_at=SEED_AT,
+    )
+
+
 async def _insert(url: str, seed: _Seed | None) -> None:
     """Create the schema and insert the optional seed.
 
@@ -178,29 +206,21 @@ async def _insert(url: str, seed: _Seed | None) -> None:
         if seed is None:
             return
         async with repository.session() as session:
-            session.add(
-                User(
-                    public_id=seed.public_id,
-                    session_id=SESSION_ID,
-                    sequence_id=1,
-                    timestamp=SEED_AT,
-                    known_to=seed.user_known_to,
-                    username=seed.username,
-                    email=SECRET_EMAIL,
-                    password_hash=SECRET_HASH,
-                    role=seed.role,
-                    is_active=True,
-                    created_at=SEED_AT,
+            session.add(_user_version(seed, SEED_AT, seed.user_known_to, 1, seed.role))
+            if seed.add_user_successor:
+                session.add(
+                    _user_version(
+                        seed, seed.user_known_to, KNOWN_TO_MAX, 2, UserRole.OPERATOR.value
+                    )
                 )
-            )
             if seed.instrument:
                 session.add(
                     Instrument(
                         public_id=INSTRUMENT_ID,
                         session_id=SESSION_ID,
                         sequence_id=1,
-                        timestamp=SEED_AT,
-                        known_to=KNOWN_TO_MAX,
+                        timestamp=seed.instrument_at,
+                        known_to=seed.instrument_known_to,
                         symbol_public_id="00000000-0000-7000-8000-0000000000f1",
                         exchange="kraken",
                         requires_ai_review=False,
@@ -572,10 +592,15 @@ def test_refuses_unknown_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, k
     assert audits == ()
 
 
-def test_refuses_a_delegate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Delegate principals stay on their provisioning path.
+@pytest.mark.parametrize(
+    "role", [UserRole.AI_DELEGATE, UserRole.AI_REVIEWER, UserRole.AI_RESEARCHER]
+)
+def test_refuses_an_ai_principal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: UserRole
+) -> None:
+    """AI principals stay on their provisioning path.
 
-    Given an active AI delegate,
+    Given an active AI principal,
     When the operator tries to set that principal's caps,
     Then the command refuses and writes no caps row.
     """
@@ -584,8 +609,8 @@ def test_refuses_a_delegate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         url,
         _Seed(
             public_id=DELEGATE_ID,
-            username="ai-delegate-one",
-            role=UserRole.AI_DELEGATE.value,
+            username="ai-principal-one",
+            role=role.value,
         ),
     )
     result = _invoke(
@@ -834,5 +859,92 @@ def test_refuses_a_user_version_already_closed(
         ["--user", USER_ID, "--operator", OPERATOR, "--max-open-orders", "4"],
     )
     assert result.exit_code == 1
-    assert "retry with the current user" in _text(result)
+    assert "unknown user" in _text(result)
+    assert _stored(url) == ((), ())
+
+
+@pytest.mark.parametrize("key", [USER_ID, USERNAME])
+def test_uses_future_dated_open_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """Use the open human successor through either lookup key.
+
+    Given a closed delegate version overlapping now and an open future-dated human successor,
+    When the operator sets the user's open-order cap,
+    Then the command creates and audits the cap for the open human user.
+    """
+    url = _url(tmp_path / "caps.db")
+    _prepare(
+        url,
+        _Seed(role=UserRole.AI_DELEGATE.value, user_known_to=FUTURE_AT, add_user_successor=True),
+    )
+    result = _invoke(
+        monkeypatch,
+        url,
+        ["--user", key, "--operator", OPERATOR, "--max-open-orders", "4"],
+    )
+    assert result.exit_code == 0, _text(result)
+    caps, audits = _stored(url)
+    assert len(caps) == len(audits) == 1
+    assert caps[0].open_orders == 4
+    assert json.loads(audits[0].payload)["user_public_id"] == USER_ID
+
+
+def test_refuses_an_inactive_open_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An open user version must belong to an enabled account.
+
+    Given an inactive user with an open version,
+    When the operator sets that user's cap,
+    Then the command refuses and writes nothing.
+    """
+    url = _url(tmp_path / "caps.db")
+    _prepare(url, _Seed(user_is_active=False))
+    result = _invoke(
+        monkeypatch,
+        url,
+        ["--user", USER_ID, "--operator", OPERATOR, "--max-open-orders", "4"],
+    )
+    assert result.exit_code == 1
+    assert "unknown user" in _text(result)
+    assert _stored(url) == ((), ())
+
+
+def test_accepts_a_future_dated_open_instrument(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate an open instrument even when its timestamp is ahead of now.
+
+    Given an instrument with only a future-dated open version,
+    When the operator sets a quantity cap for it,
+    Then the command stores that quantity cap.
+    """
+    url = _url(tmp_path / "caps.db")
+    _prepare(url, _Seed(instrument=True, instrument_at=FUTURE_AT))
+    result = _invoke(
+        monkeypatch,
+        url,
+        ["--user", USER_ID, "--operator", OPERATOR, "--max-order-qty", f"{INSTRUMENT_ID}=1.5"],
+    )
+    assert result.exit_code == 0, _text(result)
+    caps, audits = _stored(url)
+    assert len(caps) == len(audits) == 1
+    assert caps[0].quantity == {INSTRUMENT_ID: "1.5"}
+
+
+def test_refuses_a_closed_instrument(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A closed version cannot satisfy instrument validation.
+
+    Given an instrument with only a closed version that overlaps now,
+    When the operator sets a quantity cap for it,
+    Then the command refuses and writes nothing.
+    """
+    url = _url(tmp_path / "caps.db")
+    _prepare(url, _Seed(instrument=True, instrument_known_to=FUTURE_AT))
+    result = _invoke(
+        monkeypatch,
+        url,
+        ["--user", USER_ID, "--operator", OPERATOR, "--max-order-qty", f"{INSTRUMENT_ID}=1.5"],
+    )
+    assert result.exit_code == 1
+    assert "unknown instrument" in _text(result)
     assert _stored(url) == ((), ())
