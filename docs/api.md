@@ -524,11 +524,11 @@ List users. Requires `read:users` or the existing `manage:users` permission.
 | `include_inactive` | bool | Include deactivated users (default `false`) |
 | `as_of` | datetime | Optional point-in-time query timestamp |
 
-Returns `UserListResponse` with `payload` and `count`. Each directory profile
-includes the account's `effective_permissions` before token downscoping and its
-`delegate_public_id` when registered for AI reviews. The strategy reviewer
-picker requires an active account with a delegate registration and
-`submit:ai_review_decision`.
+Returns `UserDirectoryResponse` with `payload` and `count`. Each directory
+profile includes account `effective_permissions` before token downscoping and
+`has_active_delegate_registration`. The strategy reviewer picker requires
+that flag and `submit:ai_review_decision`. The delegate ID is omitted from the
+directory.
 
 ### Desk membership management
 

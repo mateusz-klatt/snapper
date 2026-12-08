@@ -26,6 +26,7 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.routes import get_current_user_profile
 from snapper.auth.routes import router
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.auth.schemas.user import UserDirectoryProfile
 from snapper.auth.schemas.user import UserProfile
 from snapper.auth.user_service import UserAuthorityConflictError
 from snapper.auth.user_service import UserService
@@ -242,7 +243,7 @@ class TestUserManagementBasic:
         """
         mock_user_service = AsyncMock()
         mock_user_service.get_all_users.return_value = [
-            UserProfile(
+            UserDirectoryProfile(
                 session_id="test-sid",
                 sequence_id=1,
                 public_id="test-pid",
@@ -250,6 +251,7 @@ class TestUserManagementBasic:
                 username="testuser",
                 role=UserRole.VIEWER,
                 is_active=True,
+                has_active_delegate_registration=False,
                 created_at=datetime.now(UTC),
             )
         ]
@@ -463,7 +465,7 @@ class TestUserService:
         """
         mock_session = AsyncMock()
         mock_result = MagicMock()
-        mock_result.all.return_value = [(mock_db_user, None)]
+        mock_result.all.return_value = [(mock_db_user, False)]
         mock_session.execute.return_value = mock_result
         user_service.repository.session = MagicMock()
         user_service.repository.session.return_value = AsyncMock()
@@ -471,7 +473,7 @@ class TestUserService:
         users = await user_service.get_all_users()
         assert len(users) == 1
         assert users[0].username == "testuser"
-        assert users[0].delegate_public_id is None
+        assert users[0].has_active_delegate_registration is False
         assert set(users[0].effective_permissions) == ROLE_PERMISSIONS[UserRole(mock_db_user.role)]
 
     @pytest.mark.asyncio
@@ -486,7 +488,7 @@ class TestUserService:
         """
         mock_session = AsyncMock()
         mock_result = MagicMock()
-        mock_result.all.return_value = [(mock_db_user, None)]
+        mock_result.all.return_value = [(mock_db_user, False)]
         mock_session.execute.return_value = mock_result
         user_service.repository.session = MagicMock()
         user_service.repository.session.return_value = AsyncMock()
@@ -506,7 +508,7 @@ class TestUserService:
         """
         mock_session = AsyncMock()
         mock_result = MagicMock()
-        mock_result.all.return_value = [(mock_db_user, None)]
+        mock_result.all.return_value = [(mock_db_user, False)]
         mock_session.execute.return_value = mock_result
         user_service.repository.session = MagicMock()
         user_service.repository.session.return_value = AsyncMock()

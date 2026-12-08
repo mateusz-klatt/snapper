@@ -12,6 +12,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi import Request
 from fastapi.testclient import TestClient
+from httpx import ASGITransport
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy import update
 
@@ -29,6 +31,7 @@ from snapper.auth.dependencies import require_authentication
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.auth.schemas.responses import UserDirectoryResponse
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import hash_token
@@ -560,14 +563,18 @@ async def test_live_limits_are_read_by_provisioning_and_owner_lists(
 
 
 @pytest.mark.asyncio
-async def test_user_directory_exposes_review_registration_and_permission(
-    repo: SQLAlchemyRepository,
+@pytest.mark.parametrize(
+    ("reader_role", "grant"),
+    [(UserRole.AUDITOR, Permission.READ_USERS), (UserRole.ADMIN, Permission.MANAGE_USERS)],
+)
+async def test_user_directory_exposes_review_registration_without_identifier(
+    repo: SQLAlchemyRepository, reader_role: UserRole, grant: Permission
 ) -> None:
-    """Provide the reviewer picker with the account permissions and registry identity.
+    """Expose the registration flag without disclosing any operational delegate ID.
 
-    Given: A user directory containing a delegate and a researcher.
-    When: The operator lists user profiles.
-    Then: The delegate has a registry identity and the review submission permission.
+    Given: A user directory with a delegate and researcher owned by another user.
+    When: A caller with only the directory read or management permission lists profiles.
+    Then: The delegate has a true registration flag, and no profile includes its delegate ID.
     """
     owner = _owner("owner-directory")
     await _seed_owner(repo, owner.user_public_id, owner.username)
@@ -580,15 +587,32 @@ async def test_user_directory_exposes_review_registration_and_permission(
     )
     user_service = UserService()
     user_service.repository = repo
-
-    directory = {profile.public_id: profile for profile in await user_service.get_all_users()}
+    app = create_app()
+    app.state.rest_tracker = SequenceTracker()
+    reader = AuthPrincipal(
+        username="directory-reader",
+        user_public_id=str(uuid7()),
+        role=reader_role,
+        permissions=[grant.value],
+        permission_scope_version=4,
+    )
+    app.dependency_overrides[require_authentication] = lambda: reader
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        response = await client.get("/api/auth/users")
+    assert response.status_code == 200
+    directory = {
+        profile.public_id: profile
+        for profile in UserDirectoryResponse.model_validate_json(response.content).payload
+    }
     registered = await repo.get_ai_delegate_by_user_public_id(delegate.delegate.public_id)
     assert registered is not None
+    assert registered["public_id"] not in response.text
+    assert '"delegate_public_id"' not in response.text
     reviewer = directory[delegate.delegate.public_id]
-    assert reviewer.delegate_public_id == registered["public_id"]
+    assert reviewer.has_active_delegate_registration is True
     assert Permission.SUBMIT_AI_REVIEW_DECISION in reviewer.effective_permissions
     research_profile = directory[researcher.researcher.public_id]
-    assert research_profile.delegate_public_id is None
+    assert research_profile.has_active_delegate_registration is False
     assert Permission.SUBMIT_AI_REVIEW_DECISION not in research_profile.effective_permissions
 
 

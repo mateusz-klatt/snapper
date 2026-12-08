@@ -14,8 +14,8 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 
 
-class UserProfile(StrictDataSchema[Literal["user_profile"]]):
-    """User profile schema.
+class _UserProfileBase(StrictDataSchema[Literal["user_profile"]]):
+    """Fields shared by session, management, and directory profiles.
 
     Represents authenticated user information returned by API
     endpoints and stored in request state.
@@ -59,9 +59,6 @@ class UserProfile(StrictDataSchema[Literal["user_profile"]]):
             current token in authenticated-session responses. The user
             directory reports the account's permission set before token
             downscoping.
-        delegate_public_id: Operational AI-delegate lifecycle identity for
-            the session or user directory entry, when one exists. This is
-            state used to select delegate-specific UI surfaces.
     """
 
     type: Literal["user_profile"] = "user_profile"
@@ -75,4 +72,15 @@ class UserProfile(StrictDataSchema[Literal["user_profile"]]):
     active_wallet_public_id: str | None = None
     default_language: str | None = None
     effective_permissions: list[Permission] = Field(default=[])
+
+
+class UserProfile(_UserProfileBase):
+    """User profile with an optional operational identity for the current session."""
+
     delegate_public_id: str | None = None
+
+
+class UserDirectoryProfile(_UserProfileBase):
+    """Directory entry with reviewer registration state."""
+
+    has_active_delegate_registration: bool
