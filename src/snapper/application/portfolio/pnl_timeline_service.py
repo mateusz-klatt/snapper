@@ -75,9 +75,11 @@ from uuid import uuid7
 from loguru import logger
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import SerializerFunctionWrapHandler
 from pydantic import TypeAdapter
 from pydantic import ValidationError
 from pydantic import field_validator
+from pydantic import model_serializer
 
 from snapper.application.portfolio.average_cost import FLAT_EPSILON
 from snapper.application.portfolio.basket_valuation import CandleVersionIdentity
@@ -110,6 +112,8 @@ from snapper.application.portfolio.pnl_carry import CARRY_ANCHOR_LIMIT
 from snapper.application.portfolio.pnl_carry import FX_CARRY_READ_STEPS
 from snapper.application.portfolio.pnl_carry import MARK_CARRY_BOUND
 from snapper.application.portfolio.pnl_carry import MARK_CARRY_READ_STEPS
+from snapper.application.portfolio.pnl_carry import OPENING_MARK_CARRY_BOUND
+from snapper.application.portfolio.pnl_carry import OPENING_MARK_READ_STEPS
 from snapper.application.portfolio.pnl_carry import CarriedMarkSource
 from snapper.application.portfolio.pnl_carry import carried_mark_sources
 from snapper.application.portfolio.pnl_carry import carry_serves
@@ -252,9 +256,16 @@ absorber ULP deviations and chosen absorber identities additively.
 PNL_ANCHOR_CALC_VERSION: Final[str] = "5A.13"
 """Contract version of a persisted activation anchor, independent of the read path.
 
-Anchor derivation stays exact-only, so the anchor of 2026-07-26 and every other
-persisted anchor remain valid under carried reads. A later change to how anchors
-are derived must bump this constant, not the timeline version.
+Carried reads never changed anchor derivation, so the anchor of 2026-07-26 and
+every other persisted anchor remain valid under them. A later change to how
+anchors are derived must bump this constant, not the timeline version.
+
+The bounded opening-mark carry did not bump it. A pool with a bar closing at the
+activation minute derives the same bits and the same canonical JSON as before, so
+every persisted anchor still parses and none has to be re-minted. A pool seeded
+from an earlier close says so in its own payload through
+``t0_mark_source_minute``, which tells the two derivations apart per pool. A bump
+would instead refuse every existing anchor until a reader accepted both versions.
 """
 
 PNL_SAMPLE_CALC_VERSION = _PNL_SAMPLE_CALC_VERSION
@@ -332,6 +343,13 @@ class _AnchorPoolPayload(BaseModel):
     historical_entry_price: float
     t0_mark: float
     opening_unrealized_value: float
+    t0_mark_source_minute: datetime | None = None
+    """Close minute of the earlier bar that seeded ``t0_mark``.
+
+    ``None`` means the bar closed at the activation minute itself. The key is then
+    left out of the canonical JSON, so an anchor persisted before carried opening
+    marks existed keeps its exact bytes.
+    """
 
     @field_validator("instrument_public_id", "shard_key")
     @classmethod
@@ -340,6 +358,24 @@ class _AnchorPoolPayload(BaseModel):
         if not value or value != value.strip():
             raise ValueError("anchor pool identities must be nonempty and canonical")
         return value
+
+    @field_validator("t0_mark_source_minute")
+    @classmethod
+    def _utc_source_minute(cls, value: datetime | None) -> datetime | None:
+        """Require a carried mark's source to be one whole UTC minute."""
+        if value is not None and (
+            value.utcoffset() != timedelta(0) or value.second != 0 or value.microsecond != 0
+        ):
+            raise ValueError("anchor carried mark source must be a UTC minute")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_exact_mark_source(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Serialize the pool, leaving the source minute out of an exact mark."""
+        payload = cast(dict[str, object], handler(self))
+        if self.t0_mark_source_minute is None:
+            del payload["t0_mark_source_minute"]
+        return payload
 
     @field_validator("exchange")
     @classmethod
@@ -836,6 +872,7 @@ def _anchor_annulment_payloads(
 def _anchor_payloads(
     derivation: TimelineOpeningDerivation,
     annulments: Sequence[PnlTimelineAppliedAnnulment],
+    carried_mark_minutes: Mapping[str, datetime],
 ) -> tuple[_AnchorOpeningPayload, _AnchorContributionsPayload]:
     """Build canonical v3 persisted payloads from a pure opening derivation.
 
@@ -843,6 +880,9 @@ def _anchor_payloads(
         derivation: The pure opening derivation this anchor seeds from.
         annulments: The corrections the sealed activation prefix applied, so
             the permanent anchor records what its opening actually folded.
+        carried_mark_minutes: Source close minute of every instrument whose
+            opening mark is an earlier close, so the permanent anchor discloses
+            it. An instrument marked at the activation minute is absent.
 
     Returns:
         The canonical opening and contribution payloads.
@@ -856,6 +896,7 @@ def _anchor_payloads(
             historical_entry_price=valuation.historical_entry_price,
             t0_mark=valuation.t0_mark,
             opening_unrealized_value=valuation.opening_unrealized_value,
+            t0_mark_source_minute=carried_mark_minutes.get(valuation.instrument_public_id),
         )
         for valuation in derivation.per_pool
     )
@@ -1035,6 +1076,35 @@ def _validate_anchor_payload_topology(
         raise PnlAnchorEvidenceError("anchor contribution pools do not match opening pools")
 
 
+def _validate_anchor_mark_provenance(
+    opening_payload: _AnchorOpeningPayload,
+    t0: datetime,
+) -> None:
+    """Require every carried opening mark to name one bounded earlier minute.
+
+    A source at or after the activation minute would not be a carry, and one
+    older than the bound could never have been derived. The pools of one
+    instrument share a single mark, so they must share its source too.
+
+    Args:
+        opening_payload: The decoded v3 opening audit.
+        t0: The anchor's activation minute.
+
+    Raises:
+        PnlAnchorEvidenceError: If a source is out of bounds or one instrument
+            states two.
+    """
+    sources: dict[str, datetime | None] = {}
+    for pool in opening_payload.pools:
+        source = pool.t0_mark_source_minute
+        if source is not None and not t0 - OPENING_MARK_CARRY_BOUND <= source < t0:
+            raise PnlAnchorEvidenceError("anchor carried mark source is outside its bound")
+        if sources.setdefault(pool.instrument_public_id, source) != source:
+            raise PnlAnchorEvidenceError(
+                "one anchor instrument carries conflicting t0 mark sources"
+            )
+
+
 def _opening_pool_from_payload(
     pool: _AnchorPoolPayload,
     contribution: _AnchorContributionPoolPayload,
@@ -1113,6 +1183,7 @@ def _parse_anchor(row: PortfolioPnlAnchorRow) -> _ResolvedPnlAnchor:
     raw_unrealized = _validated_anchor_raw_unrealized(row)
     opening_payload, contributions_payload, watermarks = _decode_anchor_payloads(row)
     _validate_anchor_payload_topology(opening_payload, contributions_payload)
+    _validate_anchor_mark_provenance(opening_payload, row["point_time"])
     opening, frozen_marks = _resolve_anchor_opening(
         row,
         opening_payload,
@@ -3305,7 +3376,8 @@ def _event_fx_minutes(
       close while the walk holds a non-flat position, and under ``5C.6`` the
       invalid-event latch no longer suppresses it.
     - ``_opening_marks_from_candles`` (``convert_amount``) -> covered by
-      ``_opening_mark_requirements`` and fails closed with
+      ``_opening_mark_requirements`` at the activation minute, also when the
+      close is carried from an earlier bar, and fails closed with
       ``PnlAnchorEvidenceError``.
     - ``_converted_point_overlay`` (``convert_amount``) -> none needed
       (reader-side, never persisted).
@@ -6068,6 +6140,110 @@ def _opening_nonflat_instruments(
     }
 
 
+def _opening_mark_sources(
+    candles: Sequence[PnlTimelineCandleRow],
+    nonflat_instruments: set[str],
+    t0: datetime,
+) -> dict[str, PnlTimelineCandleRow]:
+    """Choose the newest bar closing at or before ``t0`` for each held instrument.
+
+    A bar closing at ``t0`` is the exact mark. Without one, the newest earlier
+    close inside :data:`OPENING_MARK_CARRY_BOUND` stands in, which is what values
+    an equity held overnight, over a weekend or on a market holiday. Bars closing
+    after ``t0`` or before the bound are not evidence for this anchor and are
+    ignored. The newest minute is chosen before its close is judged, so a bad
+    newest bar is refused by the caller, never skipped in favour of an older one.
+
+    Args:
+        candles: Raw finalized mark candles for the held instruments.
+        nonflat_instruments: Instruments with a surviving opening pool.
+        t0: The activation minute.
+
+    Returns:
+        The chosen bar per instrument. An instrument with no bar inside the
+        bound is absent.
+
+    Raises:
+        PnlAnchorEvidenceError: If the chosen minute holds more than one bar.
+    """
+    earliest = t0 - OPENING_MARK_CARRY_BOUND
+    chosen: dict[str, PnlTimelineCandleRow] = {}
+    duplicated: set[str] = set()
+    for candle in candles:
+        instrument_public_id = candle["instrument_public_id"]
+        minute = candle["open_at"] + timedelta(minutes=1)
+        if instrument_public_id not in nonflat_instruments or not earliest <= minute <= t0:
+            continue
+        current = chosen.get(instrument_public_id)
+        if current is None or candle["open_at"] > current["open_at"]:
+            chosen[instrument_public_id] = candle
+            duplicated.discard(instrument_public_id)
+        elif candle["open_at"] == current["open_at"]:
+            duplicated.add(instrument_public_id)
+    if duplicated:
+        raise PnlAnchorEvidenceError("opening mark evidence is duplicated")
+    return chosen
+
+
+def _carried_opening_mark_minutes(
+    sources: Mapping[str, PnlTimelineCandleRow],
+    t0: datetime,
+) -> dict[str, datetime]:
+    """Return the source close minute of every opening mark older than ``t0``."""
+    minutes = {
+        instrument_public_id: candle["open_at"] + timedelta(minutes=1)
+        for instrument_public_id, candle in sources.items()
+    }
+    return {
+        instrument_public_id: minute
+        for instrument_public_id, minute in minutes.items()
+        if minute != t0
+    }
+
+
+def _refs_without_opening_mark(
+    refs: Sequence[InstrumentSymbolRefRow],
+    candles: Sequence[PnlTimelineCandleRow],
+    t0: datetime,
+) -> list[InstrumentSymbolRefRow]:
+    """Return the references no loaded bar can mark at ``t0`` yet."""
+    served = _opening_mark_sources(candles, {ref["instrument_public_id"] for ref in refs}, t0)
+    return [ref for ref in refs if ref["instrument_public_id"] not in served]
+
+
+async def _load_opening_mark_candles(
+    repo: Repository,
+    refs: Sequence[InstrumentSymbolRefRow],
+    t0: datetime,
+    as_of: datetime,
+) -> list[PnlTimelineCandleRow]:
+    """Load the bars that can mark held pools at one activation minute.
+
+    The exact minute is read first, so an anchor whose instruments all printed
+    costs one query as before. Only the instruments still without a bar reach
+    back, together, through a few widening windows that stop at the carry bound.
+    The windows are newest first and do not overlap, so the first one that
+    serves an instrument holds its newest earlier bar.
+
+    Args:
+        repo: Repository providing the unchanged timeline candle read.
+        refs: Trusted references of the instruments held at activation.
+        t0: The activation minute.
+        as_of: Knowledge horizon threading every candle read.
+
+    Returns:
+        Every row read, exact minute first.
+    """
+    candles = await _load_mark_candles(repo, refs, t0, t0, as_of)
+    pending = _refs_without_opening_mark(refs, candles, t0)
+    for lower, upper in read_windows(t0, OPENING_MARK_READ_STEPS):
+        if not pending:
+            break
+        candles.extend(await repo.get_pnl_timeline_candles(pending, lower, upper, as_of))
+        pending = _refs_without_opening_mark(pending, candles, t0)
+    return candles
+
+
 def _opening_mark_requirements(
     candles: Sequence[PnlTimelineCandleRow],
     nonflat_instruments: set[str],
@@ -6075,15 +6251,15 @@ def _opening_mark_requirements(
     valuation_ccy: str,
     t0: datetime,
 ) -> _FxInstrumentRequirements:
-    """Collect exact t0 FX requirements only for surviving opening pools."""
+    """Collect t0 FX requirements only for surviving opening pools.
+
+    A carried close is converted at ``t0`` like an exact one: the mark values the
+    pool at the activation minute, so that is the minute whose rate it consumes.
+    """
     requirements: _FxInstrumentRequirements = {}
-    for candle in candles:
-        instrument_public_id = candle["instrument_public_id"]
-        if (
-            instrument_public_id in nonflat_instruments
-            and candle["open_at"] + timedelta(minutes=1) == t0
-            and is_positive_finite(candle["close"])
-        ):
+    sources = _opening_mark_sources(candles, nonflat_instruments, t0)
+    for instrument_public_id, candle in sources.items():
+        if is_positive_finite(candle["close"]):
             _add_fx_minute(
                 requirements,
                 instrument_public_id,
@@ -6103,19 +6279,15 @@ def _opening_marks_from_candles(
     planes_by_instrument: Mapping[str, FxVenueMap],
     t0: datetime,
 ) -> dict[str, float]:
-    """Resolve exactly one positive finite t0 mark per surviving instrument."""
+    """Resolve exactly one positive finite t0 mark per surviving instrument.
+
+    The close comes from the bar :func:`_opening_mark_sources` chose and is
+    converted at ``t0``. An instrument with no bar inside the carry bound leaves
+    the evidence incomplete: its pool cannot be omitted without a silent zero.
+    """
     marks: dict[str, float] = {}
-    seen: set[str] = set()
-    for candle in candles:
-        instrument_public_id = candle["instrument_public_id"]
-        if (
-            instrument_public_id not in nonflat_instruments
-            or candle["open_at"] + timedelta(minutes=1) != t0
-        ):
-            continue
-        if instrument_public_id in seen:
-            raise PnlAnchorEvidenceError("opening mark evidence is duplicated")
-        seen.add(instrument_public_id)
+    sources = _opening_mark_sources(candles, nonflat_instruments, t0)
+    for instrument_public_id, candle in sources.items():
         if not is_positive_finite(candle["close"]):
             raise PnlAnchorEvidenceError("opening mark evidence is not positive and finite")
         converted = convert_amount(
@@ -6194,10 +6366,9 @@ async def _derive_anchor_candidate(
         trusted_by_instrument[instrument_public_id]
         for instrument_public_id in sorted(nonflat_instruments)
     ]
-    mark_candles = await _load_mark_candles(
+    mark_candles = await _load_opening_mark_candles(
         repo,
         mark_refs,
-        activation_time,
         activation_time,
         knowledge_horizon,
     )
@@ -6266,6 +6437,10 @@ async def _derive_anchor_candidate(
     opening_payload, contributions_payload = _anchor_payloads(
         derivation,
         prefix["annulments"],
+        _carried_opening_mark_minutes(
+            _opening_mark_sources(mark_candles, nonflat_instruments, activation_time),
+            activation_time,
+        ),
     )
     public_id = portfolio_pnl_anchor_public_id(
         wallet_public_id,
