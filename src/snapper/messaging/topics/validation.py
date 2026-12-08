@@ -70,6 +70,7 @@ from snapper.messaging.schemas.data import AlertType
 from snapper.messaging.schemas.data import BacktestProgressEvent
 from snapper.messaging.topics.financial_publication import validate_financial_publication_prefix
 from snapper.messaging.topics.financial_publication import validate_financial_publication_topic
+from snapper.messaging.topics.schemas import DELEGATE_CONTROL_PREFIX
 
 __all__ = [
     "validate_topic",
@@ -125,6 +126,7 @@ def _get_topic_prefix_validators() -> list[tuple[str, Callable[[str], tuple[bool
         ("plans.decisions.", _validate_plans_decisions_topic),
         ("ai_reviews.", _validate_ai_reviews_topic),
         ("ai_research.", _validate_ai_research_topic),
+        (DELEGATE_CONTROL_PREFIX, _validate_delegate_control_topic),
         ("bus.", _validate_bus_topic),
         ("processes.events.summary.", _validate_processes_summary_topic),
         ("processes.events.configured.", _validate_processes_configured_topic),
@@ -194,9 +196,17 @@ def validate_subscription_pattern(pattern: str) -> tuple[bool, str]:
         return False, "Pattern cannot be empty"
     if "*" in pattern:
         return False, "Wildcards (*) not supported in ZMQ prefix matching"
-    if pattern.endswith("."):
+    if pattern.endswith(".") and not pattern.startswith(DELEGATE_CONTROL_PREFIX):
         return _validate_prefix_pattern(pattern)
     return validate_topic(pattern)
+
+
+def _validate_delegate_control_topic(topic: str) -> tuple[bool, str]:
+    """Validate an exact control topic addressed to one delegate UUID7."""
+    segments = topic.split(".")
+    if len(segments) == 3 and segments[2] == "control" and is_uuid7(segments[1]):
+        return True, ""
+    return False, "Delegate control topic must be delegates.<delegate_public_id UUID7>.control"
 
 
 _MARKET_TOPIC_FMT = (

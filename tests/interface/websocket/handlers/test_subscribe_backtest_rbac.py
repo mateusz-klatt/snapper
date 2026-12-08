@@ -42,13 +42,13 @@ def _principal(role: UserRole, active_wallet: str | None = _OWN_WALLET) -> AuthP
     return AuthPrincipal(username="u", role=role, active_wallet_public_id=active_wallet)
 
 
-def _mock_manager() -> MagicMock:
+def _mock_manager(granted: list[str] | None = None) -> MagicMock:
     """Build a mock connection manager shared across tests."""
     manager = MagicMock()
     manager.get_client_subscriptions = MagicMock(return_value=set())
     manager.subscribe_client = MagicMock()
     manager.zmq_bridge = MagicMock()
-    manager.zmq_bridge.add_subscription = AsyncMock()
+    manager.zmq_bridge.add_subscription = AsyncMock(return_value=granted or [])
     type(manager).tracker = PropertyMock(return_value=SequenceTracker())
     return manager
 
@@ -106,8 +106,8 @@ async def test_viewer_accepted_own_wallet_prefix() -> None:
     Then: Prefix is accepted and reaches the bridge.
     """
     ws = AsyncMock()
-    manager = _mock_manager()
     prefix = f"backtest.{_OWN_WALLET}."
+    manager = _mock_manager([prefix])
     await handle_subscribe(ws, _msg([prefix]), manager, _principal(UserRole.VIEWER))
     response = json.loads(ws.send_text.call_args[0][0])
     assert response["status"] in {"subscribed", "partial"}
@@ -123,8 +123,8 @@ async def test_operator_accepted_own_wallet_run_prefix() -> None:
     Then: Prefix is accepted (wallet-scoped RBAC passes).
     """
     ws = AsyncMock()
-    manager = _mock_manager()
     prefix = f"backtest.{_OWN_WALLET}.{_RUN}."
+    manager = _mock_manager([prefix])
     await handle_subscribe(ws, _msg([prefix]), manager, _principal(UserRole.OPERATOR))
     response = json.loads(ws.send_text.call_args[0][0])
     assert response["status"] in {"subscribed", "partial"}
@@ -140,8 +140,8 @@ async def test_admin_accepted_foreign_wallet_prefix() -> None:
     Then: Prefix is accepted — admins bypass wallet scoping.
     """
     ws = AsyncMock()
-    manager = _mock_manager()
     prefix = f"backtest.{_FOREIGN_WALLET}.{_RUN}."
+    manager = _mock_manager([prefix])
     await handle_subscribe(
         ws, _msg([prefix]), manager, _principal(UserRole.ADMIN, active_wallet=_OWN_WALLET)
     )
@@ -159,7 +159,7 @@ async def test_admin_accepted_bare_backtest_root() -> None:
     Then: Prefix is accepted (admins get the root subscription).
     """
     ws = AsyncMock()
-    manager = _mock_manager()
+    manager = _mock_manager(["backtest."])
     await handle_subscribe(ws, _msg(["backtest."]), manager, _principal(UserRole.ADMIN))
     response = json.loads(ws.send_text.call_args[0][0])
     assert "backtest." in response.get("topics", [])
