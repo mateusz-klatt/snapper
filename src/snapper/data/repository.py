@@ -3000,6 +3000,18 @@ def where_active_now(model: type[Any]) -> tuple[Any, Any]:
     return where_active(model, datetime.now(UTC))
 
 
+def where_open_setting(key: str) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    """Match the latest committed version of a setting independently of caller time.
+
+    Args:
+        key: Setting key to read.
+
+    Returns:
+        Predicates for the key and its open-ended version.
+    """
+    return Setting.key == key, Setting.known_to == KNOWN_TO_MAX
+
+
 def _canonical_uuid_text_sql(value: ColumnElement[str]) -> ColumnElement[str]:
     """Return canonical UUID text or SQL ``NULL`` for an invalid spelling."""
     normalized = func.lower(
@@ -27696,9 +27708,7 @@ class SQLAlchemyRepository(Repository):
         """Return ``(value, is_encrypted)`` for the OPEN version of a setting."""
         async with self.session() as s:
             result = await s.execute(
-                select(Setting.value, Setting.is_encrypted).where(
-                    Setting.key == key, Setting.known_to == KNOWN_TO_MAX
-                )
+                select(Setting.value, Setting.is_encrypted).where(*where_open_setting(key))
             )
             row = result.one_or_none()
             if row is None:

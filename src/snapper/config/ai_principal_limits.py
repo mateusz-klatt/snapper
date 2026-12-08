@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
+from snapper.data.repository import where_open_setting
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,9 +47,7 @@ async def load_ai_principal_limit(session: AsyncSession, setting: AiPrincipalLim
     Returns:
         The validated live limit, or the default for an absent or invalid row.
     """
-    value = await session.scalar(
-        select(Setting.value).where(Setting.key == setting.key, Setting.known_to == KNOWN_TO_MAX)
-    )
+    value = await session.scalar(select(Setting.value).where(*where_open_setting(setting.key)))
     if value is None:
         return setting.default
     return parse_ai_principal_limit(value) or setting.default
