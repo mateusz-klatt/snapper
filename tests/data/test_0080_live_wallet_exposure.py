@@ -2,9 +2,11 @@
 
 from datetime import UTC
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
 from shutil import copytree
 from shutil import ignore_patterns
+from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
@@ -121,3 +123,29 @@ def test_wallet_exposure_downgrade_refuses_retained_reservations(migrated_db_pat
             assert connection.scalar(select(LiveWalletReservation.wallet_id)) == wallet_id
     finally:
         engine.dispose()
+
+
+def test_postgresql_downgrade_locks_reservations_before_checking() -> None:
+    """Keep the PostgreSQL downgrade's emptiness check under its exclusive lock.
+
+    Given: A PostgreSQL migration connection with a retained reservation.
+    When: An operator tries to downgrade.
+    Then: The lock precedes the reservation check and no table is dropped.
+    """
+    migration = import_module("snapper.data.migrations.versions.0080_live_wallet_exposure")
+    bind = MagicMock()
+    bind.dialect.name = "postgresql"
+    bind.scalar.return_value = str(uuid7())
+    operations = MagicMock()
+    operations.get_bind.return_value = bind
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(migration, "op", operations)
+        with pytest.raises(
+            RuntimeError, match="Cannot downgrade with durable live wallet reservations"
+        ):
+            migration.downgrade()
+    assert [entry[0] for entry in bind.mock_calls] == ["execute", "scalar"]
+    assert str(bind.execute.call_args.args[0]) == (
+        "LOCK TABLE live_wallet_reservations IN ACCESS EXCLUSIVE MODE"
+    )
+    operations.drop_table.assert_not_called()

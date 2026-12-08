@@ -25,6 +25,7 @@ from sqlalchemy.pool import ConnectionPoolEntry
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.schema import DropSchema
 
+from snapper.application.engine.service import TradingEngineService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
@@ -48,6 +49,7 @@ from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_margin_sizes
+from snapper.core.partitioning import ShardOwnership
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Base
 from snapper.data.models import Candle
@@ -1637,6 +1639,44 @@ async def test_native_kraken_wallet_evidence(monkeypatch: pytest.MonkeyPatch) ->
     assert wallet_margin_sizes(positions.values()) == {
         _PAIR: WalletMarginSize(Decimal("0.15"), Decimal("0.3"))
     }
+
+
+async def test_fully_closed_margin_position_needs_no_mark(wallet_case: WalletCase) -> None:
+    """Accept new risk when a retained margin row has no outstanding quantity.
+
+    Given: An authenticated position with equal opened and closed volume and no mark.
+    When: A fresh order requests wallet admission.
+    Then: The closed position consumes no capacity and requires no pricing data.
+    """
+    quantity = Decimal("0.2")
+    wallet_case.venue.read_wallet_margin_positions.return_value = {
+        "closed-trade": WalletMarginPosition(
+            "closed-order", "UNPRICED-EUR", "buy", quantity, quantity
+        )
+    }
+    await wallet_case.gate().refresh()
+    assert await wallet_case.command(wallet_case.request(0.2))
+
+
+async def test_strategy_wallet_refusal_retains_shard_ownership(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the coordinator shard and caps refusal on the atomic wallet insert.
+
+    Given: An owned shard and a strategy order above the wallet's remaining capacity.
+    When: The engine uses its durable command writer.
+    Then: The owned insert runs its wallet callback and reports the cap refusal.
+    """
+    await wallet_case.observation("0.9")
+    ownership = ShardOwnership(instance_id=0, instance_count=1)
+    engine = TradingEngineService(_PAIR, MagicMock(), ownership=ownership)
+    row = wallet_case.command_row(wallet_case.request(0.2))
+    insert = AsyncMock(wraps=wallet_case.primary.insert_trade_command)
+    monkeypatch.setattr(wallet_case.primary, "insert_trade_command", insert)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await engine._insert_owned_wallet_command(wallet_case.primary, row)
+    assert insert.await_args is not None
+    assert insert.await_args.kwargs["ownership"] is ownership
 
 
 @pytest.mark.parametrize(
