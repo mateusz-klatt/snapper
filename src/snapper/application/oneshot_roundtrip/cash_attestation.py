@@ -14,14 +14,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.types import ExchangeEnum
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
+from snapper.data.models import is_open_ended_version
 from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import oneshot_cash_attested_at
 from snapper.data.repository import read_loaded_credential_witness
 from snapper.data.repository import upsert_scd2
+from snapper.data.repository import where_active_now
+from snapper.data.temporal_selection import one_or_none
 
 CASH_ATTESTATION_KEY_PREFIX = "oneshot-cash-"
 OWNER_ALLOWED_LEVERAGE_ON = "2026-12-08"
@@ -148,19 +150,19 @@ async def _current_attestation(session: AsyncSession, key: str) -> tuple[str, da
     Returns:
         The active value and the time it was recorded, or None when absent.
     """
-    found = await session.execute(
-        select(Setting.value, Setting.timestamp)
+    rows = await session.scalars(
+        select(Setting)
         .where(
             Setting.key == key,
-            Setting.known_to == KNOWN_TO_MAX,
             Setting.is_encrypted.is_(False),
+            *where_active_now(Setting),
         )
         .with_for_update(read=True)
+        .execution_options(populate_existing=True)
     )
-    row = found.one_or_none()
-    if row is None:
-        return None
-    return row[0], row[1]
+    return one_or_none(
+        [(row.value, row.timestamp) for row in rows if is_open_ended_version(row.known_to)]
+    )
 
 
 async def cash_attested_at(

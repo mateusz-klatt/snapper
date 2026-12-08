@@ -267,6 +267,25 @@ async def test_revision_mismatch_is_refused_for_both_attestation_kinds(
         assert await cash_attested_at(session, WALLET, (revision[0], rotated_at)) is None
 
 
+async def test_waiver_with_a_finite_knowledge_end_is_refused(repo: SQLAlchemyRepository) -> None:
+    """Require an open-ended waiver even when its closed version overlaps the current time.
+
+    Given: A matching plaintext waiver with a finite future knowledge end.
+    When: The gate looks up the current attestation.
+    Then: The closed version cannot authorize the loaded revision.
+    """
+    revision = await _loaded_revision(repo)
+    await _replace_attestation(repo, json.dumps(_waiver_document(revision, "operator")))
+    async with repo.session() as session:
+        waiver = await session.scalar(
+            select(Setting).where(Setting.key == f"{CASH_ATTESTATION_KEY_PREFIX}{WALLET}")
+        )
+        assert waiver is not None
+        waiver.known_to = datetime.now(UTC) + timedelta(days=1)
+        await session.commit()
+        assert await cash_attested_at(session, WALLET, revision) is None
+
+
 @pytest.mark.parametrize(
     "value_for",
     [
