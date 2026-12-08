@@ -67,6 +67,62 @@ class WalletMarginSize:
 
 
 @dataclass(frozen=True)
+class WalletMarginPosition:
+    """One native margin position keyed by its opening trade on Kraken."""
+
+    order_id: str
+    instrument: str
+    side: str
+    opened: Decimal
+    closed: Decimal
+
+    def __post_init__(self) -> None:
+        """Require exact identity and a feasible opening and closing size."""
+        if not self.order_id or not self.instrument or self.side not in {"buy", "sell"}:
+            raise ValueError("Invalid Kraken margin position identity")
+        if not self.opened or self.closed > self.opened:
+            raise ValueError("Invalid Kraken margin position quantities")
+
+    @property
+    def remaining(self) -> Decimal:
+        """Return the unclosed position size.
+
+        Returns:
+            Remaining native base units.
+        """
+        return self.opened - self.closed
+
+
+def wallet_margin_sizes(positions: Iterable[WalletMarginPosition]) -> dict[str, WalletMarginSize]:
+    """Aggregate gross long and short sizing without discarding the underlying identities.
+
+    Args:
+        positions: Validated venue positions.
+
+    Returns:
+        Gross long and short size for each native pair.
+    """
+    sizes: dict[str, WalletMarginSize] = {}
+    for position in positions:
+        current = sizes.get(position.instrument, WalletMarginSize())
+        sizes[position.instrument] = (
+            WalletMarginSize(current.long + position.remaining, current.short)
+            if position.side == "buy"
+            else WalletMarginSize(current.long, current.short + position.remaining)
+        )
+    return sizes
+
+
+class UnattributedWalletFillsError(ValueError):
+    """A legacy observation whose claimed fills require re-verification before admission."""
+
+    def __init__(self, fills: dict[str, Decimal]) -> None:
+        """Retain the untrusted claimed quantities only as repair lower bounds."""
+        self.fills = fills
+        super().__init__("Positive wallet fill lacks an attributed trade watermark")
+
+
+@dataclass(frozen=True)
 class WalletEvidence:
     """Account quantities and venue-confirmed working remainders from one read."""
 
@@ -75,6 +131,7 @@ class WalletEvidence:
     working: dict[str, Decimal]
     fills: dict[str, Decimal] = field(default_factory=dict)
     fill_trade_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    margin_positions: dict[str, WalletMarginPosition] = field(default_factory=dict)
 
     def document(self) -> JsonObject:
         """Serialize quantities without a binary floating-point conversion.
@@ -91,6 +148,16 @@ class WalletEvidence:
             "working": {key: str(value) for key, value in self.working.items()},
             "fills": {key: str(value) for key, value in self.fills.items()},
             "fill_trade_ids": {key: list(ids) for key, ids in self.fill_trade_ids.items()},
+            "margin_positions": {
+                key: {
+                    "order_id": position.order_id,
+                    "instrument": position.instrument,
+                    "side": position.side,
+                    "opened": str(position.opened),
+                    "closed": str(position.closed),
+                }
+                for key, position in self.margin_positions.items()
+            },
         }
 
     @classmethod
@@ -105,17 +172,25 @@ class WalletEvidence:
         """
         fills = _decimal_values(document["fills"])
         trade_ids = _fill_trade_ids(document.get("fill_trade_ids", {}))
-        if {key for key, filled in fills.items() if filled} != {
-            key for key, ids in trade_ids.items() if ids
-        }:
-            raise ValueError("Positive wallet fill lacks an attributed trade watermark")
-        return cls(
+        margin = _margin_values(document["margin"])
+        positions = _margin_positions(document.get("margin_positions", {}))
+        if "margin_positions" in document and wallet_margin_sizes(positions.values()) != margin:
+            raise ValueError("Wallet margin positions do not reconcile to gross sizes")
+        evidence = cls(
             _decimal_values(document["inventory"]),
-            _margin_values(document["margin"]),
+            margin,
             _decimal_values(document["working"]),
             fills,
             trade_ids,
+            positions,
         )
+        positive = {key for key, filled in fills.items() if filled}
+        attributed = {key for key, ids in trade_ids.items() if ids}
+        if attributed - positive:
+            raise ValueError("Attributed wallet trade watermark has no positive fill")
+        if positive - attributed:
+            raise UnattributedWalletFillsError({key: fills[key] for key in positive})
+        return evidence
 
 
 @dataclass(frozen=True)
@@ -166,6 +241,29 @@ def _margin_values(value: object) -> dict[str, WalletMarginSize]:
         sizes = _decimal_values(raw)
         result[str(key)] = WalletMarginSize(sizes["long"], sizes["short"])
     return result
+
+
+def _margin_positions(value: object) -> dict[str, WalletMarginPosition]:
+    """Recover per-trade margin scope and quantities from a prior observation."""
+    if not isinstance(value, dict):
+        raise ValueError("Missing wallet margin position identities")
+    result: dict[str, WalletMarginPosition] = {}
+    for key, raw in value.items():
+        if not key or not isinstance(raw, dict):
+            raise ValueError("Invalid wallet margin position evidence")
+        fields = (raw[name] for name in ("order_id", "instrument", "side"))
+        order_id, instrument, side = (_position_text(field) for field in fields)
+        result[str(key)] = WalletMarginPosition(
+            order_id, instrument, side, wallet_decimal(raw["opened"]), wallet_decimal(raw["closed"])
+        )
+    return result
+
+
+def _position_text(value: object) -> str:
+    """Read an exact text field without manufacturing an identity from another type."""
+    if not isinstance(value, str):
+        raise ValueError("Wallet margin position identity must be text")
+    return value
 
 
 def _fill_trade_ids(value: object) -> dict[str, tuple[str, ...]]:

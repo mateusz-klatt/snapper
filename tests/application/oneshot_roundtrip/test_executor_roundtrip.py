@@ -88,7 +88,7 @@ class _Venue:
         monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
         monkeypatch.setattr(self.client, "read_wallet_open_orders", self.open_orders)
         monkeypatch.setattr(self.client, "read_wallet_spot_totals", self.spot_totals)
-        monkeypatch.setattr(self.client, "read_wallet_margin_sizes", AsyncMock(return_value={}))
+        monkeypatch.setattr(self.client, "read_wallet_margin_positions", AsyncMock(return_value={}))
         monkeypatch.setattr(self.client, "read_wallet_fill_postings", self.fill_postings)
         monkeypatch.setattr(self.client, "get_order", self.get_order)
 

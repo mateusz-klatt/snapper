@@ -17,6 +17,7 @@ from snapper.infrastructure.exchanges.implementations import kraken as kraken_mo
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeLedgerRefs
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletFillQuery
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletMarginClose
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletPosting
 from snapper.infrastructure.exchanges.kraken_ledger import oneshot_order_trade_ids
 from snapper.infrastructure.exchanges.kraken_ledger import oneshot_trade_fee_is_quote
@@ -476,7 +477,7 @@ async def test_wallet_reads_trade_linked_sell_postings(leveraged: bool) -> None:
     read = AsyncMock(
         side_effect=[
             {"O1": {"vol_exec": "0.1", "trades": ["T1"]}},
-            {"T1": {"ordertxid": "O1", "vol": "0.1", "ledgers": list(rows)}},
+            {"T1": {"ordertxid": "O1", "vol": "0.1", "ledgers": list(rows), "postxid": "OPEN"}},
             rows,
         ]
     )
@@ -487,6 +488,82 @@ async def test_wallet_reads_trade_linked_sell_postings(leveraged: bool) -> None:
     if not leveraged:
         postings += (KrakenWalletPosting("BTC", Decimal("-0.1"), Decimal("0.9")),)
     assert attributed["T1"].postings == postings
+    assert attributed["T1"].closes_position == ("OPEN" if leveraged else None)
+
+
+@pytest.mark.parametrize(
+    ("reference", "misc", "valid"),
+    [
+        ("TKH2SE-M7IF5-CFI7LT", "", True),
+        (None, "closing", False),
+        (3, "closing", False),
+        (" ", "closing", False),
+        ("OPEN,OTHER", "closing", False),
+    ],
+)
+async def test_wallet_requires_valid_closing_trade_reference(
+    reference: object, misc: str, valid: bool
+) -> None:
+    """Prevent close credit without an exact opening trade ID.
+
+    Given: A leveraged fill lookup with a close flag or an old opening placeholder.
+    When: The client assembles authenticated margin ledger evidence.
+    Then: It preserves opens and refuses an ambiguous or malformed close reference.
+    """
+    read = AsyncMock(
+        side_effect=[
+            {"O1": {"vol_exec": "0.1", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.1",
+                    "ledgers": ["L"],
+                    "postxid": reference,
+                    "misc": misc,
+                }
+            },
+            {"L": _posting("T1", "ZEUR", "10", "0", ledger_type="margin")},
+        ]
+    )
+    query = KrakenWalletFillQuery("O1", "BTC-EUR", "sell", Decimal("0.1"), True)
+    if valid:
+        assert (await read_wallet_trade_postings(read, query, _currency_code))[
+            "T1"
+        ].closes_position is None
+    else:
+        with pytest.raises(ValueError, match="opening position reference"):
+            await read_wallet_trade_postings(read, query, _currency_code)
+
+
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        ({"OPEN": {"cvol": "0.1", "trades": ["T1"]}}, None),
+        ({"OTHER": {"cvol": "0.1", "trades": ["T1"]}}, "different IDs"),
+        ({"OPEN": {"cvol": "0.1", "trades": []}}, "lacks closing-volume"),
+        ({"OPEN": {"cvol": "0", "trades": ["T1"]}}, "lacks closing-volume"),
+    ],
+)
+async def test_wallet_reads_authentic_opening_trade_closures(
+    monkeypatch: pytest.MonkeyPatch, response: object, error: str | None
+) -> None:
+    """Require the exact opening trade, final closed volume, and closing IDs.
+
+    Given: A margin close refers to an opening trade.
+    When: The Kraken adapter queries for closing trade IDs.
+    Then: Only the exact and complete closure evidence is returned.
+    """
+    client = KrakenExchangeClient("api-key", "api-secret")
+    read = AsyncMock(return_value=response)
+    monkeypatch.setattr(client, "_read_oneshot_private_result", read)
+    if error is None:
+        assert await client.read_wallet_margin_closures(("OPEN",)) == {
+            "OPEN": KrakenWalletMarginClose(Decimal("0.1"), ("T1",)),
+        }
+    else:
+        with pytest.raises(ValueError, match=error):
+            await client.read_wallet_margin_closures(("OPEN",))
+    read.assert_awaited_once_with("QueryTrades", {"txid": "OPEN", "trades": True})
 
 
 @pytest.mark.parametrize(

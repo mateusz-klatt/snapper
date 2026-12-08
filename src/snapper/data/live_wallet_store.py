@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 
 from sqlalchemy import String
 from sqlalchemy import cast
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from snapper.core.live_wallet_risk import UnattributedWalletFillsError
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Instrument
@@ -110,28 +112,56 @@ class LiveWalletStore:
 
     async def observation(self) -> WalletEvidence:
         """Use only the last attempt and require it to be fresh and credential-bound."""
-        row = await self._latest_observation(verified_only=False)
+        row = await self._observation_row(verified_only=False)
+        if row is None:
+            raise ValueError("Missing wallet observation")
         if not timedelta(0) <= datetime.now(UTC) - row.observed_at <= _OBSERVATION_MAX_AGE:
             raise ValueError("Wallet observation is stale")
         return self._decode_observation(row)
 
-    async def verified_observation(self) -> WalletEvidence:
-        """Read the last proved fill watermark even after a later failed observation."""
-        return self._decode_observation(await self._latest_observation(verified_only=True))
+    async def reconciliation_baseline(
+        self, *, required: bool
+    ) -> tuple[WalletEvidence, dict[str, Decimal]]:
+        """Recover last proved balances and any later unproved fill quantity floors.
 
-    async def _latest_observation(self, *, verified_only: bool) -> LiveWalletObservation:
+        Args:
+            required: An existing submit requires a prior proved wallet read.
+
+        Returns:
+            The last proved observation and minimum quantities to re-prove.
+        """
+        floors: dict[str, Decimal] = {}
+        before_id: int | None = None
+        while True:
+            row = await self._observation_row(verified_only=True, before_id=before_id)
+            if row is None:
+                break
+            if not required and (row.credential_id, row.credential_at) != self.credential:
+                break
+            try:
+                return self._decode_observation(row), floors
+            except UnattributedWalletFillsError as exc:
+                for client_id, quantity in exc.fills.items():
+                    floors[client_id] = max(floors.get(client_id, Decimal(0)), quantity)
+                before_id = row.id
+        if required or floors:
+            raise ValueError("Missing proved wallet reconciliation baseline")
+        return WalletEvidence({}, {}, {}), floors
+
+    async def _observation_row(
+        self, *, verified_only: bool, before_id: int | None = None
+    ) -> LiveWalletObservation | None:
         """Select an observation by append order, with an optional proof requirement."""
         statement = select(LiveWalletObservation).where(
             LiveWalletObservation.wallet_id == self.wallet_id
         )
         if verified_only:
             statement = statement.where(cast(LiveWalletObservation.evidence, String) != "null")
-        row = await self.session.scalar(
+        if before_id is not None:
+            statement = statement.where(LiveWalletObservation.id < before_id)
+        return await self.session.scalar(
             statement.order_by(LiveWalletObservation.id.desc()).limit(1)
         )
-        if row is None:
-            raise ValueError("Missing wallet observation")
-        return row
 
     def _decode_observation(self, row: LiveWalletObservation) -> WalletEvidence:
         """Decode only complete evidence from the fenced credential revision."""

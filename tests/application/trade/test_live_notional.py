@@ -18,6 +18,7 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import executable_live_quantity
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_notional import require_live_submit_caps
@@ -136,6 +137,7 @@ async def test_marketable_sell_limit_buffer_alone_crosses_cap(risk_repository: A
         LIVE_NOTIONAL_DEFAULTS[key],
         False,
     )
+    assert await current_live_notional_eur(risk_repository, terms) == Decimal("25.25")
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
         await require_live_order_notional(risk_repository, terms)
 

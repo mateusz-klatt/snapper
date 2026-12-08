@@ -60,7 +60,7 @@ from pydantic import ValidationError
 from snapper.config.settings import get_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
-from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.core.live_wallet_risk import WalletMarginPosition
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
@@ -121,12 +121,14 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissio
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletFillQuery
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletMarginClose
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
 from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
 from snapper.infrastructure.exchanges.kraken_ledger import read_oneshot_quote_fee_evidence
+from snapper.infrastructure.exchanges.kraken_ledger import read_wallet_margin_closures
 from snapper.infrastructure.exchanges.kraken_ledger import read_wallet_trade_postings
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
@@ -2684,6 +2686,19 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._read_oneshot_private_result, query, self._oneshot_currency_code
         )
 
+    async def read_wallet_margin_closures(
+        self, positions: tuple[str, ...]
+    ) -> dict[str, KrakenWalletMarginClose]:
+        """Read closing trade IDs and cumulative sizes for exact opening trades.
+
+        Args:
+            positions: Opening trade IDs linked by the closing fills.
+
+        Returns:
+            Authenticated closure evidence keyed by opening trade ID.
+        """
+        return await read_wallet_margin_closures(self._read_oneshot_private_result, positions)
+
     def _wallet_open_order(self, txid: object, row: object) -> WalletVenueOrder:
         """Reject unknown identity, units and status before computing a remainder."""
         if not isinstance(txid, str) or not txid or not isinstance(row, dict):
@@ -2743,11 +2758,11 @@ class KrakenExchangeClient(ExchangeClientBase):
             balances[asset] = wallet_decimal(raw_amount)
         return balances
 
-    async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
-        """Read exact remaining margin quantities, gross across both directions.
+    async def read_wallet_margin_positions(self) -> dict[str, WalletMarginPosition]:
+        """Read exact margin quantities and venue order identities.
 
         Returns:
-            Gross outstanding position sizes keyed by native spot pair.
+            Margin positions keyed by opening trade ID.
         """
         client = self._get_ledger_ccxt_client()
         result = await self._read_private_ledger_payload(
@@ -2757,27 +2772,25 @@ class KrakenExchangeClient(ExchangeClientBase):
             parse_kraken_private_result,
             egress_kind="private_direct_read",
         )
-        sizes: dict[str, WalletMarginSize] = {}
-        for raw in result.values():
-            native, side, size = self._wallet_margin_position(raw)
-            current = sizes.get(native, WalletMarginSize())
-            sizes[native] = (
-                WalletMarginSize(current.long + size, current.short)
-                if side == "buy"
-                else WalletMarginSize(current.long, current.short + size)
-            )
-        return sizes
+        return {
+            trade_id: self._wallet_margin_position(trade_id, raw)
+            for trade_id, raw in result.items()
+        }
 
-    def _wallet_margin_position(self, raw: object) -> tuple[str, str, Decimal]:
-        """Resolve one margin pair and its native remaining base quantity."""
-        if not isinstance(raw, dict) or raw.get("type") not in ("buy", "sell"):
+    def _wallet_margin_position(self, trade_id: str, raw: object) -> WalletMarginPosition:
+        """Preserve the exact opening trade, order, and native base quantities."""
+        if not trade_id.strip() or "," in trade_id or not isinstance(raw, dict):
             raise ValueError("Malformed Kraken margin position")
         native = self._resolve_oneshot_open_order_pair(_mapping_string_value(raw, "pair"))
-        opened = wallet_decimal(raw.get("vol"))
-        closed = wallet_decimal(raw.get("vol_closed"))
-        if not native or opened <= closed:
-            raise ValueError("Kraken margin position quantity or pair is unavailable")
-        return native, str(raw["type"]), opened - closed
+        if native is None:
+            raise ValueError("Kraken margin position pair is unavailable")
+        return WalletMarginPosition(
+            _mapping_string_value(raw, "ordertxid"),
+            native,
+            _mapping_string_value(raw, "type"),
+            wallet_decimal(raw.get("vol")),
+            wallet_decimal(raw.get("vol_closed")),
+        )
 
     async def has_oneshot_open_orders(
         self, instrument: str, filled_order_id: str | None = None

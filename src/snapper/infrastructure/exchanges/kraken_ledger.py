@@ -95,6 +95,7 @@ class KrakenTradeLedgerRefs:
     trade_id: str
     quantity: Decimal
     ledger_ids: tuple[str, ...]
+    closes_position: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,15 @@ class KrakenWalletTrade:
 
     quantity: Decimal
     postings: tuple[KrakenWalletPosting, ...]
+    closes_position: str | None = None
+
+
+@dataclass(frozen=True)
+class KrakenWalletMarginClose:
+    """Cumulative closed size and the trades that closed an opening position."""
+
+    quantity: Decimal
+    trade_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -340,15 +350,16 @@ def oneshot_trade_ledger_refs(
     Returns:
         The linked ledger IDs for each fill, or an empty list for incomplete evidence.
     """
-    return _trade_ledger_refs(trades, order_id, trade_ids, minimum_ledgers=2)
+    return _trade_ledger_refs(trades, order_id, trade_ids, margin=False)
 
 
 def _trade_ledger_refs(
-    trades: Mapping[str, object], order_id: str, trade_ids: tuple[str, ...], *, minimum_ledgers: int
+    trades: Mapping[str, object], order_id: str, trade_ids: tuple[str, ...], *, margin: bool
 ) -> list[KrakenTradeLedgerRefs]:
     """Bind every named trade to its exact order and check its ledger references."""
     if set(trades) != set(trade_ids):
         return []
+    minimum_ledgers = 1 if margin else 2
     refs: list[KrakenTradeLedgerRefs] = []
     for trade_id in trade_ids:
         trade = _as_mapping(trades[trade_id], "Kraken trade details are malformed")
@@ -358,8 +369,21 @@ def _trade_ledger_refs(
         quantity = Decimal(_decimal_text(trade.get("vol"), "vol"))
         if len(ledger_ids) < minimum_ledgers or quantity <= 0:
             return []
-        refs.append(KrakenTradeLedgerRefs(trade_id, quantity, ledger_ids))
+        closes_position = _closing_position(trade) if margin else None
+        refs.append(KrakenTradeLedgerRefs(trade_id, quantity, ledger_ids, closes_position))
     return refs
+
+
+def _closing_position(trade: Mapping[str, object]) -> str | None:
+    """Identify a closing fill's opening trade, allowing Kraken's legacy placeholder."""
+    position = trade.get("postxid")
+    if position in (None, "", "TKH2SE-M7IF5-CFI7LT"):
+        if "closing" in str(trade.get("misc", "")).split(","):
+            raise ValueError("Kraken closing trade has no opening position reference")
+        return None
+    if not isinstance(position, str) or not position.strip() or "," in position:
+        raise ValueError("Invalid Kraken opening position reference")
+    return position
 
 
 def oneshot_trade_fee_is_quote(
@@ -400,13 +424,13 @@ def oneshot_trade_fee_is_quote(
 
 
 async def _read_trade_ledger_refs(
-    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...], *, minimum_ledgers: int
+    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...], *, margin: bool
 ) -> list[KrakenTradeLedgerRefs]:
     """Collect authoritative ledger references for every trade in the order."""
     refs: list[KrakenTradeLedgerRefs] = []
     for batch in batched(trade_ids, _LOOKUP_BATCH_SIZE, strict=False):
         response = await read("QueryTrades", {"txid": ",".join(batch), "ledgers": True})
-        entries = _trade_ledger_refs(response, order_id, batch, minimum_ledgers=minimum_ledgers)
+        entries = _trade_ledger_refs(response, order_id, batch, margin=margin)
         if not entries:
             return []
         refs.extend(entries)
@@ -458,7 +482,7 @@ async def read_oneshot_quote_fee_evidence(
     trade_ids = oneshot_order_trade_ids(orders, order_id, quantity)
     if not trade_ids:
         return None
-    refs = await _read_trade_ledger_refs(read, order_id, trade_ids, minimum_ledgers=2)
+    refs = await _read_trade_ledger_refs(read, order_id, trade_ids, margin=False)
     if not refs or sum((trade.quantity for trade in refs), Decimal(0)) != quantity:
         return None
     postings = await _read_trade_ledger_postings(read, refs)
@@ -495,6 +519,33 @@ async def read_wallet_trade_postings(
     }
 
 
+async def read_wallet_margin_closures(
+    read: KrakenPrivateLookup, positions: tuple[str, ...]
+) -> dict[str, KrakenWalletMarginClose]:
+    """Read authenticated closing-volume evidence for exact opening trade IDs.
+
+    Args:
+        read: The selected Kraken client's native private lookup.
+        positions: Opening trade IDs obtained from authenticated closing fills.
+
+    Returns:
+        Cumulative closure evidence keyed by opening trade ID.
+    """
+    closures: dict[str, KrakenWalletMarginClose] = {}
+    for batch in batched(positions, _LOOKUP_BATCH_SIZE, strict=False):
+        response = await read("QueryTrades", {"txid": ",".join(batch), "trades": True})
+        if response.keys() != set(batch):
+            raise ValueError("Kraken opening trade closure lookup returned different IDs")
+        for position_id, raw in response.items():
+            trade = _as_mapping(raw, "Kraken opening trade closure evidence is malformed")
+            trade_ids = _lookup_ids(trade.get("trades"))
+            quantity = Decimal(_decimal_text(trade.get("cvol"), "cvol"))
+            if not trade_ids or quantity <= 0:
+                raise ValueError("Kraken opening trade lacks closing-volume evidence")
+            closures[position_id] = KrakenWalletMarginClose(quantity, trade_ids)
+    return closures
+
+
 async def _wallet_trade_refs(
     read: KrakenPrivateLookup, query: KrakenWalletFillQuery
 ) -> list[KrakenTradeLedgerRefs]:
@@ -509,9 +560,7 @@ async def _wallet_trade_refs(
     trade_ids = _lookup_ids(order.get("trades"))
     if not trade_ids or Decimal(_decimal_text(order.get("vol_exec"), "vol_exec")) != query.quantity:
         raise ValueError("Kraken wallet trade IDs or cumulative volume unavailable")
-    refs = await _read_trade_ledger_refs(
-        read, order_id, trade_ids, minimum_ledgers=1 if query.leveraged else 2
-    )
+    refs = await _read_trade_ledger_refs(read, order_id, trade_ids, margin=query.leveraged)
     if sum((trade.quantity for trade in refs), Decimal(0)) != query.quantity:
         raise ValueError("Kraken trade quantities do not reconcile to the filled order")
     return refs
@@ -545,6 +594,7 @@ def _wallet_trade_postings(
             )
             for entry in posted
         ),
+        trade.closes_position,
     )
 
 

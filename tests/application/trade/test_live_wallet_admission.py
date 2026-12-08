@@ -42,10 +42,12 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginPosition
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
+from snapper.core.live_wallet_risk import wallet_margin_sizes
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Base
 from snapper.data.models import Candle
@@ -73,6 +75,7 @@ from snapper.infrastructure.exchanges.errors import KrakenOrderValidationError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import _wallet_order_leverage
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletMarginClose
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletPosting
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
@@ -187,8 +190,12 @@ class WalletCase:
             "BTC": Decimal(held),
             "EUR": Decimal(cash),
         }
-        self.venue.read_wallet_margin_sizes.return_value = {
-            _PAIR: WalletMarginSize(Decimal(margin), Decimal(short))
+        self.venue.read_wallet_margin_positions.return_value = {
+            f"initial-{side}": WalletMarginPosition(
+                f"order-{side}", _PAIR, side, quantity, Decimal(0)
+            )
+            for side, quantity in (("buy", Decimal(margin)), ("sell", Decimal(short)))
+            if quantity
         }
         await self.gate().refresh()
 
@@ -199,6 +206,22 @@ class WalletCase:
                 update(Setting)
                 .where(Setting.key == LIVE_MAX_ORDER_NOTIONAL_EUR)
                 .values(value=value)
+            )
+            await session.commit()
+
+    async def persist_evidence(
+        self, evidence: JsonObject, *, credential_id: str | None = None
+    ) -> None:
+        """Append a raw observation in the supplied credential scope."""
+        async with self.primary.session() as session:
+            session.add(
+                LiveWalletObservation(
+                    wallet_id=self.credential.wallet_public_id,
+                    observed_at=datetime.now(UTC),
+                    credential_id=credential_id or self.credential.public_id,
+                    credential_at=self.credential.timestamp,
+                    evidence=evidence,
+                )
             )
             await session.commit()
 
@@ -272,7 +295,8 @@ async def _seed_wallet_case(
     venue = AsyncMock(spec=KrakenExchangeClient)
     venue.read_wallet_open_orders.return_value = {}
     venue.read_wallet_spot_totals.return_value = {}
-    venue.read_wallet_margin_sizes.return_value = {}
+    venue.read_wallet_margin_positions.return_value = {}
+    venue.read_wallet_margin_closures.return_value = {}
     venue.read_wallet_fill_postings.return_value = {}
     venue.find_order_by_client_id.return_value = None
     return WalletCase(primary, rival, credential, venue, instrument_id)
@@ -514,7 +538,8 @@ async def test_wallet_requires_order_attributed_postings(
             assert evidence.working == {request.client_order_id: Decimal("0.1")}
             assert evidence.fill_trade_ids == {request.client_order_id: ("T1",)}
         else:
-            assert (await store.verified_observation()).fills == {}
+            prior, _ = await store.reconciliation_baseline(required=True)
+            assert prior.fills == {}
             with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
                 await wallet_case.command(wallet_case.request(0.01))
 
@@ -558,9 +583,94 @@ async def test_wallet_credits_only_new_trade_ids(wallet_case: WalletCase, change
     await wallet_case.observation("0.9", cash="90")
     async with wallet_case.rival.session() as session:
         store = await LiveWalletStore.open(session, request.wallet_public_id)
-        evidence = await store.verified_observation()
+        evidence, _ = await store.reconciliation_baseline(required=True)
         expected = ("T1", "T2") if change == "new_id" else ("T1",)
         assert evidence.fill_trade_ids[request.client_order_id] == expected
+
+
+async def test_wallet_repairs_legacy_fill_only_after_its_own_postings(
+    wallet_case: WalletCase,
+) -> None:
+    """Re-prove a durable fill watermark saved without its credited trade IDs.
+
+    Given: A working order with legacy evidence that already claims a partial fill.
+    When: A restart first sees insufficient proof, then the order's own ledger postings.
+    Then: Admission resumes only after a repaired watermark credits the exact trade.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.5", cash="100")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    await wallet_case.write_order(request, "known")
+    client_id = request.client_order_id
+    await wallet_case.persist_evidence(
+        {
+            "inventory": {"BTC": "0.6", "EUR": "90"},
+            "margin": {},
+            "working": {client_id: "0.1"},
+            "fills": {client_id: "0.1"},
+        }
+    )
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.2))
+    working = WalletVenueOrder(
+        "known",
+        client_id,
+        _PAIR,
+        "buy",
+        Decimal("0.2"),
+        Decimal("0.05"),
+        "limit",
+        Decimal(100),
+        None,
+    )
+    wallet_case.venue.read_wallet_open_orders.return_value = {"known": working}
+    wallet_case.venue.read_wallet_fill_postings.return_value = {
+        "T0": _spot_posting("0.05", "0.55", "95")
+    }
+    await wallet_case.observation("0.55", cash="95")
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.2))
+    wallet_case.venue.read_wallet_open_orders.return_value = {
+        "known": replace(working, filled=Decimal("0.1"))
+    }
+    wallet_case.venue.read_wallet_fill_postings.return_value = {}
+    await wallet_case.observation("0.6", cash="90")
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.2))
+    wallet_case.venue.read_wallet_fill_postings.return_value = {
+        "T1": _spot_posting("0.1", "0.6", "90")
+    }
+    await wallet_case.gate(wallet_case.rival).refresh()
+    async with wallet_case.rival.session() as session:
+        store = await LiveWalletStore.open(session, request.wallet_public_id)
+        repaired = await store.observation()
+        assert repaired.fills == {client_id: Decimal("0.1")}
+        assert repaired.fill_trade_ids == {client_id: ("T1",)}
+        assert repaired.working == {client_id: Decimal("0.1")}
+    assert await wallet_case.command(wallet_case.request(0.2))
+
+
+@pytest.mark.parametrize("old_credential", [False, True])
+async def test_wallet_repair_needs_a_verified_baseline(
+    wallet_case: WalletCase, old_credential: bool
+) -> None:
+    """Keep an unproved fill from becoming the initial authenticated watermark.
+
+    Given: The only retained observation has a legacy fill with no attributed trades.
+    When: The executor refreshes with no unsettled sends and a matching or rotated credential.
+    Then: It refuses the unresolved watermark in the current credential scope.
+    """
+    await wallet_case.persist_evidence(
+        {"inventory": {}, "margin": {}, "working": {}, "fills": {"unresolved": "0.1"}},
+        credential_id=str(uuid7()) if old_credential else None,
+    )
+    await wallet_case.observation("0.6")
+    if old_credential:
+        assert await wallet_case.command(wallet_case.request(0.2))
+    else:
+        with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+            await wallet_case.command(wallet_case.request(0.2))
 
 
 async def test_partial_fill_then_cancel(wallet_case: WalletCase) -> None:
@@ -977,23 +1087,43 @@ async def test_margin_opening_buy_keeps_its_limit(
     assert await wallet_case.command(request)
 
 
-@pytest.mark.parametrize("side", [OrderSideEnum.BUY, OrderSideEnum.SELL])
+@pytest.mark.parametrize(
+    ("side", "case"),
+    [
+        (OrderSideEnum.BUY, "unrelated"),
+        (OrderSideEnum.SELL, "unrelated"),
+        (OrderSideEnum.BUY, "extra"),
+        (OrderSideEnum.BUY, "missing-opening-trade"),
+        (OrderSideEnum.BUY, "wrong-close-id"),
+        (OrderSideEnum.BUY, "wrong-closed-volume"),
+        (OrderSideEnum.BUY, "wrong-closure-total"),
+        (OrderSideEnum.BUY, "wrong-opening-side"),
+        (OrderSideEnum.BUY, "full"),
+        (OrderSideEnum.SELL, "partial"),
+    ],
+)
 async def test_margin_close_requires_visible_position_change(
-    wallet_case: WalletCase, side: OrderSideEnum
+    wallet_case: WalletCase, side: OrderSideEnum, case: str
 ) -> None:
-    """Verify a closing fill against the same snapshot of signed margin positions.
+    """Verify the exact opening trade and closed volume as well as the pair-level delta.
 
-    Given: A leveraged buy has been sent to cover the wallet's short.
-    When: The terminal fill appears before the short disappears from OpenPositions.
-    Then: Capacity stays unavailable until that position change is observed.
+    Given: A leveraged reduce-only order to close a prior position.
+    When: Its ledger and trade postings appear with varying OpenPositions evidence.
+    Then: Only the linked partial or full closure with the expected pair-wide delta gives credit.
     """
     await wallet_case.set_order_cap("100")
     await wallet_case.observation(
         "0",
         short="0.6" if side is OrderSideEnum.BUY else "0",
-        margin="0.6" if side is OrderSideEnum.SELL else "0",
+        margin={"wrong-opening-side": "0.1"}.get(
+            case, "0.6" if side is OrderSideEnum.SELL else "0"
+        ),
     )
-    request = replace(wallet_case.request(0.6, side), leverage=2, reduce_only=True)
+    opening_side = "sell" if side is OrderSideEnum.BUY else "buy"
+    position_id = f"initial-{opening_side}"
+    initial = wallet_case.venue.read_wallet_margin_positions.return_value[position_id]
+    quantity = Decimal("0.3") if case in {"partial", "wrong-closed-volume"} else Decimal("0.6")
+    request = replace(wallet_case.request(float(quantity), side), leverage=2, reduce_only=True)
     await wallet_case.command(request)
     await wallet_case.gate().submit(request)
     wallet_case.venue.find_order_by_client_id.return_value = ExchangeOrderSnapshot(
@@ -1002,23 +1132,142 @@ async def test_margin_close_requires_visible_position_change(
         _PAIR,
         request.side,
         request.type,
-        0.6,
+        float(quantity),
         100.0,
         ExchangeOrderStatusEnum.CLOSED,
-        0.6,
+        float(quantity),
         0.0,
         0.0,
     )
+    reference = {
+        "missing-opening-trade": "absent",
+        "wrong-opening-side": f"initial-{side.value}",
+    }.get(case, position_id)
     wallet_case.venue.read_wallet_fill_postings.return_value = {
         "TM": KrakenWalletTrade(
-            Decimal("0.6"), (KrakenWalletPosting("EUR", Decimal(0), Decimal(0)),)
+            quantity, (KrakenWalletPosting("EUR", Decimal(0), Decimal(0)),), reference
+        )
+    }
+    wallet_case.venue.read_wallet_margin_closures.return_value = {
+        reference: KrakenWalletMarginClose(
+            quantity + (Decimal("0.01") if case == "wrong-closure-total" else Decimal(0)),
+            ("unrelated-close",) if case == "wrong-close-id" else ("TM",),
+        )
+    }
+    unrelated = WalletMarginPosition("another-order", _PAIR, side.value, quantity, Decimal(0))
+    positions = {
+        "unrelated": {position_id: initial, "unrelated-fill": unrelated},
+        "extra": {"unrelated-fill": unrelated},
+        "wrong-closed-volume": {position_id: replace(initial, closed=Decimal("0.2"))},
+        "partial": {position_id: replace(initial, closed=quantity)},
+    }.get(case, {})
+    wallet_case.venue.read_wallet_margin_positions.return_value = positions
+    await wallet_case.gate().refresh()
+    wallet_case.venue.read_wallet_margin_closures.assert_awaited_once_with((reference,))
+    if case in {"full", "partial"}:
+        assert await wallet_case.command(wallet_case.request(0.5))
+        async with wallet_case.rival.session() as session:
+            store = await LiveWalletStore.open(session, request.wallet_public_id)
+            assert (await store.observation()).fill_trade_ids == {request.client_order_id: ("TM",)}
+    else:
+        with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+            await wallet_case.command(wallet_case.request(0.5))
+
+
+@pytest.mark.parametrize("linked", [False, True])
+async def test_margin_open_requires_the_filled_orders_position(
+    wallet_case: WalletCase, linked: bool
+) -> None:
+    """Tie an opening margin fill to both its opening trade and its order ID.
+
+    Given: A leveraged buy that opens a long position of 0.1 BTC.
+    When: Kraken reports the exact signed change but may show a different opening order.
+    Then: Only the OpenPositions row bearing the filled order ID credits the fill.
+    """
+    await wallet_case.observation("0")
+    request = replace(wallet_case.request(0.2), leverage=2)
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    await wallet_case.write_order(request, "known")
+    quantity = Decimal("0.1")
+    wallet_case.venue.read_wallet_open_orders.return_value = {
+        "known": WalletVenueOrder(
+            "known",
+            request.client_order_id,
+            _PAIR,
+            "buy",
+            Decimal("0.2"),
+            quantity,
+            "limit",
+            Decimal(100),
+            2,
+        )
+    }
+    wallet_case.venue.read_wallet_fill_postings.return_value = {
+        "margin-trade": KrakenWalletTrade(
+            quantity, (KrakenWalletPosting("EUR", Decimal(0), Decimal(0)),)
+        )
+    }
+    wallet_case.venue.read_wallet_margin_positions.return_value = {
+        "margin-trade": WalletMarginPosition(
+            "known" if linked else "some-other-order", _PAIR, "buy", quantity, Decimal(0)
+        )
+    }
+    await wallet_case.gate().refresh()
+    if linked:
+        async with wallet_case.rival.session() as session:
+            store = await LiveWalletStore.open(session, request.wallet_public_id)
+            assert (await store.observation()).fill_trade_ids == {
+                request.client_order_id: ("margin-trade",),
+            }
+        assert await wallet_case.command(wallet_case.request(0.2))
+    else:
+        with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+            await wallet_case.command(wallet_case.request(0.2))
+
+
+async def test_margin_trade_cannot_credit_two_orders(wallet_case: WalletCase) -> None:
+    """Reject duplicate attribution of an otherwise valid closing trade.
+
+    Given: Two separately reserved margin buys with authenticated working order identities.
+    When: Both cumulative fill lookups claim the same Kraken trade ID.
+    Then: Neither fill advances the watermark.
+    """
+    await wallet_case.observation("0")
+    working: dict[str, WalletVenueOrder] = {}
+    quantity = Decimal("0.1")
+    for order_id in ("order-one", "order-two"):
+        request = replace(wallet_case.request(0.2), leverage=2)
+        await wallet_case.command(request)
+        await wallet_case.gate().submit(request)
+        await wallet_case.write_order(request, order_id)
+        working[order_id] = WalletVenueOrder(
+            order_id,
+            request.client_order_id,
+            _PAIR,
+            "buy",
+            Decimal("0.2"),
+            Decimal(0),
+            "limit",
+            Decimal(100),
+            2,
+        )
+        wallet_case.venue.read_wallet_open_orders.return_value = dict(working)
+    wallet_case.venue.read_wallet_open_orders.return_value = {
+        order_id: replace(order, filled=quantity) for order_id, order in working.items()
+    }
+    wallet_case.venue.read_wallet_fill_postings.return_value = {
+        "repeated": KrakenWalletTrade(
+            quantity, (KrakenWalletPosting("EUR", Decimal(0), Decimal(0)),)
         )
     }
     await wallet_case.gate().refresh()
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
-        await wallet_case.command(wallet_case.request(0.5))
-    await wallet_case.observation("0")
-    assert await wallet_case.command(wallet_case.request(0.5))
+        await wallet_case.command(wallet_case.request(0.2))
+    async with wallet_case.rival.session() as session:
+        store = await LiveWalletStore.open(session, wallet_case.credential.wallet_public_id)
+        prior, _ = await store.reconciliation_baseline(required=True)
+        assert prior.fills == {working["order-one"].client_id: Decimal(0)}
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -1358,8 +1607,20 @@ async def test_native_kraken_wallet_evidence(monkeypatch: pytest.MonkeyPatch) ->
             {"open": {"working": order, "market": leverage_market}},
             {"XXBT": "0.123456789012345678"},
             {
-                "long": {"pair": "XBTEUR", "type": "buy", "vol": "0.2", "vol_closed": "0.05"},
-                "short": {"pair": "XBTEUR", "type": "sell", "vol": "0.3", "vol_closed": "0"},
+                "long": {
+                    "ordertxid": "OL",
+                    "pair": "XBTEUR",
+                    "type": "buy",
+                    "vol": "0.2",
+                    "vol_closed": "0.05",
+                },
+                "short": {
+                    "ordertxid": "OS",
+                    "pair": "XBTEUR",
+                    "type": "sell",
+                    "vol": "0.3",
+                    "vol_closed": "0",
+                },
             },
         ]
     )
@@ -1368,7 +1629,12 @@ async def test_native_kraken_wallet_evidence(monkeypatch: pytest.MonkeyPatch) ->
     assert orders["working"].filled == Decimal("0.1")
     assert orders["market"].price is None and orders["market"].leverage == 2
     assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
-    assert await client.read_wallet_margin_sizes() == {
+    positions = await client.read_wallet_margin_positions()
+    assert positions == {
+        "long": WalletMarginPosition("OL", _PAIR, "buy", Decimal("0.2"), Decimal("0.05")),
+        "short": WalletMarginPosition("OS", _PAIR, "sell", Decimal("0.3"), Decimal(0)),
+    }
+    assert wallet_margin_sizes(positions.values()) == {
         _PAIR: WalletMarginSize(Decimal("0.15"), Decimal("0.3"))
     }
 
@@ -1480,24 +1746,59 @@ async def test_native_wallet_rejects_duplicate_balance_asset(
 
 
 @pytest.mark.parametrize(
-    "position", [None, {"pair": "XBTEUR", "type": "buy", "vol": "0.1", "vol_closed": "0.1"}]
+    ("position_id", "position"),
+    [
+        ("position", None),
+        ("", {}),
+        ("not,a,trade", {}),
+        (
+            "position",
+            {
+                "ordertxid": "order",
+                "pair": "unknown",
+                "type": "buy",
+                "vol": "0.1",
+                "vol_closed": "0",
+            },
+        ),
+        (
+            "position",
+            {"ordertxid": "", "pair": "XBTEUR", "type": "buy", "vol": "0.1", "vol_closed": "0"},
+        ),
+        (
+            "position",
+            {"ordertxid": "order", "pair": "XBTEUR", "type": "buy", "vol": "0", "vol_closed": "0"},
+        ),
+        (
+            "position",
+            {
+                "ordertxid": "order",
+                "pair": "XBTEUR",
+                "type": "buy",
+                "vol": "0.1",
+                "vol_closed": "0.2",
+            },
+        ),
+    ],
 )
 async def test_native_wallet_refuses_invalid_margin_quantity(
-    monkeypatch: pytest.MonkeyPatch, position: JsonObject | None
+    monkeypatch: pytest.MonkeyPatch, position_id: str, position: JsonObject | None
 ) -> None:
-    """Require a known positive remaining size for each open margin position.
+    """Require a valid trade ID, opening order, and consistent position quantities.
 
-    Given: A malformed open position or a row with no outstanding size.
+    Given: A malformed position or a row with inconsistent native size.
     When: The adapter prepares gross margin evidence.
     Then: It refuses the complete account observation.
     """
     client = KrakenExchangeClient("fixture-key", "fixture-secret")
-    monkeypatch.setattr(client, "_resolve_oneshot_open_order_pair", lambda _pair: _PAIR)
     monkeypatch.setattr(
-        client, "_read_private_ledger_payload", AsyncMock(return_value={"position": position})
+        client, "_resolve_oneshot_open_order_pair", lambda pair: _PAIR if pair == "XBTEUR" else None
+    )
+    monkeypatch.setattr(
+        client, "_read_private_ledger_payload", AsyncMock(return_value={position_id: position})
     )
     with pytest.raises(ValueError, match="Kraken margin position"):
-        await client.read_wallet_margin_sizes()
+        await client.read_wallet_margin_positions()
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -1676,11 +1977,17 @@ async def test_claim_cannot_be_acquired_twice_in_store(wallet_case: WalletCase) 
     [
         "shape",
         "margin_shape",
+        "margin_positions_shape",
+        "margin_position_row",
+        "margin_position_key",
+        "margin_position_identity",
+        "margin_size_mismatch",
         "size",
         "client",
         "watermark_shape",
         "watermark_ids",
         "watermark_duplicates",
+        "orphan_watermark_trade_id",
         "unattributed",
     ],
 )
@@ -1694,34 +2001,35 @@ async def test_corrupt_persisted_evidence_refuses(wallet_case: WalletCase, varia
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
     await wallet_case.command(request)
-    async with wallet_case.primary.session() as session:
-        evidence = {
-            "shape": WalletEvidence({}, {}, {}).document() | {"inventory": []},
-            "margin_shape": WalletEvidence({}, {}, {}).document() | {"margin": []},
-            "size": WalletEvidence({}, {}, {request.client_order_id: Decimal("0.3")}).document(),
-            "client": WalletEvidence({}, {}, {"unknown": Decimal("0.1")}).document(),
-            "watermark_shape": WalletEvidence({}, {}, {}).document() | {"fill_trade_ids": []},
-            "watermark_ids": WalletEvidence({}, {}, {}).document()
-            | {"fill_trade_ids": {"client": [1]}},
-            "watermark_duplicates": WalletEvidence({}, {}, {}).document()
-            | {"fill_trade_ids": {"client": ["T1", "T1"]}},
-            "unattributed": {
-                "inventory": {},
-                "margin": {},
-                "working": {},
-                "fills": {"client": "0.1"},
-            },
-        }[variation]
-        session.add(
-            LiveWalletObservation(
-                wallet_id=request.wallet_public_id,
-                observed_at=datetime.now(UTC),
-                credential_id=wallet_case.credential.public_id,
-                credential_at=wallet_case.credential.timestamp,
-                evidence=evidence,
-            )
-        )
-        await session.commit()
+    document = WalletEvidence({}, {}, {}).document()
+    evidence = {
+        "shape": document | {"inventory": []},
+        "margin_shape": document | {"margin": []},
+        "margin_positions_shape": document | {"margin_positions": []},
+        "margin_position_row": document | {"margin_positions": {"trade": []}},
+        "margin_position_key": document | {"margin_positions": {"": {}}},
+        "margin_position_identity": document
+        | {
+            "margin_positions": {
+                "trade": {
+                    "order_id": 1,
+                    "instrument": _PAIR,
+                    "side": "buy",
+                    "opened": "0.1",
+                    "closed": "0",
+                }
+            }
+        },
+        "margin_size_mismatch": document | {"margin": {_PAIR: {"long": "0.1", "short": "0"}}},
+        "size": WalletEvidence({}, {}, {request.client_order_id: Decimal("0.3")}).document(),
+        "client": WalletEvidence({}, {}, {"unknown": Decimal("0.1")}).document(),
+        "watermark_shape": document | {"fill_trade_ids": []},
+        "watermark_ids": document | {"fill_trade_ids": {"client": [1]}},
+        "watermark_duplicates": document | {"fill_trade_ids": {"client": ["T1", "T1"]}},
+        "orphan_watermark_trade_id": document | {"fill_trade_ids": {"client": ["T1"]}},
+        "unattributed": {"inventory": {}, "margin": {}, "working": {}, "fills": {"client": "0.1"}},
+    }[variation]
+    await wallet_case.persist_evidence(evidence)
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
         await wallet_case.command(wallet_case.request(0.01))
 
