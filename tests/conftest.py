@@ -76,6 +76,7 @@ from snapper.auth.tokens import WebSocketTokenRotator
 from snapper.auth.user_service import UserService
 from snapper.auth.websocket_auth import WebSocketAuthManager
 from snapper.config import settings
+from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.data.models import KNOWN_TO_MAX
@@ -485,7 +486,11 @@ def _sqlite_contract_rows(
 
 
 def _require_fresh_seed_fixture(db_path: Path) -> None:
-    """Verify an isolated SQLite copy exactly matches the resolved dev seed."""
+    """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
+
+    Migration 0078 inserts the limit rows before the profile runs. The seed
+    loader keeps these rows even if the resolved profile repeats their keys.
+    """
     profile = load_seed_profile("dev")
     declared_wallets = profile.wallets
     expected_wallets = Counter(
@@ -705,6 +710,7 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                 1,
             )
             for setting in profile.settings
+            if setting.key not in AI_PRINCIPAL_LIMIT_KEYS
         )
         + Counter(
             {

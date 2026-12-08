@@ -152,28 +152,34 @@ _OSS_BASELINE_MEMBERSHIPS: Final[tuple[tuple[str, str, bool], ...]] = tuple(
     for username, user in _OSS_BASELINE_USERS.items()
     for operator_label in user.operators
 )
-_OSS_BASELINE_TABLE_COUNTS: Final[dict[str, int]] = {
-    "operators": 1,
-    "settings": 13,
-    "symbol_aliases": 36,
-    "symbol_exchange_capabilities": 20,
-    "symbols": 11,
-    "user_operator_memberships": len(_OSS_BASELINE_MEMBERSHIPS),
-    "users": len(_OSS_BASELINE_USERS),
-    "wallet_credentials": 1,
-    "wallets": 1,
-}
 _OSS_BASELINE_ENCRYPTED_SETTINGS: Final[frozenset[str]] = frozenset(
     {"gemini_api_key", "kimi_api_key"}
 )
 _MARKET_PERSIST_AUTO_VALUE: Final[str] = '{"mode": "auto"}'
-_OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
+_OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int, bool]]] = {
+    "max_ai_delegates_per_owner": (
+        "10",
+        "ai_integration",
+        "Maximum active AI delegates per owner (1–50).",
+        1,
+        1,
+        False,
+    ),
+    "max_ai_researchers_per_owner": (
+        "5",
+        "ai_integration",
+        "Maximum active AI researchers per owner (1–50).",
+        2,
+        2,
+        False,
+    ),
     "ui_origin": (
         "http://localhost:3000,http://localhost:8000",
         "server",
         "Allowed UI origins for WebSocket CORS (comma-separated)",
+        3,
         1,
-        1,
+        True,
     ),
     "market_persist_ticks": (
         _MARKET_PERSIST_AUTO_VALUE,
@@ -182,8 +188,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Tick persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
+        4,
         2,
-        2,
+        True,
     ),
     "market_persist_trades": (
         _MARKET_PERSIST_AUTO_VALUE,
@@ -192,8 +199,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Trade persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
+        5,
         3,
-        3,
+        True,
     ),
     "market_persist_candles": (
         _MARKET_PERSIST_AUTO_VALUE,
@@ -202,8 +210,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Candle persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
+        6,
         4,
-        4,
+        True,
     ),
     "market_persist_extra": (
         '{"ticks": {}, "trades": {}, "candles": {}}',
@@ -212,8 +221,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Per-data-type per-exchange overlay-INCLUDE allowlist applied on top of mode. "
             "MarketPersistPolicy"
         ),
+        7,
         5,
-        5,
+        True,
     ),
     "market_persist_exclude": (
         '{"ticks": {}, "trades": {}, "candles": {}}',
@@ -222,8 +232,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Per-data-type per-exchange overlay-EXCLUDE blocklist subtracted from the "
             "resolved set. MarketPersistPolicy"
         ),
+        8,
         6,
-        6,
+        True,
     ),
     "market_stats_pairs": (
         "[]",
@@ -232,8 +243,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Cross-exchange pairs for Pearson + cointegration computation (cap 50, "
             "configured at implementation time)"
         ),
+        9,
         7,
-        7,
+        True,
     ),
     "live_trading_mode": (
         "halted",
@@ -243,8 +255,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "admits non-paper submits. Read fresh from DB on every non-paper submit; paper "
             "is exempt. Flipping to enabled is an explicit operator money-risk action."
         ),
+        10,
         8,
-        8,
+        True,
     ),
     "risk_max_leverage": (
         "1.0",
@@ -253,8 +266,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Maximum prospective gross exposure as a multiple of equity, enforced by the "
             "portfolio risk gate (Phase 6). Placeholder until the gate ships."
         ),
+        11,
         9,
-        9,
+        True,
     ),
     "risk_max_drawdown": (
         "0.15",
@@ -264,8 +278,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "portfolio risk gate blocks exposure increases (Phase 6). Placeholder until "
             "the gate ships."
         ),
+        12,
         10,
-        10,
+        True,
     ),
     "risk_r_per_trade": (
         "0.005",
@@ -274,8 +289,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Fraction of equity risked per trade for risk-based position sizing. Placeholder "
             "until the sizing/gate path ships."
         ),
+        13,
         11,
-        11,
+        True,
     ),
     "gemini_api_key": (
         "",
@@ -285,8 +301,9 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "generativelanguage.googleapis.com/v1beta/openai). Placeholder: real value "
             "lives in the environment seed, never this skeleton."
         ),
+        14,
         12,
-        12,
+        True,
     ),
     "kimi_api_key": (
         "",
@@ -295,9 +312,21 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Moonshot Kimi K3 API key (OpenAI-compat, api.moonshot.ai/v1). Placeholder: "
             "real value lives in the environment seed, never this skeleton."
         ),
+        15,
         13,
-        13,
+        True,
     ),
+}
+_OSS_BASELINE_TABLE_COUNTS: Final[dict[str, int]] = {
+    "operators": 1,
+    "settings": len(_OSS_BASELINE_SETTINGS),
+    "symbol_aliases": 36,
+    "symbol_exchange_capabilities": 20,
+    "symbols": 11,
+    "user_operator_memberships": len(_OSS_BASELINE_MEMBERSHIPS),
+    "users": len(_OSS_BASELINE_USERS),
+    "wallet_credentials": 1,
+    "wallets": 1,
 }
 _OSS_BASELINE_SYMBOLS: Final[set[tuple[str, str, str | None, str]]] = {
     ("BTC-USD", "BTC", "USD", "crypto"),
@@ -905,6 +934,9 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     prevents a merely prefix-named but previously used database from being
     mistaken for a disposable UAT target.
 
+    Migration 0078 inserts the first two setting rows in its own session.
+    The bundled profile starts its settings sequence at one in a later session.
+
     Args:
         session: Transactional session used for baseline reads.
 
@@ -985,7 +1017,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
             row_id,
             sequence_id,
             KNOWN_TO_MAX,
-            True,
+            belongs_to_seed_session,
         )
         for key, (
             value,
@@ -993,6 +1025,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
             description,
             row_id,
             sequence_id,
+            belongs_to_seed_session,
         ) in _OSS_BASELINE_SETTINGS.items()
     }
     if settings != expected_settings:

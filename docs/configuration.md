@@ -540,9 +540,11 @@ through the Settings API/UI:
 | `recon_balance_threshold` | `1.0` | Absolute balance mismatch threshold for reconciliation warnings |
 
 Migration `0078` adds both limit settings under `ai_integration` in Settings.
-Changes apply on the next provisioning attempt. Lowering a limit leaves
-existing principals active. Deactivation frees a slot, and removing a limit
-setting restores its default.
+The migration owns the initial rows and preserves existing values on upgrade.
+Fresh databases receive these rows before `db-seed` applies the profile.
+Changes apply on the next provisioning attempt. Lowering a limit leaves existing
+principals active. Deactivation frees a slot, and removing a limit setting
+restores its default.
 
 The API, feed publishers, and snapshot commands read `public_direct_allowed`
 as a standalone DB setting at startup. Only the JSON boolean `true` enables

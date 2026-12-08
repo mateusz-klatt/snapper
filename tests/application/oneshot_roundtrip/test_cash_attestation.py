@@ -190,6 +190,8 @@ async def test_owner_waiver_is_recorded_and_accepted(
 ) -> None:
     """A margin-capable key is attested without claiming that margin is disabled.
 
+    Enable the gate logger for capture after in-process Alembic migrations.
+
     Given: The loaded Kraken revision and the owner's leverage allowance.
     When: The operator records the owner waiver and the strategy polls.
     Then: The stored kind is the waiver, the gate logs that kind, and the buy is claimed.
@@ -224,7 +226,9 @@ async def test_owner_waiver_is_recorded_and_accepted(
         account.balance_observed_at = attested_at
         account.position_observed_at = attested_at
         await session.commit()
-    caplog.set_level(logging.INFO, logger="snapper.application.oneshot_roundtrip.evidence")
+    gate_logger = logging.getLogger("snapper.application.oneshot_roundtrip.evidence")
+    monkeypatch.setattr(gate_logger, "disabled", False)
+    caplog.set_level(logging.INFO, logger=gate_logger.name)
     result = await advance_oneshot(repo, request(Poll(now=attested_at)))
     assert result.envelope is not None
     row = await journal(repo)
@@ -232,9 +236,7 @@ async def test_owner_waiver_is_recorded_and_accepted(
     async with repo.session() as session:
         assert await cash_close_allowed(session, row)
     gate_logs = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "snapper.application.oneshot_roundtrip.evidence"
+        record.getMessage() for record in caplog.records if record.name == gate_logger.name
     ]
     assert gate_logs
     assert all("disabled" not in message.casefold() for message in gate_logs)
