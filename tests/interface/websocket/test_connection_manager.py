@@ -169,7 +169,7 @@ class TestConnectionManagement:
                 expected_connection_generation=stale_generation,
                 authority_is_current=lambda: True,
             )
-            is False
+            is None
         )
         assert mock_websocket not in connection_manager.zmq_bridge.client_subscriptions
         assert (

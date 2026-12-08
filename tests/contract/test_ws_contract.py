@@ -382,7 +382,13 @@ class TestWsAiDelegateWalletScopeContract:
         manager.get_client_subscriptions = MagicMock(return_value=set())
         manager.subscribe_client = MagicMock()
         manager.zmq_bridge = MagicMock()
-        manager.zmq_bridge.add_subscription = AsyncMock()
+        manager.zmq_bridge.add_subscription = AsyncMock(
+            return_value=[
+                "signals.kraken.BTC-USD.live",
+                "market.kraken.BTC-USD.ticks",
+                "signals.paper.BTC-USD.my_strategy",
+            ]
+        )
         manager.tracker = SequenceTracker()
 
         repo = AsyncMock()
