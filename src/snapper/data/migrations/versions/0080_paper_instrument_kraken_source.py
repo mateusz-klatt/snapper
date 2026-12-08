@@ -7,10 +7,11 @@ instrument minted before the mapping existed therefore has no price anywhere:
 its position shows no mark, and the P&L activation anchor of a scope that holds
 it can never be minted, because the ``paper`` venue owns no candles.
 
-This migration gives every such instrument the source ``kraken`` when an active
-Kraken instrument exists for the same symbol. A paper instrument with no Kraken
-twin is left alone, so the migration is a no-op on a database with nothing to
-map.
+This migration gives every such instrument the source ``kraken`` when exactly
+one active Kraken instrument exists for the same symbol. Twins on other venues
+do not count either way. A paper instrument with no Kraken twin, or with more
+than one, is left alone and named in a warning, so the migration is a no-op on a
+database with nothing it can map without guessing.
 
 ``instruments`` is a temporal table, so no attribute is updated in place. Each
 mapped version is closed and a successor is inserted. The successor is
@@ -34,6 +35,7 @@ Every successor carries the fixed session id below, which is how the downgrade
 finds exactly the rows this migration wrote.
 """
 
+import logging
 from collections.abc import Sequence
 
 import sqlalchemy as sa
@@ -53,6 +55,8 @@ MIGRATION_SESSION_ID = "00000000-0000-7000-8000-000000000080"
 
 _PAPER = "paper"
 _SOURCE = "kraken"
+
+logger = logging.getLogger("alembic.runtime.migration")
 
 
 def _instruments() -> sa.TableClause:
@@ -77,10 +81,20 @@ def _instruments() -> sa.TableClause:
 
 
 def upgrade() -> None:
-    """Supersede each active source-less paper version that has a Kraken twin."""
+    """Supersede each active source-less paper version that has one Kraken twin."""
     bind = op.get_bind()
     paper = _instruments()
     twin = _instruments().alias("twin")
+    twin_count = (
+        sa.select(sa.func.count())
+        .select_from(twin)
+        .where(
+            twin.c.symbol_public_id == paper.c.symbol_public_id,
+            twin.c.exchange == _SOURCE,
+            twin.c.known_to == KNOWN_TO_MAX,
+        )
+        .scalar_subquery()
+    )
     unmapped = bind.execute(
         sa.select(
             paper.c.id,
@@ -88,20 +102,26 @@ def upgrade() -> None:
             paper.c.symbol_public_id,
             paper.c.requires_ai_review,
             paper.c.timestamp,
+            twin_count.label("twin_count"),
         )
         .where(
             paper.c.exchange == _PAPER,
             paper.c.source_exchange.is_(None),
             paper.c.known_to == KNOWN_TO_MAX,
-            sa.exists().where(
-                twin.c.symbol_public_id == paper.c.symbol_public_id,
-                twin.c.exchange == _SOURCE,
-                twin.c.known_to == KNOWN_TO_MAX,
-            ),
         )
         .order_by(paper.c.id)
     ).all()
-    for sequence, row in enumerate(unmapped, start=1):
+    sequence = 0
+    for row in unmapped:
+        if row.twin_count != 1:
+            logger.warning(
+                "0080 left paper instrument %s without a source: %d active %s twins",
+                row.public_id,
+                row.twin_count,
+                _SOURCE,
+            )
+            continue
+        sequence += 1
         bind.execute(paper.update().where(paper.c.id == row.id).values(known_to=row.timestamp))
         bind.execute(
             paper.insert().values(

@@ -12,6 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid7
 
+import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
@@ -20,6 +21,7 @@ from sqlalchemy import Row
 from sqlalchemy import create_engine
 from sqlalchemy import insert
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy import update
 
 from snapper.application.portfolio.pnl_timeline_service import _partition_series_price_refs
@@ -344,5 +346,110 @@ def test_0080_downgrade_keeps_a_later_application_revision(migrated_db_path: Pat
             (None, _CREATED, revised_at),
             ("coinbase", revised_at, KNOWN_TO_MAX),
         ]
+    finally:
+        engine.dispose()
+
+
+def _add_btc_twin(engine: Engine, exchange: str, sequence: int) -> None:
+    """Insert one more active BTC-USD instrument on a real venue.
+
+    Args:
+        engine: Engine bound to the scratch database.
+        exchange: Venue of the extra twin.
+        sequence: Bus sequence of the inserted row.
+    """
+    with engine.begin() as connection:
+        connection.execute(
+            insert(Instrument).values(
+                public_id=str(uuid7()),
+                symbol_public_id=_BTC,
+                exchange=exchange,
+                session_id=_SEED_SESSION,
+                sequence_id=sequence,
+                timestamp=_CREATED,
+            )
+        )
+
+
+def _close_kraken_twin(engine: Engine) -> None:
+    """Close the seeded Kraken BTC-USD instrument.
+
+    Args:
+        engine: Engine bound to the scratch database.
+    """
+    with engine.begin() as connection:
+        connection.execute(
+            update(Instrument)
+            .where(Instrument.public_id == _KRAKEN_BTC)
+            .values(known_to=_CREATED + timedelta(days=1))
+        )
+
+
+def _allow_duplicate_active_twins(engine: Engine) -> None:
+    """Drop the index that normally forbids two active twins on one venue.
+
+    Args:
+        engine: Engine bound to the scratch database.
+    """
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX uq_instrument_spid_exchange"))
+
+
+@pytest.mark.parametrize(
+    ("kraken_twins", "polygon_twins", "mapped"),
+    [
+        pytest.param(1, 1, True, id="kraken-and-polygon"),
+        pytest.param(2, 0, False, id="two-kraken"),
+        pytest.param(0, 1, False, id="polygon-only"),
+    ],
+)
+def test_0080_maps_only_with_exactly_one_active_kraken_twin(
+    migrated_db_path: Path,
+    kraken_twins: int,
+    polygon_twins: int,
+    mapped: bool,
+) -> None:
+    """Map a paper instrument only when its Kraken twin is unambiguous.
+
+    Given: A source-less paper BTC-USD instrument whose symbol has the given
+        numbers of active Kraken and Polygon twins.
+    When: 0080 is applied.
+    Then: One Kraken twin maps the instrument to Kraken whatever Polygon holds.
+        No Kraken twin, or two of them, leaves every instrument version exactly
+        as it was.
+
+    Args:
+        migrated_db_path: Head-migrated scratch database.
+        kraken_twins: Active Kraken instruments for the symbol.
+        polygon_twins: Active Polygon instruments for the symbol.
+        mapped: Whether the paper instrument must receive the Kraken source.
+    """
+    url = f"sqlite:///{migrated_db_path}"
+    config = make_alembic_config(url)
+    engine = create_engine(url)
+    try:
+        _seed(engine)
+        if kraken_twins == 0:
+            _close_kraken_twin(engine)
+        if kraken_twins == 2:
+            _allow_duplicate_active_twins(engine)
+            _add_btc_twin(engine, "kraken", 8)
+        if polygon_twins:
+            _add_btc_twin(engine, "polygon", 9)
+        before = _versions(engine)
+
+        _cycle(config, "0079")
+
+        after = _versions(engine)
+        sources = [row.source_exchange for row in after if row.public_id == _PAPER_BTC]
+        if mapped:
+            assert sources == [None, "kraken"]
+            assert asyncio.run(_priced(migrated_db_path, _PAPER_BTC)) == (
+                "kraken",
+                [47650.0],
+                _KRAKEN_BTC,
+            )
+        else:
+            assert after == before
     finally:
         engine.dispose()
