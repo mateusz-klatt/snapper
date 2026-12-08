@@ -79,6 +79,7 @@ from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatBestOffer
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketPair
 from snapper.infrastructure.exchanges.schemas.walutomat import WalutomatMarketResponse
@@ -113,6 +114,17 @@ _DISAPPEARED_RETRY_MAX = 10
 Escalation is a single CRITICAL log — the retry itself never stops and
 no terminal state is ever fabricated."""
 _EXEC_ID_BASIS_UNITS = 1e8
+
+
+def _bounded_order_field(value: float, decimal_places: int) -> str:
+    """Verify that the exact form field fits its approved positive operand."""
+    formatted = f"{value:.{decimal_places}f}"
+    wire = Decimal(formatted)
+    if not wire.is_finite() or not 0 < wire <= Decimal(str(value)):
+        raise OrderNotionalWireBoundError(
+            f"Walutomat would format {value} as {formatted} outside the checked bound"
+        )
+    return formatted
 
 
 def _reject_unsupported_order_type(order_type: ExchangeOrderTypeEnum) -> None:
@@ -2517,11 +2529,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
         body_params = {
             "currencyPair": walutomat_rest_symbol,
             "buySell": request.side.value.upper(),
-            "volume": f"{request.amount:.2f}",
+            "volume": _bounded_order_field(request.amount, 2),
             "volumeCurrency": base_currency,
             "dryRun": "false",
             "submitId": submit_id,
-            "limitPrice": f"{request.price:.4f}",
+            "limitPrice": _bounded_order_field(request.price, 4),
         }
         body = urlencode(body_params)
         endpoint = "/api/v2.0.0/market_fx/orders"
@@ -2588,11 +2600,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
             symbol=request.symbol,
             side=request.side,
             type=request.type,
-            amount=request.amount,
-            price=request.price,
+            amount=float(body_params["volume"]),
+            price=float(body_params["limitPrice"]),
             status=ExchangeOrderStatusEnum.PENDING,
             filled=0.0,
-            remaining=request.amount,
+            remaining=float(body_params["volume"]),
             timestamp=time.time(),
         )
         db_result = await self._log_order_to_db(request, order)

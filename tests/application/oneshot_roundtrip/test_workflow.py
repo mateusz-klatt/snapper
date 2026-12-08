@@ -17,8 +17,11 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.workflow import _commit_session
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
+from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
@@ -46,6 +49,71 @@ async def _signals(repository: SQLAlchemyRepository) -> int:
     """Count stored signal rows."""
     async with repository.session() as session:
         return int(await session.scalar(select(func.count()).select_from(Signal)) or 0)
+
+
+async def _restrict_notional(repository: SQLAlchemyRepository) -> None:
+    """Set a sub-euro live cap so the fixture orders exceed it."""
+    async with repository.session() as session:
+        setting = (
+            await session.scalars(select(Setting).where(Setting.key == LIVE_MAX_ORDER_NOTIONAL_EUR))
+        ).one()
+        setting.value = "0.00001"
+        await session.commit()
+
+
+async def test_buy_above_wallet_cap_incidents_before_insert(repo: SQLAlchemyRepository) -> None:
+    """Use the journal's executable limit when admitting the buy.
+
+    Given: A claimed buy with an executable limit above the wallet cap.
+    When: The admission transaction runs.
+    Then: The journal records the refusal and the order is absent.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    await _restrict_notional(repo)
+    admitted = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert admitted.handled and admitted.command_public_id is None
+    row = await journal(repo)
+    assert row is not None
+    assert row.buy_command_public_id is None
+    assert row.incident_reason == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+
+
+async def test_sell_above_wallet_cap_incidents_before_insert(repo: SQLAlchemyRepository) -> None:
+    """Apply the market notional cap even when the sell closes the journaled long.
+
+    Given: A filled one-shot buy and a ready sell claim above the wallet cap.
+    When: The sell admission transaction runs.
+    Then: The journal records the refusal and the order is absent.
+    """
+    client, instrument_id = await _admitted_buy(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    event_id = await fill_command(
+        repo, row.buy_command_public_id, client, instrument_id, Fill("buy")
+    )
+    await set_position(repo, float(QUANTITY), event_id)
+    await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert sell.envelope is not None
+    await _restrict_notional(repo)
+    admitted = await admit_oneshot(
+        repo,
+        admission(
+            sell.envelope.public_id,
+            Admit(
+                now=NOW + timedelta(seconds=6),
+                strength=0.0,
+                command_side="sell",
+                position=float(QUANTITY),
+            ),
+        ),
+    )
+    assert admitted.handled and admitted.command_public_id is None
+    refused = await journal(repo)
+    assert refused is not None
+    assert refused.sell_command_public_id is None
+    assert refused.incident_reason == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 
 
 async def test_matching_buy_records_cap_drift(repo: SQLAlchemyRepository) -> None:

@@ -98,9 +98,14 @@ The trading engine reads the persisted policy (`order_base_qty` and
 A quantity equal to the limit is allowed. Repeated orders can accumulate wallet
 exposure beyond the per-order limit.
 
+Every live strategy order also passes the
+[EUR notional gate](configuration.md#live-trading-interlock-kill-switch)
+with its executable quantity. The EUR cap applies to opens, closes,
+reversals, and paired compensation.
+
 If a full close would exceed the cap, the strategy can submit individual
-under-cap reductions. An operator can close the position manually, or an
-independently authorized protective exit can close it under its existing rules.
+under-cap reductions. Manual orders and independently authorized protective
+exits also pass the EUR notional gate.
 
 Before rollout, inventory and pause existing live strategy configs. Backfill
 each cap through the strategy scope editor and reconcile outstanding orders
@@ -155,6 +160,10 @@ limit equals the journaled price. A price move or partial fill can leave a
 remainder at the venue for the operator to reconcile.
 
 The exit is one market sell with no leverage and `reduce_only` left false.
+The EUR cap values the buy at its journaled limit and the sell at a
+fresh mark with the market buffer. A refused leg records a journal
+incident.
+
 The executor publishes the credential revision it loaded at startup. Before
 enabling the strategy, record an attestation for that exact revision with
 [`snapper oneshot-attest-cash`](cli.md#oneshot-attest-cash). Use
@@ -414,7 +423,9 @@ for cap evaluation (per-user notional / open-orders / quantity
 caps key on wallet+user). Strategies without AI attribution use
 `guard_service_principal()`, which skips per-user cap evaluation.
 On live venues those strategies still need a wallet and are bounded
-by `max_order_base_qty`. Paper strategies without AI attribution
+by `max_order_base_qty` and the per-order EUR notional cap. Live strategies
+with AI attribution also require the cited delegate's active trading-caps row.
+Paper strategies without AI attribution
 may run without a wallet.
 
 The `ai_review_public_id` carried on the published `SignalData`

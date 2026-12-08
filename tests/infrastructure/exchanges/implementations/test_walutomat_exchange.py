@@ -37,6 +37,7 @@ from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.walutomat import WALUTOMAT_MAX_RELATIVE_SPREAD
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.infrastructure.exchanges.implementations.walutomat import _active_execution_status
@@ -5881,6 +5882,57 @@ class TestWalutomatLiveFixtures:
         post_kwargs = stub.post_calls[0][1]
         body_str = post_kwargs["content"]
         assert "limitPrice=4.2850" in body_str
+
+    @pytest.mark.parametrize(
+        ("amount", "price", "refused"),
+        [
+            (5.0, 5.0, False),
+            (4.999, 5.001, True),
+            (9.0, 2.77777, True),
+            (4.991, 5.00002, False),
+            (float("inf"), 5.0, True),
+        ],
+    )
+    async def test_create_order_keeps_checked_wire_bound(
+        self,
+        client: WalutomatExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+        amount: float,
+        price: float,
+        refused: bool,
+    ) -> None:
+        """Check the final form operands at the notional boundary.
+
+        Given: A limit with exact, downward, upward, or invalid formatting.
+        When: The client prepares the signed order form.
+        Then: Positive wire operands within the checked terms are the only ones sent.
+        """
+        stub = StubAsyncClient(
+            post_responses=[StubResponse({"success": True, "result": {"orderId": "wal-bounded"}})]
+        )
+        client._http_client = cast(httpx.AsyncClient, stub)
+        monkeypatch.setattr(client, "_get_auth_headers", self._auth_headers)
+        request = ExchangeOrderRequest(
+            symbol="EUR-PLN",
+            side=OrderSideEnum.SELL,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=amount,
+            price=price,
+            client_order_id="wal-bounded",
+        )
+        if refused:
+            with pytest.raises(
+                OrderNotionalWireBoundError, match="live_order_notional_cap_exceeded"
+            ):
+                await client.create_order(request)
+            assert not stub.post_calls
+            return
+        order = await client.create_order(request)
+        fields = parse_qs(stub.post_calls[0][1]["content"])
+        wire_amount, wire_price = Decimal(fields["volume"][0]), Decimal(fields["limitPrice"][0])
+        assert wire_amount * wire_price <= Decimal("25")
+        assert float(wire_amount) == order.amount == order.remaining
+        assert float(wire_price) == order.price
 
 
 class TestWalutomatPrivateKeyLoading:
