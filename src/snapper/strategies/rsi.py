@@ -116,12 +116,14 @@ class RSIReversion(BaseStrategy):
             return None
         if r <= self.lower or (r_prev <= self.lower and c_last > c_prev):
             self._cool[instrument] = self.cooldown
-            return StrategySignal(
-                instrument=instrument,
-                side=TradeSideEnum.BUY,
-                strength=1.0,
-                price=current_price,
-                reason=f"RSI {r:.2f} <= {self.lower} (period={self.period}, prev={r_prev:.2f})",
+            return self._size_entry_signal(
+                StrategySignal(
+                    instrument=instrument,
+                    side=TradeSideEnum.BUY,
+                    strength=1.0,
+                    price=current_price,
+                    reason=f"RSI {r:.2f} <= {self.lower} (period={self.period}, prev={r_prev:.2f})",
+                )
             )
         if r >= self.upper or (r_prev >= self.upper and c_last < c_prev):
             self._cool[instrument] = self.cooldown
@@ -130,12 +132,14 @@ class RSIReversion(BaseStrategy):
                 return self.emit_flat(
                     instrument, f"{reason} — long_only flatten (P6)", current_price
                 )
-            return StrategySignal(
-                instrument=instrument,
-                side=TradeSideEnum.SELL,
-                strength=1.0,
-                price=current_price,
-                reason=reason,
+            return self._size_entry_signal(
+                StrategySignal(
+                    instrument=instrument,
+                    side=TradeSideEnum.SELL,
+                    strength=1.0,
+                    price=current_price,
+                    reason=reason,
+                )
             )
         return None
 

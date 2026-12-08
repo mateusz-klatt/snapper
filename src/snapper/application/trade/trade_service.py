@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from typing import Final
 from typing import TypedDict
 
@@ -28,6 +29,7 @@ from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
@@ -460,6 +462,7 @@ class TradeService:
 
     def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
         """Apply a fill to position and cash projection."""
+        multiplier = self._fill_multiplier(event)
         if not self._dedup_fill(shard, event):
             return
 
@@ -467,7 +470,11 @@ class TradeService:
         fill_price = event.get("fill_price") or 0.0
         side = event.get("side") or ""
         fee = event.get("fee") or 0.0
-        notional = fill_size * fill_price
+        notional = (
+            fill_size * fill_price
+            if multiplier is None
+            else float(Decimal(str(fill_size)) * multiplier * Decimal(str(fill_price)))
+        )
         side_lower = side.lower()
         event_time = event.get("venue_timestamp") or event["received_at"]
 
@@ -486,9 +493,9 @@ class TradeService:
             self._update_position(
                 shard.position,
                 signed_qty,
-                abs(signed_qty),
                 fill_price,
                 event_time,
+                multiplier,
             )
             self._update_cash(
                 shard,
@@ -499,6 +506,16 @@ class TradeService:
 
         shard.turnover += notional
         self._update_command_fill_status(shard, event)
+
+    @staticmethod
+    def _fill_multiplier(event: VenueEventRow) -> Decimal | None:
+        """Require verified linear terms before folding a futures fill."""
+        if event["exchange"] != ExchangeEnum.KRAKEN_FUTURES:
+            return None
+        multiplier = event.get("linear_contract_size")
+        if multiplier is None:
+            raise ValueError(f"Missing linear contract terms for {event['instrument']}")
+        return multiplier
 
     def _dedup_fill(self, shard: ShardState, event: VenueEventRow) -> bool:
         """Return True if the fill is new and should be applied.
@@ -570,13 +587,13 @@ class TradeService:
         """
         return classify_transition(old_qty, new_qty)
 
+    @staticmethod
     def _update_position(
-        self,
         pos: PositionProjection,
         signed_qty: float,
-        fill_size: float,
         fill_price: float,
         event_time: datetime,
+        multiplier: Decimal | None,
     ) -> None:
         """Update position quantity, entry price and realized PnL for a fill.
 
@@ -591,16 +608,22 @@ class TradeService:
             pos: Position projection to mutate in place.
             signed_qty: Fill quantity with sign (positive for BUY,
                 negative for SELL).
-            fill_size: Unsigned fill quantity.
             fill_price: Fill execution price.
             event_time: Venue (or fallback bus) timestamp at which the
                 fill occurred, stamped onto ``position_opened_at`` when the
                 fill opens a fresh side.
+            multiplier: Base units per contract for a futures fill.
         """
-        outcome = apply_fill(pos.position_qty, pos.entry_price, signed_qty, fill_size, fill_price)
+        outcome = apply_fill(
+            pos.position_qty, pos.entry_price, signed_qty, abs(signed_qty), fill_price
+        )
         pos.position_qty = outcome.position_qty
         pos.entry_price = outcome.entry_price
-        pos.realized_pnl += outcome.realized_delta
+        pos.realized_pnl += (
+            outcome.realized_delta
+            if multiplier is None
+            else float(Decimal(str(outcome.realized_delta)) * multiplier)
+        )
         if outcome.opened_new_side:
             pos.position_opened_at = event_time
         if math.isclose(outcome.position_qty, 0.0, rel_tol=0.0, abs_tol=0.0):

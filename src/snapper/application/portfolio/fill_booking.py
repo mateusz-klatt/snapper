@@ -1,20 +1,41 @@
 """Position and cash booking rules for execution fills.
 
-``PROJECTION_CALC_VERSION`` identifies the complete deterministic fold used
-to derive trade projection checkpoints. Every change to fill booking or any
-other checkpointed fold semantic must bump this constant in the same commit.
+Projection calculation versions identify the deterministic folds used to
+derive trade projection checkpoints. Changes to a fold must bump the version
+of each affected product in the same commit.
 That makes older persisted state rebuildable instead of allowing it to pass
 as output from the current rules.
 """
 
 import math
+from decimal import Decimal
 
+from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
 PROJECTION_CALC_VERSION = 2
+FUTURES_PROJECTION_CALC_VERSION = 3
+
+
+def linear_contract_size(
+    quantity_unit: str | None, payoff_model: str | None, multiplier: object
+) -> Decimal | None:
+    """Resolve base units per contract from explicit linear payoff evidence.
+
+    Args:
+        quantity_unit: Unit in which the position is measured.
+        payoff_model: Contract payoff model published in the instrument spec.
+        multiplier: Base units per contract from the instrument spec.
+
+    Returns:
+        A positive finite multiplier for a linear contract, otherwise None.
+    """
+    if quantity_unit != _CONTRACT_QUANTITY_UNIT or payoff_model != "linear":
+        return None
+    return parse_positive_decimal(multiplier)
 
 
 def resolve_position_quantity_unit(exchange: str) -> str:

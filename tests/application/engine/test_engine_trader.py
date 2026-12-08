@@ -3103,7 +3103,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
 
     async def test_partial_fill_does_not_retire_rearm_cid(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3117,7 +3117,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123", status="partial")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
         assert "order-123" not in coord._rearm_retired_cids
 
     async def test_fill_matched_by_instrument_exchange_fallback(
@@ -3132,7 +3132,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch, client_order_id="new-order-456")
         fill = _make_fill(client_order_id="old-order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
 
     async def test_fill_no_matching_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify fill for unknown instrument is logged and dropped.
@@ -5059,8 +5059,16 @@ class TestAccrueOneBoundary:
         return TraderCoordinator()
 
     @pytest.mark.asyncio
-    async def test_skips_when_no_rate(self, coord: TraderCoordinator) -> None:
-        """Verify _accrue_one_boundary returns when no rates found."""
+    @pytest.mark.parametrize("position_opened_at", [datetime(2026, 1, 1, tzinfo=UTC), None])
+    async def test_skips_when_no_rate(
+        self, coord: TraderCoordinator, position_opened_at: datetime | None
+    ) -> None:
+        """Refuse rollover without a position opening timestamp or a matching rate.
+
+        Given: A paper position and an empty rate history.
+        When: A rollover boundary is evaluated with or without an opening timestamp.
+        Then: A rate lookup requires a timestamp, and neither case inserts a charge.
+        """
         engine = MagicMock()
         engine.exchange = "paper"
         engine.mode = "paper"
@@ -5069,9 +5077,9 @@ class TestAccrueOneBoundary:
         pos = PositionProjection(
             position_qty=1.0,
             entry_price=50000.0,
-            position_opened_at=datetime(2026, 1, 1, tzinfo=UTC),
+            position_opened_at=position_opened_at,
         )
-        await cast(Any, coord)._accrue_one_boundary(
+        await coord._accrue_one_boundary(
             engine=engine,
             instrument_public_id="inst-1",
             spec=_make_spec(),
@@ -5080,6 +5088,7 @@ class TestAccrueOneBoundary:
             position=pos,
             now=datetime(2026, 1, 1, 5, 0, tzinfo=UTC),
         )
+        assert coord.repository.get_funding_rates.await_count == int(position_opened_at is not None)
         coord.repository.insert_accrual.assert_not_called()
 
     @pytest.mark.asyncio
@@ -5305,10 +5314,16 @@ class TestAccrueOneBoundaryPerpetual:
     """Test perpetual funding charge computation."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("position, payoff", [(5.0, "linear"), (-5.0, "linear"), (5.0, None)])
     async def test_perpetual_long_positive_rate_charges(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, position: float, payoff: str | None
     ) -> None:
-        """Verify perpetual funding long+positive rate produces positive charge."""
+        """Apply the contract multiplier and direction to perpetual funding.
+
+        Given: Five contracts, a 0.001 multiplier and varying payoff metadata.
+        When: A model funding boundary applies a positive rate.
+        Then: Linear contracts accrue signed funding on $300, while missing payoff is refused.
+        """
         _configure_settings(monkeypatch)
         coord = TraderCoordinator()
         engine = MagicMock()
@@ -5340,11 +5355,14 @@ class TestAccrueOneBoundaryPerpetual:
         coord_any._persist_checkpoint = AsyncMock()
         coord.msg_publisher = None
         pos = PositionProjection(
-            position_qty=1.0,
+            position_qty=position,
             entry_price=60000.0,
             position_opened_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
         spec = _make_spec(funding_type="perpetual_funding", frequency=1)
+        spec["quantity_unit"] = "contract_count"
+        spec["contract_size"] = Decimal("0.001")
+        spec["contract_payoff_model"] = payoff
         await coord_any._accrue_one_boundary(
             engine=engine,
             instrument_public_id="inst-1",
@@ -5354,9 +5372,14 @@ class TestAccrueOneBoundaryPerpetual:
             position=pos,
             now=datetime(2026, 1, 1, 5, 0, tzinfo=UTC),
         )
+        if payoff is None:
+            coord.repository.insert_accrual.assert_not_awaited()
+            return
         insert_call = coord.repository.insert_accrual.call_args[0][0]
-        expected = 60000.0 * 0.00001 * 1
+        expected = 0.003 if position > 0 else -0.003
         assert insert_call["amount"] == pytest.approx(expected)
+        assert insert_call["notional"] == pytest.approx(300.0)
+        assert engine.portfolio.cash == pytest.approx(10_000.0 - expected)
         assert insert_call["accrual_type"] == "funding"
 
 

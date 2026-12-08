@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
@@ -244,24 +245,40 @@ def test_apply_fill_futures_base_fee_keeps_contract_quantity() -> None:
 
     Given: A five-contract ETH perpetual BUY with a 0.001 ETH fee,
     When: the replay projection applies the fill from Kraken Futures,
-    Then: the position increases by five contracts rather than 4.999 ETH.
+    Then: Position remains in contracts and the cash leg uses the multiplier.
     """
     svc = TradeService()
-    svc.apply_venue_event(
-        _make_venue_event(
-            event_id=1,
-            shard_key="kraken_futures.ETH-USD-PERP.live",
-            instrument="ETH-USD-PERP",
-            exchange="kraken_futures",
-            side="buy",
-            fill_price=3000.0,
-            fill_size=5.0,
-            fee=0.001,
-            fee_asset="ETH",
-        )
+    opening = _make_venue_event(
+        event_id=1,
+        shard_key="kraken_futures.ETH-USD-PERP.live",
+        instrument="ETH-USD-PERP",
+        exchange="kraken_futures",
+        side="buy",
+        fill_price=3000.0,
+        fill_size=5.0,
+        fee=0.001,
+        fee_asset="ETH",
     )
+    opening["linear_contract_size"] = Decimal("0.001")
+    svc.apply_venue_event(opening)
     pos = svc.get_position("kraken_futures.ETH-USD-PERP.live")
     assert pos.position_qty == pytest.approx(5.0)
+    assert svc.get_equity(opening["shard_key"]) == pytest.approx(9_984.999)
+    closing: VenueEventRow = {
+        **opening,
+        "id": 2,
+        "exec_id": "close",
+        "trade_id": "close",
+        "side": "sell",
+        "fill_price": 3_200.0,
+        "fee": 0.0,
+    }
+    svc.apply_venue_event(closing)
+    assert pos.position_qty == pytest.approx(0.0)
+    assert pos.realized_pnl == pytest.approx(1.0)
+    replay = svc.project_fill_state_from_events([opening, closing])
+    assert replay["cash"] == pytest.approx(10_000.999)
+    assert replay["turnover"] == pytest.approx(31.0)
 
 
 def test_apply_fill_sell_clears_position() -> None:
