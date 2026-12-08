@@ -44,6 +44,9 @@ from loguru import logger
 
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_notional import LiveOrderTerms
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
@@ -683,6 +686,15 @@ class PairedExecutionGuardScanner:
         )
         flatten_qty = await self._resolve_flatten_qty(leg, instrument_public_id, open_qty)
         if flatten_qty is None:
+            await self._escalate_to_manual(group, leg, now)
+            return
+        try:
+            await require_live_order_notional(
+                self._repo,
+                LiveOrderTerms(leg["exchange"], instrument_public_id, "market", flatten_qty, None),
+            )
+        except LiveSubmitRefusalError as exc:
+            logger.error("Paired compensation refused for leg {}: {}", leg["public_id"], exc.reason)
             await self._escalate_to_manual(group, leg, now)
             return
         await self._ensure_group_compensating(group, now)

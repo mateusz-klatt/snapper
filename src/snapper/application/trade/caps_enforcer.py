@@ -9,9 +9,9 @@ Two-method API:
     :meth:`guard` — user-bound path. Requires
       ``submission.user_public_id is not None`` and enforces all four
       caps (quantity, open orders, 24h USD notional, 60s cancels).
-    :meth:`guard_service_principal` — strategy hot-path. Skips
-      all caps and yields :class:`Guard` for UUID7 pre-generation
-      consistency; still quotes the admission-time USD notional
+    :meth:`guard_service_principal` — service-principal path. Applies
+      the live wallet order cap and yields :class:`Guard` with its
+      pre-generated UUID7. Quotes the admission-time USD notional
       best-effort so the durable row can snapshot
       ``submitted_notional_usd``.
 
@@ -38,6 +38,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -51,8 +52,16 @@ from loguru import logger
 from snapper.application.ai_review.citation import validate_ai_review_citation_for_strategy
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade.live_notional import LiveOrderTerms
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import executable_live_quantity
+from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
 from snapper.data.repository_types import UserTradingCapsRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -178,14 +187,16 @@ class Guard:
             and no daily-notional cap forced a fail-closed reject.
             Insert sites persist this verbatim as
             ``trade_commands.submitted_notional_usd`` — an admission
-            snapshot, not a universal notional guarantee
-            (compensation and guard-scanner inserts bypass the
-            enforcer and legitimately stay NULL).
+            snapshot for per-user accounting. Paired compensation
+            applies the live EUR cap directly and can leave the USD
+            snapshot NULL.
     """
 
     submission: TradeCommandSubmission
     assigned_public_id: str
     submitted_notional_usd: float | None = None
+    executable_quantity: float | None = None
+    """Lot-sized live quantity to persist when admission owns rounding."""
 
 
 class TradingCapsEnforcer:
@@ -281,6 +292,8 @@ class TradingCapsEnforcer:
                 unavailable.
         """
         if submission.user_public_id is None:
+            if self._is_live_submit(submission):
+                raise CapsViolationError(LIVE_CAPS_ROW_REQUIRED)
             raise CapsViolationError(
                 "missing_user_public_id",
                 detail=(
@@ -291,22 +304,17 @@ class TradingCapsEnforcer:
         lock = await self._get_user_lock(submission.user_public_id)
         async with lock:
             try:
-                quoted_notional = await self._evaluate_caps(submission)
+                admitted, quoted_notional = await self._evaluate_caps(submission)
             except CapsViolationError as exc:
                 await self._publish_caps_violation_after_ai_approve(submission, exc)
                 raise
-            assigned = str(uuid7())
-            yield Guard(
-                submission=submission,
-                assigned_public_id=assigned,
-                submitted_notional_usd=quoted_notional,
-            )
+            yield self._admitted_guard(admitted, quoted_notional)
 
     @asynccontextmanager
     async def guard_service_principal(
         self, submission: TradeCommandSubmission
     ) -> AsyncIterator[Guard]:
-        """Strategy hot-path bypass — no caps, no lock, just UUID7.
+        """Enforce the wallet order cap for a service principal.
 
         Args:
             submission: Pre-insert DTO for the service-principal
@@ -318,28 +326,22 @@ class TradingCapsEnforcer:
         Yields:
             A :class:`Guard` carrying the original submission + a
             freshly-generated UUID7 ``assigned_public_id``. No lock
-            is held and no cap state is consulted.
+            is held. The live order cap is queried and enforced.
         Given: a :class:`TradeCommandSubmission` from a service
             principal (strategy engine) where no user is the
             actor
         When: the caller enters ``async with
             enforcer.guard_service_principal(s):``
-        Then: cap evaluation is skipped entirely. No lock is
-            acquired (no user to contend on).
+        Then: the EUR cap applies on live venues. No per-user lock is
+            acquired.
             ``assigned_public_id`` is still pre-generated so the
             engine sees the same identity-generation pattern as
             the user-bound path. The admission-time USD notional is
-            still quoted best-effort (never fail-closed — no user
-            means no notional cap) so the durable command row can
+            still quoted best-effort so the durable command row can
             snapshot ``submitted_notional_usd`` when the oracle
             resolves.
-        Rationale: the bypass is an *explicit* named method so the
-        audit trail at every insert site reveals whether caps are
-        on or off. A REST handler that silently drops the user ID
-        cannot accidentally hit this path — it would call
-        :meth:`guard`, which fails closed with
-        ``missing_user_public_id``.
         """
+        submission = await self._require_live_notional(submission)
         if submission.command_type != "cancel":
             valuation = await self._resolve_valuation(submission)
         else:
@@ -347,12 +349,19 @@ class TradingCapsEnforcer:
                 valuation_public_id=None, is_paper=False, mapped=False, failed=False
             )
         quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
-        assigned = str(uuid7())
-        yield Guard(
-            submission=submission,
-            assigned_public_id=assigned,
-            submitted_notional_usd=quote.storage,
+        yield self._admitted_guard(submission, quote.storage)
+
+    def _admitted_guard(
+        self, submission: TradeCommandSubmission, quoted_notional: float | None
+    ) -> Guard:
+        """Return the identity, normalized live quantity, and USD snapshot for persistence."""
+        quantity = submission.quantity
+        executable = (
+            float(quantity)
+            if submission.round_to_lot and self._is_live_submit(submission) and quantity is not None
+            else None
         )
+        return Guard(submission, str(uuid7()), quoted_notional, executable)
 
     @asynccontextmanager
     async def guard_with_ai_review_attribution(
@@ -432,7 +441,9 @@ class TradingCapsEnforcer:
         async with self.guard(attributed) as guard:
             yield guard
 
-    async def _evaluate_caps(self, submission: TradeCommandSubmission) -> float | None:
+    async def _evaluate_caps(
+        self, submission: TradeCommandSubmission
+    ) -> tuple[TradeCommandSubmission, float | None]:
         """Dispatch cap evaluation on ``submission.command_type``.
 
         Submit / replace branches exercise quantity + open-orders
@@ -442,7 +453,7 @@ class TradingCapsEnforcer:
         violation is reported even when the oracle is down.
 
         Returns:
-            The admission-time USD notional quote for submit-type
+            The admitted submission and admission-time USD notional quote for submit-type
             commands (persisted as
             ``trade_commands.submitted_notional_usd``), or ``None``
             for cancels and unpriceable submissions. The quote is
@@ -458,7 +469,13 @@ class TradingCapsEnforcer:
         if submission.command_type == "cancel":
             if caps is not None:
                 await self._check_cancels_cap(user_public_id, caps)
-            return None
+            return submission, None
+        if self._is_live_submit(submission):
+            try:
+                require_live_submit_caps(caps)
+            except LiveSubmitRefusalError as exc:
+                raise CapsViolationError(exc.reason) from exc
+        submission = await self._require_live_notional(submission)
         valuation = await self._resolve_valuation(submission)
         if caps is not None:
             self._check_quantity_cap(submission, caps, valuation)
@@ -469,7 +486,42 @@ class TradingCapsEnforcer:
         )
         if notional_limit is not None and quote.comparison is not None:
             await self._check_notional_cap(user_public_id, quote.comparison, float(notional_limit))
-        return quote.storage
+        return submission, quote.storage
+
+    @staticmethod
+    def _is_live_submit(submission: TradeCommandSubmission) -> bool:
+        """Use the resolved execution venue for submit risk policy."""
+        return (
+            submission.command_type != "cancel"
+            and submission.execution_exchange != ExchangeEnum.PAPER
+        )
+
+    async def _require_live_notional(
+        self, submission: TradeCommandSubmission
+    ) -> TradeCommandSubmission:
+        """Apply the shared live order cap and preserve existing guard error reporting."""
+        if not self._is_live_submit(submission):
+            return submission
+        if submission.execution_exchange is None:
+            raise CapsViolationError(
+                LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Missing execution venue"
+            )
+        try:
+            terms = LiveOrderTerms(
+                submission.execution_exchange,
+                submission.instrument_public_id,
+                submission.order_type,
+                submission.quantity,
+                submission.price,
+            )
+            if submission.round_to_lot:
+                quantity = await executable_live_quantity(self._repository, terms)
+                submission = replace(submission, quantity=quantity)
+                terms = replace(terms, quantity=quantity)
+            await require_live_order_notional(self._repository, terms)
+        except LiveSubmitRefusalError as exc:
+            raise CapsViolationError(exc.reason) from exc
+        return submission
 
     async def _resolve_valuation(self, submission: TradeCommandSubmission) -> _Valuation:
         """Resolve the canonical VALUATION identity for the submission.

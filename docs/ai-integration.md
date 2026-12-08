@@ -794,6 +794,12 @@ terminal decided rows rather than only pending ones.
 Every delegate has its own `user_trading_caps` row. All fields are
 optional; `null` means "unbounded on this axis".
 
+A live submit requires an active row with at least one configured
+quantity, open-order, or daily-notional cap. A missing row or a row with
+all submit caps unset yields `live_caps_row_required`. Each live order
+also has an independent EUR notional ceiling that applies to all order
+producers and all roles. See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
+
 - `max_order_quantity_per_instrument` — JSON dict
     `{instrument_public_id: max_qty}` keyed by the Snapper instrument
     UUID7 (NOT the native venue symbol). The delegate API accepts only

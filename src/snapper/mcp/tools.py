@@ -34,6 +34,7 @@ import json
 from collections.abc import Callable
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -969,6 +970,8 @@ async def _prepare_manual_order(
         price=Decimal(str(order.price)) if order.price is not None else None,
         source_surface=_MCP_SOURCE_SURFACE,
         idempotency_key=order.idempotency_key,
+        execution_exchange=execution_exchange,
+        round_to_lot=True,
         ai_review_public_id=order.ai_review_public_id,
     )
     plan_row: ExecutionPlanInsertRow = {
@@ -1048,6 +1051,16 @@ async def _insert_execution_plan_or_raise_conflict(
         logger.error("MCP manual order plan insert failed: {}", exc)
         raise HTTPException(status_code=500, detail=_PLAN_INSERT_FAILED_DETAIL) from exc
     return plan_public_id
+
+
+def _apply_manual_order_quantity(
+    prepared: _PreparedManualOrder, executable_quantity: float | None
+) -> _PreparedManualOrder:
+    """Keep the plan and command on the lot size admitted by the live guard."""
+    if executable_quantity is None:
+        return prepared
+    prepared.plan_row["total_quantity"] = executable_quantity
+    return replace(prepared, quantity=executable_quantity)
 
 
 def _build_manual_order_command_row(
@@ -2370,6 +2383,7 @@ def register_mcp_tools(
         if isinstance(prepared, CallToolResult):
             return prepared
         async with prepared.enforcer.guard(prepared.submission) as caps_guard:
+            prepared = _apply_manual_order_quantity(prepared, caps_guard.executable_quantity)
             plan_public_id = await _insert_execution_plan_or_raise_conflict(
                 prepared.repo,
                 prepared.plan_row,

@@ -43,13 +43,16 @@ from snapper.application.trade.cancel_target import CancelTargetIdentityReader
 from snapper.application.trade.cancel_target import cancel_target_exchange_order_id
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import target_end_time
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
@@ -847,52 +850,52 @@ class PlanExecutorService(RegisterableProcess):
         row: TradeCommandInsertRow,
         *,
         plan: ExecutionPlanRow,
-        command_type: str,
-        side: str | None,
-        order_type: str | None,
-        quantity: float | None,
     ) -> None:
-        """Insert a plan-originated trade command via the caps enforcer.
-
-        Builds a :class:`TradeCommandSubmission` from the plan's
-        creator. When a user is
-        present, routes through :meth:`TradingCapsEnforcer.guard`
-        (per-user caps apply). When absent (system / strategy-created
-        plan), routes through
-        :meth:`TradingCapsEnforcer.guard_service_principal` so the
-        bypass is audit-visible at the call site.
-        When the service runs without a caps enforcer — test fixtures
-        and non-SQLAlchemy repositories, since :meth:`start` only
-        lazy-constructs the enforcer for :class:`SQLAlchemyRepository`
-        — the insert is issued directly, mirroring the trader
-        coordinator's ``_build_caps_enforcer`` returning ``None`` for
-        the same case.
-        """
+        """Check executable child terms and persist the plan creator's attribution."""
+        command_type = row["command_type"]
+        exchange = row["exchange"]
+        user_public_id = plan.get("created_by_user_id")
+        if command_type != "cancel":
+            row["user_public_id"] = user_public_id
         if self._caps_enforcer is None:
+            if command_type != "cancel" and exchange != ExchangeEnum.PAPER:
+                raise CapsViolationError(
+                    LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Live caps enforcer unavailable"
+                )
             await self.repository.insert_trade_command(row, ownership=None)
             return
-        user_public_id = plan.get("created_by_user_id")
+        instrument_id = (
+            plan.get("instrument_public_id")
+            if command_type == "cancel" or exchange == ExchangeEnum.PAPER
+            else await self.repository.get_instrument_public_id_by_symbol(
+                row["instrument"], exchange, datetime.now(UTC)
+            )
+        )
+        price = row.get("price")
         submission = TradeCommandSubmission(
             user_public_id=user_public_id,
             operator_public_id=plan.get("operator_public_id"),
             wallet_public_id=plan.get("wallet_public_id"),
-            instrument_public_id=plan.get("instrument_public_id"),
+            instrument_public_id=instrument_id,
             command_type=command_type,
-            side=side,
-            order_type=order_type,
-            quantity=Decimal(str(quantity)) if quantity is not None else None,
-            price=None,
+            side=row.get("side"),
+            order_type=row.get("order_type"),
+            quantity=Decimal(str(row["quantity"])),
+            price=None if price is None else Decimal(str(price)),
             source_surface="strategy",
             idempotency_key=row.get("idempotency_key"),
+            execution_exchange=exchange,
+            round_to_lot=True,
         )
-        if user_public_id is not None:
-            async with self._caps_enforcer.guard(submission) as caps_guard:
-                row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
-                await self.repository.insert_trade_command(row, ownership=None)
-        else:
-            async with self._caps_enforcer.guard_service_principal(submission) as caps_guard:
-                row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
-                await self.repository.insert_trade_command(row, ownership=None)
+        guard = (
+            self._caps_enforcer.guard
+            if user_public_id is not None
+            else self._caps_enforcer.guard_service_principal
+        )
+        async with guard(submission) as caps_guard:
+            row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
+            row["quantity"] = caps_guard.executable_quantity or row["quantity"]
+            await self.repository.insert_trade_command(row, ownership=None)
 
     async def _stranded_cancel_target_ended(
         self, plan: ExecutionPlanRow, child_client_order_id: str
@@ -1077,10 +1080,6 @@ class PlanExecutorService(RegisterableProcess):
             await self._emit_trade_command(
                 cast(TradeCommandInsertRow, row),
                 plan=plan,
-                command_type="cancel",
-                side=plan["side"],
-                order_type=core_order_type_from_plan_params(params),
-                quantity=plan["total_quantity"],
             )
             logger.info(
                 "PlanExecutorService: re-emitted stranded cancel for plan {} child {}",
@@ -1259,10 +1258,6 @@ class PlanExecutorService(RegisterableProcess):
                 await self._emit_trade_command(
                     row,
                     plan=plan,
-                    command_type=str(cmd.get("command_type", "create")),
-                    side=str(cmd["side"]),
-                    order_type=str(cmd.get("order_type", "market")),
-                    quantity=float(cast(Any, cmd["quantity"])),
                 )
                 self._client_order_id_index[client_order_id] = plan_public_id
                 child_ids.append(client_order_id)

@@ -1488,6 +1488,7 @@ async def test_insert_strategy_trade_command_requires_repository() -> None:
     """
     engine, _socket = _make_engine()
     submission = TradeCommandSubmission(
+        execution_exchange="paper",
         user_public_id=None,
         operator_public_id=None,
         wallet_public_id=None,

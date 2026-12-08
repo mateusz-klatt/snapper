@@ -1734,22 +1734,25 @@ class KrakenExchangeClient(ExchangeClientBase):
             price,
             ccxt_params,
         )
-        if request.preserve_limit_price:
+        if request.preserve_limit_price or request.enforce_limit_price_bound:
             if (
                 request.type is not ExchangeOrderTypeEnum.LIMIT
-                or request.side is not OrderSideEnum.BUY
+                or (request.preserve_limit_price and request.side is not OrderSideEnum.BUY)
                 or price is None
                 or not math.isfinite(price)
                 or price <= 0
             ):
                 raise OrderLimitPriceUnconfirmedError(
                     "Exact Kraken order price requires a positive finite LIMIT BUY price"
+                    if request.preserve_limit_price
+                    else "Kraken order notional requires a positive finite limit price"
                 )
             submit = partial(
-                self._submit_ccxt_exact_buy_limit,
+                self._submit_ccxt_bounded_limit,
                 ccxt_symbol,
                 price,
                 partial(submit, *submit_args),
+                exact=request.preserve_limit_price,
             )
             submit_args = ()
         try:
@@ -1787,13 +1790,15 @@ class KrakenExchangeClient(ExchangeClientBase):
             ) from e
         return cast(dict[str, Any], order_data)
 
-    def _submit_ccxt_exact_buy_limit(
+    def _submit_ccxt_bounded_limit(
         self,
         ccxt_symbol: str,
         limit_price: float,
         submit: Callable[[], dict[str, Any]],
+        *,
+        exact: bool,
     ) -> dict[str, Any]:
-        """Submit only if Kraken CCXT preserves the durable buy limit.
+        """Submit only if Kraken CCXT preserves the approved limit bound.
 
         Kraken CCXT's AddOrder formatter can round a price up. This check
         runs in the same synchronous routed call and proxy lock as formatting
@@ -1804,6 +1809,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             ccxt_symbol: Market used by the Kraken CCXT formatter.
             limit_price: Exact price bound in the submit callable.
             submit: The normal CCXT AddOrder callable with bound arguments.
+            exact: Require the journaled one-shot buy's exact price.
 
         Returns:
             Raw CCXT order payload.
@@ -1811,18 +1817,20 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             OrderLimitPriceUnconfirmedError: If the exact price cannot be confirmed.
         """
+        price_label = "LIMIT BUY" if exact else "limit"
         try:
             wire_price = Decimal(
                 str(self._ccxt_client.price_to_precision(ccxt_symbol, limit_price))
             )
-            matches = wire_price == Decimal(str(limit_price))
+            bound = Decimal(str(limit_price))
+            matches = wire_price == bound if exact else 0 < wire_price <= bound
         except Exception as exc:
             raise OrderLimitPriceUnconfirmedError(
-                f"Cannot verify Kraken LIMIT BUY price for {ccxt_symbol}"
+                f"Cannot verify Kraken {price_label} price for {ccxt_symbol}"
             ) from exc
         if not matches:
             raise OrderLimitPriceUnconfirmedError(
-                f"Kraken LIMIT BUY price for {ccxt_symbol} would change from {limit_price} to {wire_price}"
+                f"Kraken {price_label} price for {ccxt_symbol} would change from {limit_price} to {wire_price}"
             )
         return submit()
 

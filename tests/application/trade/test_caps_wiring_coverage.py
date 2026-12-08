@@ -225,12 +225,14 @@ async def test_plan_executor_emit_trade_command_service_principal_path() -> None
         "side": "buy",
     }
     await service._emit_trade_command(
-        row={"shard_key": "kraken.BTC-USD.live"},
+        row={
+            "command_type": "submit",
+            "exchange": "paper",
+            "order_type": "market",
+            "side": "buy",
+            "quantity": 1.0,
+        },
         plan=plan_row,
-        command_type="submit",
-        side="buy",
-        order_type="market",
-        quantity=1.0,
     )
     assert bypass_calls["n"] == 1
     inserted = service.repository.insert_trade_command.await_args.args[0]
@@ -254,12 +256,14 @@ async def test_plan_executor_emit_trade_command_direct_path_when_no_enforcer() -
 
     plan_row: dict[str, Any] = {"public_id": "plan-1", "created_by_user_id": None}
     await service._emit_trade_command(
-        row={"shard_key": "kraken.BTC-USD.live"},
+        row={
+            "command_type": "submit",
+            "exchange": "paper",
+            "order_type": "market",
+            "side": "buy",
+            "quantity": 1.0,
+        },
         plan=plan_row,
-        command_type="submit",
-        side="buy",
-        order_type="market",
-        quantity=1.0,
     )
     service.repository.insert_trade_command.assert_awaited_once()
 
@@ -301,12 +305,14 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
         "side": "buy",
     }
     await service._emit_trade_command(
-        row={"shard_key": "kraken.BTC-USD.live"},
+        row={
+            "command_type": "submit",
+            "exchange": "paper",
+            "order_type": "market",
+            "side": "buy",
+            "quantity": 1.0,
+        },
         plan=plan_row,
-        command_type="submit",
-        side="buy",
-        order_type="market",
-        quantity=1.0,
     )
     assert guard_calls["n"] == 1
     inserted = service.repository.insert_trade_command.await_args.args[0]

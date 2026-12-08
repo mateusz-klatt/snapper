@@ -1666,6 +1666,28 @@ class TestKrakenExchangeClient:
             await kraken_client.create_order(request)
         add_order.assert_not_called()
 
+    @pytest.mark.parametrize("price", ["101.08", "101.10"])
+    def test_limit_notional_bound_refuses_upward_wire_rounding(
+        self, kraken_client: KrakenExchangeClient, price: str
+    ) -> None:
+        """Guard the approved limit against venue formatting.
+
+        Given: A normal live limit with an authorized price of 101.09.
+        When: Kraken CCXT formats a lower or higher price.
+        Then: Only the lower price can proceed to AddOrder.
+        """
+        submit = MagicMock(return_value={"id": "test-order"})
+        with patch.object(kraken_client._ccxt_client, "price_to_precision", return_value=price):
+            if price == "101.10":
+                with pytest.raises(OrderLimitPriceUnconfirmedError):
+                    kraken_client._submit_ccxt_bounded_limit("BTC/USD", 101.09, submit, exact=False)
+                submit.assert_not_called()
+            else:
+                assert kraken_client._submit_ccxt_bounded_limit(
+                    "BTC/USD", 101.09, submit, exact=False
+                ) == {"id": "test-order"}
+                submit.assert_called_once_with()
+
     async def test_exact_limit_price_refuses_unmapped_symbol_without_native_fallback(
         self, kraken_client: KrakenExchangeClient
     ) -> None:

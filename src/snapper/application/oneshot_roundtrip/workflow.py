@@ -69,6 +69,9 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
+from snapper.application.trade.live_notional import LiveOrderTerms
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.core.json_types import JsonObject
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -1137,7 +1140,7 @@ async def _admit_buy(
     if reason is not None:
         await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
-    return await _insert_admitted_command(session, row, request, "buy", locked_now)
+    return await _insert_admitted_command(repository, session, row, request, "buy")
 
 
 async def _buy_block(
@@ -1223,7 +1226,7 @@ async def _admit_sell(
         reason = "venue-evidence" if venue == "waiting" else venue
         await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
-    return await _insert_admitted_command(session, row, request, "sell", locked_now)
+    return await _insert_admitted_command(repository, session, row, request, "sell")
 
 
 def _roundtrip_from_admission(request: AdmissionRequest) -> RoundtripRequest:
@@ -1278,27 +1281,39 @@ def _admission_scope(row: OneshotRoundtripJournal, request: AdmissionRequest) ->
 
 
 async def _insert_admitted_command(
+    repository: SQLAlchemyRepository,
     session: AsyncSession,
     row: OneshotRoundtripJournal,
     request: AdmissionRequest,
     side: str,
-    locked_now: datetime,
 ) -> AdmissionResult:
     """Insert a bounded BUY or market exit and store its id on the matching leg.
 
     Args:
+        repository: Live notional settings and price evidence.
         session: Reserved write transaction.
         row: Locked journal row.
         request: Routed signal.
         side: Command side.
-        locked_now: UTC time read after the write lock was acquired.
 
     Returns:
         The handled result with the client order id after commit.
     """
-    reason = _admitted_leg_incident(row, side, utc_now())
+    locked_now = utc_now()
+    reason = _admitted_leg_incident(row, side, locked_now)
     if reason is not None:
         await _commit_incident(session, row, locked_now, reason)
+        return _HANDLED
+    order_type = "limit" if side == "buy" else "market"
+    price = row.buy_limit_price if side == "buy" else None
+    quantity = float(request.quantity)
+    instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
+    try:
+        await require_live_order_notional(
+            repository, LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price)
+        )
+    except LiveSubmitRefusalError as exc:
+        await _commit_incident(session, row, utc_now(), exc.reason)
         return _HANDLED
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
@@ -1319,9 +1334,9 @@ async def _insert_admitted_command(
             client_order_id=identity.client_order_id,
             venue_client_id=identity.client_order_id,
             side=side,
-            order_type="limit" if side == "buy" else "market",
-            quantity=float(request.quantity),
-            price=row.buy_limit_price if side == "buy" else None,
+            order_type=order_type,
+            quantity=quantity,
+            price=price,
             leverage=None,
             reduce_only=False,
             status=TradeCommandStatusEnum.CREATED,

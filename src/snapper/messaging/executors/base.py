@@ -85,6 +85,10 @@ from snapper.application.trade.futures_inventory_read import CurrentFuturesInven
 from snapper.application.trade.futures_inventory_read import refresh_current_futures_inventory
 from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.application.trade.futures_open_inventory import FuturesOpenPositionsSnapshot
+from snapper.application.trade.live_notional import LiveOrderTerms
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.native_execution_source_installation import (
     prepare_native_execution_observation_capture,
 )
@@ -104,6 +108,9 @@ from snapper.core.execution_route_authority import client_selection_from_authori
 from snapper.core.futures_inventory_read import FuturesInventoryReadSource
 from snapper.core.futures_inventory_read import InventoryReadPurpose
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
 from snapper.core.types import CancelEventType
 from snapper.core.types import ExchangeEnum
@@ -2346,12 +2353,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                             f"interlock-blocked evidence — rerunning the terminal "
                             f"disposition instead of a silent drop (an executor "
                             f"crash mid-disposition would otherwise strand the "
-                            f"engine's intent; the original block reason is not "
-                            f"reconstructed post-release)"
+                            f"engine's intent)"
                         )
-                        await self._handle_interlock_blocked_submit(
-                            order, _INTERLOCK_REASON_MODE_UNAVAILABLE
-                        )
+                        await self._replay_interlock_refusal(order, self.repository)
                         return True
                     logger.warning(
                         f"[{exchange_name}] Duplicate submit {cid} dropped: durable "
@@ -2572,6 +2576,70 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return True
         return await self._is_live_trading_interlocked(order, exchange_name)
 
+    async def _require_final_live_notional(
+        self, order: OrderRequestData, exchange_name: str
+    ) -> None:
+        """Reprice the executable terms and recheck attribution before live placement."""
+        if exchange_name == ExchangeEnum.PAPER:
+            return
+        try:
+            async with asyncio.timeout(_LIVE_TRADING_MODE_READ_TIMEOUT_S):
+                repository = self._require_repository()
+                now = datetime.now(UTC)
+                await self._require_current_submit_caps(repository, order, now)
+                instrument_id = await repository.get_instrument_public_id_by_symbol(
+                    order.instrument, exchange_name, now
+                )
+                await require_live_order_notional(
+                    repository,
+                    LiveOrderTerms(
+                        exchange_name, instrument_id, order.order_type, order.quantity, order.price
+                    ),
+                )
+        except LiveSubmitRefusalError:
+            raise
+        except Exception as exc:
+            logger.warning("Cannot prove live notional for {}: {}", order.client_order_id, exc)
+            raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
+
+    async def _require_current_submit_caps(
+        self, repository: Repository, order: OrderRequestData, now: datetime
+    ) -> None:
+        """Require current caps for the durable author, including legacy plan children."""
+        user_id = order.user_public_id
+        if user_id is None:
+            command = await repository.get_active_create_command_by_client_order_id(
+                order.client_order_id, self._get_exchange_name()
+            )
+            if command is None:
+                raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+            plan_id = command.get("plan_public_id")
+            if plan_id:
+                plan = await repository.get_execution_plan(plan_id, as_of=now)
+                if plan is None:
+                    raise LiveSubmitRefusalError(LIVE_CAPS_ROW_REQUIRED)
+                user_id = plan.get("created_by_user_id")
+            if user_id is None and command.get("source_surface") in {"rest", "mcp"}:
+                raise LiveSubmitRefusalError(LIVE_CAPS_ROW_REQUIRED)
+        if user_id is not None:
+            require_live_submit_caps(await repository.get_user_trading_caps(user_id))
+
+    async def _replay_interlock_refusal(
+        self, order: OrderRequestData, repository: SQLAlchemyRepository
+    ) -> None:
+        """Retry the terminal CAS with the previously persisted live submit reason."""
+        events = await repository.get_order_lifecycle_events([order.client_order_id])
+        for event in events:
+            reason = event["error"]
+            if (
+                event["event_type"] == _INTERLOCK_BLOCKED_EVENT_TYPE
+                and reason is not None
+                and reason in LIVE_SUBMIT_REFUSAL_CODES
+            ):
+                await self._handle_interlock_blocked_submit(order, reason)
+                return
+        await self._handle_interlock_blocked_submit(order, _INTERLOCK_REASON_MODE_UNAVAILABLE)
+
     async def _process_order(self, order: OrderRequestData) -> None:
         """Submit an order to the exchange and handle the response.
 
@@ -2605,6 +2673,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
             await self._publish_order_status(order, OrderEventEnum.SUBMITTED)
             exchange_order_id = await self._execute_live_order(order)
+        except LiveSubmitRefusalError as exc:
+            await self._handle_interlock_blocked_submit(order, exc.reason)
+            return
         except TradeCommandMaterialUnavailableError as exc:
             self._forget_pending_order(order.client_order_id)
             logger.critical(
@@ -2938,8 +3009,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         the lifecycle CAS tolerates an already-FAILED row, and the
         REJECTED publish is engine-idempotent. The pending entry is
         popped only on full success. The durable event and command carry
-        the canonical ``order_interlock_blocked`` error; only the wire
-        REJECTED reason varies for observability.
+        the canonical ``order_interlock_blocked`` error for mode refusals,
+        or the specific durable risk refusal code.
 
         Args:
             order: The interlock-refused order request.
@@ -2950,6 +3021,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         exchange_name = self._get_exchange_name()
         cid = order.client_order_id
+        error = reason if reason in LIVE_SUBMIT_REFUSAL_CODES else _INTERLOCK_BLOCKED_EVENT_TYPE
         try:
             already_recorded = isinstance(
                 self.repository, SQLAlchemyRepository
@@ -2963,7 +3035,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         "client_order_id": cid,
                         "side": order.side,
                         "status": TradeCommandStatusEnum.FAILED.value,
-                        "error": _INTERLOCK_BLOCKED_EVENT_TYPE,
+                        "error": error,
                         "strategy_tag": order.strategy_tag,
                     }
                 )
@@ -2973,7 +3045,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"for {cid} — retrying via recon"
             )
             return False
-        if not await self._fail_command_for_interlock(order):
+        if not await self._fail_command_for_interlock(order, error):
             return False
         if not await self._publish_order_status(order, OrderEventEnum.REJECTED, reason=reason):
             logger.warning(
@@ -2984,11 +3056,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._forget_pending_order(cid)
         return True
 
-    async def _fail_command_for_interlock(self, order: OrderRequestData) -> bool:
+    async def _fail_command_for_interlock(
+        self, order: OrderRequestData, error: str = _INTERLOCK_BLOCKED_EVENT_TYPE
+    ) -> bool:
         """CAS the interlock-refused command row to FAILED.
 
         Byte-for-byte the breaker CAS (:meth:`_fail_command_for_breaker`)
-        with an ``order_interlock_blocked`` ``last_error``: STRICT cid
+        with a durable interlock reason in ``last_error``: STRICT cid
         lookup, already-terminal counts as done, otherwise CAS-advance
         through ``(dispatched, direct_dispatched, created) -> failed``.
         Publishing REJECTED before the durable terminal would let a
@@ -2997,6 +3071,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Args:
             order: The interlock-refused order request.
+            error: Stable durable risk or interlock rejection code.
 
         Returns:
             True when the row is verifiably terminal (or no SQL
@@ -3026,7 +3101,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     session_id=cmd["session_id"],
                     sequence_id=cmd["sequence_id"],
                     terminal_at=now,
-                    last_error=_INTERLOCK_BLOCKED_EVENT_TYPE,
+                    last_error=error,
                 ):
                     return True
             current = await self.repository.get_current_trade_command_status(cmd["public_id"])
@@ -4318,6 +4393,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             raise ValueError(f"{refusal.error_code}: {refusal.message}")
         await self._require_consistent_command_material(order)
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
+        order_request.enforce_limit_price_bound = (
+            exchange_name == ExchangeEnum.KRAKEN
+            and order_request.type is ExchangeOrderTypeEnum.LIMIT
+        )
         repository = self.repository
         if isinstance(repository, SQLAlchemyRepository):
             version = self.loaded_credential_revision()
@@ -4336,28 +4415,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if pending is not None:
             pending.oneshot = order_request.prefer_quote_fee
         exchange_client = self._require_exchange_client()
+        await self._require_final_live_notional(order, exchange_name)
         try:
             result = await exchange_client.create_order(order_request)
         except OrderLimitPriceUnconfirmedError as price_error:
-            if not isinstance(repository, SQLAlchemyRepository):
-                raise TradeCommandMaterialUnavailableError(
-                    None, "oneshot_limit_refusal_unavailable"
-                ) from price_error
-            try:
-                committed = await refuse_unconfirmed_buy_price(
-                    repository,
-                    order.client_order_id,
-                    wallet_public_id=self.wallet_public_id,
-                    exchange=exchange_name,
-                )
-            except Exception as exc:
-                raise TradeCommandMaterialUnavailableError(
-                    None, "oneshot_limit_refusal_unavailable"
-                ) from exc
-            if not committed:
-                raise TradeCommandMaterialUnavailableError(
-                    None, "oneshot_limit_refusal_no_buy"
-                ) from price_error
+            await self._record_unconfirmed_limit(order_request, price_error)
             raise
         exchange_order_id = result.id if result else None
         if not exchange_order_id:
@@ -4380,6 +4442,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"{exchange_order_id}, waiting for execution via WebSocket"
         )
         return exchange_order_id
+
+    async def _record_unconfirmed_limit(
+        self, request: ExchangeOrderRequest, error: OrderLimitPriceUnconfirmedError
+    ) -> None:
+        """Route an unproven wire price to the risk or one-shot refusal."""
+        if request.enforce_limit_price_bound and not request.preserve_limit_price:
+            raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from error
+        repository = self.repository
+        if not isinstance(repository, SQLAlchemyRepository):
+            raise TradeCommandMaterialUnavailableError(
+                None, "oneshot_limit_refusal_unavailable"
+            ) from error
+        try:
+            committed = await refuse_unconfirmed_buy_price(
+                repository,
+                request.client_order_id,
+                wallet_public_id=self.wallet_public_id,
+                exchange=self._get_exchange_name(),
+            )
+        except Exception as exc:
+            raise TradeCommandMaterialUnavailableError(
+                None, "oneshot_limit_refusal_unavailable"
+            ) from exc
+        if not committed:
+            raise TradeCommandMaterialUnavailableError(
+                None, "oneshot_limit_refusal_no_buy"
+            ) from error
 
     async def _publish_execution(self, topic: str, fill: ExecutionData) -> bool:
         """Send a complete fill notification to ZMQ.

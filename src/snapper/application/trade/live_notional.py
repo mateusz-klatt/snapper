@@ -1,0 +1,196 @@
+"""Fail-closed EUR notional admission for already-sized live order terms."""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from decimal import ROUND_CEILING
+from decimal import Context
+from decimal import Decimal
+from decimal import localcontext
+
+from loguru import logger
+
+from snapper.application.pricing.usd_converter import _contract_model
+from snapper.application.pricing.usd_converter import _parse_positive_decimal
+from snapper.core.candle_price import candle_mark
+from snapper.core.candle_price import mark_is_stale
+from snapper.core.contract_valuation import quote_notional
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_order_risk import parse_live_risk_setting
+from snapper.core.types import ExchangeEnum
+from snapper.data.repository import Repository
+from snapper.data.repository_types import UsdFxCandleCandidateRow
+from snapper.data.repository_types import UserTradingCapsRow
+from snapper.infrastructure.security.encryption import decrypt_if_encrypted
+
+_ADMISSION_TIMEOUT_SECONDS = 5
+_UPPER_BOUND_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
+_LOT_CONTEXT = Context(prec=650)
+
+
+@dataclass(frozen=True)
+class LiveOrderTerms:
+    """Order terms after producer sizing, in the venue's executable quantity unit."""
+
+    exchange: str
+    instrument_public_id: str | None
+    order_type: str | None
+    quantity: float | Decimal | None
+    price: float | Decimal | None
+
+
+class LiveSubmitRefusalError(Exception):
+    """Stable reason for a live submit with failed or insufficient admission proof."""
+
+    def __init__(self, reason: str) -> None:
+        """Retain the reason for durable and client-facing failure reporting."""
+        self.reason = reason
+        super().__init__(reason)
+
+
+def require_live_submit_caps(caps: UserTradingCapsRow | None) -> None:
+    """Require a principal's active row to configure at least one submit cap.
+
+    Args:
+        caps: The active row for the submitting principal, if present.
+    """
+    if caps is None or (
+        not caps["max_order_quantity_per_instrument"]
+        and caps["max_open_orders"] is None
+        and caps["max_daily_notional_usd"] is None
+    ):
+        raise LiveSubmitRefusalError(LIVE_CAPS_ROW_REQUIRED)
+
+
+async def require_live_order_notional(repository: Repository, terms: LiveOrderTerms) -> None:
+    """Admit an order only when its fresh EUR upper bound fits the configured cap.
+
+    Args:
+        repository: Current settings, instrument catalog and candle evidence.
+        terms: Executable order terms and their resolved venue.
+    """
+    if terms.exchange == ExchangeEnum.PAPER:
+        return
+    try:
+        async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
+            cap = await _setting(repository, LIVE_MAX_ORDER_NOTIONAL_EUR)
+            notional = await _order_notional_eur(repository, terms)
+    except Exception as exc:
+        logger.warning(
+            "Live notional unproven for {} on {}: {}",
+            terms.instrument_public_id,
+            terms.exchange,
+            exc,
+        )
+        raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
+    if notional > cap:
+        logger.warning("Live EUR notional {} exceeds configured cap {}", notional, cap)
+        raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+
+
+async def executable_live_quantity(repository: Repository, terms: LiveOrderTerms) -> Decimal:
+    """Round a manual or plan quantity down to whole executable venue lots.
+
+    Args:
+        repository: Current instrument specification reader.
+        terms: Order containing the unresolved quantity and venue identity.
+
+    Returns:
+        The lot-sized quantity after verifying its durable float round trip.
+    """
+    try:
+        async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
+            quantity = _parse_positive_decimal(terms.quantity)
+            if quantity is None or not terms.instrument_public_id:
+                raise ValueError("Missing executable quantity or instrument identity")
+            spec = await repository.get_instrument_spec(terms.instrument_public_id, as_of=None)
+            lot = _parse_positive_decimal(spec["lot_size"]) if spec is not None else None
+            if lot is None:
+                raise ValueError("Live lot size unavailable")
+            with localcontext(_LOT_CONTEXT):
+                rounded = (quantity // lot) * lot
+            if rounded <= 0 or Decimal(str(float(rounded))) != rounded:
+                raise ValueError("Rounded live quantity cannot be serialized exactly")
+    except Exception as exc:
+        raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
+    return rounded
+
+
+async def _setting(repository: Repository, key: str) -> Decimal:
+    """Read the active setting without a cache or a binary-float conversion."""
+    row = await repository.get_active_setting_value(key)
+    if row is None:
+        raise ValueError(f"Missing risk setting {key}")
+    return parse_live_risk_setting(key, decrypt_if_encrypted(*row))
+
+
+async def _order_notional_eur(repository: Repository, terms: LiveOrderTerms) -> Decimal:
+    """Resolve execution identity and convert quote notional to EUR."""
+    quantity = _parse_positive_decimal(terms.quantity)
+    instrument_id = terms.instrument_public_id
+    if quantity is None or not instrument_id:
+        raise ValueError("Missing executable quantity or instrument identity")
+    metadata = await repository.get_active_instrument_valuation_metadata(instrument_id)
+    if metadata is None or metadata["exchange"] != terms.exchange:
+        raise ValueError("Instrument evidence does not match the execution venue")
+    currency = metadata["quote"]
+    if currency not in {"EUR", "USD"}:
+        raise ValueError(f"Unsupported quote currency {currency}")
+    fx_rows = (
+        await repository.get_active_usd_fx_candle_candidates("EUR") if currency == "USD" else []
+    )
+    price, buffer = await _order_price(repository, terms, instrument_id)
+    now = datetime.now(UTC)
+    with localcontext(_UPPER_BOUND_CONTEXT):
+        model = _contract_model(metadata, now, instrument_id)
+        quote = quantity * price if model is None else quote_notional(model, quantity, price)
+        upper_bound = quote * (1 + buffer)
+        return _usd_to_eur(upper_bound, fx_rows, now) if currency == "USD" else upper_bound
+
+
+async def _order_price(
+    repository: Repository, terms: LiveOrderTerms, instrument_id: str
+) -> tuple[Decimal, Decimal]:
+    """Use the executable limit, or the latest fresh mark and configured buffer."""
+    if terms.order_type == "limit":
+        limit = _parse_positive_decimal(terms.price)
+        if limit is None:
+            raise ValueError("Limit order lacks a positive executable price")
+        return limit, Decimal(0)
+    if terms.order_type != "market":
+        raise ValueError(f"Order type {terms.order_type} has no supported notional bound")
+    buffer = await _setting(repository, LIVE_MARKET_ORDER_NOTIONAL_BUFFER)
+    candle = await repository.get_active_latest_1m_candle_price(instrument_id)
+    now = datetime.now(UTC)
+    if candle is None:
+        raise ValueError("Market order lacks a mark")
+    return _fresh_close(candle["close"], candle["open_at"], now), buffer
+
+
+def _fresh_close(close: float | None, open_at: datetime, now: datetime) -> Decimal:
+    """Require a positive close with a current, non-future market timestamp."""
+    mark = candle_mark(close, open_at, now)
+    if mark is None or mark_is_stale(mark[1], now):
+        raise ValueError("Candle evidence is absent, invalid or stale")
+    return Decimal(str(mark[0]))
+
+
+def _usd_to_eur(amount: Decimal, rows: list[UsdFxCandleCandidateRow], now: datetime) -> Decimal:
+    """Use the largest fresh EUR conversion without rounding an intermediate reciprocal."""
+    converted: list[Decimal] = []
+    for row in rows:
+        pair = row["base"], row["quote"]
+        if pair not in {("USD", "EUR"), ("EUR", "USD")}:
+            continue
+        try:
+            close = _fresh_close(row["close"], row["open_at"], now)
+        except ValueError:
+            continue
+        converted.append(amount * close if pair == ("USD", "EUR") else amount / close)
+    if not converted:
+        raise ValueError("No current USD/EUR FX evidence")
+    return max(converted)
