@@ -19,15 +19,19 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.workflow import _commit_session
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
+from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
@@ -107,6 +111,39 @@ async def test_oneshot_wallet_refusal_records_journal_incident(
             await session.commit()
     result = await admit_oneshot(repo, admission(claimed.envelope.public_id))
     assert result.handled and result.command_public_id is None
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+
+
+async def test_oneshot_rolls_back_flushed_reservation_on_admission_timeout(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Save the refusal incident without committing an orphaned reservation.
+
+    Given: A claimed buy which stages its wallet reservation successfully.
+    When: The admission times out before it can return to the command writer.
+    Then: Only the journal incident commits, with neither a reservation nor a command.
+    """
+
+    async def timeout_after_flush(
+        repository: Repository, store: LiveWalletStore, intent: WalletOrderIntent
+    ) -> None:
+        """Prove the rollback discards even already-flushed reservation material."""
+        await reserve_wallet_order(repository, store, intent)
+        await store.session.flush()
+        assert await store.session.get(LiveWalletReservation, (intent.wallet_id, intent.client_id))
+        raise TimeoutError("reservation staged")
+
+    monkeypatch.setattr(
+        "snapper.application.trade.live_wallet_admission.reserve_wallet_order", timeout_after_flush
+    )
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    result = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert result.handled and result.command_public_id is None
+    async with repo.session() as session:
+        assert await session.scalar(select(LiveWalletReservation)) is None
+        assert await session.scalar(select(TradeCommand)) is None
     row = await journal(repo)
     assert row is not None and row.incident_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 

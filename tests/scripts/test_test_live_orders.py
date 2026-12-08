@@ -32,6 +32,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.data.repository import SQLAlchemyRepository
@@ -49,6 +50,7 @@ from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from tests.helpers.live_admission import sell_limit_mark
 
 LiveRunner = Callable[[ProbeSettings, list[str] | None], Awaitable[None]]
 
@@ -1361,7 +1363,10 @@ def _probe_policy(exchange: str = "kraken") -> tuple[LiveOrderProbe, MagicMock, 
         spec=SQLAlchemyRepository,
         get_instrument_public_id_by_symbol=AsyncMock(return_value="btc-eur"),
         get_instrument_spec=AsyncMock(return_value={"lot_size": 0.00000001}),
-        get_active_setting_value=AsyncMock(return_value=("25", False)),
+        get_active_setting_value=AsyncMock(
+            side_effect=lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        ),
+        get_active_latest_1m_candle_price=AsyncMock(return_value=sell_limit_mark()),
         get_active_instrument_valuation_metadata=AsyncMock(
             return_value={"exchange": exchange, "base": "BTC", "quote": "EUR", "spec": None}
         ),

@@ -42,6 +42,7 @@ from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
@@ -89,6 +90,7 @@ from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.topics.builders import order_commands_prefix
+from tests.helpers.live_admission import sell_limit_mark
 
 TEST_DB_URL = "sqlite:///:memory:"
 _INTENT_WALLET = "00000000-0000-4000-8000-000000000241"
@@ -8418,18 +8420,20 @@ class TestDuplicateSubmitGuard:
         ex._execute_live_order.assert_not_awaited()
 
     @pytest.mark.parametrize(
-        ("price", "wire_refusal"),
+        ("price", "mark", "wire_refusal"),
         [
-            (25_000.0, None),
-            (25_001.0, None),
-            (25_000.0, OrderLimitPriceUnconfirmedError),
-            (25_000.0, OrderNotionalWireBoundError),
+            (25_000.0, 24_000.0, None),
+            (25_001.0, 24_000.0, None),
+            (12_000.0, 25_000.0, None),
+            (25_000.0, 24_000.0, OrderLimitPriceUnconfirmedError),
+            (25_000.0, 24_000.0, OrderNotionalWireBoundError),
         ],
     )
     async def test_live_executor_caps_full_leveraged_sell_before_venue(
         self,
         monkeypatch: pytest.MonkeyPatch,
         price: float,
+        mark: float,
         wire_refusal: type[OrderLimitPriceUnconfirmedError | OrderNotionalWireBoundError] | None,
     ) -> None:
         """Leverage and an unattributed sell do not reduce its EUR notional.
@@ -8456,7 +8460,8 @@ class TestDuplicateSubmitGuard:
         repo = MagicMock(spec=SQLAlchemyRepository)
         repo.has_order_submit_evidence.return_value = False
         repo.has_venue_event.return_value = False
-        repo.get_active_setting_value.return_value = ("25", False)
+        repo.get_active_setting_value.side_effect = lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        repo.get_active_latest_1m_candle_price.return_value = sell_limit_mark(mark)
         repo.get_instrument_public_id_by_symbol.return_value = "btc-eur"
         repo.get_active_instrument_valuation_metadata.return_value = {
             "exchange": "kraken",

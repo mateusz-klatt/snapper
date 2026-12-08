@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from dataclasses import field
 from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
@@ -28,6 +29,7 @@ class WalletOrderIntent:
     quantity: float
     price: float | None
     leverage: int | None
+    reduce_only: bool = False
 
     def __post_init__(self) -> None:
         """Canonicalize the wallet so UUID aliases cannot split the fence."""
@@ -52,7 +54,16 @@ class WalletOrderIntent:
                 else None
             ),
             "leverage": self.leverage,
+            "reduce_only": self.reduce_only,
         }
+
+
+@dataclass(frozen=True)
+class WalletMarginSize:
+    """Remaining long and short native units for one margin pair."""
+
+    long: Decimal = Decimal(0)
+    short: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -60,8 +71,9 @@ class WalletEvidence:
     """Account quantities and venue-confirmed working remainders from one read."""
 
     inventory: dict[str, Decimal]
-    margin: dict[str, Decimal]
+    margin: dict[str, WalletMarginSize]
     working: dict[str, Decimal]
+    fills: dict[str, Decimal] = field(default_factory=dict)
 
     def document(self) -> JsonObject:
         """Serialize quantities without a binary floating-point conversion.
@@ -71,8 +83,12 @@ class WalletEvidence:
         """
         return {
             "inventory": {key: str(value) for key, value in self.inventory.items()},
-            "margin": {key: str(value) for key, value in self.margin.items()},
+            "margin": {
+                key: {"long": str(value.long), "short": str(value.short)}
+                for key, value in self.margin.items()
+            },
             "working": {key: str(value) for key, value in self.working.items()},
+            "fills": {key: str(value) for key, value in self.fills.items()},
         }
 
     @classmethod
@@ -85,7 +101,12 @@ class WalletEvidence:
         Returns:
             Validated wallet evidence for exposure calculation.
         """
-        return cls(*(_decimal_values(document[key]) for key in ("inventory", "margin", "working")))
+        return cls(
+            _decimal_values(document["inventory"]),
+            _margin_values(document["margin"]),
+            _decimal_values(document["working"]),
+            _decimal_values(document["fills"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -127,23 +148,33 @@ def _decimal_values(value: object) -> dict[str, Decimal]:
     return {str(key): wallet_decimal(raw) for key, raw in value.items()}
 
 
+def _margin_values(value: object) -> dict[str, WalletMarginSize]:
+    """Recover both margin sides without accepting an unsigned gross balance."""
+    if not isinstance(value, dict):
+        raise ValueError("Wallet observation margin map is missing")
+    result: dict[str, WalletMarginSize] = {}
+    for key, raw in value.items():
+        sizes = _decimal_values(raw)
+        result[str(key)] = WalletMarginSize(sizes["long"], sizes["short"])
+    return result
+
+
 @dataclass(frozen=True)
 class WalletWorkingOrder:
     """One pending or confirmed working order, with its gross bound in EUR."""
 
-    asset: str
     quantity: Decimal
     remaining: Decimal
     upper_eur: Decimal
-    can_reduce_spot: bool
+    reduction: tuple[str, str] | None
 
 
 def wallet_exposure_eur(
     gross_positions: Decimal,
-    inventory: dict[str, Decimal],
+    evidence: WalletEvidence,
     working: Iterable[WalletWorkingOrder],
 ) -> Decimal:
-    """Value working remainders without promising the same inventory twice.
+    """Value working remainders without allocating the same position twice.
 
     Give held inventory to the cheapest eligible sells first. This leaves the
     most expensive possible short remainder charged to the wallet regardless
@@ -151,21 +182,24 @@ def wallet_exposure_eur(
 
     Args:
         gross_positions: Fresh EUR value of held spot and gross margin positions.
-        inventory: Held base quantities eligible to offset spot sells.
+        evidence: Held spot and paired long and short margin inventory.
         working: Outstanding order quantities and their EUR ceilings.
 
     Returns:
         Gross EUR exposure including outstanding orders.
     """
-    available = inventory.copy()
+    available = {(asset, "spot"): size for asset, size in evidence.inventory.items()}
+    for native, position in evidence.margin.items():
+        available[native, "long"] = position.long
+        available[native, "short"] = position.short
     with localcontext(_EXPOSURE_CONTEXT):
         total = gross_positions
         for order in sorted(working, key=lambda item: item.upper_eur / item.quantity):
             remainder = order.remaining
-            if order.can_reduce_spot:
-                held = available.get(order.asset, Decimal(0))
+            if order.reduction is not None:
+                held = available.get(order.reduction, Decimal(0))
                 offset = min(remainder, held)
-                available[order.asset] = held - offset
+                available[order.reduction] = held - offset
                 remainder -= offset
             total += order.upper_eur * remainder / order.quantity
         return total

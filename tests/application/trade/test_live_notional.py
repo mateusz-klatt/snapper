@@ -35,7 +35,7 @@ from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import UsdFxCandleCandidateRow
 from snapper.data.repository_types import UserTradingCapsRow
 
-_LIMIT = LiveOrderTerms("kraken", "btc", "limit", Decimal("0.001"), Decimal("25000"))
+_LIMIT = LiveOrderTerms("kraken", "btc", "limit", Decimal("0.001"), Decimal("25000"), "buy")
 _NULL_CAPS = UserTradingCapsRow(
     public_id="caps",
     user_public_id="person",
@@ -104,6 +104,20 @@ async def test_live_limit_boundary_after_lot_rounding(risk_repository: AsyncMock
         await require_live_order_notional(risk_repository, replace(terms, price=Decimal("25000.1")))
     risk_repository.get_active_latest_1m_candle_price.assert_not_awaited()
     risk_repository.get_active_usd_fx_candle_candidates.assert_not_awaited()
+
+
+async def test_marketable_sell_limit_uses_buffered_mark(risk_repository: AsyncMock) -> None:
+    """Keep the PR1 order cap from relying on a sale's minimum execution price.
+
+    Given: Half a unit with a 50 EUR limit and a 100 EUR mark.
+    When: Those terms are checked as a buy and as a sell under the 25 EUR cap.
+    Then: The buy fits and the sell refuses because the bound is 50.5 EUR.
+    """
+    risk_repository.get_active_latest_1m_candle_price.return_value = _mark(100)
+    limit = replace(_LIMIT, quantity=Decimal("0.5"), price=Decimal(50))
+    assert await require_live_order_notional(risk_repository, limit) == Decimal(25)
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await require_live_order_notional(risk_repository, replace(limit, side="sell"))
 
 
 @pytest.mark.parametrize(
@@ -410,6 +424,7 @@ async def test_plan_child_caps_executable_limit_and_persists_creator(
     """
     repo = risk_repository
     repo.get_user_trading_caps.return_value = {**_NULL_CAPS, "max_open_orders": 2}
+    repo.get_active_latest_1m_candle_price.return_value = _mark(24000)
     repo.get_instrument_public_id_by_symbol.return_value = "btc"
     repo.count_user_open_commands.return_value = 0
     repo.resolve_source_instrument_public_id.return_value = {

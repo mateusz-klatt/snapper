@@ -2598,7 +2598,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 await require_live_order_notional(
                     repository,
                     LiveOrderTerms(
-                        exchange_name, instrument_id, order.order_type, order.quantity, order.price
+                        exchange_name,
+                        instrument_id,
+                        order.order_type,
+                        order.quantity,
+                        order.price,
+                        order.side,
                     ),
                 )
         except LiveSubmitRefusalError:

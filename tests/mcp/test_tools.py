@@ -43,6 +43,7 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.ids import is_uuid7
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
@@ -60,6 +61,7 @@ from snapper.mcp.tools import _anticipated
 from snapper.mcp.tools import _map_cancel_exception_to_envelope
 from snapper.mcp.tools import _parse_iso8601_utc
 from snapper.mcp.tools import register_mcp_tools
+from tests.helpers.live_admission import sell_limit_mark
 from tests.mcp.raw_dispatch import call_raw_tool
 
 
@@ -411,7 +413,8 @@ class TestSubmitManualOrderTool:
             if has_caps
             else None
         )
-        repo.get_active_setting_value.return_value = ("25", False)
+        repo.get_active_setting_value.side_effect = lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        repo.get_active_latest_1m_candle_price.return_value = sell_limit_mark()
         repo.get_instrument_spec.return_value = {"lot_size": 0.00000001}
         repo.get_active_instrument_valuation_metadata.return_value = {
             "exchange": "kraken",

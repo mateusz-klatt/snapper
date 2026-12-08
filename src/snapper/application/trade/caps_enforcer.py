@@ -513,6 +513,7 @@ class TradingCapsEnforcer:
                 submission.order_type,
                 submission.quantity,
                 submission.price,
+                submission.side,
             )
             if submission.round_to_lot:
                 quantity = await executable_live_quantity(self._repository, terms)

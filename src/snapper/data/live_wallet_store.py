@@ -6,6 +6,8 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 
+from sqlalchemy import String
+from sqlalchemy import cast
 from sqlalchemy import exists
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -108,17 +110,34 @@ class LiveWalletStore:
 
     async def observation(self) -> WalletEvidence:
         """Use only the last attempt and require it to be fresh and credential-bound."""
-        row = await self.session.scalar(
-            select(LiveWalletObservation)
-            .where(LiveWalletObservation.wallet_id == self.wallet_id)
-            .order_by(LiveWalletObservation.id.desc())
-            .limit(1)
-        )
-        if row is None or row.evidence is None:
-            raise ValueError("Missing complete wallet observation")
-        self.require_credential(row.credential_id, row.credential_at)
+        row = await self._latest_observation(verified_only=False)
         if not timedelta(0) <= datetime.now(UTC) - row.observed_at <= _OBSERVATION_MAX_AGE:
             raise ValueError("Wallet observation is stale")
+        return self._decode_observation(row)
+
+    async def verified_observation(self) -> WalletEvidence:
+        """Read the last proved fill watermark even after a later failed observation."""
+        return self._decode_observation(await self._latest_observation(verified_only=True))
+
+    async def _latest_observation(self, *, verified_only: bool) -> LiveWalletObservation:
+        """Select an observation by append order, with an optional proof requirement."""
+        statement = select(LiveWalletObservation).where(
+            LiveWalletObservation.wallet_id == self.wallet_id
+        )
+        if verified_only:
+            statement = statement.where(cast(LiveWalletObservation.evidence, String) != "null")
+        row = await self.session.scalar(
+            statement.order_by(LiveWalletObservation.id.desc()).limit(1)
+        )
+        if row is None:
+            raise ValueError("Missing wallet observation")
+        return row
+
+    def _decode_observation(self, row: LiveWalletObservation) -> WalletEvidence:
+        """Decode only complete evidence from the fenced credential revision."""
+        if row.evidence is None:
+            raise ValueError("Missing complete wallet observation")
+        self.require_credential(row.credential_id, row.credential_at)
         return WalletEvidence.from_document(row.evidence)
 
     def require_credential(self, credential_id: str, credential_at: datetime) -> None:

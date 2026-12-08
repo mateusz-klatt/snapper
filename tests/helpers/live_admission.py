@@ -18,6 +18,7 @@ from snapper.data.models import Candle
 from snapper.data.models import Setting
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import ActiveCandlePriceRow
 
 
 @asynccontextmanager
@@ -36,6 +37,25 @@ def admitting_caps_enforcer() -> TradingCapsEnforcer:
         spec=TradingCapsEnforcer,
         guard=_admit,
         guard_service_principal=_admit,
+    )
+
+
+def sell_limit_mark(close: float = 24_000.0) -> ActiveCandlePriceRow:
+    """Supply the fresh mark needed by a sell-limit admission fixture.
+
+    Args:
+        close: EUR close below the default 25,000 EUR fixture limit.
+
+    Returns:
+        A one-minute candle price document at the current time.
+    """
+    now = datetime.now(UTC)
+    return ActiveCandlePriceRow(
+        candle_public_id="sell-limit-mark",
+        instrument_public_id="sell-limit-instrument",
+        close=close,
+        open_at=now,
+        timestamp=now,
     )
 
 

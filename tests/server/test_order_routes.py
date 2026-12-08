@@ -29,6 +29,7 @@ from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -40,6 +41,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.order_routes import router as order_router
+from tests.helpers.live_admission import sell_limit_mark
 
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -453,7 +455,10 @@ class TestCreateOrder:
                 "max_daily_notional_usd": None,
             }
         )
-        repo.get_active_setting_value = AsyncMock(return_value=("25", False))
+        repo.get_active_setting_value = AsyncMock(
+            side_effect=lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        )
+        repo.get_active_latest_1m_candle_price = AsyncMock(return_value=sell_limit_mark())
         repo.get_instrument_spec = AsyncMock(return_value={"lot_size": 0.00000001})
         repo.get_active_instrument_valuation_metadata = AsyncMock(
             return_value={

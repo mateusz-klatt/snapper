@@ -3,6 +3,8 @@
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from shutil import copytree
+from shutil import ignore_patterns
 from uuid import uuid7
 
 import pytest
@@ -13,6 +15,7 @@ from sqlalchemy import create_engine
 from sqlalchemy import insert
 from sqlalchemy import inspect
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy import update
 
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
@@ -20,12 +23,13 @@ from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Setting
 
 
+@pytest.mark.parametrize("insert_parent", [False, True])
 def test_wallet_exposure_migration_preserves_policy(
-    migrated_db_path: Path,
+    migrated_db_path: Path, tmp_path: Path, insert_parent: bool
 ) -> None:
     """Keep the operator's policy when cycling an unused reservation schema.
 
-    Given: A migrated database with the 100 EUR default.
+    Given: A migrated database with the 100 EUR default and an optional inserted parent revision.
     When: An operator changes the cap and the migration is reverted and reapplied.
     Then: The empty schema drops cleanly and the cap survives.
     """
@@ -34,6 +38,9 @@ def test_wallet_exposure_migration_preserves_policy(
     config.set_main_option("sqlalchemy.url", url)
     revision = ScriptDirectory.from_config(config).get_revision("0080")
     assert revision is not None and isinstance(revision.down_revision, str)
+    parent = revision.down_revision
+    if insert_parent:
+        parent = _insert_migration_parent(config, Path(revision.path), parent, tmp_path)
     engine = create_engine(url)
     try:
         with engine.begin() as connection:
@@ -43,14 +50,41 @@ def test_wallet_exposure_migration_preserves_policy(
                 "risk",
             )
             connection.execute(update(Setting).where(key).values(value="80"))
-        command.downgrade(config, revision.down_revision)
+        command.downgrade(config, parent)
         assert not inspect(engine).has_table("live_wallet_reservations")
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == parent
         command.upgrade(config, "0080")
         with engine.connect() as connection:
             assert connection.scalar(select(Setting.value).where(key)) == "80"
             assert connection.scalar(select(LiveWalletReservation.wallet_id)) is None
     finally:
         engine.dispose()
+
+
+def _insert_migration_parent(config: Config, wallet_revision: Path, parent: str, root: Path) -> str:
+    """Exercise the revision cycle with a different immediate parent in an isolated graph."""
+    command.downgrade(config, parent)
+    target = root / "reparented_migrations"
+    copytree(wallet_revision.parents[1], target, ignore=ignore_patterns("__pycache__"))
+    version_dir = target / "versions"
+    injected = "wallet_review_parent"
+    (version_dir / f"{injected}.py").write_text(
+        f"revision = {injected!r}\ndown_revision = {parent!r}\n"
+        "def upgrade():\n    pass\ndef downgrade():\n    pass\n",
+        encoding="utf-8",
+    )
+    cloned = version_dir / wallet_revision.name
+    cloned.write_text(
+        cloned.read_text(encoding="utf-8").replace(
+            f'down_revision: str | None = "{parent}"', f"down_revision: str | None = {injected!r}"
+        ),
+        encoding="utf-8",
+    )
+    config.set_main_option("script_location", str(target))
+    config.set_main_option("version_locations", str(version_dir))
+    command.upgrade(config, "0080")
+    return injected
 
 
 def test_wallet_exposure_downgrade_refuses_retained_reservations(migrated_db_path: Path) -> None:

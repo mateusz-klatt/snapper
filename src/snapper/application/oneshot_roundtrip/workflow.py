@@ -1313,7 +1313,8 @@ async def _insert_admitted_command(
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
     try:
         await require_live_order_notional(
-            repository, LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price)
+            repository,
+            LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
         )
     except LiveSubmitRefusalError as exc:
         await _commit_incident(session, row, utc_now(), exc.refusal_reason)
@@ -1356,7 +1357,8 @@ async def _insert_admitted_command(
         if admission is None:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
         await repository._acquire_execution_fence_lock(session, row.wallet_public_id)
-        await admission(session)
+        async with session.begin_nested():
+            await admission(session)
     except LiveSubmitRefusalError as exc:
         await _commit_incident(session, row, utc_now(), exc.refusal_reason)
         return _HANDLED

@@ -140,7 +140,12 @@ class LiveOrderProbe:
         except Exception as exc:
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
         terms = LiveOrderTerms(
-            exchange, instrument_id, request.type.value, request.amount, request.price
+            exchange,
+            instrument_id,
+            request.type.value,
+            request.amount,
+            request.price,
+            request.side.value,
         )
         quantity = await executable_live_quantity(self.repository, terms)
         await require_live_order_notional(self.repository, replace(terms, quantity=quantity))

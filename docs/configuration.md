@@ -596,11 +596,11 @@ flips to `enabled`. Flipping to `enabled` is an explicit operator
 money-risk action.
 
 The database migration installs the two notional settings in the `risk`
-category. Live admission reads the applicable values fresh. A limit order
-uses the executable quantity and limit price. A market order uses the
-executable quantity and the latest one-minute mark increased by the
-configured buffer. The buffer defines the admission estimate. Actual
-market fills can exceed it. USD-quoted orders use fresh USD/EUR FX evidence.
+category. Live admission reads the applicable values fresh. A buy limit
+uses the executable quantity and limit price. The notional bound for a
+sell limit uses the higher of its limit and the buffered one-minute mark.
+A market order uses the executable quantity and the buffered mark. Actual
+market fills can exceed the estimate. USD-quoted orders use fresh USD/EUR FX evidence.
 The mark and FX evidence may be at most five minutes old, measured from
 the end of the source interval or the current time for an open interval.
 
@@ -615,18 +615,24 @@ REJECTED. Paper venues are exempt from these live checks.
 
 For Kraken spot, admission also checks the sum of gross spot and margin
 positions, working order remainders, unresolved submits, and the proposed
-order. Spot EUR and USD settlement balances are treated as cash. A sell
-can offset held base-asset inventory once across all working and pending
-sells. Any excess and all margin orders are measured on gross notional.
-Exactly 100 EUR is allowed at the default cap.
+order. EUR settlement cash is excluded. USD cash and other non-EUR
+balances count at fresh EUR values. An unleveraged sell can offset held
+base-asset inventory, and a leveraged close can offset the opposing
+margin position. Each unit can offset only one order. Any remaining
+quantity that could open exposure counts on gross notional. Exactly
+100 EUR is allowed at the default cap.
 
 The order command and its reservation commit together under the wallet
 fence. The executor checks authenticated balances, margin positions and
 the complete working order set again and records a one-time send claim
-before it submits. A confirmed partial fill moves that portion into the
-account exposure observed at fresh marks. Confirmed cancellation, rejection
-or full fill retires the reservation. A timeout or missing venue response
-keeps it reserved across restart.
+before it submits. A fill moves into marked account exposure only when
+the same observation confirms its effect on spot inventory or margin.
+If the quantities cannot be reconciled, new admissions are refused and
+the reservation is retained. A confirmed cancellation, a definitive
+rejection, or a full fill with reconciled account evidence retires the
+reservation. A provably unsent order releases capacity without allowing
+another send of that command. A timeout or missing venue response keeps
+it reserved across restart.
 
 The executor refuses missing, stale or unreconciled account evidence and
 unexpected negative inventory with `live_wallet_exposure_unverifiable`.

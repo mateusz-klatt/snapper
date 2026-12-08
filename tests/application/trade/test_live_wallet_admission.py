@@ -36,11 +36,13 @@ from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdm
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
@@ -65,6 +67,10 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
+from snapper.infrastructure.exchanges.errors import KrakenOrderValidationError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import _wallet_order_leverage
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
@@ -122,6 +128,7 @@ class WalletCase:
             "quantity": request.amount,
             "price": request.price,
             "leverage": request.leverage,
+            "reduce_only": request.reduce_only,
             "status": "created",
             "created_at": now,
             "session_id": str(uuid7()),
@@ -170,11 +177,23 @@ class WalletCase:
             )
             await session.commit()
 
-    async def observation(self, held: str, *, margin: str = "0") -> None:
+    async def observation(self, held: str, *, margin: str = "0", short: str = "0") -> None:
         """Publish a stable authenticated account observation for producer admission."""
         self.venue.read_wallet_spot_totals.return_value = {"BTC": Decimal(held)}
-        self.venue.read_wallet_margin_sizes.return_value = {_PAIR: Decimal(margin)}
+        self.venue.read_wallet_margin_sizes.return_value = {
+            _PAIR: WalletMarginSize(Decimal(margin), Decimal(short))
+        }
         await self.gate().refresh()
+
+    async def set_order_cap(self, value: str) -> None:
+        """Set the fixture's order cap before exercising larger wallet intents."""
+        async with self.primary.session() as session:
+            await session.execute(
+                update(Setting)
+                .where(Setting.key == LIVE_MAX_ORDER_NOTIONAL_EUR)
+                .values(value=value)
+            )
+            await session.commit()
 
 
 @pytest.fixture
@@ -371,7 +390,12 @@ def _use_witness_schema(repository: SQLAlchemyRepository, schema: str) -> None:
         connection.commit()
 
 
-async def test_submit_timeout_survives_restart(wallet_case: WalletCase) -> None:
+@pytest.mark.parametrize(
+    "error_type", [TimeoutError, AmbiguousOrderSubmitError, RuntimeError, ValueError]
+)
+async def test_submit_timeout_survives_restart(
+    wallet_case: WalletCase, error_type: type[Exception]
+) -> None:
     """Retain ambiguous submit liability across executor restart.
 
     Given: A durably reserved order reaches the submit boundary.
@@ -381,8 +405,13 @@ async def test_submit_timeout_survives_restart(wallet_case: WalletCase) -> None:
     request = wallet_case.request(0.2)
     await wallet_case.observation("0.8")
     await wallet_case.command(request)
-    wallet_case.venue.create_order.side_effect = TimeoutError
-    with pytest.raises(TimeoutError):
+    error = (
+        AmbiguousOrderSubmitError(request.client_order_id, request.symbol, "transport fixture")
+        if error_type is AmbiguousOrderSubmitError
+        else error_type("placement unproven")
+    )
+    wallet_case.venue.create_order.side_effect = error
+    with pytest.raises(error_type):
         await wallet_case.gate().submit(request)
     restarted = wallet_case.gate(wallet_case.rival)
     await restarted.refresh()
@@ -443,6 +472,111 @@ async def test_partial_fill_then_cancel(wallet_case: WalletCase) -> None:
     )
     await wallet_case.gate().refresh()
     assert await wallet_case.command(wallet_case.request(0.1))
+
+
+@pytest.mark.parametrize(
+    "terminal", [None, ExchangeOrderStatusEnum.CANCELED, ExchangeOrderStatusEnum.CLOSED]
+)
+async def test_visible_fill_without_account_change_blocks(
+    wallet_case: WalletCase, terminal: ExchangeOrderStatusEnum | None
+) -> None:
+    """Keep every observed fill charged until its position effect is verified.
+
+    Given: A buy has reserved the last 20 EUR.
+    When: Kraken reports a partial or terminal fill while the balance still lags.
+    Then: The observation blocks admissions and cannot release the original reservation.
+    """
+    request = wallet_case.request(0.2)
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    await wallet_case.write_order(request, "known")
+    filled = Decimal("0.2") if terminal is ExchangeOrderStatusEnum.CLOSED else Decimal("0.1")
+    if terminal is None:
+        wallet_case.venue.read_wallet_open_orders.return_value = {
+            "known": WalletVenueOrder(
+                "known",
+                request.client_order_id,
+                _PAIR,
+                "buy",
+                Decimal("0.2"),
+                filled,
+                "limit",
+                Decimal(100),
+                None,
+            )
+        }
+    else:
+        wallet_case.venue.get_order.return_value = ExchangeOrderSnapshot(
+            "known",
+            request.client_order_id,
+            _PAIR,
+            request.side,
+            request.type,
+            0.2,
+            100.0,
+            terminal,
+            float(filled),
+            float(Decimal("0.2") - filled),
+            0.0,
+        )
+    await wallet_case.gate(wallet_case.rival).refresh()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.1))
+    async with wallet_case.rival.session() as session:
+        assert set(await session.scalars(select(LiveWalletReservationFact.fact))) == {"started"}
+    await wallet_case.observation(str(Decimal("0.8") + filled))
+    async with wallet_case.rival.session() as session:
+        store = await LiveWalletStore.open(session, request.wallet_public_id)
+        assert (await store.observation()).fills[request.client_order_id] == filled
+        assert (request.client_order_id in await store.reservations()) is (terminal is None)
+
+
+@pytest.mark.parametrize("regressed", [False, True])
+async def test_offsetting_or_regressed_fills_fail_the_wallet_observation(
+    wallet_case: WalletCase, regressed: bool
+) -> None:
+    """Keep a fill watermark monotonic and avoid treating net-zero as proof of two fills.
+
+    Given: Started orders on the same spot asset and an authenticated account balance.
+    When: A proved fill regresses or two visible fills cancel out in the balance.
+    Then: The observation fails closed and the original send claims remain intact.
+    """
+    buy = wallet_case.request(0.1)
+    sell = wallet_case.request(0.1, OrderSideEnum.SELL)
+    await wallet_case.observation("0.2")
+    await wallet_case.command(buy)
+    await wallet_case.gate().submit(buy)
+    bought = WalletVenueOrder(
+        "buy",
+        buy.client_order_id,
+        _PAIR,
+        "buy",
+        Decimal("0.1"),
+        Decimal("0.05"),
+        "limit",
+        Decimal(100),
+        None,
+    )
+    await wallet_case.write_order(buy, "buy")
+    if regressed:
+        wallet_case.venue.read_wallet_open_orders.return_value = {"buy": bought}
+        await wallet_case.observation("0.25")
+        wallet_case.venue.read_wallet_open_orders.return_value = {
+            "buy": replace(bought, filled=Decimal("0.04"))
+        }
+    else:
+        wallet_case.venue.read_wallet_open_orders.return_value = {
+            "buy": replace(bought, filled=Decimal(0))
+        }
+        await wallet_case.command(sell)
+        await wallet_case.gate().submit(sell)
+        await wallet_case.write_order(sell, "sell")
+        sold = replace(bought, exchange_id="sell", client_id=sell.client_order_id, side="sell")
+        wallet_case.venue.read_wallet_open_orders.return_value = {"buy": bought, "sell": sold}
+    await wallet_case.gate().refresh()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.1))
 
 
 async def test_final_boundary_refuses_missing_reservation_or_unknown_order(
@@ -581,8 +715,8 @@ async def test_reducing_sell_uses_inventory_once(wallet_case: WalletCase) -> Non
     When: Two unlevered orders compete to sell the same held spot inventory.
     Then: The first uses that inventory at the cap and the second would add exposure.
     """
-    await wallet_case.observation("0.25", margin="0.75")
-    assert await wallet_case.command(wallet_case.request(0.25, OrderSideEnum.SELL))
+    await wallet_case.observation("0.24", margin="0.76")
+    assert await wallet_case.command(wallet_case.request(0.24, OrderSideEnum.SELL))
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(wallet_case.request(0.01, OrderSideEnum.SELL), wallet_case.rival)
 
@@ -597,10 +731,156 @@ async def test_oversell_and_explicit_margin_add_exposure(
     When: A sale exceeds held inventory or explicitly uses margin.
     Then: The nonreducing quantity counts against the wallet cap.
     """
-    await wallet_case.observation("0.1", margin="0.9")
+    await wallet_case.observation("0.1", short="0.9")
     request = replace(wallet_case.request(amount, OrderSideEnum.SELL), leverage=leverage)
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(request)
+
+
+async def test_marketable_sell_limit_counts_at_buffered_mark_in_wallet(
+    wallet_case: WalletCase,
+) -> None:
+    """Price uncovered sell limits at the buffered mark when sizing the wallet.
+
+    Given: EUR 60 of gross margin and no spot inventory eligible for a sale.
+    When: A half-unit sell limit at EUR 50 is proposed against a EUR 100 mark.
+    Then: Its EUR 50.5 upper bound exceeds the remaining EUR 40 of wallet capacity.
+    """
+    await wallet_case.set_order_cap("100")
+    await wallet_case.observation("0", margin="0.6")
+    request = replace(wallet_case.request(0.5, OrderSideEnum.SELL), price=50.0)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(request)
+
+
+async def test_marketable_sell_limit_reprices_before_send(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apply a newer buffered sell mark under the final wallet lock.
+
+    Given: A sell reservation fit at the original mark even though the limit was below it.
+    When: The mark rises between durable admission and the venue send.
+    Then: The new gross exposure breaches the cap before Kraken receives the order.
+    """
+    await wallet_case.set_order_cap("100")
+    await wallet_case.observation("0", margin="0.4")
+    request = replace(wallet_case.request(0.5, OrderSideEnum.SELL), price=50.0)
+    await wallet_case.command(request)
+    monkeypatch.setattr(
+        wallet_case.primary,
+        "get_active_latest_1m_candle_price",
+        AsyncMock(
+            return_value={"close": 115.0, "open_at": datetime.now(UTC) - timedelta(minutes=1)}
+        ),
+    )
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_margin_cover_uses_each_unit_once(wallet_case: WalletCase) -> None:
+    """Admit a true margin close without promising the same short twice.
+
+    Given: A 60 EUR short and no other account exposure.
+    When: Two 60 EUR leveraged buys compete for the same closing capacity.
+    Then: The first fits and retains its reduce-only flag, and the second would open 60 EUR of risk.
+    """
+    await wallet_case.set_order_cap("100")
+    await wallet_case.observation("0", short="0.6")
+    request = replace(wallet_case.request(0.6), leverage=2, price=50.0, reduce_only=True)
+    assert await wallet_case.command(request)
+    reservation_request = replace(request, reduce_only=False)
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.gate().submit(reservation_request)
+    await wallet_case.gate().submit(request)
+    rival = replace(wallet_case.request(0.6), leverage=2, price=50.0, reduce_only=True)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(rival, wallet_case.rival)
+    wallet_case.venue.create_order.assert_awaited_once_with(request)
+
+
+@pytest.mark.parametrize("has_margin", [False, True])
+async def test_margin_opening_buy_keeps_its_limit(
+    wallet_case: WalletCase, has_margin: bool
+) -> None:
+    """Retain the buy-limit bound when a leveraged buy has no opposing margin.
+
+    Given: EUR 75 of gross wallet exposure and no short in the order's pair.
+    When: A half-unit leveraged limit buy bids EUR 50 against a EUR 100 mark.
+    Then: The executable limit adds EUR 25 and the order fits exactly.
+    """
+    if has_margin:
+        await wallet_case.observation("0", margin="0.75")
+    else:
+        wallet_case.venue.read_wallet_spot_totals.return_value = {"BTC": Decimal("0.75")}
+        await wallet_case.gate().refresh()
+    request = replace(wallet_case.request(0.5), leverage=2, price=50.0)
+    assert await wallet_case.command(request)
+
+
+async def test_margin_close_requires_visible_position_change(wallet_case: WalletCase) -> None:
+    """Verify a closing fill against the same snapshot of signed margin positions.
+
+    Given: A leveraged buy has been sent to cover the wallet's short.
+    When: The terminal fill appears before the short disappears from OpenPositions.
+    Then: Capacity stays unavailable until that position change is observed.
+    """
+    await wallet_case.set_order_cap("100")
+    await wallet_case.observation("0", short="0.6")
+    request = replace(wallet_case.request(0.6), leverage=2, reduce_only=True)
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    wallet_case.venue.find_order_by_client_id.return_value = ExchangeOrderSnapshot(
+        "closed",
+        request.client_order_id,
+        _PAIR,
+        request.side,
+        request.type,
+        0.6,
+        100.0,
+        ExchangeOrderStatusEnum.CLOSED,
+        0.6,
+        0.0,
+        0.0,
+    )
+    await wallet_case.gate().refresh()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.5))
+    await wallet_case.observation("0")
+    assert await wallet_case.command(wallet_case.request(0.5))
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_usd_cash_counts_with_fresh_eur_fx(
+    wallet_case: WalletCase, stale: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Include USD cash in the cap while excluding the native EUR cash balance.
+
+    Given: 100 USD of balances convertible to 80 EUR and separate EUR settlement cash.
+    When: A 21 EUR buy is proposed with fresh or stale EUR FX.
+    Then: Fresh FX proves a cap breach and stale FX makes the exposure unverifiable.
+    """
+    wallet_case.venue.read_wallet_spot_totals.return_value = {
+        "EUR": Decimal(250),
+        "USD": Decimal(100),
+    }
+    await wallet_case.gate().refresh()
+    fx = AsyncMock(
+        return_value=[
+            {
+                "base": "USD",
+                "quote": "EUR",
+                "close": 0.8,
+                "open_at": datetime.now(UTC) - timedelta(minutes=10 if stale else 1),
+            }
+        ]
+    )
+    monkeypatch.setattr(wallet_case.primary, "get_active_usd_fx_candle_candidates", fx)
+    message = LIVE_WALLET_EXPOSURE_UNVERIFIABLE if stale else LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+    with pytest.raises(CapsViolationError, match=message):
+        await wallet_case.command(wallet_case.request(0.21))
+    if not stale:
+        assert await wallet_case.command(wallet_case.request(0.2))
 
 
 async def test_stale_position_mark_refuses(
@@ -644,6 +924,60 @@ async def test_venue_rejection_releases_once(wallet_case: WalletCase) -> None:
         facts = await session.scalars(select(LiveWalletReservationFact.fact))
         assert set(facts) == {"started", "released"}
     assert await wallet_case.command(wallet_case.request(0.2))
+
+
+@pytest.mark.parametrize("failure", ["wire", "credentials", "cash_reduce_only", "native_mapping"])
+async def test_authentic_pre_send_failure_releases_cap_once(
+    wallet_case: WalletCase, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retire a provably unsent intent without allowing delivery to send it again.
+
+    Given: A real Kraken adapter and a reservation for the last 20 EUR.
+    When: Wire precision, missing credentials or reduce-only validation fails before HTTP.
+    Then: Another command can use the capacity and a replay cannot invoke AddOrder.
+    """
+    request = replace(
+        wallet_case.request(0.2),
+        enforce_notional_bound=True,
+        reduce_only=failure == "cash_reduce_only",
+    )
+    await wallet_case.observation("0.8")
+    await wallet_case.command(request)
+    client = (
+        KrakenExchangeClient("key", "secret")
+        if failure != "credentials"
+        else KrakenExchangeClient()
+    )
+    send = MagicMock()
+    ccxt_client = client._ccxt_client
+    monkeypatch.setattr(ccxt_client, "privatePostAddOrder", send)
+    monkeypatch.setattr(ccxt_client, "price_to_precision", MagicMock(return_value="100"))
+    monkeypatch.setattr(ccxt_client, "amount_to_precision", MagicMock(return_value="0.21"))
+    native_send = AsyncMock()
+    monkeypatch.setattr(client, "_submit_native_order", native_send)
+    if failure == "native_mapping":
+        adapter = "snapper.infrastructure.exchanges.implementations.kraken"
+        monkeypatch.setattr(
+            f"{adapter}.native_to_ccxt", MagicMock(side_effect=ValueError("Unknown native symbol"))
+        )
+        monkeypatch.setattr(
+            f"{adapter}.native_to_kraken_rest", MagicMock(side_effect=ValueError("No native pair"))
+        )
+    wallet_case.venue.create_order.side_effect = client.create_order
+    error = {
+        "wire": OrderNotionalWireBoundError,
+        "credentials": KrakenOrderCredentialsError,
+        "cash_reduce_only": KrakenOrderValidationError,
+        "native_mapping": KrakenOrderValidationError,
+    }[failure]
+    with pytest.raises(error):
+        await wallet_case.gate().submit(request)
+    assert await wallet_case.command(wallet_case.request(0.2), wallet_case.rival)
+    with pytest.raises(LiveWalletSubmitAlreadyStartedError):
+        await wallet_case.gate(wallet_case.rival).submit(request)
+    send.assert_not_called()
+    native_send.assert_not_awaited()
+    wallet_case.venue.create_order.assert_awaited_once_with(request)
 
 
 async def test_probe_creates_its_own_reservation(wallet_case: WalletCase) -> None:
@@ -860,7 +1194,9 @@ async def test_native_kraken_wallet_evidence(monkeypatch: pytest.MonkeyPatch) ->
     assert orders["working"].filled == Decimal("0.1")
     assert orders["market"].price is None and orders["market"].leverage == 2
     assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
-    assert await client.read_wallet_margin_sizes() == {_PAIR: Decimal("0.45")}
+    assert await client.read_wallet_margin_sizes() == {
+        _PAIR: WalletMarginSize(Decimal("0.15"), Decimal("0.3"))
+    }
 
 
 @pytest.mark.parametrize(
@@ -1161,7 +1497,7 @@ async def test_claim_cannot_be_acquired_twice_in_store(wallet_case: WalletCase) 
             await claim_wallet_send(wallet_case.primary, store, intent, await store.observation())
 
 
-@pytest.mark.parametrize("variation", ["shape", "size", "client"])
+@pytest.mark.parametrize("variation", ["shape", "margin_shape", "size", "client"])
 async def test_corrupt_persisted_evidence_refuses(wallet_case: WalletCase, variation: str) -> None:
     """Block on invalid persisted observation or reservation evidence.
 
@@ -1175,6 +1511,7 @@ async def test_corrupt_persisted_evidence_refuses(wallet_case: WalletCase, varia
     async with wallet_case.primary.session() as session:
         evidence = {
             "shape": {"inventory": []},
+            "margin_shape": {"inventory": {}, "margin": []},
             "size": WalletEvidence({}, {}, {request.client_order_id: Decimal("0.3")}).document(),
             "client": WalletEvidence({}, {}, {"unknown": Decimal("0.1")}).document(),
         }[variation]
@@ -1188,6 +1525,17 @@ async def test_corrupt_persisted_evidence_refuses(wallet_case: WalletCase, varia
             )
         )
         await session.commit()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
+async def test_wallet_without_any_observation_refuses(wallet_case: WalletCase) -> None:
+    """Require a complete account observation before the first reservation.
+
+    Given: A configured wallet with no authenticated account reads yet.
+    When: A producer proposes an order.
+    Then: The admission has no valuation proof and reserves nothing.
+    """
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
         await wallet_case.command(wallet_case.request(0.01))
 

@@ -16,6 +16,7 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import marked_kraken_notional
+from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import parse_live_risk_setting
@@ -23,6 +24,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.core.live_wallet_risk import WalletWorkingOrder
 from snapper.core.live_wallet_risk import wallet_decimal
@@ -37,7 +39,6 @@ from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _VALUATION_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
-_SETTLEMENT_CASH = frozenset({"EUR", "USD"})
 
 
 class LiveWalletSubmitAlreadyStartedError(Exception):
@@ -95,6 +96,7 @@ def wallet_command_admission(
                 float(row["quantity"]),
                 row.get("price"),
                 row.get("leverage"),
+                row.get("reduce_only", False),
             )
             async with asyncio.timeout(5):
                 store = await LiveWalletStore.open(session, intent.wallet_id)
@@ -177,12 +179,17 @@ async def _require_exposure(
     instrument_id = catalog[intent.instrument][0]
     upper_eur = await require_live_order_notional(
         repository,
-        LiveOrderTerms(
-            ExchangeEnum.KRAKEN, instrument_id, intent.order_type, intent.quantity, intent.price
-        ),
+        _reserved_terms(intent.document(), instrument_id),
     )
     if upper_eur is None:
         raise ValueError("Missing live order notional")
+    upper_eur = await _margin_opening_bound(
+        repository,
+        intent.document(),
+        instrument_id,
+        upper_eur,
+        evidence.margin.get(intent.instrument),
+    )
     working = await _working_orders(repository, store, evidence, reservations, catalog)
     candidate = _working_order(
         intent.document(), upper_eur, wallet_decimal(intent.quantity), catalog
@@ -193,7 +200,7 @@ async def _require_exposure(
         LIVE_WALLET_MAX_EXPOSURE_EUR,
         decrypt_if_encrypted(*await store.setting(LIVE_WALLET_MAX_EXPOSURE_EUR)),
     )
-    if wallet_exposure_eur(gross, evidence.inventory, working.values()) > cap:
+    if wallet_exposure_eur(gross, evidence, working.values()) > cap:
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
     return upper_eur
 
@@ -213,8 +220,13 @@ async def _working_orders(
         row = reservation.row
         store.require_credential(row.credential_id, row.credential_at)
         remainder = evidence.working.get(client_id, wallet_decimal(row.intent["quantity"]))
-        order_terms = _reserved_terms(row.intent, catalog[str(row.intent["instrument"])][0])
+        native = str(row.intent["instrument"])
+        instrument_id = catalog[native][0]
+        order_terms = _reserved_terms(row.intent, instrument_id)
         current_bound = await current_live_notional_eur(repository, order_terms)
+        current_bound = await _margin_opening_bound(
+            repository, row.intent, instrument_id, current_bound, evidence.margin.get(native)
+        )
         bound = max(current_bound, wallet_decimal(row.upper_eur))
         orders[client_id] = _working_order(row.intent, bound, remainder, catalog)
     return orders
@@ -229,7 +241,27 @@ def _reserved_terms(intent: JsonObject, instrument_id: str) -> LiveOrderTerms:
         str(intent["order_type"]),
         wallet_decimal(intent["quantity"]),
         None if price is None else wallet_decimal(price),
+        str(intent["side"]),
     )
+
+
+async def _margin_opening_bound(
+    repository: Repository,
+    intent: JsonObject,
+    instrument_id: str,
+    bound: Decimal,
+    position: WalletMarginSize | None,
+) -> Decimal:
+    """Price uncredited closing size at the mark and keep regular buy limits at their limits."""
+    if intent["leverage"] is None or position is None:
+        return bound
+    opposing = position.short if intent["side"] == "buy" else position.long
+    if not opposing:
+        return bound
+    marked = await marked_kraken_notional(
+        repository, instrument_id, wallet_decimal(intent["quantity"])
+    )
+    return max(bound, marked)
 
 
 def _working_order(
@@ -239,17 +271,21 @@ def _working_order(
     catalog: dict[str, tuple[str, str, str]],
 ) -> WalletWorkingOrder:
     """Resolve reducing inventory by base asset across EUR and USD pairs."""
-    asset = catalog[str(intent["instrument"])][1]
     quantity = wallet_decimal(intent["quantity"])
     if not 0 <= remainder <= quantity or quantity == 0 or upper_eur == 0:
         raise ValueError("Wallet order quantity or notional is inconsistent")
-    return WalletWorkingOrder(
-        asset,
-        quantity,
-        remainder,
-        upper_eur,
-        intent["side"] == "sell" and intent["leverage"] is None,
-    )
+    native = str(intent["instrument"])
+    reduction = _reduction_key(intent, native, catalog[native][1])
+    return WalletWorkingOrder(quantity, remainder, upper_eur, reduction)
+
+
+def _reduction_key(intent: JsonObject, native: str, base: str) -> tuple[str, str] | None:
+    """Bind every reduction to a spot asset or the opposing side of its margin pair."""
+    if intent["leverage"] is not None:
+        return native, "short" if intent["side"] == "buy" else "long"
+    if intent["side"] == "sell":
+        return base, "spot"
+    return None
 
 
 async def _gross_positions(
@@ -260,10 +296,15 @@ async def _gross_positions(
     with localcontext(_VALUATION_CONTEXT):
         gross = Decimal(0)
         for asset, quantity in evidence.inventory.items():
-            if quantity and asset not in _SETTLEMENT_CASH:
-                mark_id = cash_marks.get((asset, "EUR")) or cash_marks[(asset, "USD")]
-                gross += await marked_kraken_notional(repository, mark_id, quantity)
-        for native, quantity in evidence.margin.items():
+            if not quantity or asset == "EUR":
+                continue
+            if asset == "USD":
+                gross += await marked_usd_cash_eur(repository, quantity)
+                continue
+            mark_id = cash_marks.get((asset, "EUR")) or cash_marks[(asset, "USD")]
+            gross += await marked_kraken_notional(repository, mark_id, quantity)
+        for native, position in evidence.margin.items():
+            quantity = position.long + position.short
             if quantity:
                 gross += await marked_kraken_notional(repository, catalog[native][0], quantity)
         return gross

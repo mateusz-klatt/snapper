@@ -41,6 +41,7 @@ class LiveOrderTerms:
     order_type: str | None
     quantity: float | Decimal | None
     price: float | Decimal | None
+    side: str | None = None
 
 
 class LiveSubmitRefusalError(Exception):
@@ -172,9 +173,14 @@ async def _order_price(
     """Use the executable limit, or the latest fresh mark and configured buffer."""
     if terms.order_type == "limit":
         limit = _parse_positive_decimal(terms.price)
-        if limit is None:
-            raise ValueError("Limit order lacks a positive executable price")
-        return limit, Decimal(0)
+        if limit is None or terms.side not in {"buy", "sell"}:
+            raise ValueError("Limit order lacks a positive executable price or valid side")
+        if terms.side == "buy":
+            return limit, Decimal(0)
+        buffer = await _setting(repository, LIVE_MARKET_ORDER_NOTIONAL_BUFFER)
+        mark = await _mark(repository, instrument_id)
+        with localcontext(_UPPER_BOUND_CONTEXT):
+            return max(limit, mark * (1 + buffer)), Decimal(0)
     if terms.order_type != "market":
         raise ValueError(f"Order type {terms.order_type} has no supported notional bound")
     buffer = await _setting(repository, LIVE_MARKET_ORDER_NOTIONAL_BUFFER)
@@ -196,8 +202,24 @@ async def marked_kraken_notional(
     """
     mark = await _mark(repository, instrument_id)
     return await current_live_notional_eur(
-        repository, LiveOrderTerms(ExchangeEnum.KRAKEN, instrument_id, "limit", quantity, mark)
+        repository,
+        LiveOrderTerms(ExchangeEnum.KRAKEN, instrument_id, "limit", quantity, mark, "buy"),
     )
+
+
+async def marked_usd_cash_eur(repository: Repository, quantity: Decimal) -> Decimal:
+    """Value USD cash with the same fresh direct or inverse EUR FX as live orders.
+
+    Args:
+        repository: Current FX candle evidence.
+        quantity: Gross cash balance in USD.
+
+    Returns:
+        The balance valued in EUR.
+    """
+    rows = await repository.get_active_usd_fx_candle_candidates("EUR")
+    with localcontext(_UPPER_BOUND_CONTEXT):
+        return _usd_to_eur(quantity, rows, datetime.now(UTC))
 
 
 async def _mark(repository: Repository, instrument_id: str) -> Decimal:
