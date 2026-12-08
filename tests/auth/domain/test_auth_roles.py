@@ -463,7 +463,7 @@ class TestUserService:
         """
         mock_session = AsyncMock()
         mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_db_user]
+        mock_result.all.return_value = [(mock_db_user, None)]
         mock_session.execute.return_value = mock_result
         user_service.repository.session = MagicMock()
         user_service.repository.session.return_value = AsyncMock()
@@ -471,6 +471,8 @@ class TestUserService:
         users = await user_service.get_all_users()
         assert len(users) == 1
         assert users[0].username == "testuser"
+        assert users[0].delegate_public_id is None
+        assert set(users[0].effective_permissions) == ROLE_PERMISSIONS[UserRole(mock_db_user.role)]
 
     @pytest.mark.asyncio
     async def test_get_all_users_include_inactive(
@@ -484,7 +486,7 @@ class TestUserService:
         """
         mock_session = AsyncMock()
         mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_db_user]
+        mock_result.all.return_value = [(mock_db_user, None)]
         mock_session.execute.return_value = mock_result
         user_service.repository.session = MagicMock()
         user_service.repository.session.return_value = AsyncMock()
@@ -504,7 +506,7 @@ class TestUserService:
         """
         mock_session = AsyncMock()
         mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_db_user]
+        mock_result.all.return_value = [(mock_db_user, None)]
         mock_session.execute.return_value = mock_result
         user_service.repository.session = MagicMock()
         user_service.repository.session.return_value = AsyncMock()

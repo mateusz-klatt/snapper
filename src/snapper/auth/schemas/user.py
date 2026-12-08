@@ -56,12 +56,12 @@ class UserProfile(StrictDataSchema[Literal["user_profile"]]):
             ``LocaleSwitcher``; the alert pipeline falls through to
             English emission in that case.
         effective_permissions: Permission grant carried by the caller's
-            current token. Authenticated-session responses populate this
-            field; user-management projections leave it empty because they
-            describe an account, not a session.
+            current token in authenticated-session responses. The user
+            directory reports the account's permission set before token
+            downscoping.
         delegate_public_id: Operational AI-delegate lifecycle identity for
-            the current session, when one exists. This is state used to
-            select delegate-specific UI surfaces, never a role proxy.
+            the session or user directory entry, when one exists. This is
+            state used to select delegate-specific UI surfaces.
     """
 
     type: Literal["user_profile"] = "user_profile"

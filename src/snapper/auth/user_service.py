@@ -32,6 +32,7 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.user import UserProfile
 from snapper.auth.tokens import get_token_manager
 from snapper.config.settings import get_settings
+from snapper.data.models import AiDelegate
 from snapper.data.models import OAuthGrant
 from snapper.data.models import User
 from snapper.data.models import UserActiveToken
@@ -616,11 +617,28 @@ class UserService:
         """
         processing_date = as_of or datetime.now(UTC)
         async with self.repository.session() as session:
-            base = select(User).where(*where_active(User, processing_date))
+            base = (
+                select(User, AiDelegate.public_id)
+                .outerjoin(
+                    AiDelegate,
+                    (AiDelegate.user_public_id == User.public_id)
+                    & (AiDelegate.created_at <= processing_date),
+                )
+                .where(*where_active(User, processing_date))
+            )
             stmt = base if include_inactive else base.where(User.is_active)
             result = await session.execute(stmt)
-            db_users = result.scalars().all()
-            return [self._db_user_to_auth_user(db_user) for db_user in db_users]
+            return [
+                self._db_user_to_auth_user(db_user).model_copy(
+                    update={
+                        "effective_permissions": sorted(
+                            get_effective_permissions(UserRole(db_user.role))
+                        ),
+                        "delegate_public_id": delegate_public_id,
+                    }
+                )
+                for db_user, delegate_public_id in result.all()
+            ]
 
     async def create_user(
         self,

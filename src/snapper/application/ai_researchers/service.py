@@ -15,6 +15,7 @@ from uuid import uuid7
 
 import bcrypt
 from loguru import logger
+from sqlalchemy import and_
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +38,9 @@ from snapper.data.repository import where_active_now
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _RESEARCHERS_TOPIC = "ai_researchers"
+
+_ACTIVE_RESEARCHER_IDENTITY = and_(User.role == UserRole.AI_RESEARCHER.value, User.is_active)
+"""Identify active researcher users for lifecycle reads and owner quotas."""
 
 
 class ResearcherNotFoundError(Exception):
@@ -237,8 +241,7 @@ class ResearcherService:
             .scalar_subquery()
         )
         stmt = select(User, expiry).where(
-            User.role == UserRole.AI_RESEARCHER.value,
-            User.is_active,
+            _ACTIVE_RESEARCHER_IDENTITY,
             *where_active_now(User),
         )
         if owner_public_id is not None:
@@ -290,8 +293,7 @@ class ResearcherService:
             .select_from(User)
             .where(
                 User.created_by_user_public_id == owner_public_id,
-                User.role == UserRole.AI_RESEARCHER.value,
-                User.is_active,
+                _ACTIVE_RESEARCHER_IDENTITY,
                 User.known_to > now,
             )
         )

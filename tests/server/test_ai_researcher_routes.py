@@ -560,6 +560,39 @@ async def test_live_limits_are_read_by_provisioning_and_owner_lists(
 
 
 @pytest.mark.asyncio
+async def test_user_directory_exposes_review_registration_and_permission(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Provide the reviewer picker with the account permissions and registry identity.
+
+    Given: A user directory containing a delegate and a researcher.
+    When: The operator lists user profiles.
+    Then: The delegate has a registry identity and the review submission permission.
+    """
+    owner = _owner("owner-directory")
+    await _seed_owner(repo, owner.user_public_id, owner.username)
+    manager = _fresh_manager()
+    delegate = await DelegateService(repo, manager).create_delegate(
+        owner, DelegateCreateBody(label="review")
+    )
+    researcher = await ResearcherService(repo, manager).create_researcher(
+        owner, ResearcherCreateBody(label="research")
+    )
+    user_service = UserService()
+    user_service.repository = repo
+
+    directory = {profile.public_id: profile for profile in await user_service.get_all_users()}
+    registered = await repo.get_ai_delegate_by_user_public_id(delegate.delegate.public_id)
+    assert registered is not None
+    reviewer = directory[delegate.delegate.public_id]
+    assert reviewer.delegate_public_id == registered["public_id"]
+    assert Permission.SUBMIT_AI_REVIEW_DECISION in reviewer.effective_permissions
+    research_profile = directory[researcher.researcher.public_id]
+    assert research_profile.delegate_public_id is None
+    assert Permission.SUBMIT_AI_REVIEW_DECISION not in research_profile.effective_permissions
+
+
+@pytest.mark.asyncio
 async def test_researcher_reads_expose_expiry_without_credentials(
     repo: SQLAlchemyRepository,
 ) -> None:
