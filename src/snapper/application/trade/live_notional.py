@@ -48,7 +48,7 @@ class LiveSubmitRefusalError(Exception):
 
     def __init__(self, reason: str) -> None:
         """Retain the reason for durable and client-facing failure reporting."""
-        self.reason = reason
+        self.refusal_reason = reason
         super().__init__(reason)
 
 

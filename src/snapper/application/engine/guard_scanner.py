@@ -694,7 +694,9 @@ class PairedExecutionGuardScanner:
                 LiveOrderTerms(leg["exchange"], instrument_public_id, "market", flatten_qty, None),
             )
         except LiveSubmitRefusalError as exc:
-            logger.error("Paired compensation refused for leg {}: {}", leg["public_id"], exc.reason)
+            logger.error(
+                "Paired compensation refused for leg {}: {}", leg["public_id"], exc.refusal_reason
+            )
             await self._escalate_to_manual(group, leg, now)
             return
         await self._ensure_group_compensating(group, now)

@@ -1313,7 +1313,7 @@ async def _insert_admitted_command(
             repository, LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price)
         )
     except LiveSubmitRefusalError as exc:
-        await _commit_incident(session, row, utc_now(), exc.reason)
+        await _commit_incident(session, row, utc_now(), exc.refusal_reason)
         return _HANDLED
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())

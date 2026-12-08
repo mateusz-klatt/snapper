@@ -31,11 +31,11 @@ class OrderLimitPriceUnconfirmedError(ValueError):
 class OrderNotionalWireBoundError(ValueError):
     """Venue formatting could not keep the wire order within its checked notional."""
 
-    reason = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    refusal_reason = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 
     def __init__(self, detail: str) -> None:
         """Retain the stable risk code alongside the venue-specific detail."""
-        super().__init__(f"{self.reason}: {detail}")
+        super().__init__(f"{self.refusal_reason}: {detail}")
 
 
 class AmbiguousOrderSubmitError(RuntimeError):

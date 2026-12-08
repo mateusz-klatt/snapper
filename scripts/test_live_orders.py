@@ -695,7 +695,7 @@ async def _run() -> int:
     try:
         await policy.require_enabled()
     except LiveSubmitRefusalError as exc:
-        logger.error("Live order probe refused: {}", exc.reason)
+        logger.error("Live order probe refused: {}", exc.refusal_reason)
         return 1
     settings = await get_settings()
     settings.live_orders = policy

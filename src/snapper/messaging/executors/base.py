@@ -2675,7 +2675,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._publish_order_status(order, OrderEventEnum.SUBMITTED)
             exchange_order_id = await self._execute_live_order(order)
         except (LiveSubmitRefusalError, OrderNotionalWireBoundError) as exc:
-            await self._handle_interlock_blocked_submit(order, exc.reason)
+            await self._handle_interlock_blocked_submit(order, exc.refusal_reason)
             return
         except TradeCommandMaterialUnavailableError as exc:
             self._forget_pending_order(order.client_order_id)
