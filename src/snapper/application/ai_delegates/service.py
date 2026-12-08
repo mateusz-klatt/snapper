@@ -44,6 +44,8 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import hash_token
+from snapper.config.ai_principal_limits import DELEGATE_LIMIT
+from snapper.config.ai_principal_limits import load_ai_principal_limit
 from snapper.core.json_types import JsonObject
 from snapper.data.models import AiDelegate
 from snapper.data.models import OAuthGrant
@@ -69,15 +71,6 @@ def _now_for_join() -> datetime:
 
 _DELEGATES_TOPIC = "ai_delegates"
 
-MAX_AI_DELEGATES_PER_OWNER: int = 5
-"""Cap on live delegates per operator.
-
-Bounds delegate proliferation so an operator can't spray
-credentials that later need individual revocation on compromise.
-Deactivated delegates drop out of the count (``is_active=True``
-only) so rotations stay unbounded.
-"""
-
 
 class OAuthGrantReplacementRequiredError(ValueError):
     """Require explicit consent to replace a different resource or scope set."""
@@ -88,7 +81,7 @@ class DelegateNotFoundError(Exception):
 
 
 class DelegateProliferationError(Exception):
-    """Raised when the owner already has :data:`MAX_AI_DELEGATES_PER_OWNER` active delegates."""
+    """Raised when the owner reaches the configured active delegate limit."""
 
 
 class DelegateLabelConflictError(Exception):
@@ -310,8 +303,7 @@ class DelegateService:
                 ``body.operator_public_id`` is outside the caller's
                 claim set OR no explicit binding is given and the
                 caller has no primary operator.
-            DelegateProliferationError: If the owner already owns
-                :data:`MAX_AI_DELEGATES_PER_OWNER` active delegates
+            DelegateProliferationError: If the owner has reached their active delegate limit.
         """
         self._guard_owner(owner.user_public_id)
         bound_operator_public_id = self._resolve_operator_binding(owner, body)
@@ -927,7 +919,7 @@ class DelegateService:
 
     @staticmethod
     async def _guard_proliferation(session: AsyncSession, owner_public_id: str) -> None:
-        """Cap live delegates per operator at :data:`MAX_AI_DELEGATES_PER_OWNER`.
+        """Enforce the configured limit on live delegates per operator.
 
          Bounds the blast radius of a leaked
         operator session. Counts ONLY active (``is_active=True``)
@@ -980,10 +972,11 @@ class DelegateService:
             )
         )
         current_count = (await session.execute(count_stmt)).scalar_one()
-        if current_count >= MAX_AI_DELEGATES_PER_OWNER:
+        limit = await load_ai_principal_limit(session, DELEGATE_LIMIT)
+        if current_count >= limit:
             raise DelegateProliferationError(
                 f"Operator {owner_public_id} already owns {current_count} active "
-                f"AI delegates (limit {MAX_AI_DELEGATES_PER_OWNER}). Deactivate an "
+                f"AI delegates (limit {limit}). Deactivate an "
                 "existing delegate before creating a new one."
             )
 

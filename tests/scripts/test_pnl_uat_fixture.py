@@ -53,6 +53,7 @@ from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.seed.loader import run_seed
 from snapper.infrastructure.security.encryption import get_encryption_service
+from tests.conftest import _require_fresh_seed_fixture
 
 _ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 _ANCHOR = datetime(2026, 7, 22, 12, 0, tzinfo=UTC)
@@ -1019,6 +1020,17 @@ async def test_seed_rejects_a_database_behind_schema_head(
         "UPDATE settings SET updated_by = 'tester' WHERE key = 'live_trading_mode'",
         "UPDATE settings SET known_to = '2030-01-01 00:00:00+00:00' WHERE key = 'ui_origin'",
         "UPDATE settings SET value = 'not-a-token' WHERE key = 'gemini_api_key'",
+        "UPDATE settings SET value = '6' WHERE key = 'max_ai_researchers_per_owner'",
+        "UPDATE settings SET value = '101' WHERE key = 'live_wallet_max_exposure_eur'",
+        "DELETE FROM settings WHERE key = 'max_ai_delegates_per_owner'",
+        (
+            "UPDATE settings SET session_id = (SELECT session_id FROM settings "
+            "WHERE key = 'live_max_order_notional_eur') WHERE category = 'ai_integration'"
+        ),
+        (
+            "UPDATE settings SET session_id = (SELECT session_id FROM settings "
+            "WHERE key = 'max_ai_researchers_per_owner') WHERE key = 'live_wallet_max_exposure_eur'"
+        ),
         "UPDATE symbols SET base = 'XBT' WHERE native_symbol = 'BTC-USD'",
         (
             "UPDATE symbols SET known_to = '2030-01-01 00:00:00+00:00' "
@@ -1072,6 +1084,34 @@ async def test_seed_rejects_semantically_mutated_oss_baselines(
     if not statement.startswith("UPDATE symbols"):
         assert await _symbol_timestamps(oss_seeded_db_url) == before
     assert await _instrument_count(oss_seeded_db_url) == 0
+
+
+@pytest.mark.parametrize(
+    "setting_key",
+    [
+        "live_max_order_notional_eur",
+        "live_market_order_notional_buffer",
+        "max_ai_delegates_per_owner",
+        "max_ai_researchers_per_owner",
+        "live_wallet_max_exposure_eur",
+    ],
+)
+@pytest.mark.asyncio
+async def test_pytest_fixture_freshness_requires_each_migrated_setting(
+    oss_seeded_db_url: URL, setting_key: str
+) -> None:
+    """Verify the shared pytest guard rejects missing migration-owned settings.
+
+    Given: A fresh database seeded after applying migrations 0078, 0079 and 0080.
+    When: One of the five migration-owned settings is removed from the clone.
+    Then: The shared fixture guard rejects the mismatch in settings.
+    """
+    assert oss_seeded_db_url.database is not None
+    database_path = Path(oss_seeded_db_url.database)
+    _require_fresh_seed_fixture(database_path)
+    await _execute_sql(oss_seeded_db_url, f"DELETE FROM settings WHERE key = '{setting_key}'")
+    with pytest.raises(RuntimeError, match="stale or partial for settings"):
+        _require_fresh_seed_fixture(database_path)
 
 
 @pytest.mark.asyncio

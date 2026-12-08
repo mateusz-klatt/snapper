@@ -187,6 +187,7 @@ class DelegateListResponse(PayloadListResponse[Literal["delegate_list"], Delegat
     """List-delegates response envelope."""
 
     type: Literal["delegate_list"] = "delegate_list"
+    active_limit: int | None = Field(None, description="Per-owner limit for the management view")
 
 
 class DelegateCapsUpdateBody(StrictBody):

@@ -48,6 +48,7 @@ from snapper.auth.schemas.responses import LoginData
 from snapper.auth.schemas.responses import LoginResponse
 from snapper.auth.schemas.responses import RefreshData
 from snapper.auth.schemas.responses import RefreshResponse
+from snapper.auth.schemas.responses import UserDirectoryResponse
 from snapper.auth.schemas.responses import UserListResponse
 from snapper.auth.schemas.responses import UserResponse
 from snapper.auth.schemas.responses import WsTokenData
@@ -1174,7 +1175,7 @@ async def get_users(
     ],
     include_inactive: bool = False,
     as_of: datetime | None = None,
-) -> UserListResponse:
+) -> UserDirectoryResponse:
     """List all users in the system.
 
     Args:
@@ -1191,7 +1192,7 @@ async def get_users(
     users = await user_service.get_all_users(include_inactive=include_inactive, as_of=as_of)
     set_session_response_headers(response, current_user.role)
     sid, seq, pid, ts = _mint_provenance(request)
-    return UserListResponse(
+    return UserDirectoryResponse(
         session_id=sid,
         sequence_id=seq,
         public_id=pid,

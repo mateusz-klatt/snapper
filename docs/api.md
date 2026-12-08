@@ -524,7 +524,11 @@ List users. Requires `read:users` or the existing `manage:users` permission.
 | `include_inactive` | bool | Include deactivated users (default `false`) |
 | `as_of` | datetime | Optional point-in-time query timestamp |
 
-Returns `UserListResponse` with `payload` and `count`.
+Returns `UserDirectoryResponse` with `payload` and `count`. Each directory
+profile includes account `effective_permissions` before token downscoping and
+`has_active_delegate_registration`. The strategy reviewer picker requires
+that flag and `submit:ai_review_decision`. The delegate ID is omitted from the
+directory.
 
 ### Desk membership management
 
@@ -4868,6 +4872,8 @@ the same `PayloadResponse` envelope convention used by the auth routes
 above. List and detail reads require `read:ai_integration`; create, update,
 deactivate, and researcher provisioning require `manage:ai_integration`.
 Mutating routes also require CSRF for cookie-authenticated requests.
+The creator-owned list includes `active_limit` from
+`max_ai_delegates_per_owner` (default 10). Provisioning returns 409 at the limit.
 On create, omitted `operator_public_id` binds to the caller's
 `primary_operator_public_id` and returns 422 when no primary exists.
 Callers lacking effective `impersonate:operator` must choose one of their
@@ -4876,24 +4882,29 @@ that effective permission may bind explicitly to any operator.
 
 ## AI Researchers
 
-Researcher provisioning shares the `ai_integration_enabled` feature gate but
-uses a separate principal named permission set and cap from AI delegates.
+Researcher lifecycle routes share the `ai_integration_enabled` feature gate.
 
 | Route | Description |
 | ----- | ----------- |
-| `POST /api/ai-researchers` | Create a research-only principal and return its 90-day access JWT once |
+| `POST /api/ai-researchers` | Create a research-only principal and return its access JWT once |
+| `GET /api/ai-researchers` | List active researchers, with `active_limit` in the creator-owned management view |
+| `GET /api/ai-researchers/{researcher_public_id}` | Fetch one active researcher in the caller's read scope |
+| `POST /api/ai-researchers/{researcher_public_id}/deactivate` | Deactivate an owned researcher, revoke its tokens, and close sessions through the shared `admin.user_deactivated` flow |
 
-The route requires `manage:ai_integration`, plus CSRF for cookie
-authentication. The request is a `ResearcherCreateRequest` envelope whose
-payload contains `label` and an optional narrower `permissions` list. The
-`ai_researcher` named-set ceiling is exactly `read:market_data`,
+Read routes require `read:ai_integration`. Global read-only callers can see all
+active researchers. Other callers see the researchers they created.
+Unavailable or out-of-scope detail IDs return 404. List and detail responses
+include `token_expires_at` for the latest unrevoked access token, or null.
+Only the create response includes the raw token.
+
+Mutations require `manage:ai_integration` and CSRF for cookie authentication.
+Create accepts a `ResearcherCreateRequest` with `label` and an optional narrower
+`permissions` list. The `ai_researcher` permission ceiling is `read:market_data`,
 `read:market_views`, `submit:market_view`, `manage:self_account`, and
-`read:scope_grants`; a requested permission outside that set returns 422.
-
-At most two active researchers may be provisioned per owner. Researcher
-creation writes only the user identity and access-token inventory: it creates
-no trading caps, operator membership, or `ai_delegates` runtime row, and
-therefore cannot consume a delegate slot or enter consult admission accounting.
+`read:scope_grants`. A permission outside that set returns 422.
+The independent `max_ai_researchers_per_owner` setting defaults to 5.
+Provisioning returns 409 at the limit. Deactivation accepts an optional
+`ResearcherDeactivateRequest` envelope with a `reason` for the audit event.
 
 ## Paired Execution (operator surface)
 
