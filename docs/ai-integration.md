@@ -55,7 +55,7 @@ The `/api/mcp` sub-app is always mounted and gated by the
     and the `auditor` set can inspect integration state globally, without
     gaining a mutation. After authentication, the page reads
     `GET /api/settings/features` and renders the enabled or disabled state.
-    The MCP endpoint, `/api/ai-delegates/*`, and `/api/ai-researchers`
+    The MCP endpoint, `/api/ai-delegates/*`, and `/api/ai-researchers/*`
     return `503 feature_disabled` only when the flag is explicitly set to
     `false`.
 
@@ -212,7 +212,8 @@ wakes arrive on `ai_research.{round_public_id}.request` with an
 is durable even when the auxiliary wake is lost. The default
 `snapper-mcp watch` topic set includes this research root.
 
-Create one via `POST /api/ai-researchers` with a
+Open **AI Integration → Create researcher** and enter a label, or send
+`POST /api/ai-researchers` with a
 `ResearcherCreateRequest` envelope:
 
 ```json
@@ -230,8 +231,14 @@ Create one via `POST /api/ai-researchers` with a
 ```
 
 The response returns the researcher projection and its long-lived access token
-once. Each owner may have at most two active researchers, independently of the
-five-delegate cap. Provisioning persists only `users` and
+once. Copy the MCP configuration before closing the dialog. The researcher
+table shows your active count, limit, and token expiry. Open a researcher’s
+details to revoke its credentials and close its sessions.
+
+Settings control the limits independently. `max_ai_researchers_per_owner`
+defaults to 5 and `max_ai_delegates_per_owner` defaults to 10. Both accept
+integers from 1 to 50 and apply on the next creation attempt. Provisioning
+persists only `users` and
 `user_active_tokens` rows: no `user_trading_caps`, operator membership, or
 `ai_delegates` row is created, so researchers never enter consult admission
 accounting.
@@ -948,7 +955,7 @@ Delegate CRUD:
 | 403    | `Permission 'manage:ai_integration' required` | Token attempts delegate or researcher creation, delegate update, or delegate deactivation without the management permission |
 | 404    | `Delegate not found`                   | Unknown ID OR cross-tenant (no existence leak)              |
 | 409    | `Could not derive a unique username …` | Label slug collides 8+ times (pathological)                 |
-| 409    | `Operator … already owns N active AI delegates (limit 5)` | Integration owner hit the five-active-delegates cap; deactivate an existing delegate before creating another |
+| 409    | `Operator … already owns N active AI delegates (limit M)` | Integration owner hit the configured `max_ai_delegates_per_owner` cap; deactivate an existing delegate before creating another |
 | 422    | `Operator '<id>' is not in …`          | Caller without effective `impersonate:operator` picked `operator_public_id` outside its claim set |
 | 422    | `Caller has no primary operator …`     | No explicit operator and no primary → binding is ambiguous  |
 

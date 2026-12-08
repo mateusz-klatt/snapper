@@ -3,6 +3,7 @@
 from datetime import UTC
 from datetime import datetime
 from typing import cast
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
 
@@ -10,32 +11,43 @@ import bcrypt
 import pytest
 from fastapi import HTTPException
 from fastapi import Request
+from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.api.schemas.ai_delegates import DelegateCapsBody
 from snapper.api.schemas.ai_delegates import DelegateCreateBody
+from snapper.api.schemas.ai_delegates import DelegateDeactivateBody
 from snapper.api.schemas.ai_researchers import ResearcherCreateBody
 from snapper.api.schemas.ai_researchers import ResearcherCreateRequest
-from snapper.application.ai_delegates.service import MAX_AI_DELEGATES_PER_OWNER
+from snapper.api.schemas.ai_researchers import ResearcherDeactivateRequest
 from snapper.application.ai_delegates.service import DelegateProliferationError
 from snapper.application.ai_delegates.service import DelegateService
-from snapper.application.ai_researchers.service import MAX_AI_RESEARCHERS_PER_OWNER
 from snapper.application.ai_researchers.service import ResearcherProliferationError
 from snapper.application.ai_researchers.service import ResearcherService
+from snapper.auth.dependencies import require_authentication
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import hash_token
+from snapper.auth.user_service import UserAuthorityConflictError
+from snapper.auth.user_service import UserService
+from snapper.config.ai_principal_limits import DELEGATE_LIMIT
+from snapper.config.ai_principal_limits import RESEARCHER_LIMIT
+from snapper.config.ai_principal_limits import AiPrincipalLimit
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiDelegate
+from snapper.data.models import Setting
 from snapper.data.models import User
 from snapper.data.models import UserActiveToken
 from snapper.data.models import UserOperatorMembership
 from snapper.data.models import UserTradingCaps
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.server import ai_delegate_routes
 from snapper.server import ai_researcher_routes
 from snapper.server.app import create_app
 
@@ -375,12 +387,11 @@ class TestIndependentProvisioningCaps:
         self,
         repo: SQLAlchemyRepository,
     ) -> None:
-        """Given five delegates, two researchers remain independently available.
+        """Given a full delegate cap, researcher slots remain independently available.
 
-        Given: An owner already at the five-delegate cap.
-        When: It provisions two researchers and attempts a third.
-        Then: The first two succeed and only the researcher-specific cap rejects
-            the third request with 409.
+        Given: An owner already at the delegate cap.
+        When: It fills the researcher slots and attempts one more.
+        Then: Only the researcher-specific cap rejects the final request with 409.
         """
         owner_public_id = "owner-delegate-cap"
         await _seed_owner(repo, owner_public_id, owner_public_id)
@@ -388,11 +399,11 @@ class TestIndependentProvisioningCaps:
             repo,
             owner_public_id,
             UserRole.AI_DELEGATE,
-            MAX_AI_DELEGATES_PER_OWNER,
+            DELEGATE_LIMIT.default,
         )
         manager = _fresh_manager()
         service = ResearcherService(repo, manager)
-        for index in range(MAX_AI_RESEARCHERS_PER_OWNER):
+        for index in range(RESEARCHER_LIMIT.default):
             await service.create_researcher(
                 owner=_owner(owner_public_id),
                 body=ResearcherCreateBody(label=f"research-{index}"),
@@ -409,19 +420,18 @@ class TestIndependentProvisioningCaps:
                 _csrf=None,
             )
         assert exc.value.status_code == 409
-        assert f"limit {MAX_AI_RESEARCHERS_PER_OWNER}" in str(exc.value.detail)
+        assert f"limit {RESEARCHER_LIMIT.default}" in str(exc.value.detail)
 
     @pytest.mark.asyncio
     async def test_full_researcher_cap_does_not_consume_delegate_slots(
         self,
         repo: SQLAlchemyRepository,
     ) -> None:
-        """Given two researchers, the fifth delegate slot remains available.
+        """Given a full researcher cap, the last delegate slot remains available.
 
-        Given: An owner at the researcher cap with four active delegates.
+        Given: An owner at the researcher cap with one delegate slot available.
         When: It provisions two additional delegates.
-        Then: The fifth delegate succeeds and only the sixth hits the existing
-            delegate-specific cap.
+        Then: Only the second attempt hits the delegate-specific cap.
         """
         owner_public_id = "owner-researcher-cap"
         await _seed_owner(repo, owner_public_id, owner_public_id)
@@ -429,22 +439,22 @@ class TestIndependentProvisioningCaps:
             repo,
             owner_public_id,
             UserRole.AI_RESEARCHER,
-            MAX_AI_RESEARCHERS_PER_OWNER,
+            RESEARCHER_LIMIT.default,
         )
         await _seed_owned_users(
             repo,
             owner_public_id,
             UserRole.AI_DELEGATE,
-            MAX_AI_DELEGATES_PER_OWNER - 1,
+            DELEGATE_LIMIT.default - 1,
         )
         service = DelegateService(repo, _fresh_manager())
-        fifth = await service.create_delegate(
+        last = await service.create_delegate(
             owner=_owner(owner_public_id, "operator-cap"),
-            body=DelegateCreateBody(label="fifth", caps=DelegateCapsBody()),
+            body=DelegateCreateBody(label="last", caps=DelegateCapsBody()),
         )
-        assert fifth.delegate.is_active is True
+        assert last.delegate.is_active is True
         error_owner = _owner(owner_public_id, "operator-cap")
-        error_body = DelegateCreateBody(label="sixth", caps=DelegateCapsBody())
+        error_body = DelegateCreateBody(label="over-limit", caps=DelegateCapsBody())
         with pytest.raises(DelegateProliferationError):
             await service.create_delegate(
                 owner=error_owner,
@@ -461,7 +471,9 @@ def test_researcher_router_is_mounted_on_api_app() -> None:
     """
     app = create_app()
     researcher_path = app.openapi()["paths"]["/api/ai-researchers"]
-    assert set(researcher_path) == {"post"}
+    assert set(researcher_path) == {"get", "post"}
+    assert "get" in app.openapi()["paths"]["/api/ai-researchers/{researcher_public_id}"]
+    assert "post" in app.openapi()["paths"]["/api/ai-researchers/{researcher_public_id}/deactivate"]
 
 
 def test_researcher_proliferation_error_is_role_specific() -> None:
@@ -472,3 +484,267 @@ def test_researcher_proliferation_error_is_role_specific() -> None:
     Then: Researcher failures cannot be mistaken for delegate-cap failures.
     """
     assert not issubclass(ResearcherProliferationError, DelegateProliferationError)
+
+
+async def _write_limit(repo: SQLAlchemyRepository, setting: AiPrincipalLimit, value: str) -> None:
+    """Replace the limit's active fixture value to simulate a live configuration change."""
+    async with repo.session() as session:
+        existing = await session.scalar(select(Setting).where(Setting.key == setting.key))
+        if existing is None:
+            session.add(
+                Setting(
+                    key=setting.key,
+                    value=value,
+                    category="ai_integration",
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=datetime.now(UTC),
+                )
+            )
+        else:
+            existing.value = value
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_live_limits_are_read_by_provisioning_and_owner_lists(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Read both caps live, including an override applied after the services were created.
+
+    Given: Existing services with one active principal of each kind.
+    When: An operator lowers both limits to one and later raises them.
+    Then: Provisioning and list responses use the current setting.
+    """
+    owner = _owner("owner-live-limits")
+    await _seed_owner(repo, owner.user_public_id, owner.username)
+    token_manager = _fresh_manager()
+    researchers = ResearcherService(repo, token_manager)
+    delegates = DelegateService(repo, token_manager)
+    delegate_body = DelegateCreateBody(label="delegate")
+    researcher_body = ResearcherCreateBody(label="researcher")
+    await researchers.create_researcher(owner, researcher_body)
+    await delegates.create_delegate(owner, delegate_body)
+
+    await _write_limit(repo, RESEARCHER_LIMIT, "1")
+    await _write_limit(repo, DELEGATE_LIMIT, "1")
+    with pytest.raises(ResearcherProliferationError, match=r"limit 1"):
+        await researchers.create_researcher(owner, researcher_body)
+    with pytest.raises(DelegateProliferationError, match=r"limit 1"):
+        await delegates.create_delegate(owner, delegate_body)
+    assert (await ai_researcher_routes.list_researchers(_request(), owner, repo)).active_limit == 1
+    assert (await ai_delegate_routes.list_delegates(_request(), owner, repo)).active_limit == 1
+
+    await _write_limit(repo, RESEARCHER_LIMIT, "2")
+    await _write_limit(repo, DELEGATE_LIMIT, "invalid")
+    assert (await ai_delegate_routes.list_delegates(_request(), owner, repo)).active_limit == 10
+    await researchers.create_researcher(owner, researcher_body)
+    await delegates.create_delegate(owner, delegate_body)
+
+
+@pytest.mark.asyncio
+async def test_researcher_reads_expose_expiry_without_credentials(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """List and detail expose expiry for owned researchers without sharing their credentials.
+
+    Given: A researcher with an unrevoked access token and a delegate owned by the same caller.
+    When: The caller lists researchers, reads detail, and revokes the token.
+    Then: Only the researcher and its expiry are projected, and the expiry clears on revocation.
+    """
+    owner = _owner("owner-reader")
+    await _seed_owner(repo, owner.user_public_id, owner.username)
+    service = ResearcherService(repo, _fresh_manager())
+    created = await service.create_researcher(owner, ResearcherCreateBody(label="Market Data"))
+    researcher_id = created.researcher.public_id
+    await _seed_owned_users(repo, owner.user_public_id, UserRole.AI_DELEGATE, 1)
+    listing = await ai_researcher_routes.list_researchers(_request(), owner, repo)
+    detail = await ai_researcher_routes.get_researcher(_request(), researcher_id, owner, repo)
+    assert listing.count == 1
+    assert listing.active_limit == RESEARCHER_LIMIT.default
+    assert listing.payload == [detail.payload] == [created.researcher]
+    assert detail.payload.label == "marketdata"
+    assert detail.payload.token_expires_at is not None
+    assert "access_token" not in listing.model_dump_json()
+    assert created.access_token not in detail.model_dump_json()
+    async with repo.session() as session:
+        await session.execute(update(UserActiveToken).values(revoked_at=datetime.now(UTC)))
+        await session.commit()
+    assert (
+        await service.get_researcher(researcher_id, owner.user_public_id)
+    ).token_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_researcher_reads_enforce_creator_and_global_authority(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """An auditor has global read access only while their token carries the global capability.
+
+    Given: A researcher owned by another user and a globally authorized auditor.
+    When: The auditor lists and reads the researcher, then repeats using a scoped token.
+    Then: Only the global token sees the researcher, and another creator cannot deactivate it.
+    """
+    service = ResearcherService(repo, _fresh_manager())
+    created = await service.create_researcher(
+        _owner("owner-global"), ResearcherCreateBody(label="lab")
+    )
+    researcher_id = created.researcher.public_id
+    auditor = AuthPrincipal(username="audit", user_public_id="auditor-user", role=UserRole.AUDITOR)
+    global_list = await ai_researcher_routes.list_researchers(_request(), auditor, repo)
+    assert global_list.payload == [created.researcher]
+    assert global_list.active_limit is None
+    assert (
+        await ai_researcher_routes.get_researcher(_request(), researcher_id, auditor, repo)
+    ).payload == created.researcher
+
+    scoped = auditor.model_copy(
+        update={
+            "permissions": [Permission.READ_AI_INTEGRATION.value],
+            "permission_scope_version": 4,
+        }
+    )
+    assert (await ai_researcher_routes.list_researchers(_request(), scoped, repo)).payload == []
+    with pytest.raises(HTTPException) as error:
+        await ai_researcher_routes.get_researcher(_request(), researcher_id, scoped, repo)
+    assert error.value.status_code == 404
+    with pytest.raises(HTTPException) as error:
+        await ai_researcher_routes.deactivate_researcher(
+            _request(), researcher_id, None, _owner("other"), repo
+        )
+    assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_researcher_reads_reject_blank_owner(repo: SQLAlchemyRepository) -> None:
+    """Return 401 for a principal without a usable creator scope.
+
+    Given: A creator-scoped token with an empty user identifier.
+    When: The list and detail routes resolve the caller scope.
+    Then: Both return 401.
+    """
+    _fresh_manager()
+    with pytest.raises(HTTPException) as error:
+        await ai_researcher_routes.list_researchers(_request(), _owner(""), repo)
+    assert error.value.status_code == 401
+    with pytest.raises(HTTPException) as error:
+        await ai_researcher_routes.get_researcher(_request(), "missing", _owner(""), repo)
+    assert error.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_researcher_deactivation_revokes_token_publishes_event_and_frees_slot(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Use the user kill switch for token revocation and the session-closing broadcast.
+
+    Given: A live researcher occupying the only available slot.
+    When: The owner deactivates it with a rotation reason.
+    Then: The token is revoked, the deactivation event is sent, and a replacement fits.
+    """
+    owner = _owner("owner-revoke")
+    await _seed_owner(repo, owner.user_public_id, owner.username)
+    await _write_limit(repo, RESEARCHER_LIMIT, "1")
+    manager = _fresh_manager()
+    researcher_service = ResearcherService(repo, manager)
+    created = await researcher_service.create_researcher(
+        owner, ResearcherCreateBody(label="rotate")
+    )
+    researcher_id = created.researcher.public_id
+    service = UserService()
+    service.repository = repo
+    publisher = AsyncMock(spec=MessagePublisher)
+    service.set_msg_publisher(publisher)
+    now = datetime.now(UTC)
+    body = ResearcherDeactivateRequest(
+        session_id=str(uuid7()),
+        sequence_id=1,
+        public_id=str(uuid7()),
+        timestamp=now,
+        payload=DelegateDeactivateBody(reason="Rotation"),
+    )
+
+    result = await ai_researcher_routes.deactivate_researcher(
+        _request(), researcher_id, body, owner, repo
+    )
+
+    assert result.payload.is_active is False
+    assert result.payload.token_expires_at is None
+    assert (await ai_researcher_routes.list_researchers(_request(), owner, repo)).payload == []
+    with pytest.raises(HTTPException) as missing:
+        await ai_researcher_routes.get_researcher(_request(), researcher_id, owner, repo)
+    assert missing.value.status_code == 404
+    outcome = await manager.verify_token_with_reason(
+        created.access_token, repo, expected_token_type=TOKEN_TYPE_ACCESS
+    )
+    assert outcome.claims is None
+    publisher.send.assert_awaited_once()
+    topic, event = publisher.send.await_args.args
+    assert topic == "admin.user_deactivated"
+    assert event.user_public_id == researcher_id
+    assert event.reason == "Rotation"
+    replacement = await researcher_service.create_researcher(
+        owner, ResearcherCreateBody(label="replacement")
+    )
+    assert replacement.researcher.is_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_researcher_deactivation_handles_concurrent_user_changes(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, conflict: bool
+) -> None:
+    """Map a vanished current user to 404 and a conflicting authority update to 409.
+
+    Given: The target researcher is active when ownership is checked.
+    When: The shared kill switch encounters a missing row or an authority conflict.
+    Then: The route maps the result to 404 or 409.
+    """
+    service = ResearcherService(repo, _fresh_manager())
+    owner = _owner("owner-race")
+    created = await service.create_researcher(owner, ResearcherCreateBody(label="race"))
+    deactivation = AsyncMock(return_value=False)
+    if conflict:
+        deactivation.side_effect = UserAuthorityConflictError("authority changed")
+    monkeypatch.setattr(UserService, "deactivate_user", deactivation)
+    with pytest.raises(HTTPException) as error:
+        await ai_researcher_routes.deactivate_researcher(
+            _request(), created.researcher.public_id, None, owner, repo
+        )
+    assert error.value.status_code == (409 if conflict else 404)
+    deactivation.assert_awaited_once_with(created.researcher.public_id, None)
+
+
+def test_researcher_http_checks_permissions_csrf_and_feature_flag() -> None:
+    """Apply the integration permission, CSRF, and feature checks on the mounted endpoints.
+
+    Given: The researcher APIs mounted with a controlled caller and feature flag.
+    When: Callers lack permission or CSRF, or the feature is disabled.
+    Then: The routes reject the requests before accessing researcher state.
+    """
+    app = create_app()
+    principal = _owner("researcher-http-owner")
+
+    def current_principal() -> AuthPrincipal:
+        """Return the identity for the next request."""
+        return principal
+
+    app.dependency_overrides[require_authentication] = current_principal
+    client = TestClient(app)
+    path = "/api/ai-researchers/unknown/deactivate"
+    bearer = {"Authorization": "Bearer synthetic-test-token"}
+
+    csrf = client.post(path)
+    assert csrf.status_code == 403
+    assert csrf.json()["detail"] == "CSRF token required"
+    principal = principal.model_copy(update={"role": UserRole.AUDITOR})
+    assert client.post(path, headers=bearer).status_code == 403
+    principal = principal.model_copy(update={"role": UserRole.AI_RESEARCHER})
+    assert client.get("/api/ai-researchers", headers=bearer).status_code == 403
+    assert client.get("/api/ai-researchers/unknown", headers=bearer).status_code == 403
+    principal = _owner("researcher-http-owner")
+    app.state.settings_service = MagicMock()
+    app.state.settings_service.get_setting.return_value = False
+    assert client.get("/api/ai-researchers", headers=bearer).status_code == 503
+    assert client.get("/api/ai-researchers/unknown", headers=bearer).status_code == 503
+    assert client.post(path, headers=bearer).status_code == 503

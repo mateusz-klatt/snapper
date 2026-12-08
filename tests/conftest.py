@@ -705,6 +705,26 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                 1,
             )
             for setting in profile.settings
+        )
+        + Counter(
+            {
+                (
+                    "max_ai_delegates_per_owner",
+                    "10",
+                    "ai_integration",
+                    "Maximum active AI delegates per owner (1–50).",
+                    0,
+                    1,
+                ): 1,
+                (
+                    "max_ai_researchers_per_owner",
+                    "5",
+                    "ai_integration",
+                    "Maximum active AI researchers per owner (1–50).",
+                    0,
+                    1,
+                ): 1,
+            }
         ),
         "grants": Counter({(0, 0): 1}),
         "alembic_heads": expected_heads,
