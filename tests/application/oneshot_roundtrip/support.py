@@ -21,8 +21,10 @@ from snapper.application.oneshot_roundtrip.venue import VenueObservation
 from snapper.application.oneshot_roundtrip.venue import _buy_key
 from snapper.application.oneshot_roundtrip.venue import _buy_prefix
 from snapper.application.oneshot_roundtrip.venue import _key
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.data.models import Candle
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
@@ -202,8 +204,34 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
     symbol_id = str(uuid7())
     instrument_id = str(uuid7())
     credential_id = str(uuid7())
+    observed_at = datetime.now(UTC)
+    risk_settings = [
+        Setting(
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=NOW,
+            key=key,
+            value=value,
+            category="risk",
+        )
+        for key, value in LIVE_NOTIONAL_DEFAULTS.items()
+    ]
     await persist(
         repository,
+        *risk_settings,
+        Candle(
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=observed_at,
+            instrument_public_id=instrument_id,
+            timeframe="1m",
+            open_at=observed_at.replace(second=0, microsecond=0),
+            open=65_000.0,
+            high=65_000.0,
+            low=65_000.0,
+            close=65_000.0,
+            volume=1.0,
+        ),
         Symbol(
             public_id=symbol_id,
             session_id=str(uuid7()),

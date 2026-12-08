@@ -13,6 +13,9 @@ from unittest.mock import patch
 import pytest
 
 from scripts.test_live_orders import EXCHANGE_RUNNERS
+from scripts.test_live_orders import LiveOrderProbe
+from scripts.test_live_orders import ProbeSettings
+from scripts.test_live_orders import _submit_live_order
 from scripts.test_live_orders import emit
 from scripts.test_live_orders import get_settings
 from scripts.test_live_orders import main
@@ -21,43 +24,51 @@ from scripts.test_live_orders import run_kraken_spot
 from scripts.test_live_orders import run_walutomat
 from scripts.test_live_orders import safe_get_ticker
 from scripts.test_live_orders import snapshot_to_dict
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 
-LiveRunner = Callable[[SimpleNamespace, list[str] | None], Awaitable[None]]
+LiveRunner = Callable[[ProbeSettings, list[str] | None], Awaitable[None]]
 
 
-def _make_settings(**overrides: str) -> SimpleNamespace:
+def _make_settings(**overrides: str) -> ProbeSettings:
     """Create mock settings with optional API keys.
 
     Args:
         **overrides: Key-value pairs to override defaults.
 
     Returns:
-        SimpleNamespace with exchange credentials.
+        Credentials and a passthrough policy for scenario transport tests.
     """
-    defaults = {
-        "kraken_api_key": "",
-        "kraken_api_secret": "",
-        "kraken_futures_api_key": "",
-        "kraken_futures_api_secret": "",
-        "walutomat_api_key": "",
-        "walutomat_private_key": "",
-    }
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+
+    async def transport(
+        _exchange: str, client: ExchangeClientBase, request: ExchangeOrderRequest
+    ) -> ExchangeOrderSnapshot:
+        """Forward admitted orders to the scenario's mock client."""
+        return await client.create_order(request)
+
+    settings = ProbeSettings(
+        live_orders=MagicMock(spec=LiveOrderProbe, submit=AsyncMock(side_effect=transport))
+    )
+    for key, value in overrides.items():
+        setattr(settings, key, value)
+    return settings
 
 
 def _make_ticker(symbol: str, bid: float, ask: float) -> TickerSnapshot:
@@ -204,7 +215,7 @@ def _assert_ids_unique_and_well_formed(client: MagicMock, expected_count: int) -
 
 async def _run_with_client(
     runner: LiveRunner,
-    settings: SimpleNamespace,
+    settings: ProbeSettings,
     client_patch_target: str,
     client: MagicMock,
     scenarios: list[str] | None,
@@ -1240,11 +1251,14 @@ def test_main_runs_without_keys() -> None:
             new_callable=AsyncMock,
             return_value=mock_settings,
         ),
-        patch("sys.argv", ["test_live_orders.py"]),
+        patch("sys.argv", ["test_live_orders.py", "--allow-live-orders"]),
         patch(
             "scripts.test_live_orders.get_settings_service",
             new_callable=AsyncMock,
-            return_value=MagicMock(get_setting=MagicMock(return_value=False)),
+            return_value=MagicMock(
+                get_setting=MagicMock(return_value=False),
+                get_setting_fresh=AsyncMock(return_value="enabled"),
+            ),
         ),
     ):
         result = main()
@@ -1265,10 +1279,132 @@ def test_main_unknown_exchange() -> None:
             new_callable=AsyncMock,
             return_value=mock_settings,
         ),
-        patch("sys.argv", ["test_live_orders.py", "nonexistent"]),
+        patch("sys.argv", ["test_live_orders.py", "--allow-live-orders", "nonexistent"]),
     ):
         result = main()
     assert result == 1
+
+
+def test_main_requires_explicit_live_flag_before_bootstrap() -> None:
+    """Keep accidental script startup away from credentials and venues.
+
+    Given: A normal invocation without the operator flag.
+    When: The script starts.
+    Then: It exits nonzero before reading bootstrap settings.
+    """
+    with (
+        patch("sys.argv", ["test_live_orders.py", "kraken", "passive_buy"]),
+        patch("scripts.test_live_orders.get_bootstrap_settings") as bootstrap,
+    ):
+        assert main() == 1
+    bootstrap.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["halted", "reduce_only", None])
+def test_main_checks_live_mode_before_credentials(mode: str | None) -> None:
+    """Block probes while the live interlock is closed.
+
+    Given: The operator flag and a stored mode that does not admit submits.
+    When: The script initializes.
+    Then: It returns nonzero before loading credentials.
+    """
+    with (
+        patch("sys.argv", ["test_live_orders.py", "--allow-live-orders"]),
+        patch("scripts.test_live_orders.get_repository"),
+        patch(
+            "scripts.test_live_orders.get_settings_service",
+            return_value=MagicMock(get_setting_fresh=AsyncMock(return_value=mode)),
+        ),
+        patch("scripts.test_live_orders.get_settings", new_callable=AsyncMock) as credentials,
+    ):
+        assert main() == 1
+    credentials.assert_not_awaited()
+
+
+def _probe_request(price: float = 25_000.0) -> ExchangeOrderRequest:
+    """Build a live limit with a quantity of one thousandth of a base unit."""
+    return ExchangeOrderRequest(
+        symbol="BTC-EUR",
+        side=OrderSideEnum.SELL,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=0.001,
+        price=price,
+        client_order_id="test-probe",
+    )
+
+
+def _probe_policy(exchange: str = "kraken") -> tuple[LiveOrderProbe, MagicMock, AsyncMock]:
+    """Supply current instrument and risk settings for an isolated live probe."""
+    repository = MagicMock(
+        get_instrument_public_id_by_symbol=AsyncMock(return_value="btc-eur"),
+        get_instrument_spec=AsyncMock(return_value={"lot_size": 0.00000001}),
+        get_active_setting_value=AsyncMock(return_value=("25", False)),
+        get_active_instrument_valuation_metadata=AsyncMock(
+            return_value={"exchange": exchange, "base": "BTC", "quote": "EUR", "spec": None}
+        ),
+    )
+    mode = AsyncMock(return_value="enabled")
+    return LiveOrderProbe(repository, MagicMock(get_setting_fresh=mode)), repository, mode
+
+
+async def test_direct_runner_cannot_submit_without_operator_policy() -> None:
+    """Refuse a direct runner call that lacks the CLI permission.
+
+    Given: A probe request without an authorized live policy.
+    When: The common runner submit helper is called.
+    Then: The client is never consulted.
+    """
+    client = AsyncMock(spec=ExchangeClientBase)
+    with pytest.raises(LiveSubmitRefusalError, match="--allow-live-orders"):
+        await _submit_live_order(ProbeSettings(), "kraken", client, _probe_request())
+    client.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "walutomat"])
+async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(exchange: str) -> None:
+    """Apply the shared live cap and repeat the mode read after pricing.
+
+    Given: A probe at EUR 25, one above the cap, and a later halt.
+    When: Each request reaches the common submit policy.
+    Then: Only the admitted request reaches the mocked venue.
+    """
+    policy, _, mode = _probe_policy(exchange)
+    client = AsyncMock(spec=ExchangeClientBase)
+    await policy.submit(exchange, client, _probe_request())
+    call = client.create_order.await_args
+    assert call is not None
+    assert call.args[0].enforce_notional_bound is (exchange == "kraken")
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await policy.submit(exchange, client, _probe_request(25_000.1))
+    mode.return_value = "halted"
+    with pytest.raises(LiveSubmitRefusalError, match="live_trading_mode_blocks_submit"):
+        await policy.submit(exchange, client, _probe_request())
+    assert mode.await_count == 2
+    client.create_order.assert_awaited_once()
+
+
+@pytest.mark.parametrize("missing", ["instrument", "mode", "wire-price"])
+async def test_probe_refuses_broken_submit_evidence(missing: str) -> None:
+    """Refuse unproven instrument, mode, or wire evidence.
+
+    Given: An opted-in probe with an unavailable document or unsafe wire limit.
+    When: The script verifies admission for the order.
+    Then: It surfaces the relevant stable refusal.
+    """
+    policy, repository, mode = _probe_policy()
+    client = AsyncMock(spec=ExchangeClientBase)
+    if missing == "instrument":
+        repository.get_instrument_public_id_by_symbol.side_effect = TimeoutError
+    elif missing == "mode":
+        mode.side_effect = TimeoutError
+    else:
+        client.create_order.side_effect = OrderLimitPriceUnconfirmedError("rounds up")
+    code = (
+        "live_trading_mode_unavailable" if missing == "mode" else LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    )
+    with pytest.raises((LiveSubmitRefusalError, OrderNotionalWireBoundError), match=code):
+        await policy.submit("kraken", client, _probe_request())
+    assert client.create_order.await_count == int(missing == "wire-price")
 
 
 def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1280,7 +1416,7 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
     """
 
     async def failing_runner(
-        settings: SimpleNamespace,
+        settings: ProbeSettings,
         scenarios: list[str] | None = None,
     ) -> None:
         """Raise an exception after verifying forwarded arguments."""
@@ -1298,7 +1434,7 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
             return_value=mock_settings,
         ),
         patch("scripts.test_live_orders.EXCHANGE_RUNNERS", {"kraken": failing_runner}),
-        patch("sys.argv", ["test_live_orders.py", "kraken", "passive_buy"]),
+        patch("sys.argv", ["test_live_orders.py", "kraken", "passive_buy", "--allow-live-orders"]),
         patch("scripts.test_live_orders.get_settings_service", new_callable=AsyncMock) as load_db,
         patch(
             "scripts.test_live_orders.initialize_executor_egress",
@@ -1306,6 +1442,7 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
             return_value=True,
         ) as initialize_egress,
     ):
+        load_db.return_value.get_setting_fresh = AsyncMock(return_value="enabled")
         result = main()
     initialize_egress.assert_awaited_once_with(load_db.return_value)
     assert result == 1

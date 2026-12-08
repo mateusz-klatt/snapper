@@ -516,7 +516,9 @@ through the Settings API/UI:
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `ai_integration_enabled` | `true` | Feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers`; `false` returns `503 {"error_code":"feature_disabled"}` from `/api/mcp` and hides AI integration in the frontend |
+| `ai_integration_enabled` | `true` | Feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers/*`; `false` returns `503 {"error_code":"feature_disabled"}` from `/api/mcp` and hides AI integration in the frontend |
+| `max_ai_delegates_per_owner` | `10` | Maximum active AI delegates per creator, including OAuth-created delegates. Integer from 1 to 50. |
+| `max_ai_researchers_per_owner` | `5` | Maximum active AI researchers per creator. Integer from 1 to 50. |
 | `feed_egress_enabled` | `false` | Load each feed publisher’s process-local VPN routes at startup. Public feeds wait when an eligible route is unavailable. |
 | `public_direct_allowed` | `false` | Dev hosts only. The JSON boolean `true` permits a direct public reservation when no public VPN is usable. Production never sets this. Hosts without an `egress_pool` wait for a VPN route unless the dev opt-in is enabled. |
 | `executor_egress_via_vpn_pool` | `false` | The JSON boolean `true` prefers the VPN for executor traffic. If no VPN route can be reserved, the executor uses the private whitelisted route. A proven VPN connection-setup failure permits one private HTTP attempt. Restart executors after changing this setting. |
@@ -536,6 +538,15 @@ through the Settings API/UI:
 | `rest_circuit_reset_timeout` | `30` | Seconds before the REST circuit attempts reset |
 | `zmq_heartbeat_interval_ms` | `1000` | ZMQ heartbeat interval |
 | `recon_balance_threshold` | `1.0` | Absolute balance mismatch threshold for reconciliation warnings |
+
+Migration `0079` adds both limit settings under `ai_integration` in Settings.
+The migration owns the initial rows and preserves existing values on upgrade.
+Fresh databases receive these rows before `db-seed` applies the profile.
+Downgrading to `0078` deletes both settings and their version history, including
+operator edits. Re-upgrading to `0079` recreates the defaults.
+Changes apply on the next provisioning attempt. Lowering a limit leaves existing
+principals active. Deactivation frees a slot, and removing a limit setting
+restores its default.
 
 The API, feed publishers, and snapshot commands read `public_direct_allowed`
 as a standalone DB setting at startup. Only the JSON boolean `true` enables
@@ -573,6 +584,8 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | Key | Default | Description |
 | --- | ------- | ----------- |
 | `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. |
+| `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
+| `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 
 The executor interlock (`src/snapper/messaging/executors/base.py`) reads
 this setting fresh from the database on every non-paper submit — never
@@ -591,6 +604,31 @@ gets a durable `order_interlock_blocked` disposition and is then
 REJECTED, so a replayed frame can never execute after the mode later
 flips to `enabled`. Flipping to `enabled` is an explicit operator
 money-risk action.
+
+The database migration installs the two notional settings in the `risk`
+category. Live admission reads the applicable values fresh. A limit order
+uses the executable quantity and limit price. A market order uses the
+executable quantity and the latest one-minute mark increased by the
+configured buffer. The buffer defines the admission estimate. Actual
+market fills can exceed it. USD-quoted orders use fresh USD/EUR FX evidence.
+The mark and FX evidence may be at most five minutes old, measured from
+the end of the source interval or the current time for an open interval.
+
+The cap applies to the full notional after lot sizing, including leveraged
+orders, implicit shorts, and automated closes. Live orders with missing
+or invalid settings, unsupported terms, unavailable evidence, or a bound
+above the cap are refused with `live_order_notional_cap_exceeded`. A human
+or delegate also needs an active caps row with at least one configured
+submit cap, otherwise admission returns `live_caps_row_required`. The
+executor repeats these checks and records its refusal before publishing
+REJECTED. Paper venues are exempt from these live checks.
+
+The standalone `scripts/test_live_orders.py` probe requires
+`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
+proven EUR notional bound for each submit. It rejects orders whose
+instrument or price evidence cannot support the shared valuation.
+Walutomat verifies both signed form operands before sending. Kraken
+spot verifies CCXT volume and limit-price formatting before AddOrder.
 
 The one-shot round trip reads this same row. It claims a buy only while the
 mode is `enabled`. If the mode changes, or a halt is recorded for that

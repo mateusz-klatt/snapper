@@ -50,6 +50,8 @@ from snapper.auth.tokens import PermissionScopeError
 from snapper.auth.tokens import get_token_manager
 from snapper.auth.user_service import UserAuthorityConflictError
 from snapper.auth.user_service import get_user_service
+from snapper.config.ai_principal_limits import DELEGATE_LIMIT
+from snapper.config.ai_principal_limits import load_ai_principal_limit
 from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.dependencies import get_repository_dependency
@@ -252,6 +254,7 @@ async def list_delegates(
     operator memberships. Deactivated delegates drop out of every view.
     """
     service = _build_service(repo)
+    active_limit = None
     try:
         effective_permissions = get_effective_permissions(
             owner.role,
@@ -260,6 +263,8 @@ async def list_delegates(
         )
         if Permission.MANAGE_AI_INTEGRATION in effective_permissions:
             delegates = await service.list_delegates(owner_public_id=owner.user_public_id)
+            async with repo.session() as session:
+                active_limit = await load_ai_principal_limit(session, DELEGATE_LIMIT)
         elif has_global_read_permission(
             owner.role, owner.permissions, owner.permission_scope_version
         ):
@@ -278,6 +283,7 @@ async def list_delegates(
         timestamp=datetime.now(UTC),
         payload=delegates,
         count=len(delegates),
+        active_limit=active_limit,
     )
 
 

@@ -40,7 +40,10 @@ from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.data.repository import read_loaded_credential_witness
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.messaging.executors.base import _fee_breakdown_payload
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -945,27 +948,30 @@ async def test_executor_limit_refusal_fences_redelivery(
 
 
 async def test_executor_limit_refusal_without_journal_repository(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    repo: SQLAlchemyRepository,
 ) -> None:
     """Keep a price refusal unconfirmed when the journal cannot accept its proof.
 
     Given: A submit adapter that reports a local price refusal without a journal repository.
-    When: The executor asks for a durable disposition of that refusal.
+    When: The executor asks for a durable disposition of that one-shot refusal.
     Then: The original refusal is chained to the command-material error.
     """
     executor = _executor(repo)
     executor.repository = None
     error = OrderLimitPriceUnconfirmedError("price increment changed")
-    assert executor.exchange_client is not None
-    monkeypatch.setattr(executor.exchange_client, "create_order", AsyncMock(side_effect=error))
-    monkeypatch.setattr(executor, "_require_consistent_command_material", AsyncMock())
-    monkeypatch.setattr(
-        "snapper.messaging.executors.base.product_execution_refusal", lambda *_args: None
+    request = ExchangeOrderRequest(
+        symbol=INSTRUMENT,
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=float(QUANTITY),
+        price=100,
+        client_order_id="price-refused",
+        preserve_limit_price=True,
     )
     with pytest.raises(
         TradeCommandMaterialUnavailableError, match="oneshot_limit_refusal_unavailable"
     ) as refusal:
-        await executor._execute_live_order(_order_for("price-refused"))
+        await executor._record_unconfirmed_limit(request, error)
     assert refusal.value.__cause__ is error
 
 

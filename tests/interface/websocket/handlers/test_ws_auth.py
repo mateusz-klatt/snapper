@@ -58,6 +58,7 @@ from snapper.auth.schemas.requests import UpdateUserBody
 from snapper.auth.schemas.requests import UpdateUserRequest
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.auth.schemas.tokens import TokenPair
+from snapper.auth.schemas.user import UserDirectoryProfile
 from snapper.auth.schemas.user import UserProfile
 from snapper.auth.schemas.websocket import WebSocketAuthMessage
 from snapper.auth.schemas.websocket import WebSocketAuthResponse
@@ -144,17 +145,17 @@ class _TestZmqBridge:
         topics: list[str],
         expected_connection_generation: int | None = None,
         authority_is_current: Callable[[], bool] | None = None,
-    ) -> bool:
+    ) -> list[str] | None:
         """Record subscriptions while honoring the production authority guard."""
         if expected_connection_generation is not None and expected_connection_generation < 1:
-            return False
+            return None
         if authority_is_current is not None and not authority_is_current():
-            return False
+            return None
         client_topics = self.client_subscriptions.setdefault(websocket, set())
         for topic in topics:
             client_topics.add(topic)
             self.topic_subscriptions.setdefault(topic, set()).add(websocket)
-        return authority_is_current is None or authority_is_current()
+        return topics if authority_is_current is None or authority_is_current() else None
 
     async def remove_subscription(self, websocket: WebSocket, topics: list[str]) -> None:
         """Remove subscriptions from in-memory state."""
@@ -2447,13 +2448,13 @@ class BridgeStub:
 
     def __init__(self) -> None:
         """Initialize the instance."""
-        self.added: list[tuple[Any, list[str]]] = []
+        self.added: list[tuple[object, list[str]]] = []
         self.removed: list[tuple[Any, list[str]]] = []
 
-    async def add_subscription(self, websocket: Any, topics: list[str]) -> bool:
+    async def add_subscription(self, websocket: object, topics: list[str]) -> list[str]:
         """Record subscription addition."""
         self.added.append((websocket, topics))
-        return True
+        return topics
 
     async def remove_subscription(self, websocket: Any, topics: list[str]) -> None:
         """Record subscription removal."""
@@ -3696,7 +3697,7 @@ class StubUserService:
         """Initialize the instance."""
         self.authenticated_user: UserProfile | None = None
         self.user_by_id: UserProfile | None = None
-        self.all_users: list[UserProfile] = []
+        self.all_users: list[UserDirectoryProfile] = []
         self.created_users: list[dict[str, Any]] = []
         self.create_user_result: UserProfile | None = None
         self.create_user_error: Exception | None = None
@@ -3747,7 +3748,7 @@ class StubUserService:
         self,
         include_inactive: bool = False,
         as_of: datetime | None = None,
-    ) -> list[UserProfile]:
+    ) -> list[UserDirectoryProfile]:
         """Get all users."""
         return self.all_users
 
@@ -5096,7 +5097,7 @@ def test_get_current_user_info(
 
 
 @pytest.mark.asyncio()
-async def test_get_users_returns_response(monkeypatch: Any) -> None:
+async def test_get_users_returns_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Get users returns list of all users.
 
     Given: A user service with two users,
@@ -5105,7 +5106,7 @@ async def test_get_users_returns_response(monkeypatch: Any) -> None:
     """
     stub_service = StubUserService()
     stub_service.all_users = [
-        UserProfile(
+        UserDirectoryProfile(
             session_id="test-sid",
             sequence_id=1,
             public_id="test-pid",
@@ -5113,8 +5114,9 @@ async def test_get_users_returns_response(monkeypatch: Any) -> None:
             username="alice",
             role=UserRole.ADMIN,
             created_at=datetime.now(UTC),
+            has_active_delegate_registration=False,
         ),
-        UserProfile(
+        UserDirectoryProfile(
             session_id="test-sid",
             sequence_id=1,
             public_id="test-pid",
@@ -5122,13 +5124,14 @@ async def test_get_users_returns_response(monkeypatch: Any) -> None:
             username="bob",
             role=UserRole.OPERATOR,
             created_at=datetime.now(UTC),
+            has_active_delegate_registration=False,
         ),
     ]
     monkeypatch.setattr(routes, "get_user_service", lambda: stub_service)
     result = await routes.get_users(
         request=_make_rest_request(),
         response=Response(),
-        current_user=stub_service.all_users[0],
+        current_user=AuthPrincipal(username="alice", role=UserRole.ADMIN),
         include_inactive=False,
     )
     assert result.count == 2

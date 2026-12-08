@@ -108,12 +108,14 @@ class MACDCrossover(BaseStrategy):
         if last_hist is None:
             return None
         if last_hist <= 0 and hist > 0:
-            return StrategySignal(
-                instrument=instrument,
-                side=TradeSideEnum.BUY,
-                strength=min(abs(hist) * 10, 1.0),
-                price=current_price,
-                reason=f"MACD bull cross (hist={hist:.4f}, fast={self.fast}, slow={self.slow}, signal={self.signal_period})",
+            return self._size_entry_signal(
+                StrategySignal(
+                    instrument=instrument,
+                    side=TradeSideEnum.BUY,
+                    strength=min(abs(hist) * 10, 1.0),
+                    price=current_price,
+                    reason=f"MACD bull cross (hist={hist:.4f}, fast={self.fast}, slow={self.slow}, signal={self.signal_period})",
+                )
             )
         if last_hist >= 0 and hist < 0:
             reason = (
@@ -124,12 +126,14 @@ class MACDCrossover(BaseStrategy):
                 return self.emit_flat(
                     instrument, f"{reason} — long_only flatten (P6)", current_price
                 )
-            return StrategySignal(
-                instrument=instrument,
-                side=TradeSideEnum.SELL,
-                strength=min(abs(hist) * 10, 1.0),
-                price=current_price,
-                reason=reason,
+            return self._size_entry_signal(
+                StrategySignal(
+                    instrument=instrument,
+                    side=TradeSideEnum.SELL,
+                    strength=min(abs(hist) * 10, 1.0),
+                    price=current_price,
+                    reason=reason,
+                )
             )
         return None
 

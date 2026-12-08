@@ -55,7 +55,7 @@ The `/api/mcp` sub-app is always mounted and gated by the
     and the `auditor` set can inspect integration state globally, without
     gaining a mutation. After authentication, the page reads
     `GET /api/settings/features` and renders the enabled or disabled state.
-    The MCP endpoint, `/api/ai-delegates/*`, and `/api/ai-researchers`
+    The MCP endpoint, `/api/ai-delegates/*`, and `/api/ai-researchers/*`
     return `503 feature_disabled` only when the flag is explicitly set to
     `false`.
 
@@ -212,7 +212,8 @@ wakes arrive on `ai_research.{round_public_id}.request` with an
 is durable even when the auxiliary wake is lost. The default
 `snapper-mcp watch` topic set includes this research root.
 
-Create one via `POST /api/ai-researchers` with a
+Open **AI Integration → Create researcher** and enter a label, or send
+`POST /api/ai-researchers` with a
 `ResearcherCreateRequest` envelope:
 
 ```json
@@ -230,11 +231,17 @@ Create one via `POST /api/ai-researchers` with a
 ```
 
 The response returns the researcher projection and its long-lived access token
-once. Each owner may have at most two active researchers, independently of the
-five-delegate cap. Provisioning persists only `users` and
-`user_active_tokens` rows: no `user_trading_caps`, operator membership, or
-`ai_delegates` row is created, so researchers never enter consult admission
-accounting.
+once. Copy the MCP configuration before closing the dialog. The researcher
+table shows your active count, limit, and token expiry. Open a researcher’s
+details to revoke its credentials and close its sessions.
+
+Settings control the limits independently. `max_ai_researchers_per_owner`
+defaults to 5 and `max_ai_delegates_per_owner` defaults to 10. Both accept
+integers from 1 to 50 and apply on the next creation attempt. If a setting
+row is absent, its default cap applies. Provisioning persists only `users`
+and `user_active_tokens` rows: no `user_trading_caps`, operator membership,
+or `ai_delegates` row is created, so researchers never enter consult
+admission accounting.
 
 ---
 
@@ -253,10 +260,17 @@ switch. The 90-day `exp` is a ceiling, not a commitment; integration owners
 are expected to rotate delegate tokens on the cadence that fits
 their key-management hygiene.
 
-Researcher tokens use the same active-token inventory and shared user
-deactivation enforcement. The dedicated researcher surface currently provisions
-principals only; a caller with `manage:users` uses the standard user-deactivation
-route to revoke one.
+Use `GET /api/ai-researchers` to list active researchers and
+`GET /api/ai-researchers/{id}` to read one. Both routes require
+`read:ai_integration` and return researcher details and token expiry.
+The access token itself is available only in the creation response.
+
+To revoke a researcher you created, use **Revoke** in its AI Integration
+detail view or call `POST /api/ai-researchers/{id}/deactivate` with
+`manage:ai_integration`. The shared user-deactivation flow marks the
+researcher inactive, revokes its access tokens, and publishes
+`admin.user_deactivated` to close active sessions. A deactivated researcher
+drops out of the active list and frees a slot for its owner.
 
 ---
 
@@ -670,6 +684,25 @@ to `caps_enforcer_getter` at registration.
     by the caps enforcer (the underlying review-decision path does
     its own SCD2 close-and-insert + bus fanout).
 
+| Wake recovery tool | Required permission | Result |
+| --- | --- | --- |
+| `list_pending_ai_reviews(limit=10)` | `submit:ai_review_decision` | `details.reviews`, up to 50 CONSULT reviews in deadline order. Each item includes the review, strategy, wallet, and instrument public IDs, side, strength, the WebSocket consult's `signal_envelope` and `instrument_metadata`, `created_at`, and `deadline`. |
+| `list_pending_research_rounds(limit=5)` | `submit:market_view` | `details.rounds`, up to 20 rounds in creation order. Each item includes `round_public_id`, `trigger`, `created_at`, `expires_at`, and `superseded`. |
+
+Both tools require a positive integer limit and return a successful empty
+list when no work is eligible. Review discovery uses the same decision
+capability and current wallet/instrument grant as submission. While the
+review is pending and its fanout window has yet to open, only the selected
+delegate can see it. Once the window opens or the row reaches
+`fanout_dispatched`, any delegate with the grant can see it until it reaches
+its deadline or a terminal state. Side and strength are null when absent
+from the stored signal.
+
+Research rounds use the same latest-wins lifecycle as `submit_market_view`.
+Only the pending round can accept a submission. Completed, superseded, and
+expired rounds are excluded. Pending rounds report `superseded: false` and
+`expires_at: null` because the lifecycle currently has no wall-clock expiry.
+
 The tool catalog is discoverable via the MCP `tools/list` JSON-RPC
 method:
 
@@ -684,6 +717,15 @@ curl -X POST http://localhost:8000/api/mcp/ \
 ---
 
 ## CONSULT wake path (runbook)
+
+When a wake-driven MCP client receives a generic prompt without event IDs,
+call `list_pending_ai_reviews` with a delegate token or
+`list_pending_research_rounds` with a researcher token. Use the returned
+`review_public_id` as `review_id` for `submit_ai_review_decision`, or use
+`round_public_id` as `research_round_public_id` for `submit_market_view`.
+Listing leaves review and round state unchanged and writes no audit events.
+Work can resolve or be superseded between discovery and submission, so
+handle the submit tool's normal lifecycle errors.
 
 A strategy issues a CONSULT round via the `create_ai_review_and_await`
 primitive; the service admits it only when an eligible delegate's
@@ -749,6 +791,21 @@ Integration-owner steps to arm the wake surface:
     `HeartbeatConsult`); the strategy resumes with the outcome, and a
     `decision_ack` frame follows on the same `ai_reviews.` family.
 
+The standalone delegate runner requests `ai_reviews.` and
+`delegates.<delegate_public_id>.control` in the same subscribe frame. The
+control topic requires the connection's own delegate UUID7, effective
+`create:orders` and review-decision authority, and a credential without
+`impersonate:operator`. The legacy decision compatibility rule also applies.
+Each control subscription uses the full topic name.
+
+The runner accepts a partial acknowledgement that still grants
+`ai_reviews.`. It applies boot control state from `auth_complete.control`
+only when the acknowledgement also lists its control topic in `topics`.
+The runner's control contract expects a top-level `delegate.control` frame
+with `state` (`active` or `on_hold`) and a non-negative integer `revision`.
+It echoes applied state in a `delegate.control_applied` frame with
+`protocol: "delegate-control-v1"`, `state`, and `applied_revision`.
+
 The request is published once to every delegate whose grant passes the bridge
 scope filter. Before the persisted `fanout_after` instant, only the selected
 delegate may resolve it; another granted delegate receives
@@ -793,6 +850,12 @@ terminal decided rows rather than only pending ones.
 
 Every delegate has its own `user_trading_caps` row. All fields are
 optional; `null` means "unbounded on this axis".
+
+A live submit requires an active row with at least one configured
+quantity, open-order, or daily-notional cap. A missing row or a row with
+all submit caps unset yields `live_caps_row_required`. Each live order
+also has an independent EUR notional ceiling that applies to all order
+producers and all roles. See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
 
 - `max_order_quantity_per_instrument` — JSON dict
     `{instrument_public_id: max_qty}` keyed by the Snapper instrument
@@ -948,7 +1011,7 @@ Delegate CRUD:
 | 403    | `Permission 'manage:ai_integration' required` | Token attempts delegate or researcher creation, delegate update, or delegate deactivation without the management permission |
 | 404    | `Delegate not found`                   | Unknown ID OR cross-tenant (no existence leak)              |
 | 409    | `Could not derive a unique username …` | Label slug collides 8+ times (pathological)                 |
-| 409    | `Operator … already owns N active AI delegates (limit 5)` | Integration owner hit the five-active-delegates cap; deactivate an existing delegate before creating another |
+| 409    | `Operator … already owns N active AI delegates (limit M)` | Integration owner hit the configured `max_ai_delegates_per_owner` cap; deactivate an existing delegate before creating another |
 | 422    | `Operator '<id>' is not in …`          | Caller without effective `impersonate:operator` picked `operator_public_id` outside its claim set |
 | 422    | `Caller has no primary operator …`     | No explicit operator and no primary → binding is ambiguous  |
 

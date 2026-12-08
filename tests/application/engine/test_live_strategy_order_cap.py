@@ -64,6 +64,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import SignalData
 from snapper.strategies.models import StrategyConfig
+from tests.helpers.live_admission import admitting_caps_enforcer
 
 _INSTRUMENT = "BTC-EUR"
 _WALLET = "8b60e3ff-eb15-4fcb-9159-aa751edbb28d"
@@ -92,6 +93,7 @@ def _params(name: str = "process_btc") -> JsonObject:
         "operator_public_id": "label:trader",
         "wallet_public_id": "label:cash",
         "max_order_base_qty": _QUANTITY,
+        "order_base_qty": _QUANTITY,
     }
 
 
@@ -235,6 +237,7 @@ def _signal(*, strength: float = _QUANTITY, grouped: bool = False) -> SignalData
 def _trader(config: _Config) -> TraderCoordinator:
     """Wire the real trader, repository and outbox without a broker socket."""
     trader = TraderCoordinator()
+    trader._caps_enforcer = admitting_caps_enforcer()
     trader.msg_publisher = MagicMock(spec=MessagePublisher)
     trader.msg_publisher.tracker = SequenceTracker()
     trader.msg_publisher.send = AsyncMock()
@@ -330,7 +333,7 @@ async def test_live_cap_reads_backfilled_policy_before_next_order(live_db: _Conf
     Then: It uses the new cap.
     """
     name = "process_btc"
-    low = {**_params(), "max_order_base_qty": 0.00005}
+    low = {**_params(), "max_order_base_qty": 0.00005, "order_base_qty": 0.00005}
     await _create(live_db, name, enabled=True, parameters=low)
     trader = _trader(live_db)
     await trader._on_signal(_signal())
@@ -590,8 +593,7 @@ async def test_signal_listener_survives_ai_cap_refusal(
     """
     await _create(live_db, "process_btc", enabled=True)
     trader = _trader(live_db)
-    enforcer = trader._build_caps_enforcer()
-    assert enforcer is not None
+    enforcer = admitting_caps_enforcer()
     trader._caps_enforcer = enforcer
     guard = MagicMock()
     guard.return_value.__aenter__.side_effect = CapsViolationError("max_open_orders")
@@ -691,6 +693,7 @@ def _engine(
         wallet_public_id=_WALLET,
         repository=MagicMock(spec=SQLAlchemyRepository),
         outbox=MagicMock(spec=OutboxDispatcher),
+        caps_enforcer=admitting_caps_enforcer(),
         instrument_specs={
             _INSTRUMENT: (
                 spec
@@ -706,22 +709,25 @@ def _engine(
     )
 
 
-def _policy(cap: str = "0.00006") -> LiveStrategyOrderPolicy:
+def _policy(cap: str = "0.00006", order_qty: str | None = None) -> LiveStrategyOrderPolicy:
     """Build the typed limit normally delivered by persisted signal admission."""
-    return LiveStrategyOrderPolicy("process_btc", _WALLET, _OPERATOR, Decimal(cap))
+    resolved_order_qty = Decimal(cap if order_qty is None else order_qty)
+    return LiveStrategyOrderPolicy(
+        "process_btc", _WALLET, _OPERATOR, Decimal(cap), order_base_qty=resolved_order_qty
+    )
 
 
 @pytest.mark.parametrize("ai", [None, "review"])
 @pytest.mark.parametrize(
-    "position,target", [(0.0, 0.00006001), (0.00006001, 0.0), (0.00003, -0.00003001)]
+    "position,target", [(0.0, 0.00006001), (0.00006001, 0.0), (0.00006001, -0.00003)]
 )
 async def test_over_cap_opens_closes_and_flips_leave_order_state_untouched(
     ai: str | None, position: float, target: float
 ) -> None:
-    """Over cap opens closes and flips leave order state untouched.
+    """Leave order state untouched when the submitted leg exceeds the maximum cap.
 
-    Given: An over-cap delta.
-    When: Submitted.
+    Given: An opening or closing leg above the independent maximum cap.
+    When: An open, close, or reversal is submitted.
     Then: Ids and writes are untouched.
     """
     engine = _engine()
@@ -926,31 +932,53 @@ async def test_exact_cap_live_close_and_flip_emit_full_snapped_size(
     ],
 )
 async def test_live_pure_close_reduce_only_follows_venue_and_leverage(
+    monkeypatch: pytest.MonkeyPatch,
     exchange: OrderExchange,
     leverage: int | None,
     expected_reduce_only: bool,
 ) -> None:
     """Live pure closes emit reduce_only only when the venue and leverage support it.
 
-    Given: A live engine with an open long position across cash, margin, and futures venues.
+    Given: A live engine with an open long position across cash, margin, and futures venues
+        with the product execution gate stubbed open to isolate modifier wiring.
     When: A pure close to zero executes.
     Then: The closing quantity stays bounded to the open position and reduce_only
         matches venue_supports_reduce_only(exchange, leverage=leverage).
     """
+    monkeypatch.setattr(
+        "snapper.application.engine.service.product_execution_refusal", lambda *_: None
+    )
     engine = _engine()
     engine.exchange = exchange
     engine.cfg.leverage = leverage
     assert engine._repository is not None
     engine._repository.insert_trade_command.return_value = (1, "order-command")
     engine.position_qty = _QUANTITY
+    quantity = _QUANTITY
+    if exchange == ExchangeEnum.KRAKEN_FUTURES:
+        _use_single_contract_position(engine)
+        quantity = 1.0
 
     assert await engine.execute_desired_units(0.0, 100.0, policy=_policy()) == "order-command"
 
     command = engine._repository.insert_trade_command.call_args.args[0]
-    assert command["quantity"] == _QUANTITY
+    assert command["quantity"] == quantity
     assert command["side"] == "sell"
     assert command["leverage"] == leverage
     assert command["reduce_only"] is expected_reduce_only
+
+
+def _use_single_contract_position(engine: TradingEngineService) -> None:
+    """Set a futures position of one contract whose base amount equals the cap."""
+    engine.position_qty = 1.0
+    engine.instrument_specs[engine.instrument] = {
+        **engine.instrument_specs[engine.instrument],
+        "quantity_unit": "contract_count",
+        "native_order_quantity_unit": "contract_count",
+        "contract_payoff_model": "linear",
+        "contract_size": Decimal(str(_QUANTITY)),
+        "lot_size": 1.0,
+    }
 
 
 @pytest.mark.parametrize(
@@ -980,6 +1008,11 @@ async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
     engine.cfg.leverage = leverage
     engine.position_qty = _QUANTITY
     engine.entry_price = 100.0
+    expected_size: float | Decimal = _QUANTITY
+    if exchange == ExchangeEnum.KRAKEN_FUTURES:
+        _use_single_contract_position(engine)
+        expected_size = Decimal(str(_QUANTITY))
+        monkeypatch.setattr(engine, "_futures_submit_not_enabled", lambda: False)
     capture = AsyncMock(
         return_value=_OrderDispatch(client_order_id="stop-coid", command_public_id="stop-cmd")
     )
@@ -988,7 +1021,7 @@ async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
     assert await engine._maybe_stop(last_close=20.0) is True
     capture.assert_awaited_once_with(
         side="sell",
-        size=_QUANTITY,
+        size=expected_size,
         price=20.0,
         reason="engine-stop",
         leverage=leverage,
@@ -1138,7 +1171,9 @@ async def test_live_restart_loads_current_cap_from_persistence(
     assert original.parameters["max_order_base_qty"] == _QUANTITY
     await launcher._check_live_config_before_spawn(original)
     await live_db.writer.update_process_config_parameters(
-        name=name, parameters={**_params(), "max_order_base_qty": 0.00004}, updated_by="ops"
+        name=name,
+        parameters={**_params(), "max_order_base_qty": 0.00004, "order_base_qty": 0.00004},
+        updated_by="ops",
     )
     with pytest.raises(StrategyScopeError, match="configuration changed"):
         await launcher._check_live_config_before_spawn(original)

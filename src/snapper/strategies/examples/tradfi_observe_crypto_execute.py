@@ -42,7 +42,6 @@ filters, session-boundary gating, and per-underlying position sizing.
 
 from datetime import UTC
 from datetime import datetime
-from typing import Any
 
 from snapper.core.types import TradeSideEnum
 from snapper.messaging.schemas.data import CandleData
@@ -80,7 +79,7 @@ class TradFiObserveCryptoExecute(BaseStrategy):
                 default 26), and ``min_candles`` (int, default 30).
         """
         super().__init__(config)
-        params: dict[str, Any] = config.params
+        params = config.params
         self.fast_period: int = int(params.get("fast_period", 12))
         self.slow_period: int = int(params.get("slow_period", 26))
         self.min_candles: int = int(params.get("min_candles", 30))
@@ -131,17 +130,19 @@ class TradFiObserveCryptoExecute(BaseStrategy):
             return None
         self._last_direction = direction
         side = TradeSideEnum.BUY if direction == "above" else TradeSideEnum.SELL
-        return StrategySignal(
-            instrument=_CRYPTO_EXECUTION_SYMBOL,
-            side=side,
-            strength=0.5,
-            reason=(
-                f"TradFi EMA crossover on {instrument}: "
-                f"fast({self.fast_period})={fast:.2f} {direction} "
-                f"slow({self.slow_period})={slow:.2f}"
-            ),
-            price=float(candle.close),
-            timestamp=datetime.now(UTC),
+        return self._size_entry_signal(
+            StrategySignal(
+                instrument=_CRYPTO_EXECUTION_SYMBOL,
+                side=side,
+                strength=0.5,
+                reason=(
+                    f"TradFi EMA crossover on {instrument}: "
+                    f"fast({self.fast_period})={fast:.2f} {direction} "
+                    f"slow({self.slow_period})={slow:.2f}"
+                ),
+                price=float(candle.close),
+                timestamp=datetime.now(UTC),
+            )
         )
 
 

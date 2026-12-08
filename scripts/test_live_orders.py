@@ -11,12 +11,12 @@ Scenarios per exchange:
   5. cancel_inflight — create passive → immediately cancel
 
 Usage:
-    python scripts/test_live_orders.py [exchange] [scenario]
+    python scripts/test_live_orders.py --allow-live-orders [exchange] [scenario]
 
-    python scripts/test_live_orders.py              # all exchanges, all scenarios
-    python scripts/test_live_orders.py walutomat     # all Walutomat scenarios
-    python scripts/test_live_orders.py kraken passive_buy
-    python scripts/test_live_orders.py kraken_futures aggressive_buy
+    python scripts/test_live_orders.py --allow-live-orders kraken passive_buy
+
+The explicit flag is required even when live trading is enabled. Every
+submit must pass the shared EUR notional gate and a fresh live mode read.
 
 Output:
     Prints JSON fixtures to stdout, one per scenario. Copy into unit tests.
@@ -47,22 +47,33 @@ import asyncio
 import json
 import sys
 from dataclasses import asdict
+from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
-from types import SimpleNamespace
 from typing import Any
 from uuid import uuid7
 
 from loguru import logger
 
+from snapper.application.services.settings import SettingsService
+from snapper.application.trade.live_notional import LiveOrderTerms
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import executable_live_quantity
+from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings_service
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
+from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
@@ -78,6 +89,85 @@ logger.add(sys.stderr, level="INFO")
 
 DELAY_BETWEEN_SCENARIOS = 2.0
 DELAY_AFTER_CREATE = 1.0
+_LIVE_ORDERS_FLAG = "--allow-live-orders"
+
+
+@dataclass(frozen=True)
+class LiveOrderProbe:
+    """Price and authorize each explicit operator probe before a venue write."""
+
+    repository: Repository
+    settings_service: SettingsService
+
+    async def require_enabled(self) -> None:
+        """Only an enabled, readable live mode admits a probe order."""
+        try:
+            async with asyncio.timeout(2):
+                mode = await self.settings_service.get_setting_fresh("live_trading_mode")
+        except Exception as exc:
+            raise LiveSubmitRefusalError("live_trading_mode_unavailable") from exc
+        if mode != "enabled":
+            raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
+
+    async def submit(
+        self, exchange: str, client: ExchangeClientBase, request: ExchangeOrderRequest
+    ) -> ExchangeOrderSnapshot:
+        """Use fresh EUR notional and mode evidence before submitting this request.
+
+        Args:
+            exchange: Venue selected by the scenario runner.
+            client: Connected venue client.
+            request: Exact order terms selected for the probe.
+
+        Returns:
+            The venue's response to the admitted order.
+        """
+        try:
+            async with asyncio.timeout(5):
+                instrument_id = await self.repository.get_instrument_public_id_by_symbol(
+                    request.symbol, exchange, datetime.now(UTC)
+                )
+        except Exception as exc:
+            raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
+        terms = LiveOrderTerms(
+            exchange, instrument_id, request.type.value, request.amount, request.price
+        )
+        quantity = await executable_live_quantity(self.repository, terms)
+        await require_live_order_notional(self.repository, replace(terms, quantity=quantity))
+        await self.require_enabled()
+        try:
+            return await client.create_order(
+                replace(
+                    request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
+                )
+            )
+        except OrderLimitPriceUnconfirmedError as exc:
+            raise OrderNotionalWireBoundError(str(exc)) from exc
+
+
+@dataclass
+class ProbeSettings:
+    """Wallet credentials and the live policy authorized for this invocation."""
+
+    walutomat_api_key: str = ""
+    walutomat_private_key: str = ""
+    kraken_api_key: str = ""
+    kraken_api_secret: str = ""
+    kraken_futures_api_key: str = ""
+    kraken_futures_api_secret: str = ""
+    live_orders: LiveOrderProbe | None = None
+
+
+async def _submit_live_order(
+    settings: ProbeSettings,
+    exchange: str,
+    client: ExchangeClientBase,
+    request: ExchangeOrderRequest,
+) -> ExchangeOrderSnapshot:
+    """Keep direct runner calls closed unless an explicit probe policy is wired."""
+    if settings.live_orders is None:
+        raise LiveSubmitRefusalError(f"Live order probes require {_LIVE_ORDERS_FLAG}")
+    return await settings.live_orders.submit(exchange, client, request)
 
 
 async def safe_get_ticker(client: KrakenExchangeClient, symbol: str) -> TickerSnapshot:
@@ -124,50 +214,43 @@ def emit(exchange: str, scenario: str, step: str, data: Any) -> None:
     print(json.dumps({"exchange": exchange, "scenario": scenario, "step": step, "data": data}))
 
 
-async def get_settings() -> Any:
+async def get_settings() -> ProbeSettings:
     """Load decrypted exchange credentials from ``wallet_credentials``.
 
     Wallet-scoped credentials live in the ``wallet_credentials`` table
     rather than ``AppSettings``. This helper queries every active
     live-money credential row, decrypts the Fernet envelope with the
-    master password, and returns a ``SimpleNamespace`` with the
+    master password, and returns typed settings with the
     attribute names (``kraken_api_key`` / ``kraken_api_secret`` /
     etc.) the per-exchange runners downstream expect.
 
     Returns:
-        ``SimpleNamespace`` with six credential attributes (empty
+        Probe settings with six credential attributes (empty
         string when the corresponding wallet credential row is absent).
     """
     bootstrap = get_bootstrap_settings()
     repository = get_repository(bootstrap.db_url)
     rows = await repository.list_active_wallet_credentials(as_of=datetime.now(UTC))
     encryption = get_encryption_service()
-    attrs: dict[str, str] = {
-        "walutomat_api_key": "",
-        "walutomat_private_key": "",
-        "kraken_api_key": "",
-        "kraken_api_secret": "",
-        "kraken_futures_api_key": "",
-        "kraken_futures_api_secret": "",
-    }
+    credentials = ProbeSettings()
     for row in rows:
         if row["credential_type"] == "paper":
             continue
         envelope = json.loads(encryption.decrypt(row["encrypted_payload"]))
         exchange = row["exchange"]
         if exchange == "kraken":
-            attrs["kraken_api_key"] = envelope.get("api_key", "")
-            attrs["kraken_api_secret"] = envelope.get("api_secret", "")
+            credentials.kraken_api_key = envelope.get("api_key", "")
+            credentials.kraken_api_secret = envelope.get("api_secret", "")
         elif exchange == "kraken_futures":
-            attrs["kraken_futures_api_key"] = envelope.get("api_key", "")
-            attrs["kraken_futures_api_secret"] = envelope.get("api_secret", "")
+            credentials.kraken_futures_api_key = envelope.get("api_key", "")
+            credentials.kraken_futures_api_secret = envelope.get("api_secret", "")
         elif exchange == "walutomat":
-            attrs["walutomat_api_key"] = envelope.get("api_key", "")
-            attrs["walutomat_private_key"] = envelope.get("private_key_pem", "")
-    return SimpleNamespace(**attrs)
+            credentials.walutomat_api_key = envelope.get("api_key", "")
+            credentials.walutomat_private_key = envelope.get("private_key_pem", "")
+    return credentials
 
 
-async def run_walutomat(settings: Any, scenarios: list[str] | None = None) -> None:
+async def run_walutomat(settings: ProbeSettings, scenarios: list[str] | None = None) -> None:
     """Test order lifecycle on Walutomat EUR-PLN.
 
     Walutomat specifics:
@@ -212,7 +295,7 @@ async def run_walutomat(settings: Any, scenarios: list[str] | None = None) -> No
                 price=passive_price,
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "walutomat", client, request)
             emit("walutomat", "passive_buy", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -234,7 +317,7 @@ async def run_walutomat(settings: Any, scenarios: list[str] | None = None) -> No
                 price=passive_price,
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "walutomat", client, request)
             emit("walutomat", "passive_sell", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -255,7 +338,7 @@ async def run_walutomat(settings: Any, scenarios: list[str] | None = None) -> No
                 price=round(ticker.ask * 1.01, 4),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "walutomat", client, request)
             emit("walutomat", "aggressive_buy", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE * 3)
 
@@ -276,7 +359,7 @@ async def run_walutomat(settings: Any, scenarios: list[str] | None = None) -> No
                 price=round(ticker.bid * 0.99, 4),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "walutomat", client, request)
             emit("walutomat", "aggressive_sell", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE * 3)
 
@@ -297,14 +380,14 @@ async def run_walutomat(settings: Any, scenarios: list[str] | None = None) -> No
                 price=round(ticker.bid * 0.95, 4),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "walutomat", client, request)
             emit("walutomat", "cancel_inflight", "create", snapshot_to_dict(snap))
 
             canceled = await client.cancel_order(snap.id)
             emit("walutomat", "cancel_inflight", "cancel", snapshot_to_dict(canceled))
 
 
-async def run_kraken_spot(settings: Any, scenarios: list[str] | None = None) -> None:
+async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None = None) -> None:
     """Test order lifecycle on Kraken Spot BTC-EUR via CCXT path.
 
     Kraken specifics:
@@ -349,7 +432,7 @@ async def run_kraken_spot(settings: Any, scenarios: list[str] | None = None) -> 
                 client_order_id=str(uuid7()),
                 post_only=True,
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken", client, request)
             emit("kraken", "passive_buy", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -372,7 +455,7 @@ async def run_kraken_spot(settings: Any, scenarios: list[str] | None = None) -> 
                 client_order_id=str(uuid7()),
                 post_only=True,
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken", client, request)
             emit("kraken", "passive_sell", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -393,7 +476,7 @@ async def run_kraken_spot(settings: Any, scenarios: list[str] | None = None) -> 
                 price=round(ticker.ask * 1.005, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken", client, request)
             emit("kraken", "aggressive_buy", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -411,7 +494,7 @@ async def run_kraken_spot(settings: Any, scenarios: list[str] | None = None) -> 
                 price=round(ticker.bid * 0.995, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken", client, request)
             emit("kraken", "aggressive_sell", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -429,14 +512,14 @@ async def run_kraken_spot(settings: Any, scenarios: list[str] | None = None) -> 
                 price=round(ticker.bid * 0.90, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken", client, request)
             emit("kraken", "cancel_inflight", "create", snapshot_to_dict(snap))
 
             canceled = await client.cancel_order(snap.id, "BTC-EUR")
             emit("kraken", "cancel_inflight", "cancel", snapshot_to_dict(canceled))
 
 
-async def run_kraken_futures(settings: Any, scenarios: list[str] | None = None) -> None:
+async def run_kraken_futures(settings: ProbeSettings, scenarios: list[str] | None = None) -> None:
     """Test order lifecycle on Kraken Futures BTC-USD-PERP.
 
     Kraken Futures specifics:
@@ -486,7 +569,7 @@ async def run_kraken_futures(settings: Any, scenarios: list[str] | None = None) 
                 client_order_id=str(uuid7()),
                 post_only=True,
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken_futures", client, request)
             emit("kraken_futures", "passive_buy", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -517,7 +600,7 @@ async def run_kraken_futures(settings: Any, scenarios: list[str] | None = None) 
                 client_order_id=str(uuid7()),
                 post_only=True,
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken_futures", client, request)
             emit("kraken_futures", "passive_sell", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -538,7 +621,7 @@ async def run_kraken_futures(settings: Any, scenarios: list[str] | None = None) 
                 price=round(ticker.ask * 1.005, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken_futures", client, request)
             emit("kraken_futures", "aggressive_buy", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -556,7 +639,7 @@ async def run_kraken_futures(settings: Any, scenarios: list[str] | None = None) 
                 price=round(ticker.bid * 0.995, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken_futures", client, request)
             emit("kraken_futures", "aggressive_sell", "create", snapshot_to_dict(snap))
             await asyncio.sleep(DELAY_AFTER_CREATE)
 
@@ -574,7 +657,7 @@ async def run_kraken_futures(settings: Any, scenarios: list[str] | None = None) 
                 price=round(ticker.bid * 0.90, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await client.create_order(request)
+            snap = await _submit_live_order(settings, "kraken_futures", client, request)
             emit("kraken_futures", "cancel_inflight", "create", snapshot_to_dict(snap))
 
             canceled = await client.cancel_order(snap.id, symbol)
@@ -594,7 +677,10 @@ async def _run() -> int:
     Returns:
         Exit code (0 on success, 1 on error).
     """
-    args = sys.argv[1:]
+    if _LIVE_ORDERS_FLAG not in sys.argv[1:]:
+        print(f"Live order probes require {_LIVE_ORDERS_FLAG}")
+        return 1
+    args = [arg for arg in sys.argv[1:] if arg != _LIVE_ORDERS_FLAG]
     exchange_filter = args[0] if args else None
     scenario_filter = args[1:] if len(args) > 1 else None
 
@@ -603,9 +689,16 @@ async def _run() -> int:
         print(f"Available: {', '.join(EXCHANGE_RUNNERS)}")
         return 1
 
-    settings = await get_settings()
     bootstrap = get_bootstrap_settings()
     settings_service = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
+    policy = LiveOrderProbe(get_repository(bootstrap.db_url), settings_service)
+    try:
+        await policy.require_enabled()
+    except LiveSubmitRefusalError as exc:
+        logger.error("Live order probe refused: {}", exc.refusal_reason)
+        return 1
+    settings = await get_settings()
+    settings.live_orders = policy
     prefer_vpn = await initialize_executor_egress(settings_service)
     runners = (
         {exchange_filter: EXCHANGE_RUNNERS[exchange_filter]}

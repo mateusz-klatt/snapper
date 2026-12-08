@@ -50,6 +50,42 @@ from snapper.messaging.topics.validation import validate_subscription_pattern
 from snapper.messaging.topics.validation import validate_topic
 
 
+@pytest.mark.parametrize(
+    "topic",
+    [
+        "delegates.",
+        "delegates.x",
+        "delegates.x.control",
+        "delegates.019e1a2b-0000-7000-8000-000000000001.",
+        "delegates.019e1a2b-0000-7000-8000-000000000001.status",
+        "delegates.019e1a2b-0000-7000-8000-000000000001.control.",
+        "delegates.019e1a2b-0000-7000-8000-000000000001.control.extra",
+    ],
+)
+def test_delegate_control_rejects_malformed_topics_and_prefixes(topic: str) -> None:
+    """Control subscriptions require a delegate UUID7 and the control suffix.
+
+    Given: An incomplete or malformed delegate control topic,
+    When: The subscription pattern is validated,
+    Then: Validation rejects it with the expected format.
+    """
+    valid, error = validate_subscription_pattern(topic)
+    assert not valid
+    assert "Delegate control topic must be" in error
+
+
+def test_delegate_control_accepts_exact_topic() -> None:
+    """An exact delegate control address is valid for publish and subscribe.
+
+    Given: A full control topic addressed to one delegate UUID7,
+    When: The topic is validated for publishing and subscribing,
+    Then: Both validators accept it.
+    """
+    topic = "delegates.019e1a2b-0000-7000-8000-000000000001.control"
+    assert validate_topic(topic) == (True, "")
+    assert validate_subscription_pattern(topic) == (True, "")
+
+
 def _patch_env(monkeypatch: pytest.MonkeyPatch, exchanges: set[str], symbols: set[str]) -> None:
     monkeypatch.setattr(validation, "get_available_exchanges", lambda: exchanges)
     monkeypatch.setattr(validation, "get_market_subscribe_exchanges", lambda: exchanges)

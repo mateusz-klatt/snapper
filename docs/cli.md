@@ -194,11 +194,34 @@ snapper executor --exchange walutomat
 
 ### `oneshot-attest-cash`
 
-Records the operator's verification that margin and borrow are disabled in
-Kraken for the exact credential revision loaded by the wallet's executor.
-Read the revision from the current `loaded-cred-<wallet-public-id>` setting.
-Use the `public_id` and offset-qualified `timestamp` in its `kraken` entry,
-then verify the corresponding key in Kraken before confirming.
+Records one operator attestation for the exact Kraken credential revision
+loaded by the wallet's executor. Read the revision from the current
+`loaded-cred-<wallet-public-id>` setting. Use the `public_id` and
+offset-qualified `timestamp` in its `kraken` entry. Exactly one of the two
+confirmations is required. Passing both, or neither, is an error. The
+command uses the configured database and refuses when the expected revision
+differs from the executor's witness. Repeat the attestation after the
+executor loads a new credential revision. A stale or different revision is
+refused for either confirmation.
+
+`--confirm-margin-and-borrow-disabled` records that the operator verified in
+Kraken that this key cannot use margin or borrow. Use it only when that
+verification is true. The stored value begins with
+`margin-and-borrow-disabled` and is bound to the public revision.
+
+`--owner-waiver-margin-capable-key` records the owner waiver for a key that
+permits margin or borrow. Use it when the owner is deliberately keeping a
+margin-capable Kraken API key and has allowed leverage. The owner allowed
+leverage on 2026-12-08. The verbatim statement stored with the record is
+`zezwalam na dźwignię`. The operator stored with the record is the operating
+system account that ran the command. The stored JSON has an explicit `kind`
+of `owner-waiver-margin-capable-key` and records the key's margin or borrow
+capability.
+
+The one-shot gate accepts either kind when it is bound to the credential
+revision the executor currently has loaded, and it logs which kind it used.
+It still refuses a mismatched or stale revision, and it still refuses when
+leverage or borrow evidence is present.
 
 ```bash
 snapper oneshot-attest-cash --wallet <wallet-public-id> \
@@ -206,9 +229,11 @@ snapper oneshot-attest-cash --wallet <wallet-public-id> \
   --confirm-margin-and-borrow-disabled
 ```
 
-The command uses the configured database and refuses if the expected revision
-differs from the executor's witness. It stores only the public revision and
-the attestation time. Repeat the verification and attestation after rotation.
+```bash
+snapper oneshot-attest-cash --wallet <wallet-public-id> \
+  --credential <credential-public-id> --credential-timestamp <timestamp> \
+  --owner-waiver-margin-capable-key
+```
 
 ### `feed`
 
@@ -1265,6 +1290,54 @@ access-token purpose, and signed `jti` agreement using the production token
 verification path. It prints correlation IDs and lifecycle diagnostics, but
 neither the JWT nor its hash. Exit `0` means accepted; `1` means rejected or
 unreadable input. This does not prove permissions for a particular endpoint.
+
+### `caps-set`
+
+Sets the active trading caps for one human user. Omitted cap flags keep the
+active value. When the user has no caps row, omitted flags are unbounded.
+The merged row must keep at least one submit cap: a per-instrument quantity,
+`max_open_orders`, or `max_daily_notional_usd`. `max_cancels_per_minute` alone
+does not satisfy that rule.
+
+The write closes the active `user_trading_caps` version and inserts the
+successor in one transaction. It also inserts one `control` audit row
+(`transport=cli`, `message_type=caps-set`) with the operator name, the user,
+and the old and new caps. Delegate, reviewer, and researcher principals are
+refused; their caps belong to the delegate provisioning path.
+
+`--dry-run` prints the diff and writes neither row. The command prints the
+user public id, the diff, and a database identity with credentials removed.
+
+```bash
+snapper caps-set --user USER --operator NAME [OPTIONS]
+```
+
+**Options:**
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `--user` | string | (required) | User public id or username |
+| `--operator` | string | (required) | Operator name stored on the audit row |
+| `--max-open-orders` | integer | keep active | Positive in-flight submit cap |
+| `--max-daily-notional-usd` | decimal | keep active | Positive rolling 24h USD notional cap, stored to the cent |
+| `--max-order-qty` | `INSTRUMENT_PUBLIC_ID=QTY` | keep active | Repeatable. Replaces the whole quantity map. Each quantity is a positive decimal and each id must be an active instrument |
+| `--max-cancels-per-minute` | integer | keep active | Positive sliding one-minute cancel cap |
+| `--dry-run` | flag | off | Print the diff and write nothing |
+
+**Example:**
+
+```bash
+snapper caps-set --user ada --operator ops --max-open-orders 5 --dry-run
+snapper caps-set --user ada --operator ops --max-open-orders 5 \
+  --max-order-qty 00000000-0000-7000-8000-0000000000b1=1.5
+```
+
+**Exit codes:**
+
+- `0` — The diff was printed. A run without `--dry-run` also committed the new caps version and its audit row.
+- `1` — The user is unknown, the user is not a human principal, a value is not positive, an instrument does not exist, or the merged row would have no submit cap.
+
+Errors are printed to stderr.
 
 ## Symbol Synchronization
 

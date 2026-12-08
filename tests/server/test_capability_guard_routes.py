@@ -32,6 +32,8 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
+from snapper.server.dependencies import get_caps_enforcer_dependency
+from tests.helpers.live_admission import admitting_caps_enforcer
 
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -89,6 +91,7 @@ def _create_client(mock_repo: Any) -> TestClient:
     app.dependency_overrides[validate_csrf_token] = skip_csrf
     app.dependency_overrides[require_authentication] = skip_auth
     app.dependency_overrides[get_repository_dependency] = lambda: mock_repo
+    app.dependency_overrides[get_caps_enforcer_dependency] = admitting_caps_enforcer
     return TestClient(app)
 
 

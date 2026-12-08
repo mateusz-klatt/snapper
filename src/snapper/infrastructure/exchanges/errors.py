@@ -17,13 +17,25 @@ non-terminal UNKNOWN order event and venue verification instead of the
 REJECTED path.
 """
 
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+
 
 class AmbiguousOrderCancelError(RuntimeError):
     """A cancel may have reached the venue and must be reconciled by order ID."""
 
 
 class OrderLimitPriceUnconfirmedError(ValueError):
-    """The adapter refused a buy before send because it could not preserve the limit."""
+    """The adapter could not preserve the checked limit price before send."""
+
+
+class OrderNotionalWireBoundError(ValueError):
+    """Venue formatting could not keep the wire order within its checked notional."""
+
+    refusal_reason = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+
+    def __init__(self, detail: str) -> None:
+        """Retain the stable risk code alongside the venue-specific detail."""
+        super().__init__(f"{self.refusal_reason}: {detail}")
 
 
 class AmbiguousOrderSubmitError(RuntimeError):

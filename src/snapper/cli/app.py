@@ -22,6 +22,7 @@ User Management:
     - ``init-admin``: Create initial admin user
     - ``list-users``: List all system users
     - ``reset-password``: Reset user password
+    - ``caps-set``: Set a human user's trading caps
     - ``token preflight``: Prove a live credential still authenticates
 
 Ledger Maintenance:
@@ -159,6 +160,8 @@ from snapper.cli.candle_repair import REPAIR_CANDLES_CONTEXT
 from snapper.cli.candle_repair import repair_candles
 from snapper.cli.candle_void import VOID_CANDLES_CONTEXT
 from snapper.cli.candle_void import void_candles
+from snapper.cli.caps_set import CAPS_SET_CONTEXT
+from snapper.cli.caps_set import caps_set
 from snapper.cli.daily_partitions import daily_partitions_app
 from snapper.cli.dev_pat import dev_mint_pat
 from snapper.cli.execution_annulment import annulment_app
@@ -3199,6 +3202,7 @@ app.command(name="rebuild-synthesized-candles", context_settings=REPAIR_CANDLES_
     rebuild_synthesized_candles
 )
 app.command(name="void-candles", context_settings=VOID_CANDLES_CONTEXT)(void_candles)
+app.command(name="caps-set", context_settings=CAPS_SET_CONTEXT)(caps_set)
 app.command(name="check-candle-identities")(check_candle_identities)
 app.command(
     name="plan-kraken-spot-trade-recovery", context_settings=PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT

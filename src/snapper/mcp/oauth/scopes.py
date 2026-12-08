@@ -40,7 +40,9 @@ TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "submit_manual_order": frozenset({SNAPPER_READ, SNAPPER_TRADE}),
     "cancel_order": frozenset({SNAPPER_READ, SNAPPER_TRADE}),
     "submit_ai_review_decision": frozenset({SNAPPER_READ, SNAPPER_REVIEW_WRITE}),
+    "list_pending_ai_reviews": frozenset({SNAPPER_READ, SNAPPER_REVIEW_WRITE}),
     "submit_market_view": frozenset({SNAPPER_READ, SNAPPER_RESEARCH_WRITE}),
+    "list_pending_research_rounds": frozenset({SNAPPER_READ, SNAPPER_RESEARCH_WRITE}),
 }
 
 _SCOPE_PERMISSIONS: dict[str, frozenset[Permission]] = {

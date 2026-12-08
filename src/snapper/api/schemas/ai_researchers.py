@@ -1,4 +1,4 @@
-"""AI researcher provisioning schemas.
+"""AI researcher lifecycle schemas.
 
 The researcher surface mints automation principals that can ingest
 hostile research material without sharing the delegate role's trading
@@ -11,6 +11,8 @@ from typing import Literal
 
 from pydantic import Field
 
+from snapper.api.schemas.ai_delegates import DelegateDeactivateBody
+from snapper.api.schemas.base import PayloadListResponse
 from snapper.api.schemas.base import PayloadRequest
 from snapper.api.schemas.base import PayloadResponse
 from snapper.api.schemas.base import StrictBody
@@ -56,6 +58,7 @@ class ResearcherRead(StrictBody):
             operator.
         created_at: Creation timestamp.
         is_active: Whether the principal may authenticate.
+        token_expires_at: Latest unrevoked access token expiry, if recorded.
     """
 
     public_id: str
@@ -64,6 +67,7 @@ class ResearcherRead(StrictBody):
     created_by_user_public_id: str
     created_at: datetime
     is_active: bool
+    token_expires_at: datetime | None = None
 
 
 class ResearcherCreatedPayload(StrictBody):
@@ -86,3 +90,24 @@ class ResearcherCreatedResponse(
     """Create-researcher response envelope."""
 
     type: Literal["researcher_created_response"] = "researcher_created_response"
+
+
+class ResearcherListResponse(PayloadListResponse[Literal["researcher_list"], ResearcherRead]):
+    """List of active researchers with the owner's cap in the management view."""
+
+    type: Literal["researcher_list"] = "researcher_list"
+    active_limit: int | None = Field(None, description="Per-owner limit for the management view")
+
+
+class ResearcherResponse(PayloadResponse[Literal["researcher_response"], ResearcherRead]):
+    """Single researcher read response envelope."""
+
+    type: Literal["researcher_response"] = "researcher_response"
+
+
+class ResearcherDeactivateRequest(
+    PayloadRequest[Literal["researcher_deactivate_request"], DelegateDeactivateBody]
+):
+    """Deactivate a researcher with an optional audit reason."""
+
+    type: Literal["researcher_deactivate_request"] = "researcher_deactivate_request"

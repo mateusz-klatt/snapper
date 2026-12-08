@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
@@ -14,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
@@ -22,6 +24,8 @@ from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.partitioning import ShardOwnership
 from snapper.data.repository_types import InstrumentSourceResolution
 from snapper.data.repository_types import InstrumentValuationMetadataRow
@@ -394,6 +398,87 @@ def _create_client(mock_repo: Any) -> TestClient:
 
 class TestCreateOrder:
     """Tests for POST /api/orders."""
+
+    @pytest.mark.parametrize("mode", ["live", "paper"])
+    def test_admin_without_caps_is_refused_only_on_live(self, mode: str) -> None:
+        """A missing row blocks live admin orders and permits paper orders.
+
+        Given: An administrator with no active caps row.
+        When: A manual order is submitted to live or paper.
+        Then: Live admission refuses before writes and paper proceeds.
+        """
+        repo = _create_order_repo()
+        if mode == "paper":
+            _arm_execution_venue(repo, is_paper=True, credential_exchanges=("paper",))
+        repo.get_user_trading_caps = AsyncMock(return_value=None)
+        client = _create_client_with_principal(
+            repo, AuthPrincipal(username="admin", role=UserRole.ADMIN, user_public_id="person")
+        )
+        client.app.dependency_overrides[get_caps_enforcer_dependency] = lambda: TradingCapsEnforcer(
+            repo, USDConverter(repo)
+        )
+        body = _create_order_body()
+        body["payload"]["mode"] = mode
+        response = client.post("/api/orders", json=body)
+        if mode == "live":
+            assert response.status_code == 422
+            assert response.json()["detail"]["cap_type"] == LIVE_CAPS_ROW_REQUIRED
+            repo.insert_execution_plan.assert_not_awaited()
+            repo.insert_trade_command.assert_not_awaited()
+        else:
+            assert response.status_code == 200
+            repo.insert_trade_command.assert_awaited_once()
+
+    @pytest.mark.parametrize("price", [25_000.0, 25_000.1])
+    def test_live_manual_limit_persists_only_lot_rounded_admitted_quantity(
+        self, price: float
+    ) -> None:
+        """Check the EUR cap against the same lot-sized quantity stored for dispatch.
+
+        Given: A leveraged sell with an active caps row and a fractional lot.
+        When: Its submitted limit is exactly at or a tick above the EUR cap.
+        Then: The REST route persists the rounded size only at the cap.
+        """
+        repo = _create_order_repo()
+        repo.get_user_trading_caps = AsyncMock(
+            return_value={
+                "max_open_orders": 10,
+                "max_order_quantity_per_instrument": None,
+                "max_daily_notional_usd": None,
+            }
+        )
+        repo.get_active_setting_value = AsyncMock(return_value=("25", False))
+        repo.get_instrument_spec = AsyncMock(return_value={"lot_size": 0.00000001})
+        repo.get_active_instrument_valuation_metadata = AsyncMock(
+            return_value={
+                "exchange": "kraken",
+                "base": "BTC",
+                "quote": "EUR",
+                "spec": None,
+            }
+        )
+        repo.count_user_open_commands = AsyncMock(return_value=0)
+        pricing = MagicMock(spec=USDConverter)
+        pricing.to_usd.return_value = Decimal("25")
+        client = _create_client_with_principal(
+            repo, AuthPrincipal(username="admin", role=UserRole.ADMIN, user_public_id="person")
+        )
+        client.app.dependency_overrides[get_caps_enforcer_dependency] = lambda: TradingCapsEnforcer(
+            repo, pricing
+        )
+        body = _create_order_body()
+        body["payload"].update(
+            instrument="BTC-EUR", side="sell", quantity=0.001000009, price=price, leverage=5
+        )
+        response = client.post("/api/orders", json=body)
+        if price == 25_000:
+            assert response.status_code == 200
+            assert repo.insert_trade_command.await_args.args[0]["quantity"] == 0.001
+            assert repo.insert_execution_plan.await_args.args[0]["total_quantity"] == 0.001
+        else:
+            assert response.status_code == 422
+            assert response.json()["detail"]["cap_type"] == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+            repo.insert_trade_command.assert_not_awaited()
 
     def test_fill_visible_at_command_insert_is_not_overwritten_by_activation(self) -> None:
         """Activate a manual plan before its command can become visible to dispatch.

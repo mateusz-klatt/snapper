@@ -524,7 +524,11 @@ List users. Requires `read:users` or the existing `manage:users` permission.
 | `include_inactive` | bool | Include deactivated users (default `false`) |
 | `as_of` | datetime | Optional point-in-time query timestamp |
 
-Returns `UserListResponse` with `payload` and `count`.
+Returns `UserDirectoryResponse` with `payload` and `count`. Each directory
+profile includes account `effective_permissions` before token downscoping and
+`has_active_delegate_registration`. The strategy reviewer picker requires
+that flag and `submit:ai_review_decision`. The delegate ID is omitted from the
+directory.
 
 ### Desk membership management
 
@@ -1113,6 +1117,14 @@ GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0
 
 Create a manual order via a `manual_once` execution plan. Requires
 `create:orders` permission.
+
+Live submissions require a configured user trading-caps row for every
+role. A missing row or a row with every submit cap unset returns HTTP 422
+with `cap_type: live_caps_row_required`. The per-order EUR notional check
+uses the lot-rounded size and applies to the full notional, including
+leveraged orders. The route returns `cap_type: live_order_notional_cap_exceeded`
+when the order exceeds the bound or the bound cannot be established.
+See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
 
 **Request:**
 
@@ -3814,6 +3826,14 @@ If the client does not reauthenticate in time:
 }
 ```
 
+The acknowledgement lists requested subscriptions that remain live in
+`topics`. It lists rejected topics and subscriptions removed during setup
+in `denied_topics`. When both lists have entries, the acknowledgement has
+`status: "partial"`.
+If some topics pass format validation but none can be granted, the status
+is `"denied"`. Requests containing only malformed or unknown topics receive
+an `error` frame.
+
 **Unsubscribe:**
 
 ```json
@@ -4137,6 +4157,9 @@ the scoped prefixes documented in the WebSocket auth section above.
 - `ai_research.{round_public_id}.request` -- Committed research-round wake, available through the `ai_research.` subscription root gated by `submit:market_view`
 - `plans.decisions.{plan_public_id}` -- Execution-plan decision events
 - `ai_reviews.{user_public_id}.{strategy_public_id}.{suffix}` -- AI delegate review frames
+- `delegates.{delegate_public_id}.control` -- Exact control topic for the
+    matching delegate UUID7 with effective `create:orders` and review-decision
+    authority and without `impersonate:operator`
 - `accruals.{exchange}.{instrument}.{accrual_type}` -- Funding, rollover, and borrow accruals (internal ZMQ bus topic; not currently subscribable over the WebSocket because no permission-derived category includes `accruals`)
 - `backtest.{wallet_public_id}.{run_public_id}.{event}` -- Backtest lifecycle and progress frames
 
@@ -4845,6 +4868,8 @@ the same `PayloadResponse` envelope convention used by the auth routes
 above. List and detail reads require `read:ai_integration`; create, update,
 deactivate, and researcher provisioning require `manage:ai_integration`.
 Mutating routes also require CSRF for cookie-authenticated requests.
+The creator-owned list includes `active_limit` from
+`max_ai_delegates_per_owner` (default 10). Provisioning returns 409 at the limit.
 On create, omitted `operator_public_id` binds to the caller's
 `primary_operator_public_id` and returns 422 when no primary exists.
 Callers lacking effective `impersonate:operator` must choose one of their
@@ -4853,24 +4878,29 @@ that effective permission may bind explicitly to any operator.
 
 ## AI Researchers
 
-Researcher provisioning shares the `ai_integration_enabled` feature gate but
-uses a separate principal named permission set and cap from AI delegates.
+Researcher lifecycle routes share the `ai_integration_enabled` feature gate.
 
 | Route | Description |
 | ----- | ----------- |
-| `POST /api/ai-researchers` | Create a research-only principal and return its 90-day access JWT once |
+| `POST /api/ai-researchers` | Create a research-only principal and return its access JWT once |
+| `GET /api/ai-researchers` | List active researchers, with `active_limit` in the creator-owned management view |
+| `GET /api/ai-researchers/{researcher_public_id}` | Fetch one active researcher in the caller's read scope |
+| `POST /api/ai-researchers/{researcher_public_id}/deactivate` | Deactivate an owned researcher, revoke its tokens, and close sessions through the shared `admin.user_deactivated` flow |
 
-The route requires `manage:ai_integration`, plus CSRF for cookie
-authentication. The request is a `ResearcherCreateRequest` envelope whose
-payload contains `label` and an optional narrower `permissions` list. The
-`ai_researcher` named-set ceiling is exactly `read:market_data`,
+Read routes require `read:ai_integration`. Global read-only callers can see all
+active researchers. Other callers see the researchers they created.
+Unavailable or out-of-scope detail IDs return 404. List and detail responses
+include `token_expires_at` for the latest unrevoked access token, or null.
+Only the create response includes the raw token.
+
+Mutations require `manage:ai_integration` and CSRF for cookie authentication.
+Create accepts a `ResearcherCreateRequest` with `label` and an optional narrower
+`permissions` list. The `ai_researcher` permission ceiling is `read:market_data`,
 `read:market_views`, `submit:market_view`, `manage:self_account`, and
-`read:scope_grants`; a requested permission outside that set returns 422.
-
-At most two active researchers may be provisioned per owner. Researcher
-creation writes only the user identity and access-token inventory: it creates
-no trading caps, operator membership, or `ai_delegates` runtime row, and
-therefore cannot consume a delegate slot or enter consult admission accounting.
+`read:scope_grants`. A permission outside that set returns 422.
+The independent `max_ai_researchers_per_owner` setting defaults to 5.
+Provisioning returns 409 at the limit. Deactivation accepts an optional
+`ResearcherDeactivateRequest` envelope with a `reason` for the audit event.
 
 ## Paired Execution (operator surface)
 

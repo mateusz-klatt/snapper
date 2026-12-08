@@ -498,7 +498,9 @@ async def test_oneshot_buy_refuses_drawdown_above_limit(repo: SQLAlchemyReposito
     reversal_engine.position_qty = float(QUANTITY)
     reversal_engine.portfolio.cash = 8_000.0
     reversal_engine.peak_equity = 10_000.0
-    plain_policy = LiveStrategyOrderPolicy("other_strategy", WALLET, OPERATOR, QUANTITY * 4, "rsi")
+    plain_policy = LiveStrategyOrderPolicy(
+        "other_strategy", WALLET, OPERATOR, QUANTITY * 4, "rsi", order_base_qty=QUANTITY * 4
+    )
     closing_only = reversal_engine.prepare_desired_units(-float(QUANTITY), 100.0, plain_policy)
     assert closing_only is not None
     assert closing_only.side == TradeSideEnum.SELL

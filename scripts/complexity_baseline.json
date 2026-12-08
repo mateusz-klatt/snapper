@@ -238,9 +238,6 @@
       "PlanExecutorService._apply_fill_update_locally": {
         "PLR0913": 6
       },
-      "PlanExecutorService._emit_trade_command": {
-        "PLR0913": 6
-      },
       "PlanExecutorService._log_decision": {
         "PLR0913": 8
       }
@@ -1270,14 +1267,6 @@
     },
     "src/snapper/strategies/base.py": {
       "BaseStrategy.emit_signal": {
-        "PLR0913": 7
-      }
-    },
-    "src/snapper/strategies/cointegration.py": {
-      "CointegrationPairs._build_paired_entry": {
-        "PLR0913": 7
-      },
-      "CointegrationPairs._build_signal": {
         "PLR0913": 7
       }
     },

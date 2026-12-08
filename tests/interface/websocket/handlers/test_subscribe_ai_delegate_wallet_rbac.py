@@ -49,13 +49,13 @@ def _principal(
     )
 
 
-def _mock_manager() -> MagicMock:
+def _mock_manager(granted: list[str]) -> MagicMock:
     """Build a mock WebSocket connection manager."""
     manager = MagicMock()
     manager.get_client_subscriptions = MagicMock(return_value=set())
     manager.subscribe_client = MagicMock()
     manager.zmq_bridge = MagicMock()
-    manager.zmq_bridge.add_subscription = AsyncMock()
+    manager.zmq_bridge.add_subscription = AsyncMock(return_value=granted)
     type(manager).tracker = PropertyMock(return_value=SequenceTracker())
     return manager
 
@@ -230,10 +230,10 @@ class TestAIDelegateHandleSubscribeIntegration:
 
         Wallet-scope denials ride the same envelope field the
         category-RBAC filter uses; the client sees a mixed
-        ``status == "denied"`` with the offending topics listed.
+        ``status == "partial"`` with the offending topics listed.
         """
         ws = AsyncMock()
-        manager = _mock_manager()
+        manager = _mock_manager(["signals.kraken.BTC-USD.live"])
         repo = _repo_with_pairs({("kraken", "BTC-USD")})
 
         await handle_subscribe(
@@ -254,6 +254,7 @@ class TestAIDelegateHandleSubscribeIntegration:
         )
 
         response = json.loads(ws.send_text.call_args[0][0])
+        assert response["status"] == "partial"
         assert "signals.kraken.ETH-USD.live" in response["denied_topics"]
 
     @pytest.mark.asyncio
@@ -266,7 +267,13 @@ class TestAIDelegateHandleSubscribeIntegration:
         subscribe is already the authoritative read budget.
         """
         ws = AsyncMock()
-        manager = _mock_manager()
+        manager = _mock_manager(
+            [
+                "signals.kraken.BTC-USD.live",
+                "signals.kraken.ETH-USD.live",
+                "orders.events.kraken.BTC-USD.executed",
+            ]
+        )
         repo = _repo_with_pairs({("kraken", "BTC-USD"), ("kraken", "ETH-USD")})
 
         await handle_subscribe(

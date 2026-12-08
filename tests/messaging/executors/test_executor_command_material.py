@@ -261,6 +261,7 @@ async def test_distinct_new_false_intent_reaches_existing_create_transport(
     )
     client = _client()
     executor = MaterialExecutor(executor_material_repository, client)
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
     assert await executor._execute_live_order(request) == "venue-created"
     send = cast(AsyncMock, client.create_order)
@@ -520,6 +521,7 @@ async def test_non_sql_repository_contract_requires_explicit_matching_material(
     client = _client()
     executor = MaterialExecutor(executor_material_repository, client)
     executor.repository = repository
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
     assert await executor._execute_live_order(request) == "venue-created"
     repository.get_active_create_command_by_client_order_id.assert_awaited_once_with(

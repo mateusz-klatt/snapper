@@ -47,6 +47,7 @@ from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import SignalData
 from snapper.messaging.schemas.data import TickData
 from snapper.server.order_routes import _plan_to_data
+from tests.helpers.live_admission import admitting_caps_enforcer
 
 
 def _make_plan_row(
@@ -1718,7 +1719,7 @@ class TestDispatchCommands:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD")
         service._register_plan(plan, ManualOnceEvaluator())
         commands: list[dict[str, object]] = [
@@ -1785,7 +1786,7 @@ class TestDispatchCommands:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD")
         service._register_plan(plan, ManualOnceEvaluator())
         commands: list[dict[str, object]] = [
@@ -1808,7 +1809,7 @@ class TestDispatchCommands:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD")
         service._register_plan(plan, ManualOnceEvaluator())
         commands: list[dict[str, object]] = [
@@ -1894,7 +1895,7 @@ class TestMultiChildIds:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD", child_client_order_id=None)
         service._register_plan(plan, ManualOnceEvaluator())
         commands: list[dict[str, object]] = [
@@ -1953,7 +1954,7 @@ class TestMultiChildIds:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD")
         _cast(dict, plan["params"])["child_client_order_id"] = "legacy-cid"
         service._register_plan(plan, ManualOnceEvaluator())
@@ -3057,7 +3058,7 @@ class TestClockLoopDispatchAndEdgeCases:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(status="active", native_instrument="BTC-USD")
         evaluator = AsyncMock(spec=ManualOnceEvaluator)
         evaluator.on_clock = AsyncMock(
@@ -3307,7 +3308,7 @@ class TestDispatchFailureIsolation:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan_a = _make_plan_row(public_id="plan-a", native_instrument="BTC-USD")
         plan_b = _make_plan_row(public_id="plan-b", native_instrument="BTC-USD")
         eval_a = AsyncMock(spec=ManualOnceEvaluator)
@@ -3358,7 +3359,7 @@ class TestDispatchFailureIsolation:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan_a = _make_plan_row(public_id="plan-a", status="active")
         plan_b = _make_plan_row(public_id="plan-b", status="active")
         eval_a = AsyncMock(spec=ManualOnceEvaluator)
@@ -3408,7 +3409,7 @@ class TestDispatchFailureIsolation:
 
         mock_repo.insert_trade_command = AsyncMock(side_effect=_insert_side_effect)
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(
             status="armed", child_client_order_id=None, native_instrument="BTC-USD"
         )
@@ -3442,7 +3443,7 @@ class TestOnTickDispatchesCommands:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD")
         evaluator = AsyncMock(spec=ManualOnceEvaluator)
         evaluator.on_tick = AsyncMock(
@@ -3544,7 +3545,7 @@ class TestOnExecutionDispatchesCommands:
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo.update_execution_plan_status = AsyncMock(return_value=1)
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(native_instrument="BTC-USD")
         evaluator = AsyncMock(spec=ManualOnceEvaluator)
         evaluator.on_execution = AsyncMock(
@@ -3758,7 +3759,7 @@ async def sqlite_plan_service(
     )
     monkeypatch.setattr("snapper.application.plans.service.get_settings", MagicMock())
     try:
-        yield PlanExecutorService()
+        yield PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
     finally:
         await repository.engine.dispose()
 
@@ -3973,7 +3974,7 @@ class TestCycleCloseDispatchGuard:
         mock_repo.insert_execution_plan_decision = AsyncMock(return_value="d1")
         mock_repo.revise_execution_plan_params = AsyncMock()
         mock_repo_fn.return_value = mock_repo
-        service = PlanExecutorService()
+        service = PlanExecutorService(caps_enforcer=admitting_caps_enforcer())
         plan = _make_plan_row(
             status="armed", native_instrument="BTC-USD", child_client_order_id=None
         )

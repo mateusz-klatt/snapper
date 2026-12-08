@@ -3,6 +3,7 @@
 import json
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -468,9 +469,9 @@ class TestMessages:
     def test_signal_strength_validation(self) -> None:
         """Test SignalData strength validation.
 
-        Given: A SignalData with strength value,
-        When: Strength is outside valid range [0, 1],
-        Then: ValueError is raised.
+        Given: A SignalData with strength value in base units,
+        When: Strength is negative or non-finite,
+        Then: ValueError is raised while positive base quantities above 1.0 are accepted.
         """
         msg = SignalData(
             session_id="",
@@ -481,26 +482,134 @@ class TestMessages:
             instrument="BTCUSD",
             exchange="kraken",
             side="buy",
-            strength=0.5,
+            strength=2.5,
             reason="test",
         )
-        assert msg.strength == pytest.approx(0.5)
+        assert msg.strength == pytest.approx(2.5)
         rejected_timestamp = datetime(2024, 1, 1, tzinfo=UTC)
         rejected_fired_at = datetime.now(UTC)
 
-        with pytest.raises(ValueError):
+        for bad_strength in (-0.1, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                SignalData(
+                    session_id="",
+                    sequence_id=0,
+                    public_id="test-public-id",
+                    timestamp=rejected_timestamp,
+                    fired_at=rejected_fired_at,
+                    instrument="BTCUSD",
+                    exchange="kraken",
+                    side="buy",
+                    strength=bad_strength,
+                    reason="test",
+                )
+
+    def test_paper_and_non_live_signal_strength_ceiling_restored(self) -> None:
+        """Paper and replay SignalData enforce strength <= 1.0 separately from live targets.
+
+        Given: Paper signals (exchange='paper') and non-live replay signals (origin='replay').
+        When: Validating strength <= 1.0 versus strength > 1.0 via Python and raw wire JSON.
+        Then: Paper and non-live signals reject strength > 1.0 while live signals accept > 1.0.
+        """
+        ts = datetime(2024, 1, 1, tzinfo=UTC)
+        paper_ok = SignalData(
+            session_id="s",
+            sequence_id=1,
+            public_id="sig-paper-ok",
+            timestamp=ts,
+            fired_at=ts,
+            instrument="BTC-USD",
+            exchange="paper",
+            strategy_name="paper_strat",
+            side="buy",
+            strength=1.0,
+            reason="unit-ceiling",
+        )
+        assert paper_ok.strength_decimal == Decimal("1.0")
+        constructed = SignalData.model_construct(
+            session_id="s",
+            sequence_id=1,
+            public_id="sig-construct",
+            timestamp=ts,
+            fired_at=ts,
+            instrument="BTC-USD",
+            exchange="kraken",
+            side="buy",
+            strength=0.5,
+            reason="construct",
+        )
+        assert constructed.strength_decimal == Decimal("0.5")
+
+        with pytest.raises(ValidationError, match="strength <= 1.0"):
             SignalData(
-                session_id="",
-                sequence_id=0,
-                public_id="test-public-id",
-                timestamp=rejected_timestamp,
-                fired_at=rejected_fired_at,
-                instrument="BTCUSD",
-                exchange="kraken",
+                session_id="s",
+                sequence_id=2,
+                public_id="sig-paper-over",
+                timestamp=ts,
+                fired_at=ts,
+                instrument="BTC-USD",
+                exchange="paper",
+                strategy_name="paper_strat",
                 side="buy",
                 strength=1.5,
-                reason="test",
+                reason="over-ceiling",
             )
+        with pytest.raises(ValidationError, match="strength <= 1.0"):
+            SignalData(
+                session_id="s",
+                sequence_id=3,
+                public_id="sig-replay-over",
+                timestamp=ts,
+                fired_at=ts,
+                instrument="BTC-USD",
+                exchange="kraken",
+                origin="replay",
+                side="buy",
+                strength=1.5,
+                reason="replay-over-ceiling",
+            )
+
+    def test_signal_wire_json_preserves_exact_decimal_and_rejects_underflow_negative(self) -> None:
+        """Wire JSON parsing preserves exact Decimal strength and rejects tiny negative tokens.
+
+        Given: Raw JSON signal frames with high-precision numbers, negative underflow, and bad JSON.
+        When: SignalData.from_json and SignalData.model_validate_json parse the frames.
+        Then: Exact Decimal values survive without float rounding and malformed frames fail closed.
+        """
+        raw_template = (
+            '{{"type":"signal","public_id":"sig-wire","timestamp":"2024-01-01T00:00:00Z",'
+            '"session_id":"s","sequence_id":1,"instrument":"BTC-EUR","exchange":"{exchange}",'
+            '"side":"buy","strength":{strength},"reason":"wire","fired_at":"2024-01-01T00:00:00Z",'
+            '"strategy_name":"strat","origin":"{origin}"}}'
+        )
+        low = SignalData.from_json(
+            raw_template.format(exchange="kraken", strength="0.0049999999999999999", origin="live")
+        )
+        high = SignalData.model_validate_json(
+            raw_template.format(
+                exchange="kraken", strength="0.0050000000000000001", origin="live"
+            ).encode("utf-8")
+        )
+        with_ctx = SignalData.model_validate_json(
+            raw_template.format(exchange="kraken", strength="2.5", origin="live"),
+            context={"custom": True},
+        )
+        assert low.strength_decimal == Decimal("0.0049999999999999999")
+        assert high.strength_decimal == Decimal("0.0050000000000000001")
+        assert with_ctx.strength_decimal == Decimal("2.5")
+
+        for bad_raw in (
+            raw_template.format(exchange="paper", strength="1.00000000000000001", origin="live"),
+            raw_template.format(exchange="kraken", strength="1.00000000000000001", origin="replay"),
+            raw_template.format(exchange="kraken", strength="-1e-400", origin="live"),
+            raw_template.format(exchange="kraken", strength='"0.5"', origin="live"),
+            "{",
+            "[]",
+        ):
+            with pytest.raises(ValidationError):
+                SignalData.from_json(bad_raw)
+        with pytest.raises(ValidationError):
+            SignalData.model_validate_json(b"\xff")
 
     def test_order_quantity_validation(self) -> None:
         """Test OrderRequestData quantity validation.

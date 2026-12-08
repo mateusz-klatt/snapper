@@ -448,6 +448,7 @@ snapper reconcile-symbol-aliases    # Close stale SCD2 alias rows
 snapper init-admin          # Create admin user
 snapper list-users          # List users
 snapper reset-password      # Reset password
+snapper caps-set --user USER --operator NAME --max-open-orders N
 ```
 
 ### Credentials

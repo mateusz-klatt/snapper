@@ -282,6 +282,7 @@ async def test_paper_and_ordinary_spot_keep_their_existing_create_path(
     executor = ProductGuardExecutor(exchange, cast(ExchangeClientBase, client))
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
     _bind_product_intent(executor, _arranged_product_intent(exchange, instrument))
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
     order_id = await executor._execute_live_order(_request(exchange, instrument))
     assert order_id == "existing-product-order"
     client.create_order.assert_awaited_once()

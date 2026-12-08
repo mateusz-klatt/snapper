@@ -24,8 +24,8 @@ class TradeCommandSubmission:
     Attributes:
         user_public_id: UUID of the submitting user. May be ``None``
             for service-principal submissions (e.g., strategy hot
-            path) where no human/AI user is the actor — caps are
-            skipped in that branch by the enforcer.
+            path) where no human or AI delegate is the actor. Live
+            service principals use the wallet's EUR notional cap.
         operator_public_id: UUID of the owning operator (trading
             desk in user-facing copy). ``None`` for principal-less
             submissions.
@@ -40,8 +40,8 @@ class TradeCommandSubmission:
             treated like submit.
         side: ``"buy"`` | ``"sell"`` — required when
             ``command_type == "submit"``.
-        order_type: e.g. ``"market"`` | ``"limit"`` — carried for
-            logging + downstream row construction.
+            order_type: e.g. ``"market"`` | ``"limit"``, used to
+            determine the live notional bound.
         quantity: Submit quantity as Decimal for precision-safe
             multiplication with the USD price oracle. ``None``
             for cancels.
@@ -64,6 +64,10 @@ class TradeCommandSubmission:
     price: Decimal | None
     source_surface: str
     idempotency_key: str | None
+    execution_exchange: str | None = None
+    """Resolved execution venue supplied by all order producers."""
+    round_to_lot: bool = False
+    """Manual and plan producers delegate live lot sizing to admission."""
     ai_review_public_id: str | None = None
     """UUID7 of the ``ai_reviews`` row that AI-approved
     this trade, or ``None`` for non-AI-mediated submissions. When set,

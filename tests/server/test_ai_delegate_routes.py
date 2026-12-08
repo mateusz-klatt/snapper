@@ -31,7 +31,6 @@ from snapper.api.schemas.ai_delegates import DelegateCreateRequest
 from snapper.api.schemas.ai_delegates import DelegateDeactivateBody
 from snapper.api.schemas.ai_delegates import DelegateDeactivateRequest
 from snapper.api.schemas.ai_delegates import DelegateRead
-from snapper.application.ai_delegates.service import MAX_AI_DELEGATES_PER_OWNER
 from snapper.application.ai_delegates.service import DelegateLabelConflictError
 from snapper.application.ai_delegates.service import DelegateNotFoundError
 from snapper.application.ai_delegates.service import DelegateOperatorBindingError
@@ -47,6 +46,7 @@ from snapper.auth.tokens import PermissionScopeError
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import hash_token
 from snapper.auth.user_service import UserAuthorityConflictError
+from snapper.config.ai_principal_limits import DELEGATE_LIMIT
 from snapper.core.ids import is_uuid7
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import OAuthGrant
@@ -1464,7 +1464,7 @@ class TestDelegateProliferationCap:
         await _seed_owner(repo, public_id="owner-reviewer", username="reviewer-owner")
         service = DelegateService(repository=repo, token_manager=_fresh_manager())
         created = []
-        for index in range(MAX_AI_DELEGATES_PER_OWNER):
+        for index in range(DELEGATE_LIMIT.default):
             created.append(
                 await service.create_delegate(
                     owner=_make_owner_principal("owner-reviewer"),
@@ -1489,7 +1489,7 @@ class TestDelegateProliferationCap:
             owner_public_id="owner-reviewer",
         )
 
-        assert len(listed) == MAX_AI_DELEGATES_PER_OWNER
+        assert len(listed) == DELEGATE_LIMIT.default
         assert reviewer_public_id in {delegate.public_id for delegate in listed}
         assert loaded.public_id == reviewer_public_id
         error_owner = _make_owner_principal("owner-reviewer")
@@ -1504,10 +1504,10 @@ class TestDelegateProliferationCap:
     async def test_sixth_create_raises_proliferation_error(
         self, repo: SQLAlchemyRepository
     ) -> None:
-        """Creating the 6th active delegate fails with DelegateProliferationError."""
+        """Creating one more delegate at the limit raises DelegateProliferationError."""
         await _seed_owner(repo, public_id="owner-cap", username="cap")
         service = DelegateService(repository=repo, token_manager=_fresh_manager())
-        for i in range(MAX_AI_DELEGATES_PER_OWNER):
+        for i in range(DELEGATE_LIMIT.default):
             await service.create_delegate(
                 owner=_make_owner_principal("owner-cap"),
                 body=DelegateCreateBody(label=f"d-{i}", caps=DelegateCapsBody()),
@@ -1531,7 +1531,7 @@ class TestDelegateProliferationCap:
             owner=_make_owner_principal("owner-rot"),
             body=DelegateCreateBody(label="first", caps=DelegateCapsBody()),
         )
-        for i in range(MAX_AI_DELEGATES_PER_OWNER - 1):
+        for i in range(DELEGATE_LIMIT.default - 1):
             await service.create_delegate(
                 owner=_make_owner_principal("owner-rot"),
                 body=DelegateCreateBody(label=f"f-{i}", caps=DelegateCapsBody()),
@@ -1553,7 +1553,7 @@ class TestDelegateProliferationCap:
         await _seed_owner(repo, public_id="owner-a", username="a")
         await _seed_owner(repo, public_id="owner-b", username="b")
         service = DelegateService(repository=repo, token_manager=_fresh_manager())
-        for i in range(MAX_AI_DELEGATES_PER_OWNER):
+        for i in range(DELEGATE_LIMIT.default):
             await service.create_delegate(
                 owner=_make_owner_principal("owner-a"),
                 body=DelegateCreateBody(label=f"a{i}", caps=DelegateCapsBody()),
@@ -1614,10 +1614,10 @@ class TestDelegateProliferationConcurrency:
 
     @pytest.mark.asyncio
     async def test_parallel_creates_respect_cap(self, repo: SQLAlchemyRepository) -> None:
-        """MAX_AI_DELEGATES_PER_OWNER + 2 concurrent creates = 5 rows, not 7.
+        """Concurrent creates are admitted up to the configured delegate limit.
 
         Given: an operator at the cap boundary with
-            ``MAX_AI_DELEGATES_PER_OWNER`` slots available,
+            ``DELEGATE_LIMIT.default`` slots available,
         When: ``MAX + 2`` create calls fire concurrently via
             :func:`asyncio.gather`,
         Then: exactly ``MAX`` delegates are persisted and the
@@ -1640,14 +1640,14 @@ class TestDelegateProliferationConcurrency:
             except DelegateProliferationError:
                 return False
 
-        attempts = MAX_AI_DELEGATES_PER_OWNER + 2
+        attempts = DELEGATE_LIMIT.default + 2
         outcomes = await asyncio.gather(*[_attempt(i) for i in range(attempts)])
         admitted = sum(1 for ok in outcomes if ok)
         rejected = sum(1 for ok in outcomes if not ok)
-        assert admitted == MAX_AI_DELEGATES_PER_OWNER
+        assert admitted == DELEGATE_LIMIT.default
         assert rejected == 2
         persisted = await service.list_delegates(owner_public_id="owner-race")
-        assert len(persisted) == MAX_AI_DELEGATES_PER_OWNER
+        assert len(persisted) == DELEGATE_LIMIT.default
 
 
 class TestCreateDelegateInsertFailureRollsBackAtomically:
