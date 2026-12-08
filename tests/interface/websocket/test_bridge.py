@@ -13,10 +13,13 @@ from unittest.mock import patch
 import pytest
 import zmq
 import zmq.asyncio
+from fastapi import WebSocket
+from loguru import logger
 
 from snapper.interface.websocket.bridge import MAX_PENDING_MESSAGES_TRADE
 from snapper.interface.websocket.bridge import BridgeClientRetirement
 from snapper.interface.websocket.bridge import ZmqWebSocketBridgeService
+from snapper.interface.websocket.connection_manager import WebSocketConnectionManager
 from snapper.interface.websocket.models import TopicConfigurationModel
 from snapper.interface.websocket.models import TopicMetricsModel
 from snapper.interface.websocket.models import TopicSubscriptionModel
@@ -38,6 +41,20 @@ class DummyWebSocket:
     def __eq__(self, other: object) -> bool:
         """Magic method."""
         return self is other
+
+
+async def _receive_until_cancelled(
+    started: asyncio.Event,
+    draining: asyncio.Event,
+    finish: asyncio.Event,
+) -> None:
+    """Keep the original receive task alive until the competing operation runs."""
+    started.set()
+    try:
+        await finish.wait()
+    finally:
+        draining.set()
+        await finish.wait()
 
 
 @pytest.mark.asyncio
@@ -72,6 +89,114 @@ async def test_unsubscribe_client_updates_metrics_and_stops_subscription() -> No
     assert ws not in bridge.client_subscriptions
     assert bridge.topic_metrics["topic1"].active_subscribers == 0
     bridge._stop_zmq_subscription.assert_awaited_once_with("topic1")
+
+
+@pytest.mark.asyncio
+async def test_unsubscribe_client_without_zmq_resources_is_repeatable() -> None:
+    """Unsubscribe twice without any ZMQ resources to close.
+
+    Given: A client registered to a topic whose ZMQ subscription never started,
+    When: The client unsubscribes twice,
+    Then: Both calls return and the topic and client registries stay clean.
+    """
+    bridge = ZmqWebSocketBridgeService(connection_manager=None)
+    websocket = AsyncMock(spec=WebSocket)
+    topic = "portfolio.accounts."
+    await bridge.subscribe_client(websocket, [topic])
+    assert topic in bridge.topic_subscriptions
+    assert topic not in bridge.zmq_subscribers
+
+    await bridge.unsubscribe_client(websocket, [topic])
+    await bridge.unsubscribe_client(websocket, [topic])
+
+    assert websocket not in bridge.client_subscriptions
+    assert topic not in bridge.topic_subscriptions
+    assert bridge.topic_metrics[topic].active_subscribers == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_disconnects_leave_other_topic_running() -> None:
+    """Overlapping disconnects drain a subscriber exactly once.
+
+    Given: A disconnect draining one receive task and a second topic with another client,
+    When: The WebSocket disconnects again before the receive task finishes,
+    Then: Both calls complete and the shared topic stays live.
+    """
+    manager = WebSocketConnectionManager()
+    bridge = manager.zmq_bridge
+    websocket = AsyncMock(spec=WebSocket)
+    other_websocket = AsyncMock(spec=WebSocket)
+    await manager.connect(websocket, accept=False)
+    await manager.connect(other_websocket, accept=False)
+    topic = "portfolio.accounts."
+    other_topic = "processes.events.summary."
+    bridge._register_topic_subscription(websocket, topic, 0)
+    bridge._register_topic_subscription(websocket, other_topic, 0)
+    bridge._register_topic_subscription(other_websocket, other_topic, 0)
+    socket = MagicMock(spec=zmq.asyncio.Socket)
+    other_socket = MagicMock(spec=zmq.asyncio.Socket)
+    bridge.zmq_subscribers.update({topic: socket, other_topic: other_socket})
+    started = asyncio.Event()
+    draining = asyncio.Event()
+    finish = asyncio.Event()
+
+    with patch.object(bridge, "_record_bridge_control", new_callable=AsyncMock):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            subscriber = group.create_task(_receive_until_cancelled(started, draining, finish))
+            bridge.subscriber_tasks[topic] = subscriber
+            try:
+                await started.wait()
+                group.create_task(manager.disconnect(websocket))
+                await draining.wait()
+                group.create_task(manager.disconnect(websocket))
+                await asyncio.sleep(0)
+            finally:
+                finish.set()
+
+    socket.close.assert_called_once()
+    other_socket.close.assert_not_called()
+    assert subscriber.cancelled()
+    assert topic not in bridge.subscriber_tasks
+    assert topic not in bridge.topic_subscriptions
+    assert websocket not in bridge.client_subscriptions
+    assert set(bridge.topic_subscriptions[other_topic]) == {other_websocket}
+    assert bridge.zmq_subscribers == {other_topic: other_socket}
+
+
+@pytest.mark.asyncio
+async def test_unsubscribe_continues_after_socket_close_fails() -> None:
+    """Isolate a socket close failure to its own topic.
+
+    Given: Two subscriptions and a ZMQ socket that fails to close,
+    When: The client unsubscribes from both topics,
+    Then: The bridge logs the failure and cleans up the remaining topic.
+    """
+    bridge = ZmqWebSocketBridgeService(connection_manager=None)
+    websocket = AsyncMock(spec=WebSocket)
+    failed_topic = "portfolio.accounts."
+    remaining_topic = "processes.events.summary."
+    failed_socket = MagicMock(spec=zmq.asyncio.Socket)
+    failed_socket.close.side_effect = zmq.ZMQError(zmq.ENOTSOCK)
+    remaining_socket = MagicMock(spec=zmq.asyncio.Socket)
+    bridge.zmq_subscribers.update({failed_topic: failed_socket, remaining_topic: remaining_socket})
+    bridge._register_topic_subscription(websocket, failed_topic, 0)
+    bridge._register_topic_subscription(websocket, remaining_topic, 0)
+
+    captured: list[str] = []
+    sink_id = logger.add(captured.append, format="{message}", level="ERROR")
+    try:
+        await bridge.unsubscribe_client(websocket, [failed_topic, remaining_topic])
+    finally:
+        logger.remove(sink_id)
+
+    assert any(
+        f"Failed to close ZMQ subscription socket for {failed_topic}" in line for line in captured
+    )
+    assert not bridge.client_subscriptions
+    assert not bridge.topic_subscriptions
+    assert not bridge.zmq_subscribers
+    failed_socket.close.assert_called_once()
+    remaining_socket.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -567,10 +692,10 @@ class TestStopZmqSubscriberCoverage:
         """
         bridge = ZmqWebSocketBridgeService(connection_manager=None)
         topic = "test.topic"
-        mock_task = MagicMock()
-        bridge.subscriber_tasks[topic] = mock_task
+        task = asyncio.create_task(asyncio.sleep(10))
+        bridge.subscriber_tasks[topic] = task
         await bridge.stop_zmq_subscriber(topic)
-        mock_task.cancel.assert_called_once()
+        assert task.cancelled()
         assert topic not in bridge.subscriber_tasks
 
     @pytest.mark.asyncio
@@ -1367,48 +1492,67 @@ class TestRemoveClient:
 
     @pytest.mark.asyncio
     async def test_finalize_retirement_preserves_repopulated_topic(self) -> None:
-        """A concurrent replacement subscriber survives topic finalization."""
-        bridge = ZmqWebSocketBridgeService(connection_manager=None)
-        ws: Any = DummyWebSocket()
-        replacement = TopicSubscriptionModel(websocket=ws, throttle_ms=0)
-        bridge.topic_subscriptions["renewed.topic"] = {}
+        """A repeated stop cannot take ownership of a newer subscription.
 
-        async def _repopulate(_topic: str) -> None:
-            bridge.topic_subscriptions["renewed.topic"][ws] = replacement
-
-        bridge._stop_zmq_subscription = AsyncMock(side_effect=_repopulate)
-        bridge.start_zmq_subscriber = AsyncMock()
-
-        await bridge.finalize_retired_client(
-            BridgeClientRetirement(topics=("renewed.topic",), trailing_tasks=())
-        )
-
-        assert bridge.topic_subscriptions["renewed.topic"] == {ws: replacement}
-        bridge.start_zmq_subscriber.assert_awaited_once_with("renewed.topic")
-
-    @pytest.mark.asyncio
-    async def test_finalize_retirement_tolerates_topic_removed_during_stop(self) -> None:
-        """Finalization accepts a stop hook that removes the topic registry.
-
-        Given: An empty retired topic whose stop hook deletes its registry entry,
-        When: Bridge retirement finalization rechecks the topic after the await,
-        Then: It neither restarts nor attempts a second deletion of that topic.
+        Given: A retired topic whose receive task is still draining,
+        When: Another stop races with retirement and a new client subscribes,
+        Then: Only the original socket closes and the replacement remains registered.
         """
         bridge = ZmqWebSocketBridgeService(connection_manager=None)
-        bridge.topic_subscriptions["removed.topic"] = {}
+        topic = "portfolio.accounts."
+        original_socket = MagicMock(spec=zmq.asyncio.Socket)
+        replacement_socket = MagicMock(spec=zmq.asyncio.Socket)
+        replacement = AsyncMock(spec=WebSocket)
+        started = asyncio.Event()
+        draining = asyncio.Event()
+        finish = asyncio.Event()
 
-        async def _remove_topic(topic: str) -> None:
-            bridge.topic_subscriptions.pop(topic)
+        bridge.topic_subscriptions[topic] = {}
+        bridge.zmq_subscribers[topic] = original_socket
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            bridge.subscriber_tasks[topic] = group.create_task(
+                _receive_until_cancelled(started, draining, finish)
+            )
+            try:
+                await started.wait()
+                group.create_task(
+                    bridge.finalize_retired_client(
+                        BridgeClientRetirement(topics=(topic,), trailing_tasks=())
+                    )
+                )
+                await draining.wait()
+                await bridge.stop_zmq_subscriber(topic)
+                bridge._register_topic_subscription(replacement, topic, 0)
+                bridge.zmq_subscribers[topic] = replacement_socket
+            finally:
+                finish.set()
 
-        bridge._stop_zmq_subscription = AsyncMock(side_effect=_remove_topic)
-        bridge.start_zmq_subscriber = AsyncMock()
+        assert set(bridge.topic_subscriptions[topic]) == {replacement}
+        assert bridge.zmq_subscribers[topic] is replacement_socket
+        original_socket.close.assert_called_once_with(linger=0)
+        replacement_socket.close.assert_not_called()
 
-        await bridge.finalize_retired_client(
-            BridgeClientRetirement(topics=("removed.topic",), trailing_tasks=())
-        )
+    @pytest.mark.asyncio
+    async def test_stop_zmq_subscription_preserves_socket_used_by_another_topic(self) -> None:
+        """Only removing the last topic's reference closes a shared socket.
 
-        assert "removed.topic" not in bridge.topic_subscriptions
-        bridge.start_zmq_subscriber.assert_not_awaited()
+        Given: A socket tracked under two topics,
+        When: The topics are stopped in turn,
+        Then: The socket closes once, after the second topic stops.
+        """
+        bridge = ZmqWebSocketBridgeService(connection_manager=None)
+        socket = MagicMock(spec=zmq.asyncio.Socket)
+        bridge.zmq_subscribers = {"retired.topic": socket, "live.topic": socket}
+
+        await bridge._stop_zmq_subscription("retired.topic")
+
+        assert bridge.zmq_subscribers == {"live.topic": socket}
+        socket.close.assert_not_called()
+
+        await bridge._stop_zmq_subscription("live.topic")
+
+        assert not bridge.zmq_subscribers
+        socket.close.assert_called_once_with(linger=0)
 
 
 class TestSubscribeWebsocketBranchCoverage:
@@ -1591,30 +1735,47 @@ class TestSubscribeWebsocketBranchCoverage:
         assert result is False
         assert "market." not in bridge.topic_subscriptions
 
+    @pytest.mark.parametrize("batch", [False, True])
     @pytest.mark.asyncio
-    async def test_subscribe_websocket_retires_authority_lost_during_start(self) -> None:
+    async def test_subscribe_websocket_retires_authority_lost_during_start(
+        self, batch: bool
+    ) -> None:
         """Single-topic startup rolls back a registration revoked while awaiting.
 
         Given: The authority survives validation and is revoked during subscriber startup,
         When: The post-start guard observes that revocation,
-        Then: Bridge retirement removes all registration state and returns false.
+        Then: Bridge retirement removes all registration state and reports lost authority.
         """
         bridge = ZmqWebSocketBridgeService(connection_manager=None)
-        bridge.start_zmq_subscriber = AsyncMock()
         bridge._stop_zmq_subscription = AsyncMock()
         websocket = MagicMock()
-        authority_values = iter((True, True, False))
+        authority_is_current = True
+
+        async def _start_and_revoke(_topic: str) -> bool:
+            """Revoke the initiating authority while starting the subscriber."""
+            nonlocal authority_is_current
+            authority_is_current = False
+            return True
 
         def _authority_is_current() -> bool:
-            return next(authority_values)
+            return authority_is_current
 
-        result = await bridge.subscribe_websocket(
-            websocket,
-            "market.",
-            authority_is_current=_authority_is_current,
-        )
+        bridge.start_zmq_subscriber = AsyncMock(side_effect=_start_and_revoke)
+        if batch:
+            assert (
+                await bridge.add_subscription(
+                    websocket, ["market."], authority_is_current=_authority_is_current
+                )
+                is None
+            )
+        else:
+            assert (
+                await bridge.subscribe_websocket(
+                    websocket, "market.", authority_is_current=_authority_is_current
+                )
+                is False
+            )
 
-        assert result is False
         assert websocket not in bridge.client_subscriptions
         assert "market." not in bridge.topic_subscriptions
         bridge._stop_zmq_subscription.assert_awaited_once_with("market.")
