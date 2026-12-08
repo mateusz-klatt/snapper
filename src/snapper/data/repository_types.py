@@ -2442,7 +2442,7 @@ class UserRecentSubmitRow(TypedDict):
 
 
 class VenueEventRow(TypedDict):
-    """Row dict returned by venue event queries."""
+    """Row dict returned by venue event queries and enriched for projection."""
 
     id: int
     public_id: str
@@ -2474,6 +2474,7 @@ class VenueEventRow(TypedDict):
     payload_json: NotRequired[str | None]
     liquidity_role: NotRequired[str]
     paired_group_id: NotRequired[str | None]
+    linear_contract_size: NotRequired[Decimal]
 
 
 class TradeProjectionCheckpointRow(TypedDict):
