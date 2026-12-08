@@ -896,7 +896,7 @@ class PlanExecutorService(RegisterableProcess):
         async with guard(submission) as caps_guard:
             row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
             row["quantity"] = caps_guard.executable_quantity or row["quantity"]
-            await insert_wallet_admitted_command(self.repository, row, ownership=None)
+            await insert_wallet_admitted_command(self.repository, row)
 
     async def _stranded_cancel_target_ended(
         self, plan: ExecutionPlanRow, child_client_order_id: str

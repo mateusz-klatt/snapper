@@ -2483,7 +2483,7 @@ def register_mcp_tools(
             )
             try:
                 _cmd_id, command_public_id = await insert_wallet_admitted_command(
-                    prepared.repo, cmd_row, ownership=None
+                    prepared.repo, cmd_row
                 )
             except Exception as exc:
                 await _compensate_failed_plan_insert(

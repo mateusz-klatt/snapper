@@ -808,7 +808,7 @@ async def create_order(
                     "ai_review_public_id": body.ai_review_public_id,
                     "submitted_notional_usd": caps_guard.submitted_notional_usd,
                 }
-                await insert_wallet_admitted_command(repo, cmd_row, ownership=None)
+                await insert_wallet_admitted_command(repo, cmd_row)
             except Exception as exc:
                 await _fail_manual_order_plan(repo, tracker, plan_public_id, ts, exc)
     except CapsViolationError as exc:

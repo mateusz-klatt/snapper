@@ -110,7 +110,7 @@ class WalletCase:
     ) -> str:
         """Insert a live command and its co-committed reservation through the normal writer."""
         _, command_id = await insert_wallet_admitted_command(
-            repository or self.primary, self.command_row(request, exchange=exchange), ownership=None
+            repository or self.primary, self.command_row(request, exchange=exchange)
         )
         return command_id
 

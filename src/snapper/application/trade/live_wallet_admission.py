@@ -29,7 +29,6 @@ from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.core.live_wallet_risk import WalletWorkingOrder
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
-from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import ExchangeEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletReservation
@@ -46,24 +45,23 @@ class LiveWalletSubmitAlreadyStartedError(Exception):
 
 
 async def insert_wallet_admitted_command(
-    repository: Repository, row: TradeCommandInsertRow, *, ownership: ShardOwnership | None
+    repository: Repository, row: TradeCommandInsertRow
 ) -> tuple[int, str]:
     """Use the common command writer and report wallet failures through the caps contract.
 
     Args:
         repository: Durable trade command writer.
         row: Executable and attributed order command.
-        ownership: Required coordinator shard ownership when applicable.
 
     Returns:
         Physical and public command identities for the committed order.
     """
     admission = wallet_command_admission(repository, row)
     if admission is None:
-        return await repository.insert_trade_command(row, ownership=ownership)
+        return await repository.insert_trade_command(row, ownership=None)
     try:
         return await repository.insert_trade_command(
-            row, ownership=ownership, wallet_admission=admission
+            row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
         raise CapsViolationError(exc.refusal_reason) from exc
