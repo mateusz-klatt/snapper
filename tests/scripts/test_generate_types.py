@@ -303,6 +303,52 @@ class TestMakeConstFieldsRequired:
 class TestPostprocessOpenapiTypescriptFile:
     """Tests for postprocess_openapi_typescript_file function."""
 
+    @pytest.mark.parametrize(
+        ("session_name", "session_field", "shared"),
+        [
+            ("UserProfile", "username: string;", True),
+            ("UserProfile", "username?: string;", False),
+            ("UserDirectoryProfile", "username: string;", False),
+        ],
+    )
+    def test_shares_only_identical_user_profile_fields(
+        self, tmp_path: Path, session_name: str, session_field: str, shared: bool
+    ) -> None:
+        """Share matching fields and retain each profile's distinct field.
+
+        Given: Directory and session declarations with distinct trailing fields.
+        When: Postprocessing compares their common fields.
+        Then: A shared type replaces identical fields only for the two different profiles.
+        """
+        path = tmp_path / "api.generated.ts"
+        source = (
+            "export type Components = {\n"
+            "    schemas: {\n"
+            "        UserDirectoryProfile: {\n"
+            "            username: string;\n"
+            "            has_active_delegate_registration: boolean;\n"
+            "        };\n"
+            f"        {session_name}: {{\n"
+            f"            {session_field}\n"
+            "            delegate_public_id?: string;\n"
+            "        };\n"
+            "    };\n"
+            "};\n"
+        )
+        path.write_text(source)
+
+        postprocess_openapi_typescript_file(path)
+
+        result = path.read_text()
+        if shared:
+            assert result.count("username: string;") == 1
+            assert "UserDirectoryProfile: UserProfileFields & {\n" in result
+            assert "UserProfile: UserProfileFields & {\n" in result
+            assert "has_active_delegate_registration: boolean;" in result
+            assert "delegate_public_id?: string;" in result
+        else:
+            assert result == source
+
     def test_renames_root_exports_and_references(self, tmp_path: Path) -> None:
         """Renames paths/components/operations to PascalCase exports."""
         file_path = tmp_path / "api.generated.ts"
@@ -2794,6 +2840,38 @@ class TestGenerateZodWs:
 
 class TestGenerateZodApi:
     """Tests for generate_zod_api function."""
+
+    def test_shares_zod_profile_fields(self, tmp_path: Path) -> None:
+        """Compose both strict validators from one common shape.
+
+        Given: Directory and session schemas share a long prefix of fields.
+        When: The API Zod schemas are generated.
+        Then: The common shape is declared once and each validator extends it separately.
+        """
+        common: JsonObject = {f"field_{index}": {"type": "string"} for index in range(10)}
+        schemas: JsonObject = {
+            name: {
+                "type": "object",
+                "properties": {**common, extra: {"type": value_type}},
+                "required": [*common, extra],
+            }
+            for name, extra, value_type in (
+                ("UserDirectoryProfile", "has_active_delegate_registration", "boolean"),
+                ("UserProfile", "delegate_public_id", "string"),
+            )
+        }
+        build_dir = tmp_path / "build"
+        build_dir.mkdir()
+        (build_dir / "openapi.json").write_text(json.dumps({"components": {"schemas": schemas}}))
+
+        generate_zod_api(tmp_path)
+
+        result = (tmp_path / "frontend/src/lib/schemas/api.generated.zod.ts").read_text()
+        helper = "_UserDirectoryProfileUserProfileFieldsSchema"
+        assert result.count("field_0: z.string()") == 1
+        assert f"{helper}.extend({{\n    has_active_delegate_registration: z.boolean()" in result
+        assert f"{helper}.extend({{\n    delegate_public_id: z.string()" in result
+        assert result.count("}).strict()") == 2
 
     def test_generates_api_schemas(self, tmp_path: Path, capsys: Any) -> None:
         """Generates API Zod schemas."""

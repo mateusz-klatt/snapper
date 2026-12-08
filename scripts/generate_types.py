@@ -61,6 +61,7 @@ JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
 _DEFS_REF_PREFIX = "#/definitions/"
 _LEGACY_DEFS_REF_PREFIX = "#/$defs/"
 _COMPONENTS_REF_PREFIX = "#/components/schemas/"
+_USER_PROFILE_SCHEMAS = ("UserDirectoryProfile", "UserProfile")
 _WS_SCHEMAS_FILE = "ws-schemas.json"
 _OPENAPI_FILE = "openapi.json"
 _PERMISSIONS_SWIFT_ENUMS = frozenset({"Permission"})
@@ -2318,11 +2319,24 @@ def _local_api_schema_lines(
     Returns:
         Raw declaration and cast export lines.
     """
+    profile_fields: dict[str, list[tuple[str, str]]] = {}
+    for name in _USER_PROFILE_SCHEMAS:
+        pairs = _plain_object_pairs(schemas.get(name), schemas)
+        if pairs is not None:
+            profile_fields[name] = pairs
+    factored_profiles, profile_helpers = _factor_repeated_fields(profile_fields)
+
     lines: list[str] = []
     for name in sorted_names:
         if name in shared_names:
             continue
-        expr = _local_schema_expr(name, schemas[name], schemas, shared_names, shared_pairs)
+        if name in factored_profiles:
+            for helper, span in profile_helpers:
+                lines.extend([f"const {helper} = {_pairs_object_expr(list(span))}", ""])
+            profile_helpers.clear()
+            expr = _expression_from_pairs(factored_profiles[name])
+        else:
+            expr = _local_schema_expr(name, schemas[name], schemas, shared_names, shared_pairs)
         lines.extend(
             [
                 f"const _{name}RawSchema = {expr}",
@@ -3698,6 +3712,38 @@ def _hoist_openapi_path_items(content: str) -> str:
     )
 
 
+_OPENAPI_USER_PROFILE_BLOCK = re.compile(
+    r"^        (?P<name>UserDirectoryProfile|UserProfile): \{\n"
+    r"(?P<shared>(?:            \S[^\n]*;\n)+)"
+    r"(?P<own>            (?:delegate_public_id|has_active_delegate_registration)\??:[^\n]+;\n)"
+    r"        \};$",
+    re.MULTILINE,
+)
+
+
+def _hoist_user_profile_fields(content: str) -> str:
+    """Share identical profile fields while keeping each profile's final field separate.
+
+    Args:
+        content: OpenAPI TypeScript after normalizing types and stripping comments.
+
+    Returns:
+        TypeScript with shared profile fields declared once when both profiles match.
+    """
+    matches = list(_OPENAPI_USER_PROFILE_BLOCK.finditer(content))
+    if len(matches) != 2 or {match["name"] for match in matches} != set(_USER_PROFILE_SCHEMAS):
+        return content
+    shared = matches[0]["shared"]
+    if shared != matches[1]["shared"]:
+        return content
+    fields = "\n".join(line[8:] for line in shared.splitlines())
+    updated = _OPENAPI_USER_PROFILE_BLOCK.sub(
+        r"        \g<name>: UserProfileFields & {\n\g<own>        };", content
+    )
+    prefix, keyword, exports = updated.partition("export ")
+    return f"{prefix}type UserProfileFields = {{\n{fields}\n}};\n\n{keyword}{exports}"
+
+
 def postprocess_openapi_typescript_file(
     file_path: Path, *, openapi_spec_path: Path | None = None
 ) -> None:
@@ -3754,6 +3800,7 @@ def postprocess_openapi_typescript_file(
     updated = _strip_jsdoc_blocks(updated)
     updated = _hoist_openapi_literal_unions(updated)
     updated = _hoist_openapi_path_items(updated)
+    updated = _hoist_user_profile_fields(updated)
 
     if updated != content:
         file_path.write_text(updated, encoding="utf-8")
