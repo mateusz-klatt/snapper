@@ -8496,19 +8496,22 @@ class TestDuplicateSubmitGuard:
             )
             status.assert_awaited_with(order, "rejected", reason=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
 
-    @pytest.mark.parametrize("refusal", [None, LIVE_HALT_LATCHED, LIVE_HALT_STATE_UNAVAILABLE])
+    @pytest.mark.parametrize(
+        ("leverage", "refusal"),
+        [(5, None), (None, None), (5, LIVE_HALT_LATCHED), (5, LIVE_HALT_STATE_UNAVAILABLE)],
+    )
     async def test_final_live_halt_recheck_and_native_reduce_only(
-        self, monkeypatch: pytest.MonkeyPatch, refusal: str | None
+        self, monkeypatch: pytest.MonkeyPatch, leverage: int | None, refusal: str | None
     ) -> None:
         """Use fresh latch evidence at the last venue boundary.
 
-        Given: A leveraged order already admitted and backed by matching durable intent.
+        Given: A cash or leveraged order backed by matching durable intent.
         When: Final pricing completes and the latch admits a reduction or refuses it.
-        Then: A safe reduction gets the native clamp and no refused order reaches the venue.
+        Then: Leverage enables the native clamp and no refused order reaches the venue.
         """
         executor = MergedDummyExecutor()
         command = _durable_command(material={"side": "sell"})
-        command["leverage"] = 5
+        command["leverage"] = leverage
         _given_durable_intent(executor, command)
         check_notional = AsyncMock()
         monkeypatch.setattr(executor, "_require_final_live_notional", check_notional)
@@ -8520,7 +8523,11 @@ class TestDuplicateSubmitGuard:
         submit = AsyncMock(return_value=MagicMock(id="venue-order", db_order_id=None))
         executor.exchange_client = MagicMock(spec=MergedDummyClient, create_order=submit)
         order = make_order(
-            exchange="kraken", mode="live", side="sell", leverage=5, wallet_public_id=_INTENT_WALLET
+            exchange="kraken",
+            mode="live",
+            side="sell",
+            leverage=leverage,
+            wallet_public_id=_INTENT_WALLET,
         )
 
         async def admitted(repository: Repository, order: LiveHaltOrder) -> bool:
@@ -8540,7 +8547,24 @@ class TestDuplicateSubmitGuard:
         else:
             assert await executor._execute_live_order(order) == "venue-order"
             sent = submit.await_args
-            assert sent is not None and sent.args[0].reduce_only is True
+            assert sent is not None and sent.args[0].reduce_only is (leverage is not None)
+
+    @pytest.mark.parametrize("exchange", ["paper", "kraken"])
+    async def test_live_halt_requires_storage_only_for_live_venue(self, exchange: str) -> None:
+        """Keep paper execution available during live halt storage failures.
+
+        Given: An executor with no repository.
+        When: A request reaches the final halt gate for paper or a live venue.
+        Then: Paper is exempt and the live venue fails closed.
+        """
+        executor = MergedDummyExecutor()
+        executor.repository = None
+        order = make_order()
+        if exchange == "paper":
+            assert not await executor._require_live_halt_clear(order, exchange)
+            return
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
+            await executor._require_live_halt_clear(order, exchange)
 
     @pytest.mark.parametrize("author", ["direct", "legacy-plan", "missing-plan", "missing-manual"])
     async def test_live_executor_requires_current_principal_caps(self, author: str) -> None:

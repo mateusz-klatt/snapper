@@ -19,7 +19,9 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
+from snapper.data.models import Position
 from snapper.data.models import Setting
+from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from tests.application.oneshot_roundtrip.support import NAME
@@ -328,8 +330,28 @@ async def _row(repo: SQLAlchemyRepository) -> OneshotRoundtripJournal:
     return found
 
 
-async def _claim_sell(repo: SQLAlchemyRepository) -> tuple[str, str]:
+async def _claim_sell(repo: SQLAlchemyRepository, *, latched: bool = False) -> tuple[str, str]:
     instrument_id = await _prove_buy(repo)
+    if latched:
+        async with repo.session() as session:
+            await begin_scd2_write(session)
+            watermark = await session.scalar(select(TradeProjectionCheckpoint.last_venue_event_id))
+            assert watermark is not None
+            session.add(
+                Position(
+                    wallet_public_id=WALLET,
+                    instrument_public_id=instrument_id,
+                    mode="live",
+                    quantity=float(QUANTITY),
+                    realized_pnl=0,
+                    source_venue_event_id=watermark,
+                    timestamp=NOW,
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                )
+            )
+            await latch_live_halt(session, "Wallet stop", LiveHaltActor("system", "test", "system"))
+            await session.commit()
     sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     assert sell.envelope is not None
     admitted = await admit_oneshot(
@@ -346,6 +368,17 @@ async def _claim_sell(repo: SQLAlchemyRepository) -> tuple[str, str]:
     )
     assert admitted.client_order_id is not None and admitted.command_public_id is not None
     return admitted.client_order_id, instrument_id
+
+
+async def test_wallet_halt_allows_oneshot_proven_cash_exit(repo: SQLAlchemyRepository) -> None:
+    """Allow a oneshot to sell its proven long position during a wallet halt.
+
+    Given: A durably booked cash buy and a wallet halt before the sell claim.
+    When: The oneshot admits its matching exit quantity.
+    Then: The sell command can be created through the normal workflow.
+    """
+    await _claim_sell(repo, latched=True)
+    assert (await _row(repo)).sell_command_public_id is not None
 
 
 async def test_rejected_and_cancelled_buys(repo: SQLAlchemyRepository) -> None:

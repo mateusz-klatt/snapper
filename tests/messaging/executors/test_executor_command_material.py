@@ -518,6 +518,8 @@ async def test_non_sql_repository_contract_requires_explicit_matching_material(
     repository = MagicMock(spec=Repository)
     repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=command)
     repository.require_consistent_trade_command_material = AsyncMock(return_value=command)
+    session = repository.session.return_value.__aenter__.return_value
+    session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     client = _client()
     executor = MaterialExecutor(executor_material_repository, client)
     executor.repository = repository

@@ -523,7 +523,7 @@ class TradingCapsEnforcer:
             await require_live_halt_admission(
                 self._repository,
                 LiveHaltOrder(
-                    exchange=submission.execution_exchange,
+                    exchange=terms.exchange,
                     wallet_public_id=submission.wallet_public_id,
                     side=submission.side,
                     quantity=submission.quantity,

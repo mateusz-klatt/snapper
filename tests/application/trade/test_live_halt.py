@@ -58,6 +58,7 @@ from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
@@ -77,7 +78,16 @@ async def halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'halt.db'}")
     tables = [
         model.__table__
-        for model in (Control, Instrument, LiveHaltLatch, Position, Setting, Symbol, TradeCommand)
+        for model in (
+            Control,
+            Instrument,
+            LiveHaltLatch,
+            Position,
+            Setting,
+            Symbol,
+            TradeCommand,
+            VenueEvent,
+        )
     ]
     try:
         async with repository.engine.begin() as connection:
@@ -472,7 +482,41 @@ async def test_duplicate_position_evidence_cannot_prove_reduction() -> None:
     session = AsyncMock(spec=AsyncSession)
     session.scalars.return_value = MagicMock(all=MagicMock(return_value=[1.0, 2.0]))
     with pytest.raises(LiveHaltEvidenceError, match="ambiguous"):
-        await live_position_quantity(session, _WALLET, _INSTRUMENT)
+        await live_position_quantity(session, _WALLET, _INSTRUMENT, ("kraken", _MARKET))
+
+
+async def test_unprojected_fill_blocks_reduction(halt_repo: SQLAlchemyRepository) -> None:
+    """Do not spend a position snapshot after another fill has arrived.
+
+    Given: A long position and a new durable fill behind the position projection.
+    When: A sell reaches the wallet-wide halt latch.
+    Then: The risk gate refuses the sell until the durable fill is projected.
+    """
+    await _seed_position(halt_repo, 2)
+    await _stop(halt_repo)
+    order = LiveHaltOrder("kraken", _WALLET, "sell", 2, instrument_public_id=_INSTRUMENT)
+    assert await require_live_halt_admission(halt_repo, order)
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        session.add(
+            VenueEvent(
+                event_type="fill_observed",
+                shard_key="kraken.BTC-EUR.live",
+                exchange="kraken",
+                instrument=_MARKET,
+                mode="live",
+                side="sell",
+                fill_size=2.0,
+                wallet_public_id=_WALLET,
+                received_at=now,
+                timestamp=now,
+                session_id=str(uuid7()),
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await require_live_halt_admission(halt_repo, order)
 
 
 async def test_missing_episode_identity_is_reported_as_sweep_error(

@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Final
 
 from sqlalchemy import and_
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,7 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.repository import where_open_version
 
 ORDER_COMMAND_TYPES: Final[tuple[str, ...]] = ("create", "submit")
@@ -113,21 +115,35 @@ async def instrument_identity(
 
 
 async def live_position_quantity(
-    session: AsyncSession, wallet_public_id: str, instrument_public_id: str
+    session: AsyncSession, wallet_public_id: str, instrument_public_id: str, market: tuple[str, str]
 ) -> Decimal:
-    """Read the signed live position of one wallet on one instrument.
+    """Read the signed live position only after its projection has consumed known fills.
 
     Args:
         session: Caller-owned session.
         wallet_public_id: Wallet that would place the order.
         instrument_public_id: Instrument of the order.
+        market: Venue and native venue symbol of the order.
 
     Returns:
-        The signed quantity, or zero when no position row exists.
+        The signed quantity, or zero when it is missing or behind the durable fills.
 
     Raises:
         LiveHaltEvidenceError: When several open position rows match.
     """
+    exchange, native_instrument = market
+    unprojected_fill = (
+        select(VenueEvent.id)
+        .where(
+            VenueEvent.wallet_public_id == Position.wallet_public_id,
+            VenueEvent.exchange == exchange,
+            VenueEvent.instrument == native_instrument,
+            VenueEvent.mode == "live",
+            VenueEvent.event_type == "fill_observed",
+            VenueEvent.id > func.coalesce(Position.source_venue_event_id, 0),
+        )
+        .exists()
+    )
     rows = (
         await session.scalars(
             select(Position.quantity).where(
@@ -135,6 +151,7 @@ async def live_position_quantity(
                 Position.instrument_public_id == instrument_public_id,
                 Position.mode == "live",
                 where_open_version(Position),
+                ~unprojected_fill,
             )
         )
     ).all()

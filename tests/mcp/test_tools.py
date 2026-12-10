@@ -42,10 +42,12 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.ids import is_uuid7
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
+from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Symbol
 from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
@@ -389,14 +391,20 @@ class TestSubmitManualOrderTool:
     """Coverage for the ``submit_manual_order`` MCP tool."""
 
     @pytest.mark.parametrize(
-        ("has_caps", "price"), [(False, 25100.0), (True, 25100.0), (True, 25000.0)]
+        ("has_caps", "price", "latched", "refusal"),
+        [
+            (False, 25100.0, False, LIVE_CAPS_ROW_REQUIRED),
+            (True, 25100.0, False, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+            (True, 25000.0, False, None),
+            (True, 25000.0, True, LIVE_HALT_LATCHED),
+        ],
     )
     async def test_live_submit_uses_wallet_and_principal_caps(
-        self, has_caps: bool, price: float
+        self, has_caps: bool, price: float, latched: bool, refusal: str | None
     ) -> None:
         """Check delegate and wallet caps before creating durable intent.
 
-        Given: A delegate order at or above the cap with or without a caps row.
+        Given: A delegate order at or above the cap with varied caps and latch evidence.
         When: The MCP tool receives the submit.
         Then: Only the admitted quantity is written to both intent rows.
         """
@@ -412,6 +420,11 @@ class TestSubmitManualOrderTool:
             else None
         )
         repo.get_active_setting_value.return_value = ("25", False)
+        repo.session = MagicMock()
+        session = repo.session.return_value.__aenter__.return_value
+        rows = [LiveHaltLatch(state="latched")] if latched else []
+        session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=rows)))
+        session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
         repo.get_instrument_spec.return_value = {"lot_size": 0.00000001}
         repo.get_active_instrument_valuation_metadata.return_value = {
             "exchange": "kraken",
@@ -441,14 +454,13 @@ class TestSubmitManualOrderTool:
             "wallet_public_id": "wallet-1",
             "idempotency_key": "test-eur-cap",
         }
-        if price == 25000:
+        if refusal is None:
             result = await call_raw_tool(server, "submit_manual_order", arguments)
             assert result["command_public_id"] == "cmd-pid"
             assert repo.insert_trade_command.await_args.args[0]["quantity"] == 0.001
             assert repo.insert_execution_plan.await_args.args[0]["total_quantity"] == 0.001
             return
-        reason = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED if has_caps else LIVE_CAPS_ROW_REQUIRED
-        with pytest.raises(ToolError, match=reason):
+        with pytest.raises(ToolError, match=refusal):
             await call_raw_tool(server, "submit_manual_order", arguments)
         repo.insert_execution_plan.assert_not_awaited()
         repo.insert_trade_command.assert_not_awaited()

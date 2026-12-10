@@ -466,7 +466,9 @@ async def _order_strictly_reduces(session: AsyncSession, order: LiveHaltOrder) -
             side=side,
             exclude_client_order_id=order.client_order_id,
         )
-        position = await live_position_quantity(session, wallet, instrument_id)
+        position = await live_position_quantity(
+            session, wallet, instrument_id, (order.exchange, native)
+        )
     except Exception as exc:
         logger.warning("Live halt reduction unproven: {}", type(exc).__name__)
         return False
