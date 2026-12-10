@@ -57,6 +57,7 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade.live_halt import require_live_halt_released
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
@@ -112,7 +113,7 @@ class LiveOrderProbe:
     async def submit(
         self, exchange: str, client: ExchangeClientBase, request: ExchangeOrderRequest
     ) -> ExchangeOrderSnapshot:
-        """Use fresh EUR notional and mode evidence before submitting this request.
+        """Use fresh EUR notional, mode and halt latch evidence before submitting this request.
 
         Args:
             exchange: Venue selected by the scenario runner.
@@ -135,6 +136,7 @@ class LiveOrderProbe:
         quantity = await executable_live_quantity(self.repository, terms)
         await require_live_order_notional(self.repository, replace(terms, quantity=quantity))
         await self.require_enabled()
+        await require_live_halt_released(self.repository)
         try:
             return await client.create_order(
                 replace(

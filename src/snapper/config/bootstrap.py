@@ -80,6 +80,7 @@ class BootstrapSettingsLoader(BaseSettings):
 
     Attributes:
         db_url: SQLAlchemy async database URL.
+        live_halt_owner_public_id: Stable user ID allowed to operate the live halt over REST.
         snapper_env: Deployment environment. Development/test-like modes
             allow local defaults; production-like modes fail fast on
             placeholder secrets.
@@ -202,6 +203,7 @@ class BootstrapSettingsLoader(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
     )
     db_url: str = Field(default="sqlite+aiosqlite:///./data/snapper.db", alias="DB_URL")
+    live_halt_owner_public_id: str = Field(default="", alias="SNAPPER_LIVE_HALT_OWNER_PUBLIC_ID")
     snapper_env: str = Field(default="development", alias="SNAPPER_ENV")
     master_password: str = Field(default=DEFAULT_MASTER_PASSWORD, alias="MASTER_PASSWORD")
     server_host: str = Field(default="127.0.0.1", alias="SERVER_HOST")

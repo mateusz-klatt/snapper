@@ -1590,3 +1590,27 @@ and candle regeneration remain separate operations.
 `PNL_SAMPLE_CALC_VERSION` sample rows without `require_reconciled`. After a
 sample-version bump, the minimum-activation report counts as evidence only once
 the new version's correction frontier has passed the entire report window.
+## Wallet-wide live halt
+
+Set `SNAPPER_LIVE_HALT_OWNER_PUBLIC_ID` on the REST server to the stable user
+public ID of the owner administrator. The owner can send
+`POST /api/live-halt/stop` with a JSON body containing `reason`. Browser
+sessions use the normal CSRF token. From the application host, run
+`snapper stop-live-trading --operator NAME --reason REASON` against the
+configured database. Both commands latch first and request cancellation of
+the working live orders known to Snapper across wallets and venues. The
+sweep never closes positions automatically.
+
+Check `GET /api/live-halt/status` for working orders and their last cancel
+attempt. A requested or pending cancel still needs venue confirmation. A
+sweep error leaves the latch set. Repeat the stop to request missing cancels
+and retry failed ones. The retry also covers any new working live orders.
+
+While latched, a non-paper submit requires durable evidence that it can only
+reduce a position after accounting for other working orders. Trading mode
+and order caps still apply. The latch rejects exposure increases as
+`live_halt_latched` and unreadable state as `live_halt_state_unavailable`.
+
+Set `live_trading_mode` to `halted` before sending `POST /api/live-halt/reset`
+with a JSON `reason` as the owner. Reset records the actor and reason and
+leaves the mode halted. Any subsequent enablement is a separate action.

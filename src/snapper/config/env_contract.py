@@ -76,6 +76,7 @@ SUGGESTION_CUTOFF: float = 0.7
 BOOTSTRAP_ENV_VARS: frozenset[str] = frozenset(
     {
         "DB_URL",
+        "SNAPPER_LIVE_HALT_OWNER_PUBLIC_ID",
         "SNAPPER_ENV",
         "MASTER_PASSWORD",
         "SERVER_HOST",

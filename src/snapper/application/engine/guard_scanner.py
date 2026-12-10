@@ -44,6 +44,8 @@ from loguru import logger
 
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_halt import LiveHaltOrder
+from snapper.application.trade.live_halt import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
@@ -688,7 +690,18 @@ class PairedExecutionGuardScanner:
         if flatten_qty is None:
             await self._escalate_to_manual(group, leg, now)
             return
+        side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
         try:
+            await require_live_halt_admission(
+                self._repo,
+                LiveHaltOrder(
+                    exchange=leg["exchange"],
+                    wallet_public_id=leg["wallet_public_id"],
+                    side=side,
+                    quantity=flatten_qty,
+                    instrument_public_id=instrument_public_id,
+                ),
+            )
             await require_live_order_notional(
                 self._repo,
                 LiveOrderTerms(leg["exchange"], instrument_public_id, "market", flatten_qty, None),
@@ -701,7 +714,6 @@ class PairedExecutionGuardScanner:
             return
         await self._ensure_group_compensating(group, now)
         new_seq = leg["compensation_seq"] + 1
-        side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
         inserted = await self._repo.claim_leg_and_insert_flatten_command(
             leg_public_id=leg["public_id"],
             expected_status=leg["status"],
