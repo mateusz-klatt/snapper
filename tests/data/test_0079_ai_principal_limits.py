@@ -52,7 +52,8 @@ def _edit_limits(connection: Connection) -> None:
 def test_0079_downgrade_removes_only_ai_limit_history(migrated_db_path: Path) -> None:
     """Keep upgrade idempotent and clear both limits on a real downgrade.
 
-    Given: Both limits have operator-edited versions and an unrelated setting shares their category.
+    Given: A head database stepped back to 0079, where both limits have operator-edited versions
+        and an unrelated setting shares their category.
     When: The upgrade is retried, then the migration is downgraded and reapplied.
     Then: The retry preserves edits, the downgrade removes all limit versions, and re-upgrade seeds defaults.
     """
@@ -68,6 +69,7 @@ def test_0079_downgrade_removes_only_ai_limit_history(migrated_db_path: Path) ->
         select(Setting).where(Setting.key.not_in(_LIMIT_KEYS)).order_by(Setting.id)
     )
     try:
+        command.downgrade(config, "0079")
         with engine.begin() as connection:
             assert MigrationContext.configure(connection).get_current_revision() == "0079"
             assert connection.execute(select_limits).all() == _LIMIT_DEFAULTS
