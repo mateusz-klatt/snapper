@@ -492,7 +492,7 @@ def _sqlite_contract_rows(
 def _require_fresh_seed_fixture(db_path: Path) -> None:
     """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
 
-    Migrations 0078, 0079 and 0080 insert the notional, AI and wallet limits before the
+    Migrations 0078, 0079 and 0081 insert the notional, AI and wallet limits before the
     profile runs. The seed loader keeps them if the profile repeats their keys.
     """
     profile = load_seed_profile("dev")

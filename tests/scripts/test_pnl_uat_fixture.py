@@ -1102,7 +1102,7 @@ async def test_pytest_fixture_freshness_requires_each_migrated_setting(
 ) -> None:
     """Verify the shared pytest guard rejects missing migration-owned settings.
 
-    Given: A fresh database seeded after applying migrations 0078, 0079 and 0080.
+    Given: A fresh database seeded after applying migrations 0078, 0079 and 0081.
     When: One of the five migration-owned settings is removed from the clone.
     Then: The shared fixture guard rejects the mismatch in settings.
     """

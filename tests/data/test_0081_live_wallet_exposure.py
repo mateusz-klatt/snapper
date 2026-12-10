@@ -1,4 +1,4 @@
-"""Verify migration 0080 protects wallet reservations and the operator-set cap."""
+"""Verify migration 0081 protects wallet reservations and the operator-set cap."""
 
 from datetime import UTC
 from datetime import datetime
@@ -38,7 +38,7 @@ def test_wallet_exposure_migration_preserves_policy(
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     url = f"sqlite:///{migrated_db_path}"
     config.set_main_option("sqlalchemy.url", url)
-    revision = ScriptDirectory.from_config(config).get_revision("0080")
+    revision = ScriptDirectory.from_config(config).get_revision("0081")
     assert revision is not None and isinstance(revision.down_revision, str)
     parent = revision.down_revision
     if insert_parent:
@@ -56,7 +56,7 @@ def test_wallet_exposure_migration_preserves_policy(
         assert not inspect(engine).has_table("live_wallet_reservations")
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT version_num FROM alembic_version")) == parent
-        command.upgrade(config, "0080")
+        command.upgrade(config, "0081")
         with engine.connect() as connection:
             assert connection.scalar(select(Setting.value).where(key)) == "80"
             assert connection.scalar(select(LiveWalletReservation.wallet_id)) is None
@@ -85,7 +85,7 @@ def _insert_migration_parent(config: Config, wallet_revision: Path, parent: str,
     )
     config.set_main_option("script_location", str(target))
     config.set_main_option("version_locations", str(version_dir))
-    command.upgrade(config, "0080")
+    command.upgrade(config, "0081")
     return injected
 
 
@@ -99,7 +99,7 @@ def test_wallet_exposure_downgrade_refuses_retained_reservations(migrated_db_pat
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     url = f"sqlite:///{migrated_db_path}"
     config.set_main_option("sqlalchemy.url", url)
-    revision = ScriptDirectory.from_config(config).get_revision("0080")
+    revision = ScriptDirectory.from_config(config).get_revision("0081")
     assert revision is not None and isinstance(revision.down_revision, str)
     engine = create_engine(url)
     wallet_id = str(uuid7())
@@ -132,7 +132,7 @@ def test_postgresql_downgrade_locks_reservations_before_checking() -> None:
     When: An operator tries to downgrade.
     Then: The lock precedes the reservation check and no table is dropped.
     """
-    migration = import_module("snapper.data.migrations.versions.0080_live_wallet_exposure")
+    migration = import_module("snapper.data.migrations.versions.0081_live_wallet_exposure")
     bind = MagicMock()
     bind.dialect.name = "postgresql"
     bind.scalar.return_value = str(uuid7())

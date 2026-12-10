@@ -659,7 +659,7 @@ require account evidence at most 90 seconds old. The executor refreshes
 it at startup, during reconciliation, and before each submit. Use
 one configured live wallet per Kraken account, and route orders for that
 account through Snapper so its working orders can be reconciled.
-Migration 0080 refuses a schema downgrade while durable reservation rows exist.
+Migration 0081 refuses a schema downgrade while durable reservation rows exist.
 
 The standalone `scripts/test_live_orders.py` probe requires
 `--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a

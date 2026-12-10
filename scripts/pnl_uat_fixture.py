@@ -941,7 +941,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     Every mapped table that neither migration nor the OSS seed populates must
     be empty. The nine populated tables must retain their exact row counts,
     while the users, settings, symbols, wallet, and credential are checked
-    semantically. Migrations 0078, 0079 and 0080 each own a distinct settings
+    semantically. Migrations 0078, 0079 and 0081 each own a distinct settings
     session before the seed inserts its rows. This prevents a merely prefix-named
     but previously used database from being mistaken for a disposable target.
 
