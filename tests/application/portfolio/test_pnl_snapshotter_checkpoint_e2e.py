@@ -23,9 +23,11 @@ from snapper.application.portfolio.pnl_snapshot_planner import ChunkWindow
 from snapper.application.portfolio.pnl_snapshotter import PortfolioPnlSnapshotter
 from snapper.application.portfolio.pnl_snapshotter import _CheckpointReplayOptions
 from snapper.application.portfolio.pnl_snapshotter import _ScopeContext
+from snapper.application.portfolio.pnl_timeline_service import PNL_CARRIED_ANCHOR_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
 from snapper.data.models import Execution
 from snapper.data.models import PortfolioPnlOpeningCheckpoint
+from snapper.data.models import PortfolioPnlPoint
 from snapper.data.models import VenueEvent
 from snapper.data.pnl_correction_state import IdAggregate
 from snapper.data.pnl_correction_state import PnlCorrectionFrontier
@@ -40,6 +42,7 @@ from snapper.data.repository_types import PnlTimelineFillWitnessCut
 from snapper.data.repository_types import PortfolioPnlSampleRow
 from tests.application.portfolio import test_pnl_snapshotter_continuation as continuation
 from tests.application.portfolio import test_pnl_snapshotter_lower_id_rewind as idless
+from tests.application.portfolio import test_pnl_timeline_service as timeline
 from tests.data import test_pnl_crypto_usd_plane_repository as prices
 from tests.data import test_pnl_opening_checkpoint_repository as checkpoint_repository
 from tests.data import test_pnl_timeline_execution_prefix_repository as prefix
@@ -525,6 +528,80 @@ def _assert_rows_bit_equal(
         assert actual_row.keys() == expected_row.keys()
         for key, expected_value in expected_row.items():
             _assert_value_bit_equal(expected_value, actual_row[key])
+
+
+async def _install_carried_anchor(
+    repo: SQLAlchemyRepository, scope: PortfolioPnlSampleScope, source: datetime
+) -> str:
+    """Write synthetic carry evidence directly to exercise the production reader."""
+    audit = {"t0_mark_source_minute": source.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    anchor = timeline._anchor_with_pool(
+        timeline._empty_anchor(prefix._WALLET, "live", "USD", samples._T0),
+        prefix._INSTRUMENT,
+        prefix._KRAKEN_SHARD,
+        audit,
+    )
+    anchor["calc_version"] = PNL_CARRIED_ANCHOR_CALC_VERSION
+    async with repo.session() as session:
+        await session.execute(
+            update(PortfolioPnlPoint)
+            .where(PortfolioPnlPoint.public_id == scope.epoch_public_id)
+            .values(**anchor)
+        )
+        await session.commit()
+    persisted = await repo.get_portfolio_pnl_anchor(prefix._WALLET, "live", "USD", None)
+    assert persisted is not None
+    assert persisted == anchor
+    return dispatch.checkpoint_anchor_identity(persisted)[1]
+
+
+async def _run_carried_anchor(
+    path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, *, tamper: bool = False
+) -> tuple[dict[str, object], ...]:
+    """Replay a non-flat carried opening through a cold or checkpointed snapshotter."""
+    url = f"sqlite+aiosqlite:///{path.as_posix()}"
+    scope = await idless._seed(url, complete=False)
+    monkeypatch.setenv("PNL_SNAPSHOTTER_CHECKPOINT_MODE", mode)
+    monkeypatch.delenv("PNL_FX_SHADOW_PINNING_ENABLED", raising=False)
+    reset_checkpoint_metrics()
+    async with idless._repository(url) as repo:
+        source = samples._T0 - 2 * _MINUTE
+        digest = await _install_carried_anchor(repo, scope, source)
+        assert (await _tick_with_spies(repo, _TICK1_AS_OF, monkeypatch))[0] == 1
+        initial = await repo.get_portfolio_pnl_opening_checkpoint(scope)
+        if mode == "active":
+            assert initial is not None
+            assert initial.certificate.anchor_digest == digest
+        if tamper:
+            assert await _install_carried_anchor(repo, scope, source - _MINUTE) != digest
+        assert (await _tick_with_spies(repo, _TICK2_AS_OF, monkeypatch))[0] == 1
+        rows = await repo.get_portfolio_pnl_samples(
+            _query(scope), samples._T0 + _MINUTE, continuation._TIP
+        )
+        return _canonical_rows(rows)
+
+
+async def test_real_carried_anchor_resumes_bit_equal_to_cold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a carried anchor resumes and audit-only changes invalidate its certificate.
+
+    Given: A persisted carried anchor with a real non-flat opening position.
+    When: Cold, resumed, and source-minute-tampered runs read the same valuation evidence.
+    Then: The samples agree and the verifier refuses the tampered checkpoint.
+    """
+    _permit_capture(monkeypatch)
+    cold = await _run_carried_anchor(tmp_path / "cold.db", monkeypatch, "off")
+    assert len(cold) == 5
+    active = await _run_carried_anchor(tmp_path / "active.db", monkeypatch, "active")
+    assert checkpoint_metrics().resumes_succeeded == 1
+    _assert_rows_bit_equal(cold, active)
+    tampered = await _run_carried_anchor(
+        tmp_path / "tampered.db", monkeypatch, "active", tamper=True
+    )
+    assert checkpoint_metrics().resumes_succeeded == 0
+    assert checkpoint_metrics().fallbacks["checkpoint_anchor_mismatch"] == 1
+    _assert_rows_bit_equal(cold, tampered)
 
 
 async def _add_valuation_minutes(

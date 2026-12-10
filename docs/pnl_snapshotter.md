@@ -188,13 +188,20 @@ or authorize applying the migration or enabling the snapshotter in production.
 
 Timeline version `5A.16` and sample version `5C.4` share bounded faithful
 multi-bucket recovery after every historical total/absorber pass fails. The
-activation anchor stays at `5A.13`. Both publication dimensions must choose
-the same faithful total; exact and zero buckets never move. The request admits
-at most 64 ordered keys, 12 binary choices per dimension and 262144 actual
-candidate-key visits across all raw minutes and the three flow families.
+activation anchor writer emits `5A.13` with exact opening marks. Both publication
+dimensions must choose the same faithful total while preserving exact and zero
+buckets. The request admits at most 64 ordered keys, 12 binary choices per
+dimension and 262144 actual candidate-key visits across all raw minutes and the
+three flow families.
 Completed positive and negative projections reuse only the last immutable
 exact-unit/key-order input per family. Budget interruption retains the legacy
 reason without treating an unfinished search as an impossible representation.
+
+Cold replay and checkpoint resume also read `5A.14-carry` activation anchors.
+Each opening pool in that version may include a `t0_mark_source_minute` audit
+field. Its canonical JSON value is a whole UTC minute at or before activation,
+serialized as `YYYY-MM-DDTHH:MM:00Z`. The checkpoint digest covers the complete
+anchor row, including its calculation version and opening audit.
 
 Sample version `5C.5` retains faithful flow recovery and selects exact FX
 evidence independently for each mark, execution, accrual and basket minute.
