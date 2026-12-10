@@ -24,9 +24,11 @@ from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.partitioning import ShardOwnership
+from snapper.data.models import LiveHaltLatch
 from snapper.data.repository_types import InstrumentSourceResolution
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -429,15 +431,22 @@ class TestCreateOrder:
             assert response.status_code == 200
             repo.insert_trade_command.assert_awaited_once()
 
-    @pytest.mark.parametrize("price", [25_000.0, 25_000.1])
+    @pytest.mark.parametrize(
+        ("price", "latched", "refusal"),
+        [
+            (25_000.0, False, None),
+            (25_000.1, False, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+            (25_000.0, True, LIVE_HALT_LATCHED),
+        ],
+    )
     def test_live_manual_limit_persists_only_lot_rounded_admitted_quantity(
-        self, price: float
+        self, price: float, latched: bool, refusal: str | None
     ) -> None:
         """Check the EUR cap against the same lot-sized quantity stored for dispatch.
 
         Given: A leveraged sell with an active caps row and a fractional lot.
-        When: Its submitted limit is exactly at or a tick above the EUR cap.
-        Then: The REST route persists the rounded size only at the cap.
+        When: Its submitted limit is at or above the EUR cap, or the latch is set.
+        Then: The REST route persists only admitted size and reports the applicable refusal.
         """
         repo = _create_order_repo()
         repo.get_user_trading_caps = AsyncMock(
@@ -448,6 +457,11 @@ class TestCreateOrder:
             }
         )
         repo.get_active_setting_value = AsyncMock(return_value=("25", False))
+        repo.session = MagicMock()
+        session = repo.session.return_value.__aenter__.return_value
+        rows = [LiveHaltLatch(state="latched")] if latched else []
+        session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=rows)))
+        session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
         repo.get_instrument_spec = AsyncMock(return_value={"lot_size": 0.00000001})
         repo.get_active_instrument_valuation_metadata = AsyncMock(
             return_value={
@@ -471,13 +485,13 @@ class TestCreateOrder:
             instrument="BTC-EUR", side="sell", quantity=0.001000009, price=price, leverage=5
         )
         response = client.post("/api/orders", json=body)
-        if price == 25_000:
+        if refusal is None:
             assert response.status_code == 200
             assert repo.insert_trade_command.await_args.args[0]["quantity"] == 0.001
             assert repo.insert_execution_plan.await_args.args[0]["total_quantity"] == 0.001
         else:
             assert response.status_code == 422
-            assert response.json()["detail"]["cap_type"] == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+            assert response.json()["detail"]["cap_type"] == refusal
             repo.insert_trade_command.assert_not_awaited()
 
     def test_fill_visible_at_command_insert_is_not_overwritten_by_activation(self) -> None:
