@@ -32,7 +32,16 @@ booked during those versions still cannot be priced; closed versions cannot be
 superseded without an in-place update.
 
 Every successor carries the fixed session id below, which is how the downgrade
-finds exactly the rows this migration wrote.
+finds exactly the rows this migration wrote. Its ``sequence_id`` is the row id
+of the version it superseded, which is how the downgrade restores exactly that
+version. ``(session_id, sequence_id)`` is the temporal provenance pair, and the
+pair already names the writer and its position in that writer's stream; within
+this one synthetic session the predecessor id is a unique, increasing position
+that also identifies the input row. Recording it there needs no schema change,
+no in-place update of any version, and no side table whose lifetime would have
+to be tied to the migration's. A predicate such as "the source-less version of
+the same instrument closed at the successor's start" is not enough: an earlier
+version closed at that same instant would match it too and be reopened.
 """
 
 import logging
@@ -111,7 +120,6 @@ def upgrade() -> None:
         )
         .order_by(paper.c.id)
     ).all()
-    sequence = 0
     for row in unmapped:
         if row.twin_count != 1:
             logger.warning(
@@ -121,13 +129,12 @@ def upgrade() -> None:
                 _SOURCE,
             )
             continue
-        sequence += 1
         bind.execute(paper.update().where(paper.c.id == row.id).values(known_to=row.timestamp))
         bind.execute(
             paper.insert().values(
                 public_id=row.public_id,
                 session_id=MIGRATION_SESSION_ID,
-                sequence_id=sequence,
+                sequence_id=row.id,
                 timestamp=row.timestamp,
                 known_to=KNOWN_TO_MAX,
                 symbol_public_id=row.symbol_public_id,
@@ -141,10 +148,13 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Remove each successor and give its validity back to the version it superseded.
 
-    The superseded version is the source-less row of the same instrument whose
-    empty interval sits at the successor's start. It receives the successor's
-    end, so it is active again when the successor still is, and stays closed at
-    the same instant when the application has revised the instrument since.
+    The superseded version is the row whose id the successor recorded as its
+    ``sequence_id``. It receives the successor's end, so it is active again when
+    the successor still is, and stays closed at the same instant when the
+    application has revised the instrument since. The restore also requires
+    that row to still be the source-less paper version of the same instrument
+    closed at the successor's start, so a recorded id can never reopen an
+    unrelated row.
 
     A later version the application derived from a successor is not touched. It
     was written by the application and may carry the mapping on; the migration
@@ -156,6 +166,7 @@ def downgrade() -> None:
         sa.select(
             instruments.c.id,
             instruments.c.public_id,
+            instruments.c.sequence_id,
             instruments.c.timestamp,
             instruments.c.known_to,
         )
@@ -167,6 +178,7 @@ def downgrade() -> None:
         bind.execute(
             instruments.update()
             .where(
+                instruments.c.id == row.sequence_id,
                 instruments.c.public_id == row.public_id,
                 instruments.c.exchange == _PAPER,
                 instruments.c.source_exchange.is_(None),

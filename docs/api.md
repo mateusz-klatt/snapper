@@ -1696,15 +1696,6 @@ that horizon, the series is empty. Both routes use the same readable-wallet
 scope as positions. An `operator_public_id` filter narrows the operator-grant
 half of that scope; the caller's personal read grants remain included.
 
-A new anchor marks every instrument held at its activation minute at that
-minute's finalized one-minute close. When no bar closed at that minute, as for
-an equity outside its session, the anchor uses the instrument's newest earlier
-close up to 96 hours old, converted at the activation minute's FX rate. The
-stored opening pool then records the minute of that close as
-`t0_mark_source_minute`; a pool marked at the activation minute has no such key.
-A held instrument with no close inside the bound, two bars at its newest minute,
-or a newest close that is not positive and finite still refuses the anchor.
-
 ### GET /api/portfolio/pnl/series
 
 Reconstruct one wallet and mode's net-P&L-since-activation series. The response

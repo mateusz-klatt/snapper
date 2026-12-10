@@ -6,6 +6,8 @@ price-reference proof with its mark candle read, and the position mark overlay.
 """
 
 import asyncio
+import json
+from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -24,12 +26,19 @@ from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
 
+from snapper.application.portfolio.pnl_timeline_service import PnlAnchorEvidenceError
 from snapper.application.portfolio.pnl_timeline_service import _partition_series_price_refs
+from snapper.application.portfolio.pnl_timeline_service import ensure_wallet_pnl_anchor
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import InstrumentSymbolRefRow
+from snapper.data.repository_types import PnlTimelineCandleRow
+from snapper.data.repository_types import PnlTimelineOpeningExecutionRow
+from snapper.data.repository_types import PortfolioPnlAnchorRow
+from tests.application.portfolio.test_pnl_timeline_service import FakeRepo
 from tests.data.conftest import make_alembic_config
 
 _CREATED = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
@@ -38,6 +47,7 @@ _BAR_OPEN = datetime(2026, 12, 8, 8, 6, tzinfo=UTC)
 _AS_OF = datetime(2026, 12, 8, 8, 7, 30, tzinfo=UTC)
 _SEED_SESSION = "00000000-0000-7000-8000-0000000000a1"
 _MIGRATION_SESSION = "00000000-0000-7000-8000-000000000080"
+_WALLET = "00000000-0000-7000-8000-0000000000a2"
 
 _BTC = str(uuid7())
 _ETH = str(uuid7())
@@ -113,14 +123,17 @@ def _seed(engine: Engine) -> None:
         )
 
 
-def _versions(engine: Engine) -> list[Row[tuple[int, str, str, str | None, datetime, datetime]]]:
+def _versions(
+    engine: Engine,
+) -> list[Row[tuple[int, str, int, str, str | None, datetime, datetime]]]:
     """Read every instrument version in insertion order.
 
     Args:
         engine: Engine bound to the scratch database.
 
     Returns:
-        Row id, identity, venue, source, validity start and validity end.
+        Row id, identity, provenance sequence, venue, source, validity start and
+        validity end.
     """
     with engine.connect() as connection:
         return list(
@@ -128,6 +141,7 @@ def _versions(engine: Engine) -> list[Row[tuple[int, str, str, str | None, datet
                 select(
                     Instrument.id,
                     Instrument.public_id,
+                    Instrument.sequence_id,
                     Instrument.exchange,
                     Instrument.source_exchange,
                     Instrument.timestamp,
@@ -245,6 +259,7 @@ def test_0080_maps_source_less_paper_instruments_to_their_kraken_twin(
             _CREATED,
             KNOWN_TO_MAX,
         )
+        assert successor.sequence_id == closed.id
         assert asyncio.run(_priced(migrated_db_path, _PAPER_BTC)) == (
             "kraken",
             [47650.0],
@@ -453,3 +468,196 @@ def test_0080_maps_only_with_exactly_one_active_kraken_twin(
             assert after == before
     finally:
         engine.dispose()
+
+
+def test_0080_downgrade_reopens_only_the_recorded_predecessor(migrated_db_path: Path) -> None:
+    """Restore the superseded version by its recorded id, not by its shape.
+
+    Given: The paper BTC-USD history also holds an older source-less version
+        closed at its own start, at the same instant as the active version.
+    When: 0080 is applied and downgraded.
+    Then: The upgrade supersedes only the active version and records its id;
+        the downgrade reopens that version alone and leaves the older empty one
+        closed, so the history matches the seed exactly.
+    """
+    url = f"sqlite:///{migrated_db_path}"
+    config = make_alembic_config(url)
+    engine = create_engine(url)
+    try:
+        _seed(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                insert(Instrument).values(
+                    public_id=_PAPER_BTC,
+                    symbol_public_id=_BTC,
+                    exchange="paper",
+                    session_id=_SEED_SESSION,
+                    sequence_id=8,
+                    timestamp=_CREATED,
+                    known_to=_CREATED,
+                )
+            )
+        seeded = _versions(engine)
+        active = next(
+            row for row in seeded if row.public_id == _PAPER_BTC and row.known_to == KNOWN_TO_MAX
+        )
+
+        _cycle(config, "0079")
+
+        successors = [row for row in _versions(engine) if row.public_id == _PAPER_BTC]
+        assert [(row.source_exchange, row.known_to) for row in successors] == [
+            (None, _CREATED),
+            (None, _CREATED),
+            ("kraken", KNOWN_TO_MAX),
+        ]
+        assert successors[-1].sequence_id == active.id
+
+        command.downgrade(config, "0079")
+        assert _versions(engine) == seeded
+    finally:
+        engine.dispose()
+
+
+class _MigratedRefsRepo(FakeRepo):
+    """Serve price references and mark candles from the migrated database.
+
+    Every other read the anchor derivation makes comes from the canned double,
+    so the opening mark is proven by the production instrument and candle reads.
+    """
+
+    def __init__(
+        self,
+        repository: SQLAlchemyRepository,
+        executions: Sequence[PnlTimelineOpeningExecutionRow],
+    ) -> None:
+        """Bind the real repository and the canned paper execution prefix.
+
+        Args:
+            repository: Repository over the migrated scratch database.
+            executions: Execution rows the anchor replays.
+        """
+        super().__init__(executions=list(executions), has_anchor=False)
+        self._repository = repository
+
+    async def get_instrument_symbol_refs(
+        self, instrument_public_ids: Sequence[str], as_of: datetime
+    ) -> list[InstrumentSymbolRefRow]:
+        """Read the references from the migrated database."""
+        await super().get_instrument_symbol_refs(instrument_public_ids, as_of)
+        return await self._repository.get_instrument_symbol_refs(instrument_public_ids, as_of)
+
+    async def get_pnl_timeline_candles(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        start: datetime,
+        end: datetime,
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Read the mark candles from the migrated database."""
+        await super().get_pnl_timeline_candles(refs, start, end, as_of)
+        return await self._repository.get_pnl_timeline_candles(refs, start, end, as_of)
+
+
+_PAPER_BUY: PnlTimelineOpeningExecutionRow = {
+    "public_id": "execution-paper-btc-1",
+    "instrument_public_id": _PAPER_BTC,
+    "exchange": "paper",
+    "scope_sequence": 1,
+    "order_public_id": "order-paper-btc-1",
+    "client_order_id": "client-paper-btc-1",
+    "shard_key": f"paper:paper:{_PAPER_BTC}:untagged",
+    "side": "buy",
+    "status": "filled",
+    "size": 0.5,
+    "price": 47000.0,
+    "fee": 0.0,
+    "fee_asset": "USD",
+    "executed_at": None,
+    "timestamp": _FILL,
+    "exec_id": "exec-paper-btc-1",
+    "trade_id": "trade-paper-btc-1",
+}
+"""A paper BTC-USD buy booked months before the migration and still held."""
+
+
+async def _mint_anchor(db_path: Path) -> PortfolioPnlAnchorRow:
+    """Mint the paper scope's activation anchor one minute after the Kraken bar.
+
+    Args:
+        db_path: The scratch database file.
+
+    Returns:
+        The anchor the production derivation records.
+    """
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    try:
+        repo = _MigratedRefsRepo(repository, [_PAPER_BUY])
+        return await ensure_wallet_pnl_anchor(
+            repo,
+            _WALLET,
+            "paper",
+            "USD",
+            _BAR_OPEN + timedelta(minutes=1),
+            _AS_OF,
+        )
+    finally:
+        await repository.engine.dispose()
+
+
+def test_0080_alone_lets_the_paper_activation_anchor_mint(migrated_db_path: Path) -> None:
+    """Prove that the mapping alone repairs the paper P&L activation anchor.
+
+    Given: A paper BTC-USD position bought months earlier and held at the
+        activation minute ``t0``, a Kraken one-minute bar opening at
+        ``t0 - 1m``, and a BTC-USD symbol version that starts before the paper
+        instrument existed.
+    When: The activation anchor is minted before and after 0080.
+    Then: Before it the exact opening-mark path refuses the anchor because the
+        paper venue has no bar. After it the only reference is the Kraken one,
+        with no empty paper reference left by the superseded version, and the
+        anchor marks the position at the Kraken close of exactly ``t0 - 1m``.
+    """
+    url = f"sqlite:///{migrated_db_path}"
+    config = make_alembic_config(url)
+    engine = create_engine(url)
+    try:
+        _seed(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                update(Symbol)
+                .where(Symbol.public_id == _BTC)
+                .values(timestamp=_CREATED - timedelta(days=1))
+            )
+        with pytest.raises(PnlAnchorEvidenceError, match="opening mark evidence is incomplete"):
+            asyncio.run(_mint_anchor(migrated_db_path))
+
+        _cycle(config, "0079")
+
+        refs = asyncio.run(_refs(migrated_db_path))
+        assert [(ref["exchange"], ref["valid_from"], ref["valid_to"]) for ref in refs] == [
+            ("kraken", _CREATED, KNOWN_TO_MAX)
+        ]
+        anchor = asyncio.run(_mint_anchor(migrated_db_path))
+        pools = json.loads(anchor["opening_basket_json"] or "")["pools"]
+        assert [(pool["t0_mark"], pool["historical_entry_price"]) for pool in pools] == [
+            (47650.0, 47000.0)
+        ]
+        assert anchor["unrealized_pnl"] == 0.5 * (47650.0 - 47000.0)
+    finally:
+        engine.dispose()
+
+
+async def _refs(db_path: Path) -> list[InstrumentSymbolRefRow]:
+    """Read the paper BTC-USD price references at the read horizon.
+
+    Args:
+        db_path: The scratch database file.
+
+    Returns:
+        Every reference interval the P&L proof sees.
+    """
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    try:
+        return await repository.get_instrument_symbol_refs([_PAPER_BTC], _AS_OF)
+    finally:
+        await repository.engine.dispose()

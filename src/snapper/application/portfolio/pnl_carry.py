@@ -50,28 +50,6 @@ MARK_CARRY_READ_STEPS: Final[tuple[timedelta, ...]] = (
 )
 """Widening look-backs for one instrument's leading mark gap."""
 
-OPENING_MARK_CARRY_BOUND: Final[timedelta] = FX_CARRY_BOUND
-"""Oldest own close that may seed a held pool when an activation anchor is minted.
-
-An anchor is minted at the minute of the first read, which for a session-traded
-instrument is usually off-session: an equity has no bar overnight, over a weekend
-or on a market holiday. The bound equals
-:data:`~snapper.application.portfolio.fx_rates.FX_CARRY_BOUND` because both answer
-the same question, how long a closed market's last print stays its price: a
-weekend plus one missing day. It is wider than :data:`MARK_CARRY_BOUND` on purpose.
-A chart point that cannot be valued is withheld and the next one recovers, but an
-anchor that cannot be minted fails every read of its scope, and a held pool cannot
-be left out of it without a silent zero.
-"""
-
-OPENING_MARK_READ_STEPS: Final[tuple[timedelta, ...]] = (
-    timedelta(hours=1),
-    timedelta(hours=6),
-    timedelta(hours=24),
-    OPENING_MARK_CARRY_BOUND,
-)
-"""Widening look-backs behind an activation minute, ending at the carry bound."""
-
 CARRY_VALUATION_ENV_VAR: Final[str] = "PNL_CARRY_VALUATION_ENABLED"
 """Environment switch that returns API reads to exact-minute valuation."""
 
