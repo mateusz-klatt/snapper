@@ -85,6 +85,8 @@ from snapper.application.trade.futures_inventory_read import CurrentFuturesInven
 from snapper.application.trade.futures_inventory_read import refresh_current_futures_inventory
 from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.application.trade.futures_open_inventory import FuturesOpenPositionsSnapshot
+from snapper.application.trade.live_halt import LiveHaltOrder
+from snapper.application.trade.live_halt import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
@@ -108,6 +110,7 @@ from snapper.core.execution_route_authority import client_selection_from_authori
 from snapper.core.futures_inventory_read import FuturesInventoryReadSource
 from snapper.core.futures_inventory_read import InventoryReadPurpose
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
@@ -2603,6 +2606,31 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning("Cannot prove live notional for {}: {}", order.client_order_id, exc)
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
 
+    async def _require_live_halt_clear(self, order: OrderRequestData, exchange_name: str) -> None:
+        """Refuse a live submit the durable halt latch does not admit, right before the venue.
+
+        This is the last check every live path passes, so a latch set after
+        admission still stops the order. Only an order that strictly reduces
+        the wallet's live position passes a set latch, and a missing
+        repository or unreadable latch refuses it.
+        """
+        if exchange_name == ExchangeEnum.PAPER:
+            return
+        repository = self.repository
+        if repository is None:
+            raise LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE)
+        await require_live_halt_admission(
+            repository,
+            LiveHaltOrder(
+                exchange=exchange_name,
+                wallet_public_id=self.wallet_public_id,
+                side=order.side,
+                quantity=order.quantity,
+                native_instrument=order.instrument,
+                client_order_id=order.client_order_id,
+            ),
+        )
+
     async def _require_current_submit_caps(
         self, repository: Repository, order: OrderRequestData, now: datetime
     ) -> None:
@@ -4414,6 +4442,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.oneshot = order_request.prefer_quote_fee
         exchange_client = self._require_exchange_client()
         await self._require_final_live_notional(order, exchange_name)
+        await self._require_live_halt_clear(order, exchange_name)
         try:
             result = await exchange_client.create_order(order_request)
         except OrderLimitPriceUnconfirmedError as price_error:

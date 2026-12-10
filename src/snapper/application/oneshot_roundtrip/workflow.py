@@ -69,6 +69,8 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
+from snapper.application.trade.live_halt import LiveHaltOrder
+from snapper.application.trade.live_halt import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
@@ -1309,6 +1311,16 @@ async def _insert_admitted_command(
     quantity = float(request.quantity)
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
     try:
+        await require_live_halt_admission(
+            repository,
+            LiveHaltOrder(
+                exchange=row.exchange,
+                wallet_public_id=row.wallet_public_id,
+                side=side,
+                quantity=quantity,
+                instrument_public_id=instrument_id,
+            ),
+        )
         await require_live_order_notional(
             repository, LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price)
         )

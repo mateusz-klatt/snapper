@@ -3,6 +3,8 @@
 from decimal import Decimal
 from decimal import DecimalException
 
+from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
+
 LIVE_MAX_ORDER_NOTIONAL_EUR = "live_max_order_notional_eur"
 LIVE_MARKET_ORDER_NOTIONAL_BUFFER = "live_market_order_notional_buffer"
 LIVE_NOTIONAL_DEFAULTS = {
@@ -11,7 +13,9 @@ LIVE_NOTIONAL_DEFAULTS = {
 }
 LIVE_ORDER_NOTIONAL_CAP_EXCEEDED = "live_order_notional_cap_exceeded"
 LIVE_CAPS_ROW_REQUIRED = "live_caps_row_required"
-LIVE_SUBMIT_REFUSAL_CODES = frozenset({LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, LIVE_CAPS_ROW_REQUIRED})
+LIVE_SUBMIT_REFUSAL_CODES = (
+    frozenset({LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, LIVE_CAPS_ROW_REQUIRED}) | LIVE_HALT_REFUSAL_CODES
+)
 
 
 class LiveRiskSettingError(ValueError):

@@ -254,6 +254,7 @@ from snapper.server.egress_health_routes import router as egress_health_router
 from snapper.server.egress_snapshot_cache import EgressSnapshotCache
 from snapper.server.execution_plan_routes import router as execution_plan_router
 from snapper.server.json_body import patch_openapi
+from snapper.server.live_halt_routes import router as live_halt_router
 from snapper.server.market_cache_routes import router as market_cache_router
 from snapper.server.market_coverage_routes import router as market_coverage_router
 from snapper.server.market_feed_health_routes import router as market_feed_health_router
@@ -1609,6 +1610,7 @@ def create_app() -> FastAPI:
     app.include_router(wallet_router, prefix=API_PREFIX)
     app.include_router(operator_router, prefix=API_PREFIX)
     app.include_router(paired_execution_router, prefix=API_PREFIX)
+    app.include_router(live_halt_router, prefix=API_PREFIX)
     app.include_router(scope_grant_router, prefix=API_PREFIX)
     app.include_router(market_cache_router, prefix=API_PREFIX)
     app.include_router(market_coverage_router, prefix=API_PREFIX)

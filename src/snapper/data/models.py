@@ -34,6 +34,10 @@ from sqlalchemy.types import TypeDecorator
 
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import CK_LIVE_HALT_ACTOR_KIND
+from snapper.core.live_halt_risk import CK_LIVE_HALT_LATCHED_AT
+from snapper.core.live_halt_risk import CK_LIVE_HALT_SCOPE
+from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import RelationshipTypeEnum
@@ -3755,6 +3759,46 @@ class PairedExecutionHalt(TemporalMixin, Base):
     group_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     reason: Mapped[str] = mapped_column(String(512))
     created_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class LiveHaltLatch(TemporalMixin, Base):
+    """Durable wallet-wide live trading halt latch.
+
+    One active row per ``scope`` (always ``live``) records whether live order
+    admission is latched. A latch and an owner reset each close the active
+    version and insert its successor. A latched version's ``public_id`` names
+    the latch episode, and every sweep cancel command carries it in its
+    idempotency key. No row means the latch was never set. The latch never
+    changes ``live_trading_mode``.
+    """
+
+    __tablename__ = "live_halt_latches"
+    __table_args__ = (
+        Index(
+            "ix_live_halt_latches_public_id",
+            "public_id",
+            unique=True,
+            sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
+            postgresql_where=_KNOWN_TO_ACTIVE_PG,
+        ),
+        Index(
+            "uq_live_halt_latches_scope",
+            "scope",
+            unique=True,
+            sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
+            postgresql_where=_KNOWN_TO_ACTIVE_PG,
+        ),
+        CheckConstraint(CK_LIVE_HALT_SCOPE, name="ck_live_halt_latches_scope"),
+        CheckConstraint(CK_LIVE_HALT_STATE, name="ck_live_halt_latches_state"),
+        CheckConstraint(CK_LIVE_HALT_ACTOR_KIND, name="ck_live_halt_latches_actor_kind"),
+        CheckConstraint(CK_LIVE_HALT_LATCHED_AT, name="ck_live_halt_latches_latched_at"),
+    )
+    scope: Mapped[str] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(256))
+    actor_kind: Mapped[str] = mapped_column(String(16))
+    actor: Mapped[str] = mapped_column(String(128))
+    latched_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
 
 
 class TradeProjectionCheckpoint(TemporalMixin, Base):

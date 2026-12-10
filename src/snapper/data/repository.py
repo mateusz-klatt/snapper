@@ -333,6 +333,7 @@ from snapper.data.models import SpotAssetPrecisionEvidence
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolAlias
 from snapper.data.models import SymbolExchangeCapability
+from snapper.data.models import TemporalMixin
 from snapper.data.models import Tick
 from snapper.data.models import Trade
 from snapper.data.models import TradeCommand
@@ -3000,6 +3001,21 @@ def where_active_now(model: type[Any]) -> tuple[Any, Any]:
         Tuple of two filter clauses: (timestamp <= now, known_to > now).
     """
     return where_active(model, datetime.now(UTC))
+
+
+def where_open_version(model: type[TemporalMixin]) -> ColumnElement[bool]:
+    """Match a model's latest committed version independently of caller time.
+
+    Safety gates such as the live halt latch read the open-ended version so a
+    writer whose clock runs ahead of the reader is never hidden.
+
+    Args:
+        model: SQLAlchemy model class with a temporal ``known_to`` column.
+
+    Returns:
+        Predicate selecting only open-ended versions.
+    """
+    return model.known_to == KNOWN_TO_MAX
 
 
 def where_open_setting(key: str) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
