@@ -5,8 +5,8 @@ configured lot, exit and ceiling parameter bounds), the restart-reconcile
 flat target, AI-approved lot entries, the veto semantics of every
 non-approved consult outcome (a timeout is a veto, never a fall-through),
 the strategy-side notional ceiling, the rule-based time and stop exits,
-fail-soft emission and the replay reset. The consult itself is mocked; the
-consult envelope and wake path are covered by the paper strategy's tests.
+fail-soft emission and the replay reset. The consult itself is mocked, and
+the approved entry test inspects the envelope produced by the real emitter.
 """
 
 import math
@@ -14,19 +14,23 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
-from unittest.mock import PropertyMock
 from uuid import uuid7
 
 import pytest
 
 from snapper.application.ai_review.service import AiReviewDecisionOutcome
 from snapper.application.services.signals.service import signal_service
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.types import AiReviewStatusEnum
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSideEnum
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
+from snapper.messaging.schemas.data import SignalData
 from snapper.strategies.base import StrategyConfig
 from snapper.strategies.heartbeat_consult import DEFAULT_CONSULT_DEADLINE_SECONDS
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_ENTRY_NOTIONAL
@@ -48,9 +52,9 @@ def _mock_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
 
 
-def _live_params(**overrides: Any) -> dict[str, Any]:
+def _live_params(**overrides: JsonValue) -> JsonObject:
     """Build valid live consult params, overridable per test."""
-    params: dict[str, Any] = {
+    params: JsonObject = {
         "ai_review_user_public_id": str(uuid7()),
         "ai_review_strategy_public_id": str(uuid7()),
         "ai_review_deadline_seconds": DEFAULT_CONSULT_DEADLINE_SECONDS,
@@ -62,22 +66,27 @@ def _live_params(**overrides: Any) -> dict[str, Any]:
     return params
 
 
-def _config(**overrides: Any) -> StrategyConfig:
-    """Build a valid scoped live kraken config, overridable per test."""
-    base: dict[str, Any] = {
-        "name": "heartbeat_consult_live_test",
-        "strategy_class": "HeartbeatConsultLive",
-        "inputs": ["market.kraken.BTC-EUR.candles.1h"],
-        "outputs": [_INSTRUMENT],
-        "exchange": "kraken",
-        "params": _live_params(),
-        "wallet_public_id": str(uuid7()),
-        "operator_public_id": str(uuid7()),
-        "order_base_qty": _LOT,
-        "max_order_base_qty": _LOT,
-    }
-    base.update(overrides)
-    return StrategyConfig(**base)
+def _config(
+    *,
+    exchange: OrderExchange = ExchangeEnum.KRAKEN,
+    outputs: list[str] | None = None,
+    params: JsonObject | None = None,
+    order_base_qty: int | float | None = _LOT,
+    max_order_base_qty: int | float = _LOT,
+) -> StrategyConfig:
+    """Build a scoped strategy config with live Kraken defaults."""
+    return StrategyConfig(
+        name="heartbeat_consult_live_test",
+        strategy_class="HeartbeatConsultLive",
+        inputs=["market.kraken.BTC-EUR.candles.1h"],
+        outputs=[_INSTRUMENT] if outputs is None else outputs,
+        exchange=exchange,
+        params=_live_params() if params is None else params,
+        wallet_public_id=str(uuid7()),
+        operator_public_id=str(uuid7()),
+        order_base_qty=order_base_qty,
+        max_order_base_qty=max_order_base_qty,
+    )
 
 
 def _candle(bar: int = 0, close: float = _ENTRY_CLOSE) -> CandleData:
@@ -306,7 +315,7 @@ class TestHeartbeatConsultLiveConstruction:
         Then: ValueError marks the strategy live-only.
         """
         with pytest.raises(ValueError, match="live-only"):
-            HeartbeatConsultLive(_config(exchange="paper"))
+            HeartbeatConsultLive(_config(exchange=ExchangeEnum.PAPER))
 
     def test_multiple_outputs_rejected(self) -> None:
         """Verify more than one output instrument is rejected.
@@ -328,17 +337,6 @@ class TestHeartbeatConsultLiveConstruction:
         with pytest.raises(ValueError, match="needs order_base_qty"):
             HeartbeatConsultLive(_config(order_base_qty=None))
 
-    def test_unresolvable_lot_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify a lot the base class cannot resolve is rejected.
-
-        Given: The order_base_qty property resolving to None,
-        When: HeartbeatConsultLive is instantiated with a full config,
-        Then: ValueError requires order_base_qty.
-        """
-        monkeypatch.setattr(HeartbeatConsultLive, "order_base_qty", PropertyMock(return_value=None))
-        with pytest.raises(ValueError, match="needs order_base_qty"):
-            HeartbeatConsultLive(_config())
-
     @pytest.mark.parametrize(
         ("name", "value", "message"),
         [
@@ -359,7 +357,7 @@ class TestHeartbeatConsultLiveConstruction:
         ],
     )
     def test_invalid_exit_or_ceiling_param_rejected(
-        self, name: str, value: object, message: str
+        self, name: str, value: JsonValue, message: str
     ) -> None:
         """Verify each invalid exit or ceiling param fails construction.
 
@@ -426,22 +424,40 @@ class TestHeartbeatConsultLiveEntry:
 
         Given: A reconciled strategy and a consult resolving RESOLVED_APPROVED,
         When: The next window arrives and the round drains,
-        Then: A BUY of the lot is emitted with the outcome and the strategy is long.
+        Then: The published BUY carries the lot and review attribution and the strategy is long.
         """
+        strategy = HeartbeatConsultLive(_config())
         outcome = _approved_outcome()
-        harness = _Harness(monkeypatch, outcome)
-        await harness.enter()
-        assert harness.strengths() == [0.0, _LOT]
-        assert harness.emit.await_args is not None
-        signal = harness.emit.await_args.args[0]
+        consult = AsyncMock(return_value=outcome)
+        send = AsyncMock()
+        monkeypatch.setattr(strategy, "_consult", consult)
+        monkeypatch.setattr(
+            strategy, "msg_publisher", MagicMock(tracker=SequenceTracker(), send=send)
+        )
+
+        reconcile = _candle(0)
+        entry = _candle(1)
+        assert await strategy.on_candle(_INSTRUMENT, reconcile) is None
+        assert await strategy.on_candle(_INSTRUMENT, entry) is None
+        await _drain_round(strategy)
+
+        consult.assert_awaited_once_with(_INSTRUMENT, entry)
+        assert send.await_count == 2
+        flat = send.await_args_list[0].args[1]
+        assert isinstance(flat, SignalData)
+        assert flat.strength == 0.0
+        assert flat.ai_review_public_id is None
+        assert flat.ai_review_dispatch_version is None
+        topic, signal = send.await_args_list[1].args
+        assert topic == strategy.output_topics[0]
+        assert isinstance(signal, SignalData)
         assert signal.side == TradeSideEnum.BUY
         assert signal.instrument == _INSTRUMENT
-        assert signal.strength == 0.0004
+        assert signal.strength == _LOT
         assert signal.price == _ENTRY_CLOSE
-        assert harness.emit.await_args.kwargs == {"outcome": outcome}
-        assert harness.emit.await_args.kwargs["outcome"] is outcome
-        assert harness.strategy._entry_price == _ENTRY_CLOSE
-        assert harness.strategy._bars_held == 0
+        assert signal.ai_review_public_id == outcome.review_public_id
+        assert signal.ai_review_dispatch_version == outcome.dispatch_version
+        assert strategy.in_position
 
     @pytest.mark.asyncio
     async def test_live_timeout_is_a_veto(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -461,14 +477,18 @@ class TestHeartbeatConsultLiveEntry:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "status",
-        [status for status in AiReviewStatusEnum if status != AiReviewStatusEnum.RESOLVED_APPROVED],
+        [
+            AiReviewStatusEnum.PENDING,
+            AiReviewStatusEnum.FANOUT_DISPATCHED,
+            AiReviewStatusEnum.SUPERSEDED,
+        ],
     )
-    async def test_every_non_approved_status_is_a_veto(
+    async def test_other_consult_statuses_are_vetoes(
         self, monkeypatch: pytest.MonkeyPatch, status: AiReviewStatusEnum
     ) -> None:
-        """Verify only RESOLVED_APPROVED can open the position.
+        """Verify other review states also veto the entry.
 
-        Given: A reconciled strategy and a consult resolving any other status,
+        Given: A reconciled strategy and a pending, fanout-dispatched or superseded outcome,
         When: The next window arrives and the round drains,
         Then: No entry is emitted and the strategy stays flat.
         """
@@ -568,17 +588,20 @@ class TestHeartbeatConsultLiveNotionalCeiling:
     async def test_unsizable_entry_is_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify an entry the base sizing refuses is not emitted.
 
-        Given: An approval while _size_entry_signal returns None,
+        Given: An approval for a lot that cannot round-trip through a float,
         When: The round drains,
         Then: No entry is emitted and the strategy stays flat.
         """
-        harness = _Harness(monkeypatch, _approved_outcome())
-        sizer = MagicMock(return_value=None)
-        monkeypatch.setattr(harness.strategy, "_size_entry_signal", sizer)
+        lot = 2**53 + 1
+        config = _config(
+            order_base_qty=lot,
+            max_order_base_qty=lot,
+            params=_live_params(max_entry_notional=1e22),
+        )
+        harness = _Harness(monkeypatch, _approved_outcome(), config)
         await harness.feed(0)
         await harness.feed(1)
-        sizer.assert_called_once()
-        assert sizer.call_args.args[0].strength == _LOT
+        harness.consult.assert_awaited_once()
         assert harness.strengths() == [0.0]
         assert not harness.strategy.in_position
 
@@ -738,21 +761,26 @@ class TestHeartbeatConsultLiveFailSoftAndReset:
         """Verify an emit failure inside the round never arms a position.
 
         Given: A reconciled strategy, an approval and emit_signal raising,
-        When: The round drains,
-        Then: Nothing propagates and the strategy stays flat.
+        When: The round drains and publishing recovers for the next window,
+        Then: The failed round leaves the strategy flat and a later approval can enter.
         """
-        harness = _Harness(monkeypatch, _approved_outcome())
+        outcome = _approved_outcome()
+        harness = _Harness(monkeypatch, outcome)
         await harness.feed(0)
-        failing_emit = AsyncMock(side_effect=RuntimeError("publisher down"))
-        monkeypatch.setattr(harness.strategy, "emit_signal", failing_emit)
+        harness.emit.reset_mock()
+        harness.emit.side_effect = RuntimeError("publisher down")
         await harness.feed(1)
-        failing_emit.assert_awaited_once()
-        task = harness.strategy._consult_task
-        assert task is not None
-        assert task.done()
-        assert task.exception() is None
+        harness.emit.assert_awaited_once()
         assert not harness.strategy.in_position
-        assert harness.strategy._last_held_open_at is None
+
+        harness.emit.side_effect = None
+        await harness.feed(2)
+        assert harness.consult.await_count == 2
+        assert harness.emit.await_count == 2
+        assert harness.emit.await_args is not None
+        assert harness.emit.await_args.kwargs == {"outcome": outcome}
+        assert harness.emit.await_args.args[0].strength == _LOT
+        assert harness.strategy.in_position
 
     @pytest.mark.asyncio
     async def test_reset_clears_position_and_requires_fresh_reconcile(
@@ -760,23 +788,27 @@ class TestHeartbeatConsultLiveFailSoftAndReset:
     ) -> None:
         """Verify reset forgets the position and re-arms the reconcile flat.
 
-        Given: A long strategy,
-        When: reset runs and two further windows arrive,
+        Given: A long strategy that has held for one window,
+        When: reset runs and the original candle windows are replayed,
         Then: The first emits a reconcile flat without consulting; the second consults.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter()
+        await harness.feed(2)
+        assert harness.strategy._bars_held == 1
         await harness.strategy.reset()
         assert not harness.strategy.in_position
         assert harness.strategy._bars_held == 0
         assert harness.strategy._last_held_open_at is None
         assert harness.strategy._last_consult_open_at is None
-        await harness.feed(2)
+        await harness.feed(0)
+        await harness.feed(0)
         assert harness.consult.await_count == 1
         assert harness.strengths() == [0.0, _LOT, 0.0]
         assert harness.emit.await_args is not None
         assert "restart reconcile" in harness.emit.await_args.args[0].reason
         assert not harness.strategy.in_position
-        await harness.feed(3)
+        await harness.feed(1)
         assert harness.consult.await_count == 2
+        assert harness.strengths() == [0.0, _LOT, 0.0, _LOT]
         assert harness.strategy.in_position

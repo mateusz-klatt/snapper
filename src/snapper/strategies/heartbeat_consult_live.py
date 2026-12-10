@@ -201,7 +201,11 @@ class HeartbeatConsultLive(HeartbeatConsult):
 
     @property
     def in_position(self) -> bool:
-        """Return whether the strategy believes it holds its lot."""
+        """Report the strategy's position state.
+
+        Returns:
+            Whether the strategy believes it holds its configured lot.
+        """
         return self._entry_price is not None
 
     async def on_candle(self, instrument: str, candle: CandleData) -> StrategySignal | None:
