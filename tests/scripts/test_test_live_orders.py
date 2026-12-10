@@ -1343,6 +1343,8 @@ def _probe_policy(exchange: str = "kraken") -> tuple[LiveOrderProbe, MagicMock, 
             return_value={"exchange": exchange, "base": "BTC", "quote": "EUR", "spec": None}
         ),
     )
+    session = repository.session.return_value.__aenter__.return_value
+    session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     mode = AsyncMock(return_value="enabled")
     return LiveOrderProbe(repository, MagicMock(get_setting_fresh=mode)), repository, mode
 

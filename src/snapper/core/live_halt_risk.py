@@ -64,7 +64,9 @@ def live_halt_cancel_attempt(key: str | None) -> int | None:
         The attempt number, or None when the key is not a sweep cancel key.
     """
     parts = (key or "").split(":")
-    if len(parts) != 4 or parts[0] != LIVE_HALT_CANCEL_KEY_PREFIX or not parts[3].isdigit():
+    if len(parts) != 4 or parts[0] != LIVE_HALT_CANCEL_KEY_PREFIX:
+        return None
+    if not parts[3].isascii() or not parts[3].isdigit():
         return None
     return int(parts[3])
 
@@ -83,6 +85,8 @@ def strictly_reduces(
     Returns:
         True when the order and its same-side siblings fit inside the position.
     """
+    if not all(value.is_finite() for value in (position, quantity, working_same_side)):
+        return False
     if quantity <= 0 or working_same_side < 0:
         return False
     if side == "sell":

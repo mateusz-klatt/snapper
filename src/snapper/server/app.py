@@ -1610,7 +1610,6 @@ def create_app() -> FastAPI:
     app.include_router(wallet_router, prefix=API_PREFIX)
     app.include_router(operator_router, prefix=API_PREFIX)
     app.include_router(paired_execution_router, prefix=API_PREFIX)
-    app.include_router(live_halt_router, prefix=API_PREFIX)
     app.include_router(scope_grant_router, prefix=API_PREFIX)
     app.include_router(market_cache_router, prefix=API_PREFIX)
     app.include_router(market_coverage_router, prefix=API_PREFIX)
@@ -4078,6 +4077,7 @@ def create_api_router(
     router.include_router(_create_orders_executions_router())
     router.include_router(_create_capabilities_router())
     router.include_router(_create_monitoring_endpoints_router(manager))
+    router.include_router(live_halt_router)
     return router
 
 

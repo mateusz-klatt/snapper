@@ -35,7 +35,12 @@ def stop_live_trading(
     reason: Annotated[str, typer.Option(help="Reason recorded in the halt audit")],
     operator: Annotated[str, typer.Option(help="Operator name recorded in the audit")],
 ) -> None:
-    """Latch live trading and request cancels for all currently working live orders."""
+    """Latch live trading and request cancels for all currently working live orders.
+
+    Args:
+        reason: Audit reason for the stop request.
+        operator: Operator name recorded in the audit.
+    """
     try:
         report = asyncio.run(_stop(reason, operator))
     except LiveHaltRequestError as exc:

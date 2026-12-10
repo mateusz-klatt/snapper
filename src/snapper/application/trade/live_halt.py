@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
-from decimal import InvalidOperation
 from typing import Final
 from typing import Literal
 from uuid import uuid7
@@ -62,8 +61,9 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.repository import Repository
+from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import begin_scd2_write
-from snapper.data.repository import close_and_insert
+from snapper.data.repository import upsert_scd2
 from snapper.data.repository import where_open_setting
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
@@ -168,6 +168,7 @@ class LiveHaltCancelResult:
         target_status: Durable status of that order.
         cancel_command_public_id: Latest cancel command for it under this latch.
         cancel_status: Durable status of that cancel command.
+        cancel_error: Last error recorded for that cancel command.
         attempt: Attempt number of that cancel command, or zero.
         outcome: Sweep state of the order.
     """
@@ -179,6 +180,7 @@ class LiveHaltCancelResult:
     target_status: str
     cancel_command_public_id: str | None
     cancel_status: str | None
+    cancel_error: str | None
     attempt: int
     outcome: CancelOutcome
 
@@ -190,7 +192,7 @@ class LiveHaltSweepReport:
     Attributes:
         state: Latch state after the operation.
         already_latched: Whether the latch was already set before this call.
-        results: One entry per working order that was live at latch time.
+        results: One entry per working live order found by the operation.
         sweep_error: Failure class of a sweep that was rolled back, if any.
     """
 
@@ -254,7 +256,7 @@ async def read_live_halt(session: AsyncSession) -> LiveHaltState:
         raise LiveHaltStateError(f"Unknown live halt latch state {row.state!r}")
     return LiveHaltState(
         latched=row.state == LIVE_HALT_STATE_LATCHED,
-        latch_public_id=row.public_id,
+        latch_public_id=row.session_id,
         reason=row.reason,
         actor_kind=row.actor_kind,
         actor=row.actor,
@@ -301,43 +303,10 @@ async def latch_live_halt(
     return report
 
 
-async def sweep_live_halt_cancels(
-    session: AsyncSession, actor: LiveHaltActor
-) -> LiveHaltSweepReport:
-    """Retry the cancel sweep of the current latch and audit it.
-
-    Orders whose latest cancel ended while they still work get a new attempt.
-    Orders with a cancel in flight are left alone. Runs in the caller's
-    transaction and does not commit.
-
-    Args:
-        session: Caller-owned session.
-        actor: Who requests the retry.
-
-    Returns:
-        The sweep result for every order that was working at latch time.
-
-    Raises:
-        LiveHaltRequestError: When the latch is not set.
-    """
-    _require_actor(actor)
-    await _reserve_write(session)
-    now = datetime.now(UTC)
-    tracker = SequenceTracker()
-    state = await read_live_halt(session)
-    if not state.latched:
-        raise LiveHaltRequestError("live_halt_not_latched", "The live halt latch is not set")
-    report = await _guarded_sweep(session, state, True, now, tracker)
-    _audit(
-        session, actor, "live-halt-sweep", _report_document(report, None), _HaltWrite(now, tracker)
-    )
-    return report
-
-
 async def reset_live_halt(
     session: AsyncSession, reason: str, actor: LiveHaltActor
 ) -> LiveHaltState:
-    """Release the latch for the owner and audit it, leaving the live mode unchanged.
+    """Release the latch for the owner and audit it while live mode stays halted.
 
     Runs in the caller's transaction and does not commit.
 
@@ -350,7 +319,7 @@ async def reset_live_halt(
         The released state.
 
     Raises:
-        LiveHaltRequestError: When the actor is not the owner or the latch is not set.
+        LiveHaltRequestError: When the actor, latch or live mode does not permit reset.
     """
     _require_actor(actor)
     if actor.kind != "owner":
@@ -388,7 +357,7 @@ async def reset_live_halt(
 
 
 async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
-    """Read the latch and the sweep state of every order working at latch time.
+    """Read the latch and the sweep state of every currently working live order.
 
     Args:
         session: Caller-owned session.
@@ -422,7 +391,7 @@ async def commit_live_halt_write[ResultT](
         return result
 
 
-async def require_live_halt_admission(repository: Repository, order: LiveHaltOrder) -> None:
+async def require_live_halt_admission(repository: Repository, order: LiveHaltOrder) -> bool:
     """Admit a live order unless the latch is set and the order does not only reduce.
 
     Paper orders always pass. Any failure to read the latch refuses the order.
@@ -431,11 +400,14 @@ async def require_live_halt_admission(repository: Repository, order: LiveHaltOrd
         repository: Repository for the configured database.
         order: Executable order terms.
 
+    Returns:
+        True when a latched halt admits a proven reduction.
+
     Raises:
         LiveSubmitRefusalError: ``live_halt_latched`` or ``live_halt_state_unavailable``.
     """
     if order.exchange == ExchangeEnum.PAPER:
-        return
+        return False
     try:
         async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
             async with repository.session() as session:
@@ -449,6 +421,7 @@ async def require_live_halt_admission(repository: Repository, order: LiveHaltOrd
             "Live halt latch refused {} {} on {}", order.side, order.quantity, order.exchange
         )
         raise LiveSubmitRefusalError(LIVE_HALT_LATCHED)
+    return state.latched
 
 
 async def require_live_halt_released(repository: Repository) -> None:
@@ -486,7 +459,6 @@ async def _order_strictly_reduces(session: AsyncSession, order: LiveHaltOrder) -
         instrument_id, native = await instrument_identity(
             session, order.exchange, order.instrument_public_id, order.native_instrument
         )
-        position = await live_position_quantity(session, wallet, instrument_id)
         working = await working_same_side_quantity(
             session,
             wallet_public_id=wallet,
@@ -494,6 +466,7 @@ async def _order_strictly_reduces(session: AsyncSession, order: LiveHaltOrder) -
             side=side,
             exclude_client_order_id=order.client_order_id,
         )
+        position = await live_position_quantity(session, wallet, instrument_id)
     except Exception as exc:
         logger.warning("Live halt reduction unproven: {}", type(exc).__name__)
         return False
@@ -504,16 +477,13 @@ def _positive_decimal(value: float | Decimal | None) -> Decimal | None:
     """Return a finite positive decimal, or None."""
     if value is None:
         return None
-    try:
-        parsed = Decimal(str(value))
-    except InvalidOperation:
-        return None
+    parsed = Decimal(str(value))
     return parsed if parsed.is_finite() and parsed > 0 else None
 
 
 def _require_text(field: str, value: str, limit: int) -> str:
     """Require stripped non-empty text within the column width."""
-    text = value.strip() if isinstance(value, str) else ""
+    text = value.strip()
     if not text or len(text) > limit:
         raise LiveHaltRequestError(
             f"live_halt_invalid_{field}", f"{field} must be 1 to {limit} characters"
@@ -546,26 +516,32 @@ async def _write_state(
     """Close the open latch version and insert its successor."""
     latched = state == LIVE_HALT_STATE_LATCHED
     now, tracker = write.now, write.tracker
-    row: LiveHaltLatch = await close_and_insert(
+    result = await upsert_scd2(
         session,
-        LiveHaltLatch,
-        [LiveHaltLatch.scope == LIVE_HALT_SCOPE],
-        {
-            "scope": LIVE_HALT_SCOPE,
-            "state": state,
-            "reason": reason,
-            "actor_kind": actor.kind,
-            "actor": actor.name.strip(),
-            "latched_at": now if latched else None,
-            "session_id": tracker.session_id,
-            "sequence_id": tracker.next_sequence("live_halt.latch"),
-        },
-        now,
+        Scd2UpsertSpec(
+            model=LiveHaltLatch,
+            match_filters=[LiveHaltLatch.scope == LIVE_HALT_SCOPE],
+            bus_time=now,
+            decide=lambda _: {
+                "scope": LIVE_HALT_SCOPE,
+                "state": state,
+                "reason": reason,
+                "actor_kind": actor.kind,
+                "actor": actor.name.strip(),
+                "latched_at": now if latched else None,
+                "session_id": tracker.session_id,
+                "sequence_id": tracker.next_sequence("live_halt.latch"),
+            },
+            allow_insert=True,
+            active_only=True,
+        ),
     )
+    row = result.row
+    assert row is not None
     logger.warning("Live halt latch {} by {} {}: {}", state, actor.kind, actor.name, reason)
     return LiveHaltState(
         latched=latched,
-        latch_public_id=row.public_id,
+        latch_public_id=row.session_id,
         reason=reason,
         actor_kind=actor.kind,
         actor=row.actor,
@@ -602,7 +578,7 @@ async def _guarded_sweep(
 async def _sweep_inputs(
     session: AsyncSession, state: LiveHaltState
 ) -> tuple[list[TradeCommand], dict[str, list[TradeCommand]]]:
-    """Load orders working since the latch and this latch's cancels keyed by target."""
+    """Load working live orders and this episode's cancels keyed by target."""
     latched_at = state.latched_at
     latch_id = state.latch_public_id
     if latched_at is None or latch_id is None:
@@ -659,6 +635,7 @@ def _result(
         target_status=target.status,
         cancel_command_public_id=None if cancel is None else cancel.public_id,
         cancel_status=None if cancel is None else cancel.status,
+        cancel_error=None if cancel is None else cancel.last_error,
         attempt=attempt,
         outcome=outcome,
     )
@@ -722,6 +699,7 @@ def _report_document(report: LiveHaltSweepReport, reason: str | None) -> JsonObj
                 "client_order_id": r.client_order_id,
                 "exchange": r.exchange,
                 "cancel_command_public_id": r.cancel_command_public_id,
+                "cancel_error": r.cancel_error,
                 "attempt": r.attempt,
                 "outcome": r.outcome,
             }

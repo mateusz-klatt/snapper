@@ -1592,7 +1592,8 @@ sample-version bump, the minimum-activation report counts as evidence only once
 the new version's correction frontier has passed the entire report window.
 ## Wallet-wide live halt
 
-An administrator with system configuration permission can send
+Set `SNAPPER_LIVE_HALT_OWNER_PUBLIC_ID` on the REST server to the stable user
+public ID of the owner administrator. The owner can send
 `POST /api/live-halt/stop` with a JSON body containing `reason`. Browser
 sessions use the normal CSRF token. From the application host, run
 `snapper stop-live-trading --operator NAME --reason REASON` against the

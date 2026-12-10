@@ -37,10 +37,13 @@ import snapper.messaging.executors.base as base_module
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.application.trade.live_halt import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import FillStatusEnum
@@ -340,6 +343,7 @@ def _enable_live_trading[ClientT: ExchangeClientBase](
     service at an ``enabled`` fresh read.
     """
     executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
+    executor._require_live_halt_clear = AsyncMock(return_value=False)
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
 
@@ -469,6 +473,7 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=_proof)
     executor.repository = cast(Repository, repository)
     executor.wallet_public_id = _INTENT_WALLET
+    executor._require_live_halt_clear = AsyncMock(return_value=False)
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
 
@@ -8490,6 +8495,52 @@ class TestDuplicateSubmitGuard:
                 == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
             )
             status.assert_awaited_with(order, "rejected", reason=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+
+    @pytest.mark.parametrize("refusal", [None, LIVE_HALT_LATCHED, LIVE_HALT_STATE_UNAVAILABLE])
+    async def test_final_live_halt_recheck_and_native_reduce_only(
+        self, monkeypatch: pytest.MonkeyPatch, refusal: str | None
+    ) -> None:
+        """Use fresh latch evidence at the last venue boundary.
+
+        Given: A leveraged order already admitted and backed by matching durable intent.
+        When: Final pricing completes and the latch admits a reduction or refuses it.
+        Then: A safe reduction gets the native clamp and no refused order reaches the venue.
+        """
+        executor = MergedDummyExecutor()
+        command = _durable_command(material={"side": "sell"})
+        command["leverage"] = 5
+        _given_durable_intent(executor, command)
+        check_notional = AsyncMock()
+        monkeypatch.setattr(executor, "_require_final_live_notional", check_notional)
+        monkeypatch.setattr(
+            executor,
+            "_require_live_halt_clear",
+            ExchangeExecutorService._require_live_halt_clear.__get__(executor),
+        )
+        submit = AsyncMock(return_value=MagicMock(id="venue-order", db_order_id=None))
+        executor.exchange_client = MagicMock(spec=MergedDummyClient, create_order=submit)
+        order = make_order(
+            exchange="kraken", mode="live", side="sell", leverage=5, wallet_public_id=_INTENT_WALLET
+        )
+
+        async def admitted(repository: Repository, order: LiveHaltOrder) -> bool:
+            """Provide fresh latch evidence after the final pricing check finishes."""
+            check_notional.assert_awaited_once()
+            assert order.side == "sell"
+            assert repository is executor.repository
+            if refusal:
+                raise LiveSubmitRefusalError(refusal)
+            return True
+
+        monkeypatch.setattr(base_module, "require_live_halt_admission", admitted)
+        if refusal:
+            with pytest.raises(LiveSubmitRefusalError, match=refusal):
+                await executor._execute_live_order(order)
+            submit.assert_not_awaited()
+        else:
+            assert await executor._execute_live_order(order) == "venue-order"
+            sent = submit.await_args
+            assert sent is not None and sent.args[0].reduce_only is True
 
     @pytest.mark.parametrize("author", ["direct", "legacy-plan", "missing-plan", "missing-manual"])
     async def test_live_executor_requires_current_principal_caps(self, author: str) -> None:

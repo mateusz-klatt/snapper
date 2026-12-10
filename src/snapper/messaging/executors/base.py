@@ -72,6 +72,7 @@ from snapper.application.services.settings import SettingsService
 from snapper.application.trade.command_material import require_consistent_execution_command
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
+from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_observation_ingestion import (
     DurableExecutionObservationSink,
 )
@@ -2606,7 +2607,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning("Cannot prove live notional for {}: {}", order.client_order_id, exc)
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
 
-    async def _require_live_halt_clear(self, order: OrderRequestData, exchange_name: str) -> None:
+    async def _require_live_halt_clear(self, order: OrderRequestData, exchange_name: str) -> bool:
         """Refuse a live submit the durable halt latch does not admit, right before the venue.
 
         This is the last check every live path passes, so a latch set after
@@ -2615,11 +2616,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         repository or unreadable latch refuses it.
         """
         if exchange_name == ExchangeEnum.PAPER:
-            return
+            return False
         repository = self.repository
         if repository is None:
             raise LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE)
-        await require_live_halt_admission(
+        return await require_live_halt_admission(
             repository,
             LiveHaltOrder(
                 exchange=exchange_name,
@@ -4442,7 +4443,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.oneshot = order_request.prefer_quote_fee
         exchange_client = self._require_exchange_client()
         await self._require_final_live_notional(order, exchange_name)
-        await self._require_live_halt_clear(order, exchange_name)
+        if await self._require_live_halt_clear(order, exchange_name) and venue_supports_reduce_only(
+            exchange_name, leverage=order_request.leverage
+        ):
+            order_request.reduce_only = True
         try:
             result = await exchange_client.create_order(order_request)
         except OrderLimitPriceUnconfirmedError as price_error:

@@ -3766,7 +3766,7 @@ class LiveHaltLatch(TemporalMixin, Base):
 
     One active row per ``scope`` (always ``live``) records whether live order
     admission is latched. A latch and an owner reset each close the active
-    version and insert its successor. A latched version's ``public_id`` names
+    version and insert its successor. A latched version's ``session_id`` names
     the latch episode, and every sweep cancel command carries it in its
     idempotency key. No row means the latch was never set. The latch never
     changes ``live_trading_mode``.

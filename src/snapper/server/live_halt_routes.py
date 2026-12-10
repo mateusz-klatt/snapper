@@ -24,6 +24,7 @@ from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.settings import get_bootstrap_settings
 from snapper.data.repository import Repository
 from snapper.server.dependencies import get_repository_dependency
 
@@ -39,8 +40,13 @@ class LiveHaltRequest(StrictBody):
 def _owner(
     principal: Annotated[AuthPrincipal, Depends(require_permission(Permission.CONFIGURE_SYSTEM))],
 ) -> LiveHaltActor:
-    """Resolve an authenticated system administrator to its durable audit identity."""
-    if principal.role != UserRole.ADMIN or not principal.user_public_id:
+    """Require the deployment's named owner and system configuration permission."""
+    owner_public_id = get_bootstrap_settings().live_halt_owner_public_id
+    if (
+        principal.role != UserRole.ADMIN
+        or not owner_public_id
+        or principal.user_public_id != owner_public_id
+    ):
         raise HTTPException(403, detail={"error_code": "live_halt_owner_only"})
     return LiveHaltActor("owner", principal.user_public_id, "rest")
 
@@ -49,9 +55,16 @@ _Owner = Annotated[LiveHaltActor, Depends(_owner)]
 _Repository = Annotated[Repository, Depends(get_repository_dependency)]
 
 
-@router.get("/status")
-async def get_live_halt_status(repository: _Repository, owner: _Owner) -> LiveHaltSweepReport:
-    """Return the active episode and cancel outcomes for its working orders."""
+@router.get("/status", dependencies=[Depends(_owner)])
+async def get_live_halt_status(repository: _Repository) -> LiveHaltSweepReport:
+    """Return the active episode and cancel outcomes for its working orders.
+
+    Args:
+        repository: Configured repository for latch and cancel reads.
+
+    Returns:
+        Current latch state and the latest cancel outcome for each working order.
+    """
     try:
         async with repository.session() as session:
             return await live_halt_status(session)
@@ -63,7 +76,16 @@ async def get_live_halt_status(repository: _Repository, owner: _Owner) -> LiveHa
 async def stop_live_trading(
     body: LiveHaltRequest, repository: _Repository, owner: _Owner
 ) -> LiveHaltSweepReport:
-    """Set the latch and request cancels, or retry cancels for the existing episode."""
+    """Set the latch and request cancels, or retry cancels for the existing episode.
+
+    Args:
+        body: Owner's stop reason.
+        repository: Configured repository for the stop transaction.
+        owner: Authenticated owner bound to the deployment.
+
+    Returns:
+        Committed latch and cancel sweep results.
+    """
     try:
         return await commit_live_halt_write(
             repository, partial(latch_live_halt, reason=body.reason, actor=owner)
@@ -78,7 +100,16 @@ async def stop_live_trading(
 async def reset_live_trading(
     body: LiveHaltRequest, repository: _Repository, owner: _Owner
 ) -> LiveHaltState:
-    """Release the owner's latch with a recorded reason while live mode stays halted."""
+    """Release the owner's latch with a recorded reason while live mode stays halted.
+
+    Args:
+        body: Owner's reason for clearing the latch.
+        repository: Configured repository for the reset transaction.
+        owner: Authenticated owner bound to the deployment.
+
+    Returns:
+        The committed released latch state.
+    """
     try:
         return await commit_live_halt_write(
             repository, partial(reset_live_halt, reason=body.reason, actor=owner)

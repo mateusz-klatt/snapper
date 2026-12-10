@@ -23,6 +23,8 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
@@ -2359,6 +2361,26 @@ async def test_sweep_compensating_flattens_short_leg_with_buy(
     flattens = await _flatten_commands(_repo, "grp-1")
     assert len(flattens) == 1
     assert flattens[0].side == "buy"
+
+
+async def test_live_halt_blocks_unproven_compensation(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a paired leg in manual intervention when its compensation could add exposure.
+
+    Given: A wallet-wide halt and a filled pair leg with no proven live position.
+    When: The guard scanner considers issuing a compensation order.
+    Then: The scanner escalates the incident without creating a live flatten order.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    async with _repo.session() as session:
+        await latch_live_halt(session, "Wallet stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "manual_intervention"
+    assert not await _flatten_commands(_repo, "grp-1")
 
 
 async def test_live_compensation_above_notional_cap_escalates(

@@ -13,6 +13,9 @@ from snapper.application.oneshot_roundtrip.workflow import _journal_exists
 from snapper.application.oneshot_roundtrip.workflow import _lock_journal
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
@@ -181,6 +184,25 @@ async def test_halt_while_the_buy_is_working(repo: SQLAlchemyRepository) -> None
     assert row is not None
     assert halted.outcome == "incident"
     assert row.incident_reason == "halt"
+
+
+async def test_wallet_halt_between_oneshot_claim_and_buy(repo: SQLAlchemyRepository) -> None:
+    """Recheck the wallet latch after a live oneshot has already claimed its buy.
+
+    Given: An outstanding buy claim created before the wallet halt was set.
+    When: The oneshot converts the claim into a submit command.
+    Then: It records the latch refusal without inserting a buy command.
+    """
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None
+    async with repo.session() as session:
+        await latch_live_halt(session, "Wallet stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+    result = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert result.handled and result.client_order_id is None
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == LIVE_HALT_LATCHED
+    assert row.buy_command_public_id is None
 
 
 async def test_trading_disabled_while_the_buy_is_working(repo: SQLAlchemyRepository) -> None:
