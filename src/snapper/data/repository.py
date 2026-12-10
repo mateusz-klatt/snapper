@@ -6913,7 +6913,9 @@ class Repository(ABC):
         from a market re-denomination. The candle venue is
         ``Instrument.source_exchange`` when present, otherwise the instrument's
         own exchange. ``instrument_exchange`` separately preserves the owning
-        venue for comparison with immutable execution lineage.
+        venue for comparison with immutable execution lineage. An empty
+        intersection, where ``valid_from`` is not before ``valid_to``, is never
+        returned: a version that was never valid cannot price anything.
 
         Args:
             instrument_public_ids: Instruments to resolve; an empty sequence
@@ -26145,6 +26147,11 @@ class SQLAlchemyRepository(Repository):
 
         See the abstract declaration for the join and projection contract. An
         empty ``instrument_public_ids`` short-circuits without opening a session.
+        Both versions must have a non-empty validity interval. Together with the
+        two overlap predicates this makes every projected intersection non-empty,
+        so a version closed at its own start, such as the source-less version
+        migration 0080 supersedes, never reaches a price-reference proof as a
+        conflicting candidate.
 
         Args:
             instrument_public_ids: Instruments to resolve.
@@ -26179,11 +26186,13 @@ class SQLAlchemyRepository(Repository):
                         Instrument.symbol_public_id == Symbol.public_id,
                         Symbol.timestamp < Instrument.known_to,
                         Instrument.timestamp < Symbol.known_to,
+                        Symbol.timestamp < Symbol.known_to,
                         Symbol.timestamp <= as_of,
                     ),
                 )
                 .where(
                     Instrument.public_id.in_(instrument_public_ids),
+                    Instrument.timestamp < Instrument.known_to,
                     Instrument.timestamp <= as_of,
                 )
             )

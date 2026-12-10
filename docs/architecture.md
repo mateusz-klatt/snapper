@@ -717,6 +717,21 @@ candle partitions. For a large PostgreSQL deployment, prebuild
 matching leaf indexes concurrently before applying 0076 in a quiet window.
 Creating the parent index takes write-blocking locks until commit.
 
+Migration 0080 maps every active paper instrument that has no
+`source_exchange` to `kraken`, when exactly one active Kraken instrument exists
+for the same symbol. Without a source a paper holding has no price: its position shows
+no mark, and the P&L activation anchor of a scope that holds it cannot be
+created. The source-less version is closed and a successor is inserted at the
+same `timestamp`, so fills booked before the migration resolve to the Kraken
+series too. The closed version is left with an empty validity interval, and the
+historical instrument-symbol reference read never returns an empty
+intersection, so it cannot appear as a conflicting `paper` price reference.
+Earlier closed versions are not changed. A paper instrument with no Kraken
+twin, or with more than one, is left as it is and named in a warning. Each
+successor carries the migration's fixed `session_id` and, as its `sequence_id`,
+the row id of the version it superseded. The downgrade removes exactly those
+successors and reopens exactly the recorded versions.
+
 ### Infrastructure (`src/snapper/infrastructure/`)
 
 External integrations:
