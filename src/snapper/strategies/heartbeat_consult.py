@@ -12,7 +12,9 @@ plane can be exercised end-to-end. The strategy proves the strategy ->
 (plan ``plan_2026_07_03_strategy_runtime_split_and_mcp_wake.md`` P1) and
 remains PAPER-ONLY by construction (the constructor rejects any non-paper
 exchange), so even an actionable strength can never carry live-order
-intent.
+intent. Live trading uses the separate
+:class:`snapper.strategies.heartbeat_consult_live.HeartbeatConsultLive`
+subclass, which adds lot sizing, a notional ceiling and a rule-based exit.
 
 Two design points matter for reviewers of this module:
 
@@ -546,6 +548,14 @@ class HeartbeatConsult(BaseStrategy):
 
     REFERENCE_IDENTITY_PARAMS: ClassVar[Mapping[str, str]] = {"ai_review_user_public_id": "user"}
     SEEDED_IDENTITY_PARAMS: ClassVar[tuple[str, ...]] = ("ai_review_strategy_public_id",)
+    PAPER_ONLY: ClassVar[bool] = True
+    """Reject every non-paper exchange at construction.
+
+    Only the dedicated live subclass in
+    :mod:`snapper.strategies.heartbeat_consult_live` clears this flag; it
+    replaces the check with its own live-venue, sizing and exit
+    validation.
+    """
 
     def __init__(self, config: StrategyConfig) -> None:
         """Validate consult identity params fail-fast and initialize state.
@@ -566,7 +576,7 @@ class HeartbeatConsult(BaseStrategy):
                 non-positive/non-finite macro staleness threshold.
         """
         super().__init__(config)
-        if config.exchange != ExchangeEnum.PAPER:
+        if self.PAPER_ONLY and config.exchange != ExchangeEnum.PAPER:
             raise ValueError(
                 f"Strategy {config.name}: HeartbeatConsult is paper-only, "
                 f"got exchange '{config.exchange}'"

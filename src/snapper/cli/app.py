@@ -230,6 +230,7 @@ from snapper.messaging.infrastructure.validated_socket import apply_hwm
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.strategies.cointegration import CointegrationPairs
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
+from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
 from snapper.strategies.macd import MACDCrossover
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from snapper.strategies.rsi import RSIReversion
@@ -246,6 +247,7 @@ _REGISTERED_STRATEGIES = (
     MACDCrossover,
     CointegrationPairs,
     HeartbeatConsult,
+    HeartbeatConsultLive,
     OneShotRoundtrip,
 )
 
