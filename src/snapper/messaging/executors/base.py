@@ -89,6 +89,8 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_notional import require_live_submit_caps
+from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.native_execution_source_installation import (
     prepare_native_execution_observation_capture,
 )
@@ -111,6 +113,7 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
 from snapper.core.types import CancelEventType
 from snapper.core.types import ExchangeEnum
@@ -1996,6 +1999,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         self.running = True
                         self._task_last_pass["reconciliation"] = time.monotonic()
                         await self._recover_pending_orders(exchange_name)
+                        await self._refresh_kraken_wallet_exposure()
                         try:
                             tasks = self._create_supervised_tasks(supports_ws)
                             try:
@@ -2594,7 +2598,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 await require_live_order_notional(
                     repository,
                     LiveOrderTerms(
-                        exchange_name, instrument_id, order.order_type, order.quantity, order.price
+                        exchange_name,
+                        instrument_id,
+                        order.order_type,
+                        order.quantity,
+                        order.price,
+                        order.side,
                     ),
                 )
         except LiveSubmitRefusalError:
@@ -4415,7 +4424,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_client = self._require_exchange_client()
         await self._require_final_live_notional(order, exchange_name)
         try:
-            result = await exchange_client.create_order(order_request)
+            result = await self._place_wallet_checked_order(exchange_client, order_request)
         except OrderLimitPriceUnconfirmedError as price_error:
             await self._record_unconfirmed_limit(order_request, price_error)
             raise
@@ -4440,6 +4449,40 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"{exchange_order_id}, waiting for execution via WebSocket"
         )
         return exchange_order_id
+
+    async def _place_wallet_checked_order(
+        self, client: ExchangeClientBase, request: ExchangeOrderRequest
+    ) -> ExchangeOrderSnapshot:
+        """Block Kraken placement until a matching wallet reservation is claimed."""
+        if self._get_exchange_name() != ExchangeEnum.KRAKEN:
+            return await client.create_order(request)
+        admission = self._kraken_wallet_admission(client)
+        if admission is None:
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        try:
+            return await admission.submit(request)
+        except LiveWalletSubmitAlreadyStartedError as exc:
+            raise TradeCommandMaterialUnavailableError(None, str(exc)) from exc
+
+    def _kraken_wallet_admission(
+        self, client: ExchangeClientBase | None
+    ) -> KrakenWalletAdmission | None:
+        """Bind wallet evidence to this executor's selected client and actual credential."""
+        repository = self.repository
+        credential = self.loaded_credential_revision()
+        if not isinstance(client, KrakenExchangeClient) or not isinstance(
+            repository, SQLAlchemyRepository
+        ):
+            return None
+        if credential is None or credential.wallet_public_id != self.wallet_public_id:
+            return None
+        return KrakenWalletAdmission(repository, client, credential)
+
+    async def _refresh_kraken_wallet_exposure(self) -> None:
+        """Publish wallet admission evidence on startup and during reconciliation."""
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is not None:
+            await admission.refresh()
 
     async def _record_unconfirmed_limit(
         self, request: ExchangeOrderRequest, error: OrderLimitPriceUnconfirmedError
@@ -6360,6 +6403,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         adopted_this_cycle: set[str] = set()
         await self._adopt_ghost_orders(exchange_orders, adopted_this_cycle, pending_at_snapshot)
         await self._verify_unresolved_dispatched(adopted_this_cycle)
+        await self._refresh_kraken_wallet_exposure()
 
         await self._warn_on_balance_mismatches(exchange_name)
 

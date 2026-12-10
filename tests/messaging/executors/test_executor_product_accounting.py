@@ -28,6 +28,7 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from tests.helpers.command_material import MATERIAL_WALLET
+from tests.messaging.executors.test_executor_base import _place_with_test_client
 
 
 class ProductGuardExecutor(ExchangeExecutorService[ExchangeClientBase]):
@@ -283,6 +284,9 @@ async def test_paper_and_ordinary_spot_keep_their_existing_create_path(
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
     _bind_product_intent(executor, _arranged_product_intent(exchange, instrument))
     monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(
+        executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
     order_id = await executor._execute_live_order(_request(exchange, instrument))
     assert order_id == "existing-product-order"
     client.create_order.assert_awaited_once()

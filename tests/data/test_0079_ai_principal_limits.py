@@ -49,7 +49,7 @@ def _edit_limits(connection: Connection) -> None:
     )
 
 
-def test_0079_downgrade_removes_only_ai_limit_history(migrated_db_path: Path) -> None:
+def test_0079_downgrade_removes_only_ai_limit_history(tmp_path: Path) -> None:
     """Keep upgrade idempotent and clear both limits on a real downgrade.
 
     Given: A head database stepped back to 0079, where both limits have operator-edited versions
@@ -57,8 +57,9 @@ def test_0079_downgrade_removes_only_ai_limit_history(migrated_db_path: Path) ->
     When: The upgrade is retried, then the migration is downgraded and reapplied.
     Then: The retry preserves edits, the downgrade removes all limit versions, and re-upgrade seeds defaults.
     """
-    url = f"sqlite:///{migrated_db_path}"
+    url = f"sqlite:///{tmp_path / 'ai-principal-limits.db'}"
     config = make_alembic_config(url)
+    command.upgrade(config, "0079")
     engine = create_engine(url)
     select_limits = (
         select(Setting.key, Setting.value, Setting.category)

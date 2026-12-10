@@ -1,6 +1,8 @@
 """Tests for manual order creation and cancellation REST API endpoints."""
 
 from collections.abc import AsyncGenerator
+from collections.abc import Awaitable
+from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -14,18 +16,23 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnership
 from snapper.data.repository_types import InstrumentSourceResolution
 from snapper.data.repository_types import InstrumentValuationMetadataRow
@@ -34,6 +41,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.order_routes import router as order_router
+from tests.helpers.live_admission import sell_limit_mark
 
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -447,7 +455,10 @@ class TestCreateOrder:
                 "max_daily_notional_usd": None,
             }
         )
-        repo.get_active_setting_value = AsyncMock(return_value=("25", False))
+        repo.get_active_setting_value = AsyncMock(
+            side_effect=lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        )
+        repo.get_active_latest_1m_candle_price = AsyncMock(return_value=sell_limit_mark())
         repo.get_instrument_spec = AsyncMock(return_value={"lot_size": 0.00000001})
         repo.get_active_instrument_valuation_metadata = AsyncMock(
             return_value={
@@ -498,10 +509,14 @@ class TestCreateOrder:
             return len(transitions)
 
         async def complete_at_command_visibility(
-            row: TradeCommandInsertRow, *, ownership: ShardOwnership | None
+            row: TradeCommandInsertRow,
+            *,
+            ownership: ShardOwnership | None,
+            wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
         ) -> tuple[int, str]:
             """Model an immediate fill after the create command becomes dispatchable."""
             assert ownership is None
+            assert wallet_admission is not None
             assert transitions == ["active"]
             await repo.update_execution_plan_status(
                 public_id=row["plan_public_id"],
@@ -542,6 +557,25 @@ class TestCreateOrder:
         assert data["payload"]["plan_type"] == "manual_once"
         assert data["payload"]["status"] == "active"
         client.close()
+
+    @pytest.mark.parametrize(
+        "code", [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED, LIVE_WALLET_EXPOSURE_UNVERIFIABLE]
+    )
+    def test_create_order_returns_wallet_refusal_and_fails_plan(self, code: str) -> None:
+        """Preserve the stable wallet refusal during durable plan compensation.
+
+        Given: A REST order passes user caps but the wallet command transaction refuses.
+        When: The route handles the failure.
+        Then: Its plan records the refusal and the caller receives the matching 422 code.
+        """
+        repo = _create_order_repo()
+        repo.insert_trade_command = AsyncMock(side_effect=LiveSubmitRefusalError(code))
+        client = _create_client(repo)
+        response = client.post("/api/orders", json=_create_order_body())
+        client.close()
+        assert response.status_code == 422
+        assert response.json()["detail"]["cap_type"] == code
+        assert repo.update_execution_plan_status.await_args.kwargs["last_error"] == code
 
     def test_create_order_caps_violation_returns_422(self) -> None:
         """``TradingCapsEnforcer.guard`` rejection maps to 422 caps_violation.

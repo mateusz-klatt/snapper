@@ -1213,7 +1213,7 @@
         "PLR0913": 6
       },
       "create_order": {
-        "PLR0915": 54
+        "PLR0915": 52
       }
     },
     "src/snapper/server/paired_execution_routes.py": {

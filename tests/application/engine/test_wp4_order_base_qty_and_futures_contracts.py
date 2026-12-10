@@ -62,6 +62,7 @@ from snapper.strategies.models import StrategySignal
 from snapper.strategies.process_wrapper import create_strategy_process
 from snapper.strategies.rsi import RSIReversion
 from tests.helpers.live_admission import admitting_caps_enforcer
+from tests.helpers.live_admission import seed_strategy_wallet_exposure
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -306,6 +307,7 @@ async def wp4_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
     try:
         await repo.create_all()
         await _seed_spot_and_futures_scope(repo)
+        await seed_strategy_wallet_exposure(repo, _WALLET, _SPOT_INSTRUMENT_ID)
         yield _LiveFixture(repo, settings, ProcessRegistrySyncer(settings))
     finally:
         await repo.engine.dispose()

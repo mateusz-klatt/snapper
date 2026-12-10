@@ -79,6 +79,7 @@ from tests.application.oneshot_roundtrip.test_strategy import _strategy
 from tests.application.oneshot_roundtrip.test_strategy import _tick
 from tests.application.oneshot_roundtrip.test_workflow import _admitted_buy
 from tests.messaging.executors.test_executor_base import _orphan_trade
+from tests.messaging.executors.test_executor_base import _place_with_test_client
 from tests.messaging.executors.test_executor_base import make_order
 from tests.messaging.executors.test_executor_execution_evidence import _executor
 
@@ -851,6 +852,9 @@ async def test_executor_submit_uses_the_loaded_revision(
     )
     assert executor.exchange_client is not None
     monkeypatch.setattr(executor.exchange_client, "create_order", created)
+    monkeypatch.setattr(
+        executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
 
     async def allow(order: object) -> None:
         del order
@@ -905,6 +909,9 @@ async def test_executor_limit_refusal_fences_redelivery(
     create = AsyncMock(side_effect=OrderLimitPriceUnconfirmedError("price increment changed"))
     assert executor.exchange_client is not None
     monkeypatch.setattr(executor.exchange_client, "create_order", create)
+    monkeypatch.setattr(
+        executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
     monkeypatch.setattr(executor, "_publish_order_status", publish)
     monkeypatch.setattr(executor, "_refuse_before_live_submit", AsyncMock(return_value=False))
     monkeypatch.setattr(

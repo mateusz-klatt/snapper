@@ -1,0 +1,151 @@
+"""Verify migration 0081 protects wallet reservations and the operator-set cap."""
+
+from datetime import UTC
+from datetime import datetime
+from importlib import import_module
+from pathlib import Path
+from shutil import copytree
+from shutil import ignore_patterns
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine
+from sqlalchemy import insert
+from sqlalchemy import inspect
+from sqlalchemy import select
+from sqlalchemy import text
+from sqlalchemy import update
+
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import Setting
+
+
+@pytest.mark.parametrize("insert_parent", [False, True])
+def test_wallet_exposure_migration_preserves_policy(
+    migrated_db_path: Path, tmp_path: Path, insert_parent: bool
+) -> None:
+    """Keep the operator's policy when cycling an unused reservation schema.
+
+    Given: A migrated database with the 100 EUR default and an optional inserted parent revision.
+    When: An operator changes the cap and the migration is reverted and reapplied.
+    Then: The empty schema drops cleanly and the cap survives.
+    """
+    config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    url = f"sqlite:///{migrated_db_path}"
+    config.set_main_option("sqlalchemy.url", url)
+    revision = ScriptDirectory.from_config(config).get_revision("0081")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    parent = revision.down_revision
+    if insert_parent:
+        parent = _insert_migration_parent(config, Path(revision.path), parent, tmp_path)
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            key = Setting.key == LIVE_WALLET_MAX_EXPOSURE_EUR
+            assert connection.execute(select(Setting.value, Setting.category).where(key)).one() == (
+                "100",
+                "risk",
+            )
+            connection.execute(update(Setting).where(key).values(value="80"))
+        command.downgrade(config, parent)
+        assert not inspect(engine).has_table("live_wallet_reservations")
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == parent
+        command.upgrade(config, "0081")
+        with engine.connect() as connection:
+            assert connection.scalar(select(Setting.value).where(key)) == "80"
+            assert connection.scalar(select(LiveWalletReservation.wallet_id)) is None
+    finally:
+        engine.dispose()
+
+
+def _insert_migration_parent(config: Config, wallet_revision: Path, parent: str, root: Path) -> str:
+    """Exercise the revision cycle with a different immediate parent in an isolated graph."""
+    command.downgrade(config, parent)
+    target = root / "reparented_migrations"
+    copytree(wallet_revision.parents[1], target, ignore=ignore_patterns("__pycache__"))
+    version_dir = target / "versions"
+    injected = "wallet_review_parent"
+    (version_dir / f"{injected}.py").write_text(
+        f"revision = {injected!r}\ndown_revision = {parent!r}\n"
+        "def upgrade():\n    pass\ndef downgrade():\n    pass\n",
+        encoding="utf-8",
+    )
+    cloned = version_dir / wallet_revision.name
+    cloned.write_text(
+        cloned.read_text(encoding="utf-8").replace(
+            f'down_revision: str | None = "{parent}"', f"down_revision: str | None = {injected!r}"
+        ),
+        encoding="utf-8",
+    )
+    config.set_main_option("script_location", str(target))
+    config.set_main_option("version_locations", str(version_dir))
+    command.upgrade(config, "0081")
+    return injected
+
+
+def test_wallet_exposure_downgrade_refuses_retained_reservations(migrated_db_path: Path) -> None:
+    """Prevent a schema rollback from discarding live wallet exposure evidence.
+
+    Given: A migrated database that already contains a reservation.
+    When: An operator tries to downgrade.
+    Then: The downgrade is refused and its original reservation remains.
+    """
+    config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    url = f"sqlite:///{migrated_db_path}"
+    config.set_main_option("sqlalchemy.url", url)
+    revision = ScriptDirectory.from_config(config).get_revision("0081")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    engine = create_engine(url)
+    wallet_id = str(uuid7())
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                insert(LiveWalletReservation).values(
+                    wallet_id=wallet_id,
+                    client_id=str(uuid7()),
+                    credential_id=str(uuid7()),
+                    credential_at=datetime.now(UTC),
+                    intent={},
+                    upper_eur="25",
+                )
+            )
+        with pytest.raises(
+            RuntimeError, match="Cannot downgrade with durable live wallet reservations"
+        ):
+            command.downgrade(config, revision.down_revision)
+        with engine.connect() as connection:
+            assert connection.scalar(select(LiveWalletReservation.wallet_id)) == wallet_id
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_downgrade_locks_reservations_before_checking() -> None:
+    """Keep the PostgreSQL downgrade's emptiness check under its exclusive lock.
+
+    Given: A PostgreSQL migration connection with a retained reservation.
+    When: An operator tries to downgrade.
+    Then: The lock precedes the reservation check and no table is dropped.
+    """
+    migration = import_module("snapper.data.migrations.versions.0081_live_wallet_exposure")
+    bind = MagicMock()
+    bind.dialect.name = "postgresql"
+    bind.scalar.return_value = str(uuid7())
+    operations = MagicMock()
+    operations.get_bind.return_value = bind
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(migration, "op", operations)
+        with pytest.raises(
+            RuntimeError, match="Cannot downgrade with durable live wallet reservations"
+        ):
+            migration.downgrade()
+    assert [entry[0] for entry in bind.mock_calls] == ["execute", "scalar"]
+    assert str(bind.execute.call_args.args[0]) == (
+        "LOCK TABLE live_wallet_reservations IN ACCESS EXCLUSIVE MODE"
+    )
+    operations.drop_table.assert_not_called()

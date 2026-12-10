@@ -3,6 +3,8 @@
 import json
 from collections.abc import Awaitable
 from collections.abc import Callable
+from datetime import UTC
+from datetime import datetime
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -25,10 +27,15 @@ from scripts.test_live_orders import run_walutomat
 from scripts.test_live_orders import safe_get_ticker
 from scripts.test_live_orders import snapshot_to_dict
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.config.credentials import CredentialVersion
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -43,6 +50,7 @@ from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from tests.helpers.live_admission import sell_limit_mark
 
 LiveRunner = Callable[[ProbeSettings, list[str] | None], Awaitable[None]]
 
@@ -58,13 +66,19 @@ def _make_settings(**overrides: str) -> ProbeSettings:
     """
 
     async def transport(
-        _exchange: str, client: ExchangeClientBase, request: ExchangeOrderRequest
+        _exchange: str,
+        client: ExchangeClientBase,
+        request: ExchangeOrderRequest,
+        *,
+        credential: CredentialVersion | None = None,
     ) -> ExchangeOrderSnapshot:
         """Forward admitted orders to the scenario's mock client."""
         return await client.create_order(request)
 
     settings = ProbeSettings(
-        live_orders=MagicMock(spec=LiveOrderProbe, submit=AsyncMock(side_effect=transport))
+        live_orders=MagicMock(
+            spec=LiveOrderProbe, repository=None, submit=AsyncMock(side_effect=transport)
+        )
     )
     for key, value in overrides.items():
         setattr(settings, key, value)
@@ -371,23 +385,27 @@ async def test_safe_get_ticker_propagates_retry_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_settings_decrypts_live_wallet_credentials() -> None:
+@pytest.mark.parametrize("multiple_kraken_wallets", [False, True])
+async def test_get_settings_decrypts_live_wallet_credentials(multiple_kraken_wallets: bool) -> None:
     """Verify get_settings reads and decrypts live wallet credentials.
 
     Given: Repository rows for paper, Kraken, Futures, Walutomat, and unknown exchanges.
     When: get_settings loads credentials.
-    Then: Live credentials are mapped onto the expected settings attributes.
+    Then: Live credentials map to the expected settings, or ambiguous Kraken scope refuses.
     """
-    rows: list[dict[str, str]] = [
+    rows: list[dict[str, str | datetime]] = [
         {
             "credential_type": "paper",
             "exchange": "kraken",
             "encrypted_payload": "paper",
         },
         {
-            "credential_type": "live",
+            "credential_type": "api_key_secret",
             "exchange": "kraken",
             "encrypted_payload": "kraken",
+            "public_id": "kraken-credential",
+            "wallet_public_id": "kraken-wallet",
+            "timestamp": datetime.now(UTC),
         },
         {
             "credential_type": "live",
@@ -405,6 +423,8 @@ async def test_get_settings_decrypts_live_wallet_credentials() -> None:
             "encrypted_payload": "unknown",
         },
     ]
+    if multiple_kraken_wallets:
+        rows.insert(2, {**rows[1], "wallet_public_id": "another-wallet"})
     repository = MagicMock()
     repository.list_active_wallet_credentials = AsyncMock(return_value=rows)
     encryption = MagicMock()
@@ -424,6 +444,10 @@ async def test_get_settings_decrypts_live_wallet_credentials() -> None:
         patch("scripts.test_live_orders.get_repository", return_value=repository),
         patch("scripts.test_live_orders.get_encryption_service", return_value=encryption),
     ):
+        if multiple_kraken_wallets:
+            with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+                await get_settings()
+            return
         settings = await get_settings()
     assert settings.kraken_api_key == "kraken-key"
     assert settings.kraken_api_secret == "kraken-secret"
@@ -870,7 +894,7 @@ async def test_run_kraken_spot_scenario_places_expected_order(
         [scenario],
     )
 
-    constructor.assert_called_once_with(api_key="key", api_secret="secret")
+    constructor.assert_called_once_with(api_key="key", api_secret="secret", repository=None)
     client.get_ticker.assert_awaited_once_with(symbol)
     request = _created_requests(client)[0]
     assert request.symbol == symbol
@@ -1336,9 +1360,13 @@ def _probe_request(price: float = 25_000.0) -> ExchangeOrderRequest:
 def _probe_policy(exchange: str = "kraken") -> tuple[LiveOrderProbe, MagicMock, AsyncMock]:
     """Supply current instrument and risk settings for an isolated live probe."""
     repository = MagicMock(
+        spec=SQLAlchemyRepository,
         get_instrument_public_id_by_symbol=AsyncMock(return_value="btc-eur"),
         get_instrument_spec=AsyncMock(return_value={"lot_size": 0.00000001}),
-        get_active_setting_value=AsyncMock(return_value=("25", False)),
+        get_active_setting_value=AsyncMock(
+            side_effect=lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        ),
+        get_active_latest_1m_candle_price=AsyncMock(return_value=sell_limit_mark()),
         get_active_instrument_valuation_metadata=AsyncMock(
             return_value={"exchange": exchange, "base": "BTC", "quote": "EUR", "spec": None}
         ),
@@ -1361,7 +1389,9 @@ async def test_direct_runner_cannot_submit_without_operator_policy() -> None:
 
 
 @pytest.mark.parametrize("exchange", ["kraken", "walutomat"])
-async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(exchange: str) -> None:
+async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
+    exchange: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Apply the shared live cap and repeat the mode read after pricing.
 
     Given: A probe at EUR 25, one above the cap, and a later halt.
@@ -1369,8 +1399,14 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(exchange:
     Then: Only the admitted request reaches the mocked venue.
     """
     policy, _, mode = _probe_policy(exchange)
-    client = AsyncMock(spec=ExchangeClientBase)
-    await policy.submit(exchange, client, _probe_request())
+    client = AsyncMock(spec=KrakenExchangeClient if exchange == "kraken" else ExchangeClientBase)
+    credential = CredentialVersion(
+        "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+    )
+    monkeypatch.setattr(
+        KrakenWalletAdmission, "submit", AsyncMock(side_effect=_probe_transport(client))
+    )
+    await policy.submit(exchange, client, _probe_request(), credential=credential)
     call = client.create_order.await_args
     assert call is not None
     assert call.args[0].enforce_notional_bound is (exchange == "kraken")
@@ -1383,8 +1419,10 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(exchange:
     client.create_order.assert_awaited_once()
 
 
-@pytest.mark.parametrize("missing", ["instrument", "mode", "wire-price"])
-async def test_probe_refuses_broken_submit_evidence(missing: str) -> None:
+@pytest.mark.parametrize("missing", ["instrument", "mode", "wire-price", "wallet"])
+async def test_probe_refuses_broken_submit_evidence(
+    missing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Refuse unproven instrument, mode, or wire evidence.
 
     Given: An opted-in probe with an unavailable document or unsafe wire limit.
@@ -1392,19 +1430,41 @@ async def test_probe_refuses_broken_submit_evidence(missing: str) -> None:
     Then: It surfaces the relevant stable refusal.
     """
     policy, repository, mode = _probe_policy()
-    client = AsyncMock(spec=ExchangeClientBase)
+    client = AsyncMock(spec=KrakenExchangeClient)
+    credential = (
+        None
+        if missing == "wallet"
+        else CredentialVersion(
+            "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+        )
+    )
+    monkeypatch.setattr(
+        KrakenWalletAdmission, "submit", AsyncMock(side_effect=_probe_transport(client))
+    )
     if missing == "instrument":
         repository.get_instrument_public_id_by_symbol.side_effect = TimeoutError
     elif missing == "mode":
         mode.side_effect = TimeoutError
-    else:
+    elif missing == "wire-price":
         client.create_order.side_effect = OrderLimitPriceUnconfirmedError("rounds up")
-    code = (
-        "live_trading_mode_unavailable" if missing == "mode" else LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
-    )
+    code = {
+        "mode": "live_trading_mode_unavailable",
+        "wallet": LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+    }.get(missing, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
     with pytest.raises((LiveSubmitRefusalError, OrderNotionalWireBoundError), match=code):
-        await policy.submit("kraken", client, _probe_request())
+        await policy.submit("kraken", client, _probe_request(), credential=credential)
     assert client.create_order.await_count == int(missing == "wire-price")
+
+
+def _probe_transport(client: ExchangeClientBase) -> Callable[..., Awaitable[ExchangeOrderSnapshot]]:
+    """Simulate a wallet-admitted order after checking the exact script handoff."""
+
+    async def place(request: ExchangeOrderRequest, *, probe: bool) -> ExchangeOrderSnapshot:
+        """Require the probe's wallet identity and separate admission flag."""
+        assert probe and request.wallet_public_id == "wallet"
+        return await client.create_order(request)
+
+    return place
 
 
 def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> None:
