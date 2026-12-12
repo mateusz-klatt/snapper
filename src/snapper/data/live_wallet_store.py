@@ -75,7 +75,7 @@ class LiveWalletStore:
 
         The first statement reads ``live_wallet_reservations``. Every transaction
         that uses the wallet tables therefore locks that table first, which is
-        the order migration 0081 takes its exclusive locks in on a downgrade.
+        the order migration 0082 takes its exclusive locks in on a downgrade.
 
         Args:
             session: Session that holds the wallet fence.

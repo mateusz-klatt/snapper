@@ -6155,6 +6155,10 @@ class InstrumentFeedHealth(Base):
     ``(coordinator, exchange, channel, symbol)`` so each row reflects
     only the latest observed state, with no version history.
 
+    PK ``id`` is ``BigInteger`` on PostgreSQL because every upserted row draws
+    a sequence value even when it only updates; a 32-bit sequence ran out on
+    production within months (#585).
+
     All monotonic-clock fields on the tracker
     (``requested_at`` / ``confirmed_at`` / ``last_seen_data_at``) are
     converted to wall-clock UTC by the publisher BEFORE upsert, so the
@@ -6205,7 +6209,11 @@ class InstrumentFeedHealth(Base):
         Index("ix_instrument_feed_health_exchange", "exchange"),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     coordinator: Mapped[str] = mapped_column(String(32), nullable=False)
     exchange: Mapped[str] = mapped_column(String(32), nullable=False)
     channel: Mapped[str] = mapped_column(String(64), nullable=False)

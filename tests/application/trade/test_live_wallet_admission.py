@@ -523,7 +523,7 @@ async def test_postgresql_downgrade_cannot_deadlock_with_a_submit(
     When: The downgrade runs its lock statements and the submit then continues.
     Then: The downgrade waits, the submit commits and neither is a deadlock victim.
     """
-    migration = import_module("snapper.data.migrations.versions.0081_live_wallet_exposure")
+    migration = import_module("snapper.data.migrations.versions.0082_live_wallet_exposure")
     async with _postgresql_case(monkeypatch) as case:
         await case.observation("0")
         wallet_id = case.credential.wallet_public_id

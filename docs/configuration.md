@@ -750,7 +750,7 @@ one filled order would stop counting too early. Each further pair of stale
 snapshots could release one more order. The total above the cap is therefore not
 limited to one order's per-order cap. It grows with every stale pair.
 
-Migration 0081 refuses a schema downgrade while any of its three ledger tables has rows.
+Migration 0082 refuses a schema downgrade while any of its three ledger tables has rows.
 
 The standalone `scripts/test_live_orders.py` probe requires
 `--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
