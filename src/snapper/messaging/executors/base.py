@@ -317,6 +317,13 @@ streak is a condition the operator should see building."""
 _VENUE_RECON_FAILURE_HALT_THRESHOLD = 3
 """Consecutive reconciliation failures that recommend venue-scope halting."""
 
+_VENUE_RECON_RECOVERY_THRESHOLD = 2
+"""Consecutive periodic reconciliations the venue answered that end a halt.
+
+Cycles are a minute apart, so two prove the venue answered throughout that
+minute. One success can be a blip in an ongoing outage, and a restarted
+executor starts with no success at all."""
+
 _AMBIGUOUS_VERIFY_PER_CYCLE_MAX = 3
 """Fairness cap on parked-ambiguous verifications per recon cycle.
 
@@ -969,6 +976,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._task_streak_started: dict[str, float] = {}
         self._task_deaths_in_streak: dict[str, int] = {}
         self._venue_recon_failure_count = 0
+        self._venue_recon_success_streak = 0
         self._last_venue_recon_error = ""
         self._account_observer_failure_count = 0
         self._order_inflight_started: float | None = None
@@ -1346,17 +1354,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     async def _recover_native_inventory_orders(
         self, client: KrakenFuturesExchangeClient, exchange_name: OrderExchange
-    ) -> None:
+    ) -> bool:
         """Park actual durable orders while their original selected submission context is unavailable.
 
         A qualified complete inventory proves only an observation of presence or
         absence. It cannot reconstruct the original command admission, authorize
         adoption or prove an absent order terminal. No legacy per-order lookup,
         synthetic request, fill correction or ACCEPTED publication runs here.
+
+        Returns:
+            Whether the venue inventory was available.
         """
         current = await self._current_native_inventory(client, "kraken_futures.open_orders")
         if self.repository is None:
-            return
+            return current.available
         try:
             rows = await self.repository.get_active_orders_for_recovery(
                 exchange=exchange_name,
@@ -1371,7 +1382,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 for identity, observation in self._native_inventory_parked.items()
             }
             logger.warning(f"[{exchange_name}] Native recovery durable orders unavailable")
-            return
+            return current.available
         inventory = (
             current.snapshot if isinstance(current.snapshot, FuturesOpenOrdersSnapshot) else None
         )
@@ -1384,6 +1395,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Native recovery parked {len(rows)} durable orders: "
                 f"original submission context unavailable; inventory={current.reason}"
             )
+        return current.available
 
     async def _recover_single_order(
         self,
@@ -4626,9 +4638,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         while self.running:
             await asyncio.sleep(interval)
             try:
-                await self._reconcile_with_exchange()
-                self._venue_recon_failure_count = 0
-                self._last_venue_recon_error = ""
+                if await self._reconcile_with_exchange():
+                    self._venue_recon_failure_count = 0
+                    self._venue_recon_success_streak += 1
+                    self._last_venue_recon_error = ""
+                else:
+                    self._venue_recon_success_streak = 0
+                    if self._venue_recon_failure_count < _VENUE_RECON_FAILURE_HALT_THRESHOLD:
+                        self._venue_recon_failure_count = 0
                 self._task_last_pass["reconciliation"] = time.monotonic()
             except TimeoutError as exc:
                 self._record_venue_recon_failure(exc)
@@ -4651,6 +4668,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     def _record_venue_recon_failure(self, exc: BaseException) -> None:
         """Record a venue REST reconciliation failure for heartbeat consumers."""
         self._venue_recon_failure_count += 1
+        self._venue_recon_success_streak = 0
         self._last_venue_recon_error = str(exc) or exc.__class__.__name__
 
     def _record_portfolio_reconciliation_failure(self, exc: BaseException) -> None:
@@ -6307,7 +6325,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ]
         )
 
-    async def _reconcile_with_exchange(self) -> None:
+    async def _reconcile_with_exchange(self) -> bool:
         """Run one reconciliation cycle, serialized on ``_recon_lock``.
 
         Two callers exist: the periodic 60s handler and the stream
@@ -6323,12 +6341,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         cycle recomputes any cancelled corrective idempotently (stable
         synthetic exec ids).
 
+        Returns:
+            Whether the venue answered; see
+            :meth:`_reconcile_with_exchange_unlocked`.
+
         Raises:
             TimeoutError: When the cycle exceeded the bound; callers log
                 and retry on their own schedule.
         """
         async with asyncio.timeout(_RECON_CYCLE_TIMEOUT_S), self._recon_lock:
-            await self._reconcile_with_exchange_unlocked()
+            return await self._reconcile_with_exchange_unlocked()
 
     async def _post_reconnect_reconcile(self) -> None:
         """Best-effort recon pass before re-entering a respawned stream.
@@ -6338,17 +6360,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         first, then resubscribe with no snapshot" — closing the window
         where a corrective fill and a venue replay could interleave.
         Failures are logged and never block the resubscribe: the periodic
-        cycle remains the steady-state backstop.
+        cycle remains the steady-state backstop. A pass the venue did not
+        answer restarts the recovery streak; an answered one does not extend
+        it, because the streak relies on the periodic spacing.
         """
         try:
-            await self._reconcile_with_exchange()
+            if not await self._reconcile_with_exchange():
+                self._venue_recon_success_streak = 0
         except Exception:
+            self._venue_recon_success_streak = 0
             logger.exception(
                 f"[{self._get_exchange_name()}] Post-reconnect reconciliation "
                 f"failed - resubscribing anyway"
             )
 
-    async def _reconcile_with_exchange_unlocked(self) -> None:
+    async def _reconcile_with_exchange_unlocked(self) -> bool:
         """Run one reconciliation cycle against the exchange API.
 
         Queries exchange for current order state and balances,
@@ -6363,16 +6389,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         everything the inline paths could not settle. Confirmed cancel
         terminals that could not be recorded inline are retried first, so
         the Kraken Futures early return cannot skip them.
+
+        Returns:
+            True when the venue answered. False without a client, or when the
+            native Futures inventory was unavailable, which that reader
+            reports without raising.
         """
         await self._retry_unrecorded_order_terminals()
         if self.exchange_client is None:
-            return
+            return False
         exchange_name = self._get_exchange_name()
 
         if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
             await self._retry_native_confirmed_terminals(exchange_name)
-            await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
-            return
+            return await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
 
         await self._retry_pending_reconciliation_work()
 
@@ -6388,6 +6418,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._verify_unresolved_dispatched(adopted_this_cycle)
 
         await self._warn_on_balance_mismatches(exchange_name)
+        return True
 
     async def _retry_native_confirmed_terminals(self, exchange_name: OrderExchange) -> None:
         """Retry confirmed terminals before observing native Futures inventory.
@@ -9330,6 +9361,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     "venue_rest_reachable": self._venue_recon_failure_count == 0,
                     "venue_health_halt_recommended": (
                         self._venue_recon_failure_count >= _VENUE_RECON_FAILURE_HALT_THRESHOLD
+                    ),
+                    "venue_health_recovered": (
+                        self._venue_recon_success_streak >= _VENUE_RECON_RECOVERY_THRESHOLD
                     ),
                     "last_venue_recon_error": self._last_venue_recon_error,
                     "task_restarts": cast("dict[str, JsonValue]", dict(self._task_restarts)),
