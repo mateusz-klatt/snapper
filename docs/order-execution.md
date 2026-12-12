@@ -224,6 +224,10 @@ position leaves nothing to pay the fee with. Sells placed by the trading
 engine therefore ask for a quote-currency fee (`fciq`). Kraken treats this as
 a preference, not a guarantee. Manual and plan orders keep the venue default.
 
+A fee charged in the quote currency is booked in that currency, for manual and
+plan orders too. A fee in the traded coin, or one split over several assets, is
+booked as its USD equivalent.
+
 ## Durable request consistency
 
 The outbox and the final executor creation boundary verify that a durable

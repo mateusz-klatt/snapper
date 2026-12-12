@@ -8537,37 +8537,35 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     @staticmethod
     def _resolve_fee(
-        execution: ExecutionUpdate, *, prefer_native_fee: bool = False
+        execution: ExecutionUpdate, *, quote_asset: str | None = None
     ) -> tuple[float, str]:
         """Resolve scalar fee amount and asset from execution data.
 
+        Priority: a single fee in ``quote_asset`` when one is given, then
+        fee_usd_equiv (USD, incl. negative rebates), then non-zero entries
+        from fees breakdown (native currency).
+
         Args:
             execution: Execution update with optional fee fields.
-            prefer_native_fee: Use a native fee with a known asset ahead of the USD
-                equivalent so the fill and cumulative commission use the same units.
+            quote_asset: Book a lone fee charged in this asset as it is, so
+                the fill uses the currency of the venue's cumulative fee.
 
         Returns:
             Tuple of (fee_amount, fee_asset). Zero fee returns (0.0, "").
         """
-        usd_fee = execution.fee_usd_equiv or 0.0
-        usd_fallback = (usd_fee, "USD") if abs(usd_fee) > 1e-12 else (0.0, "")
-        if usd_fallback[1] and not prefer_native_fee:
-            return usd_fallback
-        nonzero = [
-            entry
-            for entry in execution.fees or []
-            if abs(entry.quantity) > 1e-12
-            and (not prefer_native_fee or (entry.asset and math.isfinite(entry.quantity)))
-        ]
+        nonzero = [entry for entry in execution.fees or [] if abs(entry.quantity) > 1e-12]
+        if len(nonzero) == 1 and quote_asset and nonzero[0].asset == quote_asset:
+            return nonzero[0].quantity, quote_asset
+        if execution.fee_usd_equiv is not None and abs(execution.fee_usd_equiv) > 1e-12:
+            return execution.fee_usd_equiv, "USD"
         if not nonzero:
-            return usd_fallback
+            return 0.0, ""
         if len(nonzero) > 1:
             logger.warning(
                 "Multi-asset fees not supported, using first entry: {}",
                 execution.fees,
             )
-        entry = nonzero[0]
-        return entry.quantity, entry.asset
+        return nonzero[0].quantity, nonzero[0].asset
 
     def _build_execution_data(
         self,
@@ -8604,14 +8602,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             anchor = pending.last_published_fee.get(fee_asset, 0.0) if pending is not None else 0.0
             fee_amount = cum_fee - anchor
         else:
-            prefer_native_fee = (
+            books_quote_fee = (
                 exchange_name == ExchangeEnum.KRAKEN
                 and pending is not None
                 and pending.oneshot is False
             )
-            fee_amount, fee_asset = self._resolve_fee(
-                execution, prefer_native_fee=prefer_native_fee
-            )
+            quote_asset = original_order.instrument.partition("-")[2] if books_quote_fee else None
+            fee_amount, fee_asset = self._resolve_fee(execution, quote_asset=quote_asset)
         prev_cum = pending.last_seen_cum_qty if pending else 0.0
         cum_qty, delta_size, delta_price, avg_price = self._resolve_fill_quantities(
             execution,

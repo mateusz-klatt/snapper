@@ -7480,16 +7480,29 @@ def test_resolve_fee_zero_usd_equiv_falls_through() -> None:
     assert base_module.ExchangeExecutorService._resolve_fee(execution) == (1.5, "PLN")
 
 
-@pytest.mark.parametrize("fees", [None, [ExecutionFeeBreakdown(asset="", quantity=0.4)]])
-def test_native_fee_preference_falls_back_to_usd(fees: list[ExecutionFeeBreakdown] | None) -> None:
-    """Use the signed USD equivalent if the native amount or asset is missing.
+@pytest.mark.parametrize(
+    "fees",
+    [
+        None,
+        [ExecutionFeeBreakdown(asset="", quantity=0.4)],
+        [ExecutionFeeBreakdown(asset="BTC", quantity=0.01)],
+        [
+            ExecutionFeeBreakdown(asset="EUR", quantity=0.4),
+            ExecutionFeeBreakdown(asset="BTC", quantity=0.01),
+        ],
+    ],
+)
+def test_fee_outside_the_quote_asset_keeps_the_usd_equivalent(
+    fees: list[ExecutionFeeBreakdown] | None,
+) -> None:
+    """Only a lone quote fee replaces the USD equivalent.
 
-    Given: A rebate with a USD equivalent and no usable native fee,
-    When: Native fees are preferred,
-    Then: The signed USD rebate is used.
+    Given: A missing, unnamed, base-asset or split fee with a USD equivalent,
+    When: A quote fee is preferred,
+    Then: The signed USD equivalent is booked, because it covers the whole fee.
     """
     execution = SimpleNamespace(fee_usd_equiv=-0.44, fees=fees)
-    assert base_module.ExchangeExecutorService._resolve_fee(execution, prefer_native_fee=True) == (
+    assert base_module.ExchangeExecutorService._resolve_fee(execution, quote_asset="EUR") == (
         -0.44,
         "USD",
     )
@@ -10333,15 +10346,10 @@ class TestRestCancelLifecycleLock:
         ex._publish_cancel_event.assert_awaited_once()
 
 
-def _kraken_fee_stream(
-    order: OrderRequestData, *, final: bool = False, base_fee: bool = False
-) -> ExecutionUpdate:
+def _kraken_fee_stream(order: OrderRequestData, *, final: bool = False) -> ExecutionUpdate:
     """Build a spot trade carrying both fee representations."""
     quantity = 1.0 if final else 0.4
-    base, _, quote = order.instrument.partition("-")
-    fee = ExecutionFeeBreakdown(
-        asset=base if base_fee else quote, quantity=quantity / 100 if base_fee else quantity
-    )
+    fee = ExecutionFeeBreakdown(asset=order.instrument.partition("-")[2], quantity=quantity)
     return ExecutionUpdate(
         order_id="ex-1",
         exec_id="ws-fee",
@@ -10497,26 +10505,6 @@ async def test_kraken_spot_fees_stay_native(
         == expected_position
     )
     assert engine.portfolio.cash - cash_before == pytest.approx(expected_cash_delta)
-
-
-@pytest.mark.asyncio
-async def test_kraken_spot_buy_books_base_fee_once() -> None:
-    """A base commission reduces received inventory.
-
-    Given: A manual buy reporting its BTC fee and a USD equivalent,
-    When: The stream fill reaches the engine,
-    Then: BTC shrinks by the fee and cash pays only the order notional.
-    """
-    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", strategy_id="manual")
-    executor, _, published, _ = _kraken_fee_executor(order)
-    await executor._process_execution(_kraken_fee_stream(order, final=True, base_fee=True))
-    fill = cast(ExecutionData, published.await_args_list[0].args[1])
-    engine = TradingEngineService("BTC-EUR", MagicMock(spec=MessagePublisher), exchange="kraken")
-    cash_before = engine.portfolio.cash
-    assert engine.apply_fill(fill)
-    assert not engine.apply_fill(fill)
-    assert engine.position_qty == engine.portfolio.positions["BTC-EUR"].quantity == 0.99
-    assert engine.portfolio.cash - cash_before == pytest.approx(-100.0)
 
 
 @pytest.mark.parametrize(
