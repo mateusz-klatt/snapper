@@ -22,6 +22,7 @@ from datetime import datetime
 from datetime import timedelta
 from enum import Enum
 from enum import StrEnum
+from functools import lru_cache
 from functools import partial
 from time import monotonic
 from time import perf_counter_ns
@@ -491,6 +492,20 @@ class _WriterBatchState[WriterRow]:
 
     batch: list[WriterRow]
     started_at: float | None = None
+
+
+@lru_cache(maxsize=64)
+def _window_minutes(begin: datetime, width: int) -> frozenset[datetime]:
+    """Return the full minute grid of one window, shared by every symbol's repair.
+
+    Args:
+        begin: UTC start of the window.
+        width: Window width in seconds.
+
+    Returns:
+        The start of each minute in the window.
+    """
+    return frozenset(begin + timedelta(minutes=index) for index in range(width // 60))
 
 
 @dataclass(frozen=True)
@@ -1935,22 +1950,23 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         A no-op when no aggregator exists (native-candle venues, or before
         synthesis is configured), so every venue can call it unconditionally.
         """
-        self._suspend_aggregator_across_break()
+        self._suspend_aggregator_across_break(self._feed_break_resume_at())
 
-    def _suspend_aggregator_across_break(self) -> None:
+    def _suspend_aggregator_across_break(self, resumed_at: datetime) -> None:
         """Re-arm only the aggregator's live epoch, without any venue-side reset.
 
         The discard path of the trade-built stream calls this directly: its
         builder is kept, so the venue override's builder reset must not run.
+
+        Args:
+            resumed_at: Instant from which live minutes are whole again.
         """
         aggregator = self._candle_aggregator
         if aggregator is None:
             return
         voided = [
             _CandleRepairKey(symbol, timeframe, begin)
-            for symbol, timeframe, begin in aggregator.suspend_across_feed_break(
-                self._feed_break_resume_at()
-            )
+            for symbol, timeframe, begin in aggregator.suspend_across_feed_break(resumed_at)
         ]
         self._recover_voided_candle_windows(voided)
 
@@ -1992,18 +2008,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if self._candle_window_age_s(key, now) < _RECOVERED_CANDLE_MAX_AGE_S
         }
         self._voided_candle_windows.update(voided)
-        grids: dict[tuple[str, datetime], frozenset[datetime]] = {}
         grace = self._candle_flush_grace_seconds()
         for key in voided:
-            window = (key.timeframe, key.window_begin)
-            if window not in grids:
-                width = window_seconds(key.timeframe)
-                grids[window] = frozenset(
-                    key.window_begin + timedelta(minutes=i) for i in range(width // 60)
-                )
-            self._schedule_seeded_incomplete_candle_repair_key(
-                key, grids[window], historical_only=True
-            )
+            minutes = _window_minutes(key.window_begin, window_seconds(key.timeframe))
+            self._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
             pending = self._pending_candle_repairs[key]
             settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
             pending.retry_at = max(pending.retry_at, settles_at)
@@ -2719,7 +2727,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Args:
             brk: The break, from the stream or from a lag discard.
         """
-        self._suspend_aggregator_across_break()
+        self._suspend_aggregator_across_break(datetime.now(UTC))
         self._note_trade_candle_break(brk)
         self._request_candle_catchup()
         logger.warning(
@@ -4094,7 +4102,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         width = aggregator.timeframe_seconds(key.timeframe)
         if key.window_begin != CandleAggregator._floor(key.window_begin, width):
             return False
-        minutes = frozenset(key.window_begin + timedelta(minutes=i) for i in range(width // 60))
+        minutes = _window_minutes(key.window_begin, width)
         settled = key.window_begin + timedelta(seconds=width + self._candle_flush_grace_seconds())
         return pending.expected_source_minutes == minutes and settled <= datetime.now(UTC)
 
@@ -4105,6 +4113,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         semaphore: asyncio.Semaphore,
     ) -> list[_CandleRepairResult]:
         """Repair a group of keys under the shared concurrency cap.
+
+        A key whose source dependency changed while the group waited for its slot
+        is skipped: the new write may not be committed yet, and its commit wakes
+        the loop again.
 
         Args:
             entries: Pending repair keys, required sequences, and count gates.
@@ -4117,6 +4129,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         async with semaphore:
             results: list[_CandleRepairResult] = []
             for key, required_sequence, expected_source_minutes in entries:
+                queued = self._pending_candle_repairs.get(key)
+                if queued is not None and queued.required_sequence != required_sequence:
+                    continue
                 outcome = await self._repair_candle_key(key, exchange, expected_source_minutes)
                 pending = self._pending_candle_repairs.get(key)
                 output_sequence = None if pending is None else pending.output_sequence

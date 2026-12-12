@@ -3659,6 +3659,44 @@ async def test_reconnect_in_the_opening_minute_never_publishes_a_truncated_hour(
     assert sent.count(HOUR) == 1
 
 
+def test_discard_with_a_kept_builder_spares_the_opening_window() -> None:
+    """A consumer-side discard loses queued bars, not the minute still being built.
+
+    Given: An hour that opened 25 seconds ago and a trade builder that kept its state.
+    When: A lag discard drops older queued bars.
+    Then: The new hour stays with the live path.
+    """
+    publisher, _send = _live_hour_publisher()
+    aggregator = cast(CandleAggregator, publisher._candle_aggregator)
+    with freeze_time(HOUR + timedelta(seconds=25)):
+        aggregator.fold(replace(_hour_minute(0), interval_begin=HOUR - timedelta(minutes=1)))
+        publisher._suspend_aggregator_across_break(datetime.now(UTC))
+    assert HOUR_KEY not in publisher._voided_candle_windows
+
+
+@pytest.mark.asyncio
+async def test_repair_is_skipped_when_its_dependency_changed_while_queued() -> None:
+    """A repair waiting for a slot must not read minutes a newer write will correct.
+
+    Given: A due repair selected before a late correction changed its dependency.
+    When: The repair finally gets its worker slot.
+    Then: It reads nothing, sends nothing and stays pending for the correction's commit.
+    """
+    publisher, send = _live_hour_publisher()
+    with freeze_time(HOUR + timedelta(minutes=31)) as clock:
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
+        clock.move_to(_settled())
+        entries = publisher._due_candle_repair_groups()[("BTC-USD", HOUR)]
+        publisher._pending_candle_repairs[HOUR_KEY].required_sequence = 7
+        results = await publisher._repair_candle_group(
+            entries, ExchangeEnum.KRAKEN, asyncio.Semaphore(1)
+        )
+    assert results == []
+    assert HOUR_KEY in publisher._pending_candle_repairs
+    cast(MagicMock, publisher.repository).get_candles.assert_not_awaited()
+    send.assert_not_awaited()
+
+
 def test_native_mode_resumes_at_the_break_itself() -> None:
     """Only the trade builder discards the interrupted minute.
 
