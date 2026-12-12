@@ -1033,7 +1033,12 @@ A heartbeat can also carry `meta.degraded_code`. Each code is deduplicated
 as its own episode, so one problem does not hide another on the same
 instance. `exit_unsettled`, a live position whose exit does not complete,
 pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
-until it clears. Every other code follows the normal limit.
+until it clears. Every other heartbeat code follows the normal limit.
+
+The notification sidecar uses the same reminder interval when a silent
+strategy still owns a live lot or the guard check cannot read its data.
+It checks each recipient’s alert history on every scan, including after
+a restart. These safety pages bypass quiet hours.
 
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are

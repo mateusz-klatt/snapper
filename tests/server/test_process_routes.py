@@ -1671,7 +1671,6 @@ class TestStopProcess:
             name="zmq_broker",
             factory=mock_factory,
             user=_operator_principal(),
-            _csrf=None,
         )
         assert result.payload.status == "success"
         assert result.payload.name == "zmq_broker"
@@ -1997,7 +1996,6 @@ class TestProcessLifecyclePermissionSubsets:
             name="strategy_target",
             factory=factory,
             user=_scoped_operator(Permission.STOP_STRATEGIES),
-            _csrf=None,
         )
         factory.get_process_configs.assert_not_awaited()
         factory.stop_process_by_name.assert_awaited_once()
@@ -2011,7 +2009,6 @@ class TestProcessLifecyclePermissionSubsets:
                 name="strategy_target",
                 factory=factory,
                 user=error_user,
-                _csrf=None,
             )
         assert exc_info.value.status_code == 403
         factory.stop_process_by_name.assert_not_awaited()
@@ -2031,7 +2028,6 @@ class TestProcessLifecyclePermissionSubsets:
             name=config.name,
             factory=factory,
             user=_scoped_operator(Permission.STOP_STRATEGIES),
-            _csrf=None,
         )
         factory.stop_process_by_name.assert_awaited_once()
 
@@ -2052,7 +2048,6 @@ class TestProcessLifecyclePermissionSubsets:
                 name="unknown",
                 factory=factory,
                 user=error_user,
-                _csrf=None,
             )
         assert exc_info.value.status_code == 403
         factory.stop_process_by_name.assert_not_awaited()
@@ -2062,7 +2057,6 @@ class TestProcessLifecyclePermissionSubsets:
             name="unknown",
             factory=factory,
             user=_scoped_operator(Permission.MANAGE_PROCESSES),
-            _csrf=None,
         )
         assert result.payload.status == "not_running"
         factory.stop_process_by_name.assert_awaited_once()
@@ -4812,8 +4806,9 @@ class TestSetProcessDesiredState:
             enabled: bool | None,
             restart_nonce: str | None,
             updated_by: str,
-            is_strategy: bool,
+            **options: bool,
         ) -> None:
+            assert not options["override_live_guard"]
             persisted["config"] = replace(persisted["config"], restart_nonce=restart_nonce)
 
         factory.update_process_config = AsyncMock(side_effect=_persist_write)

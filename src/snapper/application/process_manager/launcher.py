@@ -28,6 +28,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 from typing import Final
+from typing import TypedDict
+from typing import Unpack
 from typing import cast
 from uuid import uuid7
 
@@ -68,6 +70,7 @@ from snapper.application.process_manager.spawner import ProcessSpawnerService
 from snapper.application.process_manager.strategy_admission import classify_process_config
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_admission import resolve_live_strategy_start
+from snapper.application.process_manager.strategy_guard import StrategyChange
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import classify_strategy_process
 from snapper.application.process_manager.strategy_scope import (
@@ -423,6 +426,13 @@ class _PerWalletStartTarget:
     wallet_short: str
     template_name: str
     entry: ProcessRegistryEntry
+
+
+class _DesiredStateOptions(TypedDict, total=False):
+    """Strategy-specific options for an operator desired-state change."""
+
+    is_strategy: bool
+    override_live_guard: bool
 
 
 class ProcessLauncherService:
@@ -4475,7 +4485,9 @@ class ProcessLauncherService:
                 await task
         del self.process_tasks[name]
 
-    async def stop_process_by_name(self, name: str) -> ProcessStopResult:
+    async def stop_process_by_name(
+        self, name: str, *, operator_action: StrategyChange | None = None
+    ) -> ProcessStopResult:
         """Stop a running process by name.
 
         Emits a ``processes.events.summary`` snapshot — and a
@@ -4515,10 +4527,13 @@ class ProcessLauncherService:
 
         Args:
             name: Process name to stop.
+            operator_action: Explicit strategy stop. Supervisor operations omit it.
 
         Returns:
             Typed result with operation status and message.
         """
+        if operator_action is not None:
+            await self._registry_syncer.check_strategy_stop(operator_action)
         self._desired_state[name] = _DesiredState.STOPPED
         await self._cancel_pending_restart(name)
         was_strategy = self.process_roles.get(name) is ProcessRoleEnum.STRATEGY
@@ -4753,7 +4768,7 @@ class ProcessLauncherService:
         enabled: bool | None = None,
         restart_nonce: str | None = None,
         updated_by: str,
-        is_strategy: bool = False,
+        **options: Unpack[_DesiredStateOptions],
     ) -> None:
         """Mutate a process's DB desired-state (enabled / restart nonce).
 
@@ -4772,7 +4787,7 @@ class ProcessLauncherService:
             restart_nonce: New restart generation token, or None to leave
                 it unchanged.
             updated_by: Principal recorded in the temporal audit trail.
-            is_strategy: Whether the target carries the STRATEGY role, so
+            **options: Explicit live guard override and whether the target carries the STRATEGY role, so
                 the strategy-list snapshot is refreshed too.
 
         Raises:
@@ -4784,10 +4799,11 @@ class ProcessLauncherService:
             enabled=enabled,
             restart_nonce=restart_nonce,
             updated_by=updated_by,
+            override_live_guard=options.get("override_live_guard", False),
         )
         await self._emit_configured_snapshot()
         await self._emit_summary_snapshot()
-        if is_strategy:
+        if options.get("is_strategy"):
             await self._emit_strategy_list_snapshot()
 
     async def update_process_config_parameters(
@@ -4796,6 +4812,7 @@ class ProcessLauncherService:
         name: str,
         parameters: dict[str, Any],
         updated_by: str,
+        override_live_guard: bool = False,
     ) -> dict[str, Any]:
         """Replace a strategy config's ``parameters`` subtree (scope editor).
 
@@ -4809,6 +4826,7 @@ class ProcessLauncherService:
         Args:
             name: Process name whose parameters to replace.
             parameters: The new full ``parameters`` dict to persist.
+            override_live_guard: Accept and audit an unprotected live lot.
             updated_by: Principal recorded in the temporal audit trail.
 
         Returns:
@@ -4823,6 +4841,7 @@ class ProcessLauncherService:
             name=name,
             parameters=parameters,
             updated_by=updated_by,
+            override_live_guard=override_live_guard,
         )
         await self._emit_configured_snapshot()
         await self._emit_summary_snapshot()

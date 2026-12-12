@@ -13,7 +13,9 @@ pairs quoted in it, and fees charged in it.
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
+from hashlib import sha256
 
 from sqlalchemy import exists
 from sqlalchemy import func
@@ -24,14 +26,29 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Subquery
 
 from snapper.core.types import TradeSideEnum
+from snapper.data.cancel_target_repair_reads import OPEN_COMMAND_TYPES
+from snapper.data.cancel_target_repair_reads import TERMINAL_COMMAND_STATUSES
 from snapper.data.models import AiReview
 from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import Instrument
 from snapper.data.models import Order
+from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.repository import where_active
+from snapper.data.repository import where_current_revision
+
+INVENTORY_CLOCK_SKEW = timedelta(minutes=1)
+"""Read horizon slack, so a row stamped by a fast clock is not missed."""
+
+
+DUST_FRACTION = Decimal("0.01")
+"""Relative tolerance for wallet balances and differences in ownership."""
+
+
+READ_TIMEOUT_SECONDS = 10.0
+"""Longest wait for one database read before it counts as unavailable."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +66,21 @@ class StrategyInventoryScope:
     wallet_public_id: str
     exchange: str
     instrument: str
+
+    @property
+    def heartbeat_key(self) -> str:
+        """Distinguish two guards with the same runtime name.
+
+        Returns:
+            Stable scope fingerprint without wallet identifiers on the public bus.
+        """
+        identity = (
+            self.strategy_public_id.lower(),
+            self.wallet_public_id.lower(),
+            self.exchange,
+            self.instrument,
+        )
+        return sha256("\0".join(identity).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,3 +236,53 @@ async def load_open_owned_quantity(
         )
         for row, base, native_symbol, own in result
     )
+
+
+async def load_working_strategy_orders(
+    session: AsyncSession, scope: StrategyInventoryScope, strategy_name: str
+) -> list[str]:
+    """Find outstanding entries and exits, including commands awaiting an order.
+
+    Reviewed buys carry the seeded identity. Rule-based exits instead cite
+    their original strategy signal. A working venue order remains evidence
+    even if its command projection has already moved on.
+
+    Args:
+        session: Open database session.
+        scope: Original strategy wallet and traded pair.
+        strategy_name: Runtime signal name for exits without an AI review.
+
+    Returns:
+        Distinct client order identifiers for the audit record.
+    """
+    reviewed = exists().where(
+        AiReview.public_id == TradeCommand.ai_review_public_id,
+        AiReview.strategy_public_id == scope.strategy_public_id,
+    )
+    signalled = exists().where(
+        Signal.public_id == TradeCommand.signal_public_id,
+        Signal.wallet_public_id == scope.wallet_public_id,
+        Signal.strategy_name == strategy_name,
+    )
+    working = exists().where(
+        Order.client_order_id == TradeCommand.client_order_id,
+        Order.wallet_public_id == scope.wallet_public_id,
+        Order.mode == "live",
+        where_current_revision(Order.known_to),
+        Order.status.in_(("open", "pending", "pending_new", "new", "partially_filled")),
+    )
+    result = await session.scalars(
+        select(TradeCommand.client_order_id)
+        .distinct()
+        .where(
+            TradeCommand.wallet_public_id == scope.wallet_public_id,
+            TradeCommand.exchange == scope.exchange,
+            TradeCommand.instrument == scope.instrument,
+            TradeCommand.mode == "live",
+            where_current_revision(TradeCommand.known_to),
+            TradeCommand.command_type.in_(OPEN_COMMAND_TYPES),
+            or_(reviewed, TradeCommand.ai_review_public_id.is_(None) & signalled),
+            or_(working, TradeCommand.status.not_in(TERMINAL_COMMAND_STATUSES)),
+        )
+    )
+    return sorted(result)

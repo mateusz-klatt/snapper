@@ -724,7 +724,21 @@ sell foreign dust below the strategy threshold if it meets the venue minimum.
 Restarting the strategy loses the mismatch timer, the one-attempt flag and
 the count of earlier attempts.
 
-**Disabling the process stops its exits**, so close the position first.
+**Disabling the process stops its exits.** Cancel working orders and close
+the position before [changing the process](api.md#live-strategy-exit-protection).
+The notification sidecar checks for silence on its recovery pass (every
+minute by default). After five minutes without a heartbeat, including
+after sidecar startup, a recorded balance above 1% of the lot pages
+system-status recipients, even during quiet hours or when disabled.
+The sidecar follows the original wallet through audited scope changes.
+A heartbeat for that scope or a balance back within dust ends the episode.
+A manual sale counts once the fill is booked in the same wallet.
+An order placed directly on Kraken may have no matching Snapper order.
+In that case the venue balance alone cannot clear the recorded lot.
+Unreadable ownership raises a separate alert. Both alerts repeat while
+the problem persists, at most once per recipient per
+`EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default), even across
+notifier restarts. The sidecar never trades.
 
 While blocked, or when an exit does not settle, the strategy heartbeat
 reports WARNING with `meta.degraded_reason`, which triggers the

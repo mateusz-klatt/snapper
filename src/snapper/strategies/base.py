@@ -260,6 +260,9 @@ class BaseStrategy(ABC):
         candle_buffer: Buffer of recent candles per instrument.
     """
 
+    EXITS_IN_PROCESS: ClassVar[bool] = False
+    """Whether stopping this process also removes the strategy’s live exits."""
+
     PAIRED_EXECUTION_POLICY: PairedExecutionPolicy | None = None
     """Paired-execution policy for multi-leg emissions, or ``None``.
 

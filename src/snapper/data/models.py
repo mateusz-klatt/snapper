@@ -15,6 +15,7 @@ from sqlalchemy import Boolean
 from sqlalchemy import CheckConstraint
 from sqlalchemy import DateTime
 from sqlalchemy import Float
+from sqlalchemy import ForeignKeyConstraint
 from sqlalchemy import Index
 from sqlalchemy import Integer
 from sqlalchemy import Numeric
@@ -4079,6 +4080,53 @@ class Wallet(TemporalMixin, Base):
     label: Mapped[str] = mapped_column(String(128))
     description: Mapped[str | None] = mapped_column(String(512), nullable=True)
     is_paper: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+
+
+class LiveWalletReservation(Base):
+    """Immutable reservation for one wallet-scoped Kraken client order identity."""
+
+    __tablename__ = "live_wallet_reservations"
+
+    wallet_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    intent: Mapped[JsonObject] = mapped_column(JSON())
+    upper_eur: Mapped[str] = mapped_column(String(128))
+
+
+class LiveWalletReservationFact(Base):
+    """One append-only fact: started, accepted, unusable_report, terminal, settled or closed."""
+
+    __tablename__ = "live_wallet_reservation_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["wallet_id", "client_id"],
+            ["live_wallet_reservations.wallet_id", "live_wallet_reservations.client_id"],
+        ),
+    )
+
+    wallet_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    fact: Mapped[str] = mapped_column(String(16), primary_key=True)
+    recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+    detail: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
+
+
+class LiveWalletObservation(Base):
+    """One attempt to read a whole Kraken account. A failed attempt has no account or evidence."""
+
+    __tablename__ = "live_wallet_observations"
+    __table_args__ = (
+        Index("ix_live_wallet_observations_wallet_id", "wallet_id", "id"),
+        Index("ix_live_wallet_observations_account_id", "account_id", "wallet_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    wallet_id: Mapped[str] = mapped_column(String(36))
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime())
+    account_id: Mapped[str | None] = mapped_column(String(32))
+    evidence: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
+    spent: Mapped[bool] = mapped_column(Boolean)
+    """Whether this snapshot closed a filled reservation and cannot confirm another."""
 
 
 class WalletCredential(TemporalMixin, Base):

@@ -46,8 +46,11 @@ Correlation ids:
 import asyncio
 import json
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -61,10 +64,15 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
+from snapper.config.credentials import CredentialVersion
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings_service
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -98,6 +106,7 @@ class LiveOrderProbe:
 
     repository: Repository
     settings_service: SettingsService
+    _unstored_kraken_ids: set[str] = field(default_factory=set, init=False)
 
     async def require_enabled(self) -> None:
         """Only an enabled, readable live mode admits a probe order."""
@@ -110,7 +119,12 @@ class LiveOrderProbe:
             raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
 
     async def submit(
-        self, exchange: str, client: ExchangeClientBase, request: ExchangeOrderRequest
+        self,
+        exchange: str,
+        client: ExchangeClientBase,
+        request: ExchangeOrderRequest,
+        *,
+        credential: CredentialVersion | None = None,
     ) -> ExchangeOrderSnapshot:
         """Use fresh EUR notional and mode evidence before submitting this request.
 
@@ -118,6 +132,7 @@ class LiveOrderProbe:
             exchange: Venue selected by the scenario runner.
             client: Connected venue client.
             request: Exact order terms selected for the probe.
+            credential: Exact row used to configure a Kraken probe client.
 
         Returns:
             The venue's response to the admitted order.
@@ -130,19 +145,77 @@ class LiveOrderProbe:
         except Exception as exc:
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
         terms = LiveOrderTerms(
-            exchange, instrument_id, request.type.value, request.amount, request.price
+            exchange,
+            instrument_id,
+            request.type.value,
+            request.amount,
+            request.price,
+            request.side.value,
         )
         quantity = await executable_live_quantity(self.repository, terms)
         await require_live_order_notional(self.repository, replace(terms, quantity=quantity))
         await self.require_enabled()
+        prepared = replace(
+            request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
+        )
         try:
-            return await client.create_order(
-                replace(
-                    request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
-                )
-            )
+            if exchange == "kraken":
+                return await self._submit_kraken(client, prepared, credential)
+            return await client.create_order(prepared)
         except OrderLimitPriceUnconfirmedError as exc:
             raise OrderNotionalWireBoundError(str(exc)) from exc
+
+    async def _submit_kraken(
+        self,
+        client: ExchangeClientBase,
+        request: ExchangeOrderRequest,
+        credential: CredentialVersion | None,
+    ) -> ExchangeOrderSnapshot:
+        """Use the same wallet fence and durable send claim for an explicit probe."""
+        gate = self._kraken_gate(client, credential)
+        return await gate.submit(
+            replace(request, wallet_public_id=gate.credential.wallet_public_id), probe=True
+        )
+
+    def _kraken_gate(
+        self, client: ExchangeClientBase, credential: CredentialVersion | None
+    ) -> KrakenWalletAdmission:
+        """Bind this invocation's client to its selected Kraken credential."""
+        if (
+            credential is None
+            or not isinstance(client, KrakenExchangeClient)
+            or not isinstance(self.repository, SQLAlchemyRepository)
+        ):
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        return KrakenWalletAdmission(self.repository, client, credential, self._record_wallet_issue)
+
+    def _record_wallet_issue(self, issue: WalletSafetyIssue) -> None:
+        """Remember a storage failure so the scenario can finish before it exits non-zero."""
+        if issue.client_id is not None:
+            self._unstored_kraken_ids.add(issue.client_id)
+
+    async def reconcile_kraken(
+        self, client: ExchangeClientBase, credential: CredentialVersion | None, client_id: str
+    ) -> None:
+        """Settle a probe reservation and report any failure after venue cleanup.
+
+        Args:
+            client: Connected client that placed the order.
+            credential: Exact Kraken revision loaded by the probe.
+            client_id: Client order ID assigned by this probe.
+        """
+        gate = self._kraken_gate(client, credential)
+        errors: list[str] = []
+        if client_id in self._unstored_kraken_ids:
+            errors.append(f"Kraken order ID could not be stored for {client_id}")
+            self._unstored_kraken_ids.remove(client_id)
+        try:
+            if not await gate.reconcile_probe(client_id):
+                errors.append(f"Kraken probe reservation {client_id} is still unresolved")
+        except Exception as exc:
+            errors.append(f"Kraken probe reservation {client_id} is still unresolved ({exc})")
+        if errors:
+            raise RuntimeError(". ".join(errors))
 
 
 @dataclass
@@ -156,6 +229,7 @@ class ProbeSettings:
     kraken_futures_api_key: str = ""
     kraken_futures_api_secret: str = ""
     live_orders: LiveOrderProbe | None = None
+    kraken_credential: CredentialVersion | None = None
 
 
 async def _submit_live_order(
@@ -167,7 +241,26 @@ async def _submit_live_order(
     """Keep direct runner calls closed unless an explicit probe policy is wired."""
     if settings.live_orders is None:
         raise LiveSubmitRefusalError(f"Live order probes require {_LIVE_ORDERS_FLAG}")
+    if exchange == "kraken":
+        return await settings.live_orders.submit(
+            exchange, client, request, credential=settings.kraken_credential
+        )
     return await settings.live_orders.submit(exchange, client, request)
+
+
+@asynccontextmanager
+async def _kraken_probe_order(
+    settings: ProbeSettings, client: KrakenExchangeClient, request: ExchangeOrderRequest
+) -> AsyncIterator[ExchangeOrderSnapshot]:
+    """Keep the live client open for cancellation and reservation reconciliation."""
+    policy = settings.live_orders
+    if policy is None:
+        raise LiveSubmitRefusalError(f"Live order probes require {_LIVE_ORDERS_FLAG}")
+    placed = await _submit_live_order(settings, "kraken", client, request)
+    try:
+        yield placed
+    finally:
+        await policy.reconcile_kraken(client, settings.kraken_credential, request.client_order_id)
 
 
 async def safe_get_ticker(client: KrakenExchangeClient, symbol: str) -> TickerSnapshot:
@@ -239,8 +332,17 @@ async def get_settings() -> ProbeSettings:
         envelope = json.loads(encryption.decrypt(row["encrypted_payload"]))
         exchange = row["exchange"]
         if exchange == "kraken":
+            if credentials.kraken_credential is not None:
+                raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
             credentials.kraken_api_key = envelope.get("api_key", "")
             credentials.kraken_api_secret = envelope.get("api_secret", "")
+            credentials.kraken_credential = CredentialVersion(
+                row["public_id"],
+                row["wallet_public_id"],
+                exchange,
+                row["credential_type"],
+                row["timestamp"],
+            )
         elif exchange == "kraken_futures":
             credentials.kraken_futures_api_key = envelope.get("api_key", "")
             credentials.kraken_futures_api_secret = envelope.get("api_secret", "")
@@ -414,6 +516,7 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
     client = KrakenExchangeClient(
         api_key=settings.kraken_api_key,
         api_secret=settings.kraken_api_secret,
+        repository=None if settings.live_orders is None else settings.live_orders.repository,
     )
     async with client:
         ticker = await safe_get_ticker(client, "BTC-EUR")
@@ -432,15 +535,15 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
                 client_order_id=str(uuid7()),
                 post_only=True,
             )
-            snap = await _submit_live_order(settings, "kraken", client, request)
-            emit("kraken", "passive_buy", "create", snapshot_to_dict(snap))
-            await asyncio.sleep(DELAY_AFTER_CREATE)
+            async with _kraken_probe_order(settings, client, request) as snap:
+                emit("kraken", "passive_buy", "create", snapshot_to_dict(snap))
+                await asyncio.sleep(DELAY_AFTER_CREATE)
 
-            fetched = await client.get_order(snap.id, "BTC-EUR")
-            emit("kraken", "passive_buy", "fetch", snapshot_to_dict(fetched))
+                fetched = await client.get_order(snap.id, "BTC-EUR")
+                emit("kraken", "passive_buy", "fetch", snapshot_to_dict(fetched))
 
-            canceled = await client.cancel_order(snap.id, "BTC-EUR")
-            emit("kraken", "passive_buy", "cancel", snapshot_to_dict(canceled))
+                canceled = await client.cancel_order(snap.id, "BTC-EUR")
+                emit("kraken", "passive_buy", "cancel", snapshot_to_dict(canceled))
             await asyncio.sleep(DELAY_BETWEEN_SCENARIOS)
 
         if "passive_sell" in run:
@@ -455,15 +558,15 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
                 client_order_id=str(uuid7()),
                 post_only=True,
             )
-            snap = await _submit_live_order(settings, "kraken", client, request)
-            emit("kraken", "passive_sell", "create", snapshot_to_dict(snap))
-            await asyncio.sleep(DELAY_AFTER_CREATE)
+            async with _kraken_probe_order(settings, client, request) as snap:
+                emit("kraken", "passive_sell", "create", snapshot_to_dict(snap))
+                await asyncio.sleep(DELAY_AFTER_CREATE)
 
-            fetched = await client.get_order(snap.id, "BTC-EUR")
-            emit("kraken", "passive_sell", "fetch", snapshot_to_dict(fetched))
+                fetched = await client.get_order(snap.id, "BTC-EUR")
+                emit("kraken", "passive_sell", "fetch", snapshot_to_dict(fetched))
 
-            canceled = await client.cancel_order(snap.id, "BTC-EUR")
-            emit("kraken", "passive_sell", "cancel", snapshot_to_dict(canceled))
+                canceled = await client.cancel_order(snap.id, "BTC-EUR")
+                emit("kraken", "passive_sell", "cancel", snapshot_to_dict(canceled))
             await asyncio.sleep(DELAY_BETWEEN_SCENARIOS)
 
         if "aggressive_buy" in run:
@@ -476,12 +579,12 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
                 price=round(ticker.ask * 1.005, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await _submit_live_order(settings, "kraken", client, request)
-            emit("kraken", "aggressive_buy", "create", snapshot_to_dict(snap))
-            await asyncio.sleep(DELAY_AFTER_CREATE)
+            async with _kraken_probe_order(settings, client, request) as snap:
+                emit("kraken", "aggressive_buy", "create", snapshot_to_dict(snap))
+                await asyncio.sleep(DELAY_AFTER_CREATE)
 
-            fetched = await client.get_order(snap.id, "BTC-EUR")
-            emit("kraken", "aggressive_buy", "fetch", snapshot_to_dict(fetched))
+                fetched = await client.get_order(snap.id, "BTC-EUR")
+                emit("kraken", "aggressive_buy", "fetch", snapshot_to_dict(fetched))
             await asyncio.sleep(DELAY_BETWEEN_SCENARIOS)
 
         if "aggressive_sell" in run:
@@ -494,12 +597,12 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
                 price=round(ticker.bid * 0.995, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await _submit_live_order(settings, "kraken", client, request)
-            emit("kraken", "aggressive_sell", "create", snapshot_to_dict(snap))
-            await asyncio.sleep(DELAY_AFTER_CREATE)
+            async with _kraken_probe_order(settings, client, request) as snap:
+                emit("kraken", "aggressive_sell", "create", snapshot_to_dict(snap))
+                await asyncio.sleep(DELAY_AFTER_CREATE)
 
-            fetched = await client.get_order(snap.id, "BTC-EUR")
-            emit("kraken", "aggressive_sell", "fetch", snapshot_to_dict(fetched))
+                fetched = await client.get_order(snap.id, "BTC-EUR")
+                emit("kraken", "aggressive_sell", "fetch", snapshot_to_dict(fetched))
             await asyncio.sleep(DELAY_BETWEEN_SCENARIOS)
 
         if "cancel_inflight" in run:
@@ -512,11 +615,11 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
                 price=round(ticker.bid * 0.90, 1),
                 client_order_id=str(uuid7()),
             )
-            snap = await _submit_live_order(settings, "kraken", client, request)
-            emit("kraken", "cancel_inflight", "create", snapshot_to_dict(snap))
+            async with _kraken_probe_order(settings, client, request) as snap:
+                emit("kraken", "cancel_inflight", "create", snapshot_to_dict(snap))
 
-            canceled = await client.cancel_order(snap.id, "BTC-EUR")
-            emit("kraken", "cancel_inflight", "cancel", snapshot_to_dict(canceled))
+                canceled = await client.cancel_order(snap.id, "BTC-EUR")
+                emit("kraken", "cancel_inflight", "cancel", snapshot_to_dict(canceled))
 
 
 async def run_kraken_futures(settings: ProbeSettings, scenarios: list[str] | None = None) -> None:
@@ -694,10 +797,10 @@ async def _run() -> int:
     policy = LiveOrderProbe(get_repository(bootstrap.db_url), settings_service)
     try:
         await policy.require_enabled()
+        settings = await get_settings()
     except LiveSubmitRefusalError as exc:
         logger.error("Live order probe refused: {}", exc.refusal_reason)
         return 1
-    settings = await get_settings()
     settings.live_orders = policy
     prefer_vpn = await initialize_executor_egress(settings_service)
     runners = (

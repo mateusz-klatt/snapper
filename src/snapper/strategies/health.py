@@ -16,6 +16,7 @@ from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
+from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.interface.websocket.schemas import HealthStatus
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.topics.builders import heartbeat_topic_from_component
@@ -97,6 +98,13 @@ class StrategyHealthMonitor:
             "running": self.strategy._running,
             "feed_health": self.build_feed_health(),
         }
+        if self.strategy.EXITS_IN_PROCESS is True:
+            meta["exit_guard"] = StrategyInventoryScope(
+                self.strategy.consult_strategy_public_id,
+                self.strategy.config.wallet_public_id,
+                self.strategy.exchange,
+                self.strategy.outputs[0],
+            ).heartbeat_key
         reason = self.strategy.degraded_reason
         if isinstance(reason, str):
             meta[DEGRADED_REASON_META_KEY] = reason

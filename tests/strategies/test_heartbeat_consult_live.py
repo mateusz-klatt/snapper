@@ -1699,6 +1699,7 @@ class TestHeartbeatConsultLiveLifecycle:
         assert healthy.status == HealthStatusEnum.HEALTHY
         assert healthy.meta is not None
         assert "degraded_reason" not in healthy.meta
+        assert healthy.meta["exit_guard"]
         harness.wallet.order("ETH-EUR")
         await harness.check()
         degraded = monitor.build_heartbeat_envelope(0, topic)

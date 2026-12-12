@@ -13,9 +13,10 @@ from snapper.application.notify.rules.order_rejected import OrderRejectedRule
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
 from snapper.application.notify.rules.portfolio_drift import PortfolioDriftRule
 from snapper.application.notify.rules.position_stop_loss_fired import PositionStopLossFiredRule
+from snapper.application.notify.strategy_guard_watch import StrategyGuardWatch
 
 
-def load_default_registry() -> RuleRegistry:
+def load_default_registry(watch: StrategyGuardWatch | None = None) -> RuleRegistry:
     """Build the default registry with all seven default alert rules.
 
     ``MarginWarningRule`` is registered before ``OrderRejectedRule``
@@ -26,6 +27,9 @@ def load_default_registry() -> RuleRegistry:
     is documentation, not behaviour. ``OrderUnknownRule`` likewise
     shares the prefix but fires only on the ``.unknown``
     suffix, disjoint from every other rule.
+
+    Args:
+        watch: Strategy heartbeat observer shared with the recovery scanner.
 
     Returns:
         A freshly-instantiated ``RuleRegistry`` with the rules
@@ -41,5 +45,5 @@ def load_default_registry() -> RuleRegistry:
     registry.register(OrderUnknownRule())
     registry.register(PositionStopLossFiredRule())
     registry.register(PortfolioDriftRule())
-    registry.register(CriticalSystemErrorRule())
+    registry.register(CriticalSystemErrorRule(watch.observe if watch is not None else None))
     return registry

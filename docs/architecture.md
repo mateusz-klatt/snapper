@@ -1722,7 +1722,9 @@ at startup and later
 `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` ticks rebuild the exact Stage 1
 owner page when its source bus frame was lost. Bus and scan inserts take the
 same transaction-serialized `(user_public_id, drift.<episode_public_id>)`
-claim, so only the winner reaches web and provider fanout. The scanner never writes
+claim, so only the winner reaches web and provider fanout. The same pass pages
+`read:system_status` users once per filled live wallet order that has not closed
+10 minutes after Kraken reported it. The scanner never writes
 episode, reconciliation, position, order, rebase, or trading state. Its
 `apns_*` settings are read from the database. Optional Android sender configuration
 comes from an explicit runtime JSON; it is disabled by default and does not change

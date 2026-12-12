@@ -1124,6 +1124,11 @@ with `cap_type: live_caps_row_required`. The per-order EUR notional check
 uses the lot-rounded size and applies to the full notional, including
 leveraged orders. The route returns `cap_type: live_order_notional_cap_exceeded`
 when the order exceeds the bound or the bound cannot be established.
+Live Kraken spot orders also share a wallet-level gross exposure cap.
+HTTP 422 returns `cap_type: live_wallet_exposure_cap_exceeded` when the
+order would exceed it, or `cap_type: live_wallet_exposure_unverifiable`
+when Snapper cannot verify the wallet evidence. An exit covered by held
+inventory is not subject to the wallet cap. A margin exit needs `reduce_only`.
 See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
 
 **Request:**
@@ -2585,6 +2590,21 @@ the generated `executor_<exchange>_w<wallet_short>` instance instead.
     }
 }
 ```
+
+### Live strategy exit protection
+
+For a live strategy with in-process exits, stop, disable and scope
+changes check the **old** wallet, instrument, lot and mode. HTTP 409 with
+`detail.code=live_strategy_exposed` means the strategy owns more than dust
+or has a working order. Cancel its orders and close its position first.
+`live_strategy_ownership_unavailable` means the check failed.
+
+To accept the risk explicitly, set `payload.override_live_guard` to `true`
+on the desired-state or config PATCH, or use `?override_live_guard=true` on
+stop. The `live-strategy-override` control record includes the
+editor, timestamp and original exposure, with unknown amounts recorded as
+null. Normal permissions and CSRF still apply. Restart and supervisor
+shutdown need no override. None of these actions sells the lot.
 
 ### POST /api/processes/{name}/stop
 

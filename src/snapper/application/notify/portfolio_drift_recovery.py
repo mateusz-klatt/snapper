@@ -4,6 +4,9 @@ The scanner reads only sentinel-current open drift episodes. Missing owner
 pages are built by the exact Stage 1 helper and handed to the notify
 sidecar's normal persistence and delivery path. It never changes portfolio,
 reconciliation, order, position, or trading state.
+
+The same pass also pages filled live wallet orders that do not close. They are
+durable evidence too, and share the cadence and the sink.
 """
 
 import asyncio
@@ -18,6 +21,7 @@ from typing import Final
 
 from loguru import logger
 
+from snapper.application.notify.live_wallet_paging import build_stalled_fill_alert_rows
 from snapper.application.notify.portfolio_drift_paging import PORTFOLIO_DRIFT_OPEN_MISMATCH_COUNT
 from snapper.application.notify.portfolio_drift_paging import build_open_portfolio_drift_alert_rows
 from snapper.data.repository import Repository
@@ -61,12 +65,16 @@ class PortfolioDriftRecoveryScanner:
         repo: Repository,
         emit_alert_row: AlertRowEmitter,
         interval_seconds: float | None = None,
+        strategy_scan: (
+            Callable[[Repository, datetime], Awaitable[list[AlertEventInsertRow]]] | None
+        ) = None,
     ) -> None:
         """Wire the scanner, sink, and environment-configurable cadence.
 
         Args:
             repo: Repository used only for episode, ownership, and dedup reads.
             emit_alert_row: Existing notify-sidecar persistence and fanout sink.
+            strategy_scan: Live strategy observer shared with the heartbeat rule.
             interval_seconds: Cadence override. ``None`` reads
                 ``PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS`` with a 60-second
                 default.
@@ -74,6 +82,7 @@ class PortfolioDriftRecoveryScanner:
         raw_interval = (
             os.environ.get(_INTERVAL_ENV_VAR) if interval_seconds is None else str(interval_seconds)
         )
+        self._strategy_scan = strategy_scan
         self._repo = repo
         self._emit_alert_row = emit_alert_row
         self._interval_seconds = _resolve_interval(raw_interval)
@@ -122,14 +131,39 @@ class PortfolioDriftRecoveryScanner:
         except Exception:
             logger.exception("portfolio_drift_recovery: scan failed; continuing on next tick")
 
+    async def _guarded_wallet_pass(self, now: datetime) -> None:
+        """Page stalled live wallet fills without affecting the drift pass."""
+        try:
+            rows = await build_stalled_fill_alert_rows(self._repo, now)
+        except Exception:
+            logger.exception("live wallet fill scan failed; continuing on next tick")
+            return
+        for row in rows:
+            try:
+                await self._emit_alert_row(row, now)
+            except Exception:
+                logger.exception(
+                    "live wallet fill page for {user} failed; continuing",
+                    user=row["user_public_id"],
+                )
+
     async def run_once(self, now: datetime | None = None) -> None:
         """Scan and page every current open episode missing its owner alert.
+
+        Missing strategy guards and stalled wallet fills each get an isolated pass.
 
         Args:
             now: Entry-boundary timestamp override for deterministic tests;
                 ``None`` uses the current UTC time.
         """
         reference_now = now if now is not None else datetime.now(UTC)
+        if self._strategy_scan is not None:
+            try:
+                for row in await self._strategy_scan(self._repo, reference_now):
+                    await self._emit_alert_row(row, reference_now)
+            except Exception:
+                logger.exception("Live strategy guard scan or page failed, retrying next tick")
+        await self._guarded_wallet_pass(reference_now)
         episodes = await self._repo.list_open_portfolio_drift_episodes()
         for episode in episodes:
             if episode["status"] != "open":
