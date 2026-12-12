@@ -1,0 +1,502 @@
+"""Pure rules of the automatic live loss halt.
+
+The live Kraken wallet has a sealed anchor equity. Every sample measures what
+the account is worth now, and the loss is the difference. When two samples
+close together show a loss at or above the limit, the live halt latches.
+
+All amounts are EUR decimals. Every rule here resolves doubt on the side that
+stops trading, see ``docs/operations.md`` for the operator's view.
+
+Vocabulary:
+
+- the *anchor* is the equity an admin sealed as the zero point of the loss
+- a *reading* is one valuation of the account, Kraken's or Snapper's own
+- *funding* is money that entered or left the account, see :func:`is_funding`
+- an *outage* is the time since the last valid sample
+"""
+
+from collections.abc import Iterable
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from datetime import timedelta
+from decimal import ROUND_CEILING
+from decimal import ROUND_FLOOR
+from decimal import Context
+from decimal import Decimal
+from decimal import InvalidOperation
+from decimal import localcontext
+from typing import Final
+from typing import Literal
+
+from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
+
+LIVE_WALLET_LOSS_LIMIT_EUR: Final[str] = "live_wallet_loss_limit_eur"
+LIVE_WALLET_LOSS_LIMIT_DESCRIPTION: Final[str] = (
+    "EUR loss since the sealed anchor that latches the live halt, above 0 and at most 50."
+)
+MAX_LOSS_LIMIT_EUR: Final[Decimal] = Decimal(50)
+
+LIVE_LOSS_ANCHOR_MISSING: Final[str] = "live_loss_anchor_missing"
+LIVE_LOSS_LIMIT_REACHED: Final[str] = "live_loss_limit_reached"
+LIVE_LOSS_FUNDING_UNCONFIRMED: Final[str] = "live_loss_funding_unconfirmed"
+LIVE_LOSS_SAMPLE_STALE: Final[str] = "live_loss_sample_stale"
+LIVE_LOSS_STATE_UNAVAILABLE: Final[str] = "live_loss_state_unavailable"
+LIVE_LOSS_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
+    {
+        LIVE_LOSS_ANCHOR_MISSING,
+        LIVE_LOSS_LIMIT_REACHED,
+        LIVE_LOSS_FUNDING_UNCONFIRMED,
+        LIVE_LOSS_SAMPLE_STALE,
+        LIVE_LOSS_STATE_UNAVAILABLE,
+    }
+)
+
+SAMPLE_INTERVAL: Final[timedelta] = timedelta(seconds=20)
+BREACH_RETAKE_DELAY: Final[timedelta] = timedelta(seconds=4)
+"""Pause before the retake of a breaching sample. The rule allows 5 seconds."""
+
+BREACH_RETAKE_SPAN: Final[timedelta] = timedelta(seconds=14)
+"""How long invalid retakes repeat quickly, so that they spare Kraken's call counter."""
+
+BREACH_WINDOW: Final[timedelta] = timedelta(seconds=60)
+LEDGER_INTERVAL: Final[timedelta] = timedelta(seconds=60)
+LEDGER_OVERLAP: Final[timedelta] = timedelta(minutes=30)
+LEDGER_MAX_AGE: Final[timedelta] = timedelta(minutes=3)
+"""Three missed ledger reads. Older evidence cannot rule out unseen funding."""
+
+SEAL_MAX_AGE: Final[timedelta] = timedelta(seconds=60)
+BLOCK_AFTER: Final[timedelta] = timedelta(minutes=2)
+LATCH_AFTER: Final[timedelta] = timedelta(minutes=15)
+CLOCK_SKEW: Final[timedelta] = timedelta(seconds=5)
+"""Clock difference between hosts, or to Kraken, that is not a fault."""
+
+READING_TOLERANCE_EUR: Final[Decimal] = Decimal(3)
+INFLOW_TOLERANCE_EUR: Final[Decimal] = Decimal(5)
+DUST_EUR: Final[Decimal] = Decimal("0.50")
+_MATCH_TOLERANCE_EUR: Final[Decimal] = Decimal("0.01")
+
+TRADING_LEDGER_TYPES: Final[frozenset[str]] = frozenset(
+    {"trade", "fee", "margin", "rollover", "settled"}
+)
+"""Ledger types that are a trading result. Every other type is funding."""
+
+CK_LIVE_LOSS_ANCHOR_KIND: Final[str] = "kind IN ('seal', 'funding', 're_anchor')"
+CK_LIVE_LOSS_FUNDING_STATE: Final[str] = "state IN ('baseline', 'pending', 'confirmed')"
+CK_LIVE_LOSS_OUTAGE_STEP: Final[str] = "step IN ('blind', 'latched')"
+
+type AnchorKind = Literal["seal", "funding", "re_anchor"]
+
+_DOWN: Final[Context] = Context(prec=50, rounding=ROUND_FLOOR)
+_UP: Final[Context] = Context(prec=50, rounding=ROUND_CEILING)
+
+type BreachVerdict = Literal["clear", "breach", "latch"]
+type OutageStage = Literal["none", "block", "latch"]
+
+
+@dataclass(frozen=True, slots=True)
+class AssetMark:
+    """The lowest current EUR price of one asset.
+
+    Attributes:
+        price_eur: EUR per unit.
+        stale: Whether the price is older than the live price window.
+    """
+
+    price_eur: Decimal
+    stale: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Holding:
+    """One account balance, including the amount that open orders hold.
+
+    Attributes:
+        asset: Canonical asset code.
+        quantity: Units held. Only EUR may be negative.
+        mark: Its EUR price, or None when no price is known.
+    """
+
+    asset: str
+    quantity: Decimal
+    mark: AssetMark | None
+
+    @property
+    def value_eur(self) -> Decimal | None:
+        """Return the marked value, or None without a mark."""
+        if self.mark is None:
+            return None
+        with localcontext(_DOWN):
+            return self.quantity * self.mark.price_eur
+
+
+@dataclass(frozen=True, slots=True)
+class EquityReading:
+    """Both valuations of one sample and the equity they support.
+
+    Attributes:
+        kraken_eur: Kraken's own valuation.
+        own_eur: Snapper's valuation at its own marks.
+        invalid: Why the sample proves nothing, or None for a valid one.
+    """
+
+    kraken_eur: Decimal
+    own_eur: Decimal
+    invalid: str | None
+
+    @property
+    def equity_eur(self) -> Decimal:
+        """Return the lower of the two readings."""
+        return min(self.kraken_eur, self.own_eur)
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerBalance:
+    """What one account ledger entry says the balance of its asset became."""
+
+    asset: str
+    ledger_time: Decimal
+    balance: Decimal
+
+
+def account_holdings(
+    balances: Mapping[str, Decimal], marks: Mapping[str, AssetMark]
+) -> tuple[Holding, ...]:
+    """Pair every non-zero balance with its mark. EUR is worth exactly one EUR.
+
+    Args:
+        balances: Units by canonical asset, with EUR and held amounts.
+        marks: Known EUR prices.
+
+    Returns:
+        The holdings ordered by asset.
+    """
+    known = {**marks, SETTLEMENT_CURRENCY: AssetMark(Decimal(1))}
+    return tuple(
+        Holding(asset, quantity, known.get(asset))
+        for asset, quantity in sorted(balances.items())
+        if quantity
+    )
+
+
+def read_equity(
+    kraken_eur: Decimal, unrealized_eur: Decimal, holdings: Iterable[Holding]
+) -> EquityReading:
+    """Compare Kraken's equity with the same account at Snapper's marks.
+
+    An asset without a mark adds nothing to Snapper's reading. The two readings
+    may still differ by at most the tolerance, so Kraken's own number bounds
+    what that asset can be worth, and the lower reading leaves it out.
+
+    Args:
+        kraken_eur: All balances plus unrealized margin P&L, valued by Kraken.
+        unrealized_eur: Unrealized P&L of the open margin positions.
+        holdings: Every balance with its mark.
+
+    Returns:
+        Both readings and the reason the sample is invalid, if it is.
+    """
+    own, stale, negative = unrealized_eur, Decimal(0), False
+    with localcontext(_DOWN):
+        for item in holdings:
+            value = item.value_eur
+            negative |= item.asset != SETTLEMENT_CURRENCY and item.quantity < 0
+            if value is None or item.mark is None:
+                continue
+            own += value
+            stale += value if item.mark.stale else Decimal(0)
+    reason = None
+    if negative:
+        reason = "negative_balance"
+    elif stale >= DUST_EUR:
+        reason = "stale_mark"
+    elif abs(kraken_eur - own) > READING_TOLERANCE_EUR:
+        reason = "readings_disagree"
+    return EquityReading(kraken_eur, own, reason)
+
+
+def holds_assets(holdings: Iterable[Holding]) -> bool:
+    """Return whether the account holds more than dust outside EUR.
+
+    Args:
+        holdings: Every balance with its mark.
+
+    Returns:
+        True for a total of at least the dust limit, or any asset without a mark.
+    """
+    total = Decimal(0)
+    for item in holdings:
+        if item.asset == SETTLEMENT_CURRENCY:
+            continue
+        value = item.value_eur
+        if value is None:
+            return True
+        total += abs(value)
+    return total >= DUST_EUR
+
+
+def has_unexplained_inflow(
+    previous: Mapping[str, Decimal],
+    current: Mapping[str, Decimal],
+    marks: Mapping[str, AssetMark],
+    ledger: Iterable[LedgerBalance] | None,
+) -> bool:
+    """Detect value that entered the account without a ledger entry to show for it.
+
+    Only changed quantities count, at current marks, so a price move is never an
+    inflow and an ordinary trade nets to about its fee. A deposit can therefore
+    not hide behind a simultaneous price drop. The inflow is explained when the
+    newest ledger entry of every asset that grew reports exactly the balance
+    that was sampled: Kraken's ledger has then caught up with the balances, and
+    any deposit in it is already counted as funding.
+
+    Args:
+        previous: Units by asset in the last valid sample.
+        current: Units by asset now.
+        marks: EUR prices of both sets of assets, where known.
+        ledger: Entries of a complete ledger read made after the balances, or
+            None without such a read.
+
+    Returns:
+        True when the sample must not be used.
+    """
+    prices = {asset: mark.price_eur for asset, mark in marks.items()}
+    prices[SETTLEMENT_CURRENCY] = Decimal(1)
+    moved = {
+        asset: current.get(asset, Decimal(0)) - previous.get(asset, Decimal(0))
+        for asset in {*previous, *current}
+    }
+    grown = [asset for asset, change in moved.items() if change > 0]
+    with localcontext(_UP):
+        inflow = sum(change * prices.get(asset, Decimal(0)) for asset, change in moved.items())
+    if inflow <= INFLOW_TOLERANCE_EUR and all(asset in prices for asset in grown):
+        return False
+    if ledger is None:
+        return True
+    newest = _newest_balances(ledger)
+    return not all(
+        any(
+            abs(balance - current[asset]) * prices.get(asset, Decimal(0)) <= _MATCH_TOLERANCE_EUR
+            and (asset in prices or balance == current[asset])
+            for balance in newest.get(asset, ())
+        )
+        for asset in grown
+    )
+
+
+def _newest_balances(ledger: Iterable[LedgerBalance]) -> dict[str, tuple[Decimal, ...]]:
+    """Return the balances of the newest entry of each asset, with every entry tied on time."""
+    newest: dict[str, list[LedgerBalance]] = {}
+    for entry in ledger:
+        held = newest.setdefault(entry.asset, [])
+        if held and entry.ledger_time > held[0].ledger_time:
+            held.clear()
+        if not held or entry.ledger_time == held[0].ledger_time:
+            held.append(entry)
+    return {asset: tuple(entry.balance for entry in held) for asset, held in newest.items()}
+
+
+def is_funding(ledger_type: str) -> bool:
+    """Return whether a ledger type moves money in or out of the trading result.
+
+    Args:
+        ledger_type: Kraken's entry type.
+
+    Returns:
+        True for every type that is not known to be a trading result.
+    """
+    return ledger_type not in TRADING_LEDGER_TYPES
+
+
+def loss_eur(anchor: Decimal, equity: Decimal, pending_in: Decimal) -> Decimal:
+    """Return the loss since the anchor while funding is still unconfirmed.
+
+    Incoming funds that no admin confirmed are taken out of the equity, so they
+    cannot hide a loss. Outgoing funds stay in the loss until confirmed.
+
+    Args:
+        anchor: Sealed equity.
+        equity: Current equity.
+        pending_in: Value of the unconfirmed incoming funds.
+
+    Returns:
+        The loss. A gain is negative.
+    """
+    return anchor - (equity - pending_in)
+
+
+def breach_verdict(
+    loss: Decimal, limit: Decimal, requested_at: datetime, last_breach: datetime | None
+) -> BreachVerdict:
+    """Decide what one valid sample means for the halt.
+
+    Args:
+        loss: Loss of this sample.
+        limit: Loss limit.
+        requested_at: When this sample began.
+        last_breach: When the newest earlier breaching sample began.
+
+    Returns:
+        ``latch`` for the second breaching sample within the window, even with
+        samples below the limit between them, ``breach`` for a single one.
+    """
+    if loss < limit:
+        return "clear"
+    if last_breach is not None and requested_at - last_breach <= BREACH_WINDOW:
+        return "latch"
+    return "breach"
+
+
+def outage_stage(last_valid: datetime, now: datetime) -> OutageStage:
+    """Measure how long the account has been invisible.
+
+    Args:
+        last_valid: When the last valid sample began.
+        now: Evaluation time.
+
+    Returns:
+        ``block`` from 2 minutes and ``latch`` from 15 minutes. A sample from
+        the future proves nothing and blocks.
+    """
+    age = now - last_valid
+    if age >= LATCH_AFTER:
+        return "latch"
+    return "block" if age >= BLOCK_AFTER or age < -CLOCK_SKEW else "none"
+
+
+def is_fresh(requested_at: datetime, now: datetime, limit: timedelta) -> bool:
+    """Check that a sample is neither older than the limit nor from the future.
+
+    Args:
+        requested_at: When the sample began.
+        now: Evaluation time.
+        limit: Largest accepted age.
+
+    Returns:
+        Whether the sample may be used.
+    """
+    return -CLOCK_SKEW <= now - requested_at <= limit
+
+
+def parse_loss_limit(value: str) -> Decimal:
+    """Validate a loss limit an admin wants to set.
+
+    Args:
+        value: Decimal text.
+
+    Returns:
+        The limit.
+
+    Raises:
+        ValueError: Unless the value is above 0 and at most 50.
+    """
+    try:
+        limit = Decimal(value.strip())
+    except InvalidOperation as exc:
+        raise ValueError("The loss limit must be a decimal number") from exc
+    if not limit.is_finite() or not 0 < limit <= MAX_LOSS_LIMIT_EUR:
+        raise ValueError("The loss limit must be above 0 and at most 50 EUR")
+    return limit
+
+
+def effective_loss_limit(value: str | None) -> Decimal:
+    """Return the limit to enforce. A missing or invalid value means the default of 50.
+
+    Args:
+        value: Stored setting text, or None when it cannot be read.
+
+    Returns:
+        The loss limit.
+    """
+    try:
+        return MAX_LOSS_LIMIT_EUR if value is None else parse_loss_limit(value)
+    except ValueError:
+        return MAX_LOSS_LIMIT_EUR
+
+
+@dataclass(frozen=True, slots=True)
+class FundingClaim:
+    """One unconfirmed ledger entry and the evidence about its value.
+
+    Attributes:
+        asset: Canonical asset code.
+        amount: Signed units of the entry, without its fee. A fee stays a loss.
+        detected_eur: Signed value when the entry was first seen, if known.
+        current_eur: Signed value at the current mark, if known.
+        before_anchor: Whether the entry is no newer than the sealed sample.
+    """
+
+    asset: str
+    amount: Decimal
+    detected_eur: Decimal | None
+    current_eur: Decimal | None
+    before_anchor: bool = False
+
+    @property
+    def known_values(self) -> tuple[Decimal, ...]:
+        """Return the known signed values of the entry."""
+        if self.asset == SETTLEMENT_CURRENCY:
+            return (self.amount,)
+        return tuple(v for v in (self.detected_eur, self.current_eur) if v is not None)
+
+
+def pending_incoming_eur(claims: Iterable[FundingClaim]) -> Decimal | None:
+    """Value the unconfirmed incoming funds at the higher of their known values.
+
+    Args:
+        claims: Unconfirmed entries.
+
+    Returns:
+        The EUR total to take out of the equity, or None when one is unknown.
+    """
+    total = Decimal(0)
+    for claim in claims:
+        if claim.amount <= 0:
+            continue
+        if not claim.known_values:
+            return None
+        total += max(claim.known_values)
+    return total
+
+
+def confirmation_floor_eur(claim: FundingClaim) -> Decimal:
+    """Return the lowest signed EUR amount an admin may confirm for an entry.
+
+    The amount moves the anchor, so a lower one would grant new loss budget.
+    Incoming funds count at least their highest known value. Outgoing funds
+    count at most their lowest known value, and nothing at all when the value is
+    unknown or when the sealed equity may already lack them.
+
+    Args:
+        claim: Entry to confirm.
+
+    Returns:
+        The floor. For an EUR entry it is the exact amount.
+    """
+    if claim.amount < 0 and (claim.before_anchor or not claim.known_values):
+        return Decimal(0)
+    return max(claim.known_values, default=Decimal(0))
+
+
+def halt_reason(loss: Decimal, limit: Decimal, anchor: Decimal, holdings: Iterable[Holding]) -> str:
+    """Write the reason of an automatic loss halt, within the latch column.
+
+    Args:
+        loss: Current loss.
+        limit: Loss limit.
+        anchor: Sealed equity.
+        holdings: Every balance with its mark.
+
+    Returns:
+        At most 256 characters.
+    """
+    held = ", ".join(
+        f"{item.quantity.normalize():f} {item.asset}"
+        for item in holdings
+        if item.asset != SETTLEMENT_CURRENCY
+    )
+    text = (
+        f"Loss {loss:.2f} EUR reached the limit of {limit:.2f} EUR. "
+        f"Anchor {anchor:.2f} EUR. Holdings: {held or 'none besides EUR'}"
+    )
+    return text if len(text) <= 256 else f"{text[:253]}..."
