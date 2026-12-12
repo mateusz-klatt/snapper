@@ -1465,9 +1465,15 @@ order, then the remaining repairs in queue order. Kraken's native OHLC catchup
 supplies the missing minutes and uses the same running-strategy cache alongside
 the five configured priority symbols. Exact strategy subscriptions go ahead
 of up to five additional prefix matches, with room for fair work. Catchup
-requests stay serial and paced. The publisher refreshes the cache in the
-background every minute when needed. A failed read keeps the previous cache,
-retries after 10 seconds, and logs once per outage.
+requests stay serial and paced. During a sweep, newly known strategy symbols
+move ahead of the remaining roster. A reconnect queues a paced replay of the
+cached strategy symbols, then the sweep resumes its roster. An empty cache
+leaves the replay pending while the sweep keeps moving. Reconnects during a
+replay coalesce, and the sweep advances the roster before another replay.
+One follow-up full sweep revisits symbols already passed before a reconnect.
+The publisher refreshes the cache in the background every minute when needed.
+A failed read keeps the previous cache, retries after 10 seconds, and logs once
+per outage.
 
 Once a recovery commits, the stored row is published once on its ordinary
 candle topic if it closed less than one timeframe and less than 15 minutes ago.

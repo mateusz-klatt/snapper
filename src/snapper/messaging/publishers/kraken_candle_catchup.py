@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import math
+from collections import deque
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -208,6 +209,7 @@ class KrakenCandleCatchup:
         self._initial = True
         self._requested = asyncio.Event()
         self._sweep_requested = True
+        self._strategy_replay_requested = False
 
     @staticmethod
     def _rotate(symbols: list[str], cursor: int, count: int) -> list[str]:
@@ -255,8 +257,9 @@ class KrakenCandleCatchup:
             self._fair_cursor = (self._fair_cursor + 1) % self._fair_size
 
     def request(self) -> None:
-        """Coalesce reconnect notifications into one full roster sweep."""
+        """Coalesce reconnects into a strategy replay and a full roster sweep."""
         self._sweep_requested = True
+        self._strategy_replay_requested = True
         self._requested.set()
 
     async def run(self) -> None:
@@ -284,47 +287,60 @@ class KrakenCandleCatchup:
     async def run_sweep(self) -> None:
         """Run a regular pass first and between paced steps of a full roster sweep.
 
-        Regular passes reach only a few symbols per minute, so most symbols of a
-        large roster would not be revisited within their history window after a
-        restart. The sweep makes one REST request per symbol, for that symbol's
-        window ending at the latest closed minute, and so attempts to recover
-        minutes missed while the publisher was down or reconnecting. A reconnect
-        notification during the sweep schedules another sweep, so symbols
-        already visited are checked again for that connection break.
-
-        A full sweep takes over an hour, so the priority symbols cannot wait
-        for it: a regular pass runs before the first sweep request and again
-        whenever the regular pass interval has elapsed, which also retries a
-        failed priority attempt. The sweep itself visits cached strategy
-        symbols first and the rest alphabetically. All requests remain serial.
+        Read the strategy cache at each step so newly known symbols move ahead
+        of the remaining roster. A reconnect queues one replay of the cached
+        strategy symbols and leaves the follow-up full sweep requested. Finish
+        each replay and advance the roster once before starting another replay
+        so successive breaks cannot stall the sweep. All requests remain serial.
         """
+        self._strategy_replay_requested = False
         next_pass = await self._sweep_pass()
         symbols = sorted(set(self._callbacks.symbols()))
-        strategy = self._strategy_priority(symbols)
-        priority = set(strategy).union(self._policy.priority_symbols)
-        for symbol in dict.fromkeys([*strategy, *symbols]):
+        remaining = dict.fromkeys(symbols)
+        replay: deque[str] = deque()
+        replayed = False
+        while remaining or replay:
             if not self._callbacks.active():
                 return
             if monotonic() >= next_pass:
                 next_pass = await self._sweep_pass()
                 if not self._callbacks.active():
                     return
-            end = _floor(self._callbacks.clock(), 60)
-            start = self._history_start(end, priority=symbol in priority)
-            try:
-                async with asyncio.timeout(self._policy.attempt_seconds):
-                    await self._reconcile_symbol(symbol, start, end)
-            except CatchupDeferredError as error:
-                logger.info(
-                    "Kraken candle catchup sweep deferred: symbol={} reason={}", symbol, error
-                )
-            except Exception as error:
-                logger.warning(
-                    "Kraken candle catchup sweep unresolved: symbol={} error={}",
-                    symbol,
-                    _failure_label(error),
-                )
-            await asyncio.sleep(self._policy.sweep_spacing_seconds)
+            strategy = self._strategy_priority(symbols)
+            if self._strategy_replay_requested and not replayed and strategy:
+                self._strategy_replay_requested = False
+                replay.extend(strategy)
+            replayed = bool(replay)
+            if replayed:
+                symbol = replay.popleft()
+            else:
+                symbol = next((s for s in strategy if s in remaining), next(iter(remaining)))
+            remaining.pop(symbol, None)
+            await self._sweep_symbol(symbol, priority=replayed or symbol in strategy)
+
+    async def _sweep_symbol(self, symbol: str, *, priority: bool) -> None:
+        """Run and pace a single sweep attempt regardless of its outcome.
+
+        Args:
+            symbol: Next permitted symbol to reconcile.
+            priority: Whether the symbol is being served as strategy work.
+        """
+        end = _floor(self._callbacks.clock(), 60)
+        start = self._history_start(
+            end, priority=priority or symbol in self._policy.priority_symbols
+        )
+        try:
+            async with asyncio.timeout(self._policy.attempt_seconds):
+                await self._reconcile_symbol(symbol, start, end)
+        except CatchupDeferredError as error:
+            logger.info("Kraken candle catchup sweep deferred: symbol={} reason={}", symbol, error)
+        except Exception as error:
+            logger.warning(
+                "Kraken candle catchup sweep unresolved: symbol={} error={}",
+                symbol,
+                _failure_label(error),
+            )
+        await asyncio.sleep(self._policy.sweep_spacing_seconds)
 
     async def _sweep_pass(self) -> float:
         """Run one regular pass inside a sweep and return the time the next one is due.
