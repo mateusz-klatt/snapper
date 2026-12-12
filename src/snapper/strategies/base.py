@@ -332,6 +332,30 @@ class BaseStrategy(ABC):
         self._system_router = SystemMessageRouter(self)
 
     @property
+    def degraded_reason(self) -> str | None:
+        """Report a condition that needs operator attention.
+
+        A non-``None`` reason raises an otherwise healthy strategy heartbeat
+        to WARNING, which the system-degradation alert pages on.
+
+        Returns:
+            The condition, or ``None`` by default.
+        """
+        return None
+
+    @property
+    def degraded_code(self) -> str | None:
+        """Report a stable code for :attr:`degraded_reason`.
+
+        Each code pages as its own alert episode; see
+        :mod:`snapper.core.degraded_codes`.
+
+        Returns:
+            The code, or ``None`` by default.
+        """
+        return None
+
+    @property
     def order_base_qty(self) -> Decimal | None:
         """Return the validated base-asset target quantity when configured.
 
@@ -921,6 +945,9 @@ class BaseStrategy(ABC):
         against an already-flat engine). This still self-heals a dropped
         flat EXIT per leg while avoiding paired-group churn.
 
+        A live bounded close is a single decision, so groups containing
+        such a close are skipped on subsequent idle bars.
+
         This is IN-SESSION loss repair only: ``_target`` starts empty on a
         process restart and is repopulated from the first live decision,
         so it does NOT recover a standing target after a restart (the
@@ -941,6 +968,10 @@ class BaseStrategy(ABC):
             if not self.should_reassert_targets(instrument, candle):
                 continue
             group = self._reassert_target_group(instrument, standing)
+            if self.exchange != ExchangeEnum.PAPER and any(
+                signal.max_close_base_qty is not None for signal in group
+            ):
+                continue
             repriced = [self._reprice_reassertion(sig) for sig in group]
             reasserted.update(sig.instrument for sig in repriced)
             if all(math.isclose(sig.strength, 0.0, abs_tol=1e-12) for sig in repriced):
@@ -978,6 +1009,7 @@ class BaseStrategy(ABC):
             reason=f"{standing.reason} (re-assert)",
             price=price,
             timestamp=None,
+            max_close_base_qty=standing.max_close_base_qty,
         )
 
     def _reassert_target_group(
@@ -1429,7 +1461,13 @@ class BaseStrategy(ABC):
         return policy
 
     def emit_flat(
-        self, instrument: str, reason: str, price: float, timestamp: datetime | None = None
+        self,
+        instrument: str,
+        reason: str,
+        price: float,
+        timestamp: datetime | None = None,
+        *,
+        max_close_base_qty: Decimal | None = None,
     ) -> StrategySignal:
         """Build a flat (``strength=0.0``) target signal for an instrument.
 
@@ -1453,6 +1491,8 @@ class BaseStrategy(ABC):
             reason: Human-readable reason for the flat target.
             price: Current price stamped on the signal.
             timestamp: Optional signal timestamp (defaults applied at emit).
+            max_close_base_qty: Exact maximum base quantity for a live long close.
+                Paper accepts and ignores it.
 
         Returns:
             A :class:`StrategySignal` with ``strength=0.0``.
@@ -1464,6 +1504,7 @@ class BaseStrategy(ABC):
             reason=reason,
             price=price,
             timestamp=timestamp,
+            max_close_base_qty=max_close_base_qty,
         )
 
     async def _emit_signal_group(
@@ -1577,6 +1618,7 @@ class BaseStrategy(ABC):
             instrument=signal.instrument,
             side=signal.side,
             strength=signal.strength,
+            max_close_base_qty=signal.max_close_base_qty,
             reason=signal.reason,
             price=signal.price,
             exchange=self.exchange,

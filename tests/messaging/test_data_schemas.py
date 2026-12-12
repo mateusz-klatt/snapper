@@ -1,7 +1,9 @@
 """Focused tests for shared market-data schema fields."""
 
+import json
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -36,6 +38,50 @@ def _signal_kwargs(**overrides: Any) -> dict[str, Any]:
     }
     base.update(overrides)
     return base
+
+
+def test_signal_close_maximum_accepts_old_frame() -> None:
+    """Keep the old signal wire shape for uncapped signals.
+
+    Given: A signal frame from before the optional ceiling existed.
+    When: The current schema parses and serializes it.
+    Then: The ceiling is absent on the wire and defaults to None.
+    """
+    frame = json.dumps(_signal_kwargs(), default=str)
+    signal = SignalData.from_json(frame)
+    assert signal.max_close_base_qty is None
+    assert "max_close_base_qty" not in json.loads(signal.to_json())
+    assert (
+        SignalData.from_json(frame[:-1] + ', "max_close_base_qty": null}').max_close_base_qty
+        is None
+    )
+
+
+def test_signal_close_maximum_round_trips_exact_decimal() -> None:
+    """Preserve a close ceiling beyond float precision.
+
+    Given: A ceiling one fraction below a venue lot boundary.
+    When: The signal is published and parsed.
+    Then: The exact decimal string and quantity are preserved.
+    """
+    maximum = Decimal("0.000059999999999999999999999999999999999")
+    signal = SignalData(**_signal_kwargs(strength=0), max_close_base_qty=maximum)
+    frame = signal.publish_to("signals.kraken.BTC-USD.live").decode()
+    assert json.loads(frame)["max_close_base_qty"] == str(maximum)
+    assert SignalData.from_json(frame).max_close_base_qty == maximum
+
+
+@pytest.mark.parametrize("maximum", ["0", "-0.01", "Infinity", "NaN", "oops", 0.00006, True])
+def test_signal_close_maximum_rejects_invalid_wire_value(maximum: str | float | bool) -> None:
+    """Require a positive finite decimal string on the wire.
+
+    Given: An invalid wire value for a supplied ceiling.
+    When: The signal is parsed.
+    Then: Validation rejects the ceiling.
+    """
+    frame = json.dumps(_signal_kwargs(max_close_base_qty=maximum), default=str)
+    with pytest.raises(ValidationError, match="max_close_base_qty"):
+        SignalData.from_json(frame)
 
 
 def test_related_instruments_underlying_description_field_optional() -> None:
