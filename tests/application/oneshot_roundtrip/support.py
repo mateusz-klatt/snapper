@@ -46,6 +46,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.live_loss import seed_loss_anchor
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 QUANTITY = Decimal("0.00006")
@@ -337,6 +338,7 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
         ),
     )
     await observe_wallet_inventory(repository, Decimal(0))
+    await seed_loss_anchor(repository, WALLET)
     await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
     prefix = _buy_prefix(WALLET, EXCHANGE, (credential_id, NOW))
     proof = BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready")

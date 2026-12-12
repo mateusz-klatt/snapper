@@ -69,23 +69,51 @@ class KrakenAccountReader(Protocol):
     """The private reads of the executor's own Kraken client."""
 
     async def read_wallet_account_id(self) -> str:
-        """Read the identity of the account behind the key."""
+        """Read the identity of the account behind the key.
+
+        Returns:
+            Account identity.
+        """
         ...
 
     async def read_account_balances(self) -> dict[str, Decimal]:
-        """Read every balance, including EUR."""
+        """Read every balance, including EUR.
+
+        Returns:
+            Units by canonical asset.
+        """
         ...
 
     async def read_eur_trade_balance(self) -> KrakenTradeBalance:
-        """Read TradeBalance valued in EUR."""
+        """Read TradeBalance valued in EUR.
+
+        Returns:
+            Evidence fields in EUR.
+        """
         ...
 
     async def read_venue_ledger_page(self, start: int, end: int, offset: int) -> KrakenLedgerPage:
-        """Read one Ledgers page, newest first."""
+        """Read one Ledgers page, newest first.
+
+        Args:
+            start: Window start in epoch seconds.
+            end: Window end in epoch seconds.
+            offset: Entries to skip.
+
+        Returns:
+            The page.
+        """
         ...
 
     def ledger_asset(self, asset: str) -> str:
-        """Decode a ledger asset code like a balance asset code."""
+        """Decode a ledger asset code like a balance asset code.
+
+        Args:
+            asset: Kraken asset code.
+
+        Returns:
+            Canonical asset code.
+        """
         ...
 
 

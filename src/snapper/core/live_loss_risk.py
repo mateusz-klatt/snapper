@@ -125,7 +125,11 @@ class Holding:
 
     @property
     def value_eur(self) -> Decimal | None:
-        """Return the marked value, or None without a mark."""
+        """Return the marked value, or None without a mark.
+
+        Returns:
+            EUR value.
+        """
         if self.mark is None:
             return None
         with localcontext(_DOWN):
@@ -148,7 +152,11 @@ class EquityReading:
 
     @property
     def equity_eur(self) -> Decimal:
-        """Return the lower of the two readings."""
+        """Return the lower of the two readings.
+
+        Returns:
+            EUR equity.
+        """
         return min(self.kraken_eur, self.own_eur)
 
 
@@ -422,7 +430,11 @@ class FundingClaim:
 
     @property
     def known_values(self) -> tuple[Decimal, ...]:
-        """Return the known signed values of the entry."""
+        """Return the known signed values of the entry.
+
+        Returns:
+            EUR values.
+        """
         if self.asset == SETTLEMENT_CURRENCY:
             return (self.amount,)
         return tuple(v for v in (self.detected_eur, self.current_eur) if v is not None)
