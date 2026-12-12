@@ -7620,9 +7620,9 @@ class TraderCoordinator(RegisterableProcess):
             return
         if heartbeat.meta.get("venue_health_recovered") is not True:
             return
-        sustained = self._is_recovery_sustained(scope, heartbeat.session_id)
-        behind = self.signal_subscriber is not None and self.signal_subscriber.has_pending()
-        if sustained and not behind:
+        if self.signal_subscriber is not None and self.signal_subscriber.has_pending():
+            return
+        if self._is_recovery_sustained(scope, heartbeat.session_id):
             self._unhealthy_executor_scopes.discard(scope)
             self._release_venue_health_halts(self._venue_health_reason(scope))
 
@@ -7633,8 +7633,8 @@ class TraderCoordinator(RegisterableProcess):
         restarts the wait, as do a claim from another session and a silence
         longer than ``_VENUE_RECOVERY_MAX_GAP_SECONDS``. Only this process's
         monotonic clock is read, so skewed clocks have no effect. The caller
-        also waits until nothing is queued, since a backlog drained slowly
-        looks sustained while a newer halt is still behind it.
+        skips claims read while other messages are queued, since a backlog
+        drained slowly would look sustained.
 
         Args:
             scope: Executor venue-health scope.

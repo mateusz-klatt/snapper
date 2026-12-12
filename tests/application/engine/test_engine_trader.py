@@ -1530,10 +1530,10 @@ async def test_venue_halt_survives_a_slowly_drained_backlog(
     """Recovery read from a backlog waits for the halt queued behind it.
 
     Given: A halted scope and a listener that reads old recovery frames two
-        seconds apart, with a newer halt last in its queue,
-    When: The backlog is drained, and then twelve seconds of recovery arrive
+        seconds apart, with or without a newer halt last in its queue,
+    When: The backlogs are drained, and then recovery arrives for ten seconds
         with an empty queue,
-    Then: The shard stays halted through the backlog and is released after it.
+    Then: Neither backlog releases the shard and the live recovery does.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -1572,14 +1572,17 @@ async def test_venue_halt_survives_a_slowly_drained_backlog(
 
     subscriber = SimpleNamespace(recv_multipart=_receive, has_pending=lambda: bool(queue))
     coord.signal_subscriber = cast(Any, subscriber)
-    queue.extend([halt, *[recovery] * 8, halt])
-    with pytest.raises(asyncio.CancelledError):
-        await coord._listen_signals()
-    assert seen == [False, *[True] * 10]
-    queue.extend([recovery] * 6)
-    with pytest.raises(asyncio.CancelledError):
-        await coord._listen_signals()
-    assert seen[-2:] == [True, False]
+    for backlog in ([halt, *[recovery] * 8, halt], [recovery] * 8):
+        queue.extend(backlog)
+        with pytest.raises(asyncio.CancelledError):
+            await coord._listen_signals()
+    assert seen == [False, *[True] * 19]
+    clock.now += 60.0
+    for _ in range(6):
+        assert coord.trade_service.is_halted(shard) is True
+        coord._handle_executor_heartbeat(*recovery)
+        clock.now += 2.0
+    assert coord.trade_service.is_halted(shard) is False
 
 
 def test_executor_heartbeat_ignores_invalid_frames(monkeypatch: pytest.MonkeyPatch) -> None:
