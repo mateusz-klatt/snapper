@@ -16,6 +16,7 @@ import json
 import math
 import time
 from collections import OrderedDict
+from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -88,6 +89,7 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.candle_price import candle_mark
+from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
@@ -3422,6 +3424,13 @@ class TraderCoordinator(RegisterableProcess):
         if not active_orders:
             return
         durable_by_cid, ambiguous_cids = await self._load_active_order_lineage(active_orders)
+        lifecycle_by_cid: dict[str, list[VenueEventRow]] = defaultdict(list)
+        if isinstance(self.repository, SQLAlchemyRepository):
+            live_cids = [
+                order["client_order_id"] for order in active_orders if order["exchange"] != "paper"
+            ]
+            for event in await self.repository.get_order_lifecycle_events(live_cids):
+                lifecycle_by_cid[event["client_order_id"] or ""].append(event)
         for db_order in active_orders:
             client_order_id = db_order["client_order_id"]
             await self._recover_active_order_row(
@@ -3429,6 +3438,59 @@ class TraderCoordinator(RegisterableProcess):
                 durable_by_cid.get(client_order_id),
                 client_order_id in ambiguous_cids,
             )
+            if events := lifecycle_by_cid.get(client_order_id):
+                self._restore_terminal_fill_hold(db_order, events, now)
+
+    def _restore_terminal_fill_hold(
+        self, order: OrderRow, events: list[VenueEventRow], now: datetime
+    ) -> None:
+        """Recover the original terminal deadline and count only replayed fill deltas."""
+        client_id = order["client_order_id"]
+        engine = self._find_engine_by_pending_client_order_id(client_id)
+        if engine is None:
+            return
+        scoped = [
+            event
+            for event in events
+            if event["exchange_order_id"] == order["exchange_order_id"]
+            and event["shard_key"] == engine._shard_key
+            and event["wallet_public_id"] == engine.wallet_public_id
+        ]
+        terminal = next(
+            (
+                event
+                for event in scoped
+                if event["event_type"] == "order_terminal"
+                and is_positive_finite(event["cum_fill_size"])
+            ),
+            None,
+        )
+        if terminal is None:
+            return
+        self._retire_rearmable_cid(client_id)
+        engine._pending_booked_quantity = self._recovered_order_booked_quantity(engine, scoped)
+        if engine.hold_terminal_fill(client_id, terminal["cum_fill_size"]):
+            elapsed = max(0.0, (now - terminal["received_at"]).total_seconds())
+            engine._in_flight_since = time.monotonic() - elapsed
+        else:
+            engine.clear_pending_intent(client_id)
+
+    @staticmethod
+    def _recovered_order_booked_quantity(
+        engine: TradingEngineService, events: list[VenueEventRow]
+    ) -> Decimal:
+        """Sum scoped, deduplicated venue deltas whose aliases survived engine replay."""
+        booked = Decimal(0)
+        counted: set[str] = set()
+        for event in events:
+            quantity = event["fill_size"]
+            if event["event_type"] != "fill_observed" or not is_positive_finite(quantity):
+                continue
+            aliases = {alias for alias in (event["exec_id"], event["trade_id"]) if alias}
+            if not counted.intersection(aliases) and aliases.intersection(engine.seen_exec_ids):
+                booked += Decimal(str(quantity))
+            counted.update(aliases)
+        return booked
 
     async def _load_active_order_lineage(
         self, active_orders: list[OrderRow]
@@ -4817,6 +4879,10 @@ class TraderCoordinator(RegisterableProcess):
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
+        terminal_wait = (
+            engine.pending_client_order_id == fill.client_order_id
+            and getattr(engine, "pending_terminal_quantity", None) is not None
+        )
         applied = engine.apply_fill(
             engine_fill, contract_size=venue_event.get("linear_contract_size")
         )
@@ -4828,6 +4894,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"(pos={engine.position_qty:.6f}, status={fill.status})"
             )
             await self._sync_fill_to_trade_service(fill, engine, venue_event)
+            if terminal_wait and engine.pending_client_order_id != fill.client_order_id:
+                self._forget_terminal_order_route(fill.client_order_id)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
@@ -4860,6 +4928,8 @@ class TraderCoordinator(RegisterableProcess):
         self, parsed: ParsedOrderTopic, order_status: OrderData
     ) -> None:
         """Clear in-flight intent for a rejected submit status."""
+        if order_status.client_order_id in self._rearm_retired_cids:
+            return
         for engine in self.engines.values():
             if engine.clear_pending_intent(order_status.client_order_id):
                 logger.info(
@@ -5107,15 +5177,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"!= payload event '{order_event.event}', dropping message"
             )
             return
-        if parsed.suffix in ("cancelled", "expired"):
-            self._retire_rearmable_cid(order_event.client_order_id)
-            for engine in self.engines.values():
-                if engine.clear_pending_intent(order_event.client_order_id):
-                    logger.info(
-                        f"ZMQTrader: Cleared in-flight for {parsed.suffix} order "
-                        f"{order_event.client_order_id} on {parsed.exchange}"
-                    )
-                    break
+        terminal = parsed.suffix in ("cancelled", "expired")
+        route_held = terminal and self._settle_terminal_engine_intent(order_event)
         if parsed.suffix == "rejected":
             logger.info(
                 f"ZMQTrader: Order event [OrderEventData] - {order_event.client_order_id} "
@@ -5127,8 +5190,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"ZMQTrader: Order event - {order_event.client_order_id} {parsed.suffix} "
                 f"{order_event.instrument} on {parsed.exchange}"
             )
-        self._sync_order_event_to_trade_service(order_event, parsed)
-        if parsed.suffix in ("cancelled", "expired"):
+        self._sync_order_event_to_trade_service(order_event, parsed, route_held=route_held)
+        if terminal:
             leg_status = (
                 PairedExecutionLegStatusEnum.CANCELLED.value
                 if parsed.suffix == "cancelled"
@@ -5139,6 +5202,28 @@ class TraderCoordinator(RegisterableProcess):
                 leg_status,
                 order_event.exchange_order_id,
             )
+
+    def _settle_terminal_engine_intent(self, event: OrderEventData) -> bool:
+        """Release the matching guard or retain its route until the fill is booked."""
+        self._retire_rearmable_cid(event.client_order_id)
+        for engine in self.engines.values():
+            if (
+                event.exchange != ExchangeEnum.PAPER
+                and engine.hold_terminal_fill(
+                    event.client_order_id, event.cumulative_filled_quantity
+                )
+                is True
+            ):
+                return True
+            if engine.clear_pending_intent(event.client_order_id):
+                logger.info(
+                    "ZMQTrader: Cleared in-flight for {} order {} on {}",
+                    event.event,
+                    event.client_order_id,
+                    event.exchange,
+                )
+                break
+        return False
 
     async def _sync_fill_to_trade_service(
         self, fill: ExecutionData, engine: TradingEngineService, venue_event: VenueEventRow
@@ -5775,7 +5860,9 @@ class TraderCoordinator(RegisterableProcess):
         }
         self.trade_service.apply_venue_event(venue_event)
 
-    def _sync_order_event_to_trade_service(self, order_event: OrderEventData, parsed: Any) -> None:
+    def _sync_order_event_to_trade_service(
+        self, order_event: OrderEventData, parsed: Any, *, route_held: bool = False
+    ) -> None:
         """Shadow-write order event (cancel/expire) to TradeService.
 
         Maps ZMQ OrderEventData to synthetic VenueEventRow and applies
@@ -5784,6 +5871,7 @@ class TraderCoordinator(RegisterableProcess):
         Args:
             order_event: Order event data from ZMQ.
             parsed: Parsed topic with exchange, instrument, suffix.
+            route_held: Whether the engine still needs the route for outstanding fills.
         """
         if parsed.suffix not in ("cancelled", "expired"):
             return
@@ -5829,8 +5917,13 @@ class TraderCoordinator(RegisterableProcess):
             "received_at": datetime.now(UTC),
         }
         self.trade_service.apply_venue_event(venue_event)
-        self._order_shard_keys.pop(order_event.client_order_id, None)
-        self._order_wallet_map().pop(order_event.client_order_id, None)
+        if not route_held:
+            self._forget_terminal_order_route(order_event.client_order_id)
+
+    def _forget_terminal_order_route(self, client_order_id: str) -> None:
+        """Retire the terminal order's routing and wallet attribution together."""
+        self._order_shard_keys.pop(client_order_id, None)
+        self._order_wallet_map().pop(client_order_id, None)
 
     async def _advance_checkpoint_watermark(
         self,

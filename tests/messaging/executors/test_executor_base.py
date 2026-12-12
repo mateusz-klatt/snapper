@@ -7197,12 +7197,12 @@ async def test_handle_cancellation_records_terminal_venue_event() -> None:
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.insert_order_terminal_once = AsyncMock(return_value=True)
     ex.repository = mock_repo
-    order_req = SimpleNamespace(instrument="BTC-USD", client_order_id="cid-1", strategy_tag=None)
+    order_req = make_order(client_order_id="cid-1", instrument="BTC-USD")
     ex.pending_orders["cid-1"] = base_module.PendingOrderState(
         request=order_req, db_order_id=1, order_public_id="op-1"
     )
     ex.client_by_exchange["ex-1"] = "cid-1"
-    execution = SimpleNamespace(exec_type="canceled", symbol="BTC-USD")
+    execution = SimpleNamespace(exec_type="canceled", symbol="BTC-USD", cum_qty=None)
     result = await ex._handle_cancellation(execution, "ex-1", "cid-1", "kraken")
     assert result is True
     mock_repo.insert_order_terminal_once.assert_awaited_once()
@@ -7228,7 +7228,7 @@ async def test_handle_cancellation_without_pending_uses_execution_symbol() -> No
     mock_repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
     ex.repository = mock_repo
     ex.exchange_client = None
-    execution = SimpleNamespace(exec_type="expired", symbol="ETH-USD")
+    execution = SimpleNamespace(exec_type="expired", symbol="ETH-USD", cum_qty=None)
     result = await ex._handle_cancellation(execution, "ex-99", "cid-99", "kraken")
     assert result is True
     call_dict = mock_repo.insert_order_terminal_once.call_args.args[0]
@@ -15861,3 +15861,90 @@ class TestStreamCancellationEvidenceFirst:
             "kraken",
         )
         assert ex._unrecorded_order_terminal_dropped_cids == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", [False, True])
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_partial_cancel_preserves_order_for_fill_reconciliation(
+    ambiguous: bool, exchange: str
+) -> None:
+    """Verify reconciliation can book a missing REST cancel fill.
+
+    Given: A tracked live order whose cancel result reports a partial fill,
+    When: REST confirms it directly or through an ambiguous-cancel read-back,
+    Then: The active row and correlation survive for reconciliation to book the fill.
+    """
+    ex, repo = _cancel_executor(tracked=True, exchange=exchange)
+    del ex._publish_cancel_event
+    ex.msg_publisher = AsyncMock()
+    pending = ex.pending_orders[_CANCEL_CID]
+    pending.request = pending.request.model_copy(update={"mode": "live"})
+    pending.exchange_order_id = "ex-cancel"
+    pending.oneshot = False
+    snapshot = ExchangeOrderSnapshot(
+        id="ex-cancel",
+        client_order_id=_CANCEL_CID,
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=1.0,
+        price=100.0,
+        status=ExchangeOrderStatusEnum.CANCELED,
+        filled=0.5,
+        remaining=0.5,
+        timestamp=datetime.now(UTC).timestamp(),
+        fee=0.01,
+        fee_currency="USD",
+    )
+    ex.exchange_client.cancel_order.return_value = snapshot
+    if ambiguous:
+        ex.exchange_client.cancel_order.side_effect = AmbiguousOrderCancelError("unknown")
+    ex.exchange_client.get_order = AsyncMock(return_value=snapshot)
+    cancel = _cancel_request(exchange=cast(OrderExchange, exchange))
+    await ex._process_cancel(cancel)
+    terminal = ex.msg_publisher.send.await_args.args[1]
+    assert terminal.cumulative_filled_quantity == 0.5
+    durable_terminal = repo.insert_order_terminal_once.await_args.args[0]
+    assert durable_terminal["cum_fill_size"] == 0.5
+    assert ex.pending_orders[_CANCEL_CID] is pending
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+    if exchange == "kraken_futures":
+        await ex._retry_native_confirmed_terminals(exchange)
+    else:
+        await ex._reconcile_tracked_orders(exchange, {})
+    assert any(
+        isinstance(call.args[1], ExecutionData) for call in ex.msg_publisher.send.await_args_list
+    )
+    assert _CANCEL_CID not in ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "oneshot", "expected"),
+    [("live", False, 0.5), ("live", True, None), ("paper", False, None)],
+)
+async def test_stream_expiry_quantity_only_holds_live_non_journaled_orders(
+    mode: str, oneshot: bool, expected: float | None
+) -> None:
+    """Verify expiry can carry live fill evidence without changing the other paths.
+
+    Given: A stream expiry with a reported gross partial fill,
+    When: A normal live, journaled one-shot, or paper order expires,
+    Then: All emit the terminal immediately and only the normal live order keeps tracking.
+    """
+    ex, _repo = _cancel_executor(tracked=True, exchange="paper" if mode == "paper" else "kraken")
+    ex.msg_publisher = AsyncMock()
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.request = holder.request.model_copy(update={"mode": mode})
+    holder.oneshot = oneshot
+    execution = _stream_execution_update("expired")
+    execution.cum_qty = 0.5
+    await ex._process_execution(execution)
+    topic, terminal = ex.msg_publisher.send.await_args.args
+    assert topic.endswith(".expired")
+    assert terminal.cumulative_filled_quantity == expected
+    assert ("cumulative_filled_quantity" in terminal.publish_to(topic).decode()) == (
+        expected is not None
+    )
+    assert (_CANCEL_CID in ex.pending_orders) == (expected is not None)

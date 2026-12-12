@@ -47,6 +47,8 @@ from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
+from snapper.core.numeric import covers_fill_quantity
+from snapper.core.numeric import is_positive_finite
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -315,6 +317,7 @@ class TradingEngineService:
     """
 
     IN_FLIGHT_TIMEOUT: float = 60.0
+    TERMINAL_FILL_TIMEOUT: float = 420.0
 
     instrument: str
     execution_socket: MessagePublisher
@@ -397,6 +400,8 @@ class TradingEngineService:
         self.order_in_flight = False
         self.last_sizing_refusal_reason = None
         self._pending_client_order_id: str | None = None
+        self._pending_booked_quantity = Decimal(0)
+        self.pending_terminal_quantity: float | None = None
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
         self._in_flight_since: float | None = None
         self._pending_unknown = False
@@ -451,6 +456,8 @@ class TradingEngineService:
         if previous == value:
             return
         self._pending_client_order_id = value
+        self._pending_booked_quantity = Decimal(0)
+        self.pending_terminal_quantity = None
         listener = getattr(self, "pending_coid_listener", None)
         if listener is not None:
             listener(previous, value)
@@ -496,9 +503,9 @@ class TradingEngineService:
     def _check_in_flight_timeout(self) -> None:
         """Clear in-flight guard if timeout has elapsed.
 
-        Called before processing new signals. If the configured timeout
-        has passed since the order was sent, logs a warning and clears
-        the guard so new signals can be processed.
+        Called before processing new signals. A confirmed terminal gap
+        gets a reconciliation window and an error log on release. The
+        ordinary in-flight window elapses with a warning.
 
         EXCEPTION: when the pending order's submit outcome
         is UNKNOWN (``_pending_unknown``), the guard is NEVER cleared on
@@ -511,8 +518,12 @@ class TradingEngineService:
         if not self.order_in_flight or self._in_flight_since is None:
             return
         elapsed = time.monotonic() - self._in_flight_since
-        if elapsed > self.IN_FLIGHT_TIMEOUT:
-            if self._pending_unknown:
+        terminal_quantity = getattr(self, "pending_terminal_quantity", None)
+        timeout = (
+            self.IN_FLIGHT_TIMEOUT if terminal_quantity is None else self.TERMINAL_FILL_TIMEOUT
+        )
+        if elapsed > timeout:
+            if self._pending_unknown and terminal_quantity is None:
                 logger.error(
                     f"Order {self.pending_client_order_id} in-flight timeout "
                     f"after {elapsed:.1f}s for {self.instrument} but submit state "
@@ -520,6 +531,17 @@ class TradingEngineService:
                     f"verification resolves)"
                 )
                 return
+            if terminal_quantity is not None:
+                logger.error(
+                    "Terminal fill booking timed out for {} on {} after {:.1f}s "
+                    "(booked {}, venue reported {}); reopening signal admission "
+                    "with a potentially stale position so protective exits can retry",
+                    self.pending_client_order_id,
+                    self.instrument,
+                    elapsed,
+                    self._pending_booked_quantity,
+                    terminal_quantity,
+                )
             logger.warning(
                 f"Order {self.pending_client_order_id} in-flight timeout "
                 f"after {elapsed:.1f}s for {self.instrument}, clearing guard"
@@ -573,8 +595,8 @@ class TradingEngineService:
 
         Uses delta fields (last_size/last_price) for booking. Duplicate
         fills are detected by exec_id/trade_id and silently dropped.
-        Clears order_in_flight only when the fill matches the current
-        pending order and status is 'filled' (complete).
+        Clears the matching order's guard on a complete fill or when
+        booked deltas cover the venue's reported terminal quantity.
 
         Args:
             fill: Execution event with delta fill data.
@@ -626,14 +648,53 @@ class TradingEngineService:
             self.entry_price = (
                 old_abs * self.entry_price + position_size * fill.last_price
             ) / new_abs
-        if (
-            fill.client_order_id == self.pending_client_order_id
-            and fill.status == FillStatusEnum.FILLED
-        ):
-            self.order_in_flight = False
-            self.pending_client_order_id = None
-            self._in_flight_since = None
-            self._pending_unknown = False
+        if fill.client_order_id == self.pending_client_order_id:
+            self._book_pending_fill(fill)
+        return True
+
+    def _book_pending_fill(self, fill: ExecutionData) -> None:
+        """Track the gross delta actually booked, including fills received before a terminal."""
+        quantity = self.pending_terminal_quantity
+        if self.exchange != ExchangeEnum.PAPER and is_positive_finite(fill.last_size):
+            self._pending_booked_quantity += Decimal(str(fill.last_size))
+        if quantity is None:
+            complete = fill.status == FillStatusEnum.FILLED
+        else:
+            complete = covers_fill_quantity(float(self._pending_booked_quantity), quantity)
+        if complete:
+            self.clear_pending_intent(fill.client_order_id)
+
+    def hold_terminal_fill(self, client_order_id: str, reported_quantity: float | None) -> bool:
+        """Hold this order's guard and route while its venue-reported fill is unbooked.
+
+        The seven-minute window gives the executor's minute reconciliation
+        loop room to exhaust its five fee-source deferrals and publish a
+        correction. Duplicate terminals preserve the first deadline.
+
+        Args:
+            client_order_id: Terminal order's client id.
+            reported_quantity: Gross terminal quantity in venue units, when known.
+
+        Returns:
+            Whether the matching order still needs to book a terminal fill.
+        """
+        if client_order_id != self.pending_client_order_id:
+            return False
+        quantity = max(self.pending_terminal_quantity or 0.0, reported_quantity or 0.0)
+        if covers_fill_quantity(float(self._pending_booked_quantity), quantity):
+            return False
+        if self.pending_terminal_quantity is None:
+            self._in_flight_since = time.monotonic()
+            logger.warning(
+                "Holding signal admission for terminal order {} on {} until its fill is booked "
+                "(booked {}, venue reported {})",
+                client_order_id,
+                self.instrument,
+                self._pending_booked_quantity,
+                quantity,
+            )
+        self.pending_terminal_quantity = quantity
+        self._pending_unknown = False
         return True
 
     def clear_pending_intent(self, client_order_id: str) -> bool:
