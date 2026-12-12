@@ -48,6 +48,9 @@ from snapper.application.market_data_watchdog.watchdog import ENV_VARS as MARKET
 from snapper.application.notify.portfolio_drift_recovery import (
     ENV_VARS as PORTFOLIO_DRIFT_RECOVERY_ENV_VARS,
 )
+from snapper.application.notify.rules.critical_system_error import (
+    ENV_VARS as CRITICAL_SYSTEM_ERROR_ENV_VARS,
+)
 from snapper.application.portfolio.pnl_carry import ENV_VARS as PNL_CARRY_ENV_VARS
 from snapper.application.portfolio.pnl_snapshotter_config import (
     ENV_VARS as PNL_SNAPSHOTTER_ENV_VARS,
@@ -128,6 +131,7 @@ KNOWN_ENV_KEYS: frozenset[str] = (
     | AI_RESEARCH_TRIGGER_ENV_VARS
     | AI_REVIEW_MAINTENANCE_ENV_VARS
     | TRADE_INTEGRITY_ENV_VARS
+    | CRITICAL_SYSTEM_ERROR_ENV_VARS
     | DELEGATE_PROFILE_ENV_VARS
     | DB_ENGINE_ENV_VARS
     | DB_STATS_ENV_VARS
