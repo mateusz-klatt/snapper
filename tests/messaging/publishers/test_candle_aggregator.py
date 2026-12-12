@@ -783,6 +783,23 @@ class TestSuspendAcrossFeedBreak:
         emitted = agg.flush(_at_s(10, 11, 30))
         assert [bar.interval_begin for _label, bar in emitted] == []
 
+    def test_break_reports_every_window_it_voided(self) -> None:
+        """The caller learns exactly which windows the live path can no longer emit.
+
+        Given an ended but unsealed window and an open window without a bucket,
+        When a break is recorded in the middle of the open window, and again
+            exactly on a window boundary,
+        Then the first break reports both windows and the second reports none.
+        """
+        agg = CandleAggregator(["5m"], live_epoch=_at(10, 0), forward_fill=True)
+        for minute in range(6):
+            agg.fold(_candle("A", _at(10, minute), close=50.0))
+        assert agg.suspend_across_feed_break(_at(10, 7)) == [
+            ("A", "5m", _at(10, 0)),
+            ("A", "5m", _at(10, 5)),
+        ]
+        assert agg.suspend_across_feed_break(_at(10, 10)) == []
+
     def test_fill_resumes_only_after_a_fresh_real_bar(self) -> None:
         """Self-healing: the first real bar after the break re-seeds the carry.
 

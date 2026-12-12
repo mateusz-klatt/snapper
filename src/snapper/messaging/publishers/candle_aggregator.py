@@ -548,7 +548,7 @@ class CandleAggregator:
         """
         self._live_epoch_ts = int(self._floor(epoch, 60).timestamp())
 
-    def suspend_across_feed_break(self, resumed_at: datetime) -> None:
+    def suspend_across_feed_break(self, resumed_at: datetime) -> list[tuple[str, str, datetime]]:
         """Re-arm the live epoch after a feed break, failing closed.
 
         Until this existed, :meth:`set_live_epoch` had exactly ONE caller —
@@ -590,16 +590,43 @@ class CandleAggregator:
         Args:
             resumed_at: When live consumption resumed. Floored to the minute
                 by :meth:`set_live_epoch`.
+
+        Returns:
+            The ``(symbol, timeframe, window_begin)`` of every window this break
+            voided, in stable order. The live path can no longer emit them.
         """
         self.set_live_epoch(resumed_at)
         epoch = self._live_epoch_ts
-        for key in [k for k in self._buckets if k[2] < epoch]:
+        voided = {key for key in self._buckets if key[2] < epoch}
+        for key in voided:
             del self._buckets[key]
+        voided |= self._open_windows_before_epoch()
         self._last_close.clear()
         self._last_close_author.clear()
         self._last_real_window.clear()
         self._held_certifications.clear()
         self._certified_through_ts = None
+        return [
+            (symbol, timeframe, datetime.fromtimestamp(begin_ts, UTC))
+            for symbol, timeframe, begin_ts in sorted(voided)
+        ]
+
+    def _open_windows_before_epoch(self) -> set[tuple[str, str, int]]:
+        """Return each observed symbol's windows that contain the live epoch mid-window.
+
+        Covers a window whose only minutes were still held, or were dropped by an
+        earlier break, so that no bucket represented it at the break.
+
+        Returns:
+            ``(symbol, timeframe, window_begin)`` keys with UNIX window starts.
+        """
+        windows: set[tuple[str, str, int]] = set()
+        epoch = datetime.fromtimestamp(self._live_epoch_ts, UTC)
+        for timeframe, width in self._tf_seconds.items():
+            begin_ts = int(self._floor(epoch, width).timestamp())
+            if begin_ts < self._live_epoch_ts:
+                windows.update((symbol, timeframe, begin_ts) for symbol in self._watermark)
+        return windows
 
     def timeframe_seconds(self, timeframe: str) -> int:
         """Return the width in seconds of a configured higher timeframe.
