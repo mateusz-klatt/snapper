@@ -9261,17 +9261,23 @@ class TestFeedHealthFlush:
 
     @pytest.mark.asyncio
     async def test_flush_swallows_exception(self) -> None:
-        """A repository error during flush is logged and swallowed, not raised."""
+        """A swallowed repository error stays visible until a flush succeeds."""
         pub = self._pub_with_settings()
         mono_now = monotonic()
         entry = self._entry(requested_at=mono_now)
         pub._exchange_client = SimpleNamespace(
             subscription_health_snapshot=lambda: {(entry.channel, entry.symbol): entry}
         )
-        upsert = AsyncMock(side_effect=RuntimeError("db down"))
+        upsert = AsyncMock(side_effect=[*[RuntimeError("db down")] * 3, None])
         pub.repository = SimpleNamespace(upsert_instrument_feed_health=upsert)
         await pub._flush_feed_health()
-        upsert.assert_awaited_once()
+        await pub._flush_feed_health()
+        assert pub._flush_errors["feed_health"] == 0
+        await pub._flush_feed_health()
+        assert pub._flush_errors["feed_health"] == 3
+        await pub._flush_feed_health()
+        assert pub._flush_errors["feed_health"] == 0
+        assert upsert.await_count == 4
 
     @pytest.mark.asyncio
     async def test_flush_loop_invokes_flush_then_stops(self) -> None:
