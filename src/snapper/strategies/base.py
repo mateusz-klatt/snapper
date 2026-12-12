@@ -332,6 +332,18 @@ class BaseStrategy(ABC):
         self._system_router = SystemMessageRouter(self)
 
     @property
+    def degraded_reason(self) -> str | None:
+        """Report a condition that needs operator attention.
+
+        A non-``None`` reason raises an otherwise healthy strategy heartbeat
+        to WARNING, which the system-degradation alert pages on.
+
+        Returns:
+            The condition, or ``None`` by default.
+        """
+        return None
+
+    @property
     def order_base_qty(self) -> Decimal | None:
         """Return the validated base-asset target quantity when configured.
 

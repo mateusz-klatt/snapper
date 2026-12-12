@@ -3,42 +3,64 @@
 The live variant of :class:`snapper.strategies.heartbeat_consult.HeartbeatConsult`
 for a small owner-capped account. The decision rule is deliberately simple:
 
-- **Entry.** While flat, every new completed candle opens one CONSULT round
-  proposing a long of the configured lot (``order_base_qty``). Only a
-  ``RESOLVED_APPROVED`` outcome emits the entry. Rejected, timed-out,
+- **Entry.** While the wallet is empty, every new completed candle opens one
+  CONSULT round proposing a long of the configured lot (``order_base_qty``).
+  Only a ``RESOLVED_APPROVED`` outcome emits the entry. Rejected, timed-out,
   superseded and failed rounds are a VETO: the window is skipped and the
-  strategy never falls through to a non-AI decision.
-- **Notional ceiling.** Before emitting, the strategy multiplies the lot by
-  the consulted close and refuses the entry when the result exceeds
-  ``max_entry_notional`` (quote currency; EUR for the default ``BTC-EUR``
-  pair). This is a strategy-side guard only. The authoritative per-order,
-  wallet-exposure and drawdown limits are enforced server-side by trade
-  admission and the live kill switch, not here.
-- **Exit.** Risk-reducing exits never wait for AI approval. While long,
-  each new window counts one bar held, and the strategy emits a flat
-  target when the hold reaches ``max_hold_bars`` or the close falls
-  ``stop_loss_pct`` percent below the entry close.
-- **Restart reconciliation.** The first window after construction or
-  :meth:`reset` emits a flat target before any consult. An entry is an
-  absolute target, so a flat target from an already-flat book is a no-op,
-  while a position orphaned by a restart is closed instead of being held
-  with no exit timer.
+  strategy never falls through to a non-AI decision. An approval is also
+  discarded when a newer window arrived during the consult, when the wallet
+  stopped being empty, or when there is no fresh price.
+- **Notional ceiling.** The entry is refused when the lot at the fresh price
+  exceeds ``max_entry_notional`` (quote currency; EUR for the default
+  ``BTC-EUR`` pair). This is a strategy-side guard only. The authoritative
+  per-order, wallet-exposure and drawdown limits are enforced server-side by
+  trade admission and the live kill switch, not here.
+- **Wallet guard.** A background loop re-reads the wallet's positions, its
+  working orders and the newest one-minute price every
+  ``GUARD_INTERVAL_SECONDS``. Exits belong to this loop, so a late or missing
+  input candle can neither delay nor skip one. Local state only carries the
+  entry time and price; it never decides on its own that the wallet is flat.
+  The position read is the projection of recorded venue fills, so inventory
+  moved outside the application is covered by portfolio reconciliation and
+  wallet admission, not by this module.
+- **Exit.** Risk-reducing exits never wait for AI approval. The guard emits a
+  flat target once the position is ``max_hold_hours`` old or the fresh price
+  is ``stop_loss_pct`` percent below the entry. The exit then stays latched
+  and is re-asserted on every pass until the wallet shows no position and no
+  working order on the instrument, because the engine drops a signal while
+  another order is in flight. A lot the strategy does not remember opening,
+  for example a late fill or one left by a restart, is closed the same way.
+- **Dedicated wallet.** A flat target applies to the whole wallet position,
+  so the strategy needs a wallet of its own. It refuses to arm while the
+  wallet holds any other position, any open order, or more than one lot.
+  The same inventory appearing later blocks entries but never the exit of a
+  tracked position.
 
-Entry state is assumed from emission: a signal refused downstream (for
-example by trade admission) still arms the exit timer, whose flat target is
-then a harmless no-op.
+Blocked arming, unreadable inventory, a missing price while holding and an
+exit that does not settle are reported through
+:attr:`HeartbeatConsultLive.degraded_reason`, which turns the strategy
+heartbeat to WARNING and pages the operators through the existing
+system-degradation alert.
 """
 
+import asyncio
+import contextlib
 import math
+from dataclasses import dataclass
+from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import ClassVar
 
 from loguru import logger
 
+from snapper.application.ai_review.service import AiReviewDecisionOutcome
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.repository import get_repository
 from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import StrategyConfig
 from snapper.strategies.base import StrategySignal
@@ -49,22 +71,96 @@ from snapper.strategies.heartbeat_consult import DEFAULT_MACRO_CONTRACT_SYMBOL
 from snapper.strategies.heartbeat_consult import DEFAULT_MACRO_STALE_AFTER_MINUTES
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
 
-DEFAULT_MAX_HOLD_BARS = 24
-"""Default hold before the time exit; one day on the default 1h input."""
+DEFAULT_MAX_HOLD_HOURS = 24
+"""Default wall-clock hold before the time exit."""
 
-MIN_MAX_HOLD_BARS = 1
-MAX_MAX_HOLD_BARS = 720
+MIN_MAX_HOLD_HOURS = 1
+MAX_MAX_HOLD_HOURS = 720
+
+GUARD_INTERVAL_SECONDS = 60.0
+"""Pause between wallet guard passes, which bounds the exit reaction time."""
+
+PRICE_TIMEFRAME = "1m"
+PRICE_LOOKBACK = timedelta(days=1)
+
+PRICE_MAX_AGE = timedelta(minutes=5)
+"""Oldest candle open that still counts as a fresh price.
+
+One-minute candles normally land 73 to 85 seconds after they open and at
+worst a few minutes after.
+"""
+
+ENTRY_SETTLE_GRACE = timedelta(minutes=10)
+"""How long an entry that shows nothing in the wallet is still tracked."""
+
+INVENTORY_CLOCK_SKEW = timedelta(minutes=1)
+"""Read horizon slack, so a row stamped by a fast clock is not missed."""
+
+EXIT_ALERT_ATTEMPTS = 3
+"""Flat targets emitted before an unsettled exit is reported."""
+
+LOT_TOLERANCE = Decimal("0.000001")
+"""Relative slack for float noise in projected position quantities."""
 
 DEFAULT_STOP_LOSS_PCT = 3.0
-"""Default close-based stop below the entry close, in percent."""
+"""Default stop below the entry price, in percent."""
 
 MAX_STOP_LOSS_PCT = 50.0
 
-DEFAULT_MAX_ENTRY_NOTIONAL = 25.0
-"""Default strategy-side entry ceiling in quote currency (EUR on BTC-EUR)."""
+DEFAULT_MAX_ENTRY_NOTIONAL = 20.0
+"""Default strategy-side entry ceiling in quote currency (EUR on BTC-EUR).
+
+Kept below the 25 EUR server-side order cap so that a price rise while
+holding does not push the closing order over that cap.
+"""
 
 DEFAULT_ORDER_BASE_QTY = 0.0004
 """Default BTC lot; about 18 EUR at a 45,000 EUR price."""
+
+
+@dataclass(frozen=True, slots=True)
+class WalletInventory:
+    """What the strategy's wallet holds at one point in time.
+
+    Attributes:
+        quantity: Signed live position on the traded instrument.
+        average_price: Average entry price of that position, when known.
+        working: Whether the traded instrument has a working order.
+        foreign: Descriptions of positions and orders on anything else.
+    """
+
+    quantity: Decimal
+    average_price: float | None
+    working: bool
+    foreign: tuple[str, ...]
+
+    @property
+    def empty(self) -> bool:
+        """Report whether the traded instrument is fully settled.
+
+        Returns:
+            True with no position and no working order on the instrument.
+        """
+        return self.quantity == 0 and not self.working
+
+
+@dataclass(slots=True)
+class TrackedEntry:
+    """An entry the strategy is responsible for closing.
+
+    Attributes:
+        price: Filled average price, or the reference price until it fills.
+        opened_at: When the entry was emitted or the lot was adopted.
+        filled: Whether the wallet has shown a position since.
+        exit_reason: Latched exit reason, or ``None`` while holding.
+        exit_attempts: Flat targets emitted for this exit.
+    """
+
+    price: float | None
+    opened_at: datetime
+    filled: bool = False
+    exit_reason: str | None = None
+    exit_attempts: int = 0
 
 
 def _int_param(name: str, value: object, low: int, high: int) -> int:
@@ -135,7 +231,7 @@ def _positive_float_param(name: str, value: object, high: float | None = None) -
             "ai_review_deadline_seconds": DEFAULT_CONSULT_DEADLINE_SECONDS,
             "macro_contract_symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
             "macro_stale_after_minutes": DEFAULT_MACRO_STALE_AFTER_MINUTES,
-            "max_hold_bars": DEFAULT_MAX_HOLD_BARS,
+            "max_hold_hours": DEFAULT_MAX_HOLD_HOURS,
             "stop_loss_pct": DEFAULT_STOP_LOSS_PCT,
             "max_entry_notional": DEFAULT_MAX_ENTRY_NOTIONAL,
         },
@@ -146,8 +242,8 @@ class HeartbeatConsultLive(HeartbeatConsult):
 
     Attributes:
         lot: Exact configured base quantity for every entry.
-        max_hold_bars: Bars held before the time exit.
-        stop_loss_pct: Close-based stop distance below the entry, in percent.
+        max_hold_hours: Wall-clock hours held before the time exit.
+        stop_loss_pct: Stop distance below the entry, in percent.
         max_entry_notional: Strategy-side entry ceiling in quote currency.
     """
 
@@ -163,7 +259,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
 
         Raises:
             ValueError: Paper exchange, not exactly one output, missing lot,
-                or an invalid ``max_hold_bars``, ``stop_loss_pct`` or
+                or an invalid ``max_hold_hours``, ``stop_loss_pct`` or
                 ``max_entry_notional``.
         """
         super().__init__(config)
@@ -178,11 +274,11 @@ class HeartbeatConsultLive(HeartbeatConsult):
         if lot is None:
             raise ValueError(f"Strategy {config.name}: HeartbeatConsultLive needs order_base_qty")
         self.lot: Decimal = lot
-        self.max_hold_bars = _int_param(
-            "max_hold_bars",
-            self.params.get("max_hold_bars", DEFAULT_MAX_HOLD_BARS),
-            MIN_MAX_HOLD_BARS,
-            MAX_MAX_HOLD_BARS,
+        self.max_hold_hours = _int_param(
+            "max_hold_hours",
+            self.params.get("max_hold_hours", DEFAULT_MAX_HOLD_HOURS),
+            MIN_MAX_HOLD_HOURS,
+            MAX_MAX_HOLD_HOURS,
         )
         self.stop_loss_pct = _positive_float_param(
             "stop_loss_pct",
@@ -194,22 +290,58 @@ class HeartbeatConsultLive(HeartbeatConsult):
             self.params.get("max_entry_notional", DEFAULT_MAX_ENTRY_NOTIONAL),
         )
         self.consult_signal_strength = float(lot)
-        self._reconciled = False
-        self._entry_price: float | None = None
-        self._bars_held = 0
-        self._last_held_open_at: datetime | None = None
+        self._armed = False
+        self._window_open_at: datetime | None = None
+        self._entry: TrackedEntry | None = None
+        self._degraded_reason: str | None = None
+        self._wallet_lock = asyncio.Lock()
+        self._guard_task: asyncio.Task[None] | None = None
 
     @property
     def in_position(self) -> bool:
-        """Report the strategy's position state.
+        """Report whether an entry is being tracked.
 
         Returns:
-            Whether the strategy believes it holds its configured lot.
+            True from just before an entry is emitted, or a leftover lot is
+            adopted, until the wallet is read back empty.
         """
-        return self._entry_price is not None
+        return self._entry is not None
+
+    @property
+    def degraded_reason(self) -> str | None:
+        """Report why the strategy needs operator attention.
+
+        Returns:
+            The blocking condition, or ``None`` while operating normally.
+        """
+        return self._degraded_reason
+
+    async def start(self) -> None:
+        """Start the strategy, then its wallet guard."""
+        await super().start()
+        self._guard_task = asyncio.create_task(self._guard_loop())
+
+    async def stop(self) -> None:
+        """Stop the wallet guard before the publisher it emits through."""
+        task = self._guard_task
+        self._guard_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await super().stop()
+
+    async def _guard_loop(self) -> None:
+        """Check the wallet at a fixed cadence for as long as the strategy runs."""
+        while self._running:
+            try:
+                await self._check_wallet()
+            except Exception as exc:
+                self._set_degraded(f"wallet guard failed: {exc}")
+            await asyncio.sleep(GUARD_INTERVAL_SECONDS)
 
     async def on_candle(self, instrument: str, candle: CandleData) -> StrategySignal | None:
-        """Reconcile, manage the open position, or consult for an entry.
+        """Consult once per completed window while the wallet is empty.
 
         Args:
             instrument: The instrument symbol from the candle topic.
@@ -219,75 +351,252 @@ class HeartbeatConsultLive(HeartbeatConsult):
             Always ``None``; every signal is emitted directly so the
             AI-review attribution stays on entries.
         """
-        if not self._reconciled:
-            self._reconciled = True
-            self._last_consult_open_at = candle.open_at
-            await self._emit_flat(instrument, candle, "start flat (restart reconcile)")
+        if not candle.complete:
             return None
-        if self.in_position:
-            await self._manage_position(instrument, candle)
+        if self._window_open_at is not None and candle.open_at <= self._window_open_at:
+            return None
+        self._window_open_at = candle.open_at
+        if not self._can_enter(await self._check_wallet()):
             return None
         return await super().on_candle(instrument, candle)
 
-    def _exit_reason(self, candle: CandleData) -> str | None:
-        """Return why the open position must close on this candle, if at all.
+    def _can_enter(self, inventory: WalletInventory | None) -> bool:
+        """Decide whether the wallet admits a new entry.
 
         Args:
-            candle: The newest completed candle.
+            inventory: The wallet inventory, or ``None`` when unreadable.
+
+        Returns:
+            True only for an armed, untracked and completely empty wallet.
+        """
+        if inventory is None or not self._armed or self.in_position:
+            return False
+        return inventory.empty and not inventory.foreign
+
+    async def _check_wallet(self) -> WalletInventory | None:
+        """Run one guard pass: arm, settle or adopt, then apply the exit rules.
+
+        Returns:
+            The inventory this pass acted on, or ``None`` when unreadable.
+        """
+        async with self._wallet_lock:
+            now = datetime.now(UTC)
+            inventory = await self._read_inventory(now)
+            problem = self._inventory_problem(inventory)
+            if not self._armed:
+                if problem is not None:
+                    self._set_degraded(f"refusing to arm: {problem}")
+                    return inventory
+                self._armed = True
+                logger.info(f"Strategy {self.name}: armed on a dedicated wallet")
+            if inventory is not None:
+                self._sync_entry(inventory, now)
+            if self._entry is not None:
+                problem = await self._manage_entry(self._entry, now) or problem
+            self._set_degraded(problem)
+            return inventory
+
+    async def _read_inventory(self, now: datetime) -> WalletInventory | None:
+        """Read every position and working order of the configured wallet.
+
+        Args:
+            now: Current time.
+
+        Returns:
+            The wallet inventory, or ``None`` when it cannot be read.
+        """
+        wallet = self.config.wallet_public_id
+        own = (self.outputs[0], str(self.exchange))
+        try:
+            repo = get_repository(get_bootstrap_settings().db_url)
+            positions = await repo.get_positions(
+                now + INVENTORY_CLOCK_SKEW, wallet_public_ids=[wallet]
+            )
+            orders = await repo.get_active_orders_for_recovery(None, now, wallet)
+        except Exception as exc:
+            logger.warning(f"Strategy {self.name}: wallet inventory unavailable — {exc}")
+            return None
+        quantity = Decimal(0)
+        average_price: float | None = None
+        foreign: list[str] = []
+        for row in positions:
+            size = Decimal(str(row["quantity"]))
+            if abs(size) <= self.lot * LOT_TOLERANCE:
+                continue
+            if (row["instrument"], row["exchange"]) == own:
+                quantity += size
+                average_price = row["average_price"]
+            else:
+                foreign.append(f"position {row['exchange']}:{row['instrument']}")
+        own_orders = [row for row in orders if (row["instrument"], row["exchange"]) == own]
+        foreign.extend(
+            f"order {row['exchange']}:{row['instrument']}"
+            for row in orders
+            if (row["instrument"], row["exchange"]) != own
+        )
+        return WalletInventory(quantity, average_price, bool(own_orders), tuple(foreign))
+
+    def _inventory_problem(self, inventory: WalletInventory | None) -> str | None:
+        """Describe why the wallet is not exclusively this strategy's.
+
+        Args:
+            inventory: The wallet inventory, or ``None`` when unreadable.
+
+        Returns:
+            The problem, or ``None`` for a wallet holding at most one lot.
+        """
+        if inventory is None:
+            return "wallet inventory unavailable"
+        if inventory.foreign:
+            return f"wallet is not dedicated: {', '.join(inventory.foreign)}"
+        if inventory.quantity != 0 and not self._is_own_lot(inventory.quantity):
+            return f"unexpected position size {inventory.quantity} for lot {self.lot}"
+        if inventory.working and not self.in_position:
+            return "open order on the traded instrument that the strategy is not tracking"
+        return None
+
+    def _is_own_lot(self, quantity: Decimal) -> bool:
+        """Tell a long of at most one lot from anything the strategy cannot own.
+
+        Args:
+            quantity: Signed position quantity.
+
+        Returns:
+            True for a positive quantity up to the lot, allowing float noise.
+        """
+        return 0 < quantity <= self.lot * (1 + LOT_TOLERANCE)
+
+    def _set_degraded(self, reason: str | None) -> None:
+        """Record the attention state and log each change once.
+
+        Args:
+            reason: The blocking condition, or ``None`` when clear.
+        """
+        if reason is not None and reason != self._degraded_reason:
+            logger.warning(f"Strategy {self.name}: degraded — {reason}")
+        self._degraded_reason = reason
+
+    def _sync_entry(self, inventory: WalletInventory, now: datetime) -> None:
+        """Reconcile the tracked entry with what the wallet really holds.
+
+        An entry that never showed a position stays tracked for
+        ``ENTRY_SETTLE_GRACE``, since its order may still be on its way. A fill
+        landing even later is adopted as an unmanaged lot and closed.
+
+        Args:
+            inventory: The wallet inventory.
+            now: Current time.
+        """
+        entry = self._entry
+        if entry is None:
+            if self._is_own_lot(inventory.quantity):
+                self._entry = TrackedEntry(
+                    price=inventory.average_price,
+                    opened_at=now,
+                    filled=True,
+                    exit_reason="unmanaged position",
+                )
+            return
+        if inventory.quantity != 0:
+            entry.filled = True
+            entry.price = inventory.average_price or entry.price
+            return
+        if inventory.working or not (entry.filled or now - entry.opened_at >= ENTRY_SETTLE_GRACE):
+            return
+        outcome = "position closed" if entry.filled else "entry left no position"
+        logger.info(f"Strategy {self.name}: {outcome} (exit: {entry.exit_reason})")
+        self._entry = None
+
+    async def _latest_price(self, now: datetime) -> tuple[float, bool] | None:
+        """Read the newest recorded one-minute close of the traded instrument.
+
+        Args:
+            now: Current time.
+
+        Returns:
+            The close and whether it is fresh, or ``None`` without any price.
+        """
+        try:
+            repo = get_repository(get_bootstrap_settings().db_url)
+            rows = await repo.get_candles(
+                self.outputs[0],
+                PRICE_TIMEFRAME,
+                now - PRICE_LOOKBACK,
+                now,
+                self.exchange,
+                now,
+                limit=1,
+                order="desc",
+            )
+        except Exception as exc:
+            logger.warning(f"Strategy {self.name}: price unavailable — {exc}")
+            return None
+        if not rows:
+            return None
+        return float(rows[0]["close"]), now - rows[0]["open_at"] <= PRICE_MAX_AGE
+
+    async def _manage_entry(self, entry: TrackedEntry, now: datetime) -> str | None:
+        """Apply the exit rules, or re-assert an exit that has not settled.
+
+        The exit latches before the emit, so a failed or dropped flat target
+        is repeated on the next pass. The time exit works without a fresh
+        price; only the stop needs one.
+
+        Args:
+            entry: The tracked entry.
+            now: Current time.
+
+        Returns:
+            The condition to report, or ``None`` when all is well.
+        """
+        latest = await self._latest_price(now)
+        if entry.exit_reason is None:
+            entry.exit_reason = self._exit_rule(entry, latest, now)
+        if entry.exit_reason is None:
+            stop_armed = latest is not None and latest[1]
+            return None if stop_armed else "no fresh price for the stop"
+        price = entry.price if latest is None else latest[0]
+        if price is None:
+            return f"exit has no reference price: {entry.exit_reason}"
+        entry.exit_attempts += 1
+        instrument = self.outputs[0]
+        logger.info(
+            f"Strategy {self.name}: flat target for {instrument} — {entry.exit_reason} "
+            f"(attempt {entry.exit_attempts})"
+        )
+        await self.emit_signal(self.emit_flat(instrument, entry.exit_reason, price, now))
+        if entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
+            return f"exit not settled after {entry.exit_attempts} attempts: {entry.exit_reason}"
+        return None
+
+    def _exit_rule(
+        self, entry: TrackedEntry, latest: tuple[float, bool] | None, now: datetime
+    ) -> str | None:
+        """Return why the tracked position must close now, if at all.
+
+        Args:
+            entry: The tracked entry.
+            latest: Newest price and whether it is fresh.
+            now: Current time.
 
         Returns:
             The exit reason, or ``None`` to keep holding.
         """
-        entry = self._entry_price
-        if entry is None:
+        if now - entry.opened_at >= timedelta(hours=self.max_hold_hours):
+            return f"max hold {self.max_hold_hours} hours"
+        if latest is None or not latest[1] or entry.price is None:
             return None
-        if self._bars_held >= self.max_hold_bars:
-            return f"max hold {self.max_hold_bars} bars"
-        if candle.close <= entry * (1.0 - self.stop_loss_pct / 100.0):
+        if latest[0] <= entry.price * (1.0 - self.stop_loss_pct / 100.0):
             return f"stop loss {self.stop_loss_pct}%"
         return None
 
-    async def _manage_position(self, instrument: str, candle: CandleData) -> None:
-        """Count one held bar per new window and exit when a rule trips.
-
-        Args:
-            instrument: The traded instrument.
-            candle: The triggering candle.
-        """
-        if self._last_held_open_at is not None and candle.open_at <= self._last_held_open_at:
-            return
-        self._last_held_open_at = candle.open_at
-        self._bars_held += 1
-        reason = self._exit_reason(candle)
-        if reason is None:
-            return
-        await self._emit_flat(instrument, candle, reason)
-        self._clear_position()
-        self._last_consult_open_at = candle.open_at
-
-    async def _emit_flat(self, instrument: str, candle: CandleData, reason: str) -> None:
-        """Publish a flat absolute target for ``instrument``.
-
-        Args:
-            instrument: The instrument to flatten.
-            candle: Candle supplying the stamped price.
-            reason: Human-readable reason stamped on the signal.
-        """
-        logger.info(f"Strategy {self.name}: flat target for {instrument} — {reason}")
-        await self.emit_signal(self.emit_flat(instrument, reason, candle.close))
-
-    def _clear_position(self) -> None:
-        """Forget the open position and its hold counters."""
-        self._entry_price = None
-        self._bars_held = 0
-        self._last_held_open_at = None
-
-    def _entry_signal(self, instrument: str, candle: CandleData) -> StrategySignal | None:
+    def _entry_signal(self, instrument: str, price: float, now: datetime) -> StrategySignal | None:
         """Build the sized entry, or ``None`` when it must not be emitted.
 
         Args:
             instrument: The traded instrument.
-            candle: The consulted candle supplying the entry price.
+            price: Fresh price of the instrument.
+            now: Current time.
 
         Returns:
             The lot-sized BUY target, or ``None`` when sizing fails or the
@@ -299,13 +608,14 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 side=TradeSideEnum.BUY,
                 strength=self.consult_signal_strength,
                 reason="heartbeat live approved",
-                price=candle.close,
+                price=price,
+                timestamp=now,
             )
         )
         if signal is None:
             logger.warning(f"Strategy {self.name}: entry skipped — lot cannot be emitted exactly")
             return None
-        notional = self.lot * Decimal(str(candle.close))
+        notional = self.lot * Decimal(str(price))
         if notional > Decimal(str(self.max_entry_notional)):
             logger.warning(
                 f"Strategy {self.name}: entry skipped — notional {notional} exceeds "
@@ -313,6 +623,39 @@ class HeartbeatConsultLive(HeartbeatConsult):
             )
             return None
         return signal
+
+    async def _enter(
+        self, instrument: str, candle: CandleData, outcome: AiReviewDecisionOutcome
+    ) -> None:
+        """Re-check window, wallet and price, then track and emit the entry.
+
+        Holds the wallet lock, so no guard pass can interleave. Tracking
+        starts before the emit: a publish that fails half-way may still reach
+        the venue, and the guard settles it from the wallet.
+
+        Args:
+            instrument: The traded instrument.
+            candle: The consulted candle.
+            outcome: The approving outcome stamped on the signal.
+        """
+        async with self._wallet_lock:
+            now = datetime.now(UTC)
+            inventory = await self._read_inventory(now)
+            latest = await self._latest_price(now)
+            if self._window_open_at != candle.open_at:
+                logger.warning(f"Strategy {self.name}: approval discarded — newer window arrived")
+                return
+            if not self._can_enter(inventory):
+                logger.warning(f"Strategy {self.name}: approval discarded — wallet is not empty")
+                return
+            if latest is None or not latest[1]:
+                logger.warning(f"Strategy {self.name}: approval discarded — no fresh price")
+                return
+            signal = self._entry_signal(instrument, latest[0], now)
+            if signal is None:
+                return
+            self._entry = TrackedEntry(price=latest[0], opened_at=now)
+            await self.emit_signal(signal, outcome=outcome)
 
     async def _consult_round(self, instrument: str, candle: CandleData) -> None:
         """Run one consult; only an approved outcome may open the position.
@@ -331,18 +674,15 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 status = "no decision" if outcome is None else outcome.status.value
                 logger.info(f"Strategy {self.name}: entry vetoed ({status})")
                 return
-            signal = self._entry_signal(instrument, candle)
-            if signal is None:
-                return
-            await self.emit_signal(signal, outcome=outcome)
-            self._entry_price = float(candle.close)
-            self._bars_held = 0
-            self._last_held_open_at = candle.open_at
+            await self._enter(instrument, candle, outcome)
         except Exception as exc:
             logger.warning(f"Strategy {self.name}: live heartbeat round failed — {exc}")
 
     async def reset(self) -> None:
-        """Reset consult state and require a fresh flat reconcile."""
+        """Reset consult state and require the wallet to be checked again."""
         await super().reset()
-        self._clear_position()
-        self._reconciled = False
+        async with self._wallet_lock:
+            self._entry = None
+            self._armed = False
+            self._window_open_at = None
+            self._degraded_reason = None

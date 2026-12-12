@@ -87,6 +87,19 @@ class StrategyHealthMonitor:
             Complete heartbeat data with provenance set.
         """
         tracker = self.strategy.msg_publisher.tracker if self.strategy.msg_publisher else None
+        status = self.classify_health_status(lag_ms)
+        meta: JsonObject = {
+            "inputs": self.strategy.inputs,
+            "outputs": self.strategy.outputs,
+            "output_topics": self.strategy.output_topics,
+            "running": self.strategy._running,
+            "feed_health": self.build_feed_health(),
+        }
+        reason = self.strategy.degraded_reason
+        if isinstance(reason, str):
+            meta["degraded_reason"] = reason
+            if status == HealthStatusEnum.HEALTHY:
+                status = HealthStatusEnum.WARNING
         return HeartbeatData(
             public_id=str(uuid7()),
             timestamp=datetime.now(UTC),
@@ -94,15 +107,9 @@ class StrategyHealthMonitor:
             sequence_id=tracker.next_sequence(topic) if tracker else 0,
             component=f"strategy.{self.strategy.name}",
             sequence=self.strategy.heartbeat_seq,
-            status=self.classify_health_status(lag_ms),
+            status=status,
             lag_ms=lag_ms,
-            meta={
-                "inputs": self.strategy.inputs,
-                "outputs": self.strategy.outputs,
-                "output_topics": self.strategy.output_topics,
-                "running": self.strategy._running,
-                "feed_health": self.build_feed_health(),
-            },
+            meta=meta,
         )
 
     async def heartbeat_loop(self) -> None:
