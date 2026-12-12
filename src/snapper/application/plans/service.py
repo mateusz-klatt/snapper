@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import copy
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -50,12 +51,17 @@ from snapper.application.trade.live_wallet_admission import insert_wallet_admitt
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import FillStatusEnum
+from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
@@ -75,11 +81,13 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedSubscribe
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import ExecutionPlanDecisionEventData
+from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderEventData
 from snapper.messaging.schemas.data import TickData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.schemas.messages import parse_message
+from snapper.messaging.topics.builders import heartbeat_topic
 from snapper.messaging.topics.builders import plans_decisions_topic
 
 _EVALUATOR_REGISTRY: dict[str, type[PlanEvaluator]] = {
@@ -97,6 +105,31 @@ _DECISION_OUTBOX_BACKOFF_BASE_S = 30.0
 _DECISION_OUTBOX_BACKOFF_CAP_S = 300.0
 _DECISION_OUTBOX_STREAM = "plan_decisions_outbox"
 _TERMINAL_STATUSES: frozenset[str] = TERMINAL_EXECUTION_PLAN_STATUSES
+_PROTECTIVE_PLAN_TYPES: frozenset[str] = frozenset({"bracket", "trailing_stop"})
+_HALT_RETRY_BASE_DELAY_S = 2.0
+_HALT_RETRY_MAX_DELAY_S = 30.0
+_HALT_BLOCKED_ALERT_AFTER = timedelta(seconds=60)
+_HALT_BLOCKED_ALERT_INTERVAL = timedelta(seconds=900)
+_HALT_HEARTBEAT_TOPIC = heartbeat_topic("strategy", "plan_executor")
+_HALT_HEARTBEAT_COMPONENT = "strategy.plan_executor"
+_HALT_WARNING_BURST_FRAMES = 3
+
+
+@dataclass(slots=True)
+class _HaltRetryState:
+    """Cooldown and alert state for a protective plan blocked by live halt."""
+
+    first_blocked_at: datetime
+    next_attempt_at: datetime
+    attempts: int
+    last_code: str
+    alerted_at: datetime | None = None
+
+
+def _halt_retry_delay_seconds(attempts: int) -> float:
+    """Return capped exponential backoff after a retryable live halt refusal."""
+    scaled: float = _HALT_RETRY_BASE_DELAY_S * (2 ** max(attempts - 1, 0))
+    return min(scaled, _HALT_RETRY_MAX_DELAY_S)
 
 
 def _decision_outbox_backoff_seconds(attempt_number: int) -> float:
@@ -164,6 +197,9 @@ class PlanExecutorService(RegisterableProcess):
         self._publisher: ValidatedPublisher | None = None
         self._caps_enforcer = caps_enforcer
         self._decision_outbox_task: asyncio.Task[None] | None = None
+        self._halt_retry_state: dict[str, _HaltRetryState] = {}
+        self._halt_heartbeat_sequence = 0
+        self._halt_alert_active = False
 
     async def start(self) -> None:
         """Start the plan executor: set up subscriber, recover plans, run loops.
@@ -1119,6 +1155,7 @@ class PlanExecutorService(RegisterableProcess):
         self._last_tick_timestamps.pop(public_id, None)
         self._last_checkpoint_signatures.pop(public_id, None)
         self._plan_locks.pop(public_id, None)
+        self._halt_retry_state.pop(public_id, None)
         if row is not None:
             params = row.get("params") or {}
             for cid in self._extract_child_ids(params):
@@ -1203,6 +1240,210 @@ class PlanExecutorService(RegisterableProcess):
         if new_status in _TERMINAL_STATUSES:
             self._unregister_plan(plan_public_id)
 
+    @staticmethod
+    def _is_protective_plan(plan: ExecutionPlanRow | None) -> bool:
+        """Return whether a plan is a tick-armed protective close plan."""
+        return plan is not None and plan["plan_type"] in _PROTECTIVE_PLAN_TYPES
+
+    @staticmethod
+    def _is_retryable_halt_refusal(exc: Exception) -> bool:
+        """Return whether an insert exception is a retryable live halt refusal."""
+        return isinstance(exc, CapsViolationError) and exc.cap_type in LIVE_HALT_RETRYABLE_CODES
+
+    def _build_dispatch_row(
+        self,
+        plan: ExecutionPlanRow,
+        cmd: JsonObject,
+        idx: int,
+        now: datetime,
+    ) -> tuple[str, TradeCommandInsertRow]:
+        """Build one deterministic-idempotency TradeCommandInsertRow for a plan."""
+        client_order_id = str(uuid7())
+        row = TradeCommandInsertRow(
+            command_type=str(cmd.get("command_type", "create")),
+            shard_key=plan["shard_key"],
+            exchange=plan["exchange"],
+            instrument=str(cmd["instrument"]),
+            mode=plan["mode"],
+            strategy_id=plan["plan_type"],
+            client_order_id=client_order_id,
+            venue_client_id=client_order_id,
+            side=str(cmd["side"]),
+            order_type=str(cmd.get("order_type", "market")),
+            quantity=float(cast(Any, cmd["quantity"])),
+            price=cast(Any, cmd.get("price")),
+            leverage=cast(Any, cmd.get("leverage")),
+            reduce_only=bool(cmd.get("reduce_only", False)),
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id=plan["public_id"],
+            session_id=self.tracker.session_id,
+            sequence_id=self.tracker.next_sequence("plan_commands"),
+            timestamp=now,
+            wallet_public_id=plan["wallet_public_id"] or "",
+            operator_public_id=plan["operator_public_id"],
+            user_public_id=None,
+            plan_public_id=plan["public_id"],
+            exchange_order_id=None,
+            idempotency_key=f"{plan['public_id']}:{idx}",
+            supersedes_command_id=None,
+            source_surface="strategy",
+        )
+        return client_order_id, row
+
+    async def _publish_halt_heartbeat(
+        self,
+        status: HealthStatusEnum,
+        meta: JsonObject,
+        now: datetime,
+    ) -> None:
+        """Publish protective-close health frames on the strategy heartbeat topic."""
+        if self._publisher is None:
+            return
+        frame_count = _HALT_WARNING_BURST_FRAMES if status == HealthStatusEnum.WARNING else 1
+        for _ in range(frame_count):
+            self._halt_heartbeat_sequence += 1
+            frame = HeartbeatData(
+                public_id=str(uuid7()),
+                timestamp=now,
+                session_id=self.tracker.session_id,
+                sequence_id=self.tracker.next_sequence(_HALT_HEARTBEAT_TOPIC),
+                component=_HALT_HEARTBEAT_COMPONENT,
+                sequence=self._halt_heartbeat_sequence,
+                status=status,
+                lag_ms=0,
+                meta=meta,
+            )
+            try:
+                await self._publisher.send_multipart(
+                    topic=_HALT_HEARTBEAT_TOPIC,
+                    payload=frame.publish_to(_HALT_HEARTBEAT_TOPIC),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "PlanExecutorService: failed to publish halt heartbeat: {}",
+                    exc,
+                )
+
+    async def _maybe_alert_halt_blocked(
+        self,
+        plan_public_id: str,
+        state: _HaltRetryState,
+        now: datetime,
+    ) -> None:
+        """Alert operators when a protective close stays blocked past the grace window."""
+        blocked_for = now - state.first_blocked_at
+        if blocked_for < _HALT_BLOCKED_ALERT_AFTER:
+            return
+        if state.alerted_at is not None and now - state.alerted_at < _HALT_BLOCKED_ALERT_INTERVAL:
+            return
+        state.alerted_at = now
+        self._halt_alert_active = True
+        blocked_seconds = int(blocked_for.total_seconds())
+        reason = (
+            f"protective close for plan {plan_public_id} blocked for {blocked_seconds}s: "
+            f"{state.last_code}"
+        )
+        logger.error("PlanExecutorService: {}", reason)
+        await self._log_decision(
+            plan_public_id=plan_public_id,
+            decision_type="protective_close_blocked",
+            trigger_type="tick",
+            reason=reason,
+            importance="action",
+            evidence={
+                "refusal_code": state.last_code,
+                "attempts": state.attempts,
+                "blocked_seconds": blocked_seconds,
+            },
+        )
+        await self._publish_halt_heartbeat(
+            HealthStatusEnum.WARNING,
+            {
+                DEGRADED_CODE_META_KEY: DEGRADED_EXIT_UNSETTLED,
+                DEGRADED_REASON_META_KEY: reason,
+                "plan_public_id": plan_public_id,
+                "refusal_code": state.last_code,
+                "blocked_seconds": blocked_seconds,
+            },
+            now,
+        )
+
+    async def _record_retryable_halt_block(
+        self,
+        plan_public_id: str,
+        code: str,
+        now: datetime,
+    ) -> None:
+        """Record backoff and alert when a protective plan hits a retryable refusal."""
+        existing = self._halt_retry_state.get(plan_public_id)
+        if existing is None:
+            state = _HaltRetryState(
+                first_blocked_at=now,
+                next_attempt_at=now + timedelta(seconds=_halt_retry_delay_seconds(1)),
+                attempts=1,
+                last_code=code,
+            )
+            self._halt_retry_state[plan_public_id] = state
+        else:
+            existing.attempts += 1
+            existing.last_code = code
+            existing.next_attempt_at = now + timedelta(
+                seconds=_halt_retry_delay_seconds(existing.attempts)
+            )
+            state = existing
+        logger.warning(
+            "Protective close deferred for plan {} (attempt {}, code={}, next_retry_at={})",
+            plan_public_id,
+            state.attempts,
+            code,
+            state.next_attempt_at.isoformat(),
+        )
+        await self._maybe_alert_halt_blocked(plan_public_id, state, now)
+
+    async def _clear_halt_retry_state(self, plan_public_id: str, now: datetime) -> None:
+        """Clear retry state for one plan and emit HEALTHY when no plans stay blocked."""
+        self._halt_retry_state.pop(plan_public_id, None)
+        if self._halt_alert_active and not self._halt_retry_state:
+            self._halt_alert_active = False
+            await self._publish_halt_heartbeat(
+                HealthStatusEnum.HEALTHY,
+                {"plan_public_id": plan_public_id},
+                now,
+            )
+
+    async def _alert_stalled_halt_blocks(self, now: datetime) -> None:
+        """Alert on clock ticks for protective plans still blocked without new ticks."""
+        for plan_public_id, state in tuple(self._halt_retry_state.items()):
+            if plan_public_id not in self.plans:
+                self._halt_retry_state.pop(plan_public_id, None)
+                continue
+            await self._maybe_alert_halt_blocked(plan_public_id, state, now)
+
+    async def _record_emitted_children(
+        self,
+        plan: ExecutionPlanRow,
+        child_ids: list[str],
+        now: datetime,
+    ) -> None:
+        """Persist and cache newly emitted child order IDs on the plan."""
+        plan_public_id = plan["public_id"]
+        params_dict = plan.get("params") or {}
+        existing_ids = self._extract_child_ids(params_dict)
+        merged_ids = list(dict.fromkeys(existing_ids + child_ids))
+        await self.repository.revise_execution_plan_params(
+            public_id=plan_public_id,
+            param_updates=cast(JsonObject, {"child_client_order_ids": merged_ids}),
+            bus_time=now,
+            session_id=self.tracker.session_id,
+            sequence_id=self.tracker.next_sequence("plan_param_revisions"),
+        )
+        plan_mut: dict[str, Any] = dict(plan)
+        params_mut: dict[str, Any] = dict(plan_mut.get("params") or {})
+        params_mut["child_client_order_ids"] = merged_ids
+        plan_mut["params"] = params_mut
+        self.plans[plan_public_id] = cast(ExecutionPlanRow, plan_mut)
+
     async def _dispatch_commands(
         self,
         plan_public_id: str,
@@ -1212,58 +1453,34 @@ class PlanExecutorService(RegisterableProcess):
 
         Wraps the entire command list in a single logical batch — all
         commands must succeed or none are persisted (individual insert
-        failures propagate to the caller).
+        failures propagate to the caller). Protective plans remain armed
+        with exponential backoff on retryable live halt refusals.
 
         Args:
             plan_public_id: Plan that emitted the commands.
             commands: List of command dicts from the evaluator.
         """
-        plan = await self._prepare_plan_for_dispatch(plan_public_id)
+        now = datetime.now(UTC)
+        retry_state = self._halt_retry_state.get(plan_public_id)
+        if retry_state is not None and now < retry_state.next_attempt_at:
+            return
+        is_protective = self._is_protective_plan(self.plans.get(plan_public_id))
+        plan = await self._prepare_plan_for_dispatch(plan_public_id, activate=not is_protective)
         if plan is None:
             return
-        now = datetime.now(UTC)
-        session_id = self.tracker.session_id
+        if is_protective and plan["status"] != ExecutionPlanStatusEnum.ARMED:
+            return
         child_ids: list[str] = []
         try:
             for idx, cmd in enumerate(commands):
-                client_order_id = str(uuid7())
-                sequence_id = self.tracker.next_sequence("plan_commands")
-                row = TradeCommandInsertRow(
-                    command_type=str(cmd.get("command_type", "create")),
-                    shard_key=plan["shard_key"],
-                    exchange=plan["exchange"],
-                    instrument=str(cmd["instrument"]),
-                    mode=plan["mode"],
-                    strategy_id=plan["plan_type"],
-                    client_order_id=client_order_id,
-                    venue_client_id=client_order_id,
-                    side=str(cmd["side"]),
-                    order_type=str(cmd.get("order_type", "market")),
-                    quantity=float(cast(Any, cmd["quantity"])),
-                    price=cast(Any, cmd.get("price")),
-                    leverage=cast(Any, cmd.get("leverage")),
-                    reduce_only=bool(cmd.get("reduce_only", False)),
-                    status=TradeCommandStatusEnum.CREATED,
-                    created_at=now,
-                    correlation_id=plan["public_id"],
-                    session_id=session_id,
-                    sequence_id=sequence_id,
-                    timestamp=now,
-                    wallet_public_id=plan["wallet_public_id"] or "",
-                    operator_public_id=plan["operator_public_id"],
-                    user_public_id=None,
-                    plan_public_id=plan["public_id"],
-                    exchange_order_id=None,
-                    idempotency_key=f"{plan['public_id']}:{idx}",
-                    supersedes_command_id=None,
-                    source_surface="strategy",
-                )
-                await self._emit_trade_command(
-                    row,
-                    plan=plan,
-                )
+                client_order_id, row = self._build_dispatch_row(plan, cmd, idx, now)
+                await self._emit_trade_command(row, plan=plan)
                 self._client_order_id_index[client_order_id] = plan_public_id
                 child_ids.append(client_order_id)
+                if plan["status"] == ExecutionPlanStatusEnum.ARMED:
+                    await self._transition_plan(plan_public_id, ExecutionPlanStatusEnum.ACTIVE)
+                    plan = self.plans.get(plan_public_id) or plan
+                await self._clear_halt_retry_state(plan_public_id, now)
                 await self._log_decision(
                     plan_public_id=plan_public_id,
                     decision_type="command_emitted",
@@ -1274,8 +1491,14 @@ class PlanExecutorService(RegisterableProcess):
                     emitted_command_public_id=client_order_id,
                 )
         except Exception as exc:
+            if not child_ids and is_protective and self._is_retryable_halt_refusal(exc):
+                await self._record_retryable_halt_block(
+                    plan_public_id, cast(CapsViolationError, exc).cap_type, now
+                )
+                return
             logger.error("Command insert failed for plan {}: {}", plan_public_id, exc)
             if not child_ids:
+                await self._clear_halt_retry_state(plan_public_id, now)
                 await self._transition_plan(
                     plan_public_id,
                     ExecutionPlanStatusEnum.FAILED,
@@ -1283,25 +1506,13 @@ class PlanExecutorService(RegisterableProcess):
                 )
             return
         if child_ids:
-            params_dict = plan.get("params") or {}
-            existing_ids = self._extract_child_ids(params_dict)
-            merged_ids = list(dict.fromkeys(existing_ids + child_ids))
-            await self.repository.revise_execution_plan_params(
-                public_id=plan_public_id,
-                param_updates=cast(JsonObject, {"child_client_order_ids": merged_ids}),
-                bus_time=now,
-                session_id=session_id,
-                sequence_id=self.tracker.next_sequence("plan_param_revisions"),
-            )
-            plan_mut: dict[str, Any] = dict(plan)
-            params_mut: dict[str, Any] = dict(plan_mut.get("params") or {})
-            params_mut["child_client_order_ids"] = merged_ids
-            plan_mut["params"] = params_mut
-            self.plans[plan_public_id] = cast(ExecutionPlanRow, plan_mut)
+            await self._record_emitted_children(plan, child_ids, now)
 
     async def _prepare_plan_for_dispatch(
         self,
         plan_public_id: str,
+        *,
+        activate: bool = True,
     ) -> ExecutionPlanRow | None:
         """Validate dispatch preconditions and refresh plan state when needed."""
         plan = self.plans.get(plan_public_id)
@@ -1313,7 +1524,7 @@ class PlanExecutorService(RegisterableProcess):
             return None
         if await self._cancel_dispatch_for_closed_cycle(plan_public_id, plan):
             return None
-        if plan["status"] == ExecutionPlanStatusEnum.ARMED:
+        if activate and plan["status"] == ExecutionPlanStatusEnum.ARMED:
             await self._transition_plan(plan_public_id, ExecutionPlanStatusEnum.ACTIVE)
             return self.plans.get(plan_public_id)
         return plan
@@ -1783,6 +1994,7 @@ class PlanExecutorService(RegisterableProcess):
                 now = datetime.now(UTC)
                 await self._dispatch_clock_commands(now)
                 await self._sweep_cycle_closures_safely()
+                await self._alert_stalled_halt_blocks(now)
                 elapsed = asyncio.get_event_loop().time() - t0
                 await asyncio.sleep(max(0.0, 1.0 - elapsed))
         except asyncio.CancelledError:
@@ -1932,6 +2144,8 @@ class PlanExecutorService(RegisterableProcess):
             commands = await self._run_tick_evaluator(public_id, active_plan, tick)
             if commands is None:
                 continue
+            if not commands and public_id in self._halt_retry_state:
+                await self._clear_halt_retry_state(public_id, now)
             await self._dispatch_commands_safely(
                 plan_public_id=public_id,
                 commands=commands,
