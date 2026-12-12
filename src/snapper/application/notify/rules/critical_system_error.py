@@ -121,7 +121,7 @@ class CriticalSystemErrorRule(AlertRule):
     gone, the 24 h bound from ``alert_events`` applies.
 
     A heartbeat may carry a stable ``degraded_code`` in its metadata. Each
-    code is an episode of its own, with ``#{code}`` appended to the dedup key,
+    code is an episode of its own, keyed ``sys_error#{component}.{name}.{code}``,
     so one problem never hides a different one on the same instance. The
     three-heartbeat gates count the instance, whatever the code: a component
     that alternates between two problems is degraded throughout. The
@@ -294,7 +294,9 @@ class CriticalSystemErrorRule(AlertRule):
         if last_fired is not None and (now - last_fired) < spacing:
             return []
         label = f"{name} ({code})" if code else name
-        dedup_key = f"sys_error.{component}.{name}" + (f"#{code}" if code else "")
+        dedup_key = (
+            f"sys_error#{component}.{name}.{code}" if code else f"sys_error.{component}.{name}"
+        )
         since = self._episode_since(state_key, now)
         admin_user_ids = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
         if not admin_user_ids:
