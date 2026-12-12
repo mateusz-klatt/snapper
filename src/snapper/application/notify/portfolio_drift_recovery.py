@@ -4,6 +4,9 @@ The scanner reads only sentinel-current open drift episodes. Missing owner
 pages are built by the exact Stage 1 helper and handed to the notify
 sidecar's normal persistence and delivery path. It never changes portfolio,
 reconciliation, order, position, or trading state.
+
+The same pass also pages filled live wallet orders that do not close. They are
+durable evidence too, and share the cadence and the sink.
 """
 
 import asyncio
@@ -18,6 +21,7 @@ from typing import Final
 
 from loguru import logger
 
+from snapper.application.notify.live_wallet_paging import build_stalled_fill_alert_rows
 from snapper.application.notify.portfolio_drift_paging import PORTFOLIO_DRIFT_OPEN_MISMATCH_COUNT
 from snapper.application.notify.portfolio_drift_paging import build_open_portfolio_drift_alert_rows
 from snapper.data.repository import Repository
@@ -122,14 +126,33 @@ class PortfolioDriftRecoveryScanner:
         except Exception:
             logger.exception("portfolio_drift_recovery: scan failed; continuing on next tick")
 
+    async def _guarded_wallet_pass(self, now: datetime) -> None:
+        """Page stalled live wallet fills without affecting the drift pass."""
+        try:
+            rows = await build_stalled_fill_alert_rows(self._repo, now)
+        except Exception:
+            logger.exception("live wallet fill scan failed; continuing on next tick")
+            return
+        for row in rows:
+            try:
+                await self._emit_alert_row(row, now)
+            except Exception:
+                logger.exception(
+                    "live wallet fill page for {user} failed; continuing",
+                    user=row["user_public_id"],
+                )
+
     async def run_once(self, now: datetime | None = None) -> None:
         """Scan and page every current open episode missing its owner alert.
+
+        Stalled live wallet fills are paged first, in a pass of their own.
 
         Args:
             now: Entry-boundary timestamp override for deterministic tests;
                 ``None`` uses the current UTC time.
         """
         reference_now = now if now is not None else datetime.now(UTC)
+        await self._guarded_wallet_pass(reference_now)
         episodes = await self._repo.list_open_portfolio_drift_episodes()
         for episode in episodes:
             if episode["status"] != "open":

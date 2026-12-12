@@ -46,6 +46,7 @@ from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -895,7 +896,7 @@ class PlanExecutorService(RegisterableProcess):
         async with guard(submission) as caps_guard:
             row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
             row["quantity"] = caps_guard.executable_quantity or row["quantity"]
-            await self.repository.insert_trade_command(row, ownership=None)
+            await insert_wallet_admitted_command(self.repository, row)
 
     async def _stranded_cancel_target_ended(
         self, plan: ExecutionPlanRow, child_client_order_id: str
