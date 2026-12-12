@@ -1055,7 +1055,13 @@ share the original order's cid. Coordinator-side reconciliation scan
 failures are recorded only against known or last-seen real shard keys
 owned by that coordinator. Executor heartbeat venue-health metadata
 can also halt known real shard keys for an exchange/wallet scope and
-drop new cold-path signals for that scope.
+drop new cold-path signals for that scope. When the executor reports
+`venue_health_recovered`, the engine releases only that venue-health halt;
+a shard halted for any other reason stays halted. A halt applies at once.
+It is released only after one executor session has reported recovery for
+ten seconds, without a new halt or a silence longer than three seconds.
+Reports older than 30 seconds, or read while the engine is behind its
+message queue, do not count.
 
 Kraken Futures startup recovery and periodic reconciliation use the independent
 [native inventory lifecycle](order-execution.md#native-inventory-observations).
