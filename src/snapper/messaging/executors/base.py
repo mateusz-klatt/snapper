@@ -8554,18 +8554,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             Tuple of (fee_amount, fee_asset). Zero fee returns (0.0, "").
         """
         nonzero = [entry for entry in execution.fees or [] if abs(entry.quantity) > 1e-12]
-        if len(nonzero) == 1 and quote_asset and nonzero[0].asset == quote_asset:
-            return nonzero[0].quantity, quote_asset
+        first = next(iter(nonzero), None)
+        if first is not None and len(nonzero) == 1 and quote_asset and first.asset == quote_asset:
+            return first.quantity, quote_asset
         if execution.fee_usd_equiv is not None and abs(execution.fee_usd_equiv) > 1e-12:
             return execution.fee_usd_equiv, "USD"
-        if not nonzero:
+        if first is None:
             return 0.0, ""
         if len(nonzero) > 1:
             logger.warning(
                 "Multi-asset fees not supported, using first entry: {}",
                 execution.fees,
             )
-        return nonzero[0].quantity, nonzero[0].asset
+        return first.quantity, first.asset
 
     def _build_execution_data(
         self,
