@@ -50,6 +50,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
@@ -1247,11 +1248,14 @@ class TradingEngineService:
                     return None
             notional = await self._quote_oneshot_notional(side, quantity, policy, limit_price)
         except CapsViolationError as exc:
+            reason = exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation"
             await self.refuse_claimed_oneshot_signal(
                 policy,
                 provenance.signal_public_id,
-                exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation",
+                reason,
             )
+            if side == TradeSideEnum.SELL and reason in LIVE_HALT_RETRYABLE_CODES:
+                return None
             raise
         result = await self._admit_oneshot_order(side, quantity, price, options, notional)
         if result is None or not result.handled or result.client_order_id is None:
