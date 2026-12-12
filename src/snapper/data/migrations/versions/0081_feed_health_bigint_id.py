@@ -23,6 +23,8 @@ depends_on: str | Sequence[str] | None = None
 
 _TABLE = "instrument_feed_health"
 _SEQUENCE = "instrument_feed_health_id_seq"
+_LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"
+"""Fail the migration instead of queueing every publisher write behind a long transaction."""
 
 
 def _is_sqlite() -> bool:
@@ -34,6 +36,7 @@ def upgrade() -> None:
     """Widen the id column and its sequence to BIGINT on PostgreSQL."""
     if _is_sqlite():
         return
+    op.execute(sa.text(_LOCK_TIMEOUT))
     op.alter_column(
         _TABLE,
         "id",
@@ -53,6 +56,7 @@ def downgrade() -> None:
     """
     if _is_sqlite():
         return
+    op.execute(sa.text(_LOCK_TIMEOUT))
     op.execute(sa.text(f"TRUNCATE TABLE {_TABLE} RESTART IDENTITY"))
     op.execute(sa.text(f"ALTER SEQUENCE {_SEQUENCE} AS INTEGER"))
     op.alter_column(

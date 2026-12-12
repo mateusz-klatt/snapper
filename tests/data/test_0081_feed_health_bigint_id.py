@@ -20,7 +20,10 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import InstrumentFeedHealthUpsertRow
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0081_feed_health_bigint_id")
+_ORIGINAL = import_module("snapper.data.migrations.versions.0002_instrument_feed_health")
 _INT32_MAX = 2_147_483_647
+_INT64_MAX = 9_223_372_036_854_775_807
+_SEQUENCE = "instrument_feed_health_id_seq"
 
 
 def _operations(dialect: str) -> MagicMock:
@@ -78,7 +81,9 @@ def test_postgresql_widens_column_and_sequence() -> None:
     assert isinstance(widened, sa.BigInteger)
     assert not isinstance(narrowed, sa.BigInteger)
     assert [str(call.args[0]) for call in operations.execute.call_args_list] == [
+        "SET LOCAL lock_timeout = '5s'",
         "ALTER SEQUENCE instrument_feed_health_id_seq AS BIGINT",
+        "SET LOCAL lock_timeout = '5s'",
         "TRUNCATE TABLE instrument_feed_health RESTART IDENTITY",
         "ALTER SEQUENCE instrument_feed_health_id_seq AS INTEGER",
     ]
@@ -112,12 +117,30 @@ def _migrate(engine: sa.Engine, direction: str) -> None:
 
 
 def _legacy_table(engine: sa.Engine) -> None:
-    """Create the table as migration 0002 left it: an INTEGER id with its own sequence."""
+    """Create the table with migration 0002 itself, so the fixture owes nothing to 0081."""
     with engine.begin() as connection:
-        InstrumentFeedHealth.metadata.create_all(
-            connection, tables=[InstrumentFeedHealth.metadata.tables["instrument_feed_health"]]
-        )
-    _migrate(engine, "downgrade")
+        operations = Operations(MigrationContext.configure(connection))
+        with patch.object(_ORIGINAL, "op", operations):
+            _ORIGINAL.upgrade()
+
+
+def _id_types(engine: sa.Engine) -> tuple[str, str, int, str]:
+    """Return the id column type, then its owned sequence's type, maximum and name."""
+    with engine.connect() as connection:
+        column = connection.execute(
+            sa.text(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_name = 'instrument_feed_health' AND column_name = 'id'"
+            )
+        ).scalar_one()
+        sequence = connection.execute(
+            sa.text(
+                "SELECT data_type::text, max_value, sequencename FROM pg_sequences "
+                "WHERE format('%I.%I', schemaname, sequencename) = "
+                "pg_get_serial_sequence('instrument_feed_health', 'id')"
+            )
+        ).one()
+    return column, sequence[0], sequence[1], sequence[2]
 
 
 def _stored(engine: sa.Engine) -> list[tuple[str, str, int]]:
@@ -143,6 +166,8 @@ async def test_postgresql_upsert_survives_an_exhausted_sequence(scratch_database
     repository = SQLAlchemyRepository(url.render_as_string(hide_password=False))
     try:
         _legacy_table(engine)
+        legacy = ("integer", "integer", _INT32_MAX, _SEQUENCE)
+        assert _id_types(engine) == legacy
         await repository.upsert_instrument_feed_health([_row("BTC-USD", "pending")])
         with engine.begin() as connection:
             connection.execute(
@@ -151,6 +176,7 @@ async def test_postgresql_upsert_survives_an_exhausted_sequence(scratch_database
         with pytest.raises(sa.exc.DBAPIError, match="reached maximum value of sequence"):
             await repository.upsert_instrument_feed_health([_row("BTC-USD", "confirmed")])
         _migrate(engine, "upgrade")
+        assert _id_types(engine) == ("bigint", "bigint", _INT64_MAX, _SEQUENCE)
         await repository.upsert_instrument_feed_health([_row("BTC-USD", "confirmed")])
         await repository.upsert_instrument_feed_health([_row("ETH-USD", "confirmed")])
         assert _stored(engine) == [
@@ -158,6 +184,7 @@ async def test_postgresql_upsert_survives_an_exhausted_sequence(scratch_database
             ("ETH-USD", "confirmed", _INT32_MAX + 2),
         ]
         _migrate(engine, "downgrade")
+        assert _id_types(engine) == legacy
         await repository.upsert_instrument_feed_health([_row("ETH-USD", "pending")])
         assert _stored(engine) == [("ETH-USD", "pending", 1)]
     finally:
