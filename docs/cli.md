@@ -218,6 +218,9 @@ system account that ran the command. The stored JSON has an explicit `kind`
 of `owner-waiver-margin-capable-key` and records the key's margin or borrow
 capability.
 
+For the permissions used by the live Spot executor, see
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
+
 The one-shot gate accepts either kind when it is bound to the credential
 revision the executor currently has loaded, and it logs which kind it used.
 It still refuses a mismatched or stale revision, and it still refuses when

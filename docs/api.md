@@ -3579,6 +3579,9 @@ config row. Concrete adapter policy rejects unsupported methods, and paper
 credentials require ``unclassified``. Returns 409 if ``(wallet, exchange)``
 already exists or durable reconciliation history conflicts.
 
+For `exchange="kraken"` live wallet keys, see
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
+
 ### PUT /api/wallets/{wallet_public_id}/credentials/{credential_public_id}/reconciliation-method
 
 Idempotently classify an existing active live credential. Requires

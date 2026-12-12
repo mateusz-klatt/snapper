@@ -398,6 +398,8 @@ class TestRunOnce:
     async def test_collects_per_policy_results(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """One run produces one summary entry per shipped policy."""
         monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        purge_wallet = MagicMock(return_value=4)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
         fake = _FakeArchiver(result=ExportResult(files_written=1, rows_exported=42, rows_purged=42))
         service = _build_service_with_fake(fake)
 
@@ -408,6 +410,9 @@ class TestRunOnce:
         assert summary["dry_run"] is False
         assert summary["run_completed_at"] >= summary["run_started_at"]
         assert service.last_run_summary == summary
+        purge_wallet.assert_called_once_with(
+            service._repo, summary["run_started_at"] - timedelta(days=30)
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("_frozen_now_2026_05_01")
@@ -433,6 +438,8 @@ class TestRunOnce:
         value reflected in the summary.
         """
         monkeypatch.setenv("RETENTION_DRY_RUN", "true")
+        purge_wallet = MagicMock()
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
         fake = _FakeArchiver(result=ExportResult(files_written=0, rows_exported=0, rows_purged=0))
         service = _build_service_with_fake(fake)
 
@@ -440,6 +447,33 @@ class TestRunOnce:
 
         assert summary["dry_run"] is True
         assert all(call.purge is False for call in fake.calls)
+        purge_wallet.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_wallet_purge_failure_leaves_archive_summary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Log a failed wallet purge and preserve the archive result.
+
+        Given: A successful archive and a wallet purge that raises.
+        When: The scheduler's service runs a retention tick.
+        Then: The archive result is still recorded and the purge error is logged.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        logger = MagicMock()
+        monkeypatch.setattr(service_module, "logger", logger)
+        monkeypatch.setattr(
+            service_module,
+            "purge_wallet_observations",
+            MagicMock(side_effect=RuntimeError("wallet purge error")),
+        )
+        service = _build_service_with_fake(_FakeArchiver())
+        summary = await service.run_once()
+        assert summary["results"][0]["error"] is None
+        assert service.last_run_summary == summary
+        logger.exception.assert_called_once_with(
+            "RetentionService: live wallet observation purge failed"
+        )
 
 
 class TestClose:

@@ -167,9 +167,9 @@ underlying snapshots and the retention window math.
 | `SYSTEM_METRICS_DISK_FREE_WARN_BYTES` | `21474836480` | Free-byte warning threshold for the sampled data partition |
 | `SYSTEM_METRICS_DISK_FREE_CRIT_BYTES` | `10737418240` | Free-byte critical threshold for the sampled data partition |
 | `SYSTEM_METRICS_DISK_MOUNT_PATH` | `/` | Mount path sampled for disk-pressure REST metrics and host/disk heartbeats |
-| `RETENTION_INTERVAL_SECONDS` | `3600` | Cadence for the retention archive+purge tick |
+| `RETENTION_INTERVAL_SECONDS` | `3600` | Cadence for the retention archive and purge tick, including wallet observation cleanup |
 | `RETENTION_DISABLED` | `false` | Disable the retention loop entirely (still allow on-demand archive via CLI) |
-| `RETENTION_DRY_RUN` | `false` | Compute the window and still export CSV archives, but skip the purge (deletion) step |
+| `RETENTION_DRY_RUN` | `false` | Export CSV archives and skip all retention deletions, including wallet observation cleanup |
 | `RETENTION_OUTPUT_DIR` | `data` | Base directory for archive CSV writes (matches the CLI `--output-dir` default) |
 | `DB_METRICS_INTERVAL_SECONDS` | `60` | Cadence for the per-table SCD2 row-count sampler |
 | `DB_METRICS_DISABLED` | `false` | Disable the DB stats sampler |
@@ -268,6 +268,9 @@ Envelope shapes by `credential_type`:
 - `rsa_pem` — `{"api_key": "...", "private_key_pem": "..."}` (Walutomat)
 - `oauth` — `{"client_id": "...", "client_secret": "...", "refresh_token": "..."}`
 - `paper` — `{"initial_balance": "10000.0"}` (paper wallets)
+
+For live `kraken` credentials, follow the
+[Kraken Spot API key permissions](#kraken-spot-api-key-permissions) below.
 
 #### Seed profile format version 2
 
@@ -670,6 +673,13 @@ A reservation moves in these steps:
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
 pair still have to be complete and agree.
 
+The retention scheduler deletes wallet observations older than 30 days in
+batches. It keeps each wallet's two newest attempts, its newest identified
+account observation, and its newest observation per account while it has a
+reservation without a closed fact. Reservation records and facts remain in the
+ledger. The scheduler logs each wallet purge count and skips the cleanup when
+`RETENTION_DISABLED` or `RETENTION_DRY_RUN` is enabled.
+
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with
 `read:system_status`.
@@ -766,6 +776,30 @@ mode is `enabled`. If the mode changes, or a halt is recorded for that
 wallet and strategy, the journal finishes as `incident` and any working
 venue order is left in place for the operator. See
 [One-shot round trip](strategies.md#one-shot-round-trip).
+
+#### Kraken Spot API key permissions
+
+When creating or rotating a live `kraken` wallet credential, use the
+permissions below for the wallet cap, execution and reconciliation paths you
+run. **Keep the Funds permissions – Withdraw setting off.**
+
+| Private endpoint | Snapper use | Kraken API key permission | Official reference |
+| --- | --- | --- | --- |
+| `POST /0/private/GetApiKeyInfo` | Identify the account behind the key | None | [Get API Key Info](https://docs.kraken.com/api-reference/account-data/get-api-key-info) |
+| `POST /0/private/OpenOrders` | Inspect working orders for exposure, reconciliation and recovery | Orders and trades – Query open orders & trades | [Get Open Orders](https://docs.kraken.com/api-reference/account-data/get-open-orders) |
+| `POST /0/private/ClosedOrders` | Look up terminal orders for settlement and recovery | Orders and trades – Query closed orders & trades | [Get Closed Orders](https://docs.kraken.com/api-reference/account-data/get-closed-orders) |
+| `POST /0/private/QueryOrders` | Look up a known venue order ID and its associated trades | Orders and trades – Query open orders & trades or Query closed orders & trades, depending on order status | [Query Orders Info](https://docs.kraken.com/api-reference/account-data/query-orders-info) |
+| `POST /0/private/Balance` | Read total spot holdings for wallet exposure | Funds permissions – Query | [Get Account Balance](https://docs.kraken.com/api-reference/account-data/get-account-balance) |
+| `POST /0/private/BalanceEx` | Read balances through CCXT | Funds permissions – Query | [Get Extended Balance](https://docs.kraken.com/api-reference/account-data/get-extended-balance) |
+| `POST /0/private/OpenPositions` | Read open margin positions for exposure and reconciliation | Orders and trades – Query open orders & trades | [Get Open Positions](https://docs.kraken.com/api-reference/account-data/get-open-positions) |
+| `POST /0/private/AddOrder` | Submit an order | Orders and trades – Create & modify orders | [Add Order](https://docs.kraken.com/api-reference/trading/add-order) |
+| `POST /0/private/CancelOrder` | Cancel an order | Orders and trades – Create & modify orders or Cancel & close orders | [Cancel Order](https://docs.kraken.com/api-reference/trading/cancel-order) |
+| `POST /0/private/GetWebSocketsToken` | Authenticate the private execution feed and, when enabled, the realtime Kraken Equities feed | WebSocket interface – On | [Get Websockets Token](https://docs.kraken.com/api-reference/trading/get-websockets-token) |
+| `POST /0/private/TradeBalance` | Read margin account totals | Orders and trades – Query open orders & trades | [Get Trade Balance](https://docs.kraken.com/api-reference/account-data/get-trade-balance) |
+| `POST /0/private/Ledgers` | Read account ledger history | Data – Query ledger entries | [Get Ledgers Info](https://docs.kraken.com/api-reference/account-data/get-ledgers-info) |
+| `POST /0/private/QueryTrades` | Resolve trade IDs when verifying one-shot fees | Orders and trades – Query closed orders & trades | [Query Trades Info](https://docs.kraken.com/api-reference/account-data/query-trades-info) |
+| `POST /0/private/QueryLedgers` | Verify exact ledger entries for one-shot fees | Data – Query ledger entries | [Query Ledgers](https://docs.kraken.com/api-reference/account-data/query-ledgers) |
+| WebSocket v2 `executions` | Subscribe to order status and fills | not stated (requires an authentication token) | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
 
 ### Market Persist Policy
 

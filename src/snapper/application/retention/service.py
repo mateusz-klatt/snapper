@@ -10,10 +10,11 @@ the lifetime of the scheduler. Per-tick:
   3. Capture per-policy results (``files_written``, ``rows_exported``,
      ``rows_purged``, ``error``); a raise from one policy NEVER
      propagates — the loop continues with the next policy.
+  4. Prune expired live wallet observations in bounded delete-only batches
+     when dry-run is off.
 
 Threading contract: ONE ``to_thread`` boundary, inside
-:meth:`evaluate_policy`. The scheduler simply ``await`` -s the result;
-it does NOT add a second ``to_thread`` layer.
+each blocking operation. The scheduler simply awaits the result.
 
 Lifecycle: :meth:`close` is ``async def`` and internally wraps the
 sync :meth:`DatabaseRepository.dispose` with ``asyncio.to_thread``,
@@ -26,6 +27,7 @@ import logging
 import os
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import TypedDict
 
@@ -34,6 +36,8 @@ from snapper.application.retention.policies import RetentionPolicy
 from snapper.application.retention.policies import resolve_dry_run
 from snapper.application.retention.window import compute_retention_window
 from snapper.data.archiver import EventArchiver
+from snapper.data.live_wallet_retention import WALLET_OBSERVATION_RETAIN_DAYS
+from snapper.data.live_wallet_retention import purge_wallet_observations
 from snapper.data.repository import DatabaseRepository
 
 logger = logging.getLogger(__name__)
@@ -187,10 +191,10 @@ class RetentionService:
         )
 
     async def run_once(self) -> RetentionRunSummary:
-        """Iterate every policy in :data:`RETENTION_POLICIES` once.
+        """Run the archive policies and live wallet observation cleanup once.
 
         Captures :meth:`evaluate_policy` per-policy results into a
-        single :class:`RetentionRunSummary`. Stamps
+        single :class:`RetentionRunSummary`. Logs the wallet purge separately. Stamps
         ``run_started_at`` + ``run_completed_at`` + ``dry_run`` at the
         boundaries. Replaces :attr:`last_run_summary`.
 
@@ -202,6 +206,8 @@ class RetentionService:
         results: list[RetentionPolicyRunResult] = []
         for policy in RETENTION_POLICIES:
             results.append(await self.evaluate_policy(policy, dry_run=dry_run))
+        if not dry_run:
+            await self._purge_wallet_observations(run_started_at)
         run_completed_at = datetime.now(UTC)
         summary = RetentionRunSummary(
             run_started_at=run_started_at,
@@ -211,6 +217,16 @@ class RetentionService:
         )
         self._last_run_summary = summary
         return summary
+
+    async def _purge_wallet_observations(self, started_at: datetime) -> None:
+        """Run the wallet purge off the event loop and isolate cleanup errors."""
+        cutoff = started_at - timedelta(days=WALLET_OBSERVATION_RETAIN_DAYS)
+        try:
+            purged = await asyncio.to_thread(purge_wallet_observations, self._repo, cutoff)
+        except Exception:
+            logger.exception("RetentionService: live wallet observation purge failed")
+        else:
+            logger.info("RetentionService: live wallet observations purged=%d", purged)
 
     async def close(self) -> None:
         """Dispose the underlying SQLAlchemy engine.
