@@ -1459,18 +1459,25 @@ moment the window settles. Kraken Spot in trade-built mode runs due repairs in
 batches of up to four groups, checking the queue again after each batch.
 The repair loop yields between batches while ready work remains and applies
 the debounce delay to individual event-driven retries during that backlog.
-Recent voided windows for running strategies go first, followed by other
-recent voided windows in expiration order, then by the remaining repairs in
-queue order. The publisher reads market-data subscriptions from current
-running strategy records, including Kraken-sourced paper subscriptions, and
-refreshes the cache in the background at most once per minute. A failed read
-keeps the previous cache. Once a recovery commits, the stored row is published
-once on its ordinary candle topic if it closed less than one timeframe and
-less than 15 minutes ago. A failed send or a still incomplete source grid is
-retried every 15 seconds within that limit. Every other historical repair
-stays silent on the bus. The frame's `timestamp` is the publication time, so a
-consumer can measure how late the bar is against the window's close. Pending
-recoveries are local to the publisher process and are lost on restart.
+Each ready window gets one attempt per round. Within the round, recent voided
+strategy windows go first, followed by other recent voided windows in expiration
+order, then the remaining repairs in queue order. Kraken's native OHLC catchup
+supplies the missing minutes and uses the same running-strategy cache alongside
+the five configured priority symbols. Exact strategy subscriptions go ahead
+of up to five additional prefix matches, with room for fair work. Catchup
+requests stay serial and paced. The publisher refreshes the cache in the
+background every minute when needed. A failed read keeps the previous cache,
+retries after 10 seconds, and logs once per outage.
+
+Once a recovery commits, the stored row is published once on its ordinary
+candle topic if it closed less than one timeframe and less than 15 minutes ago.
+A failed send or a still incomplete source grid can retry every 15 seconds
+within that limit. A catchup commit that proves the window's full minute grid
+makes the repair eligible again without shortening settle or lock deadlines.
+Other historical repairs stay silent on the bus. The frame's `timestamp` is the
+publication time, so a consumer can measure how late the bar is against the
+window's close. Pending recoveries are local to the publisher process and are
+lost on restart.
 
 Append-only batch writes do NOT use the SCD2 close-insert pattern and
 split into two shapes:

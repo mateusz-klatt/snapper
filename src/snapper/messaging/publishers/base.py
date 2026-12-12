@@ -537,6 +537,8 @@ class _PendingCandleRepair:
     historical_only: bool = False
     lock_deferrals: int = 0
     retry_at: float = -math.inf
+    recovery_retry_at: float = -math.inf
+    last_repair_round: int = -1
 
 
 @dataclass(frozen=True)
@@ -907,6 +909,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_repair_output_keys: dict[int, _CandleRepairKey] = {}
         self._next_candle_repair_at: float = math.inf
         self._candle_repair_backlog = False
+        self._candle_repair_round = 0
 
     def _initialize_completion_state(self) -> None:
         """Initialize the aggregator slot and the state of consumer-driven completion.
@@ -3693,7 +3696,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if revised:
                 self._forget_candle_repair_output(pending)
                 self._set_pending_candle_repair(
-                    key, replace(pending, attempts=0, last_observed_minute_count=None)
+                    key,
+                    replace(
+                        pending,
+                        attempts=0,
+                        last_observed_minute_count=None,
+                        recovery_retry_at=-math.inf,
+                        last_repair_round=-1,
+                    ),
                 )
             self._candle_repair_event.set()
             return
@@ -3934,7 +3944,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _next_candle_repair_batch(
         self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
     ) -> list[_CandleRepairGroup]:
-        """Take a bounded batch and wake the loop promptly if ready work remains.
+        """Take one bounded batch from the oldest unfinished round of ready work.
+
+        A failed key can rejoin once the other ready keys have had their turn.
+        The round spans all priorities, so reeligible recoveries cannot keep
+        lower tiers from getting a turn.
 
         Args:
             groups: Ready repairs in their original order.
@@ -3943,10 +3957,42 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Returns:
             The next batch from the highest available priority.
         """
-        strategy, recent, ordinary = self._prioritize_candle_repair_groups(groups, strategy_symbols)
+        remaining = self._untried_candle_repair_groups(groups)
+        if groups and not remaining:
+            self._candle_repair_round += 1
+            remaining = groups
+        strategy, recent, ordinary = self._prioritize_candle_repair_groups(
+            remaining, strategy_symbols
+        )
         batch = (strategy or recent or ordinary)[:_CANDLE_REPAIR_MAX_CONCURRENCY]
-        self._candle_repair_backlog = len(strategy) + len(recent) + len(ordinary) > len(batch)
+        for entries in batch:
+            for key, _, _ in entries:
+                self._pending_candle_repairs[key].last_repair_round = self._candle_repair_round
+        self._candle_repair_backlog = sum(map(len, groups)) > sum(map(len, batch))
         return batch
+
+    def _untried_candle_repair_groups(
+        self, groups: list[_CandleRepairGroup]
+    ) -> list[_CandleRepairGroup]:
+        """Keep only the entries that have yet to run in the current round.
+
+        Args:
+            groups: Ready repairs in their original order.
+
+        Returns:
+            Nonempty groups of repairs whose turn is still pending.
+        """
+        remaining: list[_CandleRepairGroup] = []
+        for group in groups:
+            untried = [
+                entry
+                for entry in group
+                if self._pending_candle_repairs[entry[0]].last_repair_round
+                != self._candle_repair_round
+            ]
+            if untried:
+                remaining.append(untried)
+        return remaining
 
     def _prioritize_candle_repair_groups(
         self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
@@ -4105,8 +4151,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if pending is None or pending.required_sequence != required_sequence:
             return False
         if self._voided_candle_window_is_current(key):
-            pending.retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
-            self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
+            pending.recovery_retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
+            self._next_candle_repair_at = min(
+                self._next_candle_repair_at, pending.recovery_retry_at
+            )
             return False
         pending.attempts += 1
         max_attempts = (
@@ -4194,8 +4242,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         groups: dict[tuple[str, datetime], _CandleRepairGroup] = {}
         now = monotonic()
         for key, pending in self._pending_candle_repairs.items():
-            if pending.retry_at > now:
-                self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
+            retry_at = max(pending.retry_at, pending.recovery_retry_at)
+            if retry_at > now:
+                self._next_candle_repair_at = min(self._next_candle_repair_at, retry_at)
                 continue
             if pending.output_sequence is not None:
                 continue

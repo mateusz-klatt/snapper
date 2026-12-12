@@ -50,6 +50,7 @@ from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.base import _PendingCandleRepair
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
+from snapper.messaging.publishers.kraken import _KrakenStrategySymbols
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
@@ -644,6 +645,7 @@ async def test_startup_background_task_never_blocks_live_consumers() -> None:
     assert catchup is not None
     assert catchup._callbacks.insert_missing == publisher._insert_catchup_candle_rows
     assert catchup._callbacks.correct_zero == publisher._correct_catchup_candle_rows
+    assert catchup._callbacks.strategy_priority == publisher._catchup_strategy_priority
     publisher._suspend_candle_synthesis_across_break()
     publisher._exchange_client.reset_trade_candle_epoch.assert_called_once()
 
@@ -708,6 +710,36 @@ async def test_only_windows_holding_a_changed_minute_start_a_new_repair_generati
     assert revised.attempts == 0
     assert revised.expected_source_minutes == before[second].expected_source_minutes
     assert revised.historical_only is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_delay", [False, True])
+async def test_complete_committed_grid_wakes_recovery_without_overriding_lock_backoff(
+    lock_delay: bool,
+) -> None:
+    """The catchup commit releases a source-grid retry as soon as the grid is proved.
+
+    Given: A settled voided window whose incomplete grid delayed its next attempt.
+    When: Catchup commits the missing minute and rereads the complete window.
+    Then: The repair can run immediately unless its separate lock deadline is still pending.
+    """
+    publisher = _publisher()
+    publisher._candle_aggregator = CandleAggregator(["5m"])
+    repository = MagicMock(spec=Repository)
+    repository.get_candles = AsyncMock(return_value=[_row(i) for i in range(25, 30)])
+    publisher.repository = repository
+    end = START + timedelta(minutes=5)
+    key = _CandleRepairKey("BTC-USD", "5m", START)
+    with freeze_time(end + timedelta(minutes=1)):
+        publisher._schedule_voided_candle_recoveries([key])
+        assert not publisher._record_failed_candle_repair_attempt(key, None)
+        if lock_delay:
+            publisher._pending_candle_repairs[key].retry_at = monotonic() + 2
+        assert not publisher._due_candle_repair_groups()
+        publisher._candle_repair_event.clear()
+        await publisher._reconcile_catchup_repairs(key.symbol, START, end, frozenset({START}))
+        assert publisher._candle_repair_event.is_set()
+        assert bool(publisher._due_candle_repair_groups()) is not lock_delay
 
 
 @pytest.mark.asyncio
@@ -923,6 +955,55 @@ async def test_wildcard_defaults_are_immediate_and_fair_pool_keeps_rotating() ->
         "EUR-USD",
     ]
     assert len(visited) == 3 * 3
+
+
+@pytest.mark.asyncio
+async def test_catchup_prioritizes_cached_exact_inputs_and_bounds_broad_subscriptions() -> None:
+    """The same strategy inputs move late symbols forward in both catchup schedules.
+
+    Given: A broad subscription, a late-alphabet exact strategy symbol and the configured pairs.
+    When: The worker runs a paced sweep and several regular passes.
+    Then: The exact symbol obtains deep history early, configured pairs stay in rotation,
+        and broad subscriptions leave symbols in the fair pool.
+    """
+    fixture = _Fixture()
+    publisher = _publisher()
+    fixture.client.get_closed_1m_candles.return_value = []
+    static = CatchupPolicy().priority_symbols
+    ordinary = [f"ALT{i:02}-USD" for i in range(12)]
+    strategy = "ZZZ-USD"
+    fixture.symbols = [*static, *ordinary, strategy]
+    publisher._strategy_symbols = _KrakenStrategySymbols(frozenset({strategy}), ("market.kraken.",))
+    with patch.object(publisher, "_request_strategy_symbol_refresh"):
+        worker = fixture.worker()
+        worker._callbacks = replace(
+            worker._callbacks, strategy_priority=publisher._catchup_strategy_priority
+        )
+        with patch("asyncio.sleep", new=AsyncMock()) as sleep:
+            await worker.run_sweep()
+        sweep = fixture.client.get_closed_1m_candles.await_args_list
+        assert [call.args[0] for call in sweep[:5]] == [
+            strategy,
+            *ordinary[:2],
+            strategy,
+            ordinary[0],
+        ]
+        assert (sweep[0].args[2] - sweep[0].args[1]).total_seconds() == 719 * 60
+        assert len(sweep) == len(fixture.symbols) + 3
+        assert sleep.await_count == len(fixture.symbols) + 1
+        assert publisher._catchup_strategy_priority(fixture.symbols, static) == [
+            strategy,
+            *ordinary[:5],
+        ]
+        assert publisher._catchup_strategy_priority(ordinary[:2], static) == ordinary[:1]
+        fixture.client.get_closed_1m_candles.reset_mock()
+        for _ in range(6):
+            await worker.run_pass()
+    regular = fixture.client.get_closed_1m_candles.await_args_list
+    visited = [call.args[0] for call in regular]
+    assert set(static).issubset(visited)
+    assert visited[::3] == ordinary[5:11]
+    assert (regular[0].args[2] - regular[0].args[1]).total_seconds() == 120 * 60
 
 
 @pytest.mark.asyncio
@@ -3696,6 +3777,63 @@ async def test_ready_repair_backlog_skips_writer_debounce_but_paces_retries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_strategy_tier", [False, True])
+async def test_recoveries_try_all_ready_windows_before_recycling_failed_ones(
+    with_strategy_tier: bool,
+) -> None:
+    """Equal expiries cannot keep later recoveries or ordinary repairs from running.
+
+    Given: 180 equal-expiry recoveries, 150 with holes, and a 1:10 retry interval.
+    When: Each attempt advances the clock by 50 ms and early failures become due again.
+    Then: Every ready candle is repaired before retries repeat, including lower tiers.
+    """
+    publisher, send = _live_hour_publisher()
+    keys = [_CandleRepairKey(f"SYM{i:03}-USD", "1h", HOUR) for i in range(180)]
+    holes = set(keys[:150])
+    ordinary = _CandleRepairKey("ORDINARY-USD", "1h", HOUR)
+    if with_strategy_tier:
+        publisher._strategy_symbols = _KrakenStrategySymbols(
+            frozenset(key.symbol for key in [*keys[:75], keys[-1]])
+        )
+    attempts: list[_CandleRepairKey] = []
+    seen: set[_CandleRepairKey] = set()
+    with (
+        freeze_time(_settled(), real_asyncio=True) as clock,
+        patch("snapper.messaging.publishers.base._RECOVERED_CANDLE_RETRY_S", 1.5),
+        patch("snapper.messaging.publishers.base._CANDLE_REPAIR_DEBOUNCE_S", 0),
+        patch.object(publisher, "_request_strategy_symbol_refresh"),
+    ):
+
+        async def derive(
+            key: _CandleRepairKey, _minutes: frozenset[datetime] | None
+        ) -> CandleUpdate | None:
+            """Model a serialized bottleneck and stop once the next round starts."""
+            if key in seen:
+                publisher.running = False
+            seen.add(key)
+            attempts.append(key)
+            clock.tick(timedelta(milliseconds=50))
+            if key in holes:
+                return None
+            return replace(_hour_minute(0), symbol=key.symbol, interval=3600)
+
+        publisher._derive_repaired_synthesized_candle = AsyncMock(side_effect=derive)
+        publisher._schedule_voided_candle_recoveries(keys)
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            ordinary,
+            frozenset(HOUR + timedelta(minutes=i) for i in range(60)),
+            historical_only=True,
+        )
+        await asyncio.wait_for(publisher._candle_repair_loop(ExchangeEnum.KRAKEN), timeout=5)
+
+    order = [*keys[:75], keys[-1], *keys[75:-1]] if with_strategy_tier else keys
+    assert attempts[:181] == [*order, ordinary]
+    assert attempts[181:] == keys[:4]
+    assert send.await_count == 30
+    assert set(publisher._pending_candle_repairs) == holes
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("drain", [False, True])
 async def test_recent_recoveries_use_expiry_then_keep_other_repairs_in_queue_order(
     drain: bool,
@@ -3787,7 +3925,10 @@ async def test_strategy_symbol_cache_refresh_is_nonblocking_and_retains_last_suc
         await failed
         assert publisher._candle_repair_priority_symbols() is cached
         warning.assert_called_once()
-        clock.return_value = 220.0
+        clock.return_value = 228.0
+        publisher._candle_repair_priority_symbols()
+        assert publisher._strategy_symbol_refresh_task is failed
+        clock.return_value = 229.0
         publisher._candle_repair_priority_symbols()
         recovered = publisher._strategy_symbol_refresh_task
         assert recovered is not None and recovered is not failed
@@ -3796,6 +3937,49 @@ async def test_strategy_symbol_cache_refresh_is_nonblocking_and_retains_last_suc
         assert calls == 3
         publisher.settings.spot_candle_source = "native"
         assert publisher._candle_repair_priority_symbols() is None
+
+
+@pytest.mark.asyncio
+async def test_initial_strategy_lookup_failure_wakes_a_short_retry_without_voided_windows() -> None:
+    """The first catchup read can recover before the next regular catchup pass.
+
+    Given: A failed first strategy read from catchup and an empty pending repair queue.
+    When: The repair scheduler receives the cache failure signal.
+    Then: The scheduler wakes at the short retry deadline and the new roster is usable.
+    """
+    publisher, _ = _live_hour_publisher()
+    clock = _MonotonicClock()
+    failure = OSError("database unavailable")
+    read = AsyncMock(side_effect=[failure, failure, {"market.kraken.ZZZ-USD.ticks"}])
+    with (
+        patch("snapper.messaging.publishers.kraken.monotonic", clock),
+        patch("snapper.messaging.publishers.kraken.list_running_strategy_inputs", read),
+        patch("snapper.messaging.publishers.kraken.logger.warning") as warning,
+    ):
+        assert publisher._catchup_strategy_priority(["ZZZ-USD"], ()) == []
+        failed = publisher._strategy_symbol_refresh_task
+        assert failed is not None
+        await failed
+        assert publisher._candle_repair_event.is_set()
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert publisher._next_candle_repair_at == 110.0
+        assert read.await_count == 1
+        clock.now = 110.0
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        failed_again = publisher._strategy_symbol_refresh_task
+        assert failed_again is not None and failed_again is not failed
+        await failed_again
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert publisher._next_candle_repair_at == 120.0
+        assert read.await_count == 2
+        warning.assert_called_once()
+        clock.now = 120.0
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        recovered = publisher._strategy_symbol_refresh_task
+        assert recovered is not None and recovered is not failed_again
+        await recovered
+        assert publisher._catchup_strategy_priority(["ZZZ-USD"], ()) == ["ZZZ-USD"]
+        assert read.await_count == 3
 
 
 @pytest.mark.asyncio
