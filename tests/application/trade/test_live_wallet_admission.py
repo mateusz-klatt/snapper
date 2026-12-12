@@ -101,6 +101,7 @@ from snapper.data.models import User
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import AlertDeliveryInsertRow
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -1756,11 +1757,13 @@ async def test_notify_persists_one_wallet_safety_page(
     monkeypatch.setattr(repo, "list_users_with_permission", lookup)
     insert = repo.insert_alert_event_if_dedup_absent
 
-    async def insert_after_failure(row: AlertEventInsertRow) -> str | None:
+    async def insert_after_failure(
+        row: AlertEventInsertRow, deliveries: list[AlertDeliveryInsertRow]
+    ) -> str | None:
         """Leave the first recipient's failed write eligible for a resend."""
         if write.await_count == 1:
             raise RuntimeError("alert database unavailable")
-        return await insert(row)
+        return await insert(row, deliveries)
 
     write = AsyncMock(side_effect=insert_after_failure)
     monkeypatch.setattr(repo, "insert_alert_event_if_dedup_absent", write)

@@ -10496,7 +10496,9 @@ class Repository(ABC):
         ...
 
     @abstractmethod
-    async def insert_alert_event(self, row: AlertEventInsertRow) -> str:
+    async def insert_alert_event(
+        self, row: AlertEventInsertRow, deliveries: Sequence[AlertDeliveryInsertRow] = ()
+    ) -> str:
         """Insert a temporal (SCD2) alert_events row.
 
         Auto-fills ``public_id`` (uuid7) and ``known_to``
@@ -10513,6 +10515,7 @@ class Repository(ABC):
     async def insert_alert_event_if_dedup_absent(
         self,
         row: AlertEventInsertRow,
+        deliveries: Sequence[AlertDeliveryInsertRow] = (),
     ) -> str | None:
         """Atomically insert an alert unless its active dedup identity exists.
 
@@ -10523,6 +10526,7 @@ class Repository(ABC):
 
         Args:
             row: Complete alert event row with a non-empty ``dedup_key``.
+            deliveries: Initial push outbox for this event.
 
         Returns:
             Inserted event public id, or ``None`` when the active dedup
@@ -41125,17 +41129,21 @@ class SQLAlchemyRepository(Repository):
             f"alert-event dedup lock not implemented for dialect={self.dialect_name}"
         )
 
-    async def insert_alert_event(self, row: AlertEventInsertRow) -> str:
+    async def insert_alert_event(
+        self, row: AlertEventInsertRow, deliveries: Sequence[AlertDeliveryInsertRow] = ()
+    ) -> str:
         """Insert a temporal (SCD2) alert_events row."""
         public_id = row.get("public_id") or str(uuid7())
         async with self.session() as s:
             s.add(self._build_alert_event(row, public_id))
+            s.add_all(self._build_alert_delivery(delivery) for delivery in deliveries)
             await s.commit()
             return public_id
 
     async def insert_alert_event_if_dedup_absent(
         self,
         row: AlertEventInsertRow,
+        deliveries: Sequence[AlertDeliveryInsertRow] = (),
     ) -> str | None:
         """Atomically insert an alert when its active dedup identity is absent."""
         dedup_key = row.get("dedup_key")
@@ -41162,6 +41170,7 @@ class SQLAlchemyRepository(Repository):
                 await s.rollback()
                 return None
             s.add(self._build_alert_event(row, public_id))
+            s.add_all(self._build_alert_delivery(delivery) for delivery in deliveries)
             await s.commit()
             return public_id
 
@@ -41327,35 +41336,40 @@ class SQLAlchemyRepository(Repository):
         repo does NOT rehydrate them from ``alert_events`` to avoid
         depending on the current SCD2 state of that table.
         """
-        public_id = row.get("public_id") or str(uuid7())
+        delivery = self._build_alert_delivery(row)
         async with self.session() as s:
-            delivery = AlertDelivery(
-                public_id=public_id,
-                session_id=row["session_id"],
-                sequence_id=row["sequence_id"],
-                timestamp=row["timestamp"],
-                known_to=row.get("known_to", KNOWN_TO_MAX),
-                alert_event_public_id=row["alert_event_public_id"],
-                device_public_id=row["device_public_id"],
-                user_public_id=row["user_public_id"],
-                operator_public_id=row.get("operator_public_id"),
-                wallet_public_id=row.get("wallet_public_id"),
-                status=row["status"],
-                attempt_count=row.get("attempt_count", 0),
-                last_attempt_at=row.get("last_attempt_at"),
-                next_attempt_at=row.get("next_attempt_at"),
-                provider=row.get("provider", "apns"),
-                configuration_id=row.get("configuration_id"),
-                binding_id=row.get("binding_id"),
-                expires_at=row.get("expires_at"),
-                provider_receipt=row.get("provider_receipt"),
-                apns_id=row.get("apns_id"),
-                error_reason=row.get("error_reason"),
-                created_at=row["created_at"],
-            )
             s.add(delivery)
             await s.commit()
-            return public_id
+            return delivery.public_id
+
+    @staticmethod
+    def _build_alert_delivery(row: AlertDeliveryInsertRow) -> AlertDelivery:
+        """Build a queued push for standalone or atomic event insertion."""
+        public_id = row.get("public_id") or str(uuid7())
+        return AlertDelivery(
+            public_id=public_id,
+            session_id=row["session_id"],
+            sequence_id=row["sequence_id"],
+            timestamp=row["timestamp"],
+            known_to=row.get("known_to", KNOWN_TO_MAX),
+            alert_event_public_id=row["alert_event_public_id"],
+            device_public_id=row["device_public_id"],
+            user_public_id=row["user_public_id"],
+            operator_public_id=row.get("operator_public_id"),
+            wallet_public_id=row.get("wallet_public_id"),
+            status=row["status"],
+            attempt_count=row.get("attempt_count", 0),
+            last_attempt_at=row.get("last_attempt_at"),
+            next_attempt_at=row.get("next_attempt_at"),
+            provider=row.get("provider", "apns"),
+            configuration_id=row.get("configuration_id"),
+            binding_id=row.get("binding_id"),
+            expires_at=row.get("expires_at"),
+            provider_receipt=row.get("provider_receipt"),
+            apns_id=row.get("apns_id"),
+            error_reason=row.get("error_reason"),
+            created_at=row["created_at"],
+        )
 
     async def list_queued_deliveries_all(self) -> list[AlertDeliveryRow]:
         """Every active row with ``status='queued'`` (no time filter)."""

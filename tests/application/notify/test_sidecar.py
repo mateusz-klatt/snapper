@@ -5443,3 +5443,51 @@ class TestQueuedAdmissionRecheckAndPrefetch:
         assert final_row["error_reason"] == "expired during outage"
         assert final_row["attempt_count"] == 1
         assert final_row["timestamp"] == _ts(6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [
+        ("live_halt_latched", "live_halt.crash"),
+        ("critical_system_error", "live_wallet_credential.crash"),
+        ("order_unknown", "live_wallet_fill.crash"),
+        ("drift", "drift.crash"),
+    ],
+)
+async def test_crash_after_safety_alert_commit_leaves_queued_delivery(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, kind: str, key: str
+) -> None:
+    """A crash at the first publish must leave a durable push for the restart drain.
+
+    Given: A safety page has an eligible device.
+    When: Publishing fails and a duplicate page arrives.
+    Then: One committed delivery remains ready for the outbox drain.
+    """
+    user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+    await _seed_user(repo, user)
+    await _seed_device(repo, user)
+    sidecar, apns = _make_sidecar(repo)
+    row = AlertEventInsertRow(
+        user_public_id=user,
+        alert_type=kind,
+        priority="high",
+        is_safety_critical=True,
+        title="Stop",
+        body="Stop",
+        dedup_key=key,
+    )
+    monkeypatch.setattr(
+        sidecar, "_publish_alert_event_frame", AsyncMock(side_effect=RuntimeError("crash"))
+    )
+    with pytest.raises(RuntimeError, match="crash"):
+        await sidecar._persist_and_fanout_row(row, _ts())
+    await sidecar._persist_and_fanout_row(row, _ts(1))
+    queued = await repo.list_queued_deliveries_all()
+    assert len(queued) == 1
+    assert queued[0]["user_public_id"] == user
+    apns.send.assert_not_awaited()
+    restarted, provider = _make_sidecar(repo, clock=lambda: _ts(2))
+    await restarted._drain_outbox(_ts(2))
+    provider.send.assert_awaited_once()
+    assert not await repo.list_queued_deliveries_all()
