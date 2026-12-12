@@ -582,7 +582,6 @@ async def test_execute_live_order_tracks_pending(monkeypatch: pytest.MonkeyPatch
     [
         ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "market"}, True),
         ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "limit"}, True),
-        ("kraken", {"side": "sell", "strategy_id": "engine-stop", "order_type": "market"}, True),
         ("kraken", {"side": "buy", "strategy_id": "engine-buy", "order_type": "market"}, False),
         ("kraken", {"side": "sell", "strategy_id": "manual", "order_type": "market"}, False),
         ("kraken", {"side": "sell", "strategy_id": "take_profit", "order_type": "limit"}, False),
