@@ -14,7 +14,6 @@ from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
 from math import isfinite
-from math import ulp
 from typing import Final
 from typing import TypedDict
 from typing import Unpack
@@ -51,6 +50,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.partitioning import ShardOwnership
@@ -213,19 +213,6 @@ class _OrderIdentity:
 
 _LIVE_DECIMAL_CONTEXT = Context(prec=650)
 """Enough precision to add and subtract any two finite Float operands exactly."""
-
-_FLOAT_NOISE_MAX_ULPS = 8
-"""Largest float-summation error of a position, in units in the last place.
-
-Every fill adds at most half a unit.
-"""
-
-_FLOAT_NOISE_MAX = Decimal("5e-11")
-"""Absolute ceiling for float noise, half of the tenth decimal.
-
-Kraken keeps spot balances to at most ten decimals, so a larger difference can
-be a real remainder however big the position is.
-"""
 
 
 def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
@@ -1817,8 +1804,7 @@ class TradingEngineService:
         nearest = (projected / lot).to_integral_value() * lot
         if policy is not None and policy.registry_name == "oneshot_roundtrip":
             return nearest if projection_matches(projected, nearest) else projected
-        noise = min(Decimal(ulp(float(nearest))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
-        return nearest if abs(projected - nearest) <= noise else projected
+        return nearest if within_close_noise(projected, nearest) else projected
 
     async def execute_desired_units(
         self,
