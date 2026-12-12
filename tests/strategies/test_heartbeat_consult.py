@@ -63,6 +63,7 @@ from snapper.strategies.heartbeat_consult import _sma
 
 _OPEN_AT = datetime(2026, 7, 3, 12, 0, tzinfo=UTC)
 _CONSULT_AS_OF = datetime(2026, 7, 21, 15, 2, tzinfo=UTC)
+_MACRO_CONTRACT = "MNQU6-CME"
 
 
 class _FixedConsultClock:
@@ -623,15 +624,15 @@ class TestBuildMacroSnapshot:
         )
         snapshot = await _build_macro_snapshot(
             repo,
-            DEFAULT_MACRO_CONTRACT_SYMBOL,
+            _MACRO_CONTRACT,
             as_of,
             DEFAULT_MACRO_STALE_AFTER_MINUTES,
         )
         expected_returns = [2.0 / 98.0, 2.0 / 100.0, 1.0 / 102.0, 2.0 / 103.0]
         expected_vol = round(statistics.pstdev(expected_returns) * 100.0, 4)
         assert snapshot == {
-            "symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
-            "as_of": as_of.isoformat(),
+            "symbol": _MACRO_CONTRACT,
+            "as_of": "2026-07-21T15:01:00+00:00",
             "age_minutes": 1.0,
             "session": "open",
             "change_1h_pct": 2.9412,
@@ -639,7 +640,7 @@ class TestBuildMacroSnapshot:
             "realized_vol_24h_pct": expected_vol,
         }
         repo.get_candles.assert_awaited_once_with(
-            DEFAULT_MACRO_CONTRACT_SYMBOL,
+            _MACRO_CONTRACT,
             MACRO_SNAPSHOT_TIMEFRAME,
             SNAPSHOT_RANGE_START,
             as_of,
@@ -674,14 +675,14 @@ class TestBuildMacroSnapshot:
         )
         snapshot = await _build_macro_snapshot(
             repo,
-            DEFAULT_MACRO_CONTRACT_SYMBOL,
+            _MACRO_CONTRACT,
             as_of,
             DEFAULT_MACRO_STALE_AFTER_MINUTES,
         )
         expected_vol = round(statistics.pstdev([2.0 / 100.0, 2.0 / 102.0]) * 100.0, 4)
         assert snapshot == {
-            "symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
-            "as_of": as_of.isoformat(),
+            "symbol": _MACRO_CONTRACT,
+            "as_of": "2026-07-17T21:00:00+00:00",
             "age_minutes": 900.0,
             "session": "closed",
             "change_1h_pct": 1.9608,
@@ -714,13 +715,13 @@ class TestBuildMacroSnapshot:
         )
         snapshot = await _build_macro_snapshot(
             repo,
-            DEFAULT_MACRO_CONTRACT_SYMBOL,
+            _MACRO_CONTRACT,
             as_of,
             DEFAULT_MACRO_STALE_AFTER_MINUTES,
         )
         assert snapshot == {
-            "symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
-            "as_of": as_of.isoformat(),
+            "symbol": _MACRO_CONTRACT,
+            "as_of": "2026-07-21T14:51:00+00:00",
             "age_minutes": 11.0,
             "session": "halted",
             "change_1h_pct": None,
@@ -749,13 +750,13 @@ class TestBuildMacroSnapshot:
         )
         snapshot = await _build_macro_snapshot(
             repo,
-            DEFAULT_MACRO_CONTRACT_SYMBOL,
+            _MACRO_CONTRACT,
             as_of,
             DEFAULT_MACRO_STALE_AFTER_MINUTES,
         )
         assert snapshot == {
-            "symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
-            "as_of": as_of.isoformat(),
+            "symbol": _MACRO_CONTRACT,
+            "as_of": "2026-07-19T21:55:00+00:00",
             "age_minutes": 10.0,
             "session": "open",
             "change_1h_pct": None,
@@ -785,10 +786,104 @@ class TestBuildMacroSnapshot:
         with pytest.raises(ValueError, match="No complete macro candles"):
             await _build_macro_snapshot(
                 repo,
-                DEFAULT_MACRO_CONTRACT_SYMBOL,
+                _MACRO_CONTRACT,
                 as_of,
                 DEFAULT_MACRO_STALE_AFTER_MINUTES,
             )
+
+    @staticmethod
+    def _contract_repo(prints: dict[str, datetime]) -> AsyncMock:
+        """Return a repository holding one latest candle per contract."""
+
+        async def read_candles(symbol: str, *_args: object, **_kwargs: object) -> list[CandleRow]:
+            """Serve the candle history of the requested contract."""
+            if symbol not in prints:
+                return []
+            closed = prints[symbol]
+            return _macro_desc_rows([(closed - timedelta(minutes=1), 100.0, 101.0)], closed)
+
+        return AsyncMock(get_candles=AsyncMock(side_effect=read_candles))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "as_of,prints,expected",
+        [
+            pytest.param(
+                datetime(2026, 12, 11, 15, 0, tzinfo=UTC),
+                {
+                    "MNQZ6-CME": datetime(2026, 12, 11, 14, 58, tzinfo=UTC),
+                    "MNQH7-CME": datetime(2026, 12, 11, 14, 59, tzinfo=UTC),
+                },
+                "MNQZ6-CME",
+                id="nearest-contract-is-current",
+            ),
+            pytest.param(
+                datetime(2026, 12, 14, 15, 0, tzinfo=UTC),
+                {
+                    "MNQZ6-CME": datetime(2026, 12, 14, 13, 56, tzinfo=UTC),
+                    "MNQH7-CME": datetime(2026, 12, 14, 14, 59, tzinfo=UTC),
+                },
+                "MNQH7-CME",
+                id="expiring-contract-went-silent-in-session",
+            ),
+            pytest.param(
+                datetime(2026, 12, 14, 22, 30, tzinfo=UTC),
+                {
+                    "MNQZ6-CME": datetime(2026, 12, 14, 13, 56, tzinfo=UTC),
+                    "MNQH7-CME": datetime(2026, 12, 14, 22, 0, tzinfo=UTC),
+                },
+                "MNQH7-CME",
+                id="expiring-contract-went-silent-before-the-break",
+            ),
+            pytest.param(
+                datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+                {
+                    "MNQZ6-CME": datetime(2026, 12, 18, 14, 30, tzinfo=UTC),
+                    "MNQH7-CME": datetime(2026, 12, 18, 22, 0, tzinfo=UTC),
+                },
+                "MNQH7-CME",
+                id="expired-contract-is-not-a-candidate",
+            ),
+        ],
+    )
+    async def test_product_root_follows_the_quarterly_roll(
+        self, as_of: datetime, prints: dict[str, datetime], expected: str
+    ) -> None:
+        """A product root selects the nearest contract that still prints.
+
+        Given: The latest prints of two neighbouring quarterly contracts,
+        When: The snapshot is built for the product root,
+        Then: It uses the nearest contract unless that one lags or has expired.
+        """
+        snapshot = await _build_macro_snapshot(
+            self._contract_repo(prints), "MNQ", as_of, DEFAULT_MACRO_STALE_AFTER_MINUTES
+        )
+        assert snapshot["symbol"] == expected
+        assert snapshot["as_of"] == prints[expected].isoformat()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "as_of",
+        [
+            pytest.param(datetime(2026, 12, 12, 15, 0, tzinfo=UTC), id="weekend"),
+            pytest.param(datetime(2026, 12, 11, 15, 0, tzinfo=UTC), id="open-session"),
+        ],
+    )
+    @pytest.mark.parametrize("contract", ["MNQ", "MNQU6-CME"])
+    async def test_prints_older_than_the_previous_session_are_omitted(
+        self, contract: str, as_of: datetime
+    ) -> None:
+        """A dead contract never reaches the envelope, not even on a weekend.
+
+        Given: A contract whose last print is from its September expiry week,
+        When: The snapshot is built in December,
+        Then: It is refused, so the consult omits the macro section.
+        """
+        repo = self._contract_repo(
+            dict.fromkeys(("MNQU6-CME", "MNQZ6-CME"), datetime(2026, 9, 14, 13, 56, tzinfo=UTC))
+        )
+        with pytest.raises(ValueError, match=f"No complete macro candles available for {contract}"):
+            await _build_macro_snapshot(repo, contract, as_of, DEFAULT_MACRO_STALE_AFTER_MINUTES)
 
 
 class TestHeartbeatConsultConstruction:
@@ -1455,8 +1550,8 @@ class TestHeartbeatConsultConsult:
                 "realized_vol_24_bar_pct": None,
             },
             "macro": {
-                "symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
-                "as_of": _CONSULT_AS_OF.isoformat(),
+                "symbol": _MACRO_CONTRACT,
+                "as_of": (_CONSULT_AS_OF - timedelta(minutes=1)).isoformat(),
                 "age_minutes": 1.0,
                 "session": "open",
                 "change_1h_pct": 2.9412,
@@ -1546,7 +1641,7 @@ class TestHeartbeatConsultConsult:
         assert primitive.await_args is not None
         envelope = primitive.await_args.args[0].signal_envelope
         assert "market" not in envelope
-        assert envelope["macro"]["symbol"] == DEFAULT_MACRO_CONTRACT_SYMBOL
+        assert envelope["macro"]["symbol"] == _MACRO_CONTRACT
         assert envelope["kind"] == "heartbeat"
         assert envelope["proposed_side"] == "buy"
 

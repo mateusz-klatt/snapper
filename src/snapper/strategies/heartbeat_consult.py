@@ -59,6 +59,7 @@ import math
 import statistics
 from collections.abc import Mapping
 from datetime import UTC
+from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from typing import ClassVar
@@ -80,6 +81,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
+from snapper.data.repository_types import CandleRow
 from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.base import StrategyConfig
@@ -152,13 +154,24 @@ With the default 1h input, ``DAY_BARS`` spans one day — the 24-bar
 change / range / volatility fields read as daily context.
 """
 
-DEFAULT_MACRO_CONTRACT_SYMBOL = "MNQU6-CME"
-"""Default CME macro proxy: the September 2026 Micro Nasdaq-100 future.
+DEFAULT_MACRO_CONTRACT_SYMBOL = "MNQ"
+"""Default CME macro proxy: the current quarterly Micro Nasdaq-100 future.
 
-The strategy parameter carrying this value absorbs quarterly contract
-rotation without a code change. Nasdaq exposure is the more direct
-equity-index risk proxy for BTC, while the micro and full-size contracts
-have equivalent percentage movement.
+A product root without a venue suffix follows the quarterly contracts
+automatically, while a full symbol such as ``MNQH7-CME`` pins one
+contract. Nasdaq exposure is the more direct equity-index risk proxy for
+BTC, while the micro and full-size contracts have equivalent percentage
+movement.
+"""
+
+MACRO_QUARTER_CODES = {3: "H", 6: "M", 9: "U", 12: "Z"}
+"""CME delivery month codes of the quarterly equity-index contracts."""
+
+MACRO_CONTRACT_CANDIDATES = 2
+"""Quarterly contracts compared when the macro proxy is a product root.
+
+The expiring contract can stop printing days before its expiry date, so
+the next one must already be a candidate during the roll.
 """
 
 DEFAULT_MACRO_STALE_AFTER_MINUTES = 10.0
@@ -356,38 +369,42 @@ async def _build_market_snapshot(
     }
 
 
-async def _build_macro_snapshot(
-    repo: Repository,
-    symbol: str,
-    as_of: datetime,
-    stale_after_minutes: float,
-) -> JsonObject:
-    """Compute cross-asset CME regime context for one consult round.
+def _macro_contract_symbols(contract: str, as_of: datetime) -> list[str]:
+    """Return the contracts to read for a pinned symbol or a product root.
 
-    Reads complete persisted one-minute candles for the configured
-    quarterly contract at the same temporal anchor as the consult's
-    traded-market snapshot. Price horizons use candle event time while
-    ``age_minutes`` is recomputed from the newest candle's bus timestamp
-    and ``as_of``. The shared CME calendar separates structural daily,
-    weekend, and holiday gaps from an open-session feed incident.
+    Args:
+        contract: Full native symbol, or a CME product root such as ``MNQ``.
+        as_of: Instant whose date decides which quarterly contracts remain.
 
-    ``session="halted"`` and the presence-only ``stale=True`` flag mean
-    the calendar says open but the newest print exceeds the configured
-    threshold; all three derived value fields are then ``None``. During a
-    scheduled closure, the last print, its honest age, and its derived
-    values remain available with ``session="closed"`` and no stale flag.
+    Returns:
+        The pinned symbol alone, or the nearest quarterly contracts whose
+        third-Friday expiry date has not passed, nearest first.
+    """
+    if "-" in contract:
+        return [contract]
+    today = as_of.date()
+    symbols: list[str] = []
+    for year in (today.year, today.year + 1):
+        for month, code in MACRO_QUARTER_CODES.items():
+            mid_month = date(year, month, 15)
+            expiry = mid_month + timedelta(days=(4 - mid_month.weekday()) % 7)
+            if expiry >= today:
+                symbols.append(f"{contract}{code}{year % 10}-CME")
+    return symbols[:MACRO_CONTRACT_CANDIDATES]
+
+
+async def _read_macro_rows(repo: Repository, symbol: str, as_of: datetime) -> list[CandleRow]:
+    """Read one contract's complete candles known at the anchor, oldest first.
 
     Args:
         repo: Repository handle for the candle read.
         symbol: Native quarterly CME contract symbol.
-        as_of: Temporal read and freshness anchor shared by the consult.
-        stale_after_minutes: Maximum healthy candle age while CME is open.
+        as_of: Temporal read anchor shared by the consult.
 
     Returns:
-        The ``macro`` envelope section.
-
-    Raises:
-        ValueError: No complete macro candle exists at the read anchor.
+        Candles up to the anchor, or an empty list when the newest one
+        predates the previous CME session. Such a contract has expired or
+        lost its feed, and its values would describe another market.
     """
     rows = await repo.get_candles(
         symbol,
@@ -403,9 +420,81 @@ async def _build_macro_snapshot(
     ordered = [
         row for row in reversed(rows) if row["open_at"] <= as_of and row["timestamp"] <= as_of
     ]
-    if not ordered:
-        raise ValueError(f"No complete macro candles available for {symbol}")
+    previous_session = last_cme_reopen(last_cme_reopen(as_of) - timedelta(seconds=1))
+    if not ordered or ordered[-1]["open_at"] < previous_session:
+        return []
+    return ordered
 
+
+async def _select_macro_contract(
+    repo: Repository, contract: str, as_of: datetime, stale_after_minutes: float
+) -> tuple[str, list[CandleRow]]:
+    """Choose the nearest contract whose newest print keeps up with the others.
+
+    Args:
+        repo: Repository handle for the candle reads.
+        contract: Pinned native symbol or CME product root.
+        as_of: Temporal read anchor shared by the consult.
+        stale_after_minutes: How far a nearer contract may lag before the
+            next one replaces it.
+
+    Returns:
+        The selected symbol and its candles, oldest first.
+
+    Raises:
+        ValueError: No candidate printed since the previous CME session opened.
+    """
+    candidates = [
+        (symbol, rows)
+        for symbol in _macro_contract_symbols(contract, as_of)
+        if (rows := await _read_macro_rows(repo, symbol, as_of))
+    ]
+    if not candidates:
+        raise ValueError(f"No complete macro candles available for {contract}")
+    newest = max(rows[-1]["timestamp"] for _symbol, rows in candidates)
+    allowed_lag = timedelta(minutes=stale_after_minutes)
+    return next(
+        (symbol, rows)
+        for symbol, rows in candidates
+        if newest - rows[-1]["timestamp"] <= allowed_lag
+    )
+
+
+async def _build_macro_snapshot(
+    repo: Repository,
+    contract: str,
+    as_of: datetime,
+    stale_after_minutes: float,
+) -> JsonObject:
+    """Compute cross-asset CME regime context for one consult round.
+
+    Reads complete persisted one-minute candles for the pinned or
+    automatically selected quarterly contract at the same temporal anchor
+    as the consult's traded-market snapshot. Price horizons use candle
+    event time. The envelope's ``as_of`` is the newest candle's bus
+    timestamp, and ``age_minutes`` is the distance from it to the consult
+    anchor. The shared CME calendar separates structural daily,
+    weekend, and holiday gaps from an open-session feed incident.
+
+    ``session="halted"`` and the presence-only ``stale=True`` flag mean
+    the calendar says open but the newest print exceeds the configured
+    threshold; all three derived value fields are then ``None``. During a
+    scheduled closure, the last print, its honest age, and its derived
+    values remain available with ``session="closed"`` and no stale flag.
+
+    Args:
+        repo: Repository handle for the candle read.
+        contract: Pinned native symbol or CME product root.
+        as_of: Temporal read and freshness anchor shared by the consult.
+        stale_after_minutes: Maximum healthy candle age while CME is open.
+
+    Returns:
+        The ``macro`` envelope section.
+
+    Raises:
+        ValueError: No contract printed since the previous CME session opened.
+    """
+    symbol, ordered = await _select_macro_contract(repo, contract, as_of, stale_after_minutes)
     latest = ordered[-1]
     latest_close = float(latest["close"])
     raw_age_minutes = (as_of - latest["timestamp"]).total_seconds() / 60.0
@@ -444,7 +533,7 @@ async def _build_macro_snapshot(
     )
     snapshot: JsonObject = {
         "symbol": symbol,
-        "as_of": as_of.isoformat(),
+        "as_of": latest["timestamp"].isoformat(),
         "age_minutes": age_minutes,
         "session": session,
         "change_1h_pct": (
@@ -540,8 +629,9 @@ class HeartbeatConsult(BaseStrategy):
         consult_signal_strength: Emit strength for an approved round in
             ``[0.0, 1.0]``; 0.0 (default) stays target-flat, higher opens
             an actionable paper long.
-        macro_contract_symbol: Native quarterly CME contract used for
-            the cross-asset regime snapshot.
+        macro_contract_symbol: CME product root that follows the quarterly
+            roll, or a full symbol that pins one contract, used for the
+            cross-asset regime snapshot.
         macro_stale_after_minutes: Open-session age threshold after which
             macro values are suppressed and the session reads halted.
     """
