@@ -618,7 +618,7 @@ async def test_only_engine_sells_on_kraken_ask_for_quote_fees(
         return_value=SimpleNamespace(id="ex123", db_order_id=None, db_order_public_id=None)
     )
     ex._require_consistent_command_material = AsyncMock()
-    ex._require_final_live_notional = AsyncMock()
+    _enable_live_trading(ex)
     order = make_order(wallet_public_id=_INTENT_WALLET, exchange=exchange, mode="live", **material)
     ex.pending_orders[order.client_order_id] = base_module.PendingOrderState(request=order)
     await ex._execute_live_order(order)
@@ -691,53 +691,6 @@ async def test_replayed_kraken_engine_sell_keeps_quote_fee_preference(tmp_path: 
     assert sent.prefer_quote_fee is True
     assert sent.preserve_limit_price is False
     assert pending.oneshot is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("material", "has_sql", "lookup", "expected"),
-    [
-        ({"exchange": "walutomat", "side": "sell"}, True, "unused", "recovered"),
-        ({"side": "buy"}, True, "unused", "recovered"),
-        ({"side": "sell"}, False, "unused", "recovered"),
-        ({"side": "sell"}, True, "failed", "recovered"),
-        ({"side": "sell"}, True, "absent", "recovered"),
-        ({"side": "sell"}, True, "other-wallet", "recovered"),
-        ({"side": "sell"}, True, "matched", "engine-sell"),
-    ],
-)
-async def test_recovered_sell_restores_fee_strategy_from_matching_command(
-    material: _IntentMaterial, has_sql: bool, lookup: str, expected: str
-) -> None:
-    """Restore fee selection for the recovered order's own durable Kraken intent.
-
-    Given: A recovered order whose original strategy is unknown,
-    When: The executor looks for matching Kraken sell intent,
-    Then: Only a matching command restores the strategy identifier.
-    """
-    executor = MergedDummyExecutor(wallet_public_id=_INTENT_WALLET)
-    material = {"exchange": "kraken", **material}
-    order = make_order(
-        strategy_id="recovered", wallet_public_id=_INTENT_WALLET, mode="live", **material
-    )
-    command = _durable_command(material={"strategy_id": "engine-sell", "side": "sell"})
-    if lookup == "other-wallet":
-        command["wallet_public_id"] = "foreign-wallet"
-    load = AsyncMock(return_value=None if lookup == "absent" else command)
-    if lookup == "failed":
-        load.side_effect = RuntimeError("SQL unavailable")
-    if has_sql:
-        executor.repository = MagicMock(
-            spec=SQLAlchemyRepository, get_active_create_command_by_client_order_id=load
-        )
-
-    await executor._restore_recovered_sell_strategy(order)
-
-    assert order.strategy_id == expected
-    if lookup == "unused":
-        load.assert_not_awaited()
-    else:
-        load.assert_awaited_once_with(order.client_order_id, order.exchange)
 
 
 @pytest.mark.asyncio
@@ -10380,113 +10333,216 @@ class TestRestCancelLifecycleLock:
         ex._publish_cancel_event.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_kraken_engine_sell_reconciles_native_quote_fee() -> None:
-    """Book only the missing EUR commission when REST closes a stream fill gap.
+def _kraken_fee_stream(
+    order: OrderRequestData, *, final: bool = False, base_fee: bool = False
+) -> ExecutionUpdate:
+    """Build a spot trade carrying both fee representations."""
+    quantity = 1.0 if final else 0.4
+    base, _, quote = order.instrument.partition("-")
+    fee = ExecutionFeeBreakdown(
+        asset=base if base_fee else quote, quantity=quantity / 100 if base_fee else quantity
+    )
+    return ExecutionUpdate(
+        order_id="ex-1",
+        exec_id="ws-fee",
+        exec_type="trade",
+        symbol=order.instrument,
+        side=OrderSideEnum(order.side),
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=(
+            ExchangeOrderStatusEnum.CLOSED if final else ExchangeOrderStatusEnum.PARTIALLY_FILLED
+        ),
+        timestamp=datetime.now(UTC),
+        cum_qty=quantity,
+        last_qty=quantity,
+        last_price=100.0,
+        fees=[fee],
+        fee_usd_equiv=quantity * 1.1,
+    )
 
-    Given: A partial BTC-EUR sell fill with both EUR and USD fee amounts,
-    When: A later fill is missed and REST supplies the cumulative commission,
-    Then: Both fee watermarks record 1.00 EUR and the engine position closes.
-    """
+
+def _kraken_fee_snapshot(order: OrderRequestData) -> ExchangeOrderSnapshot:
+    """Report the full sell or buy and its cumulative quote commission."""
+    return ExchangeOrderSnapshot(
+        id="ex-1",
+        client_order_id=order.client_order_id,
+        symbol=order.instrument,
+        side=OrderSideEnum(order.side),
+        type=ExchangeOrderTypeEnum.LIMIT,
+        status=ExchangeOrderStatusEnum.CLOSED,
+        amount=1.0,
+        filled=1.0,
+        remaining=0.0,
+        price=100.0,
+        timestamp=datetime.now(UTC).timestamp(),
+        fee=1.0,
+        fee_currency=order.instrument.partition("-")[2],
+    )
+
+
+def _kraken_fee_executor(
+    order: OrderRequestData,
+) -> tuple[MergedDummyExecutor, base_module.PendingOrderState, AsyncMock, AsyncMock]:
+    """Track a spot order and capture fees published and durably recorded."""
     executor = MergedDummyExecutor()
     executor.running = True
-    order = make_order(
-        exchange="kraken", instrument="BTC-EUR", mode="live", side="sell", strategy_id="engine-sell"
-    )
-    pending = base_module.PendingOrderState(request=order, exchange_order_id="ex-fee")
+    pending = base_module.PendingOrderState(request=order, exchange_order_id="ex-1", oneshot=False)
     executor.pending_orders[order.client_order_id] = pending
-    executor.client_by_exchange["ex-fee"] = order.client_order_id
-    publisher = MagicMock(spec=MessagePublisher)
-    executor.msg_publisher = publisher
-    engine = TradingEngineService("BTC-EUR", publisher, exchange="kraken")
-    engine.position_qty = 1.0
-    engine.portfolio.update_fill("BTC-EUR", "buy", 1.0, 100.0, 0.0)
-    cash_before = engine.portfolio.cash
+    executor.client_by_exchange["ex-1"] = order.client_order_id
+    published = AsyncMock(return_value=True)
     recorded = AsyncMock()
-    with patch.object(executor, "_record_venue_event", recorded):
-        await executor._process_execution(
-            ExecutionUpdate(
-                order_id="ex-fee",
-                exec_id="ws-fee",
-                exec_type="trade",
-                symbol="BTC-EUR",
-                side=OrderSideEnum.SELL,
-                order_type=ExchangeOrderTypeEnum.LIMIT,
-                order_status=ExchangeOrderStatusEnum.PARTIALLY_FILLED,
-                timestamp=datetime.now(UTC),
-                cum_qty=0.4,
-                last_qty=0.4,
-                last_price=100.0,
-                fees=[ExecutionFeeBreakdown(asset="EUR", quantity=0.4)],
-                fee_usd_equiv=0.44,
-            )
+    executor._publish_execution = published
+    executor._record_venue_event = recorded
+    return executor, pending, published, recorded
+
+
+async def _restart_kraken_fee_executor(
+    executor: MergedDummyExecutor,
+    order: OrderRequestData,
+    booked_fee: float,
+    asset: str,
+    payload: str | None,
+) -> tuple[MergedDummyExecutor, base_module.PendingOrderState]:
+    """Restore both fee planes from the first partial fill's persisted shape."""
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    row = _fill_row(0.4, 0.4, "ws-fee", fee=booked_fee)
+    row.update(fee_asset=asset, payload_json=payload)
+    repo.get_fill_venue_events_for_order.return_value = [row]
+    repo.get_fill_venue_events_for_order_identity.return_value = [row]
+    repo.get_executions_for_order.return_value = [
+        {"size": 0.4, "exec_id": "ws-fee", "fee": booked_fee, "fee_asset": asset}
+    ]
+    restarted = MergedDummyExecutor(wallet_public_id=executor.wallet_public_id)
+    restarted.running = True
+    restarted._publish_execution = executor._publish_execution
+    restarted._record_venue_event = executor._record_venue_event
+    restarted._recovered_oneshot = AsyncMock(return_value=False)
+    restarted.repository = repo
+    db_order = _make_db_order()
+    db_order.update(instrument=order.instrument, side=order.side, size=1.0)
+    seeds = await restarted._read_recovery_watermarks(
+        order.client_order_id, db_order["public_id"], "kraken"
+    )
+    pending, _ = restarted._register_recovered_pending(
+        db_order, order.client_order_id, "ex-1", None, seeds, "kraken"
+    )
+    return restarted, pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("side", "strategy_id"),
+    [
+        ("buy", "engine-buy"),
+        ("sell", "engine-sell"),
+        ("buy", "manual"),
+        ("sell", "manual"),
+        ("sell", "take_profit"),
+    ],
+)
+@pytest.mark.parametrize("flow", ["stream", "rest", "gap", "restart"])
+@pytest.mark.parametrize("quote", ["EUR", "USD", "GBP"])
+async def test_kraken_spot_fees_stay_native(
+    side: str, strategy_id: str, flow: str, quote: str
+) -> None:
+    """Book a spot fee exactly once across each fill source.
+
+    Given: A Kraken buy or sell initiated by the engine, owner, or plan,
+    When: Stream, REST, or both provide fills, with optional restart,
+    Then: The stored and published commissions total one unit of the quote asset.
+    """
+    order = make_order(
+        exchange="kraken",
+        instrument=f"BTC-{quote}",
+        mode="live",
+        side=side,
+        strategy_id=strategy_id,
+    )
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    if flow != "rest":
+        await executor._process_execution(_kraken_fee_stream(order, final=flow == "stream"))
+    if flow == "restart":
+        first = cast(ExecutionData, published.await_args_list[0].args[1])
+        payload = cast(RecordVenueEventParams, recorded.await_args_list[0].args[0])["payload_json"]
+        executor, pending = await _restart_kraken_fee_executor(
+            executor, order, first.fee, first.fee_asset, payload
         )
-        snapshot = ExchangeOrderSnapshot(
-            id="ex-fee",
-            client_order_id=order.client_order_id,
-            symbol="BTC-EUR",
-            side=OrderSideEnum.SELL,
-            type=ExchangeOrderTypeEnum.LIMIT,
-            status=ExchangeOrderStatusEnum.CLOSED,
-            amount=1.0,
-            filled=1.0,
-            remaining=0.0,
-            price=100.0,
-            timestamp=datetime.now(UTC).timestamp(),
-            fee=1.0,
-            fee_currency="EUR",
-        )
+    if flow != "stream":
         assert (
-            await executor._reconcile_fill_gap("kraken", "ex-fee", pending, snapshot) == "emitted"
+            await executor._reconcile_fill_gap(
+                "kraken", "ex-1", pending, _kraken_fee_snapshot(order)
+            )
+            == "emitted"
         )
 
-    fills = [cast(ExecutionData, entry.args[1]) for entry in publisher.send.await_args_list]
+    expected = [(1.0, quote)] if flow in {"stream", "rest"} else [(0.4, quote), (0.6, quote)]
+    fills = [cast(ExecutionData, entry.args[1]) for entry in published.await_args_list]
+    rows = [cast(RecordVenueEventParams, entry.args[0]) for entry in recorded.await_args_list]
+    assert [(fill.fee, fill.fee_asset) for fill in fills] == expected
+    assert [(row["fee"], row["fee_asset"]) for row in rows] == expected
+    assert pending.last_published_fee == pending.last_recorded_fee == {quote: 1.0}
+    engine = TradingEngineService(
+        order.instrument, MagicMock(spec=MessagePublisher), exchange="kraken"
+    )
+    if side == "sell":
+        engine.position_qty = 1.0
+        engine.portfolio.update_fill(order.instrument, "buy", 1.0, 100.0, 0.0)
+    cash_before = engine.portfolio.cash
     for fill in fills:
         assert engine.apply_fill(fill)
-    assert engine.position_qty == 0.0
-    assert engine.portfolio.positions["BTC-EUR"].quantity == 0.0
-    assert engine.portfolio.cash - cash_before == pytest.approx(99.0)
-    assert [(fill.fee, fill.fee_asset) for fill in fills] == [(0.4, "EUR"), (0.6, "EUR")]
-    rows = [cast(RecordVenueEventParams, entry.args[0]) for entry in recorded.await_args_list]
-    assert [(row["fee"], row["fee_asset"]) for row in rows] == [(0.4, "EUR"), (0.6, "EUR")]
-    assert pending.last_published_fee == pending.last_recorded_fee == {"EUR": 1.0}
+    expected_position, expected_cash_delta = (1.0, -101.0) if side == "buy" else (0.0, 99.0)
+    assert (
+        engine.position_qty
+        == engine.portfolio.positions[order.instrument].quantity
+        == expected_position
+    )
+    assert engine.portfolio.cash - cash_before == pytest.approx(expected_cash_delta)
+
+
+@pytest.mark.asyncio
+async def test_kraken_spot_buy_books_base_fee_once() -> None:
+    """A base commission reduces received inventory.
+
+    Given: A manual buy reporting its BTC fee and a USD equivalent,
+    When: The stream fill reaches the engine,
+    Then: BTC shrinks by the fee and cash pays only the order notional.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", strategy_id="manual")
+    executor, _, published, _ = _kraken_fee_executor(order)
+    await executor._process_execution(_kraken_fee_stream(order, final=True, base_fee=True))
+    fill = cast(ExecutionData, published.await_args_list[0].args[1])
+    engine = TradingEngineService("BTC-EUR", MagicMock(spec=MessagePublisher), exchange="kraken")
+    cash_before = engine.portfolio.cash
+    assert engine.apply_fill(fill)
+    assert not engine.apply_fill(fill)
+    assert engine.position_qty == engine.portfolio.positions["BTC-EUR"].quantity == 0.99
+    assert engine.portfolio.cash - cash_before == pytest.approx(-100.0)
 
 
 @pytest.mark.parametrize(
-    ("side", "strategy_id", "oneshot"),
-    [("sell", "engine-sell", True), ("buy", "engine-buy", False), ("sell", "manual", False)],
+    ("exchange", "oneshot"), [("kraken", True), ("kraken", None), ("kraken_futures", False)]
 )
 def test_legacy_kraken_fills_keep_usd_equivalent(
-    side: str, strategy_id: str, oneshot: bool
+    exchange: OrderExchange, oneshot: bool | None
 ) -> None:
-    """Preserve the scalar fee used outside ordinary engine sells.
+    """Preserve the scalar fee in the other accounting paths.
 
-    Given: A one-shot sell, an engine buy, or a manual sell,
-    When: A fill contains both native and USD equivalent fees,
+    Given: A confirmed or unclassified one-shot spot fill, or a futures fill,
+    When: The fill contains native and USD equivalent fees,
     Then: The published fee uses the USD equivalent.
     """
     executor = MergedDummyExecutor()
-    order = make_order(exchange="kraken", instrument="BTC-EUR", side=side, strategy_id=strategy_id)
+    order = make_order(
+        exchange=exchange, instrument="BTC-EUR", side="sell", strategy_id="engine-sell"
+    )
     executor.pending_orders[order.client_order_id] = base_module.PendingOrderState(
         request=order, oneshot=oneshot
     )
-    update = ExecutionUpdate(
-        order_id="ex-fee",
-        exec_type="trade",
-        symbol="BTC-EUR",
-        side=OrderSideEnum(side),
-        order_type=ExchangeOrderTypeEnum.LIMIT,
-        order_status=ExchangeOrderStatusEnum.PARTIALLY_FILLED,
-        timestamp=datetime.now(UTC),
-        last_qty=0.4,
-        last_price=100.0,
-        fees=[ExecutionFeeBreakdown(asset="EUR", quantity=0.4)],
-        fee_usd_equiv=0.44,
-    )
 
-    _, fill = executor._build_execution_data(update, "ex-fee", order, "kraken")
+    _, fill = executor._build_execution_data(_kraken_fee_stream(order), "ex-1", order, exchange)
 
-    assert (fill.fee, fill.fee_asset) == (0.44, "USD")
+    assert fill.fee == pytest.approx(0.44)
+    assert fill.fee_asset == "USD"
 
 
 class TestStableReconExecIds:

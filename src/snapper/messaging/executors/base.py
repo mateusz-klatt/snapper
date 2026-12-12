@@ -1477,7 +1477,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             seeds,
             exchange_name,
         )
-        await self._restore_recovered_sell_strategy(pending.request)
         last_seen = self._absorb_idless_recovery_fills(
             client_order_id, pending, fill_rows, exchange_name
         )
@@ -1528,29 +1527,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self.pending_orders[client_order_id] = pending
         self.client_by_exchange[exchange_order_id] = client_order_id
         return pending, fill_rows
-
-    async def _restore_recovered_sell_strategy(self, order: OrderRequestData) -> None:
-        """Restore the strategy identifier used to select Kraken sell fee accounting."""
-        if order.exchange != ExchangeEnum.KRAKEN or order.side != TradeSideEnum.SELL:
-            return
-        repository = self.repository
-        if not isinstance(repository, SQLAlchemyRepository):
-            return
-        try:
-            command = await repository.get_active_create_command_by_client_order_id(
-                order.client_order_id, order.exchange
-            )
-        except Exception as exc:
-            logger.warning("Could not recover fee strategy for {}: {}", order.client_order_id, exc)
-            return
-        if command is None:
-            return
-        if (command["wallet_public_id"], command["instrument"], command["side"]) == (
-            order.wallet_public_id,
-            order.instrument,
-            order.side,
-        ):
-            order.strategy_id = command["strategy_id"]
 
     def _absorb_idless_recovery_fills(
         self,
@@ -8580,7 +8556,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         nonzero = [
             entry
             for entry in execution.fees or []
-            if abs(entry.quantity) > 1e-12 and (not prefer_native_fee or entry.asset)
+            if abs(entry.quantity) > 1e-12
+            and (not prefer_native_fee or (entry.asset and math.isfinite(entry.quantity)))
         ]
         if not nonzero:
             return usd_fallback
@@ -8628,9 +8605,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             fee_amount = cum_fee - anchor
         else:
             prefer_native_fee = (
-                pending is not None
+                exchange_name == ExchangeEnum.KRAKEN
+                and pending is not None
                 and pending.oneshot is False
-                and _closes_in_quote_fees(original_order, exchange_name)
             )
             fee_amount, fee_asset = self._resolve_fee(
                 execution, prefer_native_fee=prefer_native_fee
