@@ -26,7 +26,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
-from snapper.application.engine.service import _OrderDispatch
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.process_manager.config_resolver import load_current_process_configs
 from snapper.application.process_manager.config_resolver import read_current_process_configs
@@ -809,17 +808,17 @@ async def test_live_order_rejects_float_round_trip_loss() -> None:
     engine.execution_socket.tracker.next_sequence.assert_not_called()
 
 
-async def test_live_maybe_stop_cannot_submit_without_signal_policy() -> None:
-    """Live maybe stop cannot submit without signal policy.
+async def test_live_close_cannot_submit_without_signal_policy() -> None:
+    """Refuse a live close without a persisted signal policy.
 
-    Given: A live stop trigger.
-    When: Checked.
-    Then: It creates no pending intent.
+    Given: A live engine with an open position.
+    When: A strategy targets a flat position without a policy.
+    Then: The engine refuses before creating an order intent.
     """
     engine = _engine()
     engine.position_qty = _QUANTITY
-    engine.entry_price = 100.0
-    assert not await engine._maybe_stop(20.0)
+    assert await engine.execute_desired_units(0.0, 20.0) is None
+    assert engine.last_sizing_refusal_reason == "missing or mismatched live strategy policy"
     assert not engine.order_in_flight and engine.pending_client_order_id is None
     engine.execution_socket.tracker.next_sequence.assert_not_called()
 
@@ -979,54 +978,6 @@ def _use_single_contract_position(engine: TradingEngineService) -> None:
         "contract_size": Decimal(str(_QUANTITY)),
         "lot_size": 1.0,
     }
-
-
-@pytest.mark.parametrize(
-    ("exchange", "leverage", "expected_reduce_only"),
-    [
-        ("paper", None, True),
-        ("kraken", None, False),
-        ("kraken", 3, True),
-        ("kraken_futures", None, True),
-        ("walutomat", None, False),
-    ],
-)
-async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
-    monkeypatch: pytest.MonkeyPatch,
-    exchange: OrderExchange,
-    leverage: int | None,
-    expected_reduce_only: bool,
-) -> None:
-    """Engine stop-loss closes forward cfg.leverage and venue-gated reduce_only.
-
-    Given: An engine with an open position whose stop threshold breaches.
-    When: _maybe_stop dispatches the closing order.
-    Then: _send_order receives cfg.leverage and reduce_only gated by venue/leverage.
-    """
-    engine = _engine()
-    engine.exchange = exchange
-    engine.cfg.leverage = leverage
-    engine.position_qty = _QUANTITY
-    engine.entry_price = 100.0
-    expected_size: float | Decimal = _QUANTITY
-    if exchange == ExchangeEnum.KRAKEN_FUTURES:
-        _use_single_contract_position(engine)
-        expected_size = Decimal(str(_QUANTITY))
-        monkeypatch.setattr(engine, "_futures_submit_not_enabled", lambda: False)
-    capture = AsyncMock(
-        return_value=_OrderDispatch(client_order_id="stop-coid", command_public_id="stop-cmd")
-    )
-    monkeypatch.setattr(engine, "_send_order", capture)
-
-    assert await engine._maybe_stop(last_close=20.0) is True
-    capture.assert_awaited_once_with(
-        side="sell",
-        size=expected_size,
-        price=20.0,
-        reason="engine-stop",
-        leverage=leverage,
-        reduce_only=expected_reduce_only,
-    )
 
 
 async def test_live_flip_snaps_only_after_open_and_close_are_combined() -> None:

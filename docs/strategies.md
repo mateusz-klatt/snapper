@@ -3,7 +3,8 @@
 Snapper provides a framework for creating trading strategies based on
 ZeroMQ messaging. Strategies subscribe to market data and publish signals.
 Strategies produce intent only; the trade runtime owns order lifecycle,
-positions, and cash projections.
+positions, and cash projections. The engine places no protective stop.
+Each strategy owns its exit and signals when to reduce or close its position.
 
 ## Strategy Architecture
 

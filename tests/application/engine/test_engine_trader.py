@@ -33,9 +33,6 @@ from snapper.application.engine.trader import _compute_pending_boundaries
 from snapper.application.engine.trader import run_zmq_trader
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.models import PortfolioTracker
-from snapper.application.portfolio.models import PositionStateModel
-from snapper.application.risk.models import RiskConfigModel
-from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.trade_service import PositionProjection
@@ -3443,39 +3440,6 @@ class TestEngineApplyFill:
         assert len(engine.seen_exec_ids) == 10_000
 
 
-class TestMaybeStopInFlight:
-    """Tests for _maybe_stop in-flight guard."""
-
-    @pytest.mark.asyncio
-    async def test_maybe_stop_skips_when_order_in_flight(self) -> None:
-        """Verify _maybe_stop returns False when order is already in flight.
-
-        Given: Engine with position and order already in flight,
-        When: Stop-loss condition is met,
-        Then: _maybe_stop returns False and no new order is sent.
-        """
-        socket = MagicMock()
-        socket.tracker = SequenceTracker()
-        socket.send = AsyncMock()
-        risk = RiskEvaluator(RiskConfigModel())
-        engine = TradingEngineService(
-            "BTC-USD",
-            cast(Any, socket),
-            risk=risk,
-            cfg=EngineConfigModel(initial_cash=5000.0),
-        )
-        engine.position_qty = 1.0
-        engine.entry_price = 110.0
-        engine.portfolio.positions["BTC-USD"] = PositionStateModel(
-            quantity=1.0, average_price=110.0
-        )
-        engine.order_in_flight = True
-        engine.pending_client_order_id = "existing-order"
-        triggered = await engine._maybe_stop(last_close=50.0, prev_close=120.0)
-        assert triggered is False
-        socket.send.assert_not_awaited()
-
-
 class TestClearPendingIntent:
     """Tests for TradingEngineService.clear_pending_intent."""
 
@@ -3530,7 +3494,8 @@ class TestInFlightTimeout:
         assert engine.pending_client_order_id != "old-order"
 
     @pytest.mark.asyncio
-    async def test_inflight_blocks_new_signal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("position, target", [(0.0, 1.0), (1.0, 0.0)])
+    async def test_inflight_blocks_new_signal(self, position: float, target: float) -> None:
         """Verify in-flight guard blocks new signals.
 
         Given: Engine with recent order in flight,
@@ -3546,10 +3511,12 @@ class TestInFlightTimeout:
             cfg=EngineConfigModel(initial_cash=10000.0),
             exchange="kraken",
         )
+        engine.position_qty = position
         engine.order_in_flight = True
         engine.pending_client_order_id = "active-order"
         engine._in_flight_since = time.monotonic()
-        await engine.execute_desired_units(1.0, current_price=100.0)
+        assert await engine.execute_desired_units(target, current_price=100.0) is None
+        assert engine.last_sizing_refusal_reason == "order-in-flight"
         socket.send.assert_not_awaited()
         assert engine.pending_client_order_id == "active-order"
 
