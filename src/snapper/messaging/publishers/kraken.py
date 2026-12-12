@@ -1234,6 +1234,42 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             self._note_trade_candle_break(client.reset_trade_candle_epoch())
         self._request_candle_catchup()
 
+    def _recover_voided_candle_windows(self, voided: list[_CandleRepairKey]) -> None:
+        """Queue lost windows for repair from native history in trade-built mode.
+
+        The catchup requested by the same break supplies the missing minutes.
+        Symbols without candle persistence are skipped: their repair has no
+        stored minutes to read.
+
+        Args:
+            voided: Windows the live path can no longer emit.
+        """
+        if self.settings.spot_candle_source != "trade_built":
+            return
+        policy = self._persist_policy
+        self._schedule_voided_candle_recoveries(
+            [
+                key
+                for key in voided
+                if policy is None
+                or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
+            ]
+        )
+
+    def _feed_break_resume_at(self) -> datetime:
+        """Resume at the next minute in trade-built mode, where a break loses its own minute.
+
+        The trade builder withholds the minute a break interrupted. Trusting a
+        window that opened with that minute would publish a truncated bar.
+
+        Returns:
+            The instant from which live minutes are whole again.
+        """
+        resumed = super()._feed_break_resume_at()
+        if self.settings.spot_candle_source != "trade_built":
+            return resumed
+        return resumed + timedelta(minutes=1)
+
     def _catchup_symbols(self, subscribed: list[str]) -> list[str]:
         """Resolve only subscribed instruments allowed by candle persistence policy.
 

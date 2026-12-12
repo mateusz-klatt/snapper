@@ -1323,10 +1323,11 @@ async def _insert_admitted_command(
         leverage=None,
         reduce_only=False,
     )
+    reads = repository.within(session)
     try:
-        await require_live_halt_admission(repository, order)
+        await require_live_halt_admission(reads, order)
         await require_live_notional_or_reduction(
-            repository,
+            reads,
             LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
             order,
             session,

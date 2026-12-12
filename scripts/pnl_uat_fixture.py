@@ -190,13 +190,20 @@ _OSS_BASELINE_WALLET_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] 
         5,
         1,
     ),
+    "live_wallet_settlement_delay_seconds": (
+        "60",
+        "risk",
+        "Seconds after a Kraken order report before an account snapshot can confirm it.",
+        6,
+        2,
+    ),
 }
 _OSS_BASELINE_HALT_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
     "live_cap_reduction_exemption_enabled": (
         "false",
         "risk",
         "Allow proven position reductions to exceed live size caps.",
-        6,
+        7,
         1,
     ),
 }
@@ -212,7 +219,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
         "http://localhost:3000,http://localhost:8000",
         "server",
         "Allowed UI origins for WebSocket CORS (comma-separated)",
-        7,
+        8,
         1,
     ),
     "market_persist_ticks": (
@@ -222,7 +229,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Tick persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
-        8,
+        9,
         2,
     ),
     "market_persist_trades": (
@@ -232,7 +239,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Trade persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
-        9,
+        10,
         3,
     ),
     "market_persist_candles": (
@@ -242,7 +249,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Candle persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
-        10,
+        11,
         4,
     ),
     "market_persist_extra": (
@@ -252,7 +259,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Per-data-type per-exchange overlay-INCLUDE allowlist applied on top of mode. "
             "MarketPersistPolicy"
         ),
-        11,
+        12,
         5,
     ),
     "market_persist_exclude": (
@@ -262,7 +269,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Per-data-type per-exchange overlay-EXCLUDE blocklist subtracted from the "
             "resolved set. MarketPersistPolicy"
         ),
-        12,
+        13,
         6,
     ),
     "market_stats_pairs": (
@@ -272,7 +279,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Cross-exchange pairs for Pearson + cointegration computation (cap 50, "
             "configured at implementation time)"
         ),
-        13,
+        14,
         7,
     ),
     "live_trading_mode": (
@@ -283,7 +290,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "admits non-paper submits. Read fresh from DB on every non-paper submit; paper "
             "is exempt. Flipping to enabled is an explicit operator money-risk action."
         ),
-        14,
+        15,
         8,
     ),
     "risk_max_leverage": (
@@ -293,7 +300,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Maximum prospective gross exposure as a multiple of equity, enforced by the "
             "portfolio risk gate (Phase 6). Placeholder until the gate ships."
         ),
-        15,
+        16,
         12,
     ),
     "risk_max_drawdown": (
@@ -304,7 +311,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "portfolio risk gate blocks exposure increases (Phase 6). Placeholder until "
             "the gate ships."
         ),
-        16,
+        17,
         13,
     ),
     "risk_r_per_trade": (
@@ -314,7 +321,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Fraction of equity risked per trade for risk-based position sizing. Placeholder "
             "until the sizing/gate path ships."
         ),
-        17,
+        18,
         14,
     ),
     "gemini_api_key": (
@@ -325,7 +332,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "generativelanguage.googleapis.com/v1beta/openai). Placeholder: real value "
             "lives in the environment seed, never this skeleton."
         ),
-        18,
+        19,
         15,
     ),
     "kimi_api_key": (
@@ -335,7 +342,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Moonshot Kimi K3 API key (OpenAI-compat, api.moonshot.ai/v1). Placeholder: "
             "real value lives in the environment seed, never this skeleton."
         ),
-        19,
+        20,
         16,
     ),
 }
@@ -954,7 +961,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     Every mapped table that neither migration nor the OSS seed populates must
     be empty. The ten populated tables must retain their exact row counts,
     while the users, settings, symbols, wallet, and credential are checked
-    semantically. Migrations 0078, 0079, 0081 and 0082 each own a distinct settings
+    semantically. Migrations 0078, 0079, 0082 and 0083 each own a distinct settings
     session before the seed inserts its rows. This prevents a merely prefix-named
     but previously used database from being mistaken for a disposable target.
 

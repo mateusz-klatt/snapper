@@ -203,7 +203,10 @@ still publishes as WARNING with the failure recorded in `status_reasons` —
 a broken computation can cause neither heartbeat absence nor a false
 healthy report. Executor heartbeats also carry venue REST reconciliation
 health in `meta.venue_recon_failure_count`, `meta.venue_rest_reachable`,
-`meta.venue_health_halt_recommended`, and `meta.last_venue_recon_error`.
+`meta.venue_health_halt_recommended`, `meta.venue_health_recovered`, and
+`meta.last_venue_recon_error`. Three consecutive failed reconciliations
+recommend a halt; two consecutive periodic ones that the venue answered
+report recovery.
 When a held `order_terminal` entry is dropped — on retry-map eviction at the
 bounded limit, after an unresolvable retry with missing/empty identifiers on a
 SQL repository, or at executor shutdown — the executor counts each distinct

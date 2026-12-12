@@ -8469,6 +8469,8 @@ class TestDuplicateSubmitGuard:
         repo.has_order_submit_evidence.return_value = False
         repo.has_venue_event.return_value = False
         repo.get_active_setting_value.side_effect = lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)
+        session = repo.session.return_value.__aenter__.return_value
+        session.execute = AsyncMock(return_value=MagicMock(one_or_none=lambda: ("false", False)))
         repo.get_active_latest_1m_candle_price.return_value = sell_limit_mark(mark)
         repo.get_instrument_public_id_by_symbol.return_value = "btc-eur"
         repo.get_active_instrument_valuation_metadata.return_value = {
@@ -10028,12 +10030,65 @@ class TestReconInterplay:
         assert calls == ["handler", "recon", "handler"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("failures", "kept"), [(2, 0), (3, 3)])
+    async def test_unanswered_cycle_neither_adds_nor_ends_a_halt(
+        self, monkeypatch: pytest.MonkeyPatch, failures: int, kept: int
+    ) -> None:
+        """An unanswered cycle breaks a failure streak but not an active halt.
+
+        Given: Two failures so far, or the three that recommend a halt,
+        When: One cycle returns without an answer from the venue,
+        Then: Only the active halt keeps its count.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        ex._venue_recon_failure_count = failures
+
+        async def recon() -> bool:
+            """Stop after one unanswered cycle."""
+            ex.running = False
+            return False
+
+        ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
+        monkeypatch.setattr(
+            base_module, "asyncio", SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout)
+        )
+        await ex._reconciliation_handler()
+        assert ex._venue_recon_failure_count == kept
+
+    @pytest.mark.asyncio
     async def test_post_reconnect_reconcile_swallows_failure(self) -> None:
         """A failing heal never blocks the resubscribe attempt."""
         ex: Any = MergedDummyExecutor()
         ex._reconcile_with_exchange = AsyncMock(side_effect=RuntimeError("venue down"))
         await ex._post_reconnect_reconcile()
         ex._reconcile_with_exchange.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("outcome", "streak"), [(True, 1), (False, 0), (None, 0)])
+    async def test_post_reconnect_reconcile_never_extends_the_recovery_streak(
+        self, outcome: bool | None, streak: int
+    ) -> None:
+        """A reconnect pass can only restart the streak.
+
+        Given: One answered periodic cycle,
+        When: The reconnect pass is answered, unanswered or fails,
+        Then: The streak stays at one only when it was answered.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex._venue_recon_success_streak = 1
+        ex._reconcile_with_exchange = AsyncMock(
+            return_value=outcome, side_effect=RuntimeError("down") if outcome is None else None
+        )
+        await ex._post_reconnect_reconcile()
+        assert ex._venue_recon_success_streak == streak
+
+    @pytest.mark.asyncio
+    async def test_cycle_without_a_client_is_not_answered(self) -> None:
+        """A cycle that asked no venue proves nothing about it."""
+        ex: Any = MergedDummyExecutor()
+        ex.exchange_client = None
+        assert await ex._reconcile_with_exchange() is False
 
 
 class TestDeltaOnlyDurableAnchoring:
@@ -11136,12 +11191,13 @@ class TestReconCycleTimeout:
         ex.running = True
         calls = 0
 
-        async def recon() -> None:
+        async def recon() -> bool:
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise TimeoutError()
             ex.running = False
+            return True
 
         ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
 
@@ -11184,6 +11240,39 @@ class TestReconCycleTimeout:
         assert calls == 3
         assert ex._venue_recon_failure_count == 3
         assert ex._last_venue_recon_error == "venue down"
+
+    @pytest.mark.asyncio
+    async def test_handler_counts_only_consecutive_answered_cycles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a failed or unanswered cycle restarts the recovery streak.
+
+        Given: A venue that answers twice, fails, answers, is unavailable
+            without raising and answers again,
+        When: The periodic handler runs those cycles,
+        Then: The streak restarts after each gap.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        outcomes: list[bool | None] = [True, True, None, True, False, True]
+        seen: list[tuple[int, int]] = []
+
+        async def recon() -> bool:
+            """Record the counters so far, then apply the scripted outcome."""
+            outcome = outcomes[len(seen)]
+            seen.append((ex._venue_recon_success_streak, ex._venue_recon_failure_count))
+            ex.running = len(seen) < len(outcomes)
+            if outcome is None:
+                raise RuntimeError("venue down")
+            return outcome
+
+        ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
+        monkeypatch.setattr(
+            base_module, "asyncio", SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout)
+        )
+        await ex._reconciliation_handler()
+        assert seen == [(0, 0), (1, 0), (2, 0), (0, 1), (1, 0), (0, 0)]
+        assert ex._venue_recon_success_streak == 1
 
 
 class TestStartSiblingContainment:
@@ -11998,6 +12087,13 @@ class TestHonestHeartbeatStatus:
         assert frame.meta["venue_recon_failure_count"] == 3
         assert frame.meta["venue_rest_reachable"] is False
         assert frame.meta["venue_health_halt_recommended"] is True
+        assert frame.meta["venue_health_recovered"] is False
+        ex._venue_recon_failure_count = 0
+        for streak, recovered in ((1, False), (2, True)):
+            ex.running = True
+            ex._venue_recon_success_streak = streak
+            await ex._heartbeat_loop()
+            assert captured[-1].meta["venue_health_recovered"] is recovered
         assert frame.meta["last_venue_recon_error"] == "venue down"
 
     @pytest.mark.asyncio

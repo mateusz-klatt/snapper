@@ -237,7 +237,8 @@ def test_0080_maps_source_less_paper_instruments_to_their_kraken_twin(
     config = make_alembic_config(url)
     engine = create_engine(url)
     try:
-        assert _revision(engine) == "0082"
+        command.downgrade(config, "0080")
+        assert _revision(engine) == "0080"
         _seed(engine)
         seeded = _versions(engine)
         assert asyncio.run(_priced(migrated_db_path, _PAPER_BTC)) == ("paper", [], None)

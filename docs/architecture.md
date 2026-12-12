@@ -1055,7 +1055,13 @@ share the original order's cid. Coordinator-side reconciliation scan
 failures are recorded only against known or last-seen real shard keys
 owned by that coordinator. Executor heartbeat venue-health metadata
 can also halt known real shard keys for an exchange/wallet scope and
-drop new cold-path signals for that scope.
+drop new cold-path signals for that scope. When the executor reports
+`venue_health_recovered`, the engine releases only that venue-health halt;
+a shard halted for any other reason stays halted. A halt applies at once.
+It is released only after one executor session has reported recovery for
+ten seconds, without a new halt or a silence longer than three seconds.
+Reports older than 30 seconds, or read while the engine is behind its
+message queue, do not count.
 
 Kraken Futures startup recovery and periodic reconciliation use the independent
 [native inventory lifecycle](order-execution.md#native-inventory-observations).
@@ -1444,6 +1450,21 @@ that output retains the zero's contribution. A later catchup change can queue a
 historical repair once all source minutes for that window are committed; the
 stored synthesized candle is corrected only after that repair commits.
 
+A feed break, including a Kraken SDK reconnect, voids every higher-timeframe
+window that was open at that moment, so the live roll-up never publishes it.
+In trade-built mode the interrupted minute itself counts as lost, so a break in
+a window's opening minute voids that window too.
+The break itself queues a historical repair of each voided window for the
+moment the window settles. Once that repair commits, the stored row is published
+once on its ordinary candle topic, as long as the window closed less than one
+timeframe and less than 15 minutes ago. A failed send or a still incomplete
+source grid is retried every 15 seconds within that limit. Every other
+historical repair stays silent on the bus. The frame's `timestamp` is the
+publication time, so a consumer can measure how late the bar is against the
+window's close. Only Kraken Spot in trade-built mode has this recovery; other
+venues do not recover a window lost to a break, and a publisher restart drops
+its pending recoveries.
+
 Append-only batch writes do NOT use the SCD2 close-insert pattern and
 split into two shapes:
 
@@ -1686,7 +1707,9 @@ at startup and later
 `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` ticks rebuild the exact Stage 1
 owner page when its source bus frame was lost. Bus and scan inserts take the
 same transaction-serialized `(user_public_id, drift.<episode_public_id>)`
-claim, so only the winner reaches web and provider fanout. The scanner never writes
+claim, so only the winner reaches web and provider fanout. The same pass pages
+`read:system_status` users once per filled live wallet order that has not closed
+10 minutes after Kraken reported it. The scanner never writes
 episode, reconciliation, position, order, rebase, or trading state. Its
 `apns_*` settings are read from the database. Optional Android sender configuration
 comes from an explicit runtime JSON; it is disabled by default and does not change

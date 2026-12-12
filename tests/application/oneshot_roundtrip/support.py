@@ -22,8 +22,9 @@ from snapper.application.oneshot_roundtrip.venue import _buy_key
 from snapper.application.oneshot_roundtrip.venue import _buy_prefix
 from snapper.application.oneshot_roundtrip.venue import _key
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
-from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -44,6 +45,7 @@ from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
+from tests.helpers.kraken_account import ACCOUNT_A
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 QUANTITY = Decimal("0.00006")
@@ -219,7 +221,7 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
             value=value,
             category="risk",
         )
-        for key, value in {**LIVE_NOTIONAL_DEFAULTS, LIVE_WALLET_MAX_EXPOSURE_EUR: "100"}.items()
+        for key, value in {**LIVE_NOTIONAL_DEFAULTS, **LIVE_WALLET_DEFAULTS}.items()
     ]
     await persist(
         repository,
@@ -357,7 +359,9 @@ async def observe_wallet_inventory(repository: SQLAlchemyRepository, quantity: D
     """Publish the fixture's authenticated account evidence under the real wallet fence."""
     async with repository.live_wallet_writer(WALLET) as session:
         store = await LiveWalletStore.open(session, WALLET)
-        store.record_observation(datetime.now(UTC), WalletEvidence({"BTC": quantity}, {}, {}))
+        now = datetime.now(UTC)
+        evidence = WalletEvidence({"BTC": quantity}, {})
+        store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
         await session.commit()
 
 

@@ -181,6 +181,7 @@ underlying snapshots and the retention window math.
 | `MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS` | unset | Per-exchange overrides as `exchange=seconds` CSV; `0` disables one exchange (e.g. `walutomat=1200,kraken_equities=900`) |
 | `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` | `60` | Coordinator-0 M1/M2 cadence, clamped to 30–60 seconds; page limits adapt independently after timeouts within bounds fixed in code (see [trade-integrity monitors](observability.md#trade-integrity-monitors)) |
 | `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` | `60` | Notify-sidecar cadence for scanning current open drift episodes whose owning users lack the lifetime `drift.<episode_public_id>` page; malformed or non-positive values use the default |
+| `EXIT_UNSETTLED_REMINDER_SECONDS` | `900` | Spacing between `critical_system_error` pages while a strategy heartbeat reports `degraded_code: exit_unsettled`; malformed, non-positive or over-24 h values use the default |
 | `SNAPPER_TICK_PROBE` | unset | Enable per-stage tick hot-path histograms in publisher logs when truthy (`1`, `true`, `yes`) |
 | `SNAPPER_TRADE_PROBE` | unset | Enable per-stage trade hot-path histograms in publisher logs when truthy (`1`, `true`, `yes`) |
 
@@ -588,6 +589,7 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
 | `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). Accepts the strings `"true"` and `"false"`. |
+| `live_wallet_settlement_delay_seconds` | `60` | Seconds after Kraken's report of a finished order before an account snapshot can confirm it. Accepts 30 to 3600. |
 
 The executor interlock (`src/snapper/messaging/executors/base.py`) reads
 this setting fresh from the database on every non-paper submit — never
@@ -625,47 +627,136 @@ submit cap, otherwise admission returns `live_caps_row_required`. The
 executor repeats these checks and records its refusal before publishing
 REJECTED. Paper venues are exempt from these live checks.
 
-For Kraken spot, admission also checks the sum of gross spot and margin
-positions, working order remainders, unresolved submits, and the proposed
-order. EUR settlement cash is excluded. USD cash and other non-EUR
-balances count at fresh EUR values. An unleveraged sell can offset held
-base-asset inventory, and a leveraged close can offset the opposing
-margin position. Each unit can offset only one order. Any remaining
-quantity that could open exposure counts on gross notional. Exactly
-100 EUR is allowed at the default cap.
+For Kraken spot, admission also limits the gross exposure of the whole
+wallet. The total is the sum of three counts:
 
-The order command and its reservation commit together under the wallet
-fence. The executor checks authenticated balances, margin positions and
-the complete working order set again and records a one-time send claim
-before it submits. The executor verifies each new fill against Kraken
-ledger postings linked through its exact order and trade IDs. The same
-observation must reconcile the postings against cash balances. For margin
-fills, it also checks the opening order and trade in OpenPositions or the
-closing trade IDs and the exact change in that opening position's closed
-volume. The change in signed margin size for the entire pair must agree.
-The wallet records the credited trade IDs so a later lookup cannot credit
-them again. A legacy fill without credited trade IDs requires fresh proof
-from the last verified observation before admission resumes. Insufficient
-venue permissions or evidence block new admissions and keep the
-reservation active. A confirmed cancellation, a definitive
-rejection, or a full fill with reconciled account evidence retires the
-reservation. A provably unsent order releases capacity without allowing
-another send of that command. A timeout or missing venue response keeps
-it reserved across restart.
+1. Held spot balances and gross margin positions at fresh marks. EUR cash is
+    excluded. USD cash counts.
+2. The unfilled remainder of every open Kraken order that Snapper did not
+    reserve, for example one placed by hand.
+3. Every reservation that is not closed.
 
-The executor refuses missing, stale or unreconciled account evidence and
-unexpected negative inventory with `live_wallet_exposure_unverifiable`.
-The cap refusal is `live_wallet_exposure_cap_exceeded`. Command writers
-require account evidence at most 90 seconds old. The executor refreshes
-it at startup, during reconciliation, and before each submit. Use
-one configured live wallet per Kraken account, and route orders for that
-account through Snapper so its working orders can be reconciled.
-Migration 0081 refuses a schema downgrade while durable reservation rows exist.
+Exactly 100 EUR is allowed at the default cap. The same fill may count twice
+for a while. A covered exit and the holding it sells are one exposure and count
+once. The order command and its reservation commit together under a
+database fence for the wallet, so concurrent principals and processes share
+one total. Before each send the executor takes a new account snapshot,
+repeats the check with current marks, and records a one-time send claim with
+the quantity and deadline it sends.
+
+An order is budgeted at the larger of two values: its own price, and the EUR
+mark that will value the position it opens. The cap is checked when an order is
+admitted and again when it is sent. Later price moves can take the wallet above
+100 EUR, and a market order has no price bound at Kraken, so its fill can cost
+more than the estimate.
+
+A reservation moves in these steps:
+
+1. It counts in full until Kraken reports the exact order as closed, canceled
+    or expired with an explicit executed quantity. A missing quantity is never
+    read as zero.
+2. The first complete account snapshot requested at least
+    `live_wallet_settlement_delay_seconds` after that report reduces it to the
+    executed quantity. An order that executed nothing closes here.
+3. The executed quantity keeps counting on top of the positions until two
+    consecutive snapshots, both requested after that delay, agree. They agree
+    when they show the same quantity of what the order trades: the asset
+    balance for a cash order, or the long and short sizes of the pair for a
+    margin order. Deposits of other assets, fees and later closes do not
+    prevent agreement. A failed or partial read starts the count again.
+4. One pair of snapshots closes at most one filled order, the one Kraken
+    reported first, and neither snapshot serves another pair. Several filled
+    orders therefore close one after the other.
+
+A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
+pair still have to be complete and agree.
+
+When a filled order has not closed 10 minutes after Kraken's report, the notify
+sidecar sends one safety-critical alert per order to every user with
+`read:system_status`.
+
+A submit without an answer closes only when Kraken lists the client order ID
+in neither open nor closed orders, in a lookup made after the order's deadline
+plus the settlement delay. Snapper stores the first Kraken order ID it sees for
+an order, from any answer. Once it knows one, the order never closes by absence.
+Every AddOrder carries a `deadline` 30 seconds
+ahead, after which Kraken's matching engine rejects a late request. The
+deadline does not limit how long an accepted order rests. A definitive
+rejection and a failure before the send close the reservation at once.
+
+An exit is an order that can only reduce a holding: a cash sell, a margin order
+with `reduce_only` against the opposite side of the same pair, or a limit buy of
+`EUR-USD`, which pays with held USD. It is admitted without the wallet total when
+the held quantity covers it, after every other working or unsettled order that
+can use up the same holding is subtracted. Cash and margin do not cover each
+other. A margin order without `reduce_only` could open the opposite side, so it
+counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
+in full too. At the send boundary a cash sell or reduce-only order that is not
+covered is refused with `live_wallet_exit_not_covered`. A second exit of the same
+units can therefore be refused until the first one has settled.
+
+USD cash counts toward the cap. A BTC/USD sale covered by held BTC can go
+through even when the wallet is full. If the USD received is worth more than
+the BTC at its current mark, the wallet can end up above the cap by the
+difference. New entries are refused while the total remains above the cap.
+Selling BTC for EUR removes the sold BTC from the total because EUR cash is
+excluded.
+
+Two operating rules are not enforced across hosts:
+
+- One Kraken account backs one live wallet. Snapper reads the account's internal
+  identifier with each API key and refuses a second wallet on the same account
+  while the first one is live or has a counted order there. Two databases cannot
+  see each other.
+- All processes that submit or reconcile live orders run on one host with a
+  synchronized clock. The absence rule compares the local clock with a deadline
+  that Kraken enforces. The settlement delay is at least 30 seconds, so absence
+  never counts sooner than 30 seconds after the deadline.
+
+After a Kraken credential rotation, restart the executor. The old executor
+refuses new orders and cannot settle reservations with the old credential.
+It can still use the loaded credential to cancel orders it already placed.
+Each wallet refresh resends the credential alert while the mismatch persists.
+If Snapper cannot store an accepted order's Kraken ID, the running executor
+keeps that ID and retries the ledger write at each wallet refresh. It resends
+the alert until the write succeeds. These retries only write the ledger.
+Notify logs errors handling a safety notice and keeps listening. It records
+one alert per user with `read:system_status` for each stale credential revision
+or order ID.
+A key of another Kraken account is refused while orders sent to the old
+account are unresolved.
+Put the old key back to let them settle. If that account is unreachable, an
+administrator can release them one by one with
+`snapper live-wallet-release --old-account-unreachable`.
+
+The other refusals are `live_wallet_exposure_cap_exceeded` and
+`live_wallet_exposure_unverifiable`, which means that account evidence is
+missing, failed, or older than 90 seconds. The executor refreshes it at
+startup, during reconciliation, and before each submit.
+
+Two cases need an operator: Kraken reports a finished order with an executed
+quantity that is missing or larger than reserved, or it acknowledged an order
+that it later lists nowhere.
+Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
+The settlement delay starts when periodic reconciliation or a release attempt
+first sees the finished order, even if its executed quantity is unusable.
+The first real release attempt that sees the report saves it even when release
+is refused. An unusable report keeps the full reservation in place, and a later
+usable report starts its own settlement delay. A dry run leaves the ledger
+untouched.
+
+The remaining risk is a stale answer from Kraken. If it served the same
+outdated position in two snapshots, both requested after the settlement delay,
+one filled order would stop counting too early. Each further pair of stale
+snapshots could release one more order. The total above the cap is therefore not
+limited to one order's per-order cap. It grows with every stale pair.
+
+Migration 0082 refuses a schema downgrade while any of its three ledger tables has rows.
 
 The standalone `scripts/test_live_orders.py` probe requires
-`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
-proven EUR notional bound for each submit. It rejects orders whose
-instrument or price evidence cannot support the shared valuation.
+`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, a released
+live halt latch, and a proven EUR notional bound for each submit. It rejects
+orders whose instrument or price evidence cannot support the shared valuation.
 Kraken spot probes use the same wallet reservation and require a unique
 configured Kraken credential.
 Walutomat verifies both signed form operands before sending. Kraken
@@ -922,6 +1013,7 @@ TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS=60
 
 # Notify-sidecar durable drift-page recovery
 PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS=60
+EXIT_UNSETTLED_REMINDER_SECONDS=900
 
 # Retention policy framework
 RETENTION_INTERVAL_SECONDS=3600

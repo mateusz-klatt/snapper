@@ -1029,6 +1029,16 @@ instances publish on per-wallet heartbeat topics
 alert rule parses those — previously per-wallet executor heartbeats
 were silently discarded, so a degraded executor could never page.
 
+A heartbeat can also carry `meta.degraded_code`. Each code is deduplicated
+as its own episode, so one problem does not hide another on the same
+instance. `exit_unsettled`, a live position whose exit does not complete,
+pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
+until it clears. Every other code follows the normal limit.
+
+`exit_unsettled`, `no_fresh_price`, `position_unguarded` and
+`unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
+delivered during quiet hours; every other code respects them.
+
 A parked executor is paged, not just logged: on giving up, the
 launcher speaks for the dead instance on its own per-wallet heartbeat
 topic with a synthetic 3-frame ERROR burst, re-bursting hourly while
@@ -1593,9 +1603,11 @@ the new version's correction frontier has passed the entire report window.
 
 ## Live caps and closing orders
 
-The per-order EUR cap, strategy `max_order_base_qty` and wallet exposure cap
-apply to all live orders by default. To allow proven reductions to exceed
-these caps, an administrator with `configure:system` can set
+The per-order EUR cap and strategy `max_order_base_qty` apply by default.
+The [wallet exposure rules](configuration.md#live-trading-interlock-kill-switch) already
+allow a Kraken exit fully covered by venue inventory to pass the wallet cap.
+To allow a proven reduction to exceed a cap that would otherwise refuse it,
+an administrator with `configure:system` can set
 `live_cap_reduction_exemption_enabled` to `"true"` through
 `POST /api/settings/live_cap_reduction_exemption_enabled/set`. Set it back
 to `"false"` to restore the default. Missing, invalid and unreadable values
@@ -1605,7 +1617,9 @@ previous and new values in a `live-cap-reduction-exemption-set` audit row.
 The opt-in uses the proof described under [Orders while the latch is
 set](#orders-while-the-latch-is-set) even when the latch is released. Each
 exemption adds a `live-cap-exemption` control audit row with reason code
-`live_cap_exempt_reduction` and the cap it passed. All other caps still apply.
+`live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
+reduce-only orders still require full coverage from a fresh venue snapshot
+at the send claim.
 
 ## Wallet-wide live halt
 
@@ -1682,7 +1696,7 @@ Trading mode still applies, and so do the caps as described under
 | `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late | retried |
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
 
-An empty latch table reads as unavailable, never as released. The migration
+An empty latch table reads as unavailable, never as released. Migration 0083
 creates the released row. A stop repairs a missing or damaged latch.
 
 ### Releasing the latch

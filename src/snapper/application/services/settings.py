@@ -38,7 +38,7 @@ from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTIO
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.live_order_risk import parse_live_risk_setting
-from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
 from snapper.data.financial_account_owner_policy_writer import FinancialOwnerPolicyChange
 from snapper.data.financial_account_owner_policy_writer import write_financial_owner_policy
@@ -411,7 +411,7 @@ class SettingsService:
                 "Live cap reduction policy requires its audited admin writer"
             )
         str_value = self._serialize_value(value)
-        if key in LIVE_NOTIONAL_DEFAULTS or key == LIVE_WALLET_MAX_EXPOSURE_EUR:
+        if key in LIVE_NOTIONAL_DEFAULTS or key in LIVE_WALLET_DEFAULTS:
             parse_live_risk_setting(key, str_value)
             category = "risk"
         if key == FINANCIAL_OWNER_SETTING_KEY:

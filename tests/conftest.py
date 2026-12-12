@@ -92,7 +92,7 @@ from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTIO
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
-from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import LiveHaltLatch
@@ -503,14 +503,15 @@ def _sqlite_contract_rows(
 def _require_fresh_seed_fixture(db_path: Path) -> None:
     """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
 
-    Migrations 0078, 0079 and 0081 insert the notional, AI and wallet limits before the
-    profile runs. The seed loader keeps them if the profile repeats their keys.
+    Migrations 0078, 0079, 0082 and 0083 insert the notional, AI, wallet and halt
+    settings before the profile runs. The seed loader keeps those rows.
     """
     profile = load_seed_profile("dev")
     migrated_setting_keys = (
         AI_PRINCIPAL_LIMIT_KEYS
         | LIVE_NOTIONAL_DEFAULTS.keys()
-        | {LIVE_WALLET_MAX_EXPOSURE_EUR, LIVE_CAP_REDUCTION_EXEMPTION}
+        | LIVE_WALLET_DEFAULTS.keys()
+        | {LIVE_CAP_REDUCTION_EXEMPTION}
     )
     declared_wallets = profile.wallets
     expected_wallets = Counter(
@@ -767,10 +768,18 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                     1,
                 ): 1,
                 (
-                    LIVE_WALLET_MAX_EXPOSURE_EUR,
+                    "live_wallet_max_exposure_eur",
                     "100",
                     "risk",
                     "Maximum gross EUR exposure per live Kraken wallet.",
+                    0,
+                    1,
+                ): 1,
+                (
+                    "live_wallet_settlement_delay_seconds",
+                    "60",
+                    "risk",
+                    "Seconds after a Kraken order report before an account snapshot can confirm it.",
                     0,
                     1,
                 ): 1,
@@ -803,7 +812,7 @@ def _clear_lru_cache(func: object) -> None:
 
 
 def _seed_released_live_halt(connection: Connection) -> None:
-    """Insert the released live halt row that migration 0082 seeds.
+    """Insert the released live halt row that migration 0083 seeds.
 
     ``create_all`` builds only the schema. Without this row the latch state is
     unavailable and every live order is refused.

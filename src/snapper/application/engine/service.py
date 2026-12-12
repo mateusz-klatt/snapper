@@ -14,6 +14,7 @@ from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
 from math import isfinite
+from math import ulp
 from typing import Final
 from typing import TypedDict
 from typing import Unpack
@@ -212,6 +213,19 @@ class _OrderIdentity:
 
 _LIVE_DECIMAL_CONTEXT = Context(prec=650)
 """Enough precision to add and subtract any two finite Float operands exactly."""
+
+_FLOAT_NOISE_MAX_ULPS = 8
+"""Largest float-summation error of a position, in units in the last place.
+
+Every fill adds at most half a unit.
+"""
+
+_FLOAT_NOISE_MAX = Decimal("5e-11")
+"""Absolute ceiling for float noise, half of the tenth decimal.
+
+Kraken keeps spot balances to at most ten decimals, so a larger difference can
+be a real remainder however big the position is.
+"""
 
 
 def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
@@ -1717,14 +1731,16 @@ class TradingEngineService:
     ) -> Decimal | None:
         """Resolve the current engine position in base-asset units."""
         if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
-            return self._live_sizing_position(position, desired_decimal, policy)
+            return self._live_sizing_position(Decimal(str(position)), desired_decimal, policy)
         resolved, code, message = self._resolve_live_spec()
         if resolved is None:
             self.last_sizing_refusal_reason = code
             self._log_live_refusal(policy, abs(desired_decimal), message)
             return None
         self.portfolio.set_contract_multiplier(self.instrument, float(resolved.contract_size))
-        return Decimal(str(position)) * resolved.contract_size
+        return self._live_sizing_position(
+            Decimal(str(position)) * resolved.contract_size, desired_decimal, policy
+        )
 
     def _resolve_live_target_decimal(
         self,
@@ -1793,17 +1809,38 @@ class TradingEngineService:
         )
 
     def _live_sizing_position(
-        self, position: float, desired_decimal: Decimal, policy: LiveStrategyOrderPolicy | None
+        self,
+        projected: Decimal,
+        desired_decimal: Decimal,
+        policy: LiveStrategyOrderPolicy | None,
     ) -> Decimal:
-        """Recover a venue lot from float noise when sizing the exact journaled close."""
-        projected = Decimal(str(position))
-        if policy is None or policy.registry_name != "oneshot_roundtrip" or desired_decimal != 0:
+        """Recover whole venue lots from float noise when sizing a live close.
+
+        The projection is a float sum of fills. One bit below a whole lot would
+        floor the close one lot short and leave dust, or refuse a futures close
+        as fractional. Only a difference of a few units in the last place of
+        the float counts as noise, so a real remainder, such as one left by a
+        base-asset fee, is never rounded up. A one-shot close may differ by
+        more, because its journal then checks the size against proven fills.
+
+        Args:
+            projected: Projected position in base-asset units.
+            desired_decimal: Signed target position.
+            policy: Policy of the strategy that closes, when known.
+
+        Returns:
+            The whole-lot position for a flat target, otherwise the projection.
+        """
+        if desired_decimal != 0:
             return projected
         lot = self._live_lot()
         if lot is None:
             return projected
         nearest = (projected / lot).to_integral_value() * lot
-        return nearest if projection_matches(projected, nearest) else projected
+        if policy is not None and policy.registry_name == "oneshot_roundtrip":
+            return nearest if projection_matches(projected, nearest) else projected
+        noise = min(Decimal(ulp(float(nearest))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
+        return nearest if abs(projected - nearest) <= noise else projected
 
     async def execute_desired_units(
         self,

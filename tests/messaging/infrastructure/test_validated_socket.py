@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import zmq
+import zmq.asyncio
 
 from snapper.messaging.infrastructure.validated_socket import HWM_AUDIT
 from snapper.messaging.infrastructure.validated_socket import HWM_BROKER
@@ -238,6 +239,37 @@ class TestValidatedSubscriber:
         subscriber = ValidatedSubscriber(mock_socket)
         subscriber.__del__()
         mock_socket.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_has_pending_reports_only_unread_messages() -> None:
+    """A subscriber knows whether it has caught up, without losing messages.
+
+    Given: A real ZeroMQ pair with two messages queued,
+    When: They are read one at a time,
+    Then: One is pending after the first read and none after the second, and
+        a later message is still received.
+    """
+    context = zmq.asyncio.Context()
+    publisher = context.socket(zmq.PAIR)
+    reader = context.socket(zmq.PAIR)
+    try:
+        publisher.bind("inproc://has-pending")
+        reader.connect("inproc://has-pending")
+        subscriber = ValidatedSubscriber(reader)
+        assert subscriber.has_pending() is False
+        await publisher.send_multipart([b"first", b""])
+        await publisher.send_multipart([b"second", b""])
+        assert (await subscriber.recv_multipart())[0] == "first"
+        assert subscriber.has_pending() is True
+        assert (await subscriber.recv_multipart())[0] == "second"
+        assert subscriber.has_pending() is False
+        await publisher.send_multipart([b"third", b""])
+        assert (await subscriber.recv_multipart())[0] == "third"
+    finally:
+        publisher.close(linger=0)
+        reader.close(linger=0)
+        context.term()
 
 
 class TestHwmConstants:

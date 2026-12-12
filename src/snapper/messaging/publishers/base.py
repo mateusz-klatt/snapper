@@ -22,6 +22,7 @@ from datetime import datetime
 from datetime import timedelta
 from enum import Enum
 from enum import StrEnum
+from functools import lru_cache
 from functools import partial
 from time import monotonic
 from time import perf_counter_ns
@@ -236,6 +237,12 @@ the current state into ``instrument_feed_health`` so operators can query
 which symbols are dark, when each last received data, and why — after the
 fact."""
 
+_FEED_HEALTH_FLUSH_ALERT_AFTER: Final = 3
+"""Consecutive failed feed-health flushes before the heartbeat turns WARNING.
+
+One failed flush holds its state for a whole interval, long enough for several
+heartbeats, so counting the first one would page on any brief database blip."""
+
 _CANDLE_FLUSH_INTERVAL_S = 30.0
 """Cadence for the time-driven higher-TF candle flush (Phase 1b forward-fill).
 
@@ -284,6 +291,12 @@ covers typical kraken OHLC frame latency while keeping a forward-filled bar at m
 
 _CANDLE_REPAIR_DEBOUNCE_S: Final = 1.0
 """Debounce interval for coalescing late 1m corrections into one repair key."""
+
+_RECOVERED_CANDLE_MAX_AGE_S: Final = 900
+"""Age since its close at which a window lost to a feed break stops being news."""
+
+_RECOVERED_CANDLE_RETRY_S: Final = 15.0
+"""Pause between recovery attempts while a lost window is still news."""
 
 _CANDLE_REPAIR_MAX_CONCURRENCY: Final = 4
 """Maximum concurrent durable re-derivation groups run by the repair loop."""
@@ -485,6 +498,20 @@ class _WriterBatchState[WriterRow]:
 
     batch: list[WriterRow]
     started_at: float | None = None
+
+
+@lru_cache(maxsize=64)
+def _window_minutes(begin: datetime, width: int) -> frozenset[datetime]:
+    """Return the full minute grid of one window, shared by every symbol's repair.
+
+    Args:
+        begin: UTC start of the window.
+        width: Window width in seconds.
+
+    Returns:
+        The start of each minute in the window.
+    """
+    return frozenset(begin + timedelta(minutes=index) for index in range(width // 60))
 
 
 @dataclass(frozen=True)
@@ -797,6 +824,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     switched minute completion on.
     """
 
+    _feed_health_flush_failures: int = 0
+
     def __init__(self, symbols: list[str]) -> None:
         """Initialize the instance.
 
@@ -833,7 +862,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._instrument_cache: dict[str, str] = {}
         self._candle_id_cache: dict[tuple[str, str], tuple[datetime, str]] = {}
         self._exchange_client: T | None = None
-        self._flush_errors: dict[str, int] = {"candle": 0, "tick": 0, "trade": 0}
+        self._flush_errors: dict[str, int] = {
+            "candle": 0,
+            "tick": 0,
+            "trade": 0,
+            "feed_health": 0,
+        }
         self._candle_batch_max_rows: int = 100
         self._tick_batch_max_rows: int = 500
         self._trade_batch_max_rows: int = 500
@@ -887,6 +921,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         the first mark.
         """
         self._candle_aggregator: CandleAggregator | None = None
+        self._voided_candle_windows: set[_CandleRepairKey] = set()
         self._completion_clock: CompletionClock = CompletionClock.WALL
         self._completion_through: datetime | None = None
         self._stale_trade_candle_marks: int = 0
@@ -1275,6 +1310,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             symbols_to_subscribe, supported_higher, datetime.now(UTC)
         )
         self._candle_aggregator.set_live_epoch(self._candle_live_epoch())
+        self._voided_candle_windows.clear()
         self._candle_repair_loop_task = asyncio.create_task(
             self._candle_repair_loop(self._get_data_exchange())
         )
@@ -1927,18 +1963,102 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         A no-op when no aggregator exists (native-candle venues, or before
         synthesis is configured), so every venue can call it unconditionally.
         """
-        self._suspend_aggregator_across_break()
+        self._suspend_aggregator_across_break(self._feed_break_resume_at())
 
-    def _suspend_aggregator_across_break(self) -> None:
+    def _suspend_aggregator_across_break(self, resumed_at: datetime) -> None:
         """Re-arm only the aggregator's live epoch, without any venue-side reset.
 
         The discard path of the trade-built stream calls this directly: its
         builder is kept, so the venue override's builder reset must not run.
+
+        Args:
+            resumed_at: Instant from which live minutes are whole again.
         """
         aggregator = self._candle_aggregator
         if aggregator is None:
             return
-        aggregator.suspend_across_feed_break(datetime.now(UTC))
+        voided = [
+            _CandleRepairKey(symbol, timeframe, begin)
+            for symbol, timeframe, begin in aggregator.suspend_across_feed_break(resumed_at)
+        ]
+        self._recover_voided_candle_windows(voided)
+
+    def _recover_voided_candle_windows(self, voided: list[_CandleRepairKey]) -> None:
+        """Arrange recovery of windows the live path lost to a feed break.
+
+        Does nothing here: without an authoritative history of the missing
+        minutes a lost window stays missing. A venue that has one overrides this.
+
+        Args:
+            voided: Windows the live path can no longer emit.
+        """
+
+    def _feed_break_resume_at(self) -> datetime:
+        """Return the instant from which live minutes are whole again after a break.
+
+        Returns:
+            The current time; a venue that discards the interrupted minute
+            overrides this with the next one.
+        """
+        return datetime.now(UTC)
+
+    def _schedule_voided_candle_recoveries(self, voided: list[_CandleRepairKey]) -> None:
+        """Queue the repair of each lost window for the moment it settles.
+
+        The history catchup only queues windows that are closed when it commits,
+        so a gap filled before the window's end would never be repaired. These
+        repairs wait for the settled close instead, and their output is announced
+        once, see :meth:`_announce_recovered_candle`. Symbols share one minute
+        grid per window, because a break can void thousands of keys at once.
+
+        Args:
+            voided: Windows the live path can no longer emit.
+        """
+        now = datetime.now(UTC)
+        self._voided_candle_windows = {
+            key
+            for key in self._voided_candle_windows
+            if self._candle_window_age_s(key, now) < _RECOVERED_CANDLE_MAX_AGE_S
+        }
+        self._voided_candle_windows.update(voided)
+        grace = self._candle_flush_grace_seconds()
+        for key in voided:
+            minutes = _window_minutes(key.window_begin, window_seconds(key.timeframe))
+            self._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
+            pending = self._pending_candle_repairs[key]
+            settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
+            pending.retry_at = max(pending.retry_at, settles_at)
+
+    @staticmethod
+    def _candle_window_age_s(key: _CandleRepairKey, now: datetime) -> float:
+        """Return the seconds since a window closed, negative while it is open.
+
+        Args:
+            key: Candle window.
+            now: Current UTC time.
+
+        Returns:
+            Seconds elapsed since the window's end.
+        """
+        closed_at = key.window_begin + timedelta(seconds=window_seconds(key.timeframe))
+        return (now - closed_at).total_seconds()
+
+    def _voided_candle_window_is_current(self, key: _CandleRepairKey) -> bool:
+        """Return whether a lost window is still news to live consumers.
+
+        The age stays below the window's own width, so a later window of the
+        series has not closed yet and the bus never steps backwards.
+
+        Args:
+            key: Repaired candle window.
+
+        Returns:
+            True for a lost, closed, unannounced window that is recent enough.
+        """
+        if key not in self._voided_candle_windows:
+            return False
+        limit = min(window_seconds(key.timeframe), _RECOVERED_CANDLE_MAX_AGE_S)
+        return 0 <= self._candle_window_age_s(key, datetime.now(UTC)) < limit
 
     def _spawn_recovery(self, reason: str, *, require_candle_progress: bool = False) -> None:
         """Schedule a tracked liveness recovery task with deduplication.
@@ -2610,17 +2730,20 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return False
 
     def _handle_trade_candle_break(self, brk: TradeCandleBreak) -> None:
-        """Run the discard path for an overflow or a lag discard of the stream.
+        """Run the break path of the stream without a venue-side reset.
 
-        The builder was kept, so only the aggregator is suspended: no window
-        spanning the lost minutes is published as complete. The emitter bars
+        Only the aggregator is suspended: no window spanning the lost minutes is
+        published as complete. A kept builder still holds the current minute; a
+        rebuilt one lost it, so live minutes are whole again only after it. The emitter bars
         the settle window and arms its floor, the state waits for the new
         generation's first mark, and the catchup is asked to reconcile.
 
         Args:
             brk: The break, from the stream or from a lag discard.
         """
-        self._suspend_aggregator_across_break()
+        self._suspend_aggregator_across_break(
+            datetime.now(UTC) if brk.builder_kept else self._feed_break_resume_at()
+        )
         self._note_trade_candle_break(brk)
         self._request_candle_catchup()
         logger.warning(
@@ -3532,7 +3655,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             key: Synthesized candle natural key to repair.
             counted_minutes: Distinct complete 1m minutes folded live or from
                 the seed before the bucket was suppressed.
-            historical_only: Persist repair output without live strategy publication.
+            historical_only: Persist repair output directly, and publish it only
+                for a window voided by a feed break that is still recent.
             revised: Whether a source minute in this window changed, requiring
                 a new pending object so an earlier attempt cannot clear the
                 refreshed request.
@@ -3869,6 +3993,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         pending = self._pending_candle_repairs.get(key)
         if pending is None or pending.required_sequence != required_sequence:
             return False
+        if self._voided_candle_window_is_current(key):
+            pending.retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
+            self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
+            return False
         pending.attempts += 1
         max_attempts = (
             _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
@@ -3961,6 +4089,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             ):
                 continue
             if not self._candle_repair_window_ready(key, pending, aggregator):
+                if key in self._voided_candle_windows:
+                    self._next_candle_repair_at = min(
+                        self._next_candle_repair_at, now + _RECOVERED_CANDLE_RETRY_S
+                    )
                 continue
             group_key = (key.symbol, key.window_begin)
             groups.setdefault(group_key, []).append(
@@ -3986,7 +4118,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         width = aggregator.timeframe_seconds(key.timeframe)
         if key.window_begin != CandleAggregator._floor(key.window_begin, width):
             return False
-        minutes = frozenset(key.window_begin + timedelta(minutes=i) for i in range(width // 60))
+        minutes = _window_minutes(key.window_begin, width)
         settled = key.window_begin + timedelta(seconds=width + self._candle_flush_grace_seconds())
         return pending.expected_source_minutes == minutes and settled <= datetime.now(UTC)
 
@@ -3997,6 +4129,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         semaphore: asyncio.Semaphore,
     ) -> list[_CandleRepairResult]:
         """Repair a group of keys under the shared concurrency cap.
+
+        A key that was dropped, or whose source dependency changed, while the
+        group waited for its slot is skipped: the new write may not be committed
+        yet, and its commit wakes the loop again.
 
         Args:
             entries: Pending repair keys, required sequences, and count gates.
@@ -4009,6 +4145,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         async with semaphore:
             results: list[_CandleRepairResult] = []
             for key, required_sequence, expected_source_minutes in entries:
+                queued = self._pending_candle_repairs.get(key)
+                if queued is None or queued.required_sequence != required_sequence:
+                    continue
                 outcome = await self._repair_candle_key(key, exchange, expected_source_minutes)
                 pending = self._pending_candle_repairs.get(key)
                 output_sequence = None if pending is None else pending.output_sequence
@@ -4052,7 +4191,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if self._completion_follows_consumer():
                 candle = replace(candle, acquired_at=datetime.now(UTC))
             if pending is not None and pending.historical_only:
-                return await self._commit_historical_candle_repair(candle, exchange, key.timeframe)
+                return await self._commit_historical_candle_repair(
+                    candle, exchange, key.timeframe
+                ) and await self._announce_recovered_candle(
+                    key, pending, required_sequence, exchange
+                )
             output_sequence = await self._publish_synthesized_candle(
                 candle, exchange, key.timeframe
             )
@@ -4130,6 +4273,64 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "price_basis": self._candle_price_basis_for(timeframe),
         }
         await self._persist_historical_candle_rows([row])
+        return True
+
+    async def _announce_recovered_candle(
+        self,
+        key: _CandleRepairKey,
+        pending: _PendingCandleRepair,
+        required_sequence: int | None,
+        exchange: MarketDataExchange,
+    ) -> bool:
+        """Publish a repaired window once if the live path lost it to a feed break.
+
+        Every other historical repair stays silent on the bus. The frame carries
+        the stored row and its identity, because the guarded write may have kept
+        an existing row instead of the repair's candidate. A repair superseded by
+        a corrected source minute leaves the announcement to its successor.
+
+        Args:
+            key: Repaired candle window whose row is committed.
+            pending: Repair generation that produced the row.
+            required_sequence: Source write the repair depended on when it read
+                the minutes; a newer dependency supersedes this result.
+            exchange: Exchange name for message provenance.
+
+        Returns:
+            False when the announcement is still owed and must be retried.
+        """
+        if not self._voided_candle_window_is_current(key):
+            return True
+        rows = await self._require_repository().get_candles(
+            key.symbol,
+            key.timeframe,
+            key.window_begin,
+            key.window_begin,
+            self._get_exchange_name(),
+            datetime.now(UTC),
+            complete=True,
+        )
+        superseded = (
+            self._pending_candle_repairs.get(key) is not pending
+            or pending.required_sequence != required_sequence
+        )
+        if superseded or not self._voided_candle_window_is_current(key):
+            return True
+        if not rows:
+            return False
+        candle = self._candle_update_from_row(rows[0], key.symbol)
+        topic, message = self._synthesized_candle_message(
+            candle, exchange, key.timeframe, rows[0]["public_id"]
+        )
+        message.vwap = rows[0]["vwap"]
+        message.trades = rows[0]["trades"]
+        if await self._publish_message(topic, message) is None:
+            return False
+        self._voided_candle_windows.discard(key)
+        logger.info(
+            f"published candle recovered after a feed break: symbol={key.symbol} "
+            f"timeframe={key.timeframe} window={key.window_begin.isoformat()}"
+        )
         return True
 
     async def _persist_historical_candle_rows(self, rows: list[CandleUpsertRow]) -> None:
@@ -4431,17 +4632,53 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         public_id = await self._resolve_live_candle_public_id(
             instrument_public_id, timeframe, candle.interval_begin, native_symbol
         )
+        topic, candle_msg = self._synthesized_candle_message(candle, exchange, timeframe, public_id)
+        row = self._build_candle_row(
+            candle_msg,
+            instrument_public_id,
+            source="synthesized",
+            complete=candle.complete,
+            price_basis=self._candle_price_basis_for(timeframe),
+        )
+        if await self._publish_message(topic, candle_msg) is not None:
+            self._voided_candle_windows.discard(
+                _CandleRepairKey(native_symbol, timeframe, candle.interval_begin)
+            )
+        if self._should_persist_row("candles", exchange, native_symbol):
+            sequence = self._assign_candle_write_sequence(row)
+            evicted = _enqueue_or_drop_oldest_candle_write(
+                self._candle_write_queue, row, self._get_exchange_name()
+            )
+            if evicted is not None:
+                self._forget_candle_write_sequence(evicted)
+            return sequence
+        return None
+
+    def _synthesized_candle_message(
+        self, candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str, public_id: str
+    ) -> tuple[str, CandleData]:
+        """Build the bus frame of one synthesized candle, taking its next topic sequence.
+
+        Args:
+            candle: Synthesized candle to announce.
+            exchange: Exchange name for message provenance.
+            timeframe: Explicit timeframe label of the candle.
+            public_id: Identity shared with the candle's durable row.
+
+        Returns:
+            The topic and the frame to send on it.
+        """
         topic = self._build_data_topic(
-            native_symbol, MarketDataTypeEnum.CANDLES, timeframe=timeframe
+            candle.symbol, MarketDataTypeEnum.CANDLES, timeframe=timeframe
         )
         frame_origin, frame_window_start, frame_window_end = self._get_frame_provenance()
-        candle_msg = CandleData(
+        message = CandleData(
             public_id=public_id,
             timestamp=datetime.now(UTC) if candle.acquired_at is None else candle.acquired_at,
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence(topic),
             exchange=exchange,
-            instrument=native_symbol,
+            instrument=candle.symbol,
             volume=candle.volume,
             timeframe=timeframe,
             open_at=candle.interval_begin,
@@ -4456,23 +4693,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             replay_window_start=frame_window_start,
             replay_window_end=frame_window_end,
         )
-        row = self._build_candle_row(
-            candle_msg,
-            instrument_public_id,
-            source="synthesized",
-            complete=candle.complete,
-            price_basis=self._candle_price_basis_for(timeframe),
-        )
-        await self._publish_message(topic, candle_msg)
-        if self._should_persist_row("candles", exchange, native_symbol):
-            sequence = self._assign_candle_write_sequence(row)
-            evicted = _enqueue_or_drop_oldest_candle_write(
-                self._candle_write_queue, row, self._get_exchange_name()
-            )
-            if evicted is not None:
-                self._forget_candle_write_sequence(evicted)
-            return sequence
-        return None
+        return topic, message
 
     async def _seed_aggregator_from_db(
         self, symbols: list[str], higher: list[str], now: datetime | None = None
@@ -5987,7 +6208,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
         Wrapped in a broad try/except: any failure (no client / no repo /
         DB error) is logged and swallowed so the flush loop survives and
-        the publisher hot path is never affected.
+        the publisher hot path is never affected. Repeated failures count
+        as flush errors until the next success, which turns the heartbeat
+        WARNING: a frozen table would otherwise go unnoticed.
 
         Args:
             None.
@@ -6011,7 +6234,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 )
             rows = self._build_feed_health_rows(snapshot)
             await repository.upsert_instrument_feed_health(rows)
+            self._feed_health_flush_failures = 0
+            self._flush_errors["feed_health"] = 0
         except Exception as exc:
+            self._feed_health_flush_failures += 1
+            if self._feed_health_flush_failures >= _FEED_HEALTH_FLUSH_ALERT_AFTER:
+                self._flush_errors["feed_health"] = self._feed_health_flush_failures
             logger.error(
                 f"{self._get_exchange_name()}_feed_publisher: feed-health flush failed: {exc}"
             )

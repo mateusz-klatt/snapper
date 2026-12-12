@@ -559,9 +559,10 @@ to `caps_enforcer_getter` at registration.
     checks apply before command creation; see [order execution support](order-execution.md).
     Live Kraken spot commands also reserve exposure against the wallet's
     shared 100 EUR default cap, across all principals. The cap includes
-    positions, working remainders and unresolved submits. A cap violation
-    returns `live_wallet_exposure_cap_exceeded`. Missing, stale or
-    unreconciled wallet evidence returns `live_wallet_exposure_unverifiable`.
+    positions, working remainders and unsettled orders. An exit covered by
+    held inventory is not subject to it. A margin exit needs `reduce_only`. A cap violation
+    returns `live_wallet_exposure_cap_exceeded`. Missing, failed or stale
+    wallet evidence returns `live_wallet_exposure_unverifiable`.
     See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
     `leverage`, `post_only`, and `reduce_only` are optional execution
     modifiers threaded to the same destinations the REST route uses,

@@ -63,6 +63,8 @@ Example:
 """
 
 import asyncio
+import contextlib
+import copy
 import json
 import math
 import os
@@ -88,6 +90,7 @@ from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from inspect import isawaitable
 from inspect import iscoroutinefunction
@@ -98,6 +101,7 @@ from typing import Final
 from typing import Literal
 from typing import NoReturn
 from typing import Protocol
+from typing import Self
 from typing import Unpack
 from typing import cast
 from uuid import NAMESPACE_URL
@@ -4981,6 +4985,23 @@ class Repository(ABC):
     """
 
     engine: Any = None
+
+    def within(self, session: AsyncSession) -> Self:
+        """Run this repository's reads in a transaction the caller already holds.
+
+        A fence holder that opened a second connection for its reads could wait
+        for the pool while others wait for the fence. The returned view shares
+        everything else with this repository and must not outlive the session.
+
+        Args:
+            session: Open session that the caller commits or rolls back.
+
+        Returns:
+            A view whose ``session()`` yields that session and never ends it.
+        """
+        view = copy.copy(self)
+        vars(view)["session"] = partial(contextlib.nullcontext, session)
+        return view
 
     @abstractmethod
     def session(self) -> AbstractAsyncContextManager[AsyncSession]:

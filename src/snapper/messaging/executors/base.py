@@ -34,6 +34,8 @@ import zmq.asyncio
 from loguru import logger
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
+from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
@@ -96,6 +98,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.application.trade.native_execution_source_installation import (
     prepare_native_execution_observation_capture,
 )
@@ -325,6 +328,13 @@ streak is a condition the operator should see building."""
 
 _VENUE_RECON_FAILURE_HALT_THRESHOLD = 3
 """Consecutive reconciliation failures that recommend venue-scope halting."""
+
+_VENUE_RECON_RECOVERY_THRESHOLD = 2
+"""Consecutive periodic reconciliations the venue answered that end a halt.
+
+Cycles are a minute apart, so two prove the venue answered throughout that
+minute. One success can be a blip in an ongoing outage, and a restarted
+executor starts with no success at all."""
 
 _LIVE_HALT_RETRY_DELAY_S = 2.0
 """Pause before a held possible reduction repeats its live halt check."""
@@ -987,6 +997,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._task_streak_started: dict[str, float] = {}
         self._task_deaths_in_streak: dict[str, int] = {}
         self._venue_recon_failure_count = 0
+        self._venue_recon_success_streak = 0
         self._last_venue_recon_error = ""
         self._account_observer_failure_count = 0
         self._order_inflight_started: float | None = None
@@ -1017,6 +1028,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
         self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
+        self._pending_kraken_order_ids: dict[str, str] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1365,17 +1377,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     async def _recover_native_inventory_orders(
         self, client: KrakenFuturesExchangeClient, exchange_name: OrderExchange
-    ) -> None:
+    ) -> bool:
         """Park actual durable orders while their original selected submission context is unavailable.
 
         A qualified complete inventory proves only an observation of presence or
         absence. It cannot reconstruct the original command admission, authorize
         adoption or prove an absent order terminal. No legacy per-order lookup,
         synthetic request, fill correction or ACCEPTED publication runs here.
+
+        Returns:
+            Whether the venue inventory was available.
         """
         current = await self._current_native_inventory(client, "kraken_futures.open_orders")
         if self.repository is None:
-            return
+            return current.available
         try:
             rows = await self.repository.get_active_orders_for_recovery(
                 exchange=exchange_name,
@@ -1390,7 +1405,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 for identity, observation in self._native_inventory_parked.items()
             }
             logger.warning(f"[{exchange_name}] Native recovery durable orders unavailable")
-            return
+            return current.available
         inventory = (
             current.snapshot if isinstance(current.snapshot, FuturesOpenOrdersSnapshot) else None
         )
@@ -1403,6 +1418,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Native recovery parked {len(rows)} durable orders: "
                 f"original submission context unavailable; inventory={current.reason}"
             )
+        return current.available
 
     async def _recover_single_order(
         self,
@@ -3902,9 +3918,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
         await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
-        await self._record_refused_cancel(
-            cancel, result, f"venue reports the order {result.status} after the cancel"
-        )
+        if result is not None:
+            await self._record_refused_cancel(
+                cancel, result, f"venue reports the order {result.status} after the cancel"
+            )
         logger.warning(f"[{exchange_name}] Cancel request for {cancel.exchange_order_id} failed")
 
     async def _finalize_successful_cancel(
@@ -4692,14 +4709,52 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return None
         if credential is None or credential.wallet_public_id != self.wallet_public_id:
+            self._schedule_wallet_safety_page(WalletSafetyIssue())
             return None
-        return KrakenWalletAdmission(repository, client, credential)
+        return KrakenWalletAdmission(
+            repository,
+            client,
+            credential,
+            self._schedule_wallet_safety_page,
+            pending_order_ids=self._pending_kraken_order_ids,
+        )
+
+    def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
+        """Queue a safety page without waiting on the broker in the trading path."""
+        if self.msg_publisher is None:
+            return
+        task = asyncio.create_task(self._publish_wallet_safety_page(self.msg_publisher, issue))
+        self._portfolio_drift_notification_tasks.add(task)
+        task.add_done_callback(self._portfolio_drift_notification_tasks.discard)
+
+    async def _publish_wallet_safety_page(
+        self, publisher: MessagePublisher, issue: WalletSafetyIssue
+    ) -> None:
+        """Send safety evidence to notify without allowing delivery errors into execution."""
+        try:
+            tracker = publisher.tracker
+            revision = self.loaded_credential_revision()
+            notice = LiveWalletSafetyPage(
+                sequence_id=tracker.next_sequence(LIVE_WALLET_SAFETY_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=tracker.session_id,
+                wallet_public_id=self.wallet_public_id,
+                revision="missing" if revision is None else revision.timestamp.isoformat(),
+                client_order_id=issue.client_id,
+            )
+            await publisher.send(LIVE_WALLET_SAFETY_TOPIC, notice, flags=zmq.NOBLOCK)
+        except Exception as exc:
+            logger.warning("Could not publish live wallet safety alert: {}", exc)
 
     async def _refresh_kraken_wallet_exposure(self) -> None:
         """Publish wallet admission evidence on startup and during reconciliation."""
-        admission = self._kraken_wallet_admission(self.exchange_client)
-        if admission is not None:
-            await admission.refresh()
+        try:
+            admission = self._kraken_wallet_admission(self.exchange_client)
+            if admission is not None:
+                await admission.refresh()
+        except Exception as exc:
+            logger.warning("Kraken wallet exposure refresh failed: {}", exc)
 
     async def _record_unconfirmed_limit(
         self, request: ExchangeOrderRequest, error: OrderLimitPriceUnconfirmedError
@@ -4860,9 +4915,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         while self.running:
             await asyncio.sleep(interval)
             try:
-                await self._reconcile_with_exchange()
-                self._venue_recon_failure_count = 0
-                self._last_venue_recon_error = ""
+                if await self._reconcile_with_exchange():
+                    self._venue_recon_failure_count = 0
+                    self._venue_recon_success_streak += 1
+                    self._last_venue_recon_error = ""
+                else:
+                    self._venue_recon_success_streak = 0
+                    if self._venue_recon_failure_count < _VENUE_RECON_FAILURE_HALT_THRESHOLD:
+                        self._venue_recon_failure_count = 0
                 self._task_last_pass["reconciliation"] = time.monotonic()
             except TimeoutError as exc:
                 self._record_venue_recon_failure(exc)
@@ -4885,6 +4945,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     def _record_venue_recon_failure(self, exc: BaseException) -> None:
         """Record a venue REST reconciliation failure for heartbeat consumers."""
         self._venue_recon_failure_count += 1
+        self._venue_recon_success_streak = 0
         self._last_venue_recon_error = str(exc) or exc.__class__.__name__
 
     def _record_portfolio_reconciliation_failure(self, exc: BaseException) -> None:
@@ -6541,7 +6602,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ]
         )
 
-    async def _reconcile_with_exchange(self) -> None:
+    async def _reconcile_with_exchange(self) -> bool:
         """Run one reconciliation cycle, serialized on ``_recon_lock``.
 
         Two callers exist: the periodic 60s handler and the stream
@@ -6557,12 +6618,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         cycle recomputes any cancelled corrective idempotently (stable
         synthetic exec ids).
 
+        Returns:
+            Whether the venue answered; see
+            :meth:`_reconcile_with_exchange_unlocked`.
+
         Raises:
             TimeoutError: When the cycle exceeded the bound; callers log
                 and retry on their own schedule.
         """
         async with asyncio.timeout(_RECON_CYCLE_TIMEOUT_S), self._recon_lock:
-            await self._reconcile_with_exchange_unlocked()
+            return await self._reconcile_with_exchange_unlocked()
 
     async def _post_reconnect_reconcile(self) -> None:
         """Best-effort recon pass before re-entering a respawned stream.
@@ -6572,17 +6637,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         first, then resubscribe with no snapshot" — closing the window
         where a corrective fill and a venue replay could interleave.
         Failures are logged and never block the resubscribe: the periodic
-        cycle remains the steady-state backstop.
+        cycle remains the steady-state backstop. A pass the venue did not
+        answer restarts the recovery streak; an answered one does not extend
+        it, because the streak relies on the periodic spacing.
         """
         try:
-            await self._reconcile_with_exchange()
+            if not await self._reconcile_with_exchange():
+                self._venue_recon_success_streak = 0
         except Exception:
+            self._venue_recon_success_streak = 0
             logger.exception(
                 f"[{self._get_exchange_name()}] Post-reconnect reconciliation "
                 f"failed - resubscribing anyway"
             )
 
-    async def _reconcile_with_exchange_unlocked(self) -> None:
+    async def _reconcile_with_exchange_unlocked(self) -> bool:
         """Run one reconciliation cycle against the exchange API.
 
         Queries exchange for current order state and balances,
@@ -6597,22 +6666,40 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         everything the inline paths could not settle. Confirmed cancel
         terminals that could not be recorded inline are retried first, so
         the Kraken Futures early return cannot skip them.
+
+        Returns:
+            True when the venue answered. False without a client, or when the
+            native Futures inventory was unavailable, which that reader
+            reports without raising.
         """
         await self._retry_unrecorded_order_terminals()
         if self.exchange_client is None:
-            return
+            return False
         exchange_name = self._get_exchange_name()
         await self._enforce_live_halt_at_venue(self.exchange_client)
 
         if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
             await self._retry_native_confirmed_terminals(exchange_name)
-            await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
-            return
+            return await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
 
+        try:
+            await self._reconcile_order_reads(self.exchange_client, exchange_name)
+        except Exception:
+            await self._refresh_kraken_wallet_exposure()
+            raise
+
+        await self._refresh_kraken_wallet_exposure()
+        await self._warn_on_balance_mismatches(exchange_name)
+        return True
+
+    async def _reconcile_order_reads(
+        self, client: ExchangeClientBase, exchange_name: OrderExchange
+    ) -> None:
+        """Reconcile open and disappeared orders independently of wallet evidence."""
         await self._retry_pending_reconciliation_work()
 
         pending_at_snapshot = set(self.pending_orders)
-        exchange_orders = await self.exchange_client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+        exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
         exchange_by_id = {o.id: o for o in exchange_orders}
 
         await self._resolve_ambiguous_reconciliation_batch(exchange_name)
@@ -6621,9 +6708,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         adopted_this_cycle: set[str] = set()
         await self._adopt_ghost_orders(exchange_orders, adopted_this_cycle, pending_at_snapshot)
         await self._verify_unresolved_dispatched(adopted_this_cycle)
-        await self._refresh_kraken_wallet_exposure()
-
-        await self._warn_on_balance_mismatches(exchange_name)
 
     async def _retry_native_confirmed_terminals(self, exchange_name: OrderExchange) -> None:
         """Retry confirmed terminals before observing native Futures inventory.
@@ -9568,6 +9652,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     "venue_rest_reachable": self._venue_recon_failure_count == 0,
                     "venue_health_halt_recommended": (
                         self._venue_recon_failure_count >= _VENUE_RECON_FAILURE_HALT_THRESHOLD
+                    ),
+                    "venue_health_recovered": (
+                        self._venue_recon_success_streak >= _VENUE_RECON_RECOVERY_THRESHOLD
                     ),
                     "last_venue_recon_error": self._last_venue_recon_error,
                     "task_restarts": cast("dict[str, JsonValue]", dict(self._task_restarts)),

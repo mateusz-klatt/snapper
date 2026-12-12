@@ -5,6 +5,7 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -17,6 +18,7 @@ import pytest
 from scripts.test_live_orders import EXCHANGE_RUNNERS
 from scripts.test_live_orders import LiveOrderProbe
 from scripts.test_live_orders import ProbeSettings
+from scripts.test_live_orders import _kraken_probe_order
 from scripts.test_live_orders import _submit_live_order
 from scripts.test_live_orders import emit
 from scripts.test_live_orders import get_settings
@@ -28,6 +30,7 @@ from scripts.test_live_orders import safe_get_ticker
 from scripts.test_live_orders import snapshot_to_dict
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.config.credentials import CredentialVersion
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
@@ -36,6 +39,8 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -1391,6 +1396,9 @@ async def test_direct_runner_cannot_submit_without_operator_policy() -> None:
     client = AsyncMock(spec=ExchangeClientBase)
     with pytest.raises(LiveSubmitRefusalError, match="--allow-live-orders"):
         await _submit_live_order(ProbeSettings(), "kraken", client, _probe_request())
+    with pytest.raises(LiveSubmitRefusalError, match="--allow-live-orders"):
+        async with _kraken_probe_order(ProbeSettings(), client, _probe_request()):
+            pytest.fail("the Kraken spot scenario submitted without a live policy")
     client.create_order.assert_not_awaited()
 
 
@@ -1496,6 +1504,36 @@ def _probe_transport(client: ExchangeClientBase) -> Callable[..., Awaitable[Exch
     return place
 
 
+async def test_probe_reports_a_stale_credential_as_a_submit_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the CLI probe's credential refusal distinct from an accepted order ID failure.
+
+    Given: The probe client loaded a revision that the fenced store refuses.
+    When: The probe attempts to submit.
+    Then: The caller is told to restart and no accepted placement problem is recorded.
+    """
+    policy, _, _ = _probe_policy()
+    credential = CredentialVersion(
+        "revision",
+        "00000000-0000-7000-8000-000000000001",
+        "kraken",
+        "api_key_secret",
+        datetime.now(UTC),
+    )
+    client = AsyncMock(spec=KrakenExchangeClient)
+    client.wallet_wire_quantity = MagicMock(return_value=Decimal("0.001"))
+    monkeypatch.setattr(
+        LiveWalletStore,
+        "open",
+        AsyncMock(side_effect=WalletCredentialChangedError("Restart the executor")),
+    )
+    with pytest.raises(LiveSubmitRefusalError, match="Restart the executor"):
+        await policy.submit("kraken", client, _probe_request(), credential=credential)
+    client.create_order.assert_not_awaited()
+    assert not policy._unstored_kraken_ids
+
+
 def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> None:
     """Verify main captures runner exceptions as JSON fixtures.
 
@@ -1541,6 +1579,69 @@ def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> Non
     assert lines[0]["scenario"] == "ERROR"
     assert lines[0]["step"] == "exception"
     assert lines[0]["data"] == "boom"
+
+
+@pytest.mark.parametrize("state", ["resolved", "unstored", "unresolved", "failed_read"])
+def test_kraken_probe_reports_wallet_result_after_cancel(
+    state: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report wallet failures after the venue cleanup has already run.
+
+    Given: A probe with a successful or failed reservation reconciliation.
+    When: The script places and cancels that order.
+    Then: The cancel happens once, and failures report the client ID and exit non-zero.
+    """
+    policy, _, _ = _probe_policy()
+    credential = CredentialVersion(
+        "fixture", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+    )
+    settings = ProbeSettings(
+        kraken_api_key="key", kraken_api_secret="fixture", kraken_credential=credential
+    )
+    snapshot = _make_order_snapshot("O1", "BTC-EUR", OrderSideEnum.BUY, 0.0001, 45_000.0)
+    client = _make_exchange_client(
+        _make_ticker("BTC-EUR", 50_000.0, 50_000.0), [snapshot], [], [snapshot]
+    )
+    gate = MagicMock(spec=KrakenWalletAdmission, credential=credential)
+    gate.reconcile_probe = AsyncMock(
+        return_value=state in {"resolved", "unstored"},
+        side_effect=TimeoutError("fixture") if state == "failed_read" else None,
+    )
+
+    async def place(request: ExchangeOrderRequest, *, probe: bool) -> ExchangeOrderSnapshot:
+        """Return the accepted order while recording the injected wallet write failure."""
+        assert probe
+        if state == "unstored":
+            policy._record_wallet_issue(WalletSafetyIssue(request.client_order_id))
+        await client.create_order(request)
+        return snapshot
+
+    gate.submit = AsyncMock(side_effect=place)
+    monkeypatch.setattr(
+        "scripts.test_live_orders.KrakenExchangeClient", MagicMock(return_value=client)
+    )
+    monkeypatch.setattr(LiveOrderProbe, "_kraken_gate", MagicMock(return_value=gate))
+    monkeypatch.setattr("scripts.test_live_orders.LiveOrderProbe", MagicMock(return_value=policy))
+    monkeypatch.setattr("scripts.test_live_orders.get_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr("scripts.test_live_orders.get_settings_service", AsyncMock())
+    monkeypatch.setattr(
+        "scripts.test_live_orders.initialize_executor_egress", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["test_live_orders.py", "kraken", "cancel_inflight", "--allow-live-orders"]
+    )
+    assert main() == int(state != "resolved")
+    client.cancel_order.assert_awaited_once_with("O1", "BTC-EUR")
+    client.create_order.assert_awaited_once()
+    [request] = _created_requests(client)
+    gate.reconcile_probe.assert_awaited_once_with(request.client_order_id)
+    if state == "resolved":
+        assert [line["step"] for line in _json_lines(capsys)] == ["create", "cancel"]
+        return
+    [_, _, error] = _json_lines(capsys)
+    msg = str(error["data"])
+    assert request.client_order_id in msg
+    assert ("could not be stored" if state == "unstored" else "still unresolved") in msg
 
 
 def _permissive_client(bid: float, ask: float) -> MagicMock:

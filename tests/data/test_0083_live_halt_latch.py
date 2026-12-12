@@ -20,13 +20,13 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Setting
 
-_MIGRATION = import_module("snapper.data.migrations.versions.0082_live_halt_latch")
+_MIGRATION = import_module("snapper.data.migrations.versions.0083_live_halt_latch")
 
 
 def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
     """Start released, allow one open row, and keep an active stop across a rollback.
 
-    Given: Revision 0082 applied twice to a scratch database.
+    Given: Revision 0083 applied twice to a scratch database.
     When: The latch is set and a downgrade runs before and after its release.
     Then: There is exactly one seeded released row, a second open row is refused,
         and only a released history can be dropped.
@@ -48,7 +48,7 @@ def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
             assert (seeded.state, seeded.actor_kind, seeded.actor) == (
                 "released",
                 "system",
-                "migration 0082",
+                "migration 0083",
             )
             assert seeded.episode_id is None and seeded.latched_at is None
             now = datetime.now(UTC)

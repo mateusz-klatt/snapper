@@ -1,4 +1,4 @@
-"""Add the durable live halt latch. Revises 0081.
+"""Add the durable live halt latch. Revises 0082.
 
 The upgrade seeds one explicit ``released`` row. Admission requires exactly
 one open row, so an empty table means the state is unavailable and refuses
@@ -21,8 +21,8 @@ from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTIO
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 
-revision: str = "0082"
-down_revision: str | None = "0081"
+revision: str = "0083"
+down_revision: str | None = "0082"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -120,7 +120,7 @@ def _seed_released() -> None:
             state="released",
             reason="Initial state",
             actor_kind="system",
-            actor="migration 0082",
+            actor="migration 0083",
         )
     )
 

@@ -1127,7 +1127,8 @@ when the order exceeds the bound or the bound cannot be established.
 Live Kraken spot orders also share a wallet-level gross exposure cap.
 HTTP 422 returns `cap_type: live_wallet_exposure_cap_exceeded` when the
 order would exceed it, or `cap_type: live_wallet_exposure_unverifiable`
-when Snapper cannot verify the wallet evidence.
+when Snapper cannot verify the wallet evidence. An exit covered by held
+inventory is not subject to the wallet cap. A margin exit needs `reduce_only`.
 See [live trading settings](configuration.md#live-trading-interlock-kill-switch).
 
 **Request:**
