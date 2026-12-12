@@ -8,6 +8,7 @@ instance configuration.
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
@@ -30,6 +31,8 @@ class StrategySignal:
         reason: Human-readable reason for the signal.
         price: Price at which signal was generated.
         timestamp: When the signal was generated (UTC datetime).
+        max_close_base_qty: Optional exact ceiling for a live long close.
+            Paper accepts and ignores it.
     """
 
     instrument: str
@@ -38,6 +41,7 @@ class StrategySignal:
     reason: str
     price: float
     timestamp: datetime | None = None
+    max_close_base_qty: Decimal | None = None
 
 
 StrategySignalResult = StrategySignal | list[StrategySignal] | None

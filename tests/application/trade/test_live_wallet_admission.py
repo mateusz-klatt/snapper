@@ -60,6 +60,7 @@ from snapper.application.trade.live_wallet_admission import wallet_command_admis
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
+from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
@@ -76,6 +77,7 @@ from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.data import live_wallet_store
 from snapper.data.live_wallet_fills import stalled_wallet_fills
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -113,6 +115,7 @@ from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import _wallet_order_leverage
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
+from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import OrderCancelData
 from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
@@ -122,6 +125,7 @@ from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import KrakenAccount
 from tests.helpers.kraken_account import margin_position
 from tests.helpers.kraken_account import raw_order
+from tests.helpers.live_admission import admitting_caps_enforcer
 from tests.helpers.live_admission import live_halt_row
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
@@ -1267,6 +1271,50 @@ async def test_exit_passes_a_full_wallet_with_an_unsettled_order(
     await wallet_case.gate().submit(exit_order)
     assert wallet_case.venue.sent().client_order_id == exit_order.client_order_id
     with pytest.raises(CapsViolationError):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
+async def test_capped_strategy_close_passes_a_full_wallet(wallet_case: WalletCase) -> None:
+    """Admit a strategy exit that sells only its own part of a full wallet.
+
+    Given: 120 EUR of BTC in a 100 EUR wallet, of which a strategy may sell 0.2 BTC.
+    When: The engine sizes and stores its capped flat target, and a buy follows.
+    Then: Exactly 0.2 BTC is reserved for sale and the buy is refused.
+    """
+    await wallet_case.observation("1.2")
+    publisher = MagicMock(spec=MessagePublisher)
+    publisher.tracker = SequenceTracker()
+    publisher.send = AsyncMock()
+    wallet = wallet_case.credential.wallet_public_id
+    engine = TradingEngineService(
+        _PAIR,
+        publisher,
+        exchange="kraken",
+        wallet_public_id=wallet,
+        repository=wallet_case.primary,
+        outbox=MagicMock(spec=OutboxDispatcher),
+        caps_enforcer=admitting_caps_enforcer(),
+        instrument_specs={
+            _PAIR: {
+                "public_id": wallet_case.instrument_id,
+                "lot_size": 1e-8,
+                "quantity_unit": "base_asset",
+                "native_order_quantity_unit": "base_asset",
+            }
+        },
+    )
+    engine.position_qty = 1.2
+    lot = Decimal("0.2")
+    policy = LiveStrategyOrderPolicy("exit", wallet, str(uuid7()), lot, order_base_qty=lot)
+    prepared = engine.prepare_desired_units(0.0, 100.0, policy, max_close_base_qty=lot)
+    assert prepared is not None
+    command_id = await engine.execute_desired_units(0.0, 100.0, policy=policy, prepared=prepared)
+    async with wallet_case.primary.session() as session:
+        command = (await session.scalars(select(TradeCommand))).one()
+        reservation = (await session.scalars(select(LiveWalletReservation))).one()
+    assert (command.public_id, command.side, command.quantity) == (command_id, "sell", 0.2)
+    assert reservation.client_id == command.client_order_id
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(wallet_case.request(0.01))
 
 

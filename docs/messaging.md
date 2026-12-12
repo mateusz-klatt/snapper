@@ -628,7 +628,8 @@ signal = SignalData(
 | `instrument` | string | Symbol |
 | `exchange` | string | Target exchange |
 | `side` | string | `"buy"` or `"sell"` |
-| `strength` | float | Signal strength 0.0-1.0 |
+| `strength` | float | Signal strength from 0.0 to 1.0 for paper and replay, or target base quantity on a live exchange |
+| `max_close_base_qty` | decimal string \| None | Optional positive, finite base-asset ceiling for a live long close with a zero target |
 | `reason` | string | Reason |
 | `strategy_name` | string | Strategy name (required for paper exchange signals) |
 | `price` | float \| None | Suggested entry/exit price (optional) |
@@ -647,6 +648,15 @@ signal = SignalData(
 
 Paper signals (`exchange == "paper"`) require `strategy_name` to be set. The schema
 enforces this invariant at construction time so invalid paper signals cannot be created.
+
+A live flat signal carrying `max_close_base_qty` sells up to the smaller of
+the held quantity and the supplied ceiling, rounded down to the venue lot.
+Any remainder is the expected result of that signal. A short position or a
+nonzero target with a ceiling is refused. Paper accepts and ignores the
+ceiling. A producer can send an exact decimal string such as `"0.00006"`.
+Omitting the field keeps the existing sizing behavior and wire shape. Updated
+readers accept older frames. Older strict readers reject frames carrying the
+new field, so deploy readers before producers start sending it.
 
 Missing or blank string wallets are a normal coordinator refusal: the next
 valid signal can still be processed. Explicit JSON `null` is rejected by the

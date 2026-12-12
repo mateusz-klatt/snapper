@@ -31,6 +31,7 @@ from snapper.application.ai_review.service import AiReviewDecisionOutcome
 from snapper.application.services.signals.service import signal_service
 from snapper.cli.app import _alembic_cfg
 from snapper.core.types import AiReviewStatusEnum
+from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import PairedExecutionPolicyEnum
 from snapper.core.types import TradeSideEnum
@@ -2559,6 +2560,21 @@ class TestEmitSignal:
         mock_msg_publisher.send.assert_awaited_once()
         published_signal: SignalData = mock_msg_publisher.send.call_args[0][1]
         assert published_signal.exchange == "kraken"
+
+    @pytest.mark.asyncio
+    async def test_emit_flat_publishes_exact_close_maximum(
+        self, strategy_config: StrategyConfig
+    ) -> None:
+        """The flat builder and publisher preserve the optional Decimal ceiling."""
+        strategy = SimpleTestStrategy(strategy_config)
+        publisher = MagicMock(send=AsyncMock(), tracker=SequenceTracker())
+        strategy.msg_publisher = publisher
+        maximum = Decimal("0.000059999999999999999999999999999999999")
+        flat = strategy.emit_flat(strategy.outputs[0], "exit", 100.0, max_close_base_qty=maximum)
+        await strategy.emit_signal(flat)
+        published: SignalData = publisher.send.call_args.args[1]
+        assert published.strength == 0.0
+        assert published.max_close_base_qty == maximum
 
     @pytest.mark.asyncio
     async def test_emit_signal_preserves_existing_timestamp(self) -> None:
@@ -7456,3 +7472,21 @@ async def test_handle_candle_data_records_frame_provenance() -> None:
     assert origin == "replay"
     assert start == window_start
     assert end is None
+
+
+def test_degraded_reason_without_a_code_still_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a strategy can report a problem without naming a code.
+
+    Given: A strategy that overrides only the degraded reason,
+    When: its heartbeat is built with no lag,
+    Then: the heartbeat is a WARNING with the reason and an empty code.
+    """
+    strategy = FakeStrategy(_strategy_config())
+    monkeypatch.setattr(FakeStrategy, "degraded_reason", "needs attention")
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(
+        0, "system.heartbeats.strategy.test"
+    )
+    assert heartbeat.status == HealthStatusEnum.WARNING
+    assert heartbeat.meta is not None
+    assert heartbeat.meta["degraded_reason"] == "needs attention"
+    assert heartbeat.meta["degraded_code"] is None

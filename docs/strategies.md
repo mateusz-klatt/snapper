@@ -3,7 +3,9 @@
 Snapper provides a framework for creating trading strategies based on
 ZeroMQ messaging. Strategies subscribe to market data and publish signals.
 Strategies produce intent only; the trade runtime owns order lifecycle,
-positions, and cash projections.
+positions, and cash projections. The engine places no protective stop
+of its own: each strategy signals when to reduce or close its position. Separate
+[trailing stop plans](#trailing-stop-plans) and bracket orders can also close one.
 
 ## Strategy Architecture
 
@@ -94,8 +96,7 @@ The trading engine reads the persisted policy (`order_base_qty` and
 - While `kraken_futures` order submission is gated off by `product_execution_refusal`,
   the engine refuses `kraken_futures` orders at command creation with
   `futures_execution_not_enabled` before writing any durable `TradeCommand` or
-  paired-execution group. Futures stops convert their contract position to base
-  units and hit the same submission gate.
+  paired-execution group. This covers signals that close a position too.
 
 A quantity equal to the limit is allowed. Repeated orders can accumulate wallet
 exposure beyond the per-order limit.
@@ -685,6 +686,64 @@ from snapper.strategies.heartbeat_consult import HeartbeatConsult
 
 The registered paper process is `strategy_heartbeat_consult_btc_1h`
 (1h BTC-USD candles).
+
+### HeartbeatConsultLive
+
+The live variant of `HeartbeatConsult`. It rejects the paper exchange and
+trades exactly one instrument with a fixed lot (`order_base_qty`).
+
+**Entries** need an AI approval. While the wallet is empty, each completed
+candle opens one consult. Anything other than an approval, including a
+timeout, is a veto. An approval is also discarded when a newer window has
+arrived, the window closed more than 5 minutes ago, the wallet is no longer
+empty, the newest 1m price is older than 5 minutes, or the lot costs more
+than `max_entry_notional`.
+
+**Exits** never wait for AI or for an input candle. A guard loop reads the
+wallet and, while tracking an entry, the newest 1m price every minute. It
+latches the exit once the position reaches `max_hold_hours` or the fresh
+price falls `stop_loss_pct` percent below the entry, even if it cannot verify
+ownership on that pass. The reason remains latched until the entry ends.
+
+**The wallet must be dedicated. Do not trade in it by hand while the strategy
+runs.** A flat target closes the whole wallet position. The strategy
+therefore refuses to enter while the wallet holds any other position, any
+open order, or more than one lot.
+
+It sells only what its own AI-approved buys still hold according to the
+recorded fills, including a lot left by a restart with a working order.
+Every outflow of the same asset counts against that record, including
+sales on retired pairs. A hand buy can make the position larger than the
+record. The guard reports the discrepancy and holds the flat target until
+it can verify ownership. It also holds the flat target while the wallet is
+unreadable.
+
+The guard repeats the flat target for a proven position. When the fills
+still show an open lot and the wallet position is zero, it attempts up to
+three flat targets in that state because the engine may have the fill.
+After those attempts, it reports `position_unguarded` and blocks new entries
+pending reconciliation. Exits resume if the proven position reappears.
+
+**Disabling the process stops its exits**, so close the position first.
+
+While blocked, or when an exit does not settle, the strategy heartbeat
+reports WARNING with `meta.degraded_reason`, which triggers the
+system-degradation alert. `meta.degraded_code` names the kind of problem.
+`exit_unsettled` pages again until the exit completes. A working order that
+outlasts the ten-minute entry settle grace with neither a position nor a
+recorded lot is reported as `foreign_inventory`.
+
+It takes the `HeartbeatConsult` parameters except
+`heartbeat_signal_strength`, which has no effect here, plus:
+
+| Parameter | Default | Description |
+| --------- | ------- | ----------- |
+| `max_hold_hours` | `24` | Wall-clock hold before the time exit, bounded `[1, 720]`. |
+| `stop_loss_pct` | `3.0` | Stop distance below the entry price in percent, at most `50`. |
+| `max_entry_notional` | `20.0` | Entry ceiling in quote currency. Keep it below the server-side order cap, so a price rise does not push the closing order over that cap. |
+
+The registered process is `strategy_heartbeat_consult_live_btc_eur_1h`
+(1h BTC-EUR candles). It is registered disabled.
 
 ## Proprietary strategies
 
