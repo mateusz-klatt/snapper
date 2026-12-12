@@ -11,6 +11,8 @@ It handles:
 import asyncio
 import contextlib
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from fnmatch import fnmatch
@@ -33,6 +35,9 @@ from snapper.core.financial_account_owner import FinancialAccountOwnerUnavailabl
 from snapper.core.financial_account_owner import canonical_financial_account_owner_policy
 from snapper.core.financial_account_owner import parse_financial_account_owner_policy
 from snapper.core.json_types import JsonValue
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_DESCRIPTION
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
+from snapper.core.live_loss_risk import parse_loss_limit
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
@@ -95,6 +100,26 @@ def _known_cap_reduction_value(setting: Setting | None) -> str | None:
     if setting is not None and not setting.is_encrypted and setting.value in ("true", "false"):
         return setting.value
     return None
+
+
+def _known_loss_limit_value(setting: Setting | None) -> str | None:
+    """Keep unknown and out-of-domain limits out of the audit payload."""
+    if setting is None or setting.is_encrypted:
+        return None
+    try:
+        return str(parse_loss_limit(setting.value))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _LivePolicy:
+    """One live trading setting that only its audited admin writer may change."""
+
+    key: str
+    description: str
+    audit_type: str
+    known_value: Callable[[Setting | None], str | None]
 
 
 class SettingsService:
@@ -410,6 +435,8 @@ class SettingsService:
             raise LiveRiskSettingError(
                 "Live cap reduction policy requires its audited admin writer"
             )
+        if key == LIVE_WALLET_LOSS_LIMIT_EUR:
+            raise LiveRiskSettingError("Live wallet loss limit requires its audited admin writer")
         str_value = self._serialize_value(value)
         if key in LIVE_NOTIONAL_DEFAULTS or key in LIVE_WALLET_DEFAULTS:
             parse_live_risk_setting(key, str_value)
@@ -449,6 +476,50 @@ class SettingsService:
             PermissionError: The principal cannot configure this policy.
             LiveRiskSettingError: The supplied value is outside the policy domain.
         """
+        self._require_live_policy_admin(principal, "Live cap reduction policy")
+        if value not in ("true", "false"):
+            raise LiveRiskSettingError("Live cap reduction policy accepts only true or false text")
+        await self._set_live_policy(
+            _LivePolicy(
+                LIVE_CAP_REDUCTION_EXEMPTION,
+                LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
+                "live-cap-reduction-exemption-set",
+                _known_cap_reduction_value,
+            ),
+            value,
+            principal,
+        )
+
+    async def set_live_wallet_loss_limit(self, value: str, principal: AuthPrincipal) -> None:
+        """Change the loss limit of the live wallet and audit it atomically.
+
+        Args:
+            value: EUR limit as decimal text, above 0 and at most 50.
+            principal: Authenticated user requesting the change.
+
+        Raises:
+            PermissionError: The principal cannot configure this policy.
+            LiveRiskSettingError: The supplied value is outside the policy domain.
+        """
+        self._require_live_policy_admin(principal, "Live wallet loss limit")
+        try:
+            limit = str(parse_loss_limit(value))
+        except ValueError as exc:
+            raise LiveRiskSettingError(str(exc)) from exc
+        await self._set_live_policy(
+            _LivePolicy(
+                LIVE_WALLET_LOSS_LIMIT_EUR,
+                LIVE_WALLET_LOSS_LIMIT_DESCRIPTION,
+                "live-wallet-loss-limit-set",
+                _known_loss_limit_value,
+            ),
+            limit,
+            principal,
+        )
+
+    @staticmethod
+    def _require_live_policy_admin(principal: AuthPrincipal, policy: str) -> None:
+        """Refuse everybody but an active human with the system configuration grant."""
         if (
             not has_effective_permission(
                 principal.role,
@@ -459,10 +530,12 @@ class SettingsService:
             or not principal.is_active
             or principal.delegate_public_id is not None
         ):
-            raise PermissionError("Live cap reduction policy requires configure:system")
-        if value not in ("true", "false"):
-            raise LiveRiskSettingError("Live cap reduction policy accepts only true or false text")
-        key = LIVE_CAP_REDUCTION_EXEMPTION
+            raise PermissionError(f"{policy} requires configure:system")
+
+    async def _set_live_policy(
+        self, policy: _LivePolicy, value: str, principal: AuthPrincipal
+    ) -> None:
+        """Replace one live policy and write its audit row in the same transaction."""
         tracker = self._tracker
         now = datetime.now(UTC)
         previous: str | None = None
@@ -470,12 +543,12 @@ class SettingsService:
         def revision(existing: Setting | None) -> dict[str, object]:
             """Record the previous value under the same lock as the replacement."""
             nonlocal previous
-            previous = _known_cap_reduction_value(existing)
+            previous = policy.known_value(existing)
             return {
-                "key": key,
+                "key": policy.key,
                 "value": value,
                 "category": "risk",
-                "description": LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
+                "description": policy.description,
                 "is_encrypted": False,
                 "updated_by": principal.username,
                 "session_id": tracker.session_id,
@@ -488,7 +561,7 @@ class SettingsService:
                 session,
                 Scd2UpsertSpec(
                     model=Setting,
-                    match_filters=[Setting.key == key],
+                    match_filters=[Setting.key == policy.key],
                     bus_time=now,
                     decide=revision,
                     allow_insert=True,
@@ -498,9 +571,9 @@ class SettingsService:
             assert result.row is not None
             audit_live_halt(
                 session,
-                "live-cap-reduction-exemption-set",
+                policy.audit_type,
                 {
-                    "key": key,
+                    "key": policy.key,
                     "before": previous,
                     "after": value,
                     "user_public_id": principal.user_public_id,
@@ -512,8 +585,8 @@ class SettingsService:
                 ),
             )
             await session.commit()
-        self._cache[key] = value == "true"
-        await self._broadcast_change(key, value, "risk", principal.username, now=now)
+        self._cache[policy.key] = value == "true" if value in ("true", "false") else value
+        await self._broadcast_change(policy.key, value, "risk", principal.username, now=now)
 
     async def _broadcast_change(
         self,

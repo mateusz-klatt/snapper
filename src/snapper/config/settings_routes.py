@@ -73,6 +73,7 @@ from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.ai_principal_limits import parse_ai_principal_limit
 from snapper.config.settings import get_settings
 from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
@@ -283,6 +284,8 @@ async def set_setting(
     try:
         if key == LIVE_CAP_REDUCTION_EXEMPTION:
             await settings_service.set_live_cap_reduction_exemption(body.payload.value, user)
+        elif key == LIVE_WALLET_LOSS_LIMIT_EUR:
+            await settings_service.set_live_wallet_loss_limit(body.payload.value, user)
         else:
             await settings_service.update_setting(
                 key=key,
@@ -497,6 +500,8 @@ async def remove_setting(
         )
     if key == LIVE_CAP_REDUCTION_EXEMPTION:
         raise HTTPException(status_code=409, detail="Set the live cap reduction policy to false")
+    if key == LIVE_WALLET_LOSS_LIMIT_EUR:
+        raise HTTPException(status_code=409, detail="The live wallet loss limit cannot be deleted")
     settings = get_settings()
     repository = get_repository(settings.db_url)
     async with repository.session() as session:
