@@ -72,9 +72,11 @@ from snapper.application.process_manager.strategy_scope import resolve_classifie
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.core.engine_orders import ENGINE_BUY_ID
 from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
 from snapper.core.types import ExecutionModeEnum
@@ -91,6 +93,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import oneshot_leg_fill_events
 from snapper.data.repository import oneshot_scope_venue_max_id
+from snapper.data.repository_types import TradeCommandInsertRow
 
 _NOT_HANDLED = AdmissionResult(False, None)
 _HANDLED = AdmissionResult(True, None)
@@ -1312,7 +1315,8 @@ async def _insert_admitted_command(
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
     try:
         await require_live_order_notional(
-            repository, LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price)
+            repository,
+            LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
         )
     except LiveSubmitRefusalError as exc:
         await _commit_incident(session, row, utc_now(), exc.refusal_reason)
@@ -1322,37 +1326,45 @@ async def _insert_admitted_command(
     if reason is not None:
         await _commit_incident(session, row, locked_now, reason)
         return _HANDLED
-    session.add(
-        TradeCommand(
-            public_id=identity.command_public_id,
-            command_type=OrderCommandEnum.SUBMIT,
-            shard_key=_shard_key(row),
-            wallet_public_id=row.wallet_public_id,
-            operator_public_id=row.operator_public_id,
-            exchange=row.exchange,
-            instrument=row.instrument,
-            mode="live",
-            strategy_id=ENGINE_BUY_ID if side == "buy" else ENGINE_SELL_ID,
-            client_order_id=identity.client_order_id,
-            venue_client_id=identity.client_order_id,
-            side=side,
-            order_type=order_type,
-            quantity=quantity,
-            price=price,
-            leverage=None,
-            reduce_only=False,
-            status=TradeCommandStatusEnum.CREATED,
-            created_at=identity.created_at,
-            correlation_id=identity.client_order_id,
-            session_id=identity.session_id,
-            sequence_id=identity.sequence_id,
-            timestamp=identity.created_at,
-            source_surface="strategy",
-            signal_public_id=request.signal_public_id,
-            origin="live",
-            submitted_notional_usd=request.submitted_notional_usd,
-        )
-    )
+    command: TradeCommandInsertRow = {
+        "command_type": OrderCommandEnum.SUBMIT,
+        "shard_key": _shard_key(row),
+        "wallet_public_id": row.wallet_public_id,
+        "operator_public_id": row.operator_public_id,
+        "exchange": row.exchange,
+        "instrument": row.instrument,
+        "mode": "live",
+        "strategy_id": ENGINE_BUY_ID if side == "buy" else ENGINE_SELL_ID,
+        "client_order_id": identity.client_order_id,
+        "venue_client_id": identity.client_order_id,
+        "side": side,
+        "order_type": order_type,
+        "quantity": quantity,
+        "price": price,
+        "leverage": None,
+        "reduce_only": False,
+        "status": TradeCommandStatusEnum.CREATED,
+        "created_at": identity.created_at,
+        "correlation_id": identity.client_order_id,
+        "session_id": identity.session_id,
+        "sequence_id": identity.sequence_id,
+        "timestamp": identity.created_at,
+        "source_surface": "strategy",
+        "signal_public_id": request.signal_public_id,
+        "origin": "live",
+        "submitted_notional_usd": request.submitted_notional_usd,
+    }
+    admission = wallet_command_admission(repository, command)
+    try:
+        if admission is None:
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        await repository._acquire_execution_fence_lock(session, row.wallet_public_id)
+        async with session.begin_nested():
+            await admission(session)
+    except LiveSubmitRefusalError as exc:
+        await _commit_incident(session, row, utc_now(), exc.refusal_reason)
+        return _HANDLED
+    session.add(TradeCommand(**command, public_id=identity.command_public_id))
     if side == "buy":
         row.buy_command_public_id = identity.command_public_id
     else:

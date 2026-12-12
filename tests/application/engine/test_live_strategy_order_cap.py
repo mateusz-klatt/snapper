@@ -65,6 +65,7 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedSubscribe
 from snapper.messaging.schemas.data import SignalData
 from snapper.strategies.models import StrategyConfig
 from tests.helpers.live_admission import admitting_caps_enforcer
+from tests.helpers.live_admission import seed_strategy_wallet_exposure
 
 _INSTRUMENT = "BTC-EUR"
 _WALLET = "8b60e3ff-eb15-4fcb-9159-aa751edbb28d"
@@ -164,6 +165,7 @@ async def live_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     try:
         await repo.create_all()
         await _seed_scope(repo)
+        await seed_strategy_wallet_exposure(repo, _WALLET, _INSTRUMENT_ID)
         yield _Config(repo, settings, ProcessRegistrySyncer(settings))
     finally:
         await repo.engine.dispose()
@@ -1146,7 +1148,10 @@ async def test_invalid_live_create_and_parameter_update_do_not_commit(live_db: _
         )
     async with live_db.repo.session() as session:
         current = await load_current_process_configs(session)
-        assert await session.scalar(select(func.count()).select_from(Setting)) == 1
+        process_versions = (
+            select(func.count()).select_from(Setting).where(Setting.category == "process")
+        )
+        assert await session.scalar(process_versions) == 1
     assert current["process_btc"]["parameters"] == _params()
 
 
