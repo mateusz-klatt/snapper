@@ -1,8 +1,8 @@
 """Trading engine service module.
 
 This module provides the core trading execution logic through TradingEngineService.
-Each engine instance manages a single instrument, handling position entry/exit,
-stop-loss logic, fee calculation, and order publication to ZMQ.
+Each engine instance manages a single instrument, executing strategy entry and exit
+signals, calculating fees, and publishing orders to ZMQ.
 """
 
 import datetime as dt
@@ -293,13 +293,13 @@ class TradingEngineService:
     Manages the complete trading lifecycle for one symbol including:
     - Position tracking (entry price, quantity)
     - Risk-based position sizing
-    - Stop-loss execution
     - Order publishing to ZMQ execution topic
     - Mark-to-market equity calculation
 
     Each TraderCoordinator creates one TradingEngineService per active symbol.
     The engine consumes strategy signals and translates them into concrete
-    order requests.
+    order requests. Each strategy owns its exit decisions. The engine places no
+    protective stop.
 
     Attributes:
         instrument: Symbol being traded (e.g., "BTC-USD").
@@ -750,65 +750,6 @@ class TradingEngineService:
         logger.debug({"equity": equity, "peak": self.peak_equity})
         return equity
 
-    async def _maybe_stop(self, last_close: float, prev_close: float | None = None) -> bool:
-        """Check and execute stop-loss if triggered.
-
-        Monitors position against stop-loss threshold:
-        - Long: triggers when price drops below entry by stop_pct
-        - Short: triggers when price rises above entry by stop_pct
-        - Fast move detection from previous close in both directions
-
-        Args:
-            last_close: Current market price.
-            prev_close: Previous bar's close price for fast-move detection.
-
-        Returns:
-            True if stop-loss was triggered and position closed, False otherwise.
-        """
-        if abs(self.position_qty) < 1e-12:
-            return False
-        if self.order_in_flight:
-            return False
-        stop_ref = self.entry_price
-        if stop_ref is None:
-            pos = self.portfolio.positions.get(self.instrument)
-            stop_ref = pos.average_price if pos and pos.quantity != 0 else None
-        stop_pct = self.risk.stop_pct()
-        if self.position_qty > 0:
-            trigger_ref = stop_ref is not None and last_close <= stop_ref * (1 - stop_pct)
-            trigger_fast = prev_close is not None and last_close <= prev_close * (1 - stop_pct)
-            stop_side = TradeSideEnum.SELL
-        else:
-            trigger_ref = stop_ref is not None and last_close >= stop_ref * (1 + stop_pct)
-            trigger_fast = prev_close is not None and last_close >= prev_close * (1 + stop_pct)
-            stop_side = TradeSideEnum.BUY
-        if trigger_ref or trigger_fast:
-            return await self._dispatch_stop(stop_side, last_close)
-        return False
-
-    async def _dispatch_stop(self, side: TradeSide, price: float) -> bool:
-        """Send the stop in base units, respecting the futures submission gate."""
-        size: float | Decimal = abs(self.position_qty)
-        if self.exchange == ExchangeEnum.KRAKEN_FUTURES:
-            base_position = self._live_position_in_base(self.position_qty, Decimal(0), None)
-            if base_position is None or self._refuse_disabled_futures_submit(
-                abs(base_position), None
-            ):
-                return False
-            size = abs(base_position)
-        dispatch = await self._send_order(
-            side=side,
-            size=size,
-            price=price,
-            reason="engine-stop",
-            leverage=self.cfg.leverage,
-            reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
-        )
-        if dispatch is None:
-            return False
-        self._record_order_dispatch(dispatch)
-        return True
-
     async def _insert_strategy_trade_command(
         self,
         submission: TradeCommandSubmission,
@@ -939,7 +880,7 @@ class TradingEngineService:
         """Record the sizing decision and full strategy wallet context."""
         logger.error(
             "Live strategy order refused: strategy={} instrument={} qty={} order_base_qty={} cap={} wallet={} reason={}",
-            policy.strategy_name if policy else self._strategy_tag or "engine-stop",
+            policy.strategy_name if policy else self._strategy_tag or "unknown",
             self.instrument,
             qty,
             policy.order_base_qty if policy else None,
