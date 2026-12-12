@@ -1,0 +1,14 @@
+"""Stable codes a component puts in its heartbeat to say what is wrong.
+
+A component reports its free-text reason under ``DEGRADED_REASON_META_KEY``
+and one of these codes under ``DEGRADED_CODE_META_KEY``. The
+system-degradation alert pages each code as its own episode.
+"""
+
+from typing import Final
+
+DEGRADED_REASON_META_KEY: Final[str] = "degraded_reason"
+DEGRADED_CODE_META_KEY: Final[str] = "degraded_code"
+
+DEGRADED_EXIT_UNSETTLED: Final[str] = "exit_unsettled"
+"""A live position is still open although its exit was emitted repeatedly."""

@@ -1,12 +1,20 @@
 """``critical_system_error`` rule — 3-consecutive WARNING heartbeat."""
 
+import math
+import os
+import re
 from datetime import datetime
 from datetime import timedelta
+from typing import Final
 
 from loguru import logger
 
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import HealthStatusEnum
 from snapper.data.repository import Repository
@@ -38,7 +46,53 @@ _REOPEN_FLOOR_SECONDS = 3600
 A closed episode may page again sooner than the 24 h reminder, but never
 within an hour of the previous page, so oscillation cannot page more often
 than the former hourly cap."""
+
+DEFAULT_EXIT_UNSETTLED_REMINDER_SECONDS: Final[float] = 900.0
+"""Spacing between pages while a live exit stays unsettled."""
+
+_EXIT_UNSETTLED_REMINDER_ENV_VAR: Final[str] = "EXIT_UNSETTLED_REMINDER_SECONDS"
+ENV_VARS: Final[frozenset[str]] = frozenset({_EXIT_UNSETTLED_REMINDER_ENV_VAR})
+
+_DEGRADED_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _PERMISSION_FOR_FAN_OUT = "read:system_status"
+
+type EpisodeKey = tuple[str, str, str]
+"""``(component, name, code)``; the code is empty when none is reported."""
+
+
+def _resolve_reminder(env_value: str | None) -> timedelta:
+    """Parse the unsettled-exit page spacing with a safe default.
+
+    Args:
+        env_value: Raw environment value, or ``None`` when unset.
+
+    Returns:
+        The spacing, or the default when unset, malformed, non-positive or
+        longer than the normal episode reminder.
+    """
+    default = timedelta(seconds=DEFAULT_EXIT_UNSETTLED_REMINDER_SECONDS)
+    try:
+        parsed = float(env_value or "")
+    except ValueError:
+        return default
+    if not math.isfinite(parsed) or not 0 < parsed <= _EPISODE_REMINDER_SECONDS:
+        return default
+    return timedelta(seconds=parsed)
+
+
+def _degraded_code(meta: JsonObject | None) -> str:
+    """Read the component's stable degradation code.
+
+    Args:
+        meta: Heartbeat metadata.
+
+    Returns:
+        The code, or an empty string when absent or malformed.
+    """
+    code = (meta or {}).get(DEGRADED_CODE_META_KEY)
+    if isinstance(code, str) and _DEGRADED_CODE_PATTERN.fullmatch(code):
+        return code
+    return ""
 
 
 class CriticalSystemErrorRule(AlertRule):
@@ -62,6 +116,13 @@ class CriticalSystemErrorRule(AlertRule):
     within an hour of the previous page; after a restart, with that memory
     gone, the 24 h bound from ``alert_events`` applies.
 
+    A heartbeat may carry a stable ``degraded_code`` in its metadata. Each
+    code is an episode of its own, with ``.{code}`` appended to the dedup key,
+    so one problem never hides a different one on the same instance. The
+    ``exit_unsettled`` code pages again every
+    ``EXIT_UNSETTLED_REMINDER_SECONDS`` (15 minutes) for as long as it lasts,
+    and that spacing also replaces its hourly floor after a recovery.
+
     Fan-out: one ``AlertEventInsertRow`` per active user whose role
     grants ``Permission.READ_SYSTEM_STATUS`` (per
     ``list_users_with_permission``).
@@ -75,20 +136,33 @@ class CriticalSystemErrorRule(AlertRule):
     suppression_window_seconds = _EPISODE_REMINDER_SECONDS
 
     def __init__(self) -> None:
-        """Start with an empty per-``(component, name)`` rolling window."""
-        self._rolling_window: dict[tuple[str, str], list[tuple[datetime, str]]] = {}
-        self._last_fired: dict[tuple[str, str], datetime] = {}
-        self._episode_closed_at: dict[tuple[str, str], datetime] = {}
-        self._healthy_streak: dict[tuple[str, str], int] = {}
+        """Start with empty windows and the configured exit reminder."""
+        self._exit_reminder = _resolve_reminder(os.environ.get(_EXIT_UNSETTLED_REMINDER_ENV_VAR))
+        self._rolling_window: dict[EpisodeKey, list[tuple[datetime, str]]] = {}
+        self._last_fired: dict[EpisodeKey, datetime] = {}
+        self._episode_closed_at: dict[EpisodeKey, datetime] = {}
+        self._healthy_streak: dict[EpisodeKey, int] = {}
 
-    def _close_episode(self, state_key: tuple[str, str], now: datetime) -> None:
+    def _close_instance(self, component: str, name: str, now: datetime) -> None:
+        """Apply a HEALTHY heartbeat to every episode of one instance.
+
+        Args:
+            component: Reporting component.
+            name: Instance name.
+            now: Timestamp of the HEALTHY heartbeat.
+        """
+        for state_key in {*self._rolling_window, *self._last_fired}:
+            if state_key[:2] == (component, name):
+                self._close_episode(state_key, now)
+
+    def _close_episode(self, state_key: EpisodeKey, now: datetime) -> None:
         """Reset the rolling window and close a paged episode on HEALTHY.
 
         The episode closes only after ``_EPISODE_CLOSE_HEALTHY_STREAK``
         consecutive HEALTHY heartbeats following a page.
 
         Args:
-            state_key: ``(component, name)`` identity of the instance.
+            state_key: ``(component, name, code)`` identity of the episode.
             now: Timestamp of the HEALTHY heartbeat.
         """
         self._rolling_window.pop(state_key, None)
@@ -101,11 +175,11 @@ class CriticalSystemErrorRule(AlertRule):
         if closed_at is None or closed_at < last_fired:
             self._episode_closed_at[state_key] = now
 
-    def _episode_since(self, state_key: tuple[str, str], now: datetime) -> datetime:
+    def _episode_since(self, state_key: EpisodeKey, now: datetime) -> datetime:
         """Return the lower bound for the per-user episode dedup lookup.
 
         Args:
-            state_key: ``(component, name)`` identity of the instance.
+            state_key: ``(component, name, code)`` identity of the episode.
             now: Timestamp of the heartbeat that opened the gate.
 
         Returns:
@@ -113,18 +187,42 @@ class CriticalSystemErrorRule(AlertRule):
             of that and ``min(closed_at, now - 1 h)``, so a recovery reopens
             paging but never within the hourly floor.
         """
-        reminder_since = now - timedelta(seconds=_EPISODE_REMINDER_SECONDS)
+        reminder_since = now - self._reminder(state_key)
         if not self._episode_closed(state_key):
             return reminder_since
         closed_at = self._episode_closed_at[state_key]
-        floor_since = now - timedelta(seconds=_REOPEN_FLOOR_SECONDS)
+        floor_since = now - self._reopen_floor(state_key)
         return max(reminder_since, min(closed_at, floor_since))
 
-    def _episode_closed(self, state_key: tuple[str, str]) -> bool:
+    def _reminder(self, state_key: EpisodeKey) -> timedelta:
+        """Return the page spacing while an episode lasts.
+
+        Args:
+            state_key: ``(component, name, code)`` identity of the episode.
+
+        Returns:
+            The configured exit reminder, or 24 h for every other episode.
+        """
+        if state_key[2] == DEGRADED_EXIT_UNSETTLED:
+            return self._exit_reminder
+        return timedelta(seconds=_EPISODE_REMINDER_SECONDS)
+
+    def _reopen_floor(self, state_key: EpisodeKey) -> timedelta:
+        """Return the page spacing that holds even across a recovery.
+
+        Args:
+            state_key: ``(component, name, code)`` identity of the episode.
+
+        Returns:
+            One hour, or the episode's reminder when that is shorter.
+        """
+        return min(timedelta(seconds=_REOPEN_FLOOR_SECONDS), self._reminder(state_key))
+
+    def _episode_closed(self, state_key: EpisodeKey) -> bool:
         """Return whether the instance's last page was followed by a close.
 
         Args:
-            state_key: ``(component, name)`` identity of the instance.
+            state_key: ``(component, name, code)`` identity of the episode.
 
         Returns:
             True when an in-memory close is newer than the last page.
@@ -176,10 +274,11 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         if not isinstance(data, HeartbeatData):
             return []
-        state_key = (component, name)
         if data.status == HealthStatusEnum.HEALTHY:
-            self._close_episode(state_key, now)
+            self._close_instance(component, name, now)
             return []
+        code = _degraded_code(data.meta)
+        state_key = (component, name, code)
         self._healthy_streak.pop(state_key, None)
         window = self._rolling_window.setdefault(state_key, [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
@@ -191,12 +290,12 @@ class CriticalSystemErrorRule(AlertRule):
         if not all(s != HealthStatusEnum.HEALTHY for _, s in recent):
             return []
         last_fired = self._last_fired.get(state_key)
-        spacing = (
-            _REOPEN_FLOOR_SECONDS if self._episode_closed(state_key) else _EPISODE_REMINDER_SECONDS
-        )
-        if last_fired is not None and (now - last_fired) < timedelta(seconds=spacing):
+        closed = self._episode_closed(state_key)
+        spacing = self._reopen_floor(state_key) if closed else self._reminder(state_key)
+        if last_fired is not None and (now - last_fired) < spacing:
             return []
-        dedup_key = f"sys_error.{component}.{name}"
+        label = f"{name} ({code})" if code else name
+        dedup_key = ".".join(filter(None, ("sys_error", component, name, code)))
         since = self._episode_since(state_key, now)
         admin_user_ids = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
         if not admin_user_ids:
@@ -207,6 +306,7 @@ class CriticalSystemErrorRule(AlertRule):
                 nm=name,
             )
             return []
+        reason = (data.meta or {}).get(DEGRADED_REASON_META_KEY)
         rows: list[AlertEventInsertRow] = []
         for admin_user_id in admin_user_ids:
             if await check_dedup_since(
@@ -218,7 +318,7 @@ class CriticalSystemErrorRule(AlertRule):
                 continue
             body_args: list[JsonValue] = [
                 component,
-                name,
+                label,
                 data.status,
                 _CONSECUTIVE_WARNING_THRESHOLD,
             ]
@@ -240,6 +340,8 @@ class CriticalSystemErrorRule(AlertRule):
                         "component": component,
                         "name": name,
                         "status": data.status,
+                        "degraded_code": code or None,
+                        "degraded_reason": reason,
                         "body_suppressed": False,
                         "title_loc_key": "alerts.title.critical_system_error",
                         "title_loc_args": [component],
