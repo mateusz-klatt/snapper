@@ -11,6 +11,8 @@ the approved entry test inspects the envelope produced by the real emitter.
 
 import asyncio
 import math
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -30,12 +32,14 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSideEnum
+from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.schemas.data import SignalData
 from snapper.strategies import heartbeat_consult_live as live_module
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.base import StrategyConfig
+from snapper.strategies.base import StrategySignal
 from snapper.strategies.heartbeat_consult import DEFAULT_CONSULT_DEADLINE_SECONDS
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_ENTRY_NOTIONAL
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_HOLD_HOURS
@@ -170,6 +174,8 @@ class _Wallet:
         self.error: Exception | None = None
         self.price_error: Exception | None = None
         self.wallets: list[str] = []
+        self.stall: asyncio.Event | None = None
+        self.owned: float | None = None
 
     def hold(
         self,
@@ -187,6 +193,24 @@ class _Wallet:
                 "average_price": average_price,
             }
         ]
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[_Wallet]:
+        """Yield the wallet itself as the session of the ownership read."""
+        yield self
+
+    def recorded(self) -> Decimal:
+        """Return the owned quantity, by default everything held on BTC-EUR."""
+        if self.owned is not None:
+            return Decimal(str(self.owned))
+        return sum(
+            (
+                Decimal(str(row["quantity"]))
+                for row in self.positions
+                if row["instrument"] == _INSTRUMENT
+            ),
+            Decimal(0),
+        )
 
     def order(self, instrument: str = _INSTRUMENT, exchange: str = "kraken") -> None:
         """Replace the wallet's working orders with a single one."""
@@ -207,14 +231,17 @@ class _Wallet:
     ) -> list[JsonObject]:
         """Return the configured working orders across every exchange."""
         assert exchange is None
+        if self.stall is not None:
+            await self.stall.wait()
         assert as_of <= datetime.now(UTC)
         self.wallets.append(wallet_public_id)
         return self.orders
 
     async def get_candles(
-        self, *query: str | datetime, limit: int, order: str
+        self, *query: str | datetime, limit: int, order: str, complete: bool
     ) -> list[dict[str, float | datetime]]:
-        """Return the newest one-minute candle."""
+        """Return the newest final one-minute candle."""
+        assert complete
         instrument, timeframe, start, end, exchange, as_of = query
         assert (instrument, timeframe, exchange) == (_INSTRUMENT, "1m", "kraken")
         assert (limit, order) == (1, "desc")
@@ -226,6 +253,12 @@ class _Wallet:
         if self.price is None:
             return []
         return [{"close": self.price, "open_at": as_of - self.price_age}]
+
+
+async def _load_owned(session: _Wallet, scope: StrategyInventoryScope) -> Decimal:
+    """Stand in for the recorded-fill read of the fake wallet."""
+    assert (scope.exchange, scope.instrument) == ("kraken", _INSTRUMENT)
+    return session.recorded()
 
 
 class _Harness:
@@ -256,6 +289,7 @@ class _Harness:
         self.consult = AsyncMock(return_value=outcome)
         self.emit = AsyncMock()
         monkeypatch.setattr(live_module, "get_repository", lambda _url: self.wallet)
+        monkeypatch.setattr(live_module, "load_open_owned_quantity", _load_owned)
         monkeypatch.setattr(self.strategy, "_consult", self.consult)
         monkeypatch.setattr(self.strategy, "emit_signal", self.emit)
 
@@ -488,20 +522,21 @@ class TestHeartbeatConsultLiveConstruction:
             HeartbeatConsultLive(config)
 
 
-class TestHeartbeatConsultLiveArming:
-    """The strategy only arms on a wallet of its own."""
+class TestHeartbeatConsultLiveWallet:
+    """The strategy only enters on a wallet of its own."""
 
     @pytest.mark.asyncio
-    async def test_empty_wallet_arms_and_first_window_consults(
+    async def test_empty_wallet_consults_on_first_window(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify an empty wallet arms without any flat target.
+        """Verify an empty wallet needs no flat target first.
 
-        Given: A fresh strategy on an empty wallet,
+        Given: A fresh strategy on a wallet with only a closed-out ETH row,
         When: The first completed window arrives,
         Then: It consults, emits nothing and reads only its own wallet.
         """
         harness = _Harness(monkeypatch)
+        harness.wallet.hold(0.0, instrument="ETH-EUR")
         await harness.feed(0)
         harness.consult.assert_awaited_once()
         harness.emit.assert_not_awaited()
@@ -509,81 +544,80 @@ class TestHeartbeatConsultLiveArming:
         assert set(harness.wallet.wallets) == {harness.strategy.config.wallet_public_id}
 
     @pytest.mark.asyncio
-    async def test_foreign_position_refuses_to_arm_until_gone(
+    async def test_leftover_lot_is_closed_next_to_foreign_inventory(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify another position blocks arming and is never flattened.
+        """Verify foreign inventory blocks entries but never the exit of a lot.
 
-        Given: A wallet holding an ETH position next to one leftover lot,
-        When: A window arrives, and later only the lot remains,
-        Then: Nothing is emitted while blocked; afterwards the lot is closed.
+        Given: A restart with one leftover lot, an ETH position and an ETH order,
+        When: A window arrives, the lot closes, and another window arrives,
+        Then: The lot is flattened, ETH is only reported and nothing consults.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         harness.wallet.hold()
         lot_row = harness.wallet.positions[0]
         harness.wallet.hold(1.0, instrument="ETH-EUR")
         harness.wallet.positions.append(lot_row)
+        harness.wallet.order("ETH-EUR")
         await harness.feed(0)
-        harness.consult.assert_not_awaited()
-        harness.emit.assert_not_awaited()
-        reason = harness.strategy.degraded_reason
-        assert reason is not None
-        assert "refusing to arm" in reason
-        assert "position kraken:ETH-EUR" in reason
-
-        harness.wallet.positions = [lot_row]
-        await harness.check()
         assert harness.strengths() == [0.0]
-        assert harness.strategy.degraded_reason is None
+        assert harness.emit.await_args is not None
+        assert harness.emit.await_args.args[0].instrument == _INSTRUMENT
+        reason = str(harness.strategy.degraded_reason)
+        assert "position kraken:ETH-EUR" in reason
+        assert "order kraken:ETH-EUR" in reason
+        harness.wallet.positions.remove(lot_row)
+        await harness.feed(1)
+        assert harness.emit.await_count == 1
+        harness.consult.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("instrument", [_INSTRUMENT, "ETH-EUR"])
-    async def test_open_order_refuses_to_arm(
+    async def test_open_order_blocks_entry(
         self, monkeypatch: pytest.MonkeyPatch, instrument: str
     ) -> None:
-        """Verify an open order on any instrument blocks arming.
+        """Verify an open order on any instrument blocks entries.
 
         Given: A wallet with a working order,
-        When: A guard pass runs,
-        Then: The strategy reports the refusal and stays unarmed.
+        When: A window arrives,
+        Then: The strategy reports the order and does not consult.
         """
         harness = _Harness(monkeypatch)
         harness.wallet.order(instrument)
-        await harness.check()
-        assert not harness.strategy._armed
+        await harness.feed(0)
+        harness.consult.assert_not_awaited()
         assert "order" in str(harness.strategy.degraded_reason)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("quantity", [-_LOT, _LOT * 2])
-    async def test_position_the_strategy_cannot_own_refuses_to_arm(
+    async def test_position_the_strategy_cannot_own_blocks_entry(
         self, monkeypatch: pytest.MonkeyPatch, quantity: float
     ) -> None:
         """Verify a short or oversized position is left alone.
 
         Given: A traded-instrument position that is not at most one long lot,
-        When: A guard pass runs,
-        Then: The strategy refuses to arm and does not flatten it.
+        When: A window arrives,
+        Then: The strategy neither consults nor flattens it.
         """
         harness = _Harness(monkeypatch)
         harness.wallet.hold(quantity)
-        await harness.check()
-        assert not harness.strategy._armed
-        assert "unexpected position size" in str(harness.strategy.degraded_reason)
+        await harness.feed(0)
+        harness.consult.assert_not_awaited()
+        assert "is not the strategy's to close" in str(harness.strategy.degraded_reason)
         harness.emit.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_unreadable_wallet_refuses_to_arm(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_unreadable_wallet_blocks_entry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify a failed wallet read is never taken for an empty wallet.
 
         Given: A repository that raises,
         When: A window arrives,
-        Then: The strategy neither arms nor consults.
+        Then: The strategy does not consult.
         """
         harness = _Harness(monkeypatch)
         harness.wallet.error = RuntimeError("db down")
         await harness.feed(0)
         harness.consult.assert_not_awaited()
-        assert not harness.strategy._armed
         assert "inventory unavailable" in str(harness.strategy.degraded_reason)
 
     @pytest.mark.asyncio
@@ -602,7 +636,7 @@ class TestHeartbeatConsultLiveArming:
         await harness.check()
         assert harness.strengths() == [0.0, 0.0]
         assert set(harness.reasons()) == {"unmanaged position"}
-        harness.wallet.hold(1e-12)
+        harness.wallet.hold(1e-8)
         await harness.check()
         assert not harness.strategy.in_position
         assert harness.emit.await_count == 2
@@ -626,6 +660,7 @@ class TestHeartbeatConsultLiveEntry:
         consult = AsyncMock(return_value=outcome)
         send = AsyncMock()
         monkeypatch.setattr(live_module, "get_repository", lambda _url: wallet)
+        monkeypatch.setattr(live_module, "load_open_owned_quantity", _load_owned)
         monkeypatch.setattr(strategy, "_consult", consult)
         monkeypatch.setattr(
             strategy, "msg_publisher", MagicMock(tracker=SequenceTracker(), send=send)
@@ -859,18 +894,19 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.emit.await_args.kwargs == {}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("price", "exits"), [(48501.0, False), (48500.0, True)])
+    @pytest.mark.parametrize(("price", "exits"), [(49471.0, False), (49470.0, True)])
     async def test_stop_uses_the_filled_price(
         self, monkeypatch: pytest.MonkeyPatch, price: float, exits: bool
     ) -> None:
         """Verify the stop is inclusive and tracks the fresh price.
 
-        Given: A lot filled at 50000 with a 3% stop,
+        Given: A lot approved at 50000 but filled at 51000, with a 3% stop,
         When: The fresh price sits just above or at the threshold,
         Then: Only the price at the threshold exits.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter()
+        harness.wallet.hold(average_price=51000.0)
         harness.wallet.price = price
         await harness.check()
         assert harness.strengths() == ([_LOT, 0.0] if exits else [_LOT])
@@ -965,14 +1001,14 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.strategy.degraded_reason == "wallet inventory unavailable"
 
     @pytest.mark.asyncio
-    async def test_unfilled_entry_is_dropped_only_after_the_grace(
+    async def test_unfilled_entry_is_forgotten_after_the_grace(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify an entry on its way is not mistaken for a closed position.
+        """Verify an entry without fills ends without any flat target.
 
-        Given: An emitted entry that shows nothing in the wallet,
+        Given: An emitted entry that never shows in the wallet or the fills,
         When: Guard passes run inside and past the grace, and a late fill lands,
-        Then: Tracking ends after the grace and the late lot is adopted and closed.
+        Then: Tracking ends silently after the grace and the late lot is closed.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter(fill=False)
@@ -985,6 +1021,135 @@ class TestHeartbeatConsultLiveGuard:
         harness.wallet.hold()
         await harness.check()
         assert harness.reasons()[-1] == "unmanaged position"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("seen_filled", [True, False])
+    async def test_recorded_fill_without_position_row_is_flattened(
+        self, monkeypatch: pytest.MonkeyPatch, seen_filled: bool
+    ) -> None:
+        """Verify a lost position row does not end tracking.
+
+        Given: An entry whose fill is recorded while the wallet reads empty,
+        When: Guard passes run past the grace and the fills then net to zero,
+        Then: Flat targets repeat until the recorded quantity is gone.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter(fill=seen_filled)
+        harness.wallet.positions = []
+        harness.wallet.owned = _LOT
+        harness.age_entry(timedelta(minutes=10))
+        await harness.check()
+        await harness.check()
+        assert harness.strengths() == [_LOT, 0.0, 0.0]
+        assert harness.reasons()[-1] == "recorded fill without a position"
+        harness.wallet.owned = 0.0
+        await harness.check()
+        assert not harness.strategy.in_position
+        assert harness.emit.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owned", [0.0, _LOT / 2])
+    async def test_position_beyond_the_record_is_never_sold(
+        self, monkeypatch: pytest.MonkeyPatch, owned: float
+    ) -> None:
+        """Verify a hand-bought lot survives a restart.
+
+        Given: A fresh strategy whose wallet holds more than its fills explain,
+        When: Guard passes and a window arrive,
+        Then: Nothing is sold or consulted and the position is reported.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        harness.wallet.hold()
+        harness.wallet.owned = owned
+        await harness.check()
+        await harness.feed(0)
+        harness.emit.assert_not_awaited()
+        harness.consult.assert_not_awaited()
+        assert "is not the strategy's to close" in str(harness.strategy.degraded_reason)
+
+    @pytest.mark.asyncio
+    async def test_exit_waits_while_the_owner_added_to_the_position(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a tracked exit never sells what the owner added.
+
+        Given: A tracked lot past its hold and an equal amount bought by hand,
+        When: A guard pass runs, then the added amount is gone,
+        Then: The first only reports and the second closes the lot.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        harness.age_entry(timedelta(hours=3))
+        harness.wallet.hold(_LOT * 2)
+        harness.wallet.owned = _LOT
+        await harness.check()
+        assert harness.strengths() == [_LOT]
+        assert "is not the strategy's to close" in str(harness.strategy.degraded_reason)
+        harness.wallet.hold()
+        await harness.check()
+        assert harness.strengths() == [_LOT, 0.0]
+
+    @pytest.mark.asyncio
+    async def test_early_stop_on_unfilled_entry_is_not_forgotten_within_grace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify repeated flat targets alone do not end tracking.
+
+        Given: An entry still on its way while the price drops through the stop,
+        When: Five guard passes run inside the grace,
+        Then: Each one re-asserts the exit and the entry stays tracked.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter(fill=False)
+        harness.wallet.price = 48000.0
+        for _ in range(5):
+            await harness.check()
+        assert harness.strategy.in_position
+        assert harness.strengths() == [_LOT] + [0.0] * 5
+
+    @pytest.mark.asyncio
+    async def test_stalled_read_does_not_suspend_the_exit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a read that never returns counts as unavailable.
+
+        Given: A lot past its maximum hold and a wallet read that hangs,
+        When: A guard pass runs,
+        Then: The read times out and the flat target is still emitted.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        harness.age_entry(timedelta(hours=3))
+        harness.wallet.stall = asyncio.Event()
+        monkeypatch.setattr(live_module, "READ_TIMEOUT_SECONDS", 0.01)
+        await asyncio.wait_for(harness.check(), timeout=5)
+        assert harness.strengths() == [_LOT, 0.0]
+        assert harness.strategy.degraded_reason == "wallet inventory unavailable"
+
+    @pytest.mark.asyncio
+    async def test_stalled_emit_releases_the_wallet(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a hanging publish cannot hold the guard forever.
+
+        Given: A lot past its maximum hold and an emit that hangs once,
+        When: Two guard passes run,
+        Then: The first is cut off and the second emits the exit again.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        harness.age_entry(timedelta(hours=3))
+
+        async def _hang(_signal: StrategySignal) -> None:
+            """Never return."""
+            await asyncio.Event().wait()
+
+        harness.emit.side_effect = _hang
+        with monkeypatch.context() as patch:
+            patch.setattr(live_module, "PASS_TIMEOUT_SECONDS", 0.05)
+            with pytest.raises(TimeoutError):
+                await harness.check()
+        harness.emit.side_effect = None
+        await harness.check()
+        assert harness.reasons()[1:] == ["max hold 2 hours", "max hold 2 hours"]
 
     @pytest.mark.asyncio
     async def test_failed_entry_emit_stays_tracked(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1027,12 +1192,12 @@ class TestHeartbeatConsultLiveGuard:
         assert "not dedicated" in str(harness.strategy.degraded_reason)
 
     @pytest.mark.asyncio
-    async def test_oversized_position_after_arming_is_left_alone(
+    async def test_oversized_position_appearing_later_is_left_alone(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Verify an untracked position above one lot is only reported.
 
-        Given: An armed strategy with nothing tracked,
+        Given: A running strategy with nothing tracked,
         When: More than one lot appears in the wallet,
         Then: It is reported, not flattened.
         """
@@ -1041,7 +1206,7 @@ class TestHeartbeatConsultLiveGuard:
         harness.wallet.hold(_LOT * 3)
         await harness.check()
         harness.emit.assert_not_awaited()
-        assert "unexpected position size" in str(harness.strategy.degraded_reason)
+        assert "is not the strategy's to close" in str(harness.strategy.degraded_reason)
 
     @pytest.mark.asyncio
     async def test_exit_without_any_price_is_reported(
@@ -1106,7 +1271,7 @@ class TestHeartbeatConsultLiveLifecycle:
         await harness.strategy.stop()
         assert task.cancelled()
         assert harness.strategy._guard_task is None
-        assert reported[:2] == ["wallet guard failed: publisher down", None]
+        assert reported[:2] == ["wallet guard failed: RuntimeError('publisher down')", None]
         assert harness.strengths()[:2] == [0.0, 0.0]
 
     @pytest.mark.asyncio
@@ -1130,7 +1295,7 @@ class TestHeartbeatConsultLiveLifecycle:
     ) -> None:
         """Verify a degraded strategy reports WARNING, never better than its lag.
 
-        Given: A strategy before and after it refuses to arm,
+        Given: A strategy before and after a foreign order blocks it,
         When: Heartbeats are built with low and very high lag,
         Then: Low lag moves from HEALTHY to WARNING and high lag stays ERROR.
         """
@@ -1163,7 +1328,6 @@ class TestHeartbeatConsultLiveLifecycle:
         await harness.enter()
         await harness.strategy.reset()
         assert not harness.strategy.in_position
-        assert not harness.strategy._armed
         assert harness.strategy._window_open_at is None
         assert harness.strategy._last_consult_open_at is None
         await harness.check()

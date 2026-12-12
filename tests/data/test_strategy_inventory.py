@@ -1,0 +1,251 @@
+"""Tests for the durable proof of what a strategy still holds."""
+
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid7
+
+import pytest
+
+from snapper.data.models import AiReview
+from snapper.data.models import Execution
+from snapper.data.models import ExecutionAnnulment
+from snapper.data.models import Instrument
+from snapper.data.models import Order
+from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.strategy_inventory import StrategyInventoryScope
+from snapper.data.strategy_inventory import load_open_owned_quantity
+from snapper.data.strategy_inventory import open_owned_quantity
+
+_AT = datetime(2026, 12, 1, tzinfo=UTC)
+_LOT = Decimal("0.0004")
+
+
+@pytest.mark.parametrize(
+    ("fills", "expected"),
+    [
+        ([], "0"),
+        ([("buy", _LOT, True)], "0.0004"),
+        ([("buy", _LOT, False)], "0"),
+        ([("buy", _LOT, True), ("sell", _LOT, False)], "0"),
+        ([("sell", _LOT, False), ("buy", _LOT, True)], "0.0004"),
+        ([("buy", _LOT, False), ("sell", _LOT, False), ("buy", _LOT, True)], "0.0004"),
+        ([("buy", _LOT, True), ("sell", Decimal("0.0001"), False)], "0.0003"),
+    ],
+)
+def test_fold_never_exceeds_what_the_strategy_opened(
+    fills: list[tuple[str, Decimal, bool]], expected: str
+) -> None:
+    """Verify the fold over fills in booking order.
+
+    Given: Buys by the strategy or the owner, and sells by anyone,
+    When: The fills are folded,
+    Then: Only the strategy's unsold buys remain and sells never go below zero.
+    """
+    assert open_owned_quantity(fills) == Decimal(expected)
+
+
+class _Ledger:
+    """Seed reviewed and manual live fills into a fresh repository."""
+
+    def __init__(self, repo: SQLAlchemyRepository) -> None:
+        """Bind a repository and fix the identities of the scope under test."""
+        self.repo = repo
+        self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), "kraken", "BTC-EUR")
+        self.sequence = 0
+
+    def stamp(self) -> dict[str, str | int | datetime]:
+        """Return the provenance columns shared by temporal rows."""
+        return {"session_id": str(uuid7()), "sequence_id": self.sequence, "timestamp": _AT}
+
+    async def instrument(self, native_symbol: str) -> str:
+        """Insert one Kraken instrument and return its identity."""
+        symbol_id, instrument_id = str(uuid7()), str(uuid7())
+        base, quote = native_symbol.split("-")
+        async with self.repo.session() as session:
+            session.add(
+                Symbol(
+                    public_id=symbol_id,
+                    native_symbol=native_symbol,
+                    base=base,
+                    quote=quote,
+                    created_at=_AT,
+                    **self.stamp(),
+                )
+            )
+            session.add(
+                Instrument(
+                    public_id=instrument_id,
+                    symbol_public_id=symbol_id,
+                    exchange="kraken",
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+        return instrument_id
+
+    def review(self, strategy: str, instrument_id: str) -> AiReview:
+        """Build an approved review of the given strategy."""
+        return AiReview(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=self.sequence,
+            user_public_id=str(uuid7()),
+            operator_public_id=str(uuid7()),
+            wallet_public_id=self.scope.wallet_public_id,
+            instrument_public_id=instrument_id,
+            strategy_public_id=strategy,
+            selected_delegate_public_id=str(uuid7()),
+            responding_delegate_public_id=str(uuid7()),
+            resolution_mode="pick_one_primary",
+            status="resolved_approved",
+            signal_envelope={},
+            signal_snapshot_hash="a" * 64,
+            instrument_metadata={},
+            deadline=_AT + timedelta(minutes=2),
+            fanout_after=_AT + timedelta(minutes=1),
+            decision="approve",
+            dispatch_version=1,
+            created_at=_AT,
+            updated_at=_AT,
+            resolved_at=_AT,
+        )
+
+    async def fill(
+        self,
+        instrument_id: str,
+        side: str = "buy",
+        *,
+        strategy: str | None = None,
+        size_decimal: str | None = "0.0004",
+    ) -> str:
+        """Insert one live fill, reviewed when ``strategy`` is given."""
+        self.sequence += 1
+        client_order_id = f"cid-{self.sequence}"
+        wallet = self.scope.wallet_public_id
+        order_id, execution_id = str(uuid7()), str(uuid7())
+        async with self.repo.session() as session:
+            if strategy is not None:
+                review = self.review(strategy, instrument_id)
+                session.add(review)
+                session.add(
+                    TradeCommand(
+                        public_id=str(uuid7()),
+                        command_type="create",
+                        shard_key=f"kraken.BTC-EUR.live.{wallet[-12:]}",
+                        wallet_public_id=wallet,
+                        exchange="kraken",
+                        instrument="BTC-EUR",
+                        mode="live",
+                        strategy_id="signal",
+                        client_order_id=client_order_id,
+                        venue_client_id=client_order_id,
+                        side=side,
+                        order_type="market",
+                        quantity=0.0004,
+                        status="filled",
+                        created_at=_AT,
+                        ai_review_public_id=review.public_id,
+                        **self.stamp(),
+                    )
+                )
+            session.add(
+                Order(
+                    public_id=order_id,
+                    instrument_public_id=instrument_id,
+                    wallet_public_id=wallet,
+                    mode="live",
+                    client_order_id=client_order_id,
+                    created_at=_AT,
+                    side=side,
+                    order_type="market",
+                    size=0.0004,
+                    filled_size=0.0004,
+                    status="filled",
+                    **self.stamp(),
+                )
+            )
+            session.add(
+                Execution(
+                    public_id=execution_id,
+                    order_public_id=order_id,
+                    wallet_public_id=wallet,
+                    exchange="kraken",
+                    mode="live",
+                    scope_sequence=self.sequence,
+                    exec_id=f"exec-{self.sequence}",
+                    side=side,
+                    status="filled",
+                    price=45000.0,
+                    size=0.0004,
+                    fee=0.0,
+                    fee_asset="EUR",
+                    size_decimal=size_decimal,
+                    numeric_provenance="venue_raw",
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+        return execution_id
+
+    async def annul(self, execution_id: str) -> None:
+        """Repudiate one fill."""
+        async with self.repo.session() as session:
+            session.add(
+                ExecutionAnnulment(
+                    public_id=str(uuid7()),
+                    target_execution_public_id=execution_id,
+                    target_execution_digest="b" * 64,
+                    wallet_public_id=self.scope.wallet_public_id,
+                    exchange="kraken",
+                    mode="live",
+                    scope_sequence=self.sequence,
+                    annulled_by_user_public_id=str(uuid7()),
+                    correction_time=_AT,
+                    reason="unwitnessed_phantom",
+                    evidence_json="{}",
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+
+    async def owned(self) -> Decimal:
+        """Read the owned quantity through the code under test."""
+        async with self.repo.session() as session:
+            return await load_open_owned_quantity(session, self.scope)
+
+
+@pytest.mark.asyncio
+async def test_only_reviewed_unsold_fills_count(tmp_path: Path) -> None:
+    """Verify ownership against a real schema.
+
+    Given: Manual, foreign-strategy, other-instrument, annulled and own fills,
+    When: The owned quantity is read as each one lands,
+    Then: Only the strategy's own buys count, and any later sell reduces them.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'owned.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        own = ledger.scope.strategy_public_id
+        btc = await ledger.instrument("BTC-EUR")
+        eth = await ledger.instrument("ETH-EUR")
+        assert await ledger.owned() == 0
+        await ledger.fill(btc)
+        await ledger.fill(btc, strategy=str(uuid7()))
+        await ledger.fill(eth, strategy=own)
+        assert await ledger.owned() == 0
+        phantom = await ledger.fill(btc, strategy=own)
+        assert await ledger.owned() == _LOT
+        await ledger.annul(phantom)
+        assert await ledger.owned() == 0
+        await ledger.fill(btc, strategy=own, size_decimal=None)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(btc, "sell")
+        assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()

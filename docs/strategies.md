@@ -703,9 +703,12 @@ below the entry, and repeats it until the wallet shows no position and no
 working order.
 
 **The wallet must be dedicated.** A flat target closes the whole wallet
-position, so the strategy refuses to arm while the wallet holds any other
-position, any open order, or more than one lot. A single leftover lot, for
-example after a restart, is closed. While blocked, or when an exit does not
+position, so the strategy refuses to enter while the wallet holds any other
+position, any open order, or more than one lot. It sells only what its own
+AI-approved buys still hold according to the recorded fills, for example a
+lot left by a restart. A position it cannot prove it opened is reported and
+left to the owner. Disabling the process
+stops its exits too, so close the position first. While blocked, or when an exit does not
 settle, the strategy heartbeat reports WARNING with `meta.degraded_reason`,
 which triggers the system-degradation alert.
 

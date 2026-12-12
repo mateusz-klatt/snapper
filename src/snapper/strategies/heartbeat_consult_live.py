@@ -30,15 +30,21 @@ for a small owner-capped account. The decision rule is deliberately simple:
   is ``stop_loss_pct`` percent below the entry. The exit then stays latched
   and is re-asserted on every pass until the wallet shows no position and no
   working order on the instrument, because the engine drops a signal while
-  another order is in flight. A lot the strategy does not remember opening,
-  for example a late fill or one left by a restart, is closed the same way.
+  another order is in flight.
+- **Ownership.** Position size never proves who opened a position. The
+  strategy sells only up to what its own AI-approved buys still hold
+  according to the recorded fills
+  (:mod:`snapper.data.strategy_inventory`). That record survives a restart,
+  so a leftover lot or a late fill is adopted and closed. An entry that shows
+  no position is flattened only if fills were recorded for it, since the
+  engine may know a fill whose position row was lost. A position larger than
+  the record, or without one, is reported and left to the owner.
 - **Dedicated wallet.** A flat target applies to the whole wallet position,
-  so the strategy needs a wallet of its own. It refuses to arm while the
+  so the strategy needs a wallet of its own. It refuses to enter while the
   wallet holds any other position, any open order, or more than one lot.
-  The same inventory appearing later blocks entries but never the exit of a
-  tracked position.
+  Inventory in other instruments never stops the exit of its own lot.
 
-Blocked arming, unreadable inventory, a missing price while holding and an
+Blocked entries, unreadable inventory, a missing price while holding and an
 exit that does not settle are reported through
 :attr:`HeartbeatConsultLive.degraded_reason`, which turns the strategy
 heartbeat to WARNING and pages the operators through the existing
@@ -64,6 +70,8 @@ from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import get_repository
+from snapper.data.strategy_inventory import StrategyInventoryScope
+from snapper.data.strategy_inventory import load_open_owned_quantity
 from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import StrategyConfig
 from snapper.strategies.base import StrategySignal
@@ -102,11 +110,20 @@ ENTRY_SETTLE_GRACE = timedelta(minutes=10)
 INVENTORY_CLOCK_SKEW = timedelta(minutes=1)
 """Read horizon slack, so a row stamped by a fast clock is not missed."""
 
+READ_TIMEOUT_SECONDS = 10.0
+"""Longest wait for one database read before it counts as unavailable."""
+
+PASS_TIMEOUT_SECONDS = 45.0
+"""Longest time one guard pass or entry may hold the wallet lock."""
+
 EXIT_ALERT_ATTEMPTS = 3
 """Flat targets emitted before an unsettled exit is reported."""
 
 LOT_TOLERANCE = Decimal("0.000001")
 """Relative slack for float noise in projected position quantities."""
+
+DUST_FRACTION = Decimal("0.01")
+"""Share of the lot below which a remainder is unsellable dust, not a position."""
 
 DEFAULT_STOP_LOSS_PCT = 3.0
 """Default stop below the entry price, in percent."""
@@ -133,12 +150,14 @@ class WalletInventory:
         average_price: Average entry price of that position, when known.
         working: Whether the traded instrument has a working order.
         foreign: Descriptions of positions and orders on anything else.
+        owned: Quantity the strategy's own recorded fills still hold.
     """
 
     quantity: Decimal
     average_price: float | None
     working: bool
     foreign: tuple[str, ...]
+    owned: Decimal
 
     @property
     def empty(self) -> bool:
@@ -296,7 +315,6 @@ class HeartbeatConsultLive(HeartbeatConsult):
             self.params.get("max_entry_notional", DEFAULT_MAX_ENTRY_NOTIONAL),
         )
         self.consult_signal_strength = float(lot)
-        self._armed = False
         self._window_open_at: datetime | None = None
         self._entry: TrackedEntry | None = None
         self._degraded_reason: str | None = None
@@ -343,7 +361,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
             try:
                 await self._check_wallet()
             except Exception as exc:
-                self._set_degraded(f"wallet guard failed: {exc}")
+                self._set_degraded(f"wallet guard failed: {exc!r}")
             await asyncio.sleep(GUARD_INTERVAL_SECONDS)
 
     async def on_candle(self, instrument: str, candle: CandleData) -> StrategySignal | None:
@@ -392,66 +410,82 @@ class HeartbeatConsultLive(HeartbeatConsult):
             inventory: The wallet inventory, or ``None`` when unreadable.
 
         Returns:
-            True only for an armed, untracked and completely empty wallet.
+            True only with nothing tracked and a completely empty wallet.
         """
-        if inventory is None or not self._armed or self.in_position:
+        if inventory is None or self.in_position:
             return False
         return inventory.empty and not inventory.foreign
 
     async def _check_wallet(self) -> WalletInventory | None:
-        """Run one guard pass: arm, settle or adopt, then apply the exit rules.
+        """Run one guard pass: settle or adopt, then apply the exit rules.
 
         Returns:
             The inventory this pass acted on, or ``None`` when unreadable.
         """
-        async with self._wallet_lock:
-            now = datetime.now(UTC)
-            inventory = await self._read_inventory(now)
+        async with asyncio.timeout(PASS_TIMEOUT_SECONDS), self._wallet_lock:
+            inventory = await self._read_inventory()
             problem = self._inventory_problem(inventory)
-            if not self._armed:
-                if problem is not None:
-                    self._set_degraded(f"refusing to arm: {problem}")
-                    return inventory
-                self._armed = True
-                logger.info(f"Strategy {self.name}: armed on a dedicated wallet")
             if inventory is not None:
-                self._sync_entry(inventory, now)
-            if self._entry is not None:
-                problem = await self._manage_entry(self._entry, now) or problem
+                self._sync_entry(inventory, datetime.now(UTC))
+            if self._entry is not None and self._may_flatten(inventory):
+                problem = await self._manage_entry(self._entry) or problem
             self._set_degraded(problem)
             return inventory
 
-    async def _read_inventory(self, now: datetime) -> WalletInventory | None:
-        """Read every position and working order of the configured wallet.
+    def _may_flatten(self, inventory: WalletInventory | None) -> bool:
+        """Decide whether a flat target could only sell the strategy's own lot.
+
+        An unreadable wallet does not suspend the exit of an entry this
+        process is tracking.
 
         Args:
-            now: Current time.
+            inventory: The wallet inventory, or ``None`` when unreadable.
+
+        Returns:
+            False when the wallet shows a position the strategy did not open.
+        """
+        return inventory is None or inventory.quantity == 0 or self._is_own_lot(inventory)
+
+    async def _read_inventory(self) -> WalletInventory | None:
+        """Read every position and working order of the configured wallet.
+
+        Orders are read first: an order that fills between the two reads then
+        shows up at least once. Atomic admission is the server's job.
 
         Returns:
             The wallet inventory, or ``None`` when it cannot be read.
         """
         wallet = self.config.wallet_public_id
         own = (self.outputs[0], str(self.exchange))
+        scope = StrategyInventoryScope(
+            strategy_public_id=self.consult_strategy_public_id,
+            wallet_public_id=wallet,
+            exchange=own[1],
+            instrument=own[0],
+        )
         try:
             repo = get_repository(get_bootstrap_settings().db_url)
-            positions = await repo.get_positions(
-                now + INVENTORY_CLOCK_SKEW, wallet_public_ids=[wallet]
-            )
-            orders = await repo.get_active_orders_for_recovery(None, now, wallet)
+            async with asyncio.timeout(READ_TIMEOUT_SECONDS):
+                now = datetime.now(UTC)
+                orders = await repo.get_active_orders_for_recovery(None, now, wallet)
+                positions = await repo.get_positions(
+                    now + INVENTORY_CLOCK_SKEW, wallet_public_ids=[wallet]
+                )
+                async with repo.session() as session:
+                    owned = await load_open_owned_quantity(session, scope)
         except Exception as exc:
-            logger.warning(f"Strategy {self.name}: wallet inventory unavailable — {exc}")
+            logger.warning(f"Strategy {self.name}: wallet inventory unavailable — {exc!r}")
             return None
         quantity = Decimal(0)
         average_price: float | None = None
         foreign: list[str] = []
         for row in positions:
             size = Decimal(str(row["quantity"]))
-            if abs(size) <= self.lot * LOT_TOLERANCE:
-                continue
             if (row["instrument"], row["exchange"]) == own:
-                quantity += size
-                average_price = row["average_price"]
-            else:
+                if abs(size) > self.lot * DUST_FRACTION:
+                    quantity += size
+                    average_price = row["average_price"]
+            elif size != 0:
                 foreign.append(f"position {row['exchange']}:{row['instrument']}")
         own_orders = [row for row in orders if (row["instrument"], row["exchange"]) == own]
         foreign.extend(
@@ -459,7 +493,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
             for row in orders
             if (row["instrument"], row["exchange"]) != own
         )
-        return WalletInventory(quantity, average_price, bool(own_orders), tuple(foreign))
+        return WalletInventory(quantity, average_price, bool(own_orders), tuple(foreign), owned)
 
     def _inventory_problem(self, inventory: WalletInventory | None) -> str | None:
         """Describe why the wallet is not exclusively this strategy's.
@@ -474,22 +508,27 @@ class HeartbeatConsultLive(HeartbeatConsult):
             return "wallet inventory unavailable"
         if inventory.foreign:
             return f"wallet is not dedicated: {', '.join(inventory.foreign)}"
-        if inventory.quantity != 0 and not self._is_own_lot(inventory.quantity):
-            return f"unexpected position size {inventory.quantity} for lot {self.lot}"
+        if inventory.quantity != 0 and not self._is_own_lot(inventory):
+            return (
+                f"position {inventory.quantity} is not the strategy's to close "
+                f"(recorded {inventory.owned}, lot {self.lot})"
+            )
         if inventory.working and not self.in_position:
             return "open order on the traded instrument that the strategy is not tracking"
         return None
 
-    def _is_own_lot(self, quantity: Decimal) -> bool:
-        """Tell a long of at most one lot from anything the strategy cannot own.
+    def _is_own_lot(self, inventory: WalletInventory) -> bool:
+        """Tell a position the strategy opened from one it must not sell.
 
         Args:
-            quantity: Signed position quantity.
+            inventory: The wallet inventory.
 
         Returns:
-            True for a positive quantity up to the lot, allowing float noise.
+            True for a long covered by both the recorded fills and the lot,
+            allowing float noise.
         """
-        return 0 < quantity <= self.lot * (1 + LOT_TOLERANCE)
+        covered = min(self.lot, inventory.owned) * (1 + LOT_TOLERANCE)
+        return 0 < inventory.quantity <= covered
 
     def _set_degraded(self, reason: str | None) -> None:
         """Record the attention state and log each change once.
@@ -505,7 +544,9 @@ class HeartbeatConsultLive(HeartbeatConsult):
         """Reconcile the tracked entry with what the wallet really holds.
 
         An entry that never showed a position stays tracked for
-        ``ENTRY_SETTLE_GRACE``, since its order may still be on its way. A fill
+        ``ENTRY_SETTLE_GRACE``, since its order may still be on its way. After
+        that it is forgotten, unless fills were recorded for it: then its
+        position row is missing and the exit is latched instead. A fill
         landing even later is adopted as an unmanaged lot and closed.
 
         Args:
@@ -514,7 +555,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         """
         entry = self._entry
         if entry is None:
-            if self._is_own_lot(inventory.quantity):
+            if self._is_own_lot(inventory):
                 self._entry = TrackedEntry(
                     price=inventory.average_price,
                     opened_at=now,
@@ -523,44 +564,49 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 )
             return
         if inventory.quantity != 0:
-            entry.filled = True
-            entry.price = inventory.average_price or entry.price
+            if self._is_own_lot(inventory):
+                entry.filled = True
+                entry.price = inventory.average_price or entry.price
             return
-        if inventory.working or not (entry.filled or now - entry.opened_at >= ENTRY_SETTLE_GRACE):
+        if inventory.working or now - entry.opened_at < ENTRY_SETTLE_GRACE and not entry.filled:
+            return
+        if inventory.owned > self.lot * DUST_FRACTION:
+            entry.exit_reason = entry.exit_reason or "recorded fill without a position"
             return
         outcome = "position closed" if entry.filled else "entry left no position"
         logger.info(f"Strategy {self.name}: {outcome} (exit: {entry.exit_reason})")
         self._entry = None
 
-    async def _latest_price(self, now: datetime) -> tuple[float, bool] | None:
-        """Read the newest recorded one-minute close of the traded instrument.
-
-        Args:
-            now: Current time.
+    async def _latest_price(self) -> tuple[float, bool] | None:
+        """Read the newest final one-minute close of the traded instrument.
 
         Returns:
             The close and whether it is fresh, or ``None`` without any price.
         """
         try:
             repo = get_repository(get_bootstrap_settings().db_url)
-            rows = await repo.get_candles(
-                self.outputs[0],
-                PRICE_TIMEFRAME,
-                now - PRICE_LOOKBACK,
-                now,
-                self.exchange,
-                now,
-                limit=1,
-                order="desc",
-            )
+            async with asyncio.timeout(READ_TIMEOUT_SECONDS):
+                now = datetime.now(UTC)
+                rows = await repo.get_candles(
+                    self.outputs[0],
+                    PRICE_TIMEFRAME,
+                    now - PRICE_LOOKBACK,
+                    now,
+                    self.exchange,
+                    now,
+                    limit=1,
+                    order="desc",
+                    complete=True,
+                )
         except Exception as exc:
-            logger.warning(f"Strategy {self.name}: price unavailable — {exc}")
+            logger.warning(f"Strategy {self.name}: price unavailable — {exc!r}")
             return None
         if not rows:
             return None
-        return float(rows[0]["close"]), now - rows[0]["open_at"] <= PRICE_MAX_AGE
+        age = datetime.now(UTC) - rows[0]["open_at"]
+        return float(rows[0]["close"]), age <= PRICE_MAX_AGE
 
-    async def _manage_entry(self, entry: TrackedEntry, now: datetime) -> str | None:
+    async def _manage_entry(self, entry: TrackedEntry) -> str | None:
         """Apply the exit rules, or re-assert an exit that has not settled.
 
         The exit latches before the emit, so a failed or dropped flat target
@@ -569,12 +615,12 @@ class HeartbeatConsultLive(HeartbeatConsult):
 
         Args:
             entry: The tracked entry.
-            now: Current time.
 
         Returns:
             The condition to report, or ``None`` when all is well.
         """
-        latest = await self._latest_price(now)
+        latest = await self._latest_price()
+        now = datetime.now(UTC)
         if entry.exit_reason is None:
             entry.exit_reason = self._exit_rule(entry, latest, now)
         if entry.exit_reason is None:
@@ -663,10 +709,10 @@ class HeartbeatConsultLive(HeartbeatConsult):
             candle: The consulted candle.
             outcome: The approving outcome stamped on the signal.
         """
-        async with self._wallet_lock:
+        async with asyncio.timeout(PASS_TIMEOUT_SECONDS), self._wallet_lock:
+            inventory = await self._read_inventory()
+            latest = await self._latest_price()
             now = datetime.now(UTC)
-            inventory = await self._read_inventory(now)
-            latest = await self._latest_price(now)
             if self._window_open_at != candle.open_at:
                 logger.warning(f"Strategy {self.name}: approval discarded — newer window arrived")
                 return
@@ -703,13 +749,12 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 return
             await self._enter(instrument, candle, outcome)
         except Exception as exc:
-            logger.warning(f"Strategy {self.name}: live heartbeat round failed — {exc}")
+            logger.warning(f"Strategy {self.name}: live heartbeat round failed — {exc!r}")
 
     async def reset(self) -> None:
         """Reset consult state and require the wallet to be checked again."""
         await super().reset()
         async with self._wallet_lock:
             self._entry = None
-            self._armed = False
             self._window_open_at = None
             self._degraded_reason = None
