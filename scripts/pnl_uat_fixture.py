@@ -328,6 +328,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
     ),
 }
 _OSS_BASELINE_TABLE_COUNTS: Final[dict[str, int]] = {
+    "live_halt_latches": 1,
     "operators": 1,
     "settings": len(_OSS_BASELINE_SETTINGS),
     "symbol_aliases": 36,
@@ -939,7 +940,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     """Require the exact migrated and bundled-OSS-seeded database baseline.
 
     Every mapped table that neither migration nor the OSS seed populates must
-    be empty. The nine populated tables must retain their exact row counts,
+    be empty. The ten populated tables must retain their exact row counts,
     while the users, settings, symbols, wallet, and credential are checked
     semantically. Migrations 0078, 0079 and 0081 each own a distinct settings
     session before the seed inserts its rows. This prevents a merely prefix-named
