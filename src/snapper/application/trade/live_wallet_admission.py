@@ -12,6 +12,8 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_cap_exemption import exempt_reduction
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
@@ -175,10 +177,22 @@ async def _require_exposure(
         for instrument_id, native, base, quote in await store.instruments()
     }
     instrument_id = catalog[intent.instrument][0]
-    upper_eur = await require_live_order_notional(
-        repository,
-        _reserved_terms(intent.document(), instrument_id),
+    order = LiveHaltOrder(
+        exchange=ExchangeEnum.KRAKEN,
+        wallet_public_id=intent.wallet_id,
+        side=intent.side,
+        quantity=intent.quantity,
+        native_instrument=intent.instrument,
+        client_order_id=intent.client_id,
+        leverage=intent.leverage,
+        reduce_only=intent.reduce_only,
     )
+    terms = _reserved_terms(intent.document(), instrument_id)
+    try:
+        upper_eur = await require_live_order_notional(repository, terms)
+    except LiveSubmitRefusalError as refusal:
+        await exempt_reduction(store.session, order, refusal)
+        upper_eur = await current_live_notional_eur(repository, terms)
     if upper_eur is None:
         raise ValueError("Missing live order notional")
     upper_eur = await _margin_opening_bound(
@@ -199,7 +213,9 @@ async def _require_exposure(
         decrypt_if_encrypted(*await store.setting(LIVE_WALLET_MAX_EXPOSURE_EUR)),
     )
     if wallet_exposure_eur(gross, evidence, working.values()) > cap:
-        raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
+        await exempt_reduction(
+            store.session, order, LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
+        )
     return upper_eur
 
 

@@ -91,6 +91,7 @@ def risk_repository() -> AsyncMock:
     repo.get_instrument_spec.return_value = {"lot_size": 0.00000001}
     repo.get_active_usd_fx_candle_candidates.return_value = []
     session = repo.session.return_value.__aenter__.return_value
+    session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     session.scalars = AsyncMock(
         return_value=MagicMock(all=MagicMock(return_value=[live_halt_row(latched=False)]))
     )

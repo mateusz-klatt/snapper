@@ -69,11 +69,11 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
-from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
@@ -1314,22 +1314,22 @@ async def _insert_admitted_command(
     price = row.buy_limit_price if side == "buy" else None
     quantity = float(request.quantity)
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
+    order = LiveHaltOrder(
+        exchange=row.exchange,
+        wallet_public_id=row.wallet_public_id,
+        side=side,
+        quantity=quantity,
+        instrument_public_id=instrument_id,
+        leverage=None,
+        reduce_only=False,
+    )
     try:
-        await require_live_halt_admission(
-            repository,
-            LiveHaltOrder(
-                exchange=row.exchange,
-                wallet_public_id=row.wallet_public_id,
-                side=side,
-                quantity=quantity,
-                instrument_public_id=instrument_id,
-                leverage=None,
-                reduce_only=False,
-            ),
-        )
-        await require_live_order_notional(
+        await require_live_halt_admission(repository, order)
+        await require_live_notional_or_reduction(
             repository,
             LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
+            order,
+            session,
         )
     except LiveSubmitRefusalError as exc:
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason)
