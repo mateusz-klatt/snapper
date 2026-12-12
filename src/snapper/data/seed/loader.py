@@ -48,6 +48,8 @@ from snapper.auth.domain.permissions import Permission
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.infrastructure.exchanges.reconciliation_policy import account_mode_for_exchange
 from snapper.infrastructure.exchanges.reconciliation_policy import is_reconciliation_method_allowed
@@ -929,6 +931,11 @@ def seed_settings(conn: Connection, settings: list[SeedSetting], tracker: Sequen
     Returns:
         Number of new settings inserted (skips existing keys).
     """
+    if any(
+        setting.key == LIVE_CAP_REDUCTION_EXEMPTION and setting.value != "false"
+        for setting in settings
+    ):
+        raise LiveRiskSettingError("Seed profiles can only initialize the live cap opt-in as false")
     encryption = get_encryption_service()
     now = _timestamp_value(conn)
     inserted = 0

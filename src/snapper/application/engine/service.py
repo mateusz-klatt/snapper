@@ -44,6 +44,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.live_cap_exemption import commit_exemption
+from snapper.application.trade.live_cap_exemption import read_reduction_cap_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
@@ -1017,10 +1018,11 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        allow_over_cap_close: bool = False,
     ) -> _LiveQuantity | None:
         """Check policy caps on base_qty and verify lossless Float serialization of venue_qty."""
         reason = self._live_refusal_reason(base_qty, policy, requires_order_qty=requires_order_qty)
-        over_cap = reason == _OVER_STRATEGY_CAP and not requires_order_qty
+        over_cap = allow_over_cap_close and reason == _OVER_STRATEGY_CAP and not requires_order_qty
         if reason is not None and not over_cap:
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, base_qty, reason)
@@ -1039,6 +1041,7 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        allow_over_cap_close: bool = False,
     ) -> _LiveQuantity | None:
         """Convert a base-asset quantity to whole Kraken Futures contracts in Decimal."""
         with localcontext(_LIVE_DECIMAL_CONTEXT):
@@ -1056,7 +1059,11 @@ class TradingEngineService:
                 return None
             base_qty = integral_contracts * resolved.contract_size
         return self._admit_serialized_live_quantity(
-            integral_contracts, base_qty, policy, requires_order_qty=requires_order_qty
+            integral_contracts,
+            base_qty,
+            policy,
+            requires_order_qty=requires_order_qty,
+            allow_over_cap_close=allow_over_cap_close,
         )
 
     def _prepare_live_quantity(
@@ -1065,6 +1072,7 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        allow_over_cap_close: bool = False,
     ) -> _LiveQuantity | None:
         """Snap or convert once and admit the exact quantity that will be serialized."""
         resolved, code, message = self._resolve_live_spec()
@@ -1074,7 +1082,11 @@ class TradingEngineService:
             return None
         if resolved.is_contracts:
             return self._prepare_futures_contract_quantity(
-                quantity, resolved, policy, requires_order_qty=requires_order_qty
+                quantity,
+                resolved,
+                policy,
+                requires_order_qty=requires_order_qty,
+                allow_over_cap_close=allow_over_cap_close,
             )
         snapped = _snap_live_quantity(quantity, resolved.lot)
         if snapped <= 0:
@@ -1082,7 +1094,11 @@ class TradingEngineService:
             self._log_live_refusal(policy, quantity, "quantity rounds to zero lots")
             return None
         return self._admit_serialized_live_quantity(
-            snapped, snapped, policy, requires_order_qty=requires_order_qty
+            snapped,
+            snapped,
+            policy,
+            requires_order_qty=requires_order_qty,
+            allow_over_cap_close=allow_over_cap_close,
         )
 
     def _send_quantity(
@@ -1566,6 +1582,8 @@ class TradingEngineService:
         desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None = None,
+        *,
+        allow_over_cap_close: bool = False,
     ) -> PreparedStrategyOrder | None:
         """Size a strategy order and check live admission before group creation.
 
@@ -1573,6 +1591,7 @@ class TradingEngineService:
             desired_units: Signed target position.
             current_price: Reference price for risk sizing.
             policy: Persisted live strategy cap and identity, when applicable.
+            allow_over_cap_close: Whether to defer the strategy cap to durable proof.
 
         Returns:
             A prepared order if the target warrants an eligible submission.
@@ -1587,7 +1606,7 @@ class TradingEngineService:
             return None
         if self.exchange == ExchangeEnum.PAPER:
             return self._prepare_paper_order(float(desired_units), current_price)
-        return self._prepare_live_order(desired_units, current_price, policy)
+        return self._prepare_live_order(desired_units, current_price, policy, allow_over_cap_close)
 
     def _prepare_paper_order(
         self, desired_units: float, current_price: float
@@ -1726,6 +1745,7 @@ class TradingEngineService:
         desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None,
+        allow_over_cap_close: bool,
     ) -> PreparedStrategyOrder | None:
         """Combine the closing and cash-limited opening quantities before lot snapping."""
         desired_decimal = self._resolve_live_target_decimal(desired_units, current_price, policy)
@@ -1755,7 +1775,10 @@ class TradingEngineService:
                 return None
             opening = self._live_opening_qty(gated_opening, closing, current_price, policy)
             size = self._prepare_live_quantity(
-                closing + opening, policy, requires_order_qty=opening > 0
+                closing + opening,
+                policy,
+                requires_order_qty=opening > 0,
+                allow_over_cap_close=allow_over_cap_close,
             )
         if size is None or self._refuse_disabled_futures_submit(size.base_amount, policy):
             return None
@@ -1805,7 +1828,9 @@ class TradingEngineService:
         signal_public_id = options.get("signal_public_id")
         if prepared is None:
             self._check_in_flight_timeout()
-            prepared = self.prepare_desired_units(desired_units, current_price, policy)
+            prepared = await prepare_configured_strategy_order(
+                self, desired_units, current_price, policy
+            )
             if prepared is None:
                 await self.refuse_claimed_oneshot_signal(
                     policy, signal_public_id, self.last_sizing_refusal_reason or "sizing"
@@ -1863,3 +1888,23 @@ class TradingEngineService:
         self.order_in_flight = True
         self.pending_client_order_id = dispatch.client_order_id
         self._in_flight_since = time.monotonic()
+
+
+async def prepare_configured_strategy_order(
+    engine: TradingEngineService,
+    desired_units: float | Decimal,
+    current_price: float,
+    policy: LiveStrategyOrderPolicy | None,
+) -> PreparedStrategyOrder | None:
+    """Reconsider a strategy cap refusal only under the current durable opt-in."""
+    prepared = engine.prepare_desired_units(desired_units, current_price, policy)
+    if (
+        prepared is None
+        and engine.last_sizing_refusal_reason == _OVER_STRATEGY_CAP
+        and engine._repository is not None
+        and await read_reduction_cap_exemption(engine._repository)
+    ):
+        return engine.prepare_desired_units(
+            desired_units, current_price, policy, allow_over_cap_close=True
+        )
+    return prepared

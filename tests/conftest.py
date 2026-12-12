@@ -87,6 +87,8 @@ from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
@@ -506,7 +508,9 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
     """
     profile = load_seed_profile("dev")
     migrated_setting_keys = (
-        AI_PRINCIPAL_LIMIT_KEYS | LIVE_NOTIONAL_DEFAULTS.keys() | {LIVE_WALLET_MAX_EXPOSURE_EUR}
+        AI_PRINCIPAL_LIMIT_KEYS
+        | LIVE_NOTIONAL_DEFAULTS.keys()
+        | {LIVE_WALLET_MAX_EXPOSURE_EUR, LIVE_CAP_REDUCTION_EXEMPTION}
     )
     declared_wallets = profile.wallets
     expected_wallets = Counter(
@@ -767,6 +771,14 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                     "100",
                     "risk",
                     "Maximum gross EUR exposure per live Kraken wallet.",
+                    0,
+                    1,
+                ): 1,
+                (
+                    LIVE_CAP_REDUCTION_EXEMPTION,
+                    "false",
+                    "risk",
+                    LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
                     0,
                     1,
                 ): 1,

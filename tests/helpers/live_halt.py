@@ -11,6 +11,7 @@ from snapper.application.engine.service import compute_shard_key
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
 from snapper.application.trade.live_halt_sweep import stop_live_trading
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
 from snapper.data.models import Instrument
@@ -219,6 +220,25 @@ async def seed_position(
                     session_id=session_id,
                     sequence_id=3,
                 ),
+            )
+        )
+        await session.commit()
+
+
+async def seed_cap_reduction_exemption(
+    repository: SQLAlchemyRepository, value: str, *, encrypted: bool = False
+) -> None:
+    """Seed the raw setting in a fresh test database, including unusable values."""
+    async with repository.session() as session:
+        session.add(
+            Setting(
+                key=LIVE_CAP_REDUCTION_EXEMPTION,
+                value=value,
+                category="risk",
+                is_encrypted=encrypted,
+                timestamp=datetime.now(UTC),
+                session_id=str(uuid7()),
+                sequence_id=1,
             )
         )
         await session.commit()

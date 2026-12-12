@@ -52,6 +52,7 @@ from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import StrategySignalOrderOptions
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
@@ -7235,7 +7236,7 @@ class TraderCoordinator(RegisterableProcess):
             options["signal_strength"] = signal.strength
         if context.exchange != ExchangeEnum.PAPER:
             engine._check_in_flight_timeout()
-            prepared = engine.prepare_desired_units(desired_units, price, policy)
+            prepared = await prepare_configured_strategy_order(engine, desired_units, price, policy)
             if prepared is None:
                 reason = getattr(engine, "last_sizing_refusal_reason", None) or "sizing"
                 await self._refuse_claimed_oneshot_signal(signal, reason, context.shard_key)

@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Final
 
 from loguru import logger
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_halt import HaltWrite
@@ -27,7 +28,10 @@ from snapper.application.trade.live_halt_admission import proves_reduction
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.data.models import Setting
 from snapper.data.repository import Repository
+from snapper.data.repository import where_open_setting
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 LIVE_CAP_EXEMPT_REDUCTION: Final = "live_cap_exempt_reduction"
@@ -37,6 +41,46 @@ _EXEMPTION_TIMEOUT_SECONDS: Final[float] = 2.0
 """Bound on one proof and its audit write."""
 
 _TRACKER: Final = SequenceTracker()
+
+
+async def reduction_cap_exemption_enabled(session: AsyncSession) -> bool:
+    """Read the explicit opt-in from the current transaction and fail closed.
+
+    Args:
+        session: Transaction that will decide the exemption.
+
+    Returns:
+        Whether the current setting is explicitly enabled.
+    """
+    try:
+        async with asyncio.timeout(_EXEMPTION_TIMEOUT_SECONDS):
+            result = await session.execute(
+                select(Setting.value, Setting.is_encrypted).where(
+                    *where_open_setting(LIVE_CAP_REDUCTION_EXEMPTION)
+                )
+            )
+            return result.one_or_none() == ("true", False)
+    except Exception as exc:
+        logger.error("Live cap exemption setting unavailable: {}", type(exc).__name__)
+        return False
+
+
+async def read_reduction_cap_exemption(repository: Repository) -> bool:
+    """Read the current opt-in for strategy sizing without a write transaction.
+
+    Args:
+        repository: Configured settings database.
+
+    Returns:
+        Whether the current setting is explicitly enabled.
+    """
+    try:
+        async with asyncio.timeout(_EXEMPTION_TIMEOUT_SECONDS):
+            async with repository.session() as session:
+                return await reduction_cap_exemption_enabled(session)
+    except Exception as exc:
+        logger.error("Live cap exemption setting unavailable: {}", type(exc).__name__)
+        return False
 
 
 async def exempt_reduction(
@@ -53,7 +97,9 @@ async def exempt_reduction(
         LiveSubmitRefusalError: The given refusal, unless the order is proven
             to only reduce the position.
     """
-    if not await proves_reduction(session, order):
+    if not await reduction_cap_exemption_enabled(session) or not await proves_reduction(
+        session, order
+    ):
         raise refusal
     logger.warning(
         "Live cap {} not applied to proven reduction {} {} on {}",

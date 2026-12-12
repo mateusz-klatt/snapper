@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.pricing.usd_converter import USDConverter
@@ -18,7 +19,11 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_cap_exemption import LIVE_CAP_EXEMPT_REDUCTION
 from snapper.application.trade.live_cap_exemption import commit_exemption
+from snapper.application.trade.live_cap_exemption import read_reduction_cap_exemption
+from snapper.application.trade.live_cap_exemption import reduction_cap_exemption_enabled
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -35,6 +40,7 @@ from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
 
 _SELL = LiveHaltOrder("kraken", HALT_WALLET, "sell", 1, instrument_public_id=HALT_INSTRUMENT)
@@ -82,6 +88,7 @@ async def test_only_a_proven_reduction_is_exempt(
     Then: Only a sell that fits the unclaimed position passes, with one audit row.
     """
     await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
     if sibling:
         await add_rows(halt_repo, halt_order("resting", quantity=sibling))
     if exempt:
@@ -110,8 +117,9 @@ async def test_exemption_that_cannot_be_stored_keeps_the_cap() -> None:
 
 
 @pytest.mark.parametrize(("side", "quantity"), [("sell", 1.0), ("sell", 1.1), ("buy", 1.0)])
+@pytest.mark.parametrize("setting", ["true", "false", None, "invalid", "encrypted"])
 async def test_admission_lets_a_reduction_past_the_order_cap(
-    halt_repo: SQLAlchemyRepository, side: str, quantity: float
+    halt_repo: SQLAlchemyRepository, side: str, quantity: float, setting: str | None
 ) -> None:
     """Admit a full close through the real caps guard while the EUR cap refuses.
 
@@ -120,6 +128,12 @@ async def test_admission_lets_a_reduction_past_the_order_cap(
     Then: Only the close that fits the position is admitted.
     """
     await seed_position(halt_repo, 1.0)
+    if setting is not None:
+        await seed_cap_reduction_exemption(
+            halt_repo,
+            "true" if setting == "encrypted" else setting,
+            encrypted=setting == "encrypted",
+        )
     enforcer = TradingCapsEnforcer(halt_repo, USDConverter(halt_repo))
     submission = TradeCommandSubmission(
         user_public_id=None,
@@ -135,7 +149,7 @@ async def test_admission_lets_a_reduction_past_the_order_cap(
         idempotency_key=None,
         execution_exchange="kraken",
     )
-    if (side, quantity) == ("sell", 1.0):
+    if setting == "true" and (side, quantity) == ("sell", 1.0):
         async with enforcer.guard_service_principal(submission) as guard:
             assert guard.submission.quantity == quantity
         assert len(await _audits(halt_repo)) == 1
@@ -146,12 +160,60 @@ async def test_admission_lets_a_reduction_past_the_order_cap(
     assert await _audits(halt_repo) == []
 
 
+async def test_unreadable_opt_in_is_off() -> None:
+    """Keep admission fail-closed when policy reads fail.
+
+    Given: A setting query and a repository session that each raise an error.
+    When: The transaction and the strategy preview check the opt-in.
+    Then: Both readers return false.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.execute.side_effect = OSError
+    assert not await reduction_cap_exemption_enabled(session)
+    repository = MagicMock(spec=Repository)
+    repository.session.side_effect = OSError
+    assert not await read_reduction_cap_exemption(repository)
+
+
+async def test_order_cap_exemption_uses_the_callers_transaction(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep admission and its audit in the existing write transaction.
+
+    Given: The opt-in is true and the order only reduces a durable position.
+    When: A caller checks the EUR cap with its own session.
+    Then: The audit becomes visible to other sessions only when the caller commits.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    terms = LiveOrderTerms("kraken", HALT_INSTRUMENT, "market", 1.0, None, "sell")
+    async with halt_repo.session() as session:
+        await require_live_notional_or_reduction(halt_repo, terms, _SELL, session)
+        await session.flush()
+        assert await _audits(halt_repo) == []
+        await session.commit()
+    assert [audit["cap"] for audit in await _audits(halt_repo)] == [
+        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    ]
+
+
 @pytest.mark.parametrize(
-    ("durable_position", "target", "command"),
-    [(1.0, 0.0, "close-1"), (0.5, 0.0, None), (1.0, 2.0, None)],
+    ("durable_position", "target", "setting", "command"),
+    [
+        (1.0, 0.0, "true", "close-1"),
+        (0.5, 0.0, "true", None),
+        (1.0, 2.0, "true", None),
+        (1.0, 0.0, "false", None),
+        (1.0, 0.0, None, None),
+        (1.0, 0.0, "invalid", None),
+    ],
 )
 async def test_strategy_close_may_exceed_its_quantity_cap(
-    halt_repo: SQLAlchemyRepository, durable_position: float, target: float, command: str | None
+    halt_repo: SQLAlchemyRepository,
+    durable_position: float,
+    target: float,
+    setting: str | None,
+    command: str | None,
 ) -> None:
     """Size a full close above ``max_order_base_qty`` only with the durable proof.
 
@@ -160,6 +222,8 @@ async def test_strategy_close_may_exceed_its_quantity_cap(
     Then: Only the proven close is written, and the others report the cap.
     """
     await seed_position(halt_repo, durable_position)
+    if setting is not None:
+        await seed_cap_reduction_exemption(halt_repo, setting)
     publisher = MagicMock(spec=MessagePublisher)
     publisher.tracker = MagicMock(spec=SequenceTracker)
     engine = TradingEngineService(

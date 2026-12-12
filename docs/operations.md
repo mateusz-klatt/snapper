@@ -1593,13 +1593,19 @@ the new version's correction frontier has passed the entire report window.
 
 ## Live caps and closing orders
 
-An order that is proven to only reduce a position may exceed the EUR cap per
-order, the strategy's `max_order_base_qty` and the wallet exposure cap. The
-proof is the one described under [Orders while the latch is
-set](#orders-while-the-latch-is-set), and it applies with and without a stop.
-Each exemption adds a control audit row `live-cap-exemption` with reason code
-`live_cap_exempt_reduction` and the cap it passed. Without the proof the caps
-apply. All other caps always apply.
+The per-order EUR cap, strategy `max_order_base_qty` and wallet exposure cap
+apply to all live orders by default. To allow proven reductions to exceed
+these caps, an administrator with `configure:system` can set
+`live_cap_reduction_exemption_enabled` to `"true"` through
+`POST /api/settings/live_cap_reduction_exemption_enabled/set`. Set it back
+to `"false"` to restore the default. Missing, invalid and unreadable values
+keep the caps in force. Each setting change records the administrator and the
+previous and new values in a `live-cap-reduction-exemption-set` audit row.
+
+The opt-in uses the proof described under [Orders while the latch is
+set](#orders-while-the-latch-is-set) even when the latch is released. Each
+exemption adds a `live-cap-exemption` control audit row with reason code
+`live_cap_exempt_reduction` and the cap it passed. All other caps still apply.
 
 ## Wallet-wide live halt
 

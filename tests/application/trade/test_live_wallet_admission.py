@@ -93,6 +93,7 @@ from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 
 _PAIR = "BTC-EUR"
 
@@ -2177,8 +2178,13 @@ async def test_stop_before_the_send_claim_refuses_the_order(wallet_case: WalletC
         ("200", "50", LIVE_WALLET_EXPOSURE_CAP_EXCEEDED),
     ],
 )
+@pytest.mark.parametrize("setting", ["true", "false", None, "invalid", "encrypted"])
 async def test_proven_reduction_passes_the_wallet_caps(
-    wallet_case: WalletCase, order_cap: str, wallet_cap: str, refused: str
+    wallet_case: WalletCase,
+    order_cap: str,
+    wallet_cap: str,
+    refused: str,
+    setting: str | None,
 ) -> None:
     """Reserve and send a full close that a cap would otherwise block.
 
@@ -2187,6 +2193,12 @@ async def test_proven_reduction_passes_the_wallet_caps(
     Then: Only the proven close is reserved and sent, and each gate audits it.
     """
     await wallet_case.set_order_cap(order_cap)
+    if setting is not None:
+        await seed_cap_reduction_exemption(
+            wallet_case.primary,
+            "true" if setting == "encrypted" else setting,
+            encrypted=setting == "encrypted",
+        )
     async with wallet_case.primary.session() as session:
         await session.execute(
             update(Setting)
@@ -2199,6 +2211,18 @@ async def test_proven_reduction_passes_the_wallet_caps(
         await wallet_case.command(wallet_case.request(1.0, OrderSideEnum.SELL))
     await _store_cash_position(wallet_case, 1.0)
     request = wallet_case.request(1.0, OrderSideEnum.SELL)
+    if setting != "true":
+        with pytest.raises(CapsViolationError, match=refused):
+            await wallet_case.command(request)
+        wallet_case.venue.create_order.assert_not_awaited()
+        async with wallet_case.primary.session() as session:
+            assert (
+                await session.scalar(
+                    select(Control.id).where(Control.message_type == "live-cap-exemption")
+                )
+                is None
+            )
+        return
     await wallet_case.command(request)
     await wallet_case.gate().submit(request)
     wallet_case.venue.create_order.assert_awaited_once_with(request)

@@ -10,6 +10,10 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 
 LIVE_MAX_ORDER_NOTIONAL_EUR = "live_max_order_notional_eur"
 LIVE_MARKET_ORDER_NOTIONAL_BUFFER = "live_market_order_notional_buffer"
+LIVE_CAP_REDUCTION_EXEMPTION = "live_cap_reduction_exemption_enabled"
+LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION = (
+    "Allow proven position reductions to exceed live size caps."
+)
 LIVE_NOTIONAL_DEFAULTS = {
     LIVE_MAX_ORDER_NOTIONAL_EUR: "25",
     LIVE_MARKET_ORDER_NOTIONAL_BUFFER: "0.01",

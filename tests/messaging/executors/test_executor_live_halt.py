@@ -39,6 +39,7 @@ from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import stop
 from tests.messaging.executors.test_executor_base import _place_with_test_client
@@ -500,13 +501,16 @@ async def test_reconciliation_cancels_an_unclaimed_venue_order(
     venue.cancel_order.assert_awaited_once_with("venue-probe", HALT_MARKET)
 
 
-@pytest.mark.parametrize(("quantity", "exempt"), [(1.0, True), (1.1, False)])
+@pytest.mark.parametrize(
+    ("quantity", "setting"),
+    [(1.0, "true"), (1.1, "true"), (1.0, "false"), (1.0, None)],
+)
 async def test_final_cap_check_passes_only_a_proven_reduction(
     halt_repo: SQLAlchemyRepository,
     venue: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
     quantity: float,
-    exempt: bool,
+    setting: str | None,
 ) -> None:
     """Apply the reduction exemption to the last check before the venue.
 
@@ -515,10 +519,12 @@ async def test_final_cap_check_passes_only_a_proven_reduction(
     Then: A sell of the whole position passes, a larger one keeps the refusal.
     """
     await seed_position(halt_repo, 1.0)
+    if setting is not None:
+        await seed_cap_reduction_exemption(halt_repo, setting)
     service = _HaltExecutor(halt_repo, venue)
     monkeypatch.setattr(service, "_require_current_submit_caps", AsyncMock())
     order = await _queued(halt_repo, halt_order("closing", quantity=quantity))
-    if exempt:
+    if setting == "true" and quantity == 1.0:
         await service._require_final_live_notional(order, "kraken")
         return
     with pytest.raises(LiveSubmitRefusalError, match="live_order_notional_cap_exceeded"):

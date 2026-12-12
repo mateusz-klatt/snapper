@@ -15,8 +15,10 @@ from sqlalchemy import insert
 from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import Setting
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0082_live_halt_latch")
 
@@ -35,8 +37,13 @@ def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
         with engine.begin() as connection, Operations.context(
             MigrationContext.configure(connection)
         ):
+            Setting.__table__.create(connection)
             _MIGRATION.upgrade()
             _MIGRATION.upgrade()
+            policy = connection.execute(
+                Setting.__table__.select().where(Setting.key == LIVE_CAP_REDUCTION_EXEMPTION)
+            ).one()
+            assert (policy.value, policy.category, policy.is_encrypted) == ("false", "risk", False)
             seeded = connection.execute(table.select()).one()
             assert (seeded.state, seeded.actor_kind, seeded.actor) == (
                 "released",

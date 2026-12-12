@@ -16,6 +16,11 @@ from uuid import uuid7
 import sqlalchemy as sa
 from alembic import op
 
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Setting
+
 revision: str = "0082"
 down_revision: str | None = "0081"
 branch_labels: str | Sequence[str] | None = None
@@ -72,6 +77,7 @@ def upgrade() -> None:
             if_not_exists=True,
         )
     _seed_released()
+    _seed_cap_exemption()
 
 
 def _latches() -> sa.TableClause:
@@ -137,3 +143,22 @@ def downgrade() -> None:
     op.drop_index("uq_live_halt_latches_scope", table_name=_TABLE)
     op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE)
     op.drop_table(_TABLE)
+
+
+def _seed_cap_exemption() -> None:
+    """Seed the fail-closed policy while retaining an existing policy and its history."""
+    bind = op.get_bind()
+    key = LIVE_CAP_REDUCTION_EXEMPTION
+    if bind.scalar(sa.select(Setting.id).where(Setting.key == key).limit(1)) is None:
+        bind.execute(
+            sa.insert(Setting).values(
+                key=key,
+                value="false",
+                category="risk",
+                description=LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=datetime.now(UTC),
+                known_to=KNOWN_TO_MAX,
+            )
+        )

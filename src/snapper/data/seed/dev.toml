@@ -95,6 +95,12 @@ category = "risk"
 description = "Live-trading interlock: halted|reduce_only|enabled. Seeded halted; only enabled admits non-paper submits. Read fresh from DB on every non-paper submit; paper is exempt. Flipping to enabled is an explicit operator money-risk action."
 
 [[settings]]
+key = "live_cap_reduction_exemption_enabled"
+value = "false"
+category = "risk"
+description = "Allow proven position reductions to exceed live size caps."
+
+[[settings]]
 key = "live_max_order_notional_eur"
 value = "25"
 category = "risk"

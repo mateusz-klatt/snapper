@@ -1022,6 +1022,7 @@ async def test_seed_rejects_a_database_behind_schema_head(
         "UPDATE settings SET value = 'not-a-token' WHERE key = 'gemini_api_key'",
         "UPDATE settings SET value = '6' WHERE key = 'max_ai_researchers_per_owner'",
         "UPDATE settings SET value = '101' WHERE key = 'live_wallet_max_exposure_eur'",
+        "UPDATE settings SET value = 'true' WHERE key = 'live_cap_reduction_exemption_enabled'",
         "DELETE FROM settings WHERE key = 'max_ai_delegates_per_owner'",
         (
             "UPDATE settings SET session_id = (SELECT session_id FROM settings "
@@ -1094,6 +1095,7 @@ async def test_seed_rejects_semantically_mutated_oss_baselines(
         "max_ai_delegates_per_owner",
         "max_ai_researchers_per_owner",
         "live_wallet_max_exposure_eur",
+        "live_cap_reduction_exemption_enabled",
     ],
 )
 @pytest.mark.asyncio
