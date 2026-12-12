@@ -12,3 +12,14 @@ DEGRADED_CODE_META_KEY: Final[str] = "degraded_code"
 
 DEGRADED_EXIT_UNSETTLED: Final[str] = "exit_unsettled"
 """A live position is still open although its exit was emitted repeatedly."""
+
+DEGRADED_NO_FRESH_PRICE: Final[str] = "no_fresh_price"
+"""A held position has no price recent enough for its stop."""
+
+DEGRADED_UNOWNED_POSITION: Final[str] = "unowned_position"
+"""A position is larger than the strategy's recorded fills explain."""
+
+UNPROTECTED_POSITION_CODES: Final[frozenset[str]] = frozenset(
+    {DEGRADED_EXIT_UNSETTLED, DEGRADED_NO_FRESH_PRICE, DEGRADED_UNOWNED_POSITION}
+)
+"""Codes that mean a live position may have no working stop or exit."""

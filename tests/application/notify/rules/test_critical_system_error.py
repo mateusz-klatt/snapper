@@ -4,16 +4,20 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
 
+from snapper.application.notify.routing import allows_device_alert
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.notify.rules.critical_system_error import _resolve_reminder
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.repository_types import AlertEventInsertRow
+from snapper.data.repository_types import AlertEventRow
+from snapper.data.repository_types import DeviceAlertPrefRow
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import TickData
 
@@ -720,6 +724,46 @@ class TestDegradedCodes:
         assert len(await harness.beat(later, "exit_unsettled")) == 1
         assert await harness.beat(later, "no_fresh_price") == []
         assert len(await harness.beat(start + timedelta(minutes=61), "no_fresh_price")) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("code", "delivered"),
+        [
+            ("exit_unsettled", True),
+            ("no_fresh_price", True),
+            ("unowned_position", True),
+            ("foreign_inventory", False),
+            (None, False),
+        ],
+    )
+    async def test_only_unprotected_positions_page_in_quiet_hours(
+        self, code: JsonValue, delivered: bool
+    ) -> None:
+        """Quiet hours never hide a position without a working stop or exit.
+
+        Given: A device whose quiet hours cover the whole test window,
+        When: Each code pages and the device policy is applied,
+        Then: Only codes for an unprotected position are delivered.
+        """
+        rows = await _CodedHarness().beat(_base_now(), code)
+        assert rows[0]["is_safety_critical"] is delivered
+        pref = cast(
+            DeviceAlertPrefRow,
+            {
+                "device_public_id": "device-1",
+                "operator_public_id": None,
+                "wallet_public_id": None,
+                "alert_type": "critical_system_error",
+                "enabled": True,
+                "min_priority": "low",
+                "quiet_hours_start_min": 11 * 60,
+                "quiet_hours_end_min": 13 * 60,
+                "timezone": "UTC",
+                "mute_until": None,
+            },
+        )
+        event = cast(AlertEventRow, rows[0])
+        assert allows_device_alert("device-1", event, [pref], [], _base_now()) is delivered
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("code", [7, "", "Not A Code", "a" * 65])

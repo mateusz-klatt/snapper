@@ -1035,6 +1035,10 @@ instance. `exit_unsettled`, a live position whose exit does not complete,
 pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
 until it clears. Every other code follows the normal limit.
 
+`exit_unsettled`, `no_fresh_price` and `unowned_position` mean a live position
+may have no working stop or exit. Those alerts are safety-critical and are
+delivered during quiet hours; every other code respects them.
+
 A parked executor is paged, not just logged: on giving up, the
 launcher speaks for the dead instance on its own per-wallet heartbeat
 topic with a synthetic 3-frame ERROR burst, re-bursting hourly while

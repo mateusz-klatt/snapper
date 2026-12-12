@@ -14,6 +14,7 @@ from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import UNPROTECTED_POSITION_CODES
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import HealthStatusEnum
@@ -122,6 +123,11 @@ class CriticalSystemErrorRule(AlertRule):
     ``exit_unsettled`` code pages again every
     ``EXIT_UNSETTLED_REMINDER_SECONDS`` (15 minutes) for as long as it lasts,
     and that spacing also replaces its hourly floor after a recovery.
+
+    ``is_safety_critical`` is decided per alert: codes in
+    ``UNPROTECTED_POSITION_CODES`` mean a live position may have no working
+    stop or exit, so they also page during quiet hours. The class attribute
+    is the value for every other heartbeat.
 
     Fan-out: one ``AlertEventInsertRow`` per active user whose role
     grants ``Permission.READ_SYSTEM_STATUS`` (per
@@ -329,7 +335,7 @@ class CriticalSystemErrorRule(AlertRule):
                     wallet_public_id=None,
                     alert_type=self.alert_type,
                     priority=self.priority,
-                    is_safety_critical=self.is_safety_critical,
+                    is_safety_critical=code in UNPROTECTED_POSITION_CODES,
                     title=f"System degraded: {component}",
                     body=(
                         f"{body_args[0]}/{body_args[1]} reported {body_args[2]} for"
