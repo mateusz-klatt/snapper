@@ -577,6 +577,46 @@ async def test_execute_live_order_tracks_pending(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exchange", "material", "quote_fee"),
+    [
+        ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "market"}, True),
+        ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "limit"}, True),
+        ("kraken", {"side": "sell", "strategy_id": "engine-stop", "order_type": "market"}, True),
+        ("kraken", {"side": "buy", "strategy_id": "engine-buy", "order_type": "market"}, False),
+        ("kraken", {"side": "sell", "strategy_id": "manual", "order_type": "market"}, False),
+        ("kraken", {"side": "sell", "strategy_id": "take_profit", "order_type": "limit"}, False),
+        ("walutomat", {"side": "sell", "strategy_id": "engine-sell"}, False),
+    ],
+)
+async def test_only_engine_sells_on_kraken_ask_for_quote_fees(
+    exchange: str, material: _IntentMaterial, quote_fee: bool
+) -> None:
+    """Verify whose orders change the fee currency.
+
+    Given: An order by the engine, the owner or a plan on one venue,
+    When: It is submitted,
+    Then: Only an engine sell on Kraken prefers quote fees, and it is not
+        mistaken for a one-shot order.
+    """
+    ex: Any = MergedDummyExecutor()
+    ex._get_exchange_name = lambda: exchange
+    ex.exchange_client = MergedDummyClient()
+    ex.exchange_client.create_order = AsyncMock(
+        return_value=SimpleNamespace(id="ex123", db_order_id=None, db_order_public_id=None)
+    )
+    ex._require_consistent_command_material = AsyncMock()
+    ex._require_final_live_notional = AsyncMock()
+    order = make_order(wallet_public_id=_INTENT_WALLET, exchange=exchange, mode="live", **material)
+    ex.pending_orders[order.client_order_id] = base_module.PendingOrderState(request=order)
+    await ex._execute_live_order(order)
+    sent = ex.exchange_client.create_order.await_args.args[0]
+    assert sent.prefer_quote_fee is quote_fee
+    assert sent.preserve_limit_price is False
+    assert ex.pending_orders[order.client_order_id].oneshot is False
+
+
+@pytest.mark.asyncio
 async def test_process_execution_unknown_order_logs_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

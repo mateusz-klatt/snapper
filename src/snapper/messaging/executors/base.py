@@ -102,6 +102,7 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.engine_orders import ENGINE_ORDER_IDS
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.execution_route_authority import ExecutionRouteSelection
 from snapper.core.execution_route_authority import client_selection_from_authority
@@ -684,6 +685,28 @@ def _exchange_order_request_from_core(
         post_only=order.post_only,
         wallet_public_id=wallet_public_id,
         operator_public_id=order.operator_public_id,
+    )
+
+
+def _closes_in_quote_fees(order: OrderRequestData, exchange_name: OrderExchange) -> bool:
+    """Decide whether an engine order should pay its fee in the quote asset.
+
+    Kraken charges a spot sell in the sold asset by default. Selling a whole
+    position then leaves nothing to pay the fee with, so the close can end
+    short. Kraken treats the flag as a preference, not a guarantee. Manual and
+    plan orders keep the venue default.
+
+    Args:
+        order: The order about to be submitted.
+        exchange_name: Executor venue.
+
+    Returns:
+        True for a Kraken spot sell placed by the trading engine.
+    """
+    return (
+        exchange_name == ExchangeEnum.KRAKEN
+        and order.side == TradeSideEnum.SELL
+        and order.strategy_id in ENGINE_ORDER_IDS
     )
 
 
@@ -4395,23 +4418,26 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._require_consistent_command_material(order)
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
         order_request.enforce_notional_bound = exchange_name == ExchangeEnum.KRAKEN
+        order_request.prefer_quote_fee = _closes_in_quote_fees(order, exchange_name)
+        is_oneshot = False
         repository = self.repository
         if isinstance(repository, SQLAlchemyRepository):
             version = self.loaded_credential_revision()
             loaded = None if version is None else (version.public_id, version.timestamp)
-            order_request.prefer_quote_fee = await require_unrotated_submit(
+            is_oneshot = await require_unrotated_submit(
                 repository,
                 order.client_order_id,
                 loaded,
                 wallet_public_id=self.wallet_public_id,
                 exchange=exchange_name,
             )
+            order_request.prefer_quote_fee = is_oneshot or order_request.prefer_quote_fee
             order_request.preserve_limit_price = (
-                order_request.prefer_quote_fee and order_request.side is OrderSideEnum.BUY
+                is_oneshot and order_request.side is OrderSideEnum.BUY
             )
         pending = self.pending_orders.get(order.client_order_id)
         if pending is not None:
-            pending.oneshot = order_request.prefer_quote_fee
+            pending.oneshot = is_oneshot
         exchange_client = self._require_exchange_client()
         await self._require_final_live_notional(order, exchange_name)
         try:

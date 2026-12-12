@@ -217,6 +217,13 @@ an earlier completion from changing a reopened ticket. Confirmation amounts use
 the selected quote currency. Supported maker-only and reduce-only controls are
 shown according to the selected execution route.
 
+## Fee currency on Kraken spot sells
+
+Kraken charges a spot sell in the sold asset by default, so selling a whole
+position leaves nothing to pay the fee with. Sells placed by the trading
+engine therefore ask for a quote-currency fee (`fciq`). Kraken treats this as
+a preference, not a guarantee. Manual and plan orders keep the venue default.
+
 ## Durable request consistency
 
 The outbox and the final executor creation boundary verify that a durable

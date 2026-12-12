@@ -44,6 +44,9 @@ from snapper.application.trade.execution_modifiers import venue_supports_reduce_
 from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.engine_orders import ENGINE_BUY_ID
+from snapper.core.engine_orders import ENGINE_SELL_ID
+from snapper.core.engine_orders import ENGINE_STOP_ID
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.partitioning import ShardOwnership
@@ -786,7 +789,7 @@ class TradingEngineService:
             side=side,
             size=size,
             price=price,
-            reason="engine-stop",
+            reason=ENGINE_STOP_ID,
             leverage=self.cfg.leverage,
             reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
         )
@@ -1758,7 +1761,7 @@ class TradingEngineService:
         if not self._prepared_order_is_current(prepared, policy):
             await self.refuse_claimed_oneshot_signal(policy, signal_public_id, "stale-prepared")
             return None
-        reason = "engine-buy" if prepared.side == TradeSideEnum.BUY else "engine-sell"
+        reason = ENGINE_BUY_ID if prepared.side == TradeSideEnum.BUY else ENGINE_SELL_ID
         dispatch = await self._send_order(
             side=prepared.side,
             size=prepared.quantity,
