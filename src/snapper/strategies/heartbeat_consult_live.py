@@ -20,31 +20,15 @@ for a small owner-capped account. The decision rule is deliberately simple:
 - **Wallet guard.** A background loop re-reads the wallet's positions, its
   working orders and the newest one-minute price every
   ``GUARD_INTERVAL_SECONDS``. Exits belong to this loop, so a late or missing
-  input candle can neither delay nor skip one. Local state only carries the
-  entry time and price; it never decides on its own that the wallet is flat.
-  The position read is the projection of recorded venue fills, so inventory
-  moved outside the application is covered by portfolio reconciliation and
-  wallet admission, not by this module.
-- **Exit.** Risk-reducing exits never wait for AI approval. The guard latches
-  an exit once the position is ``max_hold_hours`` old or the fresh price is
-  ``stop_loss_pct`` percent below the entry, even when inventory blocks the
-  exit. It repeats the flat target for a proven lot because the engine drops
-  signals while another order is in flight.
-- **Ownership.** Position size never proves who opened a position. The
-  strategy sells only up to what its own AI-approved buys still hold
-  according to the recorded fills
-  (:mod:`snapper.data.strategy_inventory`). That record survives a restart,
-  so a leftover lot or late fill is adopted even with a working order.
-  Recorded ownership without a position row allows a limited number of
-  flat targets because the engine may know the fill. After those attempts
-  the guard asks for reconciliation and keeps the entry tracked. Without
-  ownership proof or a readable wallet, nothing is sold.
-- **Dedicated wallet.** A flat target applies to the whole wallet position,
-  so the strategy needs a wallet of its own, and nobody should trade there
-  by hand while it runs: a manual buy suspends the exits until it is gone.
-  The strategy refuses to enter while the
-  wallet holds any other position, any open order, or more than one lot.
-  Inventory in other instruments never stops the exit of its own lot.
+  input candle can neither delay nor skip one.
+- **Exit.** The guard latches the time or price stop even while it cannot
+  sell. A flat target is capped at the smaller of the configured lot and
+  durable ownership. An unreadable wallet or a position below that record
+  blocks emission.
+- **Dedicated wallet.** A hand buy leaves the first capped exit available.
+  A tracked entry with surplus inventory gets one attempt in total and
+  pages if it remains unsettled. Keep the wallet dedicated so a failed
+  exit can retry automatically. See docs/strategies.md for the limits.
 
 Blocked entries, unreadable inventory, a missing price while holding and an
 exit that does not settle are reported through
@@ -108,8 +92,6 @@ The position and the fill are written by different processes. Until this has
 passed, an unexplained position blocks the exit but does not page.
 """
 
-MISSING_POSITION_REASON = "recorded fill without a position"
-
 PRICE_TIMEFRAME = "1m"
 PRICE_LOOKBACK = timedelta(days=1)
 
@@ -136,13 +118,10 @@ PASS_TIMEOUT_SECONDS = 45.0
 """Longest time one guard pass or entry may hold the wallet lock."""
 
 EXIT_ALERT_ATTEMPTS = 3
-"""Exit retry threshold and limit for a recorded fill without a position."""
-
-LOT_TOLERANCE = Decimal("0.000001")
-"""Relative slack for float noise in projected position quantities."""
+"""Number of dedicated-wallet attempts before reporting an unsettled exit."""
 
 DUST_FRACTION = Decimal("0.01")
-"""Share of the lot below which a remainder is unsellable dust, not a position."""
+"""Relative tolerance for wallet balances and differences in ownership."""
 
 DEFAULT_STOP_LOSS_PCT = 3.0
 """Default stop below the entry price, in percent."""
@@ -178,15 +157,6 @@ class WalletInventory:
     foreign: tuple[str, ...]
     owned: Decimal
 
-    @property
-    def empty(self) -> bool:
-        """Report whether the traded instrument is fully settled.
-
-        Returns:
-            True with no position and no working order on the instrument.
-        """
-        return self.quantity == 0 and not self.working
-
 
 @dataclass(frozen=True, slots=True)
 class Degradation:
@@ -211,7 +181,7 @@ class TrackedEntry:
         filled: Whether the wallet has shown a position since.
         exit_reason: Latched exit reason, or ``None`` while holding.
         exit_attempts: Flat targets emitted for this exit.
-        missing_position_attempts: Flat targets attempted without a position row.
+        shared: Whether this entry has been seen alongside surplus inventory.
     """
 
     price: float | None
@@ -219,7 +189,15 @@ class TrackedEntry:
     filled: bool = False
     exit_reason: str | None = None
     exit_attempts: int = 0
-    missing_position_attempts: int = 0
+    shared: bool = False
+
+
+def _exit_unsettled(entry: TrackedEntry) -> Degradation:
+    """Describe an overdue exit with the latched reason and attempt count."""
+    return Degradation(
+        DEGRADED_EXIT_UNSETTLED,
+        f"exit not settled after {entry.exit_attempts} attempts: {entry.exit_reason}",
+    )
 
 
 def _int_param(name: str, value: object, low: int, high: int) -> int:
@@ -333,6 +311,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         if lot is None:
             raise ValueError(f"Strategy {config.name}: HeartbeatConsultLive needs order_base_qty")
         self.lot: Decimal = lot
+        self._dust = lot * DUST_FRACTION
         self.max_hold_hours = _int_param(
             "max_hold_hours",
             self.params.get("max_hold_hours", DEFAULT_MAX_HOLD_HOURS),
@@ -423,7 +402,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         entry = self._entry
         if entry is None:
             return Degradation(idle_code, reason)
-        overdue = entry.exit_attempts > EXIT_ALERT_ATTEMPTS
+        overdue = entry.exit_attempts > (0 if entry.shared else EXIT_ALERT_ATTEMPTS)
         return Degradation(
             DEGRADED_EXIT_UNSETTLED if overdue else DEGRADED_POSITION_UNGUARDED, reason
         )
@@ -478,7 +457,12 @@ class HeartbeatConsultLive(HeartbeatConsult):
         """
         if inventory is None or self.in_position:
             return False
-        return inventory.empty and not inventory.foreign and not self._has_record(inventory)
+        return (
+            abs(inventory.quantity) <= self._dust
+            and not inventory.working
+            and not inventory.foreign
+            and not self._has_record(inventory)
+        )
 
     async def _check_wallet(self) -> WalletInventory | None:
         """Run one guard pass: settle or adopt, then apply the exit rules.
@@ -491,24 +475,11 @@ class HeartbeatConsultLive(HeartbeatConsult):
             now = datetime.now(UTC)
             if inventory is not None:
                 self._sync_entry(inventory, now)
-            problem = self._inventory_problem(inventory, now)
+            problem = None
             if self._entry is not None:
-                problem = await self._manage_entry(self._entry, inventory) or problem
-            self._set_degraded(problem)
+                problem = await self._manage_entry(self._entry, inventory)
+            self._set_degraded(problem or self._inventory_problem(inventory, now))
             return inventory
-
-    def _may_flatten(self, inventory: WalletInventory) -> bool:
-        """Decide whether a flat target can only sell the strategy's own lot.
-
-        Args:
-            inventory: The wallet inventory.
-
-        Returns:
-            True for a proven lot, or for a recorded fill without a position.
-        """
-        if inventory.quantity == 0:
-            return self._has_record(inventory)
-        return self._is_own_lot(inventory)
 
     def _has_record(self, inventory: WalletInventory) -> bool:
         """Report whether the recorded fills still hold more than dust.
@@ -519,7 +490,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         Returns:
             True while the strategy's own buys are not accounted for.
         """
-        return inventory.owned > self.lot * DUST_FRACTION
+        return inventory.owned > self._dust
 
     async def _read_inventory(self) -> WalletInventory | None:
         """Read every position and working order of the configured wallet.
@@ -556,9 +527,8 @@ class HeartbeatConsultLive(HeartbeatConsult):
         for row in positions:
             size = Decimal(str(row["quantity"]))
             if (row["instrument"], row["exchange"]) == own:
-                if abs(size) > self.lot * DUST_FRACTION:
-                    quantity += size
-                    average_price = row["average_price"]
+                quantity += size
+                average_price = row["average_price"]
             elif size != 0:
                 foreign.append(f"position {row['exchange']}:{row['instrument']}")
         own_orders = [row for row in orders if (row["instrument"], row["exchange"]) == own]
@@ -584,7 +554,8 @@ class HeartbeatConsultLive(HeartbeatConsult):
         if inventory is None:
             return self._unguarded(DEGRADED_INVENTORY_UNAVAILABLE, "wallet inventory unavailable")
         entry = self._entry
-        if inventory.quantity != 0 and not self._is_own_lot(inventory):
+        has_position = abs(inventory.quantity) > self._dust
+        if has_position and not self._has_record(inventory):
             if entry is not None and now - entry.opened_at < OWNERSHIP_SETTLE_GRACE:
                 return None
             return Degradation(
@@ -592,37 +563,43 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 f"position {inventory.quantity} is not the strategy's to close "
                 f"(recorded {inventory.owned}, lot {self.lot})",
             )
+        if entry is not None and entry.shared:
+            return Degradation(
+                DEGRADED_FOREIGN_INVENTORY,
+                f"surplus on the traded instrument (position {inventory.quantity}, "
+                f"recorded {inventory.owned})",
+            )
         if inventory.foreign:
             return Degradation(
                 DEGRADED_FOREIGN_INVENTORY,
                 f"wallet is not dedicated: {', '.join(inventory.foreign)}",
             )
-        if inventory.working and (
-            entry is None
-            or (
-                inventory.quantity == 0
-                and not self._has_record(inventory)
-                and now - entry.opened_at >= ENTRY_SETTLE_GRACE
-            )
-        ):
+        if self._has_untracked_order(inventory, now):
             return Degradation(
                 DEGRADED_FOREIGN_INVENTORY,
                 "open order on the traded instrument that the strategy is not tracking",
             )
         return None
 
-    def _is_own_lot(self, inventory: WalletInventory) -> bool:
-        """Tell a position the strategy opened from one it must not sell.
+    def _has_untracked_order(self, inventory: WalletInventory, now: datetime) -> bool:
+        """Identify a working order without an entry or a fill within its grace.
 
         Args:
-            inventory: The wallet inventory.
+            inventory: The readable inventory.
+            now: Time at which the inventory was reconciled.
 
         Returns:
-            True for a long covered by both the recorded fills and the lot,
-            allowing float noise.
+            Whether the traded instrument has a working order without a tracked fill.
         """
-        covered = min(self.lot, inventory.owned) * (1 + LOT_TOLERANCE)
-        return 0 < inventory.quantity <= covered
+        entry = self._entry
+        return inventory.working and (
+            entry is None
+            or (
+                abs(inventory.quantity) <= self._dust
+                and not self._has_record(inventory)
+                and now - entry.opened_at >= ENTRY_SETTLE_GRACE
+            )
+        )
 
     def _set_degraded(self, problem: Degradation | None) -> None:
         """Record the attention state and log each change of kind once.
@@ -646,22 +623,26 @@ class HeartbeatConsultLive(HeartbeatConsult):
             now: Current time.
         """
         entry = self._entry
+        has_record = self._has_record(inventory)
+        has_position = abs(inventory.quantity) > self._dust
         if entry is None:
-            if self._may_flatten(inventory):
-                held = inventory.quantity != 0
+            if has_record:
                 self._entry = TrackedEntry(
                     price=inventory.average_price,
                     opened_at=now,
                     filled=True,
-                    exit_reason="unmanaged position" if held else MISSING_POSITION_REASON,
+                    exit_reason="unmanaged position",
                 )
             return
-        if inventory.quantity != 0:
-            if self._is_own_lot(inventory):
+        surplus = inventory.quantity - inventory.owned > self._dust
+        if surplus and (entry.exit_attempts or now - entry.opened_at >= OWNERSHIP_SETTLE_GRACE):
+            entry.shared = True
+        if has_record:
+            if has_position and not surplus and inventory.quantity > 0:
                 entry.filled = True
                 entry.price = inventory.average_price or entry.price
             return
-        if inventory.working or self._has_record(inventory):
+        if inventory.working or (has_position and not (entry.shared and entry.exit_attempts)):
             return
         if not entry.filled and now - entry.opened_at < ENTRY_SETTLE_GRACE:
             return
@@ -703,9 +684,9 @@ class HeartbeatConsultLive(HeartbeatConsult):
     ) -> Degradation | None:
         """Apply the exit rules, or re-assert an exit that has not settled.
 
-        The exit latches even when inventory blocks emission. A failed or
-        dropped flat target can be repeated on the next pass. Only the stop
-        needs a fresh price to trigger.
+        The exit latches even when inventory blocks emission. A dedicated
+        wallet may retry an exit on the next pass. Only the price stop needs
+        a fresh price to trigger.
 
         Args:
             entry: The tracked entry.
@@ -718,43 +699,64 @@ class HeartbeatConsultLive(HeartbeatConsult):
         now = datetime.now(UTC)
         if entry.exit_reason is None:
             entry.exit_reason = self._exit_rule(entry, latest, now)
-        if inventory is None or not self._may_flatten(inventory):
+        if inventory is None:
             return None
-        missing_position = inventory.quantity == 0
-        if missing_position and entry.missing_position_attempts >= EXIT_ALERT_ATTEMPTS:
+        has_record = self._has_record(inventory)
+        if has_record and inventory.owned - inventory.quantity > self._dust:
             return Degradation(
                 DEGRADED_POSITION_UNGUARDED,
-                "wallet position and recorded fills disagree. Reconcile the records.",
+                "wallet position is smaller than the recorded fills. Reconcile the records.",
             )
-        if (
-            entry.exit_reason is None
-            and missing_position
-            and (entry.filled or now - entry.opened_at >= ENTRY_SETTLE_GRACE)
-        ):
-            entry.exit_reason = MISSING_POSITION_REASON
+        if entry.shared and entry.exit_attempts:
+            return _exit_unsettled(entry)
+        if not has_record or inventory.quantity <= self._dust:
+            return None
         if entry.exit_reason is None:
-            if latest is not None and latest[1]:
+            if entry.shared or (latest is not None and latest[1]):
                 return None
             return Degradation(DEGRADED_NO_FRESH_PRICE, "no fresh price for the stop")
+        return await self._emit_exit(entry, inventory, latest, now)
+
+    async def _emit_exit(
+        self,
+        entry: TrackedEntry,
+        inventory: WalletInventory,
+        latest: tuple[float, bool] | None,
+        now: datetime,
+    ) -> Degradation | None:
+        """Publish the capped close, counting attempts before publication.
+
+        Args:
+            entry: The tracked entry with a latched exit.
+            inventory: The readable inventory authorizing this order.
+            latest: Latest reference price, if available.
+            now: Signal timestamp.
+
+        Returns:
+            The degradation to report if the exit remains unsettled.
+        """
+        reason = entry.exit_reason
+        assert reason is not None
         price = entry.price if latest is None else latest[0]
         if price is None:
             return Degradation(
                 DEGRADED_EXIT_UNSETTLED, f"exit has no reference price: {entry.exit_reason}"
             )
+        if inventory.quantity - inventory.owned > self._dust:
+            entry.shared = True
         entry.exit_attempts += 1
-        if missing_position:
-            entry.missing_position_attempts += 1
         instrument = self.outputs[0]
         logger.info(
-            f"Strategy {self.name}: flat target for {instrument} — {entry.exit_reason} "
+            f"Strategy {self.name}: flat target for {instrument} — {reason} "
             f"(attempt {entry.exit_attempts})"
         )
-        await self.emit_signal(self.emit_flat(instrument, entry.exit_reason, price, now))
-        if entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
-            return Degradation(
-                DEGRADED_EXIT_UNSETTLED,
-                f"exit not settled after {entry.exit_attempts} attempts: {entry.exit_reason}",
+        await self.emit_signal(
+            self.emit_flat(
+                instrument, reason, price, now, max_close_base_qty=min(self.lot, inventory.owned)
             )
+        )
+        if entry.shared or entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
+            return _exit_unsettled(entry)
         return None
 
     def _exit_rule(

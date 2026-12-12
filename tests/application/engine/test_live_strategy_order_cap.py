@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import UUID
 from uuid import uuid4
+from uuid import uuid7
 
 import pytest
 from loguru import logger
@@ -37,21 +38,26 @@ from snapper.application.process_manager.strategy_admission import LiveStrategyS
 from snapper.application.process_manager.strategy_admission import resolve_live_signal_policy
 from snapper.application.process_manager.strategy_admission import resolve_live_strategy_start
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
+from snapper.application.services.signals.service import signal_service
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.models import Candle
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
 from snapper.data.models import Operator
 from snapper.data.models import PairedExecutionGroup
+from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
@@ -59,12 +65,21 @@ from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
+from snapper.data.strategy_inventory import StrategyInventoryScope
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import SignalData
+from snapper.strategies import heartbeat_consult_live
+from snapper.strategies.heartbeat_consult import DEFAULT_CONSULT_DEADLINE_SECONDS
+from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
+from snapper.strategies.heartbeat_consult_live import TrackedEntry
 from snapper.strategies.models import StrategyConfig
+from tests.data.test_strategy_inventory import _Ledger
 from tests.helpers.live_admission import admitting_caps_enforcer
 
 _INSTRUMENT = "BTC-EUR"
@@ -984,6 +999,124 @@ async def test_live_close_maximum_survives_manual_buy_before_sizing(live_db: _Co
         command = (await session.scalars(select(TradeCommand))).one()
         assert command.side == "sell"
         assert command.quantity == _QUANTITY
+
+
+async def _seed_heartbeat_stop(config: _Config, strategy_id: str, now: datetime) -> None:
+    """Store the reviewed lot, manual surplus and sole price candle."""
+    ledger = _Ledger(config.repo)
+    ledger.scope = StrategyInventoryScope(strategy_id, _WALLET, "kraken", _INSTRUMENT)
+    await ledger.fill(_INSTRUMENT_ID, strategy=strategy_id, size_decimal=str(_QUANTITY))
+    await ledger.fill(_INSTRUMENT_ID, size_decimal=str(_QUANTITY))
+    for key, value in LIVE_NOTIONAL_DEFAULTS.items():
+        await _seed_setting(config.repo, key, value)
+    stamp = {"timestamp": now, "session_id": "heartbeat", "sequence_id": 1}
+    async with config.repo.session() as session:
+        session.add_all(
+            [
+                Position(
+                    instrument_public_id=_INSTRUMENT_ID,
+                    wallet_public_id=_WALLET,
+                    quantity=2 * _QUANTITY,
+                    average_price=50_000.0,
+                    realized_pnl=0.0,
+                    **stamp,
+                ),
+                Candle(
+                    instrument_public_id=_INSTRUMENT_ID,
+                    open_at=now - timedelta(minutes=1),
+                    timeframe="1m",
+                    open=48_500.0,
+                    high=48_500.0,
+                    low=48_500.0,
+                    close=48_500.0,
+                    volume=1.0,
+                    **stamp,
+                ),
+            ]
+        )
+        await session.commit()
+
+
+async def _submit_heartbeat_order(config: _Config, client_order_id: str) -> ExchangeOrderRequest:
+    """Run the actual final Kraken gate with an injected client."""
+    row = await config.repo.get_active_create_command_by_client_order_id(client_order_id, "kraken")
+    assert row is not None
+    executor = KrakenOrderExecutor(wallet_public_id=_WALLET)
+    executor.repository = config.repo
+    client = MagicMock(spec=KrakenExchangeClient)
+    client.create_order = AsyncMock(return_value=MagicMock(id="kraken-test-order"))
+    executor.exchange_client = client
+    assert (
+        await executor._execute_live_order(order_request_from_command(row)) == "kraken-test-order"
+    )
+    client.create_order.assert_awaited_once()
+    request = client.create_order.await_args.args[0]
+    assert isinstance(request, ExchangeOrderRequest)
+    return request
+
+
+async def test_heartbeat_1m_stop_sends_only_owned_quantity_to_kraken(
+    live_db: _Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carry the strategy's capped stop through serialized routing and live admission.
+
+    Given: Reviewed and manual holdings of equal size and a sole 1m price exactly 3% down,
+    When: The heartbeat guard runs without receiving any 1h candle,
+    Then: Kraken receives a sell for the strategy's exact lot.
+    """
+    now = datetime.now(UTC)
+    strategy_id = str(uuid7())
+    await _create(live_db, "process_btc", enabled=True)
+    await _seed_heartbeat_stop(live_db, strategy_id, now)
+    monkeypatch.setattr(heartbeat_consult_live, "get_repository", lambda _url: live_db.repo)
+    monkeypatch.setattr(signal_service, "repo", live_db.repo)
+    strategy = HeartbeatConsultLive(
+        StrategyConfig(
+            name="process_btc",
+            strategy_class="HeartbeatConsultLive",
+            inputs=["market.kraken.BTC-EUR.candles.1h"],
+            outputs=[_INSTRUMENT],
+            exchange=ExchangeEnum.KRAKEN,
+            wallet_public_id=_WALLET,
+            operator_public_id=_OPERATOR,
+            order_base_qty=_QUANTITY,
+            max_order_base_qty=_QUANTITY,
+            params={
+                "ai_review_user_public_id": str(uuid7()),
+                "ai_review_strategy_public_id": strategy_id,
+                "ai_review_deadline_seconds": DEFAULT_CONSULT_DEADLINE_SECONDS,
+            },
+        )
+    )
+    strategy._entry = TrackedEntry(price=50_000.0, opened_at=now, filled=True)
+    trader = _trader(live_db)
+    engine = await trader._create_engine_for_recovery(
+        _INSTRUMENT, "kraken", wallet_public_id=_WALLET
+    )
+    assert engine is not None
+    engine.position_qty = 2 * _QUANTITY
+    trader.engines[trader._build_engine_key(_INSTRUMENT, "kraken", "live", _WALLET)] = engine
+    publisher = MagicMock(spec=MessagePublisher)
+    publisher.tracker = SequenceTracker()
+    publisher.send = AsyncMock()
+    strategy.msg_publisher = publisher
+
+    await strategy._check_wallet()
+
+    publisher.send.assert_awaited_once()
+    topic, envelope = publisher.send.await_args.args
+    assert isinstance(envelope, SignalData)
+    assert envelope.reason == "stop loss 3.0%"
+    assert envelope.price == 48_500.0
+    assert envelope.max_close_base_qty == Decimal(str(_QUANTITY))
+    await trader._handle_signal_message(topic, envelope.to_json().encode())
+    cid = engine.pending_client_order_id
+    assert cid is not None
+    request = await _submit_heartbeat_order(live_db, cid)
+    assert request.side.value == "sell"
+    assert Decimal(str(request.amount)) == Decimal(str(_QUANTITY))
+    await strategy._check_wallet()
+    publisher.send.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
