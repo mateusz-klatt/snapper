@@ -4,16 +4,20 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
 
+from snapper.application.notify.routing import allows_device_alert
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.notify.rules.critical_system_error import _resolve_reminder
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.repository_types import AlertEventInsertRow
+from snapper.data.repository_types import AlertEventRow
+from snapper.data.repository_types import DeviceAlertPrefRow
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import TickData
 
@@ -251,7 +255,7 @@ class TestCriticalSystemErrorRule:
         """
         rule = CriticalSystemErrorRule()
         repo = MagicMock()
-        rule._rolling_window[("executor", "kraken", "")] = [
+        rule._rolling_window[("executor", "kraken")] = [
             (_base_now(), "warning"),
             (_base_now(), "warning"),
             (_base_now(), "healthy"),
@@ -636,16 +640,16 @@ class _CodedHarness:
         return [page for page in self.pages if page[0] == dedup_key and page[1] >= since]
 
     async def beat(
-        self, at: datetime, code: JsonValue = None, status: str = "warning"
+        self, at: datetime, code: JsonValue = None, status: str = "warning", count: int = 3
     ) -> list[AlertEventInsertRow]:
-        """Feed three heartbeats, then persist and return every page."""
+        """Feed consecutive heartbeats, then persist and return every page."""
         meta: JsonObject = {"degraded_reason": "why"}
         if code is not None:
             meta["degraded_code"] = code
         payload = HeartbeatData.model_validate_json(_heartbeat(status, "strategy.live_btc"))
         frame = payload.model_copy(update={"meta": meta}).to_json().encode()
         rows: list[AlertEventInsertRow] = []
-        for second in range(3):
+        for second in range(count):
             now = at + timedelta(seconds=second)
             paged = await self.rule.evaluate(self.TOPIC, frame, self.repo, now)
             self.pages.extend((str(row["dedup_key"]), now) for row in paged)
@@ -669,7 +673,7 @@ class TestDegradedCodes:
         assert len(await harness.beat(start, "no_fresh_price")) == 1
         rows = await harness.beat(start + timedelta(minutes=1), "exit_unsettled")
         assert len(rows) == 1
-        assert rows[0]["dedup_key"] == "sys_error.strategy.live_btc.exit_unsettled"
+        assert rows[0]["dedup_key"] == "sys_error.strategy.live_btc#exit_unsettled"
         assert "live_btc (exit_unsettled)" in rows[0]["body"]
         payload = rows[0]["payload"]
         assert payload is not None
@@ -699,6 +703,44 @@ class TestDegradedCodes:
         assert await harness.beat(later, "no_fresh_price") == []
 
     @pytest.mark.asyncio
+    async def test_coded_key_never_collides_with_a_longer_instance_name(self) -> None:
+        """A code and a name segment with the same text stay separate.
+
+        Given: A page for ``live_btc`` with the code ``exit_unsettled``,
+        When: The five-segment instance ``live_btc.exit_unsettled`` degrades
+            without any code,
+        Then: It still pages.
+        """
+        harness = _CodedHarness()
+        await harness.beat(_base_now(), "exit_unsettled")
+        harness.TOPIC = "system.heartbeats.strategy.live_btc.exit_unsettled"
+        rows = await harness.beat(_base_now())
+        assert [row["dedup_key"] for row in rows] == ["sys_error.strategy.live_btc.exit_unsettled"]
+
+    @pytest.mark.asyncio
+    async def test_streaks_count_the_instance_across_codes(self) -> None:
+        """Changing codes neither delays a page nor fakes a recovery.
+
+        Given: Single warnings that alternate between two codes,
+        When: Single healthy heartbeats are mixed in after both paged,
+        Then: Each code pages once and neither reopens after the hourly floor
+            until three healthy heartbeats arrive in a row.
+        """
+        harness = _CodedHarness()
+        start = _base_now()
+        paged: list[int] = []
+        for step, code in enumerate(("a", "b", "a", "b", "a")):
+            paged.append(len(await harness.beat(start + timedelta(seconds=step), code, count=1)))
+        assert paged == [0, 0, 1, 1, 0]
+        for step in range(3):
+            minute = start + timedelta(minutes=step + 1)
+            await harness.beat(minute, status="healthy", count=1)
+            await harness.beat(minute + timedelta(seconds=5), "b", count=1)
+        assert await harness.beat(start + timedelta(hours=2), "a") == []
+        await harness.beat(start + timedelta(hours=3), status="healthy")
+        assert len(await harness.beat(start + timedelta(hours=4), "a")) == 1
+
+    @pytest.mark.asyncio
     async def test_recovery_closes_every_code_and_keeps_the_short_floor(self) -> None:
         """A recovery never makes an unsettled exit page later than its reminder.
 
@@ -715,11 +757,52 @@ class TestDegradedCodes:
             now = start + timedelta(seconds=second)
             await harness.rule.evaluate(other, _heartbeat(), harness.repo, now)
         assert await harness.beat(start + timedelta(minutes=1), status="healthy") == []
-        assert ("strategy", "other", "") in harness.rule._rolling_window
+        assert ("strategy", "other") in harness.rule._rolling_window
         later = start + timedelta(minutes=16)
         assert len(await harness.beat(later, "exit_unsettled")) == 1
         assert await harness.beat(later, "no_fresh_price") == []
         assert len(await harness.beat(start + timedelta(minutes=61), "no_fresh_price")) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("code", "delivered"),
+        [
+            ("exit_unsettled", True),
+            ("no_fresh_price", True),
+            ("position_unguarded", True),
+            ("unowned_position", True),
+            ("foreign_inventory", False),
+            (None, False),
+        ],
+    )
+    async def test_only_unprotected_positions_page_in_quiet_hours(
+        self, code: JsonValue, delivered: bool
+    ) -> None:
+        """Quiet hours never hide a position without a working stop or exit.
+
+        Given: A device whose quiet hours cover the whole test window,
+        When: Each code pages and the device policy is applied,
+        Then: Only codes for an unprotected position are delivered.
+        """
+        rows = await _CodedHarness().beat(_base_now(), code)
+        assert rows[0]["is_safety_critical"] is delivered
+        pref = cast(
+            DeviceAlertPrefRow,
+            {
+                "device_public_id": "device-1",
+                "operator_public_id": None,
+                "wallet_public_id": None,
+                "alert_type": "critical_system_error",
+                "enabled": True,
+                "min_priority": "low",
+                "quiet_hours_start_min": 11 * 60,
+                "quiet_hours_end_min": 13 * 60,
+                "timezone": "UTC",
+                "mute_until": None,
+            },
+        )
+        event = cast(AlertEventRow, rows[0])
+        assert allows_device_alert("device-1", event, [pref], [], _base_now()) is delivered
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("code", [7, "", "Not A Code", "a" * 65])
