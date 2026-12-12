@@ -57,6 +57,9 @@ ENV_VARS: Final[frozenset[str]] = frozenset({_EXIT_UNSETTLED_REMINDER_ENV_VAR})
 _DEGRADED_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _PERMISSION_FOR_FAN_OUT = "read:system_status"
 
+type InstanceKey = tuple[str, str]
+"""``(component, name)`` of one heartbeat publisher."""
+
 type EpisodeKey = tuple[str, str, str]
 """``(component, name, code)``; the code is empty when none is reported."""
 
@@ -118,8 +121,10 @@ class CriticalSystemErrorRule(AlertRule):
     gone, the 24 h bound from ``alert_events`` applies.
 
     A heartbeat may carry a stable ``degraded_code`` in its metadata. Each
-    code is an episode of its own, with ``.{code}`` appended to the dedup key,
+    code is an episode of its own, with ``#{code}`` appended to the dedup key,
     so one problem never hides a different one on the same instance. The
+    three-heartbeat gates count the instance, whatever the code: a component
+    that alternates between two problems is degraded throughout. The
     ``exit_unsettled`` code pages again every
     ``EXIT_UNSETTLED_REMINDER_SECONDS`` (15 minutes) for as long as it lasts,
     and that spacing also replaces its hourly floor after a recovery.
@@ -144,42 +149,30 @@ class CriticalSystemErrorRule(AlertRule):
     def __init__(self) -> None:
         """Start with empty windows and the configured exit reminder."""
         self._exit_reminder = _resolve_reminder(os.environ.get(_EXIT_UNSETTLED_REMINDER_ENV_VAR))
-        self._rolling_window: dict[EpisodeKey, list[tuple[datetime, str]]] = {}
+        self._rolling_window: dict[InstanceKey, list[tuple[datetime, str]]] = {}
         self._last_fired: dict[EpisodeKey, datetime] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
-        self._healthy_streak: dict[EpisodeKey, int] = {}
+        self._healthy_streak: dict[InstanceKey, int] = {}
 
-    def _close_instance(self, component: str, name: str, now: datetime) -> None:
-        """Apply a HEALTHY heartbeat to every episode of one instance.
+    def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
+        """Reset the rolling window and close paged episodes on HEALTHY.
 
-        Args:
-            component: Reporting component.
-            name: Instance name.
-            now: Timestamp of the HEALTHY heartbeat.
-        """
-        for state_key in {*self._rolling_window, *self._last_fired}:
-            if state_key[:2] == (component, name):
-                self._close_episode(state_key, now)
-
-    def _close_episode(self, state_key: EpisodeKey, now: datetime) -> None:
-        """Reset the rolling window and close a paged episode on HEALTHY.
-
-        The episode closes only after ``_EPISODE_CLOSE_HEALTHY_STREAK``
-        consecutive HEALTHY heartbeats following a page.
+        Every paged episode of the instance closes after
+        ``_EPISODE_CLOSE_HEALTHY_STREAK`` consecutive HEALTHY heartbeats. A
+        warning with any code restarts that streak.
 
         Args:
-            state_key: ``(component, name, code)`` identity of the episode.
+            instance: ``(component, name)`` identity of the publisher.
             now: Timestamp of the HEALTHY heartbeat.
         """
-        self._rolling_window.pop(state_key, None)
-        streak = self._healthy_streak.get(state_key, 0) + 1
-        self._healthy_streak[state_key] = streak
-        last_fired = self._last_fired.get(state_key)
-        if last_fired is None or streak < _EPISODE_CLOSE_HEALTHY_STREAK:
+        self._rolling_window.pop(instance, None)
+        streak = self._healthy_streak.get(instance, 0) + 1
+        self._healthy_streak[instance] = streak
+        if streak < _EPISODE_CLOSE_HEALTHY_STREAK:
             return
-        closed_at = self._episode_closed_at.get(state_key)
-        if closed_at is None or closed_at < last_fired:
-            self._episode_closed_at[state_key] = now
+        for state_key in self._last_fired:
+            if state_key[:2] == instance and not self._episode_closed(state_key):
+                self._episode_closed_at[state_key] = now
 
     def _episode_since(self, state_key: EpisodeKey, now: datetime) -> datetime:
         """Return the lower bound for the per-user episode dedup lookup.
@@ -281,12 +274,12 @@ class CriticalSystemErrorRule(AlertRule):
         if not isinstance(data, HeartbeatData):
             return []
         if data.status == HealthStatusEnum.HEALTHY:
-            self._close_instance(component, name, now)
+            self._record_healthy((component, name), now)
             return []
         code = _degraded_code(data.meta)
         state_key = (component, name, code)
-        self._healthy_streak.pop(state_key, None)
-        window = self._rolling_window.setdefault(state_key, [])
+        self._healthy_streak.pop((component, name), None)
+        window = self._rolling_window.setdefault((component, name), [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
         window[:] = [(t, s) for t, s in window if t >= cutoff]
         window.append((now, data.status))
@@ -301,7 +294,7 @@ class CriticalSystemErrorRule(AlertRule):
         if last_fired is not None and (now - last_fired) < spacing:
             return []
         label = f"{name} ({code})" if code else name
-        dedup_key = ".".join(filter(None, ("sys_error", component, name, code)))
+        dedup_key = f"sys_error.{component}.{name}" + (f"#{code}" if code else "")
         since = self._episode_since(state_key, now)
         admin_user_ids = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
         if not admin_user_ids:
