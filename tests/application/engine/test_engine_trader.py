@@ -1473,9 +1473,10 @@ def test_venue_halt_is_released_only_by_sustained_recovery(
 ) -> None:
     """Old or reordered frames cannot release a venue halt.
 
-    Given: Frames whose own timestamps are skewed or have no timezone,
+    Given: A halted shard,
     When: Recovery arrives in a burst, from two sessions in turn, around a
-        corrective halt and a stall, then from one session for ten seconds,
+        corrective halt and a stall, then with a timestamp that is old, ahead
+        or without a timezone, and at last live from one session,
     Then: Every halt applies at once and only the sustained recovery ends it.
     """
     _configure_settings(monkeypatch)
@@ -1506,21 +1507,25 @@ def test_venue_halt_is_released_only_by_sustained_recovery(
 
     halt: JsonObject = {"venue_health_halt_recommended": True, "venue_health_recovered": False}
     recovery: JsonObject = {"venue_health_recovered": True}
-    ahead = datetime.now(UTC) + timedelta(minutes=10)
+    fresh = datetime.now(UTC)
     naive = datetime(2024, 1, 1)
     assert _halted_after(100.0, "new", halt, naive) is True
     for at in (100.1, 100.2, 103.0, 106.0, 109.0):
-        assert _halted_after(at, "new", recovery, ahead) is True
-    assert _halted_after(109.5, "old", recovery, naive) is True
+        assert _halted_after(at, "new", recovery, fresh) is True
+    assert _halted_after(109.5, "old", recovery, fresh) is True
     for at in (110.0, 113.0, 116.0, 119.0):
-        assert _halted_after(at, "new", recovery, ahead) is True
+        assert _halted_after(at, "new", recovery, fresh) is True
     assert _halted_after(119.5, "new", halt, naive) is True
-    assert _halted_after(120.0, "new", recovery, ahead) is True
-    for at in (135.0, 138.0, 141.0, 144.0):
-        assert _halted_after(at, "new", recovery, naive) is True
-    assert _halted_after(144.5, "launcher", {"parked": True}, ahead) is True
-    assert _halted_after(145.0, "new", recovery, naive) is False
-    assert _halted_after(145.1, "old", halt, naive) is True
+    assert _halted_after(120.0, "new", recovery, fresh) is True
+    minute = timedelta(minutes=1)
+    for start, sent in ((200, fresh - minute), (300, fresh + minute), (400, naive)):
+        for at in range(start, start + 14, 2):
+            assert _halted_after(float(at), "new", recovery, sent) is True
+    for at in (535.0, 538.0, 541.0, 544.0):
+        assert _halted_after(at, "new", recovery, fresh) is True
+    assert _halted_after(544.5, "launcher", {"parked": True}, fresh) is True
+    assert _halted_after(545.0, "new", recovery, fresh) is False
+    assert _halted_after(545.1, "old", halt, naive) is True
 
 
 @pytest.mark.asyncio

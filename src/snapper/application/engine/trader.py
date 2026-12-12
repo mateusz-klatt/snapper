@@ -170,6 +170,12 @@ Without it, one claim before a stall and one buffered behind it would look
 like a long recovery.
 """
 
+_VENUE_RECOVERY_MAX_AGE = timedelta(seconds=30)
+"""Largest difference between a recovery report's timestamp and this clock.
+
+Clocks further apart keep the halt in force.
+"""
+
 _RECOVERY_MAX_ATTEMPTS = 3
 _REARM_RETIRED_CIDS_MAX = 10_000
 """Bound of the retired-cid LRU guarding late adopted re-arm frames (#155).
@@ -7620,21 +7626,34 @@ class TraderCoordinator(RegisterableProcess):
             return
         if heartbeat.meta.get("venue_health_recovered") is not True:
             return
-        if self.signal_subscriber is not None and self.signal_subscriber.has_pending():
+        if not self._is_current_report(heartbeat.timestamp):
             return
         if self._is_recovery_sustained(scope, heartbeat.session_id):
             self._unhealthy_executor_scopes.discard(scope)
             self._release_venue_health_halts(self._venue_health_reason(scope))
+
+    def _is_current_report(self, sent: datetime) -> bool:
+        """Report whether a recovery report describes the present.
+
+        Args:
+            sent: Timestamp of the report.
+
+        Returns:
+            False for an old or timezone-less report, and for one read while
+            other messages are queued, since a drained backlog is not live.
+        """
+        if self.signal_subscriber is not None and self.signal_subscriber.has_pending():
+            return False
+        if sent.tzinfo is None:
+            return False
+        return abs(datetime.now(UTC) - sent) <= _VENUE_RECOVERY_MAX_AGE
 
     def _is_recovery_sustained(self, scope: str, session_id: str) -> bool:
         """Report whether one session has claimed recovery for long enough.
 
         A halt applies at once, whichever session or order it arrives in, and
         restarts the wait, as do a claim from another session and a silence
-        longer than ``_VENUE_RECOVERY_MAX_GAP_SECONDS``. Only this process's
-        monotonic clock is read, so skewed clocks have no effect. The caller
-        skips claims read while other messages are queued, since a backlog
-        drained slowly would look sustained.
+        longer than ``_VENUE_RECOVERY_MAX_GAP_SECONDS``.
 
         Args:
             scope: Executor venue-health scope.

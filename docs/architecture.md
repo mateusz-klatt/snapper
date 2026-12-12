@@ -1060,7 +1060,8 @@ drop new cold-path signals for that scope. When the executor reports
 a shard halted for any other reason stays halted. A halt applies at once.
 It is released only after one executor session has reported recovery for
 ten seconds, without a new halt or a silence longer than three seconds.
-Reports read while the engine is behind its message queue do not count.
+Reports older than 30 seconds, or read while the engine is behind its
+message queue, do not count.
 
 Kraken Futures startup recovery and periodic reconciliation use the independent
 [native inventory lifecycle](order-execution.md#native-inventory-observations).
