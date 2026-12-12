@@ -179,6 +179,19 @@ async def require_live_halt_released(repository: Repository) -> None:
         raise LiveSubmitRefusalError(LIVE_HALT_LATCHED)
 
 
+async def proves_reduction(session: AsyncSession, order: LiveHaltOrder) -> bool:
+    """Return whether durable evidence proves that an order only reduces, whatever the latch.
+
+    Args:
+        session: Session that reads the evidence.
+        order: Executable order terms.
+
+    Returns:
+        True only for a proven reduction. Missing evidence is False.
+    """
+    return await _order_verdict(session, order) == "reduces"
+
+
 async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> ReductionVerdict:
     """Judge an order from durable positions, fills and sibling orders.
 

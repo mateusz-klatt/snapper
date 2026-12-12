@@ -24,11 +24,11 @@ from sqlalchemy.exc import IntegrityError
 
 from snapper.application.engine import guard_scanner
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt_sweep import stop_live_trading
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
-from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
@@ -2116,7 +2116,7 @@ def _stub_instrument_lookups(
     )
     monkeypatch.setattr(repo, "get_instrument_spec", AsyncMock(return_value=spec))
     monkeypatch.setattr(
-        "snapper.application.engine.guard_scanner.require_live_order_notional", AsyncMock()
+        "snapper.application.engine.guard_scanner.require_live_notional_or_reduction", AsyncMock()
     )
 
 
@@ -2479,8 +2479,8 @@ async def test_live_compensation_above_notional_cap_escalates(
     """
     _stub_instrument_lookups(monkeypatch, _repo)
     monkeypatch.setattr(
-        "snapper.application.engine.guard_scanner.require_live_order_notional",
-        require_live_order_notional,
+        "snapper.application.engine.guard_scanner.require_live_notional_or_reduction",
+        require_live_notional_or_reduction,
     )
     now = datetime.now(UTC)
     _repo.get_active_setting_value = AsyncMock(
