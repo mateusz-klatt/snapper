@@ -53,7 +53,9 @@ log line, each publisher periodically flushes the tracker's current
 state into the `instrument_feed_health` table. A token retaining
 `read:system_status` can query it through `GET /api/market/feed-health`
 (optional `exchange` and `fresh_within_seconds` filters; same
-`Permission.READ_SYSTEM_STATUS` gate as the metrics routes).
+`Permission.READ_SYSTEM_STATUS` gate as the metrics routes). Three failed
+flushes in a row turn the publisher's heartbeat `WARNING` until one succeeds,
+because the table would otherwise stay frozen without any alert.
 
 ### Market-data watchdog (whole-exchange silence)
 
