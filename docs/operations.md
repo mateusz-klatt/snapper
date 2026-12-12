@@ -1590,27 +1590,82 @@ and candle regeneration remain separate operations.
 `PNL_SAMPLE_CALC_VERSION` sample rows without `require_reconciled`. After a
 sample-version bump, the minimum-activation report counts as evidence only once
 the new version's correction frontier has passed the entire report window.
+
 ## Wallet-wide live halt
 
-Set `SNAPPER_LIVE_HALT_OWNER_PUBLIC_ID` on the REST server to the stable user
-public ID of the owner administrator. The owner can send
-`POST /api/live-halt/stop` with a JSON body containing `reason`. Browser
-sessions use the normal CSRF token. From the application host, run
+One durable latch stops live trading on every wallet and venue. Three sources
+can set it: `POST /api/live-halt/stop`, the CLI, and automatic triggers that
+call `latch_live_halt`.
+
+| Action | Permission | Roles |
+| ------ | ---------- | ----- |
+| `GET /api/live-halt/status` | `stop:live_trading` | `admin` |
+| `POST /api/live-halt/stop` | `stop:live_trading` | `admin` |
+| `POST /api/live-halt/reset` | `reset:live_halt` | `admin`, never an AI, delegate or service principal |
+
+Both `POST` routes take a JSON `reason`. Browser sessions use the normal CSRF
+token. From the application host, run
 `snapper stop-live-trading --operator NAME --reason REASON` against the
-configured database. Both commands latch first and request cancellation of
-the working live orders known to Snapper across wallets and venues. The
-sweep never closes positions automatically.
+configured database.
 
-Check `GET /api/live-halt/status` for working orders and their last cancel
-attempt. A requested or pending cancel still needs venue confirmation. A
-sweep error leaves the latch set. Repeat the stop to request missing cancels
-and retry failed ones. The retry also covers any new working live orders.
+### What a stop does
 
-While latched, a non-paper submit requires durable evidence that it can only
-reduce a position after accounting for other working orders. Trading mode
-and order caps still apply. The latch rejects exposure increases as
-`live_halt_latched` and unreadable state as `live_halt_state_unavailable`.
+1. The latch and its audit row commit first. From then on live orders are
+    refused unless they are proven to only reduce a position.
+2. The sweep then requests a cancel for every live order that was working or
+    being sent, on every wallet and venue. If the sweep fails, the latch stays.
+3. The trader repeats the sweep every five seconds while the latch is set. It
+    retries a refused cancel after 30 seconds. Repeating the stop retries at
+    once.
+4. Each live executor compares the venue's open orders with the latch in every
+    reconciliation cycle (60 seconds). It cancels an open order that no working
+    Snapper command explains. **This includes orders placed by hand at the
+    venue.** A cancel sent more than 90 seconds ago whose order is still open
+    counts as failed and is retried.
+5. Every owner of an active live wallet and every user with `reset:live_halt`
+    gets one safety-critical `live_halt_latched` alert per stop.
 
-Set `live_trading_mode` to `halted` before sending `POST /api/live-halt/reset`
-with a JSON `reason` as the owner. Reset records the actor and reason and
-leaves the mode halted. Any subsequent enablement is a separate action.
+Orders created up to 60 seconds after the latch are swept too. This covers
+orders that were in flight and clocks that differ. It can cancel a closing
+order placed in that minute, so place it again afterwards.
+
+**The stop never closes a position, and it cancels protective orders.** Resting
+stop-loss and take-profit orders at the venue are working orders, so the sweep
+cancels them. Open positions stay open without venue protection until you act.
+When the stop cancels one leg of a paired trade, the other leg is not flattened
+automatically, also not after a reset. The group moves to
+`manual_intervention`.
+
+### Orders while the latch is set
+
+A live order passes only when durable evidence proves all of the following:
+
+- it trades the product that holds the position: an unlevered sell against
+    owned coins, or a `reduce_only` order against a margin or futures position
+- its quantity, plus every other working or not yet settled order on the same
+    side, fits inside the position
+- the position already contains every stored fill
+
+Trading mode and order caps still apply.
+
+| Reason code | Meaning | System reductions |
+| ----------- | ------- | ----------------- |
+| `live_halt_latched` | The order does not only reduce a position | refused |
+| `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late | retried |
+| `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
+
+An empty latch table reads as unavailable, never as released. The migration
+creates the released row. A stop repairs a missing or damaged latch.
+
+### Releasing the latch
+
+1. Read `GET /api/live-halt/status`. It lists the episode, the working orders
+    and their last cancel attempt. `pending` means the venue has not confirmed
+    yet. `failed` and `unrequested` need another sweep.
+2. Set `live_trading_mode` to `halted`.
+3. Send `POST /api/live-halt/reset` with `reason` and the `episode_id` from
+    status. The reset is refused with `live_halt_episode_mismatch` when another
+    stop has happened since.
+
+The reset leaves the mode halted. Enabling live trading again is a separate
+action.
