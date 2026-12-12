@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy import event as sa_event
 
+from snapper.application.portfolio.pnl_timeline_service import _partition_series_price_refs
 from snapper.application.portfolio.pnl_timeline_service import _usable_mark_closes
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
@@ -271,6 +272,81 @@ class TestGetInstrumentSymbolRefs:
                 "valid_from": revised_at,
                 "valid_to": KNOWN_TO_MAX,
             },
+        ]
+
+    async def test_empty_version_intervals_are_not_returned(
+        self, repository: SQLAlchemyRepository
+    ) -> None:
+        """A version closed at its own start cannot become a conflicting reference.
+
+        Given: A symbol version that starts before its paper instrument, an
+            instrument history whose source-less version is closed at its own
+            start ``t`` between two Kraken-sourced versions, and an empty symbol
+            version inside the instrument's validity.
+        When: The references are read and fills on both sides of ``t`` are
+            proven against them.
+        Then: Only non-empty intersections are returned, the Kraken intervals
+            merge into one candidate and the fills are priced from Kraken.
+        """
+        symbol_from = _NOW - timedelta(hours=4)
+        created_at = _NOW - timedelta(hours=3)
+        corrected_at = _NOW - timedelta(hours=2)
+        empty_symbol_at = _NOW - timedelta(hours=1)
+        async with repository.session() as session:
+            session.add_all(
+                [
+                    _symbol(_SPID_REVISED, "ETH-USD", "USD", "crypto", symbol_from),
+                    _symbol(
+                        _SPID_REVISED,
+                        "ETH-USD",
+                        "EUR",
+                        "crypto",
+                        empty_symbol_at,
+                        empty_symbol_at,
+                    ),
+                    _instrument(
+                        _INST_REVISED,
+                        _SPID_REVISED,
+                        "paper",
+                        "kraken",
+                        created_at,
+                        corrected_at,
+                    ),
+                    _instrument(
+                        _INST_REVISED,
+                        _SPID_REVISED,
+                        "paper",
+                        None,
+                        corrected_at,
+                        corrected_at,
+                    ),
+                    _instrument(
+                        _INST_REVISED,
+                        _SPID_REVISED,
+                        "paper",
+                        "kraken",
+                        corrected_at,
+                    ),
+                ]
+            )
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_REVISED], _NOW)
+        assert [(ref["exchange"], ref["valid_from"], ref["valid_to"]) for ref in refs] == [
+            ("kraken", created_at, corrected_at),
+            ("kraken", corrected_at, KNOWN_TO_MAX),
+        ]
+        trusted, untrusted = _partition_series_price_refs(
+            {
+                _INST_REVISED: (
+                    corrected_at - timedelta(minutes=1),
+                    corrected_at + timedelta(minutes=1),
+                )
+            },
+            refs,
+        )
+        assert untrusted == {}
+        assert [(ref["exchange"], ref["valid_from"], ref["valid_to"]) for ref in trusted] == [
+            ("kraken", created_at, KNOWN_TO_MAX)
         ]
 
 
