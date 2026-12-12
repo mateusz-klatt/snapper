@@ -1357,6 +1357,9 @@ delay has passed after the order's deadline and its last report. The release
 and one `control` audit row (`transport=cli`,
 `message_type=live-wallet-release`) commit in one transaction. The row holds
 the operator, the wallet, the client order id, the reason and Kraken's answer.
+If the command first observes a terminal report with a usable executed
+quantity, it saves the report and refuses release until the delay passes.
+With `--dry-run`, the refusal leaves the ledger untouched.
 
 ```bash
 snapper live-wallet-release --wallet WALLET --client-order-id ID --operator USER --reason TEXT

@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 from snapper.auth.domain.roles import UserRole
 from snapper.cli import live_wallet_release as release_module
 from snapper.cli.app import app
+from snapper.config.credentials import CredentialResolver
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Control
@@ -239,6 +240,59 @@ def test_dry_run_writes_nothing(case: _Case) -> None:
     result = case.run(dry_run="yes")
     assert result.exit_code == 0, result.output
     assert "action=dry-run" in result.output and '"venue": "absent"' in result.output
+    assert case.stored() == ({"started"}, [])
+
+
+def test_release_records_its_first_terminal_report(case: _Case) -> None:
+    """Make the first real release attempt durable without creating a release audit.
+
+    Given: The order filled but no previous reader recorded its terminal report.
+    When: An administrator previews and then attempts release.
+    Then: Both refuse, and only the real attempt commits the terminal evidence.
+    """
+    case.venue.accept(_request())
+    case.venue.finish("O1", "0.2")
+    preview = case.run(dry_run="yes")
+    assert preview.exit_code != 0 and "has not passed" in preview.output
+    assert case.stored() == ({"started"}, [])
+    result = case.run()
+    assert result.exit_code != 0 and "has not passed" in result.output
+    assert case.stored() == ({"started", "accepted", "terminal"}, [])
+
+
+def test_release_refuses_credential_rotated_after_client_selection(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse the CLI if its credential rotates before it takes the wallet fence.
+
+    Given: A command with a selected credential and a releasable reservation.
+    When: The selected revision is replaced before the CLI reads Kraken.
+    Then: The CLI refuses without a venue call or a release audit.
+    """
+    get_credentials = CredentialResolver.get_credentials
+
+    async def get_then_rotate(
+        resolver: CredentialResolver, *, exchange: str, wallet_public_id: str
+    ) -> dict[str, str]:
+        """Return the credential the CLI opened, after persisting its replacement."""
+        loaded = await get_credentials(
+            resolver, exchange=exchange, wallet_public_id=wallet_public_id
+        )
+        version = resolver.selected_version
+        assert version is not None
+        repository = SQLAlchemyRepository(case.url)
+        try:
+            await repository.rotate_wallet_credential(
+                version.public_id, "fixture", None, str(uuid7()), 1, datetime.now(UTC)
+            )
+        finally:
+            await repository.engine.dispose()
+        return loaded
+
+    monkeypatch.setattr(CredentialResolver, "get_credentials", get_then_rotate)
+    result = case.run()
+    assert result.exit_code != 0 and "Restart the executor" in result.output
+    assert case.venue.calls == []
     assert case.stored() == ({"started"}, [])
 
 

@@ -40,6 +40,8 @@ from sqlalchemy.schema import CreateSchema
 from sqlalchemy.schema import DropSchema
 
 from snapper.application.engine.service import TradingEngineService
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
+from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
@@ -51,6 +53,7 @@ from snapper.application.trade.live_wallet_admission import insert_wallet_admitt
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
@@ -84,6 +87,7 @@ from snapper.data.models import User
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -98,6 +102,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken import _wallet_order_leverage
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.schemas.data import OrderCancelData
 from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
 from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
 from tests.helpers.kraken_account import ACCOUNT_A
@@ -985,12 +990,14 @@ async def test_one_snapshot_pair_closes_one_filled_order(wallet_case: WalletCase
     assert seen == [[3], [2, 3], [2, 3], [0, 2, 3], [0, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]
 
 
-async def test_filled_order_that_does_not_close_is_paged_once(wallet_case: WalletCase) -> None:
+async def test_filled_order_that_does_not_close_is_paged_once(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Tell administrators about a fill that waits too long, through the notify sidecar.
 
     Given: One filled order, one cancelled order and one that rests, with two
         administrators and a service principal.
-    When: The sidecar scans 9, 11 and 20 minutes after Kraken's report, and after it closed.
+    When: Two scans see the fill before either inserts a page, then another scan runs later.
     Then: Each administrator gets exactly one page, and only for the filled order, although
         the live update for the first one fails.
     """
@@ -1038,10 +1045,22 @@ async def test_filled_order_that_does_not_close_is_paged_once(wallet_case: Walle
             return [(row.user_public_id, str(row.dedup_key)) for row in rows]
 
     assert await pages(9) == []
-    sent = await pages(11)
+    scanner = sidecar._portfolio_drift_recovery_scanner
+    emit_alert = scanner._emit_alert_row
+    barrier = asyncio.Barrier(2)
+
+    async def overlapping_emit(row: AlertEventInsertRow, now: datetime) -> None:
+        """Let both scans prepare all their pages before either scan inserts one."""
+        await barrier.wait()
+        await emit_alert(row, now)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scanner, "_emit_alert_row", overlapping_emit)
+        await asyncio.gather(pages(11), pages(11))
+    sent = await pages(20)
     assert len({user for user, _ in sent}) == len(sent) == 2
     assert {key for _, key in sent} == {f"live_wallet_fill.{client_id}"}
-    assert await pages(20) == sent
+    assert send.await_count == 2
     for _ in range(2):
         await wallet_case.refresh_after(70)
     assert "closed" in await wallet_case.facts(client_id)
@@ -1153,8 +1172,16 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
         return SimpleNamespace(id="O1")
 
     wallet_case.venue.create_order.side_effect = accept
-    placed = await wallet_case.gate(wallet_case.rival).submit(request)
+    executor = _wallet_executor(wallet_case)
+    executor.repository = wallet_case.rival
+    publisher = MagicMock(tracker=SequenceTracker(), send=AsyncMock())
+    executor.msg_publisher = publisher
+    placed = await executor._place_wallet_checked_order(wallet_case.client, request)
     assert placed.id == "O1" and await wallet_case.venue_id(request.client_order_id) is None
+    wallet_case.venue.create_order.assert_awaited_once()
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    publisher.send.assert_awaited_once()
+    assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
     wallet_case.venue.accept(wallet_case.venue.sent())
     await wallet_case.gate().refresh()
     assert await wallet_case.venue_id(request.client_order_id) == "O1"
@@ -1430,6 +1457,247 @@ async def test_existing_duplicate_wallet_is_refused_until_the_first_retires(
     assert await twin.command(twin.request(0.1))
 
 
+async def _rotate_credential(case: WalletCase) -> CredentialVersion:
+    """Close the loaded credential and insert its next revision."""
+    rotated = replace(case.credential, timestamp=datetime.now(UTC))
+    async with case.primary.session() as session:
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == rotated.public_id)
+            .values(known_to=rotated.timestamp)
+        )
+        session.add(
+            WalletCredential(
+                public_id=rotated.public_id,
+                wallet_public_id=rotated.wallet_public_id,
+                exchange=rotated.exchange,
+                credential_type=rotated.credential_type,
+                encrypted_payload="rotated fixture",
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=rotated.timestamp,
+            )
+        )
+        await session.commit()
+    return rotated
+
+
+async def test_running_executor_refuses_rotated_credential(wallet_case: WalletCase) -> None:
+    """Require the running executor to restart on a same-account rotation.
+
+    Given: The executor loaded a revision and a live order has reserved capacity.
+    When: The credential rotates before the executor claims the send.
+    Then: The old executor refuses and no order reaches Kraken.
+    """
+    executor = _wallet_executor(wallet_case)
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await wallet_case.command(request)
+    await _rotate_credential(wallet_case)
+    with pytest.raises(LiveSubmitRefusalError, match="Restart the executor"):
+        await executor._place_wallet_checked_order(wallet_case.client, request)
+    assert not await wallet_case.facts(request.client_order_id)
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_rotated_executor_pages_once_and_can_cancel(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original client available for cancels even with a stalled pager.
+
+    Given: The loaded credential rotates after the executor sends an order.
+    When: The stale executor refreshes twice and cancels its existing order.
+    Then: One safety notice is sent without holding up either refresh or cancellation.
+    """
+    executor = _wallet_executor(wallet_case)
+    send_started = asyncio.Event()
+    send_allowed = asyncio.Event()
+
+    async def slow_send(_topic: str, _notice: LiveWalletSafetyPage, *, flags: int) -> None:
+        """Hold the notification transport until after cancellation."""
+        send_started.set()
+        await send_allowed.wait()
+
+    publisher = MagicMock(tracker=SequenceTracker(), send=AsyncMock(side_effect=slow_send))
+    executor.msg_publisher = publisher
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await wallet_case.command(request)
+    placed = await executor._place_wallet_checked_order(wallet_case.client, request)
+    await _rotate_credential(wallet_case)
+    wallet_case.venue.calls.clear()
+    await executor._refresh_kraken_wallet_exposure()
+    await send_started.wait()
+    await executor._refresh_kraken_wallet_exposure()
+    assert wallet_case.venue.calls == []
+    await _cancel_wallet_order(executor, request, placed.id, monkeypatch)
+    send_allowed.set()
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    publisher.send.assert_awaited_once()
+    topic, page = publisher.send.await_args.args
+    assert topic == LIVE_WALLET_SAFETY_TOPIC
+    assert page.wallet_public_id == request.wallet_public_id and page.client_order_id is None
+
+
+async def _cancel_wallet_order(
+    executor: KrakenOrderExecutor,
+    request: ExchangeOrderRequest,
+    venue_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel an existing order through the executor with its still-loaded client."""
+    client = executor.exchange_client
+    cancel_order = AsyncMock()
+    monkeypatch.setattr(client, "cancel_order", cancel_order)
+    monkeypatch.setattr(executor, "_handle_cancel_result", AsyncMock())
+    tracker = SequenceTracker()
+    await executor._process_cancel(
+        OrderCancelData(
+            sequence_id=1,
+            timestamp=datetime.now(UTC),
+            session_id=tracker.session_id,
+            public_id=str(uuid7()),
+            exchange="kraken",
+            instrument=request.symbol,
+            exchange_order_id=venue_id,
+            client_order_id=request.client_order_id,
+            wallet_public_id=request.wallet_public_id,
+        )
+    )
+    cancel_order.assert_awaited_once_with(venue_id, request.symbol)
+
+
+async def test_report_read_during_rotation_leaves_order_reserved(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discard a terminal report read during a credential rotation.
+
+    Given: A filled order and a client whose credential rotates during the report lookup.
+    When: The old client tries to store the report or release the reservation.
+    Then: The report is discarded and the release is refused before a fresh venue read.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    txid = await wallet_case.place(request)
+    wallet_case.venue.finish(txid, "0.2")
+    read_report = wallet_case.client.read_wallet_order_report
+
+    async def rotate_before_return(client_id: str) -> WalletOrderReport | None:
+        """Rotate after obtaining the old client's answer."""
+        report = await read_report(client_id)
+        await _rotate_credential(wallet_case)
+        return report
+
+    monkeypatch.setattr(wallet_case.client, "read_wallet_order_report", rotate_before_return)
+    await wallet_case.gate().refresh()
+    assert await wallet_case.facts(request.client_order_id) == {"started"}
+    wallet_case.venue.calls.clear()
+    async with wallet_case.primary.live_wallet_writer(request.wallet_public_id) as session:
+        with pytest.raises(WalletReleaseRefusedError, match="Restart the executor"):
+            await wallet_case.gate().release(session, request.client_order_id)
+    assert wallet_case.venue.calls == []
+
+
+async def test_probe_refuses_rotation_even_when_alert_handoff_fails(
+    wallet_case: WalletCase,
+) -> None:
+    """Keep the credential refusal independent of notification scheduling.
+
+    Given: A direct wallet probe with a stale loaded revision and a broken alert handoff.
+    When: It claims its send.
+    Then: The credential refusal surfaces and no order reaches Kraken.
+    """
+    await _rotate_credential(wallet_case)
+    handoff = MagicMock(side_effect=RuntimeError("cannot schedule"))
+    gate = replace(wallet_case.gate(), on_safety_issue=handoff)
+    with pytest.raises(LiveSubmitRefusalError, match="Restart the executor"):
+        await gate.submit(wallet_case.request(0.2), probe=True)
+    handoff.assert_called_once_with(WalletSafetyIssue())
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("order_id", [None, "probe-reservation"])
+async def test_executor_contains_wallet_page_transport_errors(
+    wallet_case: WalletCase, order_id: str | None
+) -> None:
+    """Keep transport failures isolated and let a failed credential page be attempted again.
+
+    Given: The notify transport throws during a wallet page.
+    When: The executor's detached publisher task finishes.
+    Then: The task succeeds from the executor's perspective and the credential page can retry.
+    """
+    executor = _wallet_executor(wallet_case)
+    send = AsyncMock(side_effect=[RuntimeError("bus down"), None])
+    executor.msg_publisher = MagicMock(tracker=SequenceTracker(), send=send)
+    for _ in range(2):
+        executor._schedule_wallet_safety_page(WalletSafetyIssue(order_id))
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    assert send.await_count == 2
+
+
+@pytest.mark.parametrize("order_id", [None, "probe-reservation"])
+async def test_notify_persists_one_wallet_safety_page(
+    wallet_case: WalletCase, order_id: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Route and persist executor safety pages through the notify sidecar.
+
+    Given: A safety notice delivered twice to notify after a malformed message.
+    When: The sidecar dispatches the notices.
+    Then: The recipient sees one safety-critical alert with the actionable detail.
+    """
+    repo = wallet_case.primary
+    recipient = str(uuid7())
+    monkeypatch.setattr(repo, "list_users_with_permission", AsyncMock(return_value=[recipient]))
+    tracker = SequenceTracker()
+    send = AsyncMock()
+    sidecar = NotifySidecar(
+        MagicMock(), repo, None, "", tracker, MagicMock(send=send, tracker=tracker)
+    )
+    now = datetime.now(UTC)
+    notice = LiveWalletSafetyPage(
+        wallet_public_id=wallet_case.credential.wallet_public_id,
+        revision=wallet_case.credential.timestamp.isoformat(),
+        client_order_id=order_id,
+        timestamp=now,
+        session_id=tracker.session_id,
+        sequence_id=1,
+        public_id=str(uuid7()),
+    )
+    payload = notice.publish_to(LIVE_WALLET_SAFETY_TOPIC)
+    for data in (b"{}", payload, payload):
+        await sidecar._dispatch(LIVE_WALLET_SAFETY_TOPIC, data, now)
+    send.assert_awaited_once()
+    async with repo.session() as session:
+        (alert,) = list(await session.scalars(select(AlertEvent)))
+    assert alert.user_public_id == recipient and alert.is_safety_critical
+    assert (order_id or "Restart the Kraken executor") in alert.body
+
+
+@pytest.mark.parametrize("refresh_fails", [False, True])
+async def test_order_reconciliation_failure_does_not_skip_wallet_refresh(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, refresh_fails: bool
+) -> None:
+    """Keep the wallet current through an unrelated periodic REST failure.
+
+    Given: The executor's open-order read fails.
+    When: It runs a reconciliation cycle.
+    Then: The wallet still observes the account and the same error reaches the caller.
+    """
+    executor = _wallet_executor(wallet_case)
+    error = RuntimeError("open orders unavailable")
+    refresh = AsyncMock(side_effect=TimeoutError("wallet") if refresh_fails else None)
+    if refresh_fails:
+        monkeypatch.setattr(KrakenWalletAdmission, "refresh", refresh)
+    monkeypatch.setattr(wallet_case.client, "get_orders", AsyncMock(side_effect=error))
+    with pytest.raises(RuntimeError) as caught:
+        await executor._reconcile_with_exchange_unlocked()
+    assert caught.value is error
+    if refresh_fails:
+        refresh.assert_awaited_once()
+    else:
+        assert "Balance" in wallet_case.venue.calls
+
+
 async def test_key_rotation_keeps_the_wallet_working(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1442,14 +1710,9 @@ async def test_key_rotation_keeps_the_wallet_working(
     await wallet_case.observation("0")
     txid = await wallet_case.place(wallet_case.request(0.2))
     client_id = wallet_case.venue.sent().client_order_id
-    async with wallet_case.primary.session() as session:
-        await session.execute(
-            update(WalletCredential).values(public_id=str(uuid7()), timestamp=datetime.now(UTC))
-        )
-        await session.commit()
     rotated = replace(
         wallet_case,
-        credential=replace(wallet_case.credential, public_id=str(uuid7())),
+        credential=await _rotate_credential(wallet_case),
         client=wallet_case.venue.client(monkeypatch),
     )
     await rotated.place(rotated.request(0.1))
@@ -1596,29 +1859,33 @@ async def test_operator_release_is_refused_without_proof(
     async with wallet_case.primary.live_wallet_writer(gate._wallet_id) as session:
         with pytest.raises((WalletReleaseRefusedError, TimeoutError), match=error):
             await gate.release(session, "other" if state == "unknown_id" else client_id)
-    assert await wallet_case.facts(client_id) == {"started"}
+    expected = {"started", "terminal"} if state == "early" else {"started"}
+    assert await wallet_case.facts(client_id) == expected
 
 
 async def test_operator_release_waits_after_a_fresh_report(wallet_case: WalletCase) -> None:
     """Give a reported fill time to reach the positions before a release.
 
-    Given: An old order whose terminal report arrived a second ago.
-    When: The operator releases it at once, and again after the delay.
-    Then: The first is refused and the second records the executed quantity.
+    Given: An old order whose terminal report has never been observed.
+    When: The operator tries to release it twice, with a delay between attempts.
+    Then: The first refuses and commits the terminal report, and the second releases it.
     """
     await wallet_case.observation("0")
     txid = await wallet_case.place(wallet_case.request(0.2))
     client_id = wallet_case.venue.sent().client_order_id
     _Clock.offset += timedelta(seconds=500)
     wallet_case.venue.finish(txid, "0.2")
-    await wallet_case.refresh_after(1)
     wallet_id = wallet_case.credential.wallet_public_id
-    async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
-        with pytest.raises(WalletReleaseRefusedError, match="has not passed"):
+    with pytest.raises(WalletReleaseRefusedError, match="has not passed"):
+        async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
             await wallet_case.gate().release(session, client_id)
-        _Clock.offset += timedelta(seconds=61)
+    assert await wallet_case.facts(client_id) == {"started", "terminal"}
+    _Clock.offset += timedelta(seconds=61)
+    async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
         evidence = await wallet_case.gate().release(session, client_id)
+        await session.commit()
     assert (evidence["exchange_id"], evidence["filled"]) == (txid, "0.2")
+    assert "closed" in await wallet_case.facts(client_id)
 
 
 async def test_reservation_is_required_at_the_send_boundary(wallet_case: WalletCase) -> None:
@@ -1930,6 +2197,29 @@ async def test_covered_exit_and_its_holding_count_once(wallet_case: WalletCase) 
     assert await wallet_case.command(wallet_case.request(0.05))
 
 
+async def test_covered_btc_usd_exit_can_leave_the_wallet_above_cap(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow a BTC exit whose USD proceeds are worth more than the BTC mark.
+
+    Given: A wallet at 100 EUR and a sale of 0.1 BTC marked at 10 EUR for 12 EUR in USD.
+    When: The sale fills and settles, then a new entry is requested.
+    Then: The exit is allowed and the resulting 102 EUR blocks the entry.
+    """
+    await _add_pair(wallet_case, "BTC", "USD", 125.0)
+    _fx(monkeypatch, wallet_case, 0.8)
+    await wallet_case.observation("1")
+    sale = replace(wallet_case.request(0.1, OrderSideEnum.SELL), symbol="BTC-USD", price=150.0)
+    txid = await wallet_case.place(sale)
+    wallet_case.venue.finish(txid, "0.1")
+    wallet_case.venue.balances |= {"XXBT": "0.9", "ZUSD": "15"}
+    for seconds in (1, 61, 1):
+        await wallet_case.refresh_after(seconds)
+    assert "closed" in await wallet_case.facts(sale.client_order_id)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(wallet_case.request(0.01))
+
+
 @pytest.mark.parametrize("stale", [False, True])
 async def test_usd_cash_counts_with_fresh_eur_fx(
     wallet_case: WalletCase, stale: bool, monkeypatch: pytest.MonkeyPatch
@@ -2083,6 +2373,43 @@ async def test_unconfirmed_wire_volume_refuses_before_the_claim(
     with pytest.raises(OrderNotionalWireBoundError):
         await wallet_case.gate().submit(request)
     assert await wallet_case.facts(request.client_order_id) == set()
+
+
+@pytest.mark.parametrize("state", ["working", "filled", "long_delay", "already_closed"])
+async def test_probe_reconciles_its_own_reservation(
+    wallet_case: WalletCase, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Make the probe settle its own terminal order or report that it remains reserved.
+
+    Given: A probe with a reservation and a scripted venue lifecycle.
+    When: The probe reconciles after finishing its venue operations.
+    Then: It releases a settled reservation and reports open or delayed ones as unresolved.
+    """
+    await wallet_case.observation("0")
+    gate = wallet_case.gate()
+    request = wallet_case.request(0.2)
+    await gate.submit(request, probe=True)
+    txid = wallet_case.venue.accept(wallet_case.venue.sent())
+    if state != "working":
+        wallet_case.venue.finish(txid, "0.2")
+        wallet_case.venue.balances["XXBT"] = "0.2"
+    if state == "long_delay":
+        await wallet_case.set_value("live_wallet_settlement_delay_seconds", "91")
+    if state == "already_closed":
+        for seconds in (1, 61, 1):
+            await wallet_case.refresh_after(seconds)
+
+    def advance(seconds: float) -> None:
+        """Fast-forward only the wallet reconciliation clock."""
+        _Clock.offset += timedelta(seconds=seconds + 1)
+
+    with monkeypatch.context() as patch:
+        wait = AsyncMock(side_effect=advance)
+        patch.setattr(live_wallet_reconciliation.asyncio, "sleep", wait)
+        outcome = await gate.reconcile_probe(request.client_order_id)
+    assert outcome is (state in {"filled", "already_closed"})
+    assert ("closed" in await wallet_case.facts(request.client_order_id)) is outcome
+    assert wait.await_count == int(state == "filled")
 
 
 async def test_probe_creates_its_own_reservation(wallet_case: WalletCase) -> None:

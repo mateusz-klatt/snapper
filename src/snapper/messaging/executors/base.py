@@ -34,6 +34,8 @@ import zmq.asyncio
 from loguru import logger
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
+from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
@@ -91,6 +93,7 @@ from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.application.trade.native_execution_source_installation import (
     prepare_native_execution_observation_capture,
 )
@@ -978,6 +981,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ] = {}
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
+        self._wallet_credential_page_scheduled = False
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -4475,14 +4479,54 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return None
         if credential is None or credential.wallet_public_id != self.wallet_public_id:
+            self._schedule_wallet_safety_page(WalletSafetyIssue())
             return None
-        return KrakenWalletAdmission(repository, client, credential)
+        return KrakenWalletAdmission(
+            repository, client, credential, self._schedule_wallet_safety_page
+        )
+
+    def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
+        """Queue a safety page without waiting on the broker in the trading path."""
+        if self.msg_publisher is None:
+            return
+        if issue.client_id is None:
+            if self._wallet_credential_page_scheduled:
+                return
+            self._wallet_credential_page_scheduled = True
+        task = asyncio.create_task(self._publish_wallet_safety_page(self.msg_publisher, issue))
+        self._portfolio_drift_notification_tasks.add(task)
+        task.add_done_callback(self._portfolio_drift_notification_tasks.discard)
+
+    async def _publish_wallet_safety_page(
+        self, publisher: MessagePublisher, issue: WalletSafetyIssue
+    ) -> None:
+        """Send safety evidence to notify without allowing delivery errors into execution."""
+        try:
+            tracker = publisher.tracker
+            revision = self.loaded_credential_revision()
+            notice = LiveWalletSafetyPage(
+                sequence_id=tracker.next_sequence(LIVE_WALLET_SAFETY_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=tracker.session_id,
+                wallet_public_id=self.wallet_public_id,
+                revision="missing" if revision is None else revision.timestamp.isoformat(),
+                client_order_id=issue.client_id,
+            )
+            await publisher.send(LIVE_WALLET_SAFETY_TOPIC, notice, flags=zmq.NOBLOCK)
+        except Exception as exc:
+            if issue.client_id is None:
+                self._wallet_credential_page_scheduled = False
+            logger.warning("Could not publish live wallet safety alert: {}", exc)
 
     async def _refresh_kraken_wallet_exposure(self) -> None:
         """Publish wallet admission evidence on startup and during reconciliation."""
-        admission = self._kraken_wallet_admission(self.exchange_client)
-        if admission is not None:
-            await admission.refresh()
+        try:
+            admission = self._kraken_wallet_admission(self.exchange_client)
+            if admission is not None:
+                await admission.refresh()
+        except Exception as exc:
+            logger.warning("Kraken wallet exposure refresh failed: {}", exc)
 
     async def _record_unconfirmed_limit(
         self, request: ExchangeOrderRequest, error: OrderLimitPriceUnconfirmedError
@@ -6391,10 +6435,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
             return
 
+        try:
+            await self._reconcile_order_reads(self.exchange_client, exchange_name)
+        except Exception:
+            await self._refresh_kraken_wallet_exposure()
+            raise
+
+        await self._refresh_kraken_wallet_exposure()
+        await self._warn_on_balance_mismatches(exchange_name)
+
+    async def _reconcile_order_reads(
+        self, client: ExchangeClientBase, exchange_name: OrderExchange
+    ) -> None:
+        """Reconcile open and disappeared orders independently of wallet evidence."""
         await self._retry_pending_reconciliation_work()
 
         pending_at_snapshot = set(self.pending_orders)
-        exchange_orders = await self.exchange_client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+        exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
         exchange_by_id = {o.id: o for o in exchange_orders}
 
         await self._resolve_ambiguous_reconciliation_batch(exchange_name)
@@ -6403,9 +6460,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         adopted_this_cycle: set[str] = set()
         await self._adopt_ghost_orders(exchange_orders, adopted_this_cycle, pending_at_snapshot)
         await self._verify_unresolved_dispatched(adopted_this_cycle)
-        await self._refresh_kraken_wallet_exposure()
-
-        await self._warn_on_balance_mismatches(exchange_name)
 
     async def _retry_native_confirmed_terminals(self, exchange_name: OrderExchange) -> None:
         """Retry confirmed terminals before observing native Futures inventory.

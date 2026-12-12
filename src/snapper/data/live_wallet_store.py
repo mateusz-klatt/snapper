@@ -19,6 +19,7 @@ from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_SETTLEMENT_DELAY_SECONDS
@@ -55,6 +56,10 @@ class WalletAccountChangedError(ValueError):
     """The wallet's key names another account than its unresolved orders."""
 
 
+class WalletCredentialChangedError(ValueError):
+    """The venue client cannot act for the wallet's current credential revision."""
+
+
 @dataclass(frozen=True)
 class LiveWalletStore:
     """Session-bound access to one live Kraken wallet."""
@@ -63,7 +68,9 @@ class LiveWalletStore:
     wallet_id: str
 
     @classmethod
-    async def open(cls, session: AsyncSession, wallet_id: str) -> LiveWalletStore:
+    async def open(
+        cls, session: AsyncSession, wallet_id: str, *, credential: CredentialVersion | None = None
+    ) -> LiveWalletStore:
         """Require an active live wallet with one active Kraken credential.
 
         The first statement reads ``live_wallet_reservations``. Every transaction
@@ -73,14 +80,34 @@ class LiveWalletStore:
         Args:
             session: Session that holds the wallet fence.
             wallet_id: Canonical public ID of the wallet.
+            credential: Exact client revision for operations that use venue evidence.
 
         Returns:
             The store for this wallet.
         """
         await session.execute(select(LiveWalletReservation.wallet_id).limit(1))
+        store = cls(session, wallet_id)
+        if credential is not None:
+            await store._require_credential(credential)
         if not await session.scalar(select(_live_kraken_wallet(wallet_id))):
             raise ValueError("No active live Kraken wallet")
-        return cls(session, wallet_id)
+        return store
+
+    async def _require_credential(self, credential: CredentialVersion) -> None:
+        """Lock the matching revision so rotation cannot commit before the guarded write."""
+        matching = await self.session.scalar(
+            select(WalletCredential.public_id)
+            .where(
+                *_kraken_credential(self.wallet_id),
+                WalletCredential.public_id == credential.public_id,
+                WalletCredential.timestamp == credential.timestamp,
+            )
+            .with_for_update()
+        )
+        if matching is None:
+            raise WalletCredentialChangedError(
+                "Kraken wallet credential changed or is missing. Restart the executor."
+            )
 
     async def setting(self, key: str) -> str:
         """Read a committed live policy within the admission transaction.
@@ -377,13 +404,17 @@ def _live_kraken_wallet(wallet_id: str) -> ColumnElement[bool]:
         where_current_revision(Wallet.known_to),
         Wallet.is_paper.is_(False),
     )
-    credential = exists().where(
+    return and_(wallet, exists().where(*_kraken_credential(wallet_id)))
+
+
+def _kraken_credential(wallet_id: str) -> tuple[ColumnElement[bool], ...]:
+    """Select the wallet's current Kraken trading credential without reading its payload."""
+    return (
         WalletCredential.wallet_public_id == wallet_id,
         WalletCredential.exchange == _VENUE,
         where_current_revision(WalletCredential.known_to),
         WalletCredential.credential_type == "api_key_secret",
     )
-    return and_(wallet, credential)
 
 
 def _reservation(

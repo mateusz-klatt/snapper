@@ -1,6 +1,7 @@
 """Observe a Kraken account, settle wallet reservations and place claimed orders."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -21,11 +22,13 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -37,10 +40,18 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 
 _VENUE_READ_TIMEOUT_S = 15
 _REMEMBER_TIMEOUT_S = 5
+_PROBE_SETTLEMENT_WAIT_S = 90
 
 
 class WalletReleaseRefusedError(Exception):
     """An operator release cannot proceed on the current evidence."""
+
+
+@dataclass(frozen=True)
+class WalletSafetyIssue:
+    """A credential mismatch or an order whose venue ID could not be stored."""
+
+    client_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +61,7 @@ class KrakenWalletAdmission:
     repository: SQLAlchemyRepository
     client: KrakenExchangeClient
     credential: CredentialVersion
+    on_safety_issue: Callable[[WalletSafetyIssue], None] | None = None
 
     @property
     def _wallet_id(self) -> str:
@@ -118,7 +130,7 @@ class KrakenWalletAdmission:
         """
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
-                store = await LiveWalletStore.open(session, self._wallet_id)
+                store = await self._open_current(session)
                 snapshot = await self._observe(store)
                 doubtful = _doubtful_sends(await store.reservations(), snapshot)
                 await session.commit()
@@ -131,8 +143,38 @@ class KrakenWalletAdmission:
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
 
+    async def reconcile_probe(self, client_id: str) -> bool:
+        """Try to settle a probe order and report whether it still uses capacity.
+
+        Args:
+            client_id: Client order ID assigned by this probe.
+
+        Returns:
+            Whether the reservation has closed.
+        """
+        await self.refresh()
+        async with self.repository.session() as session:
+            store = LiveWalletStore(session, self._wallet_id)
+            reservation = (await store.reservations()).get(client_id)
+            if reservation is None or reservation.terminal is None:
+                return reservation is None
+            earliest = reservation.terminal.received_at + await store.settlement_delay()
+        remaining = (earliest - datetime.now(UTC)).total_seconds()
+        if remaining > _PROBE_SETTLEMENT_WAIT_S:
+            return False
+        await asyncio.sleep(max(0, remaining))
+        await self.refresh()
+        await self.refresh()
+        async with self.repository.session() as session:
+            return client_id not in await LiveWalletStore(session, self._wallet_id).reservations()
+
     async def release(
-        self, session: AsyncSession, client_id: str, *, account_lost: bool = False
+        self,
+        session: AsyncSession,
+        client_id: str,
+        *,
+        account_lost: bool = False,
+        dry_run: bool = False,
     ) -> JsonObject:
         """Stage the operator's release of one reservation that cannot settle by itself.
 
@@ -147,6 +189,7 @@ class KrakenWalletAdmission:
                 account of this order is unreachable. It is required for an
                 order of another account and refused for any other order,
                 because nothing can be verified there.
+            dry_run: Leave newly observed terminal evidence uncommitted.
 
         Returns:
             What Kraken reported about the order at the moment of release.
@@ -154,7 +197,10 @@ class KrakenWalletAdmission:
         Raises:
             WalletReleaseRefusedError: If the reservation is not releasable yet.
         """
-        store = await LiveWalletStore.open(session, self._wallet_id)
+        try:
+            store = await self._open_current(session)
+        except WalletCredentialChangedError as exc:
+            raise WalletReleaseRefusedError(str(exc)) from exc
         reservation = (await store.reservations()).get(client_id)
         if reservation is None:
             raise WalletReleaseRefusedError("no such unreleased reservation in this wallet")
@@ -168,6 +214,21 @@ class KrakenWalletAdmission:
             raise WalletReleaseRefusedError("the order does not belong to another Kraken account")
         if report is not None and report.working:
             raise WalletReleaseRefusedError("Kraken still shows the order open")
+        if report is not None and self._record_terminal(store, reservation, report):
+            await store.record_venue_order(client_id, report.exchange_id)
+            if not dry_run:
+                await session.commit()
+            raise WalletReleaseRefusedError("the settlement delay of this order has not passed")
+        return await self._release_after_delay(store, reservation, report, elsewhere)
+
+    @staticmethod
+    async def _release_after_delay(
+        store: LiveWalletStore,
+        reservation: WalletReservation,
+        report: WalletOrderReport | None,
+        elsewhere: bool,
+    ) -> JsonObject:
+        """Close the reservation once its deadline and last report are old enough."""
         cutoff = datetime.now(UTC) - await store.settlement_delay()
         if (reservation.send is not None and reservation.send.deadline > cutoff) or (
             reservation.terminal is not None and reservation.terminal.received_at > cutoff
@@ -180,14 +241,30 @@ class KrakenWalletAdmission:
         if report is not None:
             filled = None if report.filled is None else str(report.filled)
             evidence |= {"venue": "terminal", "exchange_id": report.exchange_id, "filled": filled}
-        store.record_fact(client_id, "closed", evidence)
+        store.record_fact(reservation.client_id, "closed", evidence)
         return evidence
+
+    async def _open_current(self, session: AsyncSession) -> LiveWalletStore:
+        """Bind venue writes to the still-current client revision under the wallet fence."""
+        try:
+            return await LiveWalletStore.open(session, self._wallet_id, credential=self.credential)
+        except WalletCredentialChangedError:
+            self._signal(WalletSafetyIssue())
+            raise
+
+    def _signal(self, issue: WalletSafetyIssue) -> None:
+        """Hand off an alert without ever changing the trading outcome."""
+        if self.on_safety_issue is not None:
+            try:
+                self.on_safety_issue(issue)
+            except Exception:
+                logger.exception("Could not schedule live wallet safety alert")
 
     async def _claim(self, send: WalletSendRequest, *, probe: bool) -> datetime:
         """Commit a fresh snapshot and, when the order fits, its once-only send claim."""
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
-                store = await LiveWalletStore.open(session, self._wallet_id)
+                store = await self._open_current(session)
                 if await store.has_send_claim(send.client_id):
                     raise LiveWalletSubmitAlreadyStartedError(send.client_id)
                 snapshot = await self._observe(store)
@@ -208,6 +285,8 @@ class KrakenWalletAdmission:
                 return deadline
         except (LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError):
             raise
+        except WalletCredentialChangedError as exc:
+            raise LiveSubmitRefusalError(str(exc)) from exc
         except Exception as exc:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
@@ -294,7 +373,7 @@ class KrakenWalletAdmission:
             report = await self.client.read_wallet_order_report(client_id)
         received_at = datetime.now(UTC)
         async with self.repository.live_wallet_writer(self._wallet_id) as session:
-            store = await LiveWalletStore.open(session, self._wallet_id)
+            store = await self._open_current(session)
             reservation = (await store.reservations()).get(client_id)
             if reservation is None or reservation.terminal is not None:
                 return
@@ -307,17 +386,33 @@ class KrakenWalletAdmission:
                 await session.commit()
                 return
             await store.record_venue_order(client_id, report.exchange_id)
-            usable = report.filled is not None and report.filled <= reservation.counted
-            if not report.working and usable:
-                store.record_fact(
-                    client_id,
-                    "terminal",
-                    {"exchange_id": report.exchange_id, "filled": str(report.filled)},
-                    recorded_at=received_at,
-                )
+            self._record_terminal(store, reservation, report, received_at)
             await session.commit()
-            if not usable:
+            if report.filled is None or report.filled > reservation.counted:
                 raise ValueError("Kraken did not state a usable executed quantity")
+
+    @staticmethod
+    def _record_terminal(
+        store: LiveWalletStore,
+        reservation: WalletReservation,
+        report: WalletOrderReport,
+        received_at: datetime | None = None,
+    ) -> bool:
+        """Append the first usable terminal report."""
+        if (
+            reservation.terminal is not None
+            or report.working
+            or report.filled is None
+            or report.filled > reservation.counted
+        ):
+            return False
+        store.record_fact(
+            reservation.client_id,
+            "terminal",
+            {"exchange_id": report.exchange_id, "filled": str(report.filled)},
+            recorded_at=received_at,
+        )
+        return True
 
     async def _remember_order(self, client_id: str, exchange_id: str) -> None:
         """Store the order ID of a placed order without failing the placement.
@@ -334,12 +429,13 @@ class KrakenWalletAdmission:
                 await session.commit()
         except Exception as exc:
             logger.warning("Cannot store the Kraken ID of order {}: {}", client_id, exc)
+            self._signal(WalletSafetyIssue(client_id))
 
     async def _close_rejected(self, client_id: str) -> None:
         """Close a claimed send after a definitive refusal. Failure leaves it reserved."""
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
-                store = await LiveWalletStore.open(session, self._wallet_id)
+                store = await self._open_current(session)
                 store.record_fact(client_id, "closed", {"basis": "rejected"})
                 await session.commit()
         except Exception as exc:

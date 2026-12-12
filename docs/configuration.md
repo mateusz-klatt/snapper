@@ -693,8 +693,12 @@ in full too. At the send boundary a cash sell or reduce-only order that is not
 covered is refused with `live_wallet_exit_not_covered`. A second exit of the same
 units can therefore be refused until the first one has settled.
 
-Selling BTC for USD swaps one counted exposure for another, because USD cash
-counts. Only a sale for EUR lowers the total.
+USD cash counts toward the cap. A BTC/USD sale covered by held BTC can go
+through even when the wallet is full. If the USD received is worth more than
+the BTC at its current mark, the wallet can end up above the cap by the
+difference. New entries are refused while the total remains above the cap.
+Selling BTC for EUR removes the sold BTC from the total because EUR cash is
+excluded.
 
 Two operating rules are not enforced across hosts:
 
@@ -707,8 +711,11 @@ Two operating rules are not enforced across hosts:
   that Kraken enforces. The settlement delay is at least 30 seconds, so absence
   never counts sooner than 30 seconds after the deadline.
 
-Rotating the API key of a wallet does not change its account. A key of another
-Kraken account is refused while orders sent to the old account are unresolved.
+After a Kraken credential rotation, restart the executor. The old executor
+refuses new orders and cannot settle reservations with the old credential.
+It can still use the loaded credential to cancel orders it already placed.
+A key of another Kraken account is refused while orders sent to the old
+account are unresolved.
 Put the old key back to let them settle. If that account is unreachable, an
 administrator can release them one by one with
 `snapper live-wallet-release --old-account-unreachable`.
@@ -721,6 +728,9 @@ startup, during reconciliation, and before each submit.
 Two cases need an operator: Kraken reports a finished order without an
 executed quantity, or it acknowledged an order that it later lists nowhere.
 Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
+If the release command is the first to see a terminal report with a usable
+executed quantity, it saves the report and refuses release until the
+settlement delay passes. A dry run leaves the ledger untouched.
 
 The remaining risk is a stale answer from Kraken. If it served the same
 outdated position in two snapshots, both requested after the settlement delay,

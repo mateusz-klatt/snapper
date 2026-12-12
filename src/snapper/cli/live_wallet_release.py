@@ -105,7 +105,10 @@ async def _release(repository: SQLAlchemyRepository, request: _Request) -> JsonO
         async with client, repository.live_wallet_writer(request.wallet_id) as session:
             operator = await _require_operator(session, request)
             evidence = await KrakenWalletAdmission(repository, client, version).release(
-                session, request.client_id, account_lost=request.account_lost
+                session,
+                request.client_id,
+                account_lost=request.account_lost,
+                dry_run=request.dry_run,
             )
             audit = evidence | {
                 "operator_public_id": operator.public_id,

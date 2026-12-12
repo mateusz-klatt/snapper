@@ -7,14 +7,72 @@ each user receives it once per order.
 """
 
 from datetime import datetime
+from typing import Literal
 
-from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.api.schemas.base import StrictDataSchema
+from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import STALLED_FILL_AFTER
 from snapper.data.live_wallet_fills import stalled_wallet_fills
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
+from snapper.messaging.schemas.data import AlertType
 
 _PERMISSION_FOR_FAN_OUT = "read:system_status"
+LIVE_WALLET_SAFETY_TOPIC = "bus.live_wallet_safety"
+LIVE_WALLET_PAGE_PREFIX = "live_wallet_"
+
+
+class LiveWalletSafetyPage(StrictDataSchema[Literal["live_wallet_safety"]]):
+    """Internal notice of a stale credential or an unstored Kraken order ID."""
+
+    type: Literal["live_wallet_safety"] = "live_wallet_safety"
+    wallet_public_id: str
+    revision: str
+    client_order_id: str | None = None
+
+
+async def build_wallet_safety_alert_rows(
+    repo: Repository, notice: LiveWalletSafetyPage
+) -> list[AlertEventInsertRow]:
+    """Page system-status recipients through the usual safety-critical fanout.
+
+    Args:
+        repo: Repository that resolves recipients by permission.
+        notice: Safety evidence from the running Kraken executor.
+
+    Returns:
+        One candidate alert per operator with system-status permission.
+    """
+    wallet = notice.wallet_public_id
+    client_id = notice.client_order_id
+    payload: JsonObject = {"live_wallet_public_id": wallet, "body_suppressed": False}
+    if client_id is None:
+        title = "Kraken wallet credential changed"
+        body = f"Restart the Kraken executor for wallet {wallet} before it can trade or settle."
+        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}credential.{wallet}.{notice.revision}"
+        alert_type: AlertType = "critical_system_error"
+    else:
+        title = "Kraken order ID could not be stored"
+        body = (
+            f"Kraken accepted order {client_id}, but Snapper could not store its Kraken order ID."
+        )
+        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}order_id.{client_id}"
+        alert_type = "order_unknown"
+        payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
+    return [
+        AlertEventInsertRow(
+            user_public_id=user_id,
+            alert_type=alert_type,
+            priority="high",
+            is_safety_critical=True,
+            title=title,
+            body=body,
+            payload=payload,
+            dedup_key=dedup_key,
+            source_topic=LIVE_WALLET_SAFETY_TOPIC,
+        )
+        for user_id in await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
+    ]
 
 
 async def build_stalled_fill_alert_rows(
@@ -23,11 +81,11 @@ async def build_stalled_fill_alert_rows(
     """Build the missing pages for every filled order that waited too long.
 
     Args:
-        repo: Repository for the reservation, recipient and dedup reads.
+        repo: Repository for the reservation and recipient reads.
         now: Entry-boundary timestamp of the scan.
 
     Returns:
-        One row per administrator and stalled order that was not paged yet.
+        One candidate per administrator and stalled order. The sidecar claims each identity.
     """
     async with repo.session() as session:
         stalled = await stalled_wallet_fills(session, now - STALLED_FILL_AFTER)
@@ -36,12 +94,8 @@ async def build_stalled_fill_alert_rows(
     recipients = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
     rows: list[AlertEventInsertRow] = []
     for fill in stalled:
-        dedup_key = f"live_wallet_fill.{fill.client_id}"
+        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}fill.{fill.client_id}"
         for user_id in recipients:
-            if await check_dedup_since(
-                repo=repo, user_public_id=user_id, dedup_key=dedup_key, since=fill.reported_at
-            ):
-                continue
             rows.append(
                 AlertEventInsertRow(
                     user_public_id=user_id,
