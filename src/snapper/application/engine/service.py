@@ -402,7 +402,7 @@ class TradingEngineService:
         self.order_in_flight = False
         self.last_sizing_refusal_reason = None
         self._pending_client_order_id: str | None = None
-        self._pending_booked_quantity = Decimal(0)
+        self.booked_by_order: OrderedDict[str, Decimal] = OrderedDict()
         self.pending_terminal_quantity: float | None = None
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
         self._in_flight_since: float | None = None
@@ -458,7 +458,6 @@ class TradingEngineService:
         if previous == value:
             return
         self._pending_client_order_id = value
-        self._pending_booked_quantity = Decimal(0)
         self.pending_terminal_quantity = None
         listener = getattr(self, "pending_coid_listener", None)
         if listener is not None:
@@ -541,7 +540,7 @@ class TradingEngineService:
                     self.pending_client_order_id,
                     self.instrument,
                     elapsed,
-                    self._pending_booked_quantity,
+                    self.booked_by_order.get(self.pending_client_order_id or "", Decimal(0)),
                     terminal_quantity,
                 )
             logger.warning(
@@ -650,19 +649,33 @@ class TradingEngineService:
             self.entry_price = (
                 old_abs * self.entry_price + position_size * fill.last_price
             ) / new_abs
+        self._count_booked_quantity(fill)
         if fill.client_order_id == self.pending_client_order_id:
-            self._book_pending_fill(fill)
+            self._settle_pending_fill(fill)
         return True
 
-    def _book_pending_fill(self, fill: ExecutionData) -> None:
-        """Track the gross delta actually booked, including fills received before a terminal."""
+    def _count_booked_quantity(self, fill: ExecutionData) -> None:
+        """Remember the gross quantity booked for each live order.
+
+        The count outlives the in-flight guard: an order can be released
+        and adopted again, and its terminal then still reports the fills
+        booked before. The oldest orders are dropped beyond 10,000.
+        """
+        if self.exchange == ExchangeEnum.PAPER or not is_positive_finite(fill.last_size):
+            return
+        booked = self.booked_by_order.pop(fill.client_order_id, Decimal(0))
+        self.booked_by_order[fill.client_order_id] = booked + Decimal(str(fill.last_size))
+        if len(self.booked_by_order) > 10_000:
+            self.booked_by_order.popitem(last=False)
+
+    def _settle_pending_fill(self, fill: ExecutionData) -> None:
+        """Clear the guard once the order is complete or its terminal quantity is booked."""
         quantity = self.pending_terminal_quantity
-        if self.exchange != ExchangeEnum.PAPER and is_positive_finite(fill.last_size):
-            self._pending_booked_quantity += Decimal(str(fill.last_size))
         if quantity is None:
             complete = fill.status == FillStatusEnum.FILLED
         else:
-            complete = covers_fill_quantity(float(self._pending_booked_quantity), quantity)
+            booked = self.booked_by_order.get(fill.client_order_id, Decimal(0))
+            complete = covers_fill_quantity(float(booked), quantity)
         if complete:
             self.clear_pending_intent(fill.client_order_id)
 
@@ -683,7 +696,8 @@ class TradingEngineService:
         if client_order_id != self.pending_client_order_id:
             return False
         quantity = max(self.pending_terminal_quantity or 0.0, reported_quantity or 0.0)
-        if covers_fill_quantity(float(self._pending_booked_quantity), quantity):
+        booked = self.booked_by_order.get(client_order_id, Decimal(0))
+        if covers_fill_quantity(float(booked), quantity):
             return False
         if self.pending_terminal_quantity is None:
             self._in_flight_since = time.monotonic()
@@ -692,7 +706,7 @@ class TradingEngineService:
                 "(booked {}, venue reported {})",
                 client_order_id,
                 self.instrument,
-                self._pending_booked_quantity,
+                booked,
                 quantity,
             )
         self.pending_terminal_quantity = quantity

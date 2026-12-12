@@ -6828,6 +6828,70 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
         assert not engine.order_in_flight
 
 
+@pytest.mark.asyncio
+async def test_recovered_working_order_keeps_its_booked_quantity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a cancel after a restart does not wait for fills booked before it.
+
+    Given: A working order whose partial fill was booked before the restart,
+    When: The order is recovered without a terminal and then cancelled,
+    Then: Its reported quantity counts as booked, and a larger one still holds.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    fill = _make_fill(side="sell", last_size=0.25, size=0.25, fee=0.0, status="partial")
+    assert fill.trade_id
+    engine.seen_exec_ids[fill.trade_id] = None
+    repo.get_order_lifecycle_events.return_value = [coord._live_fill_event(fill, engine)]
+    order = cast(
+        OrderRow,
+        {
+            "client_order_id": fill.client_order_id,
+            "exchange_order_id": fill.exchange_order_id,
+            "exchange": fill.exchange,
+        },
+    )
+    coord._load_active_orders_for_recovery = AsyncMock(return_value=[order])
+    coord._recover_active_order_row = AsyncMock(
+        side_effect=lambda *_: coord._mark_order_in_flight(engine, fill.client_order_id)
+    )
+    await coord._recover_active_orders(datetime.now(UTC))
+    assert engine.order_in_flight
+    assert engine.pending_terminal_quantity is None
+    assert not engine.hold_terminal_fill(fill.client_order_id, 0.25)
+    assert engine.hold_terminal_fill(fill.client_order_id, 0.5)
+
+
+def test_adopted_order_keeps_its_booked_quantity() -> None:
+    """Verify releasing and adopting an order again keeps its booked fills.
+
+    Given: An order with one fill booked while armed and one while released,
+    When: The order is adopted again and its terminal reports both fills,
+    Then: Nothing is left to wait for, and old orders are dropped from memory.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    assert engine.rearm_pending_intent("order-123")
+    fill = _make_fill(last_size=0.25, size=0.5, fee=0.0, status="partial")
+    assert engine.apply_fill(fill)
+    assert engine.clear_pending_intent("order-123")
+    assert engine.apply_fill(fill.model_copy(update={"trade_id": "released"}))
+    assert engine.rearm_pending_intent("order-123")
+    assert not engine.hold_terminal_fill("order-123", 0.5)
+    assert engine.hold_terminal_fill("order-123", 0.75)
+    engine.booked_by_order.update({f"old-{index}": Decimal(1) for index in range(9_999)})
+    later = fill.model_copy(update={"trade_id": "later", "client_order_id": "order-456"})
+    assert engine.apply_fill(later)
+    assert len(engine.booked_by_order) == 10_000
+    assert "order-123" not in engine.booked_by_order
+
+
 def test_terminal_fill_hold_compares_futures_contracts() -> None:
     """Verify the terminal comparison uses the original futures contract count.
 

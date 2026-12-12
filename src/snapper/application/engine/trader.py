@@ -3444,7 +3444,12 @@ class TraderCoordinator(RegisterableProcess):
     def _restore_terminal_fill_hold(
         self, order: OrderRow, events: list[VenueEventRow], now: datetime
     ) -> None:
-        """Recover the original terminal deadline and count only replayed fill deltas."""
+        """Restore the order's booked quantity, then any hold its terminal still needs.
+
+        The quantity is restored for a working order too. Its later cancel
+        reports the fills from before the restart, and they must not look
+        unbooked.
+        """
         client_id = order["client_order_id"]
         engine = self._find_engine_by_pending_client_order_id(client_id)
         if engine is None:
@@ -3456,6 +3461,10 @@ class TraderCoordinator(RegisterableProcess):
             and event["shard_key"] == engine._shard_key
             and event["wallet_public_id"] == engine.wallet_public_id
         ]
+        engine.booked_by_order[client_id] = max(
+            engine.booked_by_order.get(client_id, Decimal(0)),
+            self._recovered_order_booked_quantity(engine, scoped),
+        )
         terminal = next(
             (
                 event
@@ -3468,7 +3477,6 @@ class TraderCoordinator(RegisterableProcess):
         if terminal is None:
             return
         self._retire_rearmable_cid(client_id)
-        engine._pending_booked_quantity = self._recovered_order_booked_quantity(engine, scoped)
         if engine.hold_terminal_fill(client_id, terminal["cum_fill_size"]):
             elapsed = max(0.0, (now - terminal["received_at"]).total_seconds())
             engine._in_flight_since = time.monotonic() - elapsed
