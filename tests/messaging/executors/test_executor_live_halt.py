@@ -357,6 +357,29 @@ async def test_order_published_before_the_stop_is_refused_after_it(
     assert not executor._live_halt_retry_tasks
 
 
+@pytest.mark.parametrize("exchange", ["walutomat", "kraken_futures"])
+async def test_unfenced_executor_refuses_live_submit(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    exchange: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse an unfenced executor before it can call its client.
+
+    Given: A queued order and a released latch.
+    When: An executor without a fenced claim receives the order.
+    Then: The client sees no submit and no reduction retry is scheduled.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    monkeypatch.setattr(executor, "_get_exchange_name", lambda: exchange)
+    with pytest.raises(LiveSubmitRefusalError, match="live_halt_unfenced_venue"):
+        await executor._require_live_halt_clear(order, exchange)
+    await executor._process_order(order.model_copy(update={"exchange": exchange}))
+    venue.create_order.assert_not_awaited()
+    assert not executor._live_halt_retry_tasks
+
+
 async def _drain(executor: _HaltExecutor) -> None:
     """Run every held reduction until it is sent or refused."""
     while executor._live_halt_retry_tasks:

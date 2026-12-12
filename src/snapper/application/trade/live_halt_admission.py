@@ -28,6 +28,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import LIVE_HALT_UNFENCED_VENUE
 from snapper.core.live_halt_risk import PositionProduct
 from snapper.core.live_halt_risk import ReductionEvidence
 from snapper.core.live_halt_risk import ReductionVerdict
@@ -88,6 +89,19 @@ def may_only_reduce(order: LiveHaltOrder) -> bool:
     return order.side == "sell" and order.leverage is None
 
 
+def require_fenced_venue(exchange: str) -> None:
+    """Restrict live submissions to venues with a transactional latch check.
+
+    Args:
+        exchange: Live exchange selected for execution.
+
+    Raises:
+        LiveSubmitRefusalError: The venue has no fenced send claim.
+    """
+    if exchange != ExchangeEnum.KRAKEN:
+        raise LiveSubmitRefusalError(LIVE_HALT_UNFENCED_VENUE)
+
+
 async def require_live_halt_admission(repository: Repository, order: LiveHaltOrder) -> bool:
     """Admit a live order unless the latch is set and the order is no proven reduction.
 
@@ -107,6 +121,7 @@ async def require_live_halt_admission(repository: Repository, order: LiveHaltOrd
     """
     if order.exchange == ExchangeEnum.PAPER:
         return False
+    require_fenced_venue(order.exchange)
     try:
         async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
             async with repository.session() as session:
@@ -134,6 +149,9 @@ async def require_fenced_live_halt_admission(session: AsyncSession, order: LiveH
     Raises:
         LiveSubmitRefusalError: With the codes of :func:`require_live_halt_admission`.
     """
+    if order.exchange == ExchangeEnum.PAPER:
+        return
+    require_fenced_venue(order.exchange)
     try:
         state = await read_fenced_live_halt(session)
         verdict = await _order_verdict(session, order) if state.latched else None

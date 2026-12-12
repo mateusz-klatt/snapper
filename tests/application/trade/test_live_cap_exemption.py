@@ -3,6 +3,9 @@
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -14,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import TradingEngineService
+from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
@@ -23,6 +27,8 @@ from snapper.application.trade.live_cap_exemption import read_reduction_cap_exem
 from snapper.application.trade.live_cap_exemption import reduction_cap_exemption_enabled
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
@@ -42,6 +48,11 @@ from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
+from tests.helpers.live_halt import set_live_mode
+from tests.helpers.live_halt import stop
+from tests.strategies import test_heartbeat_consult_live as heartbeat
+from tests.strategies.test_heartbeat_consult_live import _approved_outcome
+from tests.strategies.test_heartbeat_consult_live import _Harness
 
 _SELL = LiveHaltOrder("kraken", HALT_WALLET, "sell", 1, instrument_public_id=HALT_INSTRUMENT)
 _REFUSAL = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
@@ -224,24 +235,7 @@ async def test_strategy_close_may_exceed_its_quantity_cap(
     await seed_position(halt_repo, durable_position)
     if setting is not None:
         await seed_cap_reduction_exemption(halt_repo, setting)
-    publisher = MagicMock(spec=MessagePublisher)
-    publisher.tracker = MagicMock(spec=SequenceTracker)
-    engine = TradingEngineService(
-        HALT_MARKET,
-        publisher,
-        exchange=ExchangeEnum.KRAKEN,
-        wallet_public_id=HALT_WALLET,
-        repository=halt_repo,
-        outbox=MagicMock(spec=OutboxDispatcher),
-        instrument_specs={
-            HALT_MARKET: {
-                "public_id": HALT_INSTRUMENT,
-                "lot_size": 1e-8,
-                "quantity_unit": "base_asset",
-                "native_order_quantity_unit": "base_asset",
-            }
-        },
-    )
+    engine = _cap_engine(halt_repo)
     engine.position_qty = 1.0
     policy = LiveStrategyOrderPolicy(
         strategy_name="trend",
@@ -261,3 +255,75 @@ async def test_strategy_close_may_exceed_its_quantity_cap(
     assert [(a["cap"], a["side"], a["quantity"]) for a in audits] == [
         ("quantity exceeds live strategy cap", "sell", "1.0")
     ]
+
+
+def _cap_engine(halt_repo: SQLAlchemyRepository) -> TradingEngineService:
+    """Bind the engine to the same live instrument as the durable proof."""
+    publisher = MagicMock(spec=MessagePublisher)
+    publisher.tracker = MagicMock(spec=SequenceTracker)
+    return TradingEngineService(
+        HALT_MARKET,
+        publisher,
+        exchange=ExchangeEnum.KRAKEN,
+        wallet_public_id=HALT_WALLET,
+        repository=halt_repo,
+        outbox=MagicMock(spec=OutboxDispatcher),
+        instrument_specs={
+            HALT_MARKET: {
+                "public_id": HALT_INSTRUMENT,
+                "lot_size": 1e-8,
+                "quantity_unit": "base_asset",
+                "native_order_quantity_unit": "base_asset",
+            }
+        },
+    )
+
+
+async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 3% exit closes the recorded lot even if another lot arrives before sizing.
+
+    Given: A recorded lot, enabled live mode and a latched halt.
+    When: Price falls by 3% and the wallet grows before sizing.
+    Then: The admitted and audited exit covers only the recorded lot.
+    """
+    monkeypatch.setattr(heartbeat, "_OPEN_AT", datetime.now(UTC) - timedelta(hours=1))
+    monkeypatch.setattr(heartbeat, "_INSTRUMENT", HALT_MARKET)
+    harness = _Harness(monkeypatch, _approved_outcome(), heartbeat._config(outputs=[HALT_MARKET]))
+    await harness.enter(fill=False)
+    harness.wallet.hold(average_price=51000.0, instrument=HALT_MARKET)
+    await seed_position(halt_repo, 0.0008)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await set_live_mode(halt_repo, "enabled")
+    assert (await stop(halt_repo)).state.latched
+    harness.wallet.price = 49470.0
+    await harness.check()
+    assert harness.emit.await_args is not None
+    signal = harness.emit.await_args.args[0]
+    assert signal.strength == 0 and signal.max_close_base_qty == Decimal("0.0004")
+    engine = _cap_engine(halt_repo)
+    engine.position_qty = 0.0008
+    policy = LiveStrategyOrderPolicy(
+        strategy_name="heartbeat",
+        wallet_public_id=HALT_WALLET,
+        operator_public_id="operator",
+        max_order_base_qty=Decimal("0.0002"),
+        registry_name="heartbeat_consult_live",
+        order_base_qty=Decimal("0.0002"),
+    )
+    prepared = await prepare_configured_strategy_order(
+        engine, signal.strength, signal.price, policy, signal.max_close_base_qty
+    )
+    assert prepared is not None and not isinstance(prepared.quantity, float)
+    assert prepared.quantity.base_amount == signal.max_close_base_qty
+    order = replace(_SELL, quantity=prepared.quantity.serialized, side=prepared.side)
+    assert await require_live_halt_admission(halt_repo, order)
+    async with halt_repo.session() as session:
+        await require_fenced_live_halt_admission(session, order)
+    with patch.object(engine, "_persist_strategy_order", AsyncMock(return_value="exit")):
+        assert (
+            await engine.execute_desired_units(0, signal.price, policy=policy, prepared=prepared)
+            == "exit"
+        )
+    assert [row["quantity"] for row in await _audits(halt_repo)] == ["0.0004"]

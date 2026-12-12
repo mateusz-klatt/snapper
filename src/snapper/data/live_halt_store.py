@@ -24,6 +24,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import PositionProduct
+from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Instrument
@@ -357,7 +358,8 @@ async def committed_same_side_quantity(
 
     A non-terminal order counts at its full quantity, even when part of it is
     already filled. An order that ended inside the settlement window, or that
-    the venue reported filled after the position's last consumed event, counts
+    the venue reported filled after the position's last consumed event, or
+    a cancelled order with a positive terminal total, counts
     for the part of its fill that no durable fill row explains yet.
 
     Args:
@@ -374,7 +376,17 @@ async def committed_same_side_quantity(
             VenueEvent.client_order_id == TradeCommand.client_order_id,
             VenueEvent.wallet_public_id == scope.wallet_public_id,
             VenueEvent.event_type == _TERMINAL_EVENT,
-            VenueEvent.id > scope.consumed_event_id,
+            or_(
+                and_(
+                    TradeCommand.status == TradeCommandStatusEnum.FILLED.value,
+                    VenueEvent.id > scope.consumed_event_id,
+                ),
+                and_(
+                    TradeCommand.status == TradeCommandStatusEnum.CANCELLED.value,
+                    VenueEvent.cum_fill_size > 0,
+                ),
+            ),
+            where_open_version(VenueEvent),
         )
         .exists()
     )
@@ -384,7 +396,7 @@ async def committed_same_side_quantity(
         or_(
             TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
             TradeCommand.timestamp >= now - SETTLEMENT_WINDOW,
-            and_(TradeCommand.status == TradeCommandStatusEnum.FILLED.value, reported_filled),
+            reported_filled,
         ),
     )
     if scope.exclude_client_order_id:
@@ -427,7 +439,7 @@ async def _unsettled_quantity(session: AsyncSession, command: TradeCommand) -> D
     ]
     expected = max(reported) if reported else Decimal(str(command.quantity))
     missing = expected - recorded
-    return missing if missing > _QUANTITY_TOLERANCE else Decimal(0)
+    return missing if missing > 0 and not within_close_noise(recorded, expected) else Decimal(0)
 
 
 async def working_live_orders(

@@ -211,6 +211,29 @@ async def test_old_filled_sibling_counts_when_its_terminal_is_newer_than_the_pos
     assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
+@pytest.mark.parametrize("partial", [1.0, 1e-10])
+async def test_old_cancel_with_unbooked_fill_survives_watermark(
+    halt_repo: SQLAlchemyRepository,
+    partial: float,
+) -> None:
+    """Keep the partial fill claimed even after an unrelated fill advances the watermark.
+
+    Given: An old cancellation reports a partial fill.
+    When: The watermark advances before the missing fill arrives.
+    Then: The claim persists until the position includes that fill.
+    """
+    await seed_position(halt_repo, 2)
+    terminal = halt_event("old", side="sell", event_type="order_terminal", total=partial)
+    await add_rows(halt_repo, halt_order("old", status="cancelled", quantity=2), terminal)
+    await _project(halt_repo, 2, terminal.id)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=2)) == LIVE_HALT_REDUCTION_UNPROVEN
+    fill = halt_event("old", side="sell", size=partial)
+    await add_rows(halt_repo, fill)
+    await _project(halt_repo, 2 - partial, fill.id)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=2 - partial)) is None
+
+
 async def test_cancelled_sibling_counts_until_its_partial_fill_is_explained(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
@@ -254,19 +277,19 @@ async def test_refused_sibling_without_venue_evidence_claims_nothing(
     assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
-async def test_futures_reduction_needs_the_venue_flag(halt_repo: SQLAlchemyRepository) -> None:
-    """Require the reduce-only flag on a venue that offers it.
+async def test_futures_reduction_needs_a_fenced_claim(halt_repo: SQLAlchemyRepository) -> None:
+    """Refuse even a flagged reduction without a fenced claim.
 
     Given: A futures long of one and a set latch.
     When: A sell arrives with and without the flag.
-    Then: Only the flagged sell passes.
+    Then: Neither may pass.
     """
     await seed_position(halt_repo, 1, exchange="kraken_futures")
     await stop(halt_repo)
     plain = replace(_SELL, exchange="kraken_futures")
     assert not may_only_reduce(plain)
-    assert await _refusal(halt_repo, plain) == LIVE_HALT_LATCHED
-    assert await _refusal(halt_repo, replace(plain, reduce_only=True)) is None
+    assert await _refusal(halt_repo, plain) == "live_halt_unfenced_venue"
+    assert await _refusal(halt_repo, replace(plain, reduce_only=True)) == "live_halt_unfenced_venue"
 
 
 async def test_duplicate_position_rows_are_unproven() -> None:
@@ -295,7 +318,7 @@ async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyR
     assert await _refusal(halt_repo, _SELL) == LIVE_HALT_STATE_UNAVAILABLE
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
         await require_live_halt_released(halt_repo)
-    await require_live_halt_admission(halt_repo, replace(_SELL, exchange="paper"))
+    assert await _refusal(halt_repo, replace(_SELL, exchange="paper")) is None
 
 
 def _evidence(
@@ -329,3 +352,31 @@ def test_reduction_verdict(
     Then: Only a proven reduction passes and uncertain evidence stays unproven.
     """
     assert reduction_verdict(side, Decimal(quantity), "cash", evidence) == expected
+
+
+def test_float_close_noise() -> None:
+    """Allow projection noise for a full close and shared closes but never an extra lot.
+
+    Given: A projected sum just below eight tenths.
+    When: The close claims the whole lot alone or with a sibling.
+    Then: Only float noise is tolerated.
+    """
+    evidence = ReductionEvidence(Decimal(str(0.1 + 0.7)), "cash", Decimal(0))
+    assert reduction_verdict("sell", Decimal("0.8"), "cash", evidence) == "reduces"
+    shared = replace(evidence, committed_same_side=Decimal("0.1"))
+    assert reduction_verdict("sell", Decimal("0.7"), "cash", shared) == "reduces"
+    assert reduction_verdict("sell", Decimal("0.8000000001"), "cash", evidence) == "increases"
+    assert reduction_verdict("sell", Decimal("0.7000000001"), "cash", shared) == "unproven"
+
+
+@pytest.mark.parametrize("venue", ["walutomat", "kraken_futures"])
+async def test_unfenced_venue_is_refused_even_when_released(
+    halt_repo: SQLAlchemyRepository, venue: str
+) -> None:
+    """Block both admission paths even before a stop.
+
+    Given: A venue without a transactional send claim.
+    When: A new order reaches either admission path.
+    Then: Both refuse it with the unfenced venue code.
+    """
+    assert await _refusal(halt_repo, replace(_SELL, exchange=venue)) == "live_halt_unfenced_venue"

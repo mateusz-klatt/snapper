@@ -60,6 +60,7 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade.live_halt_admission import require_fenced_venue
 from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
@@ -138,6 +139,7 @@ class LiveOrderProbe:
         Returns:
             The venue's response to the admitted order.
         """
+        require_fenced_venue(exchange)
         try:
             async with asyncio.timeout(5):
                 instrument_id = await self.repository.get_instrument_public_id_by_symbol(
@@ -161,10 +163,7 @@ class LiveOrderProbe:
             request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
         )
         try:
-            if exchange == "kraken":
-                placed = await self._submit_kraken(client, prepared, credential)
-            else:
-                placed = await client.create_order(prepared)
+            placed = await self._submit_kraken(client, prepared, credential)
         except OrderLimitPriceUnconfirmedError as exc:
             raise OrderNotionalWireBoundError(str(exc)) from exc
         await self._cancel_if_stopped(client, placed)

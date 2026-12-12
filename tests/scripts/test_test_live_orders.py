@@ -1402,7 +1402,7 @@ async def test_direct_runner_cannot_submit_without_operator_policy() -> None:
     client.create_order.assert_not_awaited()
 
 
-@pytest.mark.parametrize("exchange", ["kraken", "walutomat"])
+@pytest.mark.parametrize("exchange", ["kraken"])
 async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
     exchange: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1433,17 +1433,25 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
     client.create_order.assert_awaited_once()
 
 
-async def test_probe_is_cancelled_when_a_stop_lands_during_its_send() -> None:
+async def test_probe_is_cancelled_when_a_stop_lands_during_its_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Close the gap between the probe's latch check and the venue's answer.
 
     Given: A probe whose send is under way when live trading stops.
     When: The venue accepts the order.
     Then: The probe cancels it at once and reports the stop.
     """
-    policy, repository, _ = _probe_policy("walutomat")
+    policy, repository, _ = _probe_policy()
     scalars = repository.session.return_value.__aenter__.return_value.scalars
     placed = MagicMock(id="venue-1", symbol="BTC-EUR")
-    client = AsyncMock(spec=ExchangeClientBase)
+    client = AsyncMock(spec=KrakenExchangeClient)
+    credential = CredentialVersion(
+        "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+    )
+    monkeypatch.setattr(
+        KrakenWalletAdmission, "submit", AsyncMock(side_effect=_probe_transport(client))
+    )
 
     async def place(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
         """Commit the stop while the request is on the wire."""
@@ -1452,7 +1460,7 @@ async def test_probe_is_cancelled_when_a_stop_lands_during_its_send() -> None:
 
     client.create_order.side_effect = place
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
-        await policy.submit("walutomat", client, _probe_request())
+        await policy.submit("kraken", client, _probe_request(), credential=credential)
     client.cancel_order.assert_awaited_once_with("venue-1", "BTC-EUR")
 
 
@@ -1745,3 +1753,18 @@ async def test_repeating_one_scenario_never_reuses_a_correlation_id(
     assert len(ids) == 2
     assert all(is_uuid7(value) for value in ids)
     assert len(set(ids)) == 2
+
+
+@pytest.mark.parametrize("venue", ["walutomat", "kraken_futures"])
+async def test_probe_blocks_unfenced_venue(venue: str) -> None:
+    """Refuse the probe before sending any live request.
+
+    Given: The selected venue lacks a fenced send claim.
+    When: The probe tries to submit.
+    Then: It fails with a stable reason before the venue call.
+    """
+    policy, _, _ = _probe_policy(venue)
+    client = AsyncMock(spec=ExchangeClientBase)
+    with pytest.raises(LiveSubmitRefusalError, match="live_halt_unfenced_venue"):
+        await policy.submit(venue, client, _probe_request())
+    client.create_order.assert_not_awaited()

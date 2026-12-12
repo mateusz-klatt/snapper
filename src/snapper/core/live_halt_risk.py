@@ -24,16 +24,21 @@ refused.
 
 from dataclasses import dataclass
 from decimal import Decimal
+from math import ulp
 from typing import Final
 from typing import Literal
 
+LIVE_HALT_UNFENCED_VENUE: Final = "live_halt_unfenced_venue"
 LIVE_HALT_LATCHED: Final[str] = "live_halt_latched"
 LIVE_HALT_REDUCTION_UNPROVEN: Final[str] = "live_halt_reduction_unproven"
 LIVE_HALT_STATE_UNAVAILABLE: Final[str] = "live_halt_state_unavailable"
 LIVE_HALT_RETRYABLE_CODES: Final[frozenset[str]] = frozenset(
     {LIVE_HALT_REDUCTION_UNPROVEN, LIVE_HALT_STATE_UNAVAILABLE}
 )
-LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {LIVE_HALT_LATCHED}
+LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {
+    LIVE_HALT_LATCHED,
+    LIVE_HALT_UNFENCED_VENUE,
+}
 
 LIVE_HALT_SCOPE: Final[str] = "live"
 """Single latch identity. One latch stops every live wallet and venue."""
@@ -112,6 +117,39 @@ class ReductionEvidence:
     committed_same_side: Decimal
 
 
+_FLOAT_NOISE_MAX_ULPS = 8
+"""Largest float-summation error of a position, in units in the last place.
+
+Every fill adds at most half a unit.
+"""
+
+_FLOAT_NOISE_MAX = Decimal("5e-11")
+"""Absolute ceiling for float noise, half of the tenth decimal.
+
+Kraken keeps spot balances to at most ten decimals, so a larger difference can
+be a real remainder however big the position is.
+"""
+
+
+def within_close_noise(projected: Decimal, target: Decimal) -> bool:
+    """Compare a projected position with the intended whole-lot close.
+
+    Args:
+        projected: Float sum of fills in base units.
+        target: Exact quantity of the close including any siblings.
+
+    Returns:
+        Whether the error fits both the float and absolute noise ceilings.
+    """
+    noise = min(Decimal(ulp(float(target))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
+    return abs(projected - target) <= noise
+
+
+def _exceeds(quantity: Decimal, available: Decimal) -> bool:
+    """Ignore only the float projection error tolerated by live close sizing."""
+    return quantity > available and not within_close_noise(available, quantity)
+
+
 def reduction_verdict(
     side: str, quantity: Decimal, product: PositionProduct, evidence: ReductionEvidence
 ) -> ReductionVerdict:
@@ -135,12 +173,14 @@ def reduction_verdict(
     if quantity <= 0 or side not in ("buy", "sell"):
         return "increases"
     available = evidence.position if side == "sell" else -evidence.position
-    if available <= 0 or quantity > available:
+    if available <= 0 or _exceeds(quantity, available):
         return "increases"
     if evidence.product is None:
         return "unproven"
     if evidence.product != product:
         return "increases"
-    if evidence.committed_same_side < 0 or quantity + evidence.committed_same_side > available:
+    if evidence.committed_same_side < 0 or _exceeds(
+        quantity + evidence.committed_same_side, available
+    ):
         return "unproven"
     return "reduces"

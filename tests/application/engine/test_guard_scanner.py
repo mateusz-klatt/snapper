@@ -646,6 +646,7 @@ async def test_scanner_armed_break_halts_exposed_group_same_cycle(
         atomicity failure is halted immediately, not a cycle later.
     """
     trade_service = TradeService()
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _insert_group(
         _repo,
@@ -2330,6 +2331,7 @@ async def test_sweep_compensating_flattens_terminal_long_leg(
         a reduce-only MARKET sell flatten command for the open qty is emitted.
     """
     outbox = MagicMock()
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     await _scanner(_repo, outbox=outbox)._scan_cycle(_T0)
@@ -2357,6 +2359,7 @@ async def test_sweep_compensating_flattens_short_leg_with_buy(
     Then: a reduce-only MARKET buy flatten is emitted — the flatten side follows
         the signed open qty, not the leg side.
     """
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=-1.0)
     await _scanner(_repo)._scan_cycle(_T0)
@@ -2427,6 +2430,7 @@ async def test_transient_halt_refusal_retries_the_compensation(
     When: Three scan cycles run.
     Then: The first two change nothing for an operator and the third flattens.
     """
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     unavailable = LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE)
@@ -2456,6 +2460,7 @@ async def test_live_halt_blocks_unproven_compensation(
     When: The scanner runs at once and again after its patience has passed.
     Then: It first keeps waiting, then escalates, and never writes a flatten order.
     """
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     await _latch(_repo)
@@ -2680,6 +2685,7 @@ async def test_sweep_compensating_flatten_is_idempotent_across_cycles(
         the leg (compensating) so the second cycle no longer sees it as
         flatten-eligible.
     """
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     scanner = _scanner(_repo)
@@ -3284,3 +3290,27 @@ async def test_sweep_halts_mirror_uses_scope_reason_key(
     assert trade_service.shard_halt_reasons_with_prefix("paired-execution:") == [
         (_BTC_SHARD, _SCOPE_KEY)
     ]
+
+
+def _simulate_fenced_futures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise compensation mechanics assuming the missing venue claim is available."""
+    monkeypatch.setattr(
+        "snapper.application.trade.live_halt_admission.require_fenced_venue", MagicMock()
+    )
+
+
+async def test_unfenced_futures_compensation_requires_operator(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unfenced live venue cannot receive an automatic flatten order.
+
+    Given: An exposed leg needs a futures flatten.
+    When: The scanner evaluates the unfenced venue.
+    Then: It requests manual intervention without creating a submit.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "manual_intervention"
+    assert not await _flatten_commands(_repo, "grp-1")
