@@ -75,6 +75,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
+from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
@@ -2715,6 +2716,8 @@ class TraderCoordinator(RegisterableProcess):
         current_pending = getattr(engine, "pending_client_order_id", None)
         if current_pending is not None:
             self._engines_by_pending_coid.setdefault(current_pending, engine)
+        for client_id in getattr(engine, "pending_intents", ()):
+            self._engines_by_pending_coid.setdefault(client_id, engine)
 
     def _register_projection_identity(self, engine: TradingEngineService) -> None:
         """First-wins truthful-identity registration from engine IDs.
@@ -3479,7 +3482,7 @@ class TraderCoordinator(RegisterableProcess):
         self._retire_rearmable_cid(client_id)
         if engine.hold_terminal_fill(client_id, terminal["cum_fill_size"]):
             elapsed = max(0.0, (now - terminal["received_at"]).total_seconds())
-            engine._in_flight_since = time.monotonic() - elapsed
+            engine.pending_intents[client_id].since = time.monotonic() - elapsed
         else:
             engine.clear_pending_intent(client_id)
 
@@ -3494,7 +3497,7 @@ class TraderCoordinator(RegisterableProcess):
             quantity = event["fill_size"]
             if event["event_type"] != "fill_observed" or not is_positive_finite(quantity):
                 continue
-            aliases = {alias for alias in (event["exec_id"], event["trade_id"]) if alias}
+            aliases = set(fill_aliases(event))
             if not counted.intersection(aliases) and aliases.intersection(engine.seen_exec_ids):
                 booked += Decimal(str(quantity))
             counted.update(aliases)
@@ -4002,9 +4005,7 @@ class TraderCoordinator(RegisterableProcess):
             getattr(engine, "wallet_public_id", "") or "",
         ):
             return False
-        engine.order_in_flight = True
-        engine.pending_client_order_id = client_order_id
-        engine._in_flight_since = time.monotonic()
+        engine.track_pending_intent(client_order_id)
         return True
 
     def _build_position_cycle_insert_row(
@@ -4749,7 +4750,9 @@ class TraderCoordinator(RegisterableProcess):
         if isinstance(self.engines, _EngineRegistry):
             return self._engines_by_pending_coid.get(client_order_id)
         for engine in self.engines.values():
-            if getattr(engine, "pending_client_order_id", None) == client_order_id:
+            current = getattr(engine, "pending_client_order_id", None)
+            intents = getattr(engine, "pending_intents", ())
+            if client_order_id == current or client_order_id in intents:
                 return engine
         return None
 
@@ -4887,9 +4890,10 @@ class TraderCoordinator(RegisterableProcess):
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
+        intents = getattr(engine, "pending_intents", {})
         terminal_wait = (
-            engine.pending_client_order_id == fill.client_order_id
-            and getattr(engine, "pending_terminal_quantity", None) is not None
+            fill.client_order_id in intents
+            and intents[fill.client_order_id].terminal_quantity is not None
         )
         applied = engine.apply_fill(
             engine_fill, contract_size=venue_event.get("linear_contract_size")
@@ -4902,7 +4906,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"(pos={engine.position_qty:.6f}, status={fill.status})"
             )
             await self._sync_fill_to_trade_service(fill, engine, venue_event)
-            if terminal_wait and engine.pending_client_order_id != fill.client_order_id:
+            if terminal_wait and fill.client_order_id not in intents:
                 self._forget_terminal_order_route(fill.client_order_id)
         else:
             logger.info(

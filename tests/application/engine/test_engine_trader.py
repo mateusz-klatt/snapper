@@ -3627,7 +3627,6 @@ class TestClearPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-123"
-        engine._in_flight_since = 100.0
         result = engine.clear_pending_intent("order-123")
         assert result is True
         assert engine.order_in_flight is False
@@ -3638,7 +3637,6 @@ class TestClearPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-456"
-        engine._in_flight_since = 100.0
         result = engine.clear_pending_intent("order-123")
         assert result is False
         assert engine.order_in_flight is True
@@ -3667,7 +3665,7 @@ class TestInFlightTimeout:
         )
         engine.order_in_flight = True
         engine.pending_client_order_id = "old-order"
-        engine._in_flight_since = time.monotonic() - 120.0
+        engine.pending_intents["old-order"].since = time.monotonic() - 120.0
         await engine.execute_desired_units(1.0, current_price=100.0)
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id != "old-order"
@@ -3693,7 +3691,6 @@ class TestInFlightTimeout:
         engine.position_qty = position
         engine.order_in_flight = True
         engine.pending_client_order_id = "active-order"
-        engine._in_flight_since = time.monotonic()
         assert await engine.execute_desired_units(target, current_price=100.0) is None
         assert engine.last_sizing_refusal_reason == "order-in-flight"
         socket.send.assert_not_awaited()
@@ -4171,7 +4168,7 @@ class TestRecovery:
 
         Given: DB with execution and active order for BTC-USD,
         When: _recover_engine_state runs,
-        Then: Engine has order_in_flight=True with fresh _in_flight_since.
+        Then: Engine has order_in_flight=True with a fresh timeout.
         """
         _configure_settings(monkeypatch)
         coord = TraderCoordinator()
@@ -4234,8 +4231,7 @@ class TestRecovery:
         engine = coord.engines["BTC-USD@kraken-live"]
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "c1"
-        assert engine._in_flight_since is not None
-        assert engine._in_flight_since >= before
+        assert engine.pending_intents["c1"].since >= before
 
     @pytest.mark.asyncio
     async def test_recover_no_executions_no_orders(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5896,7 +5892,7 @@ class TestUnknownSubmitGuard:
         )
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-123"
-        engine._in_flight_since = time.monotonic() - 120.0
+        engine.pending_intents["order-123"].since = time.monotonic() - 120.0
         return engine
 
     def test_mark_pending_unknown_matches_current_order(self) -> None:
@@ -5908,9 +5904,9 @@ class TestUnknownSubmitGuard:
         """
         engine = self._make_engine_inflight()
         assert engine.mark_pending_unknown("stale-order") is False
-        assert engine._pending_unknown is False
+        assert engine.pending_intents["order-123"].unknown is False
         assert engine.mark_pending_unknown("order-123") is True
-        assert engine._pending_unknown is True
+        assert engine.pending_intents["order-123"].unknown is True
 
     def test_timeout_holds_guard_while_unknown(self) -> None:
         """The in-flight timeout never clears the guard in UNKNOWN state.
@@ -5968,7 +5964,7 @@ class TestUnknownSubmitGuard:
         engine = self._make_engine_inflight()
         engine.mark_pending_unknown("order-123")
         assert engine.clear_pending_intent("order-123") is True
-        assert engine._pending_unknown is False
+        assert not engine.pending_intents
         assert engine.order_in_flight is False
 
     def test_full_fill_clears_unknown_flag(self) -> None:
@@ -5984,7 +5980,7 @@ class TestUnknownSubmitGuard:
         fill = _make_fill(client_order_id="order-123", status="filled")
         assert engine.apply_fill(fill) is True
         assert engine.order_in_flight is False
-        assert engine._pending_unknown is False
+        assert not engine.pending_intents
 
 
 @pytest.mark.asyncio
@@ -6105,15 +6101,12 @@ class TestRearmPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = False
         engine.pending_client_order_id = None
-        engine._in_flight_since = None
-        engine._pending_unknown = True
         before = time.monotonic()
         assert engine.rearm_pending_intent("adopted-1") is True
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "adopted-1"
-        assert engine._in_flight_since is not None
-        assert engine._in_flight_since >= before
-        assert engine._pending_unknown is False
+        assert engine.pending_intents["adopted-1"].since >= before
+        assert engine.pending_intents["adopted-1"].unknown is False
 
     def test_rearm_never_clobbers_newer_intent(self) -> None:
         """An in-flight engine refuses a re-arm for a different order.
@@ -6125,12 +6118,11 @@ class TestRearmPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-B"
-        engine._in_flight_since = 100.0
-        engine._pending_unknown = False
+        engine.pending_intents["order-B"].since = 100.0
         assert engine.rearm_pending_intent("order-A") is False
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "order-B"
-        assert engine._in_flight_since == pytest.approx(100.0)
+        assert engine.pending_intents["order-B"].since == pytest.approx(100.0)
 
     def test_rearm_exact_match_refreshes_window_only(self) -> None:
         """A live observation of the SAME order refreshes the valve window.
@@ -6144,12 +6136,12 @@ class TestRearmPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "adopted-1"
-        engine._in_flight_since = 100.0
-        engine._pending_unknown = True
+        engine.pending_intents["adopted-1"].since = 100.0
+        engine.pending_intents["adopted-1"].unknown = True
         assert engine.rearm_pending_intent("adopted-1") is True
         assert engine.order_in_flight is True
-        assert engine._in_flight_since != pytest.approx(100.0)
-        assert engine._pending_unknown is True
+        assert engine.pending_intents["adopted-1"].since != pytest.approx(100.0)
+        assert engine.pending_intents["adopted-1"].unknown is True
 
 
 @pytest.mark.asyncio
@@ -6388,7 +6380,6 @@ class TestAdoptedRearmDoubleExposure:
         wire_live_order_backend(engine)
         engine.order_in_flight = True
         engine.pending_client_order_id = "adopted-1"
-        engine._in_flight_since = time.monotonic()
         assert engine.clear_pending_intent("adopted-1") is True
         return engine, socket
 
@@ -6431,7 +6422,7 @@ class TestAdoptedRearmDoubleExposure:
         """
         engine, socket = self._make_real_released_engine()
         assert engine.rearm_pending_intent("adopted-1") is True
-        engine._in_flight_since = time.monotonic() - 120.0
+        engine.pending_intents["adopted-1"].since = time.monotonic() - 120.0
         await engine.execute_desired_units(1.0, current_price=100.0, policy=live_order_policy())
         assert engine._repository is not None
         engine._repository.insert_trade_command.assert_awaited_once()
@@ -6489,13 +6480,12 @@ class TestAdoptedRearmDoubleExposure:
         engine, _socket = self._make_real_released_engine()
         engine.order_in_flight = True
         engine.pending_client_order_id = "adopted-1"
-        engine._in_flight_since = time.monotonic()
         assert engine.mark_pending_unknown("adopted-1") is True
         assert engine.clear_pending_intent("adopted-1") is True
-        assert engine._pending_unknown is False
+        assert not engine.pending_intents
         assert engine.rearm_pending_intent("adopted-1") is True
         assert engine.order_in_flight is True
-        assert engine._pending_unknown is False
+        assert engine.pending_intents["adopted-1"].unknown is False
 
 
 @pytest.mark.asyncio
@@ -6718,7 +6708,9 @@ async def test_live_terminal_waits_for_booked_fill_before_next_signal(
     policy = live_order_policy()
     if timing in {"late", "missing"}:
         assert "order-123" in coord._order_shard_keys
-        engine._in_flight_since = time.monotonic() - engine.IN_FLIGHT_TIMEOUT - 1.0
+        engine.pending_intents["order-123"].since = (
+            time.monotonic() - engine.IN_FLIGHT_TIMEOUT - 1.0
+        )
         await engine.execute_desired_units(0.0, current_price=50000.0, policy=policy)
         submit.assert_not_awaited()
     if timing == "late":
@@ -6757,7 +6749,9 @@ async def test_live_terminal_waits_for_booked_fill_before_next_signal(
         )
         assert "order-123" not in coord._order_shard_keys
     if timing == "missing":
-        engine._in_flight_since = time.monotonic() - engine.TERMINAL_FILL_TIMEOUT - 1.0
+        engine.pending_intents["order-123"].since = (
+            time.monotonic() - engine.TERMINAL_FILL_TIMEOUT - 1.0
+        )
     await engine.execute_desired_units(0.0, current_price=50000.0, policy=policy)
     submit.assert_awaited_once()
     order = submit.await_args.args[0]
@@ -6820,10 +6814,14 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
         )
     await coord._recover_active_orders(now)
     assert engine.order_in_flight is (state in {"missing-fill", "unquantified"})
-    assert engine.pending_terminal_quantity == (0.5 if state == "missing-fill" else None)
+    intent = engine.pending_intents.get(fill.client_order_id)
+    assert (intent.terminal_quantity if intent else None) == (
+        0.5 if state == "missing-fill" else None
+    )
     if state == "missing-fill":
-        assert engine._in_flight_since is not None
-        assert time.monotonic() - engine._in_flight_since == pytest.approx(120.0, abs=1.0)
+        assert time.monotonic() - engine.pending_intents["order-123"].since == pytest.approx(
+            120.0, abs=1.0
+        )
         assert engine.apply_fill(fill.model_copy(update={"trade_id": "unbooked"}))
         assert not engine.order_in_flight
 
@@ -6864,7 +6862,7 @@ async def test_recovered_working_order_keeps_its_booked_quantity(
     )
     await coord._recover_active_orders(datetime.now(UTC))
     assert engine.order_in_flight
-    assert engine.pending_terminal_quantity is None
+    assert engine.pending_intents[fill.client_order_id].terminal_quantity is None
     assert not engine.hold_terminal_fill(fill.client_order_id, 0.25)
     assert engine.hold_terminal_fill(fill.client_order_id, 0.5)
 
@@ -6919,3 +6917,121 @@ def test_terminal_fill_hold_compares_futures_contracts() -> None:
     assert engine.apply_fill(last, contract_size=Decimal("0.001"))
     assert not engine.order_in_flight
     assert engine.position_qty == 12.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_first", [False, True])
+@pytest.mark.parametrize("settle_first", ["live", "terminal", "timeout"])
+async def test_recover_terminal_and_working_order_independently(
+    monkeypatch: pytest.MonkeyPatch, terminal_first: bool, settle_first: str
+) -> None:
+    """Keep the live order and the terminal gap guarded in either recovery order.
+
+    Given: Two active rows on one engine, one with an outstanding terminal fill,
+    When: Either order settles first or the ordinary in-flight window elapses,
+    Then: The other guard survives and its own completion permits the next signal.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    now = datetime.now(UTC)
+    late = _make_fill(status="partial", fee=0.0)
+    working = _make_fill(client_order_id="working", trade_id="working-fill", fee=0.0).model_copy(
+        update={"exchange_order_id": "working-exchange-id"}
+    )
+    rows = [
+        cast(
+            OrderRow,
+            {
+                "client_order_id": fill.client_order_id,
+                "exchange_order_id": fill.exchange_order_id,
+                "exchange": fill.exchange,
+            },
+        )
+        for fill in (late, working)
+    ]
+    repo.get_order_lifecycle_events.return_value = [
+        {
+            **coord._live_fill_event(late, engine),
+            "event_type": "order_terminal",
+            "fill_size": None,
+            "received_at": now - timedelta(seconds=120),
+        }
+    ]
+    coord._load_active_orders_for_recovery = AsyncMock(
+        return_value=rows if terminal_first else rows[::-1]
+    )
+    coord._recover_active_order_row = AsyncMock(
+        side_effect=lambda row, *_: coord._mark_order_in_flight(engine, row["client_order_id"])
+    )
+    coord._sync_fill_to_trade_service = AsyncMock()
+    topic = "orders.events.kraken.BTC-USD.executed"
+    await coord._recover_active_orders(now)
+    if settle_first == "timeout":
+        monkeypatch.setattr(time, "monotonic", lambda start=time.monotonic(): start + 61.0)
+        engine._check_in_flight_timeout()
+    else:
+        await coord._handle_execution_fill(topic, working if settle_first == "live" else late)
+    assert engine.order_in_flight
+    await coord._handle_execution_fill(topic, working if settle_first == "terminal" else late)
+    assert not engine.order_in_flight
+    assert late.client_order_id not in coord._order_shard_keys
+
+
+def test_recover_idless_fill_counts_only_seen_fallback_once() -> None:
+    """Match the id-less replay key when counting a recovered partial fill.
+
+    Given: One booked id-less fill and another absent from the checkpoint,
+    When: Recovery encounters duplicate observations of the booked fill,
+    Then: The terminal only waits for the genuinely unbooked amount.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    fill = _make_fill(trade_id=None, last_size=0.25, size=0.25, fee=0.0, status="partial")
+    assert engine.apply_fill(fill)
+    engine.booked_by_order.clear()
+    row = TraderCoordinator._live_fill_event(fill, engine)
+    unseen = TraderCoordinator._live_fill_event(
+        fill.model_copy(update={"last_price": 49999.0}), engine
+    )
+    assert TraderCoordinator._recovered_order_booked_quantity(
+        engine, [row, row, unseen]
+    ) == Decimal("0.25")
+
+
+def test_recovered_routes_survive_repeat_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep routes in sync across repeated recovery, replacements and removal.
+
+    Given: A recovered guard waiting for fills,
+    When: Recovery repeats and another working id is registered,
+    Then: The original deadline and both routes survive until individually cleared.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    coord.engines["live-btc"] = engine
+    engine.pending_client_order_id = "stale"
+    engine.pending_client_order_id = "old"
+    assert coord._find_engine_by_pending_client_order_id("stale") is None
+    engine.pending_client_order_id = None
+    assert coord._find_engine_by_pending_client_order_id("old") is None
+    assert coord._mark_order_in_flight(engine, "terminal")
+    assert engine.hold_terminal_fill("terminal", 0.5)
+    since = engine.pending_intents["terminal"].since
+    assert coord._mark_order_in_flight(engine, "working")
+    assert coord._mark_order_in_flight(engine, "terminal")
+    assert engine.pending_intents["terminal"].since == since
+    coord._engines_by_pending_coid.clear()
+    coord._register_engine_pending_lookup(engine)
+    assert coord._find_engine_by_pending_client_order_id("working") is engine
+    assert coord._find_engine_by_pending_client_order_id("terminal") is engine
+    coord.engines = {"live-btc": engine}
+    assert coord._find_engine_by_pending_client_order_id("terminal") is engine
+    assert engine.clear_pending_intent("terminal")
+    assert "terminal" not in coord._engines_by_pending_coid
+    assert coord._find_engine_by_pending_client_order_id("terminal") is None
+    assert engine.pending_client_order_id == "working"

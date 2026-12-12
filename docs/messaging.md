@@ -226,8 +226,8 @@ When a stream cancellation or expiry is held for retry, the executor leaves
 the `Order` row non-terminal, skips the stream terminal publish, and keeps the
 order tracked. On executors that recheck disappeared orders, the next
 reconciliation cycle (about 60 s) can record the evidence and publish the
-stream terminal to release the engine's in-flight guard. Once evidence is
-recorded, the executor attempts the `Order` row update before publishing.
+stream terminal. Once evidence is recorded and any reported fills have
+been published, the executor attempts the `Order` row update.
 If the update fails, the executor still publishes and keeps the order tracked
 so reconciliation can retry the update. After a successful publish, later
 attempts to update that row skip the publish. After a restart that loses the
@@ -1497,8 +1497,7 @@ was already recorded. Before observing native inventory, Kraken Futures
 reconciliation retries locally retained cancel confirmations and stream
 terminals whose evidence was recorded. On restart it parks active orders
 because inventory absence alone cannot establish terminal status.
-The executor still publishes `CANCELLED` on the cancel-result topic so the
-engine releases its in-flight guard on the venue confirmation. A held
+The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
 if an order has a database row and the exchange client lacks a repository or
@@ -1508,6 +1507,19 @@ missing from the open-order snapshot and publishes any trailing fills it finds.
 If the stream path already sent a terminal notification, re-entry skips that
 publish. The row stays active for recovery after the configuration is repaired
 and the executor restarts.
+
+For live orders outside the one-shot journal, `cancelled` and `expired`
+events can include `cumulative_filled_quantity` in venue units. Deploy
+readers before live executors because readers validate the payload strictly.
+The executor uses the highest quantity reported by REST or the stream.
+The engine admits new orders once each outstanding order has settled.
+An already booked cumulative adds no delay. For a missing fill, the engine
+keeps that order's guard for up to 420 seconds. The executor keeps the row
+active for late stream fills and reconciliation, then projects the terminal
+status without repeating a successful notification. If the gap persists,
+the executor closes tracking on the first reconciliation after the deadline.
+Both processes log an error on timeout. Check the position against venue
+fill history before relying on its accuracy.
 
 Before the venue order-placement call, each submit passes the pre-placement
 safety checks. The duplicate-submit guard drops outbox replays of an
