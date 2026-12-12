@@ -23,6 +23,7 @@ price moves can take the positions above it.
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
@@ -45,6 +46,13 @@ LIVE_WALLET_EXIT_NOT_COVERED = "live_wallet_exit_not_covered"
 
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""
+
+SETTLEMENT_CASH = frozenset({SETTLEMENT_CURRENCY, f"{SETTLEMENT_CURRENCY}.HOLD"})
+"""Balances that are settlement cash.
+
+Kraken's public asset list names ``EUR.HOLD`` as its own EUR currency row but does
+not document what puts funds there. Whatever the hold is, the balance is EUR.
+"""
 
 ORDER_DEADLINE = timedelta(seconds=30)
 """How long after the send claim Kraken may still accept the order.
@@ -251,12 +259,22 @@ class WalletMarginSize:
 
 
 @dataclass(frozen=True)
+class WalletSpotTotals:
+    """Spot balances by currency, and the reason for each one that is not usable."""
+
+    held: dict[str, Decimal]
+    unresolved: dict[str, str]
+
+
+@dataclass(frozen=True)
 class WalletEvidence:
     """Account quantities and the complete open order set from one read."""
 
     inventory: dict[str, Decimal]
     margin: dict[str, WalletMarginSize]
     orders: tuple[WalletVenueOrder, ...] = ()
+    unresolved: dict[str, str] = field(default_factory=dict)
+    """Why the balance of an asset is unknown. It is not in the inventory and not zero."""
 
     def held(self, holding: tuple[str, str]) -> Decimal:
         """Read the size of one reducible holding.
@@ -289,6 +307,8 @@ class WalletEvidence:
         stale position in two reads, both requested after the settlement delay.
         Each further pair of such reads can release one more order.
 
+        An asset whose own balance is unresolved never agrees.
+
         Args:
             other: The snapshot taken immediately before or after this one.
             terms: Terms of the settled order.
@@ -297,6 +317,8 @@ class WalletEvidence:
             Whether both snapshots hold the same quantity.
         """
         if terms.leverage is None:
+            if terms.asset in self.unresolved or terms.asset in other.unresolved:
+                return False
             holding = (terms.asset, "spot")
             return self.held(holding) == other.held(holding)
         return all(
@@ -312,6 +334,7 @@ class WalletEvidence:
         """
         return {
             "inventory": {key: str(value) for key, value in self.inventory.items()},
+            "unresolved": dict(self.unresolved),
             "margin": {
                 key: {"long": str(value.long), "short": str(value.short)}
                 for key, value in self.margin.items()
@@ -347,6 +370,7 @@ class WalletEvidence:
             _decimal_values(document["inventory"]),
             {key: WalletMarginSize(sizes["long"], sizes["short"]) for key, sizes in margin.items()},
             tuple(_venue_order(_mapping(order)) for order in orders),
+            {key: str(reason) for key, reason in _mapping(document.get("unresolved", {})).items()},
         )
 
 

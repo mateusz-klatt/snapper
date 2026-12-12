@@ -18,6 +18,7 @@ from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.config.credentials import CredentialVersion
 from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderCommandEnum
@@ -115,9 +116,9 @@ class _Venue:
             if order.status == ExchangeOrderStatusEnum.OPEN
         )
 
-    async def spot_totals(self) -> dict[str, Decimal]:
+    async def spot_totals(self) -> WalletSpotTotals:
         """Return the cash balances of the simulated account."""
-        return self.balances.copy()
+        return WalletSpotTotals(self.balances.copy(), {})
 
     async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
         """Look up an accepted or terminal order by its venue identity."""

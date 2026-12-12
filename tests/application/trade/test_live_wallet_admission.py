@@ -26,6 +26,7 @@ from uuid import uuid7
 
 import ccxt
 import pytest
+from loguru import logger
 from sqlalchemy import delete
 from sqlalchemy import event
 from sqlalchemy import select
@@ -67,6 +68,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import wallet_decimal
@@ -3013,7 +3015,13 @@ async def test_native_kraken_wallet_evidence(wallet_case: WalletCase) -> None:
     venue, client = wallet_case.venue, wallet_case.client
     market = replace(wallet_case.request(0.2), type=ExchangeOrderTypeEnum.MARKET, leverage=2)
     venue.open = {"L": raw_order(wallet_case.request(0.2), "0.1"), "M": raw_order(market)}
-    venue.balances = {"XXBT": "0.123456789012345678", "ZEUR": "-3"}
+    venue.balances = {
+        "XXBT": "0.123456789012345678",
+        "ZEUR": "-3",
+        "EUR.HOLD": "7",
+        "XBT": "0.0000",
+        "XXDG": "-2",
+    }
     venue.positions = {
         "a": margin_position("buy", "0.2", closed="0.05"),
         "b": margin_position("buy", "0.1"),
@@ -3022,7 +3030,9 @@ async def test_native_kraken_wallet_evidence(wallet_case: WalletCase) -> None:
     limit_order, market_order = await client.read_wallet_open_orders()
     assert limit_order.filled == Decimal("0.1") and limit_order.terms.price == 100
     assert market_order.terms.price is None and market_order.terms.leverage == 2
-    assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
+    totals = await client.read_wallet_spot_totals()
+    assert totals.held == {"BTC": Decimal("0.123456789012345678")}
+    assert totals.unresolved == {"DOGE": "Negative or nonfinite wallet quantity"}
     size = (await client.read_wallet_margin_sizes())[_PAIR]
     assert (size.long, size.short) == (Decimal("0.25"), Decimal("0.3"))
 
@@ -3082,16 +3092,138 @@ async def test_native_wallet_rejects_empty_order_id(wallet_case: WalletCase) -> 
 async def test_native_wallet_rejects_unusable_balances(
     wallet_case: WalletCase, balances: dict[str, str]
 ) -> None:
-    """Require one unambiguous nonnegative total per asset.
+    """Require one unambiguous nonnegative total per asset before a buy.
 
     Given: Duplicate, unnamed, negative or malformed balances.
-    When: The wallet takes a snapshot.
-    Then: There is no usable snapshot instead of a dropped or doubled balance.
+    When: The wallet takes a snapshot and a buy requests admission.
+    Then: The buy is refused instead of counting a dropped or doubled balance.
     """
     wallet_case.venue.balances = balances
     await wallet_case.gate().refresh()
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
         await wallet_case.command(wallet_case.request(0.1))
+
+
+@pytest.mark.parametrize("balances", [{"EUR.HOLD": "20"}, {"XBT": "0.000"}, {"KFEE": "0"}])
+async def test_cash_and_empty_balances_leave_buys_open(
+    wallet_case: WalletCase, balances: dict[str, str]
+) -> None:
+    """Ignore what is not exposure and not ambiguous.
+
+    Given: Held EUR cash, an empty second spelling of BTC, or an empty unpriced asset.
+    When: A buy takes exactly the room that is left.
+    Then: It is admitted and sent.
+    """
+    await wallet_case.observation("0.8")
+    wallet_case.venue.balances |= balances
+    await wallet_case.gate().refresh()
+    request = wallet_case.request(0.2)
+    await wallet_case.command(request)
+    await wallet_case.gate().submit(request)
+    assert wallet_case.venue.sent().client_order_id == request.client_order_id
+
+
+@pytest.mark.parametrize(
+    ("balances", "asset"),
+    [
+        ({"KFEE": "5"}, "KFEE"),
+        ({"XBT.F": "0.01"}, "BTC.F"),
+        ({"EUR.M": "1"}, "EUR.M"),
+        ({"DOT.S": "1", "ADA.B": "1"}, "DOT.S"),
+        ({"XXDG": "-1"}, "DOGE"),
+        ({"XETH": "1", "ETH": "1"}, "ETH"),
+        ({"XETH": "x"}, "ETH"),
+        ({"": "1"}, "unnamed asset"),
+    ],
+)
+async def test_unrelated_balance_blocks_only_buys_and_is_named(
+    wallet_case: WalletCase, balances: dict[str, str], asset: str
+) -> None:
+    """Refuse new exposure by name while exits and settlement continue.
+
+    Given: A filled BTC buy that has not settled and a balance in another asset that is unknown,
+        unpriced, negative, ambiguous or malformed.
+    When: A buy is requested, a reserved buy reaches the send, the fill settles and BTC is sold.
+    Then: Both buys are refused with a reason and a log line that name the asset, the fill
+        closes, and the covered sale is admitted and sent.
+    """
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.observation("0.2")
+    txid = await wallet_case.place(wallet_case.request(0.1))
+    filled = wallet_case.venue.sent().client_order_id
+    reserved = wallet_case.request(0.1)
+    await wallet_case.command(reserved)
+    wallet_case.venue.create_order.reset_mock()
+    wallet_case.venue.finish(txid, "0.1")
+    wallet_case.venue.balances = {"XXBT": "0.3", "ZEUR": "500"} | balances
+    await wallet_case.refresh_after(1)
+    lines: list[str] = []
+    sink = logger.add(lines.append, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE) as caps:
+            await wallet_case.command(wallet_case.request(0.1))
+        with pytest.raises(LiveSubmitRefusalError, match=asset) as refusal:
+            await wallet_case.gate().submit(reserved)
+    finally:
+        logger.remove(sink)
+    assert asset in caps.value.detail
+    assert refusal.value.refusal_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+    assert sum(asset in line for line in lines) == 2
+    wallet_case.venue.create_order.assert_not_awaited()
+    for _ in range(2):
+        await wallet_case.refresh_after(70)
+    assert "closed" in await wallet_case.facts(filled)
+    sale = wallet_case.request(0.3, OrderSideEnum.SELL)
+    await wallet_case.command(sale)
+    await wallet_case.gate().submit(sale)
+    assert wallet_case.venue.sent().client_order_id == sale.client_order_id
+
+
+@pytest.mark.parametrize("extra", ["0.3", "-0.1"])
+async def test_ambiguous_asset_is_neither_sold_nor_settled(
+    wallet_case: WalletCase, extra: str
+) -> None:
+    """Refuse a sale of an asset whose own balance is unclear.
+
+    Given: A filled BTC buy, and Kraken reporting BTC under two names.
+    When: A reserved BTC sale reaches the send, and consecutive snapshots are taken.
+    Then: The sale is refused by name, and the fill keeps its floor until BTC is clear again.
+    """
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.observation("0.3")
+    sale = wallet_case.request(0.3, OrderSideEnum.SELL)
+    await wallet_case.command(sale)
+    txid = await wallet_case.place(wallet_case.request(0.1))
+    filled = wallet_case.venue.sent().client_order_id
+    wallet_case.venue.finish(txid, "0.1")
+    wallet_case.venue.balances = {"XXBT": "0.4", "XBT": extra}
+    with pytest.raises(LiveSubmitRefusalError, match="BTC") as refusal:
+        await wallet_case.gate().submit(sale)
+    assert refusal.value.refusal_reason == LIVE_WALLET_EXIT_NOT_COVERED
+    await wallet_case.refresh_after(1)
+    for _ in range(4):
+        await wallet_case.refresh_after(70)
+    assert await wallet_case.facts(filled) == {"started", "terminal", "settled"}
+    wallet_case.venue.balances = {"XXBT": "0.4"}
+    for _ in range(2):
+        await wallet_case.refresh_after(70)
+    assert "closed" in await wallet_case.facts(filled)
+    await wallet_case.gate().submit(sale)
+    assert wallet_case.venue.sent().client_order_id == sale.client_order_id
+
+
+def test_snapshot_written_before_the_upgrade_is_still_read() -> None:
+    """Accept a stored snapshot that cannot name unresolved balances.
+
+    Given: A document without the field, and one with it.
+    When: Each is decoded.
+    Then: The first has no unresolved balance and the second keeps its own.
+    """
+    evidence = WalletEvidence({"BTC": Decimal(1)}, {}, unresolved={"ETH": "two balances"})
+    document = evidence.document()
+    assert WalletEvidence.from_document(document) == evidence
+    del document["unresolved"]
+    assert WalletEvidence.from_document(document).unresolved == {}
 
 
 @pytest.mark.parametrize("value", [None, "1:1", "3:2", "bad"])

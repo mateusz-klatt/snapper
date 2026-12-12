@@ -891,7 +891,14 @@ closes the reservation and rejects the command at any age, also with the TTL
 disabled, without a venue lookup. The `order_rejected` event then carries
 `dispatched command was never sent to the venue`. A frame that arrives later
 finds the reservation closed and is refused before the send. A command still in
-`created` belongs to the outbox and keeps its reservation. Consecutive executor venue
+`created` belongs to the outbox and keeps its reservation.
+
+When live Kraken Spot buys are refused with `live_wallet_exposure_unverifiable`,
+look for `Live wallet refuses an order` in the log. It names the balance that
+cannot be valued. Convert or move that balance at Kraken, and the next wallet
+refresh admits buys again. Exits are not affected.
+
+Consecutive executor venue
 reconciliation failures are exposed on executor heartbeats; after
 three failures, the coordinator halts known real shard keys for that
 exchange/wallet scope and drops new cold-path signals for the same

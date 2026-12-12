@@ -85,7 +85,7 @@ async def insert_wallet_admitted_command(
             row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
-        raise CapsViolationError(exc.refusal_reason) from exc
+        raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
 
 
 def wallet_command_admission(
@@ -211,7 +211,10 @@ async def claim_wallet_send(
     closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
     counted = [order for order, _ in pending_quantities(snapshot.evidence, others)]
     if closing and uncovered_quantity(snapshot.evidence, terms, counted):
-        raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
+        raise _refusal(
+            LIVE_WALLET_EXIT_NOT_COVERED,
+            _unresolved(snapshot.evidence, (terms.reduces or ("", ""))[0]),
+        )
     await _require_exposure(repository, store, terms, snapshot.evidence, others)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
@@ -273,6 +276,21 @@ async def _require_exposure(
     return upper_eur
 
 
+def _unresolved(evidence: WalletEvidence, *only: str) -> str:
+    """Name the assets without a usable balance, or the given ones among them."""
+    names = only or tuple(evidence.unresolved)
+    return ", ".join(
+        f"{name}: {evidence.unresolved[name]}" for name in names if name in evidence.unresolved
+    )
+
+
+def _refusal(reason: str, detail: str) -> LiveSubmitRefusalError:
+    """Build a refusal, and log the asset it names."""
+    if detail:
+        logger.warning("Live wallet refuses an order with {}: {}", reason, detail)
+    return LiveSubmitRefusalError(reason, detail)
+
+
 def _live_terms(terms: WalletOrderTerms, catalog: _Catalog) -> LiveOrderTerms:
     """Express wallet terms for the shared EUR valuation."""
     return LiveOrderTerms(
@@ -306,23 +324,35 @@ async def _position_mark(
 def _cash_mark_id(asset: str, catalog: _Catalog) -> str:
     """Select the instrument that values a spot balance, in EUR when it trades there."""
     marks = {(base, quote): instrument_id for instrument_id, base, quote in catalog.values()}
-    return marks.get((asset, SETTLEMENT_CURRENCY)) or marks[(asset, _CASH_QUOTE)]
+    mark_id = marks.get((asset, SETTLEMENT_CURRENCY)) or marks.get((asset, _CASH_QUOTE))
+    if mark_id is None:
+        raise ValueError(f"{asset} has no EUR or USD pair on Kraken")
+    return mark_id
+
+
+async def _cash_value(
+    repository: Repository, asset: str, quantity: Decimal, catalog: _Catalog
+) -> Decimal:
+    """Value one spot balance, and refuse by name what has no current value."""
+    try:
+        if asset == _CASH_QUOTE:
+            return await marked_usd_cash_eur(repository, quantity)
+        return await marked_kraken_notional(repository, _cash_mark_id(asset, catalog), quantity)
+    except ValueError as exc:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{asset}: {exc}") from exc
 
 
 async def _gross_positions(
     repository: Repository, evidence: WalletEvidence, catalog: _Catalog
 ) -> Decimal:
     """Mark spot assets and gross margin quantities using current EUR valuation."""
+    if evidence.unresolved:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, _unresolved(evidence))
     with localcontext(_VALUATION_CONTEXT):
         gross = Decimal(0)
         for asset, quantity in evidence.inventory.items():
-            if not quantity:
-                continue
-            if asset == _CASH_QUOTE:
-                gross += await marked_usd_cash_eur(repository, quantity)
-                continue
-            mark_id = _cash_mark_id(asset, catalog)
-            gross += await marked_kraken_notional(repository, mark_id, quantity)
+            if quantity:
+                gross += await _cash_value(repository, asset, quantity, catalog)
         for native, position in evidence.margin.items():
             quantity = position.long + position.short
             if quantity:

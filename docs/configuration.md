@@ -630,7 +630,13 @@ For Kraken spot, admission also limits the gross exposure of the whole
 wallet. The total is the sum of three counts:
 
 1. Held spot balances and gross margin positions at fresh marks. EUR cash is
-    excluded. USD cash counts.
+    excluded, also what Kraken lists as `EUR.HOLD`. USD cash counts. An asset
+    without a fresh EUR or USD mark, for example `KFEE` or a balance in an Earn
+    product such as `BTC.F`, cannot be valued. Neither can a negative balance
+    or one that Kraken reports under two names. While such a balance is not
+    zero, every buy is refused with `live_wallet_exposure_unverifiable`, and
+    the refusal and the log name the asset. Covered exits of other assets and
+    settlement continue. An asset whose own balance is unclear cannot be sold.
 2. The unfilled remainder of every open Kraken order that Snapper did not
     reserve, for example one placed by hand.
 3. Every reservation that is not closed.

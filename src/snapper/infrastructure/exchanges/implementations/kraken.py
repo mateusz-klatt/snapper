@@ -62,10 +62,11 @@ from pydantic import ValidationError
 from snapper.config.settings import get_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
-from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
+from snapper.core.live_wallet_risk import SETTLEMENT_CASH
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
@@ -2815,25 +2816,39 @@ class KrakenExchangeClient(ExchangeClientBase):
                 return self._wallet_order_report(txid, row)
         return None
 
-    async def read_wallet_spot_totals(self) -> dict[str, Decimal]:
-        """Read exact authenticated native balance totals and reject negative inventory.
+    async def read_wallet_spot_totals(self) -> WalletSpotTotals:
+        """Read exact authenticated native balance totals.
 
-        The settlement currency is left out. It is not exposure, and margin
-        fees may take its balance below zero.
+        Settlement cash is left out. It is not exposure, and margin fees may
+        take its balance below zero. An exact zero is left out too. A balance
+        that is negative, malformed or reported under two names is listed with
+        its reason, so it cannot fail the read for every other asset.
 
         Returns:
-            Total held balances by canonical currency, including reserved units.
+            Total held balances by canonical currency, including reserved units,
+            and the assets without a usable balance.
         """
         result = await self._read_oneshot_private_result("Balance", {})
-        balances: dict[str, Decimal] = {}
+        held: dict[str, Decimal] = {}
+        unresolved: dict[str, str] = {}
         for raw_asset, raw_amount in result.items():
-            asset = self._oneshot_currency_code(raw_asset)
-            if not asset or asset in balances:
-                raise ValueError("Ambiguous Kraken balance asset")
-            if asset == SETTLEMENT_CURRENCY:
+            asset = self._oneshot_currency_code(raw_asset) if raw_asset else "unnamed asset"
+            if asset in SETTLEMENT_CASH:
                 continue
-            balances[asset] = wallet_decimal(raw_amount)
-        return balances
+            try:
+                amount = wallet_decimal(raw_amount)
+            except (ValueError, ArithmeticError) as exc:
+                unresolved[asset] = str(exc)
+                continue
+            if not amount:
+                continue
+            if asset in held:
+                unresolved[asset] = "Kraken reports it under two names"
+            held[asset] = amount
+        return WalletSpotTotals(
+            {asset: amount for asset, amount in held.items() if asset not in unresolved},
+            unresolved,
+        )
 
     async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
         """Read the gross long and short size of every open margin pair.

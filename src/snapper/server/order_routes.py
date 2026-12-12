@@ -819,6 +819,7 @@ async def create_order(
                 "cap_type": exc.cap_type,
                 "attempted": exc.attempted,
                 "limit": exc.limit,
+                **({"detail": exc.detail} if exc.detail else {}),
             },
         ) from exc
     assert plan_public_id is not None

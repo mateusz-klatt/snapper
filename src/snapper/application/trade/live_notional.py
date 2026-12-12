@@ -47,10 +47,11 @@ class LiveOrderTerms:
 class LiveSubmitRefusalError(Exception):
     """Stable reason for a live submit with failed or insufficient admission proof."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, detail: str = "") -> None:
         """Retain the reason for durable and client-facing failure reporting."""
         self.refusal_reason = reason
-        super().__init__(reason)
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
 
 
 def require_live_submit_caps(caps: UserTradingCapsRow | None) -> None:

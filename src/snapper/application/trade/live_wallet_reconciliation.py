@@ -315,6 +315,7 @@ class KrakenWalletAdmission:
         except WalletCredentialChangedError as exc:
             raise LiveSubmitRefusalError(str(exc)) from exc
         except Exception as exc:
+            logger.warning("Cannot claim live wallet order {}: {}", send.client_id, exc)
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
     async def _claim_observed(
@@ -360,9 +361,10 @@ class KrakenWalletAdmission:
         for order in orders:
             if order.client_id is not None:
                 await store.record_venue_order(order.client_id, order.exchange_id)
-        inventory = await self.client.read_wallet_spot_totals()
+        spot = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
-        return WalletSnapshot(requested_at, account_id, WalletEvidence(inventory, margin, orders))
+        evidence = WalletEvidence(spot.held, margin, orders, spot.unresolved)
+        return WalletSnapshot(requested_at, account_id, evidence)
 
     @staticmethod
     async def _settle(store: LiveWalletStore, snapshot: WalletSnapshot) -> bool:
