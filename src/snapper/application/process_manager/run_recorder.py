@@ -17,12 +17,43 @@ from sqlalchemy import update
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import ProcessRun
+from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+
+async def list_running_strategy_inputs(repository: Repository) -> set[str]:
+    """Read the input subscriptions recorded when each current strategy run launched.
+
+    The launcher nests the effective constructor configuration under
+    ``parameters``. Strategy inputs carry feed venues and all market-data
+    legs independently of the exchange and instruments used for orders.
+
+    Args:
+        repository: Database used by the process manager to persist runs.
+
+    Returns:
+        Input subscriptions of strategy runs whose current status is running.
+    """
+    statement = select(ProcessRun.parameters).where(
+        *where_active_now(ProcessRun),
+        ProcessRun.role == ProcessRoleEnum.STRATEGY,
+        ProcessRun.status == ProcessRunStatusEnum.RUNNING,
+    )
+    async with repository.session() as session:
+        runs = list(await session.scalars(statement))
+    topics: set[str] = set()
+    for run in runs:
+        parameters = (run or {}).get("parameters")
+        inputs = parameters.get("inputs") if isinstance(parameters, dict) else None
+        if isinstance(inputs, list):
+            topics.update(topic for topic in inputs if isinstance(topic, str))
+    return topics
 
 
 class ProcessRunRecorder:
