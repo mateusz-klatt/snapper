@@ -156,6 +156,26 @@ from snapper.messaging.topics.builders import parse_signal_topic
 
 _bootstrap_settings = get_bootstrap_settings()
 
+_VENUE_RECOVERY_HOLD_SECONDS = 10.0
+"""How long one executor session must keep reporting recovery before a release.
+
+Executors send a heartbeat every second by default. Buffered old frames arrive
+in a burst, so they cannot span this time.
+"""
+
+_VENUE_RECOVERY_MAX_GAP_SECONDS = 3.0
+"""Longest silence between two claims before the wait starts again.
+
+Without it, one claim before a stall and one buffered behind it would look
+like a long recovery.
+"""
+
+_VENUE_RECOVERY_MAX_AGE = timedelta(seconds=30)
+"""Largest difference between a recovery report's timestamp and this clock.
+
+Clocks further apart keep the halt in force.
+"""
+
 _RECOVERY_MAX_ATTEMPTS = 3
 _REARM_RETIRED_CIDS_MAX = 10_000
 """Bound of the retired-cid LRU guarding late adopted re-arm frames (#155).
@@ -439,6 +459,7 @@ class TraderCoordinator(RegisterableProcess):
         self._rearm_retired_cids: OrderedDict[str, None] = OrderedDict()
         self._wallet_short_to_id: dict[str, str] = {}
         self._unhealthy_executor_scopes: set[str] = set()
+        self._venue_recovery_claims: dict[str, tuple[str, float, float]] = {}
         self._ownership: ShardOwnership | None = None
         self._caps_enforcer: TradingCapsEnforcer | None = None
 
@@ -7573,7 +7594,7 @@ class TraderCoordinator(RegisterableProcess):
         scope = self._signal_executor_health_scope(context)
         if scope not in self._unhealthy_executor_scopes:
             return False
-        self.trade_service.halt_shard(context.shard_key, f"venue-health:{scope}")
+        self.trade_service.halt_shard(context.shard_key, self._venue_health_reason(scope))
         logger.warning(
             f"ZMQTrader: executor venue health halted {scope}, dropping signal "
             f"for shard {context.shard_key}"
@@ -7597,11 +7618,73 @@ class TraderCoordinator(RegisterableProcess):
             return
         scope = self._executor_health_scope(exchange, wallet_short)
         if heartbeat.meta.get("venue_health_halt_recommended") is True:
+            self._venue_recovery_claims.pop(scope, None)
             self._unhealthy_executor_scopes.add(scope)
-            self._halt_known_executor_scope_shards(exchange, wallet_short, f"venue-health:{scope}")
+            self._halt_known_executor_scope_shards(
+                exchange, wallet_short, self._venue_health_reason(scope)
+            )
             return
-        if heartbeat.meta.get("venue_rest_reachable") is True:
+        if heartbeat.meta.get("venue_health_recovered") is not True:
+            return
+        if not self._is_current_report(heartbeat.timestamp):
+            return
+        if self._is_recovery_sustained(scope, heartbeat.session_id):
             self._unhealthy_executor_scopes.discard(scope)
+            self._release_venue_health_halts(self._venue_health_reason(scope))
+
+    def _is_current_report(self, sent: datetime) -> bool:
+        """Report whether a recovery report describes the present.
+
+        Args:
+            sent: Timestamp of the report.
+
+        Returns:
+            False for an old or timezone-less report, and for one read while
+            other messages are queued, since a drained backlog is not live.
+        """
+        if self.signal_subscriber is not None and self.signal_subscriber.has_pending():
+            return False
+        if sent.tzinfo is None:
+            return False
+        return abs(datetime.now(UTC) - sent) <= _VENUE_RECOVERY_MAX_AGE
+
+    def _is_recovery_sustained(self, scope: str, session_id: str) -> bool:
+        """Report whether one session has claimed recovery for long enough.
+
+        A halt applies at once, whichever session or order it arrives in, and
+        restarts the wait, as do a claim from another session and a silence
+        longer than ``_VENUE_RECOVERY_MAX_GAP_SECONDS``.
+
+        Args:
+            scope: Executor venue-health scope.
+            session_id: Session of the heartbeat that reports recovery.
+
+        Returns:
+            True once the claims span ``_VENUE_RECOVERY_HOLD_SECONDS``.
+        """
+        now = time.monotonic()
+        session, since, latest = self._venue_recovery_claims.get(scope, ("", now, now))
+        if session != session_id or now - latest > _VENUE_RECOVERY_MAX_GAP_SECONDS:
+            since = now
+        self._venue_recovery_claims[scope] = (session_id, since, now)
+        return now - since >= _VENUE_RECOVERY_HOLD_SECONDS
+
+    @staticmethod
+    def _venue_health_reason(scope: str) -> str:
+        """Return the shard halt reason owned by one executor scope."""
+        return f"venue-health:{scope}"
+
+    def _release_venue_health_halts(self, reason: str) -> None:
+        """Release one scope's venue-health halt and nothing else.
+
+        A shard that is also halted for another reason stays halted.
+
+        Args:
+            reason: Exact halt reason of the recovered scope.
+        """
+        for shard_key, held in self.trade_service.shard_halt_reasons_with_prefix(reason):
+            if held == reason:
+                self.trade_service.unhalt_shard(shard_key, reason)
 
     def _halt_known_executor_scope_shards(
         self,

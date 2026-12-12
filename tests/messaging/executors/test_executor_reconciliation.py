@@ -136,7 +136,7 @@ class TestReconciliation:
         ex.exchange_client.get_balance = AsyncMock(return_value={})
         ex._process_execution = AsyncMock()
 
-        await ex._reconcile_with_exchange()
+        assert await ex._reconcile_with_exchange() is True
 
         ex._process_execution.assert_called_once()
         corrective = ex._process_execution.call_args.args[0]
