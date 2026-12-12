@@ -3399,7 +3399,7 @@ class TestDispatchFailureIsolation:
         call_count = 0
 
         async def _insert_side_effect(
-            _row: object, *, ownership: object | None = None
+            _row: object, *, ownership: object | None = None, wallet_admission: object | None = None
         ) -> tuple[int, str]:
             nonlocal call_count
             call_count += 1

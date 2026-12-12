@@ -13,6 +13,15 @@ DEGRADED_CODE_META_KEY: Final[str] = "degraded_code"
 DEGRADED_EXIT_UNSETTLED: Final[str] = "exit_unsettled"
 """A live position is still open although its exit was emitted repeatedly."""
 
+DEGRADED_FOREIGN_INVENTORY: Final[str] = "foreign_inventory"
+"""A strategy that needs its own wallet found other positions or orders in it."""
+
+DEGRADED_GUARD_FAILED: Final[str] = "guard_failed"
+"""The loop that watches a live position failed or timed out."""
+
+DEGRADED_INVENTORY_UNAVAILABLE: Final[str] = "inventory_unavailable"
+"""The wallet's positions and orders cannot be read."""
+
 DEGRADED_NO_FRESH_PRICE: Final[str] = "no_fresh_price"
 """A held position has no price recent enough for its stop."""
 

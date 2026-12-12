@@ -26,7 +26,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
-from snapper.application.engine.service import _OrderDispatch
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.process_manager.config_resolver import load_current_process_configs
 from snapper.application.process_manager.config_resolver import read_current_process_configs
@@ -62,9 +61,11 @@ from snapper.data.repository import begin_process_config_write
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
+from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import SignalData
 from snapper.strategies.models import StrategyConfig
 from tests.helpers.live_admission import admitting_caps_enforcer
+from tests.helpers.live_admission import seed_strategy_wallet_exposure
 
 _INSTRUMENT = "BTC-EUR"
 _WALLET = "8b60e3ff-eb15-4fcb-9159-aa751edbb28d"
@@ -164,6 +165,7 @@ async def live_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     try:
         await repo.create_all()
         await _seed_scope(repo)
+        await seed_strategy_wallet_exposure(repo, _WALLET, _INSTRUMENT_ID)
         yield _Config(repo, settings, ProcessRegistrySyncer(settings))
     finally:
         await repo.engine.dispose()
@@ -202,7 +204,9 @@ async def _seed_setting(repo: SQLAlchemyRepository, key: str, value: str) -> Non
         await session.commit()
 
 
-def _signal(*, strength: float = _QUANTITY, grouped: bool = False) -> SignalData:
+def _signal(
+    *, strength: float = _QUANTITY, grouped: bool = False, max_close_base_qty: Decimal | None = None
+) -> SignalData:
     """Build a live signal matching the seeded scope."""
     now = datetime.now(UTC)
     signal = SignalData(
@@ -214,6 +218,7 @@ def _signal(*, strength: float = _QUANTITY, grouped: bool = False) -> SignalData
         exchange="kraken",
         side="buy",
         strength=strength,
+        max_close_base_qty=max_close_base_qty,
         reason="test",
         price=50_000.0,
         strategy_name="process_btc",
@@ -809,17 +814,17 @@ async def test_live_order_rejects_float_round_trip_loss() -> None:
     engine.execution_socket.tracker.next_sequence.assert_not_called()
 
 
-async def test_live_maybe_stop_cannot_submit_without_signal_policy() -> None:
-    """Live maybe stop cannot submit without signal policy.
+async def test_live_close_cannot_submit_without_signal_policy() -> None:
+    """Refuse a live close without a persisted signal policy.
 
-    Given: A live stop trigger.
-    When: Checked.
-    Then: It creates no pending intent.
+    Given: A live engine with an open position.
+    When: A strategy targets a flat position without a policy.
+    Then: The engine refuses before creating an order intent.
     """
     engine = _engine()
     engine.position_qty = _QUANTITY
-    engine.entry_price = 100.0
-    assert not await engine._maybe_stop(20.0)
+    assert await engine.execute_desired_units(0.0, 20.0) is None
+    assert engine.last_sizing_refusal_reason == "missing or mismatched live strategy policy"
     assert not engine.order_in_flight and engine.pending_client_order_id is None
     engine.execution_socket.tracker.next_sequence.assert_not_called()
 
@@ -922,6 +927,137 @@ async def test_exact_cap_live_close_and_flip_emit_full_snapped_size(
     assert engine.order_in_flight
 
 
+async def test_live_close_maximum_survives_manual_buy_before_sizing(live_db: _Config) -> None:
+    """The trader preserves the ceiling when the wallet grows.
+
+    Given: A capped flat signal and a manual buy booked before sizing.
+    When: The trader sizes and fills the capped sale.
+    Then: The manual quantity remains and only one command is created.
+    """
+    await _create(live_db, "process_btc", enabled=True)
+    trader = _trader(live_db)
+    engine = await trader._create_engine_for_recovery(
+        _INSTRUMENT, "kraken", wallet_public_id=_WALLET
+    )
+    assert engine is not None
+    engine.position_qty = _QUANTITY
+    key = trader._build_engine_key(_INSTRUMENT, "kraken", "live", _WALLET)
+    trader.engines[key] = engine
+    signal = _signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY)))
+    now = datetime.now(UTC)
+    fill = ExecutionData(
+        public_id=str(uuid4()),
+        timestamp=now,
+        session_id="kraken-session",
+        sequence_id=1,
+        trade_id="manual-buy-fill",
+        exchange_order_id="manual-buy",
+        client_order_id="manual-order",
+        exchange="kraken",
+        instrument=_INSTRUMENT,
+        wallet_public_id=_WALLET,
+        side="buy",
+        size=_QUANTITY,
+        last_size=_QUANTITY,
+        price=50_000.0,
+        last_price=50_000.0,
+        fee=0.01,
+        fee_asset="EUR",
+        status="filled",
+        executed_at=now,
+    )
+    assert engine.apply_fill(fill)
+    assert engine.position_qty == 2 * _QUANTITY
+
+    await trader._on_signal(SignalData.from_json(signal.to_json()))
+
+    assert engine.order_in_flight
+    sell_fill = fill.model_copy(
+        update={
+            "client_order_id": engine.pending_client_order_id,
+            "side": "sell",
+            "trade_id": "exit",
+        }
+    )
+    assert engine.apply_fill(sell_fill)
+    assert engine.position_qty == _QUANTITY and not engine.order_in_flight
+    async with live_db.repo.session() as session:
+        command = (await session.scalars(select(TradeCommand))).one()
+        assert command.side == "sell"
+        assert command.quantity == _QUANTITY
+
+
+@pytest.mark.parametrize(
+    ("held", "maximum", "expected"),
+    [
+        (0.000039999999999999996, "0.00005", "0.00004"),
+        (0.00006, "0.00006", "0.00006"),
+        (0.00006, "0.000059999999999999999999999999999999999", "0.00005999"),
+        (0.00006, None, "0.00006"),
+    ],
+)
+def test_live_close_maximum_is_applied_after_held_correction(
+    held: float, maximum: str | None, expected: str
+) -> None:
+    """With a ceiling, round only the final close down to the lot.
+
+    Given: A projected position and an optional exact maximum.
+    When: The engine sizes a long close.
+    Then: Held float noise is corrected before applying the ceiling.
+    """
+    engine = _engine()
+    engine.position_qty = held
+    cap = Decimal(maximum) if maximum is not None else None
+    prepared = engine.prepare_desired_units(0.0, 100.0, _policy(), max_close_base_qty=cap)
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.side == "sell"
+    assert prepared.quantity.base_amount == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    ("held", "target", "maximum", "reason"),
+    [
+        (-0.00006, 0.0, "0.00005", "close-maximum-requires-long"),
+        (0.00006, 0.00006, "0.00005", "close-maximum-requires-flat-target"),
+        (0.0, 0.0, "0.00005", "target-reached"),
+        (0.00006, 0.0, "0.000000001", "lot-zero"),
+        (0.00006, 0.0, "NaN", "invalid-close-maximum"),
+        (0.00006, 0.0, "0", "invalid-close-maximum"),
+    ],
+)
+def test_live_close_maximum_refuses_inapplicable_or_empty_order(
+    held: float, target: float, maximum: str, reason: str
+) -> None:
+    """Refuse a capped signal that cannot produce an eligible long close.
+
+    Given: A capped signal with an ineligible target, holding, or ceiling.
+    When: The engine prepares the order.
+    Then: No order is prepared and the refusal reason is available.
+    """
+    engine = _engine()
+    engine.position_qty = held
+    assert (
+        engine.prepare_desired_units(target, 100.0, _policy(), max_close_base_qty=Decimal(maximum))
+        is None
+    )
+    assert engine.last_sizing_refusal_reason == reason
+
+
+def test_paper_sizing_ignores_close_maximum() -> None:
+    """Paper keeps full-close sizing.
+
+    Given: A paper position and a smaller maximum.
+    When: The engine sizes a flat target.
+    Then: The paper order closes the full position.
+    """
+    engine = _engine()
+    engine.exchange = ExchangeEnum.PAPER
+    engine.position_qty = 2.0
+    prepared = engine.prepare_desired_units(0.0, 100.0, max_close_base_qty=Decimal("0.5"))
+    assert prepared is not None
+    assert prepared.side == "sell" and prepared.quantity == 2.0
+
+
 @pytest.mark.parametrize(
     ("exchange", "leverage", "expected_reduce_only"),
     [
@@ -981,52 +1117,26 @@ def _use_single_contract_position(engine: TradingEngineService) -> None:
     }
 
 
-@pytest.mark.parametrize(
-    ("exchange", "leverage", "expected_reduce_only"),
-    [
-        ("paper", None, True),
-        ("kraken", None, False),
-        ("kraken", 3, True),
-        ("kraken_futures", None, True),
-        ("walutomat", None, False),
-    ],
-)
-async def test_maybe_stop_forwards_leverage_and_venue_reduce_only(
-    monkeypatch: pytest.MonkeyPatch,
-    exchange: OrderExchange,
-    leverage: int | None,
-    expected_reduce_only: bool,
-) -> None:
-    """Engine stop-loss closes forward cfg.leverage and venue-gated reduce_only.
+def test_futures_close_maximum_floors_in_base_units(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Floor bounded futures orders to whole venue lots.
 
-    Given: An engine with an open position whose stop threshold breaches.
-    When: _maybe_stop dispatches the closing order.
-    Then: _send_order receives cfg.leverage and reduce_only gated by venue/leverage.
+    Given: A two-contract long and an exact ceiling between one and two contracts.
+    When: The engine sizes the close in contracts.
+    Then: The order sells one contract.
     """
+    monkeypatch.setattr(
+        "snapper.application.engine.service.product_execution_refusal", lambda *_: None
+    )
     engine = _engine()
-    engine.exchange = exchange
-    engine.cfg.leverage = leverage
-    engine.position_qty = _QUANTITY
-    engine.entry_price = 100.0
-    expected_size: float | Decimal = _QUANTITY
-    if exchange == ExchangeEnum.KRAKEN_FUTURES:
-        _use_single_contract_position(engine)
-        expected_size = Decimal(str(_QUANTITY))
-        monkeypatch.setattr(engine, "_futures_submit_not_enabled", lambda: False)
-    capture = AsyncMock(
-        return_value=_OrderDispatch(client_order_id="stop-coid", command_public_id="stop-cmd")
+    engine.exchange = ExchangeEnum.KRAKEN_FUTURES
+    _use_single_contract_position(engine)
+    engine.position_qty = 2.0
+    prepared = engine.prepare_desired_units(
+        0.0, 100.0, _policy(), max_close_base_qty=Decimal("0.00009")
     )
-    monkeypatch.setattr(engine, "_send_order", capture)
-
-    assert await engine._maybe_stop(last_close=20.0) is True
-    capture.assert_awaited_once_with(
-        side="sell",
-        size=expected_size,
-        price=20.0,
-        reason="engine-stop",
-        leverage=leverage,
-        reduce_only=expected_reduce_only,
-    )
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.exact == Decimal(1)
+    assert prepared.quantity.base_amount == Decimal(str(_QUANTITY))
 
 
 async def test_live_flip_snaps_only_after_open_and_close_are_combined() -> None:
@@ -1146,7 +1256,10 @@ async def test_invalid_live_create_and_parameter_update_do_not_commit(live_db: _
         )
     async with live_db.repo.session() as session:
         current = await load_current_process_configs(session)
-        assert await session.scalar(select(func.count()).select_from(Setting)) == 1
+        process_versions = (
+            select(func.count()).select_from(Setting).where(Setting.category == "process")
+        )
+        assert await session.scalar(process_versions) == 1
     assert current["process_btc"]["parameters"] == _params()
 
 

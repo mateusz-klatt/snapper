@@ -106,6 +106,7 @@ class StrategyHealthMonitor:
         """
         tracker = self.strategy.msg_publisher.tracker if self.strategy.msg_publisher else None
         now = datetime.now(UTC)
+        status = self.classify_health_status(lag_ms)
         meta: JsonObject = {
             "inputs": self.strategy.inputs,
             "outputs": self.strategy.outputs,
@@ -113,9 +114,15 @@ class StrategyHealthMonitor:
             "running": self.strategy._running,
             "feed_health": self.build_feed_health(),
         }
+        reason = self.strategy.degraded_reason
+        if isinstance(reason, str):
+            meta[DEGRADED_REASON_META_KEY] = reason
+            meta[DEGRADED_CODE_META_KEY] = self.strategy.degraded_code
+            if status == HealthStatusEnum.HEALTHY:
+                status = HealthStatusEnum.WARNING
         candles: MissingCandleTracker | None = self.strategy._missing_candles
         missing = candles.overdue(now) if candles is not None and self.strategy._running else None
-        status = _apply_missing_candle(self.classify_health_status(lag_ms), meta, missing)
+        status = _apply_missing_candle(status, meta, missing)
         return HeartbeatData(
             public_id=str(uuid7()),
             timestamp=now,

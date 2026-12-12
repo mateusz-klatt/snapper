@@ -29,6 +29,7 @@ import contextlib
 import inspect
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import AsyncGenerator
@@ -37,6 +38,7 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -60,6 +62,12 @@ from pydantic import ValidationError
 from snapper.config.settings import get_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
+from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.core.live_wallet_risk import WalletOrderReport
+from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
@@ -98,6 +106,8 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
+from snapper.infrastructure.exchanges.errors import KrakenOrderValidationError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
@@ -229,9 +239,9 @@ def _require_stop_price(request: ExchangeOrderRequest) -> float:
             request carries no ``price``.
     """
     if request.stop_price is None:
-        raise ValueError(f"{request.type.value} order requires stop_price")
+        raise KrakenOrderValidationError(f"{request.type.value} order requires stop_price")
     if request.type is ExchangeOrderTypeEnum.STOP_LOSS_LIMIT and request.price is None:
-        raise ValueError("stop-loss-limit order requires price (the limit leg)")
+        raise KrakenOrderValidationError("stop-loss-limit order requires price (the limit leg)")
     return float(request.stop_price)
 
 
@@ -251,7 +261,7 @@ def _validate_spot_reduce_only(request: ExchangeOrderRequest) -> None:
         ValueError: When ``reduce_only`` is True and ``leverage`` is None.
     """
     if request.reduce_only and request.leverage is None:
-        raise ValueError(
+        raise KrakenOrderValidationError(
             f"Kraken spot order refused for {request.symbol}: "
             "reduce_only requires leverage (margin orders only)"
         )
@@ -643,6 +653,36 @@ def _resolve_kraken_user_fee_currency(
     return _native_fee_currency(native_symbol, oflags)
 
 
+_WALLET_ACCOUNT_ID = re.compile(r"AA[A-Z0-9]{2}(?: [A-Z0-9]{4}){3}")
+"""Shape of the internal IBAN that Kraken documents as the account of an API key."""
+
+_WALLET_ORDER_SETS: Final[tuple[tuple[KrakenPrivateLookupOperation, str], ...]] = (
+    ("OpenOrders", "open"),
+    ("ClosedOrders", "closed"),
+)
+"""Order sets in reading order, so an order that closes in between is still seen."""
+
+_WALLET_WORKING_STATUSES = frozenset({"open", "pending"})
+_WALLET_TERMINAL_STATUSES = frozenset({"closed", "canceled", "expired"})
+
+
+def _kraken_deadline(value: datetime) -> str:
+    """Format an AddOrder deadline as the whole-second RFC3339 value Kraken documents."""
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _wallet_order_leverage(value: object) -> int | None:
+    """Require Kraken's explicit spot or whole-ratio margin leverage field."""
+    if value == "none":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Missing Kraken working-order leverage")
+    numerator, _, denominator = value.partition(":")
+    if not numerator.isdecimal() or denominator != "1" or int(numerator) < 2:
+        raise ValueError("Unsupported Kraken working-order leverage")
+    return int(numerator)
+
+
 def _strict_native_balance_field(currency: str, data: dict[str, Any], field: str) -> float:
     """Extract one required finite native-balance sub-field, or raise.
 
@@ -891,6 +931,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         }
         self._ccxt_client = cast(Any, ccxt.kraken)(dict(self._ccxt_kwargs))
         self._ledger_ccxt_client: ccxt.kraken | None = None
+        self._wallet_account_id: str | None = None
         self._ws_client: SpotWSClient | None = None
         self._ws_connect_lock: asyncio.Lock = asyncio.Lock()
         self._private_rest_lock: asyncio.Lock = asyncio.Lock()
@@ -1526,12 +1567,12 @@ class KrakenExchangeClient(ExchangeClientBase):
             Exception: If order creation fails.
         """
         if is_kraken_bitnomial_product(request.symbol):
-            raise ValueError(
+            raise KrakenOrderValidationError(
                 f"Kraken order refused for {request.symbol}: Bitnomial relay products "
                 "are market data only"
             )
         if not self.api_key or not self.api_secret:
-            raise RuntimeError(_CREDENTIALS_REQUIRED_MSG)
+            raise KrakenOrderCredentialsError(_CREDENTIALS_REQUIRED_MSG)
         try:
             return await self._create_order_via_ccxt(request)
         except ValueError as e:
@@ -1625,7 +1666,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 raise OrderLimitPriceUnconfirmedError(
                     f"Cannot verify Kraken LIMIT BUY price for unmapped symbol {request.symbol}"
                 ) from exc
-            raise
+            raise KrakenOrderValidationError(str(exc)) from exc
         ccxt_params: dict[str, Any] = {"clientOrderId": request.client_order_id}
         if request.leverage is not None:
             ccxt_params["leverage"] = request.leverage
@@ -1635,6 +1676,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             ccxt_params["oflags"] = "fciq"
         if request.reduce_only:
             ccxt_params["reduceOnly"] = True
+        if request.venue_deadline is not None:
+            ccxt_params["deadline"] = _kraken_deadline(request.venue_deadline)
         ccxt_type = request.type.value
         if request.type in _STOP_ORDER_TYPES:
             ccxt_params["stopLossPrice"] = _require_stop_price(request)
@@ -1814,6 +1857,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         submit: Callable[[], ResultT],
     ) -> ResultT:
         """Verify truncation using the same market metadata as AddOrder."""
+        self._wire_volume(ccxt_symbol, amount)
+        return submit()
+
+    def _wire_volume(self, ccxt_symbol: str, amount: float) -> Decimal:
+        """Return the volume CCXT puts in AddOrder, and refuse one above the request."""
         try:
             wire = Decimal(str(self._ccxt_client.amount_to_precision(ccxt_symbol, amount)))
             bounded = wire.is_finite() and 0 < wire <= Decimal(str(amount))
@@ -1825,7 +1873,26 @@ class KrakenExchangeClient(ExchangeClientBase):
             raise OrderNotionalWireBoundError(
                 f"Kraken volume for {ccxt_symbol} would change from {amount} to {wire}"
             )
-        return submit()
+        return wire
+
+    def wallet_wire_quantity(self, request: ExchangeOrderRequest) -> Decimal:
+        """Return the exact quantity Kraken will receive for a request.
+
+        Args:
+            request: Order about to be reserved and sent.
+
+        Returns:
+            The quantity after CCXT's precision rounding. The native fallback
+            for pairs without a CCXT market sends the amount unchanged.
+
+        Raises:
+            OrderNotionalWireBoundError: If the volume cannot be confirmed.
+        """
+        try:
+            ccxt_symbol = native_to_ccxt(request.symbol)
+        except ValueError:
+            return Decimal(str(request.amount))
+        return self._wire_volume(ccxt_symbol, request.amount)
 
     def _submit_ccxt_bounded_limit[ResultT](
         self,
@@ -1970,7 +2037,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         try:
             _validate_spot_reduce_only(request)
-            kraken_rest_symbol = native_to_kraken_rest(request.symbol)
+            kraken_rest_symbol = self._native_submit_symbol(request.symbol)
             trade_client = self._get_trade_client()
             kraken_params: dict[str, Any] = {
                 "ordertype": request.type.value,
@@ -1991,11 +2058,8 @@ class KrakenExchangeClient(ExchangeClientBase):
                 kraken_params["oflags"] = ",".join(flag for flag, enabled in flags if enabled)
             if request.reduce_only:
                 kraken_params["reduce_only"] = "true"
-            extra_params: dict[str, Any] = {"cl_ord_id": request.client_order_id}
-            if native_to_kraken_asset_class(request.symbol) == "tokenized_asset":
-                extra_params["asset_class"] = "tokenized_asset"
             result = await self._submit_native_order(
-                trade_client, request, kraken_params, extra_params
+                trade_client, request, kraken_params, self._native_extra_params(request)
             )
             order = self._convert_kraken_native_order(result, request)
             db_result = await self._log_order_to_db(request, order)
@@ -2006,6 +2070,24 @@ class KrakenExchangeClient(ExchangeClientBase):
         except Exception as fallback_error:
             logger.error(f"Failed to create order with native Kraken API: {fallback_error}")
             raise
+
+    @staticmethod
+    def _native_extra_params(request: ExchangeOrderRequest) -> dict[str, Any]:
+        """Build the AddOrder fields that the native SDK does not name itself."""
+        extra_params: dict[str, Any] = {"cl_ord_id": request.client_order_id}
+        if native_to_kraken_asset_class(request.symbol) == "tokenized_asset":
+            extra_params["asset_class"] = "tokenized_asset"
+        if request.venue_deadline is not None:
+            extra_params["deadline"] = _kraken_deadline(request.venue_deadline)
+        return extra_params
+
+    @staticmethod
+    def _native_submit_symbol(symbol: str) -> str:
+        """Classify a missing native symbol mapping before any placement attempt."""
+        try:
+            return native_to_kraken_rest(symbol)
+        except ValueError as exc:
+            raise KrakenOrderValidationError(str(exc)) from exc
 
     async def _submit_native_order(
         self,
@@ -2629,6 +2711,160 @@ class KrakenExchangeClient(ExchangeClientBase):
             "privatePostLedgers",
             parse_ledgers_payload,
         )
+
+    async def read_wallet_account_id(self) -> str:
+        """Read the account behind this client's API key.
+
+        Kraken documents ``iban`` in GetApiKeyInfo as the internal IBAN of the
+        account linked to the key, and the call needs no key permission. A
+        rotated key of the same account returns the same value. The answer is
+        kept for the life of the client because its key never changes.
+
+        Returns:
+            The internal account identifier.
+        """
+        if self._wallet_account_id is None:
+            result = await self._read_oneshot_private_result("GetApiKeyInfo", {})
+            account_id = result.get("iban")
+            if not isinstance(account_id, str) or not _WALLET_ACCOUNT_ID.fullmatch(account_id):
+                raise ValueError("Kraken did not identify the account of this API key")
+            self._wallet_account_id = account_id
+        return self._wallet_account_id
+
+    async def read_wallet_open_orders(self) -> tuple[WalletVenueOrder, ...]:
+        """Read the complete native Kraken working set without CCXT status filtering.
+
+        Returns:
+            Every open order of the account, including orders placed elsewhere.
+        """
+        result = await self._read_oneshot_private_result("OpenOrders", {})
+        rows = self._native_order_set(result, "open", "wallet exposure")
+        return tuple(self._wallet_open_order(txid, row) for txid, row in rows.items())
+
+    def _wallet_open_order(self, txid: object, row: object) -> WalletVenueOrder:
+        """Reject an open order whose remaining base quantity cannot be established."""
+        report = self._wallet_order_report(txid, row)
+        order = cast(dict[str, object], row)
+        flags = order.get("oflags")
+        if (
+            not report.working
+            or report.filled is None
+            or not isinstance(flags, str)
+            or "viqc" in flags.split(",")
+            or _kraken_user_order_descr(order).get("close")
+        ):
+            raise ValueError("Kraken working order status, units or attached order are unsupported")
+        return WalletVenueOrder(
+            _mapping_string_value(order, "cl_ord_id") or None,
+            report.terms,
+            report.filled,
+            report.exchange_id,
+        )
+
+    def _wallet_order_report(self, txid: object, row: object) -> WalletOrderReport:
+        """Parse one raw order and keep a missing executed quantity as missing."""
+        if not isinstance(txid, str) or not txid or not isinstance(row, dict):
+            raise ValueError("Malformed Kraken wallet order")
+        status = row.get("status")
+        if status not in _WALLET_WORKING_STATUSES | _WALLET_TERMINAL_STATUSES:
+            raise ValueError("Unknown Kraken wallet order status")
+        descr = _kraken_user_order_descr(row)
+        order_type = _mapping_string_value(descr, "ordertype")
+        terms = WalletOrderTerms(
+            self._resolve_oneshot_open_order_pair(_mapping_string_value(descr, "pair")) or "",
+            _mapping_string_value(descr, "type"),
+            order_type,
+            wallet_decimal(row.get("vol")),
+            wallet_decimal(descr.get("price")) if order_type == "limit" else None,
+            _wallet_order_leverage(descr.get("leverage")),
+        )
+        filled = None if row.get("vol_exec") is None else wallet_decimal(row["vol_exec"])
+        if filled is not None and filled > terms.quantity:
+            raise ValueError("Kraken wallet order executed more than its volume")
+        return WalletOrderReport(txid, terms, status in _WALLET_WORKING_STATUSES, filled)
+
+    async def read_wallet_order_report(self, client_order_id: str) -> WalletOrderReport | None:
+        """Ask Kraken for one order by its client ID, in open and then closed orders.
+
+        Open orders are read first, so an order that closes between the two
+        reads is still found. An answer that contains any other order means the
+        filter was not applied, and an answer without an exact count may be
+        paged. Neither can prove that the order is absent.
+
+        Args:
+            client_order_id: Client ID the order was sent with.
+
+        Returns:
+            Kraken's report, or None when both sets are proven not to hold it.
+
+        Raises:
+            ValueError: If an answer is ambiguous or malformed.
+            RuntimeError: If an answer is malformed or may be incomplete.
+        """
+        for operation, key in _WALLET_ORDER_SETS:
+            result = await self._read_oneshot_private_result(
+                operation, {"cl_ord_id": client_order_id}
+            )
+            rows = self._native_order_set(result, key, client_order_id)
+            if key == "closed":
+                self._ensure_closed_orders_exhaustive(result, rows, client_order_id)
+            if rows:
+                ((txid, row),) = rows.items()
+                if not isinstance(row, dict) or row.get("cl_ord_id") != client_order_id:
+                    raise ValueError("Kraken answered a client ID lookup with another order")
+                return self._wallet_order_report(txid, row)
+        return None
+
+    async def read_wallet_spot_totals(self) -> dict[str, Decimal]:
+        """Read exact authenticated native balance totals and reject negative inventory.
+
+        The settlement currency is left out. It is not exposure, and margin
+        fees may take its balance below zero.
+
+        Returns:
+            Total held balances by canonical currency, including reserved units.
+        """
+        result = await self._read_oneshot_private_result("Balance", {})
+        balances: dict[str, Decimal] = {}
+        for raw_asset, raw_amount in result.items():
+            asset = self._oneshot_currency_code(raw_asset)
+            if not asset or asset in balances:
+                raise ValueError("Ambiguous Kraken balance asset")
+            if asset == SETTLEMENT_CURRENCY:
+                continue
+            balances[asset] = wallet_decimal(raw_amount)
+        return balances
+
+    async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
+        """Read the gross long and short size of every open margin pair.
+
+        Returns:
+            Remaining base units on each side, never netted.
+        """
+        result = await self._read_oneshot_private_result("OpenPositions", {})
+        sizes: dict[str, WalletMarginSize] = {}
+        for raw in result.values():
+            native, side, remaining = self._wallet_margin_position(raw)
+            size = sizes.get(native, WalletMarginSize())
+            sizes[native] = (
+                replace(size, long=size.long + remaining)
+                if side == "buy"
+                else replace(size, short=size.short + remaining)
+            )
+        return sizes
+
+    def _wallet_margin_position(self, raw: object) -> tuple[str, str, Decimal]:
+        """Read pair, side and unclosed base units of one position."""
+        if not isinstance(raw, dict):
+            raise ValueError("Malformed Kraken margin position")
+        native = self._resolve_oneshot_open_order_pair(_mapping_string_value(raw, "pair"))
+        side = _mapping_string_value(raw, "type")
+        if native is None or side not in {"buy", "sell"}:
+            raise ValueError("Unidentified Kraken margin position")
+        opened, closed = wallet_decimal(raw.get("vol")), wallet_decimal(raw.get("vol_closed"))
+        if not opened or closed > opened:
+            raise ValueError("Invalid Kraken margin position quantities")
+        return native, side, opened - closed
 
     async def has_oneshot_open_orders(
         self, instrument: str, filled_order_id: str | None = None
@@ -4459,7 +4695,9 @@ class KrakenExchangeClient(ExchangeClientBase):
 
     def _get_trade_client(self) -> Trade:
         if not self.api_key or not self.api_secret:
-            raise RuntimeError("API credentials required for native Kraken Trade API")
+            raise KrakenOrderCredentialsError(
+                "API credentials required for native Kraken Trade API"
+            )
         if self._trade_client is None:
             self._trade_client = Trade(key=self.api_key, secret=self.api_secret)
             logger.debug("Initialized native Kraken Trade REST API client")

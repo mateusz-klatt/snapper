@@ -30,7 +30,6 @@ from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Final
 from typing import NoReturn
-from uuid import UUID
 
 import typer
 from sqlalchemy import select
@@ -41,7 +40,9 @@ from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.roles import UserRole
 from snapper.cli.operator_support import database_identity
 from snapper.cli.operator_support import failure_text
+from snapper.cli.operator_support import parse_public_id
 from snapper.cli.operator_support import refuse
+from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
@@ -229,14 +230,6 @@ def _arguments(argv: Sequence[str]) -> _Arguments:
     return arguments
 
 
-def _public_id(text: str) -> str | None:
-    """Return a canonical UUID for a public-id lookup."""
-    try:
-        return str(UUID(text))
-    except ValueError:
-        return None
-
-
 def _positive_decimal(text: str, flag: str) -> Decimal:
     """Parse one positive finite decimal.
 
@@ -334,7 +327,7 @@ def _quantities(values: Sequence[str] | None) -> JsonObject | None:
         key, separator, amount = raw.partition("=")
         if not separator or not amount.strip():
             refuse("refused: --max-order-qty must be INSTRUMENT_PUBLIC_ID=QTY")
-        instrument_public_id = _public_id(key.strip())
+        instrument_public_id = parse_public_id(key.strip())
         if instrument_public_id is None:
             refuse("refused: unknown instrument public_id")
         if instrument_public_id in parsed:
@@ -588,36 +581,6 @@ def _empty_caps() -> _Caps:
     )
 
 
-async def _resolve_user(session: AsyncSession, key: str, *, lock: bool) -> User:
-    """Resolve the open version of an enabled user by public id, then by username.
-
-    Args:
-        session: Reserved write session.
-        key: Public id or username.
-        lock: Serialize edits resolved through either username or public id.
-
-    Returns:
-        The active user.
-
-    Raises:
-        CapsSetRefusalError: When no active user matches.
-    """
-    versions = select(User).order_by(User.id)
-    if lock:
-        versions = versions.with_for_update()
-    user: User | None = None
-    public_id = _public_id(key)
-    if public_id is not None:
-        rows = await session.scalars(versions.where(User.public_id == public_id))
-        user = next(iter(filter_open_versions(rows.all())), None)
-    if user is None:
-        rows = await session.scalars(versions.where(User.username == key))
-        user = next(iter(filter_open_versions(rows.all())), None)
-    if user is None or not user.is_active:
-        raise CapsSetRefusalError("refused: unknown user")
-    return user
-
-
 def _require_human(user: User) -> None:
     """Require the target's account-state read capability.
 
@@ -657,7 +620,7 @@ async def _require_instruments(
     """
     if not instrument_public_ids:
         return
-    if any(_public_id(key) is None for key in instrument_public_ids):
+    if any(parse_public_id(key) is None for key in instrument_public_ids):
         raise CapsSetRefusalError("refused: unknown instrument public_id")
     rows = await session.scalars(
         select(Instrument).where(Instrument.public_id.in_(instrument_public_ids))
@@ -749,7 +712,9 @@ async def _apply(repository: Repository, request: _Request) -> _Report:
     async with repository.session() as session:
         if not request.dry_run:
             await begin_scd2_write(session)
-        user = await _resolve_user(session, request.user, lock=not request.dry_run)
+        user = await resolve_active_user(session, request.user, lock=not request.dry_run)
+        if user is None:
+            raise CapsSetRefusalError("refused: unknown user")
         _require_human(user)
         current = await _active_caps(session, user.public_id)
         current_caps = _empty_caps() if current is None else _caps_from_row(current)

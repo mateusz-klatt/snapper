@@ -23,7 +23,6 @@ from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import TradingEngineService
-from snapper.application.engine.service import _OrderDispatch
 from snapper.application.engine.service import _StrategyOrderProvenance
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
@@ -81,17 +80,12 @@ class FakeSocket:
 class StubRisk(RiskEvaluator):
     """Risk evaluator stub that records method calls."""
 
-    def __init__(self, stop_pct_value: float = 0.05) -> None:
+    def __init__(self) -> None:
         """Initialize the instance."""
         super().__init__(RiskConfigModel())
-        self.stop_pct_value = stop_pct_value
         self.can_open_calls: list[tuple[float, float]] = []
         self.cap_calls: list[tuple[float, float, float, float]] = []
         self.round_size_calls: list[tuple[float, float, float, float]] = []
-
-    def stop_pct(self) -> float:
-        """Return configured stop percentage."""
-        return self.stop_pct_value
 
     def can_open_new_trade(self, equity: float, peak_equity: float) -> bool:
         """Record call and always return True."""
@@ -148,43 +142,18 @@ async def test_engine_execute_desired_units_buy_flow() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_maybe_stop_triggers_sell() -> None:
-    """Verify stop-loss triggers sell when price drops below threshold.
+@pytest.mark.parametrize(
+    "entry_price, target, reduce_only",
+    [(100.0, -1.0, False), (100.0, 0.0, True), (None, 0.0, True)],
+)
+async def test_engine_execute_desired_units_sell_flow(
+    entry_price: float | None, target: float, reduce_only: bool
+) -> None:
+    """Verify a strategy sell leaves the position and entry price intact until a fill.
 
-    Given: An engine with open long position,
-    When: Price drops significantly from previous close,
-    Then: Position is closed with stop-loss order.
-    """
-    socket = FakeSocket()
-    risk = StubRisk(stop_pct_value=0.05)
-    engine = TradingEngineService(
-        "BTC-USD",
-        cast(Any, socket),
-        risk=risk,
-        cfg=EngineConfigModel(initial_cash=5_000.0),
-    )
-    engine.position_qty = 1.0
-    engine.entry_price = None
-    engine.portfolio.positions["BTC-USD"] = PositionStateModel(quantity=1.0, average_price=110.0)
-    triggered: bool = await engine._maybe_stop(last_close=100.0, prev_close=120.0)
-    assert triggered is True
-    assert engine.order_in_flight is True
-    assert engine.pending_client_order_id is not None
-    assert engine.position_qty == pytest.approx(1.0)
-    assert engine.entry_price is None
-    assert len(socket.sent) == 1
-    order = socket.sent[0]
-    assert order.side == "sell"
-    assert order.strategy_id == "engine-stop"
-
-
-@pytest.mark.asyncio
-async def test_engine_execute_desired_units_sell_flow() -> None:
-    """Verify sell order execution closes position and clears entry price.
-
-    Given: An engine with existing long position,
-    When: execute_desired_units is called with negative units,
-    Then: Sell order is sent and position is closed.
+    Given: An open long position with or without a tracked entry price.
+    When: A strategy targets a flat or short position.
+    Then: The sell carries leverage and uses reduce-only for a pure close.
     """
     socket = FakeSocket()
     risk = StubRisk()
@@ -192,23 +161,25 @@ async def test_engine_execute_desired_units_sell_flow() -> None:
         "BTC-USD",
         cast(Any, socket),
         risk=risk,
-        cfg=EngineConfigModel(initial_cash=5_000.0),
+        cfg=EngineConfigModel(initial_cash=5_000.0, leverage=2),
         exchange="paper",
         instrument_specs={"BTC-USD": {"lot_size": 0.1, "tick_size": 0.01}},
     )
     engine.position_qty = 0.3
-    engine.entry_price = 100.0
+    engine.entry_price = entry_price
     engine.portfolio.positions["BTC-USD"] = PositionStateModel(quantity=0.3, average_price=100.0)
-    await engine.execute_desired_units(-1.0, current_price=120.0)
+    await engine.execute_desired_units(target, current_price=120.0)
     assert len(socket.sent) == 1
     order = socket.sent[0]
     assert order.side == "sell"
     assert order.instrument == "BTC-USD"
     assert order.strategy_id == "engine-sell"
+    assert order.leverage == 2
+    assert order.reduce_only is reduce_only
     assert engine.order_in_flight is True
     assert engine.pending_client_order_id is not None
     assert engine.position_qty == pytest.approx(0.3)
-    assert engine.entry_price == pytest.approx(100.0)
+    assert engine.entry_price == entry_price
 
 
 def _replace_execution_publisher_with_async_stub(trader: TraderCoordinator) -> MagicMock:
@@ -1074,13 +1045,9 @@ class _SocketStub:
 class _RiskStub:
     """Test stub for risk manager."""
 
-    stop_value: float = 0.01
     allow_trade: bool = True
     round_size_override: float | None = None
     round_down_override: float | None = None
-
-    def stop_pct(self) -> float:
-        return self.stop_value
 
     def can_open_new_trade(self, _equity: float, _peak: float) -> bool:
         return self.allow_trade
@@ -1131,146 +1098,6 @@ def _make_engine(
         exchange=exchange,
     )
     return engine, socket
-
-
-@pytest.mark.asyncio
-async def test_maybe_stop_returns_false_when_flat() -> None:
-    """Verify stop check returns False when position is flat.
-
-    Given a TradingEngine with no open position,
-    When _maybe_stop is called,
-    Then it returns False as no stop action is needed.
-    """
-    engine, _ = _make_engine(risk=_RiskStub())
-    assert await engine._maybe_stop(last_close=100.0) is False
-
-
-@pytest.mark.asyncio
-async def test_maybe_stop_uses_portfolio_avg_price(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify stop check uses portfolio average price as fallback.
-
-    Given a TradingEngine with a position but no entry_price set,
-    When _maybe_stop is called,
-    Then it uses the portfolio's average price for threshold calculation.
-    """
-    risk = _RiskStub(stop_value=0.05)
-    engine, _ = _make_engine(risk=risk)
-    engine.position_qty = 1.0
-    engine.entry_price = None
-    engine.portfolio.positions[engine.instrument] = PositionStateModel(
-        quantity=1.0, average_price=100.0
-    )
-    send_order = SimpleNamespace(called=False)
-
-    async def _dummy_send(*_args: Any, **_kwargs: Any) -> None:
-        send_order.called = True
-
-    monkeypatch.setattr(engine, "_send_order", _dummy_send)
-    assert await engine._maybe_stop(last_close=120.0, prev_close=118.0) is False
-    assert send_order.called is False
-
-
-@pytest.mark.asyncio
-async def test_maybe_stop_triggers_using_entry_price(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify stop triggers sell when price drops below entry threshold.
-
-    Given a TradingEngine with an open long position and entry price,
-    When the price drops below the stop threshold,
-    Then a stop order is sent and position is closed.
-    """
-    risk = _RiskStub(stop_value=0.02)
-    engine, _ = _make_engine(risk=risk)
-    engine.position_qty = 2.0
-    engine.entry_price = 100.0
-    captured: list[tuple[Any, ...]] = []
-
-    async def _capture_send(*args: Any, **kwargs: Any) -> _OrderDispatch:
-        captured.append((args, kwargs))
-        return _OrderDispatch(
-            client_order_id="test-client-order-id", command_public_id="test-client-order-id"
-        )
-
-    monkeypatch.setattr(engine, "_send_order", _capture_send)
-    assert await engine._maybe_stop(last_close=90.0, prev_close=95.0) is True
-    assert captured, "Stop order should be sent when threshold is breached"
-    assert engine.order_in_flight is True
-    assert engine.pending_client_order_id == "test-client-order-id"
-    assert engine.position_qty == pytest.approx(2.0)
-    assert engine.entry_price == pytest.approx(100.0)
-
-
-@pytest.mark.asyncio
-async def test_maybe_stop_short_triggers_on_price_rise(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify stop triggers BUY when short position and price rises.
-
-    Given: Short position at entry_price=100 with 2% stop,
-    When: Price rises to 103 (>2% above entry),
-    Then: BUY order sent with size=abs(position_qty).
-    """
-    risk = _RiskStub(stop_value=0.02)
-    engine, _ = _make_engine(risk=risk)
-    engine.position_qty = -2.0
-    engine.entry_price = 100.0
-    captured: list[tuple[Any, ...]] = []
-
-    async def _capture_send(*args: Any, **kwargs: Any) -> _OrderDispatch:
-        captured.append((args, kwargs))
-        return _OrderDispatch(
-            client_order_id="test-stop-short", command_public_id="test-stop-short"
-        )
-
-    monkeypatch.setattr(engine, "_send_order", _capture_send)
-    assert await engine._maybe_stop(last_close=103.0) is True
-    assert engine.order_in_flight is True
-    call_kwargs = captured[0][1]
-    assert call_kwargs["side"] == "buy"
-    assert call_kwargs["size"] == pytest.approx(2.0)
-
-
-@pytest.mark.asyncio
-async def test_maybe_stop_short_no_trigger_on_price_fall(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify no stop when short position and price falls (favorable).
-
-    Given: Short position at entry_price=100 with 2% stop,
-    When: Price falls to 97,
-    Then: No stop triggered.
-    """
-    risk = _RiskStub(stop_value=0.02)
-    engine, _ = _make_engine(risk=risk)
-    engine.position_qty = -2.0
-    engine.entry_price = 100.0
-
-    async def _noop_send(*_args: Any, **_kwargs: Any) -> str:
-        raise AssertionError("Should not send order")
-
-    monkeypatch.setattr(engine, "_send_order", _noop_send)
-    assert await engine._maybe_stop(last_close=97.0) is False
-
-
-@pytest.mark.asyncio
-async def test_maybe_stop_short_uses_portfolio_avg_price(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify short stop uses portfolio avg_price when entry_price is None.
-
-    Given: Short position with entry_price=None, portfolio avg_price=100,
-    When: Price rises above stop threshold,
-    Then: Stop triggers using portfolio avg_price as reference.
-    """
-    risk = _RiskStub(stop_value=0.05)
-    engine, _ = _make_engine(risk=risk)
-    engine.position_qty = -1.0
-    engine.entry_price = None
-    engine.portfolio.positions[engine.instrument] = PositionStateModel(
-        quantity=-1.0, average_price=100.0
-    )
-    captured: list[tuple[Any, ...]] = []
-
-    async def _capture_send(*args: Any, **kwargs: Any) -> _OrderDispatch:
-        captured.append((args, kwargs))
-        return _OrderDispatch(client_order_id="test-stop-avg", command_public_id="test-stop-avg")
-
-    monkeypatch.setattr(engine, "_send_order", _capture_send)
-    assert await engine._maybe_stop(last_close=106.0) is True
-    assert captured[0][1]["side"] == "buy"
 
 
 @pytest.mark.asyncio

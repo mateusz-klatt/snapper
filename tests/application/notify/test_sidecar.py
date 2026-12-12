@@ -34,6 +34,7 @@ from sqlalchemy.exc import DBAPIError
 
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import _map_result
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.rules.base import AlertRule
@@ -1688,6 +1689,7 @@ class TestSidecarStart:
             "admin.scope_revoked",
             "admin.user_deactivated",
             "admin.membership_revoked",
+            LIVE_WALLET_SAFETY_TOPIC,
         }
 
     @pytest.mark.asyncio

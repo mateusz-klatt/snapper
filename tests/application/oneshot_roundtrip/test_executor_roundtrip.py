@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -16,6 +17,8 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.config.credentials import CredentialVersion
+from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -53,6 +56,7 @@ from tests.application.oneshot_roundtrip.support import shard_key
 from tests.application.oneshot_roundtrip.test_config_fence import _add_catalog_scope
 from tests.application.oneshot_roundtrip.test_engine import _commands
 from tests.application.oneshot_roundtrip.test_review_fixes import _ready
+from tests.helpers.kraken_account import ACCOUNT_A
 
 
 def _publisher(callback: object) -> MessagePublisher:
@@ -76,9 +80,50 @@ class _Venue:
         self.executor = executor
         self.client = client
         self.orders: list[ExchangeOrderSnapshot] = []
+        self.balances = {"BTC": Decimal(0)}
         monkeypatch.setattr(self.client, "create_order", self.create)
         monkeypatch.setattr(self.client, "has_oneshot_open_orders", AsyncMock(return_value=False))
         monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
+        monkeypatch.setattr(self.client, "read_wallet_open_orders", self.open_orders)
+        monkeypatch.setattr(self.client, "read_wallet_spot_totals", self.spot_totals)
+        monkeypatch.setattr(self.client, "read_wallet_margin_sizes", AsyncMock(return_value={}))
+        monkeypatch.setattr(
+            self.client, "read_wallet_account_id", AsyncMock(return_value=ACCOUNT_A)
+        )
+        monkeypatch.setattr(
+            self.client, "wallet_wire_quantity", lambda sent: Decimal(str(sent.amount))
+        )
+        monkeypatch.setattr(self.client, "get_order", self.get_order)
+
+    async def open_orders(self) -> tuple[WalletVenueOrder, ...]:
+        """Return the mocked Kraken account's current working identities and quantities."""
+        return tuple(
+            WalletVenueOrder(
+                order.client_order_id,
+                WalletOrderTerms(
+                    order.symbol,
+                    order.side.value,
+                    order.type.value,
+                    Decimal(str(order.amount)),
+                    None if order.price is None else Decimal(str(order.price)),
+                    None,
+                ),
+                Decimal(str(order.filled)),
+                order.id,
+            )
+            for order in self.orders
+            if order.status == ExchangeOrderStatusEnum.OPEN
+        )
+
+    async def spot_totals(self) -> dict[str, Decimal]:
+        """Return the cash balances of the simulated account."""
+        return self.balances.copy()
+
+    async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
+        """Look up an accepted or terminal order by its venue identity."""
+        return next(
+            order for order in self.orders if order.id == order_id and order.symbol == symbol
+        )
 
     async def create(self, request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
         """Accept a cash market order and use the real adapter to record it."""
@@ -115,6 +160,9 @@ class _Venue:
         order = self.orders[index]
         terminal = float(cumulative) == order.amount
         status = ExchangeOrderStatusEnum.CLOSED if terminal else ExchangeOrderStatusEnum.OPEN
+        order.filled = float(cumulative)
+        order.status = status
+        self.balances["BTC"] += Decimal(delta) if order.side.value == "buy" else -Decimal(delta)
         await self.executor._process_execution(
             ExecutionUpdate(
                 order_id=order.id,
@@ -190,6 +238,7 @@ class _RoundTrip:
     async def observe_venue(self) -> None:
         """Run the executor's private evidence collector without starting sockets."""
         await refresh_venue_evidence(self.repository, self.venue.client, self.revision, NOW)
+        await self.executor._refresh_kraken_wallet_exposure()
 
 
 async def _roundtrip(

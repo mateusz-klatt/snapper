@@ -328,6 +328,8 @@ class ExchangeOrderRequest:
             submit the exact authorized limit price.
         enforce_notional_bound: Whether venue formatting must preserve the
             checked amount and limit price as ceilings.
+        venue_deadline: Latest time at which the venue may still accept the
+            order. It does not limit how long an accepted order works.
     """
 
     symbol: str
@@ -346,6 +348,7 @@ class ExchangeOrderRequest:
     prefer_quote_fee: bool = False
     preserve_limit_price: bool = False
     enforce_notional_bound: bool = False
+    venue_deadline: datetime | None = None
 
     def __post_init__(self) -> None:
         """Refuse an order that cannot be correlated back to its command.
