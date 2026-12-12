@@ -3205,7 +3205,7 @@ app.command(name="rebuild-synthesized-candles", context_settings=REPAIR_CANDLES_
 )
 app.command(name="void-candles", context_settings=VOID_CANDLES_CONTEXT)(void_candles)
 app.command(name="caps-set", context_settings=CAPS_SET_CONTEXT)(caps_set)
-app.command(name="live-wallet-release")(live_wallet_release)
+app.command(name="live-wallet-release", context_settings=CAPS_SET_CONTEXT)(live_wallet_release)
 app.command(name="check-candle-identities")(check_candle_identities)
 app.command(
     name="plan-kraken-spot-trade-recovery", context_settings=PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT

@@ -2755,7 +2755,10 @@ class KrakenExchangeClient(ExchangeClientBase):
         ):
             raise ValueError("Kraken working order status, units or attached order are unsupported")
         return WalletVenueOrder(
-            _mapping_string_value(order, "cl_ord_id") or None, report.terms, report.filled
+            _mapping_string_value(order, "cl_ord_id") or None,
+            report.terms,
+            report.filled,
+            report.exchange_id,
         )
 
     def _wallet_order_report(self, txid: object, row: object) -> WalletOrderReport:

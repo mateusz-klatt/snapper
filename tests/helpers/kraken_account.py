@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from decimal import ROUND_DOWN
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -29,7 +30,9 @@ class KrakenAccount:
     positions: dict[str, JsonObject] = field(default_factory=dict)
     failing: set[str] = field(default_factory=set)
     calls: list[str] = field(default_factory=list)
-    create_order: AsyncMock = field(default_factory=AsyncMock)
+    create_order: AsyncMock = field(
+        default_factory=lambda: AsyncMock(return_value=SimpleNamespace(id="OACCEPTED"))
+    )
 
     async def answer(self, operation: str, params: dict[str, object]) -> dict[str, object]:
         """Answer one private endpoint, applying the documented client ID filter.

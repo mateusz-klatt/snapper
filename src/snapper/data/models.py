@@ -4094,7 +4094,7 @@ class LiveWalletReservation(Base):
 
 
 class LiveWalletReservationFact(Base):
-    """One append-only step of a reservation: started, terminal, settled or closed."""
+    """One append-only step: started, accepted, terminal, settled or closed."""
 
     __tablename__ = "live_wallet_reservation_facts"
     __table_args__ = (
@@ -4125,6 +4125,8 @@ class LiveWalletObservation(Base):
     observed_at: Mapped[datetime] = mapped_column(TZDateTime())
     account_id: Mapped[str | None] = mapped_column(String(32))
     evidence: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
+    spent: Mapped[bool] = mapped_column(Boolean)
+    """Whether this snapshot closed a filled reservation and cannot confirm another."""
 
 
 class WalletCredential(TemporalMixin, Base):

@@ -109,6 +109,7 @@ class _Venue:
                     None,
                 ),
                 Decimal(str(order.filled)),
+                order.id,
             )
             for order in self.orders
             if order.status == ExchangeOrderStatusEnum.OPEN

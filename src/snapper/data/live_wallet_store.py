@@ -1,8 +1,9 @@
 """Read and append live wallet evidence while the caller owns the wallet fence.
 
 Reservations, their facts and account snapshots are append-only. The facts of a
-reservation are ``started`` (the send claim), ``terminal`` (Kraken's report),
-``settled`` and ``closed``. A reservation without a ``closed`` fact counts.
+reservation are ``started`` (the send claim), ``accepted`` (the first venue order
+ID seen in any answer), ``terminal`` (Kraken's report), ``settled`` and
+``closed``. A reservation without a ``closed`` fact counts.
 """
 
 from collections.abc import Sequence
@@ -14,6 +15,7 @@ from datetime import timedelta
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
 from sqlalchemy import exists
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +49,10 @@ _VENUE = ExchangeEnum.KRAKEN
 
 class WalletAccountSharedError(ValueError):
     """Another live wallet already trades on the same Kraken account."""
+
+
+class WalletAccountChangedError(ValueError):
+    """The wallet's key names another account than its unresolved orders."""
 
 
 @dataclass(frozen=True)
@@ -162,7 +168,7 @@ class LiveWalletStore:
         if row is None or row.account_id is None or row.evidence is None:
             return None
         return WalletSnapshot(
-            row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence)
+            row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence), row.spent
         )
 
     async def fresh_snapshot(self) -> WalletSnapshot:
@@ -191,6 +197,7 @@ class LiveWalletStore:
                 observed_at=requested_at,
                 account_id=None if snapshot is None else snapshot.account_id,
                 evidence=None if snapshot is None else snapshot.evidence.document(),
+                spent=snapshot is not None and snapshot.spent,
             )
         )
 
@@ -206,7 +213,7 @@ class LiveWalletStore:
 
         Args:
             client_id: Client order ID.
-            fact: ``started``, ``terminal``, ``settled`` or ``closed``.
+            fact: ``started``, ``accepted``, ``terminal``, ``settled`` or ``closed``.
             detail: Evidence for the step.
             recorded_at: When the evidence arrived, by default now.
         """
@@ -219,6 +226,33 @@ class LiveWalletStore:
                 detail=detail,
             )
         )
+
+    async def record_venue_order(self, client_id: str, exchange_id: str) -> None:
+        """Keep the first venue order ID of a claimed send, whichever answer showed it.
+
+        Args:
+            client_id: Client order ID.
+            exchange_id: Kraken's transaction ID.
+        """
+        key = (self.wallet_id, client_id)
+        if (
+            await self.has_send_claim(client_id)
+            and await self.session.get(LiveWalletReservationFact, (*key, "accepted")) is None
+        ):
+            self.record_fact(client_id, "accepted", {"exchange_id": exchange_id})
+            await self.session.flush()
+
+    async def require_resolved_account(self, account_id: str) -> None:
+        """Refuse a new account while orders sent to another one are unresolved.
+
+        Args:
+            account_id: Account identity reported by Kraken for the current key.
+        """
+        if any(
+            item.send is not None and item.send.account_id != account_id
+            for item in (await self.reservations()).values()
+        ):
+            raise WalletAccountChangedError("Unresolved orders belong to another Kraken account")
 
     async def require_sole_account(self, account_id: str) -> None:
         """Refuse when another live wallet trades on this Kraken account.
@@ -263,21 +297,28 @@ class LiveWalletStore:
         )
 
     async def has_venue_order(self, client_id: str) -> bool:
-        """Check whether Kraken ever answered a submit with an order ID.
+        """Check whether the executor ever stored a venue order ID for this client ID.
+
+        This backs up the ``accepted`` fact with the executor's own records.
 
         Args:
             client_id: Client order ID.
 
         Returns:
-            Whether a local order row carries a venue ID for this client ID.
+            Whether a local order or command row carries a venue ID.
         """
         return bool(
             await self.session.scalar(
                 select(
-                    exists().where(
-                        Order.wallet_public_id == self.wallet_id,
-                        Order.client_order_id == client_id,
-                        Order.exchange_order_id.is_not(None),
+                    or_(
+                        *(
+                            exists().where(
+                                model.wallet_public_id == self.wallet_id,
+                                model.client_order_id == client_id,
+                                model.exchange_order_id.is_not(None),
+                            )
+                            for model in (Order, TradeCommand)
+                        )
                     )
                 )
             )
@@ -368,4 +409,5 @@ def _reservation(
         send,
         report,
         "settled" in facts,
+        "accepted" in facts,
     )

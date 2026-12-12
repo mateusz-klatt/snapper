@@ -10,10 +10,14 @@ that is not closed. A reservation moves forward only:
 3. Settled. One complete account snapshot was requested at least the settlement
     delay after that report was received. Only the executed quantity counts.
 4. Closed. A second, consecutive snapshot agrees with the previous one, so the
-    positions alone carry the fill.
+    positions alone carry the fill. One pair of snapshots closes at most one
+    filled reservation, and no snapshot of that pair serves another close.
 
 The executed quantity is counted in addition to the positions, so a fill can
 count twice for a while. It can only refuse an order, never admit one.
+
+The cap is checked when an order is admitted and again when it is sent. Later
+price moves can take the positions above it.
 """
 
 from collections.abc import Iterable
@@ -52,6 +56,9 @@ it accepts with this offset proves the local clock is at most 30 seconds ahead.
 MIN_SETTLEMENT_DELAY_SECONDS = 60 - int(ORDER_DEADLINE.total_seconds())
 """Smallest delay that outlasts the clock skew an accepted deadline allows."""
 
+STALLED_FILL_AFTER = timedelta(minutes=10)
+"""How long after its terminal report a filled order may wait to close unnoticed."""
+
 _EXPOSURE_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
 
 
@@ -74,7 +81,11 @@ def wallet_decimal(value: object) -> Decimal:
 
 @dataclass(frozen=True)
 class WalletOrderTerms:
-    """The executable material of one spot or margin order."""
+    """The executable material of one spot or margin order.
+
+    Kraken does not state the reduce-only flag of an open order, so orders read
+    from the venue carry False.
+    """
 
     instrument: str
     side: str
@@ -82,6 +93,7 @@ class WalletOrderTerms:
     quantity: Decimal
     price: Decimal | None
     leverage: int | None
+    reduce_only: bool = False
 
     def __post_init__(self) -> None:
         """Require an identified instrument, a side and a positive size."""
@@ -100,22 +112,53 @@ class WalletOrderTerms:
         return quote if base == SETTLEMENT_CURRENCY else base
 
     @property
-    def reduces(self) -> tuple[str, str] | None:
-        """Name the holding this order can reduce.
+    def consumes(self) -> tuple[str, str] | None:
+        """Name the holding this order can use up.
 
-        Cash and margin are different products. A cash sell reduces the held
-        base asset, a margin order reduces the opposite margin side of its own
-        pair, and a cash buy reduces nothing. Selling the settlement currency
-        buys the quote asset, so it reduces nothing either.
+        Cash and margin are different products. A cash sell uses the held base
+        asset, and a margin order uses the opposite margin side of its own pair.
+        A cash limit buy of the settlement currency pays with the quote asset,
+        so it uses that balance. A market buy of it has no price and names
+        nothing. Every other cash buy uses nothing that counts as an exit.
 
         Returns:
-            The holding key, or None when the order can only add exposure.
+            The holding key, or None.
         """
         if self.leverage is not None:
             return self.instrument, "short" if self.side == "buy" else "long"
-        if self.side == "buy" or self.instrument.startswith(f"{SETTLEMENT_CURRENCY}-"):
-            return None
-        return self.asset, "spot"
+        if self.instrument.startswith(f"{SETTLEMENT_CURRENCY}-"):
+            paying = self.side == "buy" and self.price is not None
+            return (self.asset, "spot") if paying else None
+        return None if self.side == "buy" else (self.asset, "spot")
+
+    @property
+    def reduces(self) -> tuple[str, str] | None:
+        """Name the holding this order can only reduce.
+
+        A margin order without reduce-only opens the opposite side once the
+        position it faces is gone, so it never counts as an exit.
+
+        Returns:
+            The holding key, or None when the order can add exposure.
+        """
+        return None if self.leverage is not None and not self.reduce_only else self.consumes
+
+    @property
+    def consumed(self) -> Decimal:
+        """Measure this order in units of the holding it uses up.
+
+        Returns:
+            The quantity, or its cost in the quote asset for a limit order in
+            the settlement currency.
+        """
+        if self.leverage is None and self.price is not None and self.asset != self._base:
+            return self.quantity * self.price
+        return self.quantity
+
+    @property
+    def _base(self) -> str:
+        """Return the base asset of the pair."""
+        return self.instrument.partition("-")[0]
 
     def covers(self, other: WalletOrderTerms) -> bool:
         """Check that another order stays within these terms.
@@ -125,6 +168,8 @@ class WalletOrderTerms:
 
         Returns:
             Whether it is the same product and side at no larger size or price.
+            A reduce-only order is covered by the same order without the flag,
+            never the other way round.
         """
         same = (self.instrument, self.side, self.order_type, self.leverage) == (
             other.instrument,
@@ -132,6 +177,7 @@ class WalletOrderTerms:
             other.order_type,
             other.leverage,
         )
+        same = same and (other.reduce_only or not self.reduce_only)
         if self.price is None or other.price is None:
             return same and self.price == other.price and other.quantity <= self.quantity
         return same and other.price <= self.price and other.quantity <= self.quantity
@@ -149,6 +195,7 @@ class WalletOrderTerms:
             "quantity": str(self.quantity),
             "price": None if self.price is None else str(self.price),
             "leverage": self.leverage,
+            "reduce_only": self.reduce_only,
         }
 
     @classmethod
@@ -171,6 +218,7 @@ class WalletOrderTerms:
             wallet_decimal(document["quantity"]),
             None if price is None else wallet_decimal(price),
             leverage,
+            document["reduce_only"] is True,
         )
 
 
@@ -181,6 +229,7 @@ class WalletVenueOrder:
     client_id: str | None
     terms: WalletOrderTerms
     filled: Decimal
+    exchange_id: str
 
 
 @dataclass(frozen=True)
@@ -238,6 +287,7 @@ class WalletEvidence:
         show the smaller or empty position, agree, and the floor ends. The
         price of that choice is the residual risk that Kraken serves the same
         stale position in two reads, both requested after the settlement delay.
+        Each further pair of such reads can release one more order.
 
         Args:
             other: The snapshot taken immediately before or after this one.
@@ -271,6 +321,7 @@ class WalletEvidence:
                     "client_id": order.client_id,
                     "terms": order.terms.document(),
                     "filled": str(order.filled),
+                    "exchange_id": order.exchange_id,
                 }
                 for order in self.orders
             ],
@@ -318,16 +369,22 @@ def _venue_order(document: JsonObject) -> WalletVenueOrder:
         None if client_id is None else str(client_id),
         WalletOrderTerms.from_document(_mapping(document["terms"])),
         wallet_decimal(document["filled"]),
+        str(document["exchange_id"]),
     )
 
 
 @dataclass(frozen=True)
 class WalletSnapshot:
-    """A complete read of one Kraken account, dated by when it was requested."""
+    """A complete read of one Kraken account, dated by when it was requested.
+
+    ``spent`` marks a snapshot that already closed a filled reservation. It
+    cannot be half of another pair.
+    """
 
     requested_at: datetime
     account_id: str
     evidence: WalletEvidence
+    spent: bool = False
 
 
 @dataclass(frozen=True)
@@ -357,6 +414,8 @@ class WalletReservation:
     send: WalletSend | None = None
     terminal: WalletTerminal | None = None
     settled: bool = False
+    accepted: bool = False
+    """Whether Kraken ever named this order, so its absence proves nothing."""
 
     @property
     def counted(self) -> Decimal:
@@ -383,7 +442,9 @@ class WalletReservation:
             order.client_id == self.client_id
             and self.send is not None
             and self.terminal is None
-            and replace(self.terms, quantity=self.send.quantity).covers(order.terms)
+            and replace(self.terms, quantity=self.send.quantity, reduce_only=False).covers(
+                order.terms
+            )
         )
 
     def next_fact(
@@ -393,7 +454,8 @@ class WalletReservation:
 
         Args:
             previous: The read immediately before the current one, or None when
-                that read failed, was partial or never happened.
+                that read failed, was partial, never happened or already closed
+                another filled reservation.
             current: A complete snapshot.
             delay: Settlement delay after the terminal report was received.
 
@@ -458,19 +520,20 @@ def uncovered_quantity(
     Args:
         evidence: Current account snapshot.
         terms: Order asking to reduce a holding.
-        pending: Every other counted order. Those that reduce the same holding
-            are subtracted from it first.
+        pending: Every other counted order. Those that can use up the same
+            holding are subtracted from it first.
 
     Returns:
-        Zero for an exit covered in full, otherwise the uncovered quantity.
+        Zero for an exit covered in full, otherwise the uncovered part in units
+        of the holding.
     """
     if terms.reduces is None:
-        return terms.quantity
+        return terms.consumed
     promised = sum(
-        (order.quantity for order in pending if order.reduces == terms.reduces), Decimal(0)
+        (order.consumed for order in pending if order.consumes == terms.reduces), Decimal(0)
     )
     available = max(Decimal(0), evidence.held(terms.reduces) - promised)
-    return max(Decimal(0), terms.quantity - available)
+    return max(Decimal(0), terms.consumed - available)
 
 
 def wallet_exposure_eur(
@@ -478,7 +541,7 @@ def wallet_exposure_eur(
 ) -> Decimal:
     """Add the EUR ceiling of every pending quantity that can open exposure.
 
-    Held inventory is given to the cheapest eligible exits first. This leaves
+    A covered exit and the holding it sells are one exposure and count once. Held inventory is given to the cheapest eligible exits first. This leaves
     the most expensive possible short remainder charged to the wallet whatever
     order the exits fill in.
 
@@ -493,13 +556,13 @@ def wallet_exposure_eur(
     used: dict[tuple[str, str], Decimal] = {}
     with localcontext(_EXPOSURE_CONTEXT):
         total = gross_positions
-        for order in sorted(pending, key=lambda item: item.upper_eur / item.terms.quantity):
-            uncovered = order.terms.quantity
+        for order in sorted(pending, key=lambda item: item.upper_eur / item.terms.consumed):
+            uncovered = size = order.terms.consumed
             holding = order.terms.reduces
             if holding is not None:
                 taken = used.get(holding, Decimal(0))
                 offset = min(uncovered, evidence.held(holding) - taken)
                 used[holding] = taken + offset
                 uncovered -= offset
-            total += order.upper_eur * uncovered / order.terms.quantity
+            total += order.upper_eur * uncovered / size
         return total

@@ -29,6 +29,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import ORDER_DEADLINE
+from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletPendingOrder
@@ -46,6 +47,9 @@ from snapper.data.repository_types import TradeCommandInsertRow
 
 _VALUATION_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
 
+_CASH_QUOTE = "USD"
+"""The one cash balance besides the settlement currency that counts at FX."""
+
 type _Catalog = dict[str, tuple[str, str, str]]
 
 
@@ -59,7 +63,6 @@ class WalletSendRequest:
 
     client_id: str
     terms: WalletOrderTerms
-    reduce_only: bool
 
 
 async def insert_wallet_admitted_command(
@@ -110,6 +113,7 @@ def wallet_command_admission(
                 wallet_decimal(float(row["quantity"])),
                 wallet_limit_price(row["order_type"], row.get("price")),
                 row.get("leverage"),
+                bool(row.get("reduce_only")),
             )
             async with asyncio.timeout(5):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
@@ -204,7 +208,7 @@ async def claim_wallet_send(
     if reservation is None or not reservation.terms.covers(terms):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
     others = reservations.values()
-    closing = request.reduce_only or (terms.leverage is None and terms.reduces is not None)
+    closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
     counted = [order for order, _ in pending_quantities(snapshot.evidence, others)]
     if closing and uncovered_quantity(snapshot.evidence, terms, counted):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
@@ -231,31 +235,36 @@ async def _require_exposure(
 ) -> Decimal:
     """Admit an exit covered by held inventory, or an order whose total fits the cap.
 
+    Every read goes through the caller's fenced session, so admission needs one
+    database connection. An order is budgeted at the larger of its own price and
+    the mark that will value the position it opens.
+
     Coverage is decided on quantities alone, before any other order is valued.
     An unsettled reservation, a full wallet or a missing mark on another pair
     therefore cannot trap a position.
     """
+    reads = repository.within(store.session)
     catalog = {
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
-    upper_eur = await require_live_order_notional(repository, _live_terms(terms, catalog))
+    upper_eur = await require_live_order_notional(reads, _live_terms(terms, catalog))
     if upper_eur is None:
         raise ValueError("Missing live order notional")
     counted = pending_quantities(evidence, reservations)
     if not uncovered_quantity(evidence, terms, [order for order, _ in counted]):
         return upper_eur
-    upper_eur = await _margin_opening_bound(repository, terms, upper_eur, evidence, catalog)
+    upper_eur = max(upper_eur, await _position_mark(reads, terms, catalog))
     pending = [WalletPendingOrder(terms, upper_eur)]
     for order, reservation in counted:
-        bound = await current_live_notional_eur(repository, _live_terms(order, catalog))
-        bound = await _margin_opening_bound(repository, order, bound, evidence, catalog)
+        bound = await current_live_notional_eur(reads, _live_terms(order, catalog))
+        bound = max(bound, await _position_mark(reads, order, catalog))
         if reservation is not None:
             with localcontext(_VALUATION_CONTEXT):
                 share = reservation.upper_eur * order.quantity / reservation.terms.quantity
             bound = max(bound, share)
         pending.append(WalletPendingOrder(order, bound))
-    gross = await _gross_positions(repository, evidence, catalog)
+    gross = await _gross_positions(reads, evidence, catalog)
     cap = parse_live_risk_setting(
         LIVE_WALLET_MAX_EXPOSURE_EUR, await store.setting(LIVE_WALLET_MAX_EXPOSURE_EUR)
     )
@@ -276,35 +285,43 @@ def _live_terms(terms: WalletOrderTerms, catalog: _Catalog) -> LiveOrderTerms:
     )
 
 
-async def _margin_opening_bound(
-    repository: Repository,
-    terms: WalletOrderTerms,
-    bound: Decimal,
-    evidence: WalletEvidence,
-    catalog: _Catalog,
+async def _position_mark(
+    repository: Repository, terms: WalletOrderTerms, catalog: _Catalog
 ) -> Decimal:
-    """Price uncredited closing size at the mark and keep regular buy limits at their limits."""
-    holding = None if terms.leverage is None else terms.reduces
-    if holding is None or not evidence.held(holding):
-        return bound
-    marked = await marked_kraken_notional(repository, catalog[terms.instrument][0], terms.quantity)
-    return max(bound, marked)
+    """Value the full order the way the position it opens will be valued.
+
+    A cash order on BTC-USD, for example, becomes a BTC balance that counts at
+    the BTC-EUR mark. A trade in the settlement currency becomes a USD balance,
+    which counts at the same FX as the order itself, so it needs no other mark.
+    """
+    if terms.leverage is not None:
+        mark_id = catalog[terms.instrument][0]
+    elif terms.asset == _CASH_QUOTE:
+        return Decimal(0)
+    else:
+        mark_id = _cash_mark_id(terms.asset, catalog)
+    return await marked_kraken_notional(repository, mark_id, terms.quantity)
+
+
+def _cash_mark_id(asset: str, catalog: _Catalog) -> str:
+    """Select the instrument that values a spot balance, in EUR when it trades there."""
+    marks = {(base, quote): instrument_id for instrument_id, base, quote in catalog.values()}
+    return marks.get((asset, SETTLEMENT_CURRENCY)) or marks[(asset, _CASH_QUOTE)]
 
 
 async def _gross_positions(
     repository: Repository, evidence: WalletEvidence, catalog: _Catalog
 ) -> Decimal:
     """Mark spot assets and gross margin quantities using current EUR valuation."""
-    cash_marks = {(base, quote): instrument_id for instrument_id, base, quote in catalog.values()}
     with localcontext(_VALUATION_CONTEXT):
         gross = Decimal(0)
         for asset, quantity in evidence.inventory.items():
             if not quantity:
                 continue
-            if asset == "USD":
+            if asset == _CASH_QUOTE:
                 gross += await marked_usd_cash_eur(repository, quantity)
                 continue
-            mark_id = cash_marks.get((asset, "EUR")) or cash_marks[(asset, "USD")]
+            mark_id = _cash_mark_id(asset, catalog)
             gross += await marked_kraken_notional(repository, mark_id, quantity)
         for native, position in evidence.margin.items():
             quantity = position.long + position.short

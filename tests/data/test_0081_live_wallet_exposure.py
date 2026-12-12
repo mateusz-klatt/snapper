@@ -1,5 +1,7 @@
 """Verify migration 0081 protects wallet reservations and the operator-set cap."""
 
+from datetime import UTC
+from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 from shutil import copytree
@@ -21,6 +23,7 @@ from sqlalchemy import update
 
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import LIVE_WALLET_SETTLEMENT_DELAY_SECONDS
+from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Setting
 
@@ -93,12 +96,16 @@ def _insert_migration_parent(config: Config, wallet_revision: Path, parent: str,
     return injected
 
 
-def test_wallet_exposure_downgrade_refuses_retained_reservations(migrated_db_path: Path) -> None:
-    """Prevent a schema rollback from discarding live wallet exposure evidence.
+@pytest.mark.parametrize("kept", [LiveWalletReservation, LiveWalletObservation])
+def test_wallet_exposure_downgrade_refuses_retained_evidence(
+    migrated_db_path: Path, kept: type[LiveWalletReservation | LiveWalletObservation]
+) -> None:
+    """Prevent a schema rollback from discarding live wallet evidence.
 
-    Given: A migrated database that already contains a reservation.
+    Given: A migrated database that holds only a reservation, or only an observation that proves
+        which wallet owns a Kraken account.
     When: An operator tries to downgrade.
-    Then: The downgrade is refused and its original reservation remains.
+    Then: The downgrade is refused and the row remains.
     """
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     url = f"sqlite:///{migrated_db_path}"
@@ -107,22 +114,22 @@ def test_wallet_exposure_downgrade_refuses_retained_reservations(migrated_db_pat
     assert revision is not None and isinstance(revision.down_revision, str)
     engine = create_engine(url)
     wallet_id = str(uuid7())
+    row = (
+        insert(LiveWalletReservation).values(
+            wallet_id=wallet_id, client_id=str(uuid7()), intent={}, upper_eur="25"
+        )
+        if kept is LiveWalletReservation
+        else insert(LiveWalletObservation).values(
+            wallet_id=wallet_id, observed_at=datetime.now(UTC), account_id="A", spent=False
+        )
+    )
     try:
         with engine.begin() as connection:
-            connection.execute(
-                insert(LiveWalletReservation).values(
-                    wallet_id=wallet_id,
-                    client_id=str(uuid7()),
-                    intent={},
-                    upper_eur="25",
-                )
-            )
-        with pytest.raises(
-            RuntimeError, match="Cannot downgrade with durable live wallet reservations"
-        ):
+            connection.execute(row)
+        with pytest.raises(RuntimeError, match=f"Cannot downgrade while {kept.__tablename__}"):
             command.downgrade(config, revision.down_revision)
         with engine.connect() as connection:
-            assert connection.scalar(select(LiveWalletReservation.wallet_id)) == wallet_id
+            assert connection.scalar(select(kept.wallet_id)) == wallet_id
     finally:
         engine.dispose()
 
@@ -142,9 +149,7 @@ def test_postgresql_downgrade_locks_reservations_before_checking() -> None:
     operations.get_bind.return_value = bind
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(migration, "op", operations)
-        with pytest.raises(
-            RuntimeError, match="Cannot downgrade with durable live wallet reservations"
-        ):
+        with pytest.raises(RuntimeError, match="Cannot downgrade while live_wallet_reservations"):
             migration.downgrade()
     assert [entry[0] for entry in bind.mock_calls] == ["execute"] * 3 + ["scalar"]
     assert [str(entry.args[0]) for entry in bind.execute.call_args_list] == [

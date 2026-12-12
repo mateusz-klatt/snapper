@@ -39,6 +39,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.security.encryption import get_encryption_service
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import KrakenAccount
 
 WALLET = "00000000-0000-7000-8000-0000000000a1"
@@ -100,6 +101,7 @@ async def _seed(url: str, payload: dict[str, str]) -> None:
                             "quantity": "0.2",
                             "price": "100",
                             "leverage": None,
+                            "reduce_only": False,
                         },
                         upper_eur="20",
                     ),
@@ -148,8 +150,10 @@ class _Case:
             "reason": "Kraken support confirmed the cancel",
         } | {key.replace("_", "-"): value for key, value in changes.items()}
         dry_run = options.pop("dry-run", "")
+        account_lost = options.pop("account-lost", "")
         args = [part for key, value in options.items() for part in (f"--{key}", value)]
         extra = ["--dry-run"] if dry_run else []
+        extra += ["--old-account-unreachable"] if account_lost else []
         return CliRunner().invoke(app, ["live-wallet-release", *args, *extra])
 
     def stored(self) -> tuple[set[str], list[Control]]:
@@ -302,3 +306,36 @@ def test_incomplete_credential_is_refused(make_case: _Factory) -> None:
     result = case.run()
     assert result.exit_code == 1 and "no usable Kraken credential" in result.output
     assert case.stored() == ({"started"}, [])
+
+
+def test_lost_account_needs_the_explicit_option(case: _Case) -> None:
+    """Record the override that leaves an unreachable Kraken account.
+
+    Given: A stuck order of the old account and a stored key that names a new one.
+    When: An administrator releases it without and then with --old-account-unreachable.
+    Then: The first refuses and writes nothing; the second commits and audits the override.
+    """
+    case.venue.iban = ACCOUNT_B
+    refused = case.run()
+    assert refused.exit_code == 1 and "another Kraken account" in refused.output
+    assert case.stored() == ({"started"}, [])
+    result = case.run(account_lost="yes")
+    assert result.exit_code == 0, result.output
+    facts, (control,) = case.stored()
+    assert facts == {"started", "closed"}
+    audit = json.loads(str(control.payload))
+    assert audit["old_account_unreachable"] is True
+    assert audit["venue"] == "account_unreachable"
+    assert ACCOUNT_A not in str(control.payload) and ACCOUNT_A not in result.output
+
+
+def test_unknown_or_missing_options_refuse() -> None:
+    """Refuse a command line the parser does not accept.
+
+    Given: An invocation without options and one with an unknown option.
+    When: The command parses it.
+    Then: It exits 1 with a refusal.
+    """
+    for args in ([], ["--force"]):
+        result = CliRunner().invoke(app, ["live-wallet-release", *args])
+        assert result.exit_code == 1 and "refused:" in result.output

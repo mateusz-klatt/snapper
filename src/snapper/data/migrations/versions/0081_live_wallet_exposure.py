@@ -57,6 +57,7 @@ def upgrade() -> None:
         sa.Column("observed_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("account_id", sa.String(32), nullable=True),
         sa.Column("evidence", sa.JSON(), nullable=True),
+        sa.Column("spent", sa.Boolean(), nullable=False),
         if_not_exists=True,
     )
     op.create_index(
@@ -114,7 +115,11 @@ def _seed_policy() -> None:
 
 
 def downgrade() -> None:
-    """Remove empty admission storage and refuse to discard any reservation evidence.
+    """Remove empty admission storage and refuse to discard any evidence.
+
+    A wallet that only observed its account still proves which wallet owns it,
+    so a row in any of the three tables refuses the downgrade.
+
 
     On PostgreSQL the reservation table is locked first, on its own. Every
     submit reads that table before the other two, so a submit either finished
@@ -128,9 +133,10 @@ def downgrade() -> None:
         bind.execute(
             sa.text("UPDATE live_wallet_reservations SET wallet_id = wallet_id WHERE 0 = 1")
         )
-    reservations = sa.table("live_wallet_reservations", sa.column("wallet_id"))
-    if bind.scalar(sa.select(reservations.c.wallet_id).limit(1)) is not None:
-        raise RuntimeError("Cannot downgrade with durable live wallet reservations")
+    for name in _LOCK_ORDER:
+        evidence = sa.table(name, sa.column("wallet_id"))
+        if bind.scalar(sa.select(evidence.c.wallet_id).limit(1)) is not None:
+            raise RuntimeError(f"Cannot downgrade while {name} has rows")
     op.drop_index("ix_live_wallet_observations_account_id", table_name="live_wallet_observations")
     op.drop_index("ix_live_wallet_observations_wallet_id", table_name="live_wallet_observations")
     op.drop_table("live_wallet_observations")
