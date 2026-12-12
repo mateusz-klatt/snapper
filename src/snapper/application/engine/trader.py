@@ -156,6 +156,13 @@ from snapper.messaging.topics.builders import parse_signal_topic
 
 _bootstrap_settings = get_bootstrap_settings()
 
+_VENUE_RECOVERY_HEARTBEAT_MAX_AGE = timedelta(seconds=30)
+"""Oldest executor heartbeat that may still report a recovered venue.
+
+Heartbeats come every second, so an older one was delayed and says nothing
+about the venue now. Halts are accepted at any age because they fail closed.
+"""
+
 _RECOVERY_MAX_ATTEMPTS = 3
 _REARM_RETIRED_CIDS_MAX = 10_000
 """Bound of the retired-cid LRU guarding late adopted re-arm frames (#155).
@@ -439,6 +446,7 @@ class TraderCoordinator(RegisterableProcess):
         self._rearm_retired_cids: OrderedDict[str, None] = OrderedDict()
         self._wallet_short_to_id: dict[str, str] = {}
         self._unhealthy_executor_scopes: set[str] = set()
+        self._executor_heartbeat_marks: dict[str, HeartbeatData] = {}
         self._ownership: ShardOwnership | None = None
         self._caps_enforcer: TradingCapsEnforcer | None = None
 
@@ -7596,15 +7604,47 @@ class TraderCoordinator(RegisterableProcess):
             logger.warning(f"ZMQTrader: invalid executor heartbeat payload on {topic}: {exc}")
             return
         scope = self._executor_health_scope(exchange, wallet_short)
+        if self._is_superseded_heartbeat(scope, heartbeat):
+            logger.warning(f"ZMQTrader: out-of-order executor heartbeat ignored for {scope}")
+            return
         if heartbeat.meta.get("venue_health_halt_recommended") is True:
             self._unhealthy_executor_scopes.add(scope)
             self._halt_known_executor_scope_shards(
                 exchange, wallet_short, self._venue_health_reason(scope)
             )
             return
-        if heartbeat.meta.get("venue_health_recovered") is True:
+        age = datetime.now(UTC) - heartbeat.timestamp
+        if (
+            heartbeat.meta.get("venue_health_recovered") is True
+            and age <= _VENUE_RECOVERY_HEARTBEAT_MAX_AGE
+        ):
             self._unhealthy_executor_scopes.discard(scope)
             self._release_venue_health_halts(self._venue_health_reason(scope))
+
+    def _is_superseded_heartbeat(self, scope: str, heartbeat: HeartbeatData) -> bool:
+        """Accept one scope's heartbeats in order and report the rest.
+
+        Within one executor session the sequence must grow. A different
+        session must be newer than the last accepted heartbeat, so a delayed
+        frame of a previous executor cannot speak for the current one.
+
+        Args:
+            scope: Executor venue-health scope.
+            heartbeat: The received heartbeat.
+
+        Returns:
+            True when a newer heartbeat was already applied.
+        """
+        last = self._executor_heartbeat_marks.get(scope)
+        if last is not None:
+            if heartbeat.session_id == last.session_id:
+                superseded = heartbeat.sequence <= last.sequence
+            else:
+                superseded = heartbeat.timestamp <= last.timestamp
+            if superseded:
+                return True
+        self._executor_heartbeat_marks[scope] = heartbeat
+        return False
 
     @staticmethod
     def _venue_health_reason(scope: str) -> str:

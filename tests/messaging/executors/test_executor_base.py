@@ -9935,6 +9935,32 @@ class TestReconInterplay:
         await ex._post_reconnect_reconcile()
         ex._reconcile_with_exchange.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("outcome", "streak"), [(True, 1), (False, 0), (None, 0)])
+    async def test_post_reconnect_reconcile_never_extends_the_recovery_streak(
+        self, outcome: bool | None, streak: int
+    ) -> None:
+        """A reconnect pass can only restart the streak.
+
+        Given: One answered periodic cycle,
+        When: The reconnect pass is answered, unanswered or fails,
+        Then: The streak stays at one only when it was answered.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex._venue_recon_success_streak = 1
+        ex._reconcile_with_exchange = AsyncMock(
+            return_value=outcome, side_effect=RuntimeError("down") if outcome is None else None
+        )
+        await ex._post_reconnect_reconcile()
+        assert ex._venue_recon_success_streak == streak
+
+    @pytest.mark.asyncio
+    async def test_cycle_without_a_client_is_not_answered(self) -> None:
+        """A cycle that asked no venue proves nothing about it."""
+        ex: Any = MergedDummyExecutor()
+        ex.exchange_client = None
+        assert await ex._reconcile_with_exchange() is False
+
 
 class TestDeltaOnlyDurableAnchoring:
     """Tests for futures-style delta-only frames vs the durable plane."""
@@ -11036,12 +11062,13 @@ class TestReconCycleTimeout:
         ex.running = True
         calls = 0
 
-        async def recon() -> None:
+        async def recon() -> bool:
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise TimeoutError()
             ex.running = False
+            return True
 
         ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
 
@@ -11086,33 +11113,37 @@ class TestReconCycleTimeout:
         assert ex._last_venue_recon_error == "venue down"
 
     @pytest.mark.asyncio
-    async def test_handler_counts_only_consecutive_completed_cycles(
+    async def test_handler_counts_only_consecutive_answered_cycles(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify a failure restarts the recovery streak.
+        """Verify a failed or unanswered cycle restarts the recovery streak.
 
-        Given: A venue that answers twice, fails once and answers once,
-        When: The periodic handler runs those four cycles,
-        Then: The streak is two, then zero, then one.
+        Given: A venue that answers twice, fails, answers, is unavailable
+            without raising and answers again,
+        When: The periodic handler runs those cycles,
+        Then: The streak restarts after each gap, and the unanswered cycle
+            leaves the failure count alone.
         """
         ex: Any = MergedDummyExecutor()
         ex.running = True
-        streaks: list[int] = []
+        outcomes: list[bool | None] = [True, True, None, True, False, True]
+        seen: list[tuple[int, int]] = []
 
-        async def recon() -> None:
-            """Record the streak so far, then apply the scripted outcome."""
-            streaks.append(ex._venue_recon_success_streak)
-            if len(streaks) == 3:
+        async def recon() -> bool:
+            """Record the counters so far, then apply the scripted outcome."""
+            outcome = outcomes[len(seen)]
+            seen.append((ex._venue_recon_success_streak, ex._venue_recon_failure_count))
+            ex.running = len(seen) < len(outcomes)
+            if outcome is None:
                 raise RuntimeError("venue down")
-            if len(streaks) == 4:
-                ex.running = False
+            return outcome
 
         ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
         monkeypatch.setattr(
             base_module, "asyncio", SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout)
         )
         await ex._reconciliation_handler()
-        assert streaks == [0, 1, 2, 0]
+        assert seen == [(0, 0), (1, 0), (2, 0), (0, 1), (1, 0), (0, 0)]
         assert ex._venue_recon_success_streak == 1
 
 

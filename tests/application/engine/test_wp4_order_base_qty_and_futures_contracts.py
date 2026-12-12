@@ -1913,6 +1913,8 @@ def test_spot_close_recovers_the_lot_lost_to_float_noise() -> None:
     [
         (0.000400009, 0.0, "0.0004"),
         (0.0003999999, 0.0, "0.00039999"),
+        (99999.99999999, 0.0, "99999.99999999"),
+        (99999.9999999999, 0.0, "99999.99999999"),
         (math.nextafter(0.0004, 0.0), 0.0001, "0.00029999"),
     ],
 )
@@ -1927,7 +1929,7 @@ def test_spot_sizing_never_rounds_a_real_difference_up(
     """
     engine = _spot_engine()
     engine.position_qty = position
-    prepared = engine.prepare_desired_units(target, 45000.0, _policy())
+    prepared = engine.prepare_desired_units(target, 45000.0, _policy(max_cap=Decimal(100_000)))
     assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
     assert prepared.quantity.base_amount == Decimal(sold)
 

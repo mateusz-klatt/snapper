@@ -361,7 +361,7 @@ async def test_steady_reconciliation_uses_inventory_without_financial_recovery(
     monkeypatch.setattr(executor, "_retry_pending_reconciliation_work", financial_retry)
     monkeypatch.setattr(executor, "_adopt_ghost_orders", ghost_adoption)
     monkeypatch.setattr(executor, "_resolve_ambiguous_reconciliation_batch", ambiguous_recovery)
-    await executor._reconcile_with_exchange_unlocked()
+    assert await executor._reconcile_with_exchange_unlocked() is True
     assert executor._native_inventory_parked[_order_row()["public_id"]].presence == "absent"
     refresh.assert_awaited_once()
     client.get_orders.assert_not_called()
@@ -400,7 +400,7 @@ async def test_empty_durable_recovery_set_clears_old_parked_entries_without_inve
     await executor._recover_pending_orders("kraken_futures")
     assert executor._native_inventory_parked[_order_row()["public_id"]].presence == "present"
     repository.get_active_orders_for_recovery.return_value = []
-    await executor._reconcile_with_exchange_unlocked()
+    assert await executor._reconcile_with_exchange_unlocked() is (wire is not None)
     assert not executor._native_inventory_parked
     assert not executor.pending_orders
     assert repository.get_active_orders_for_recovery.await_count == 2
@@ -476,7 +476,7 @@ async def test_nonpersistent_repository_cannot_request_qualified_inventory(
     current = await executor._current_native_inventory(client, "kraken_futures.open_orders")
     assert current.reason == "inventory_repository_unavailable"
     assert not current.available
-    await executor._recover_native_inventory_orders(client, "kraken_futures")
+    assert not await executor._recover_native_inventory_orders(client, "kraken_futures")
     refresh.assert_not_called()
     assert not executor._native_inventory_parked
 

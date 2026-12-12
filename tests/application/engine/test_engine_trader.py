@@ -7,6 +7,7 @@ from collections.abc import Callable
 from collections.abc import Coroutine
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -40,6 +41,7 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.trade_service import PositionProjection
 from snapper.config.app import AppSettings
+from snapper.core.json_types import JsonObject
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import FundingRateRow
@@ -1375,7 +1377,7 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
     coord.trade_service.get_position("kraken_futures.PF_XBTUSD.live")
     heartbeat = HeartbeatData(
         public_id="hb-1",
-        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        timestamp=datetime.now(UTC),
         session_id="session",
         sequence_id=1,
         component="executor.kraken",
@@ -1398,6 +1400,7 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
     healthy = heartbeat.model_copy(
         update={
             "public_id": "hb-2",
+            "sequence": 2,
             "meta": {
                 "venue_health_halt_recommended": False,
                 "venue_rest_reachable": True,
@@ -1410,7 +1413,7 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
     )
     assert coord._unhealthy_executor_scopes == {"kraken:legacy"}
     assert coord.trade_service.is_halted("kraken.BTC-USD.live") is True
-    recovered = healthy.model_copy(update={"meta": {"venue_health_recovered": True}})
+    recovered = healthy.model_copy(update={"sequence": 3, "meta": {"venue_health_recovered": True}})
     coord._handle_executor_heartbeat(
         "system.heartbeats.executor.kraken",
         recovered.to_json().encode("utf-8"),
@@ -1436,7 +1439,7 @@ def test_venue_recovery_releases_only_its_own_halt(monkeypatch: pytest.MonkeyPat
     service.halt_shard(other, "venue-health:kraken:aaaaaaaaaaaab")
     recovered = HeartbeatData(
         public_id="hb-recovered",
-        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        timestamp=datetime.now(UTC),
         session_id="session",
         sequence_id=1,
         component="executor.kraken.aaaaaaaaaaaa",
@@ -1456,6 +1459,73 @@ def test_venue_recovery_releases_only_its_own_halt(monkeypatch: pytest.MonkeyPat
     assert service.is_halted(shared) is True
     service.unhalt_shard(shared, "operator")
     assert service.is_halted(shared) is False
+
+
+@pytest.mark.parametrize(
+    ("mark", "superseded", "halted_after_recovery"),
+    [
+        (("current", 21, 0.0), False, False),
+        (("current", 19, 0.0), True, True),
+        (("current", 20, 0.0), True, True),
+        (("current", 21, 60.0), False, True),
+        (("previous", 99, 3.0), True, True),
+        (("restarted", 1, 0.0), False, False),
+    ],
+)
+def test_only_the_newest_executor_heartbeat_moves_the_halt(
+    monkeypatch: pytest.MonkeyPatch,
+    mark: tuple[str, int, float],
+    superseded: bool,
+    halted_after_recovery: bool,
+) -> None:
+    """A delayed or repeated heartbeat never changes the venue halt.
+
+    Given: The last applied heartbeat has sequence 20 and was sent 2 s ago,
+    When: Another one arrives late, repeated, from an older session, stale or
+        from a restarted executor,
+    Then: A recovery is applied only when it is both newer and fresh, and a
+        halt whenever it is newer.
+    """
+    _configure_settings(monkeypatch)
+    now = datetime.now(UTC)
+    session, sequence, age = mark
+    shard = "kraken.BTC-USD.live"
+
+    def _send(coord: TraderCoordinator, frame: HeartbeatData) -> bool:
+        """Deliver one frame and return whether the shard is halted."""
+        coord._handle_executor_heartbeat(
+            "system.heartbeats.executor.kraken", frame.to_json().encode()
+        )
+        return coord.trade_service.is_halted(shard)
+
+    halt: JsonObject = {"venue_health_halt_recommended": True}
+    recovery: JsonObject = {"venue_health_recovered": True}
+    last = HeartbeatData(
+        public_id="hb-last",
+        timestamp=now - timedelta(seconds=2),
+        session_id="current",
+        sequence_id=1,
+        component="executor.kraken",
+        sequence=20,
+        status="healthy",
+        lag_ms=0,
+        meta=halt,
+    )
+    frame = last.model_copy(
+        update={
+            "session_id": session,
+            "sequence": sequence,
+            "timestamp": now - timedelta(seconds=age),
+        }
+    )
+    coord = TraderCoordinator()
+    coord.trade_service.get_position(shard)
+    assert _send(coord, last) is True
+    assert _send(coord, frame.model_copy(update={"meta": recovery})) is halted_after_recovery
+    coord = TraderCoordinator()
+    coord.trade_service.get_position(shard)
+    assert _send(coord, last.model_copy(update={"meta": recovery})) is False
+    assert _send(coord, frame.model_copy(update={"meta": halt})) is not superseded
 
 
 def test_executor_heartbeat_ignores_invalid_frames(monkeypatch: pytest.MonkeyPatch) -> None:

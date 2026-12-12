@@ -206,6 +206,9 @@ class _OrderIdentity:
 _LIVE_DECIMAL_CONTEXT = Context(prec=650)
 """Enough precision to add and subtract any two finite Float operands exactly."""
 
+_FLOAT_NOISE_MAX_LOTS = Decimal("0.001")
+"""Largest share of one lot that can pass as float noise when closing."""
+
 
 def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
     """Floor a base-asset quantity to whole lots with exact decimal arithmetic."""
@@ -1720,8 +1723,9 @@ class TradingEngineService:
 
         The projection is a float sum of fills. One bit below a whole lot would
         floor the close one lot short and leave dust, or refuse a futures close
-        as fractional. Only a difference within float noise is corrected, so a
-        real partial lot is never rounded up.
+        as fractional. A difference counts as noise only within a relative
+        1e-12 and a thousandth of a lot, so a real partial lot is never
+        rounded up, however large the position.
 
         Args:
             projected: Projected position in base-asset units.
@@ -1736,7 +1740,8 @@ class TradingEngineService:
         if lot is None:
             return projected
         nearest = (projected / lot).to_integral_value() * lot
-        return nearest if projection_matches(projected, nearest) else projected
+        is_noise = abs(projected - nearest) <= lot * _FLOAT_NOISE_MAX_LOTS
+        return nearest if is_noise and projection_matches(projected, nearest) else projected
 
     async def execute_desired_units(
         self,
