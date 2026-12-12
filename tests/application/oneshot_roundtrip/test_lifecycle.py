@@ -1,11 +1,13 @@
 """Incident, freshness, and evidence branches for one round trip."""
 
 from datetime import timedelta
+from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
 from sqlalchemy import select
 
+from snapper.application.oneshot_roundtrip import workflow
 from snapper.application.oneshot_roundtrip.records import RoundtripClaimLostError
 from snapper.application.oneshot_roundtrip.workflow import _buy_proof
 from snapper.application.oneshot_roundtrip.workflow import _config_matches
@@ -15,7 +17,9 @@ from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
@@ -379,6 +383,48 @@ async def test_wallet_halt_allows_oneshot_proven_cash_exit(repo: SQLAlchemyRepos
     """
     await _claim_sell(repo, latched=True)
     assert (await _row(repo)).sell_command_public_id is not None
+
+
+@pytest.mark.parametrize("code", sorted(LIVE_HALT_REFUSAL_CODES))
+async def test_oneshot_exit_retries_until_its_reduction_is_proven(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """Poll the exit again after a halt refusal that can clear by itself.
+
+    Given: A proven long and a halt latch that refuses the exit once.
+    When: The exit is admitted and the strategy polls again.
+    Then: A retryable refusal claims the exit again and sells, and a confirmed
+        refusal is an incident.
+    """
+    instrument_id = await _prove_buy(repo)
+    sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert sell.envelope is not None
+
+    def exit_order(seconds: int) -> Admit:
+        return Admit(
+            now=NOW + timedelta(seconds=seconds),
+            strength=0.0,
+            command_side="sell",
+            position=float(QUANTITY),
+        )
+
+    with monkeypatch.context() as broken:
+        refusal = AsyncMock(side_effect=LiveSubmitRefusalError(code))
+        broken.setattr(workflow, "require_live_halt_admission", refusal)
+        refused = await admit_oneshot(repo, admission(sell.envelope.public_id, exit_order(6)))
+        assert refusal.await_args is not None
+        assert refusal.await_args.args[1].instrument_public_id == instrument_id
+    assert refused.handled and refused.client_order_id is None
+    row = await _row(repo)
+    if code == LIVE_HALT_LATCHED:
+        assert (row.outcome, row.incident_reason) == ("incident", code)
+        return
+    assert (row.phase, row.sell_signal_public_id) == ("buy_filled", None)
+    again = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=7))))
+    assert again.envelope is not None
+    assert again.envelope.public_id != sell.envelope.public_id
+    sold = await admit_oneshot(repo, admission(again.envelope.public_id, exit_order(7)))
+    assert sold.client_order_id is not None
 
 
 async def test_rejected_and_cancelled_buys(repo: SQLAlchemyRepository) -> None:

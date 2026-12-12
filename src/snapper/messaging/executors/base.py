@@ -72,7 +72,6 @@ from snapper.application.services.settings import SettingsService
 from snapper.application.trade.command_material import require_consistent_execution_command
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
-from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_observation_ingestion import (
     DurableExecutionObservationSink,
 )
@@ -86,8 +85,11 @@ from snapper.application.trade.futures_inventory_read import CurrentFuturesInven
 from snapper.application.trade.futures_inventory_read import refresh_current_futures_inventory
 from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.application.trade.futures_open_inventory import FuturesOpenPositionsSnapshot
-from snapper.application.trade.live_halt import LiveHaltOrder
-from snapper.application.trade.live_halt import require_live_halt_admission
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import may_only_reduce
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
+from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
+from snapper.application.trade.live_halt_venue import fail_cancel_command
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
@@ -113,6 +115,7 @@ from snapper.core.execution_route_authority import client_selection_from_authori
 from snapper.core.futures_inventory_read import FuturesInventoryReadSource
 from snapper.core.futures_inventory_read import InventoryReadPurpose
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -322,6 +325,12 @@ streak is a condition the operator should see building."""
 
 _VENUE_RECON_FAILURE_HALT_THRESHOLD = 3
 """Consecutive reconciliation failures that recommend venue-scope halting."""
+
+_LIVE_HALT_RETRY_DELAY_S = 2.0
+"""Pause before a held possible reduction repeats its live halt check."""
+
+_LIVE_HALT_MAX_DEFERRALS = 30
+"""Live halt checks a possible reduction may repeat before its refusal is final."""
 
 _AMBIGUOUS_VERIFY_PER_CYCLE_MAX = 3
 """Fairness cap on parked-ambiguous verifications per recon cycle.
@@ -694,6 +703,18 @@ def _exchange_order_request_from_core(
     )
 
 
+_WORKING_VENUE_STATUSES = frozenset(
+    {
+        ExchangeOrderStatusEnum.PENDING,
+        ExchangeOrderStatusEnum.OPEN,
+        ExchangeOrderStatusEnum.PENDING_NEW,
+        ExchangeOrderStatusEnum.NEW,
+        ExchangeOrderStatusEnum.PARTIALLY_FILLED,
+    }
+)
+"""Venue statuses that prove an order can still fill."""
+
+
 class ExecutorTaskDeadError(RuntimeError):
     """A supervised executor loop kept dying past the escalation ceiling.
 
@@ -811,6 +832,7 @@ class PendingOrderState:
     breaker_open_pending: bool = field(default=False)
     interlock_blocked_pending: bool = field(default=False)
     interlock_blocked_reason: str = field(default=_INTERLOCK_REASON_MODE_UNAVAILABLE)
+    live_halt_deferrals: int = field(default=0)
     adopted_accept_publish_pending: bool = field(default=False)
     open_row_projected: bool = field(default=False)
     fill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -867,6 +889,18 @@ def _fill_delta(cumulative: float, previous: float, exact: bool) -> float:
     if exact:
         return float(Decimal(str(cumulative)) - Decimal(str(previous)))
     return cumulative - previous
+
+
+def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
+    """Return the final fill of a cancelled order when the venue accounted for all of it.
+
+    Some cancel replies carry no quantities and arrive as zeros. Only a
+    snapshot whose filled and remaining sizes add up to the order is evidence
+    that no further fill report is outstanding.
+    """
+    if snapshot.amount > 0 and math.isclose(snapshot.filled + snapshot.remaining, snapshot.amount):
+        return snapshot.filled
+    return None
 
 
 def _fee_breakdown_payload(execution: ExecutionUpdate) -> str:
@@ -981,6 +1015,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             _PortfolioReconciliationKey, asyncio.Task[None]
         ] = {}
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
+        self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
@@ -2064,6 +2099,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         residual: a wedged unwind that never reaches ``__aexit__`` is
         not healed here — loop supervision and bounded cycles own that.
         """
+        for retry in tuple(self._live_halt_retry_tasks):
+            retry.cancel()
         await self._cancel_and_drain_account_observer()
         await self._close_and_drain_portfolio_reconciliation()
         if self.running:
@@ -2616,7 +2653,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning("Cannot prove live notional for {}: {}", order.client_order_id, exc)
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
 
-    async def _require_live_halt_clear(self, order: OrderRequestData, exchange_name: str) -> bool:
+    async def _require_live_halt_clear(self, order: OrderRequestData, exchange_name: str) -> None:
         """Refuse a live submit the durable halt latch does not admit, right before the venue.
 
         This is the last check every live path passes, so a latch set after
@@ -2625,21 +2662,89 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         repository or unreadable latch refuses it.
         """
         if exchange_name == ExchangeEnum.PAPER:
-            return False
+            return
         repository = self.repository
         if repository is None:
             raise LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE)
-        return await require_live_halt_admission(
+        await require_live_halt_admission(
             repository,
-            LiveHaltOrder(
-                exchange=exchange_name,
-                wallet_public_id=self.wallet_public_id,
-                side=order.side,
-                quantity=order.quantity,
-                native_instrument=order.instrument,
-                client_order_id=order.client_order_id,
-            ),
+            self._live_halt_order(order, exchange_name),
         )
+
+    def _live_halt_order(self, order: OrderRequestData, exchange_name: str) -> LiveHaltOrder:
+        """Describe an order to the latch exactly as it will be sent."""
+        return LiveHaltOrder(
+            exchange=exchange_name,
+            wallet_public_id=self.wallet_public_id,
+            side=order.side,
+            quantity=order.quantity,
+            native_instrument=order.instrument,
+            client_order_id=order.client_order_id,
+            leverage=order.leverage,
+            reduce_only=order.reduce_only,
+        )
+
+    def _defer_possible_reduction(self, order: OrderRequestData, reason: str) -> bool:
+        """Hold a possible reduction whose halt refusal can clear by itself.
+
+        An unreadable latch, or a reduction that is not provable yet, is no
+        final answer for an order that can only reduce. The order keeps its
+        pending entry, so a replayed dispatch stays a duplicate, and a task
+        repeats the whole check shortly. The dispatch TTL and
+        ``_LIVE_HALT_MAX_DEFERRALS`` bound the wait. If the executor stops
+        first, the command stays dispatched without venue evidence and
+        startup verification owns it. Nothing reaches the venue meanwhile.
+
+        Args:
+            order: Order the latch refused before any send.
+            reason: Stable refusal code.
+
+        Returns:
+            True when the order is held, False when the refusal is final.
+        """
+        pending = self.pending_orders.get(order.client_order_id)
+        if (
+            reason not in LIVE_HALT_RETRYABLE_CODES
+            or pending is None
+            or pending.live_halt_deferrals >= _LIVE_HALT_MAX_DEFERRALS
+            or not may_only_reduce(self._live_halt_order(order, self._get_exchange_name()))
+        ):
+            return False
+        pending.live_halt_deferrals += 1
+        task = asyncio.create_task(self._retry_deferred_reduction(order))
+        self._live_halt_retry_tasks.add(task)
+        task.add_done_callback(self._live_halt_retry_tasks.discard)
+        logger.warning(
+            f"[{self._get_exchange_name()}] Holding possible reduction "
+            f"{order.client_order_id}: {reason}"
+        )
+        return True
+
+    async def _retry_deferred_reduction(self, order: OrderRequestData) -> None:
+        """Repeat every pre-submit check for a held reduction, then submit it."""
+        await asyncio.sleep(_LIVE_HALT_RETRY_DELAY_S)
+        if await self._reject_if_stale(order):
+            self._forget_pending_order(order.client_order_id)
+            return
+        if not await self._is_live_trading_interlocked(order, self._get_exchange_name()):
+            await self._submit_checked_order(order)
+
+    async def _enforce_live_halt_at_venue(self, client: ExchangeClientBase) -> None:
+        """Cancel venue orders a set halt does not admit, without stopping reconciliation."""
+        exchange_name = self._get_exchange_name()
+        if exchange_name == ExchangeEnum.PAPER or not isinstance(
+            self.repository, SQLAlchemyRepository
+        ):
+            return
+        guard = LiveHaltVenueGuard(
+            self.repository, client, exchange_name, self.wallet_public_id, self._tracker
+        )
+        try:
+            await guard.enforce()
+        except Exception as exc:
+            logger.error(
+                f"[{exchange_name}] Live halt could not check the venue's open orders: {exc!r}"
+            )
 
     async def _require_current_submit_caps(
         self, repository: Repository, order: OrderRequestData, now: datetime
@@ -2705,15 +2810,24 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             order: Order request data containing order details.
         """
-        exchange_name = self._get_exchange_name()
         if await self._refuse_before_live_submit(order):
             return
+        self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
+        await self._submit_checked_order(order)
+
+    async def _submit_checked_order(self, order: OrderRequestData) -> None:
+        """Submit a tracked order that passed the pre-submit checks.
+
+        Args:
+            order: Order request with a pending entry.
+        """
+        exchange_name = self._get_exchange_name()
         try:
-            self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
             await self._publish_order_status(order, OrderEventEnum.SUBMITTED)
             exchange_order_id = await self._execute_live_order(order)
         except (LiveSubmitRefusalError, OrderNotionalWireBoundError) as exc:
-            await self._handle_interlock_blocked_submit(order, exc.refusal_reason)
+            if not self._defer_possible_reduction(order, exc.refusal_reason):
+                await self._handle_interlock_blocked_submit(order, exc.refusal_reason)
             return
         except TradeCommandMaterialUnavailableError as exc:
             self._forget_pending_order(order.client_order_id)
@@ -3671,9 +3785,69 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.error(
                 f"[{exchange_name}] Error cancelling order {cancel.exchange_order_id}: {e}"
             )
-            await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
+            await self._settle_refused_cancel(cancel, exchange_name, str(e) or type(e).__name__)
             return
         await self._handle_cancel_result(cancel, result, exchange_name)
+
+    async def _settle_refused_cancel(
+        self, cancel: OrderCancelData, exchange_name: OrderExchange, error: str
+    ) -> None:
+        """Publish a refused cancel and record it on its durable command.
+
+        A venue also refuses a cancel for an order that already ended, so the
+        order is read back first. An order that is cancelled completes the
+        cancel. One that still works marks this attempt ``failed``, which
+        lets the live halt sweep retry it. Any other answer leaves the
+        command as sent, and reconciliation settles it from the order's end.
+        """
+        snapshot = await self._read_back_cancel_target(cancel, exchange_name)
+        if snapshot is not None and snapshot.status == ExchangeOrderStatusEnum.CANCELED:
+            await self._handle_cancel_result(cancel, snapshot, exchange_name)
+            return
+        await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
+        if snapshot is not None:
+            await self._record_refused_cancel(cancel, snapshot, error)
+
+    async def _read_back_cancel_target(
+        self, cancel: OrderCancelData, exchange_name: OrderExchange
+    ) -> ExchangeOrderSnapshot | None:
+        """Read the order behind a refused durable cancel, or None when unknown."""
+        if cancel.command_public_id is None:
+            return None
+        try:
+            return await self._require_exchange_client().get_order(
+                cancel.exchange_order_id, cancel.instrument
+            )
+        except Exception as exc:
+            logger.warning(
+                "[{}] Cancel outcome unknown for {}: read-back failed: {}",
+                exchange_name,
+                cancel.exchange_order_id,
+                exc,
+            )
+            return None
+
+    async def _record_refused_cancel(
+        self, cancel: OrderCancelData, snapshot: ExchangeOrderSnapshot, error: str
+    ) -> None:
+        """Mark one cancel attempt failed while the venue still works its order."""
+        if (
+            cancel.command_public_id is None
+            or snapshot.status not in _WORKING_VENUE_STATUSES
+            or not isinstance(self.repository, SQLAlchemyRepository)
+        ):
+            return
+        try:
+            await fail_cancel_command(
+                self.repository, cancel.command_public_id, error, self._tracker
+            )
+        except Exception as exc:
+            logger.error(
+                "[{}] Refused cancel {} could not be recorded, reconciliation settles it: {}",
+                cancel.exchange,
+                cancel.command_public_id,
+                exc,
+            )
 
     async def _resolve_ambiguous_cancel(
         self,
@@ -3718,17 +3892,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for the reconciliation retry, and ``CANCELLED`` is published.
         """
         if result and result.status == ExchangeOrderStatusEnum.CANCELED:
-            await self._finalize_successful_cancel(cancel, exchange_name)
+            await self._finalize_successful_cancel(
+                cancel, exchange_name, _proven_cancelled_fill(result)
+            )
             await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
             logger.info(
                 f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
             )
             return
         await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
+        await self._record_refused_cancel(
+            cancel, result, f"venue reports the order {result.status} after the cancel"
+        )
         logger.warning(f"[{exchange_name}] Cancel request for {cancel.exchange_order_id} failed")
 
     async def _finalize_successful_cancel(
-        self, cancel: OrderCancelData, exchange_name: OrderExchange
+        self, cancel: OrderCancelData, exchange_name: OrderExchange, filled: float | None = None
     ) -> None:
         """Finalize a venue-confirmed cancel under the tracked order's fill lock.
 
@@ -3740,16 +3919,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             cancel: The cancel request the venue confirmed.
             exchange_name: Executor exchange, for lookups and logs.
+            filled: Final cumulative fill the venue reported, when proven.
         """
         client_id = self.client_by_exchange.get(cancel.exchange_order_id, "")
         holder = self.pending_orders.get(client_id) if client_id else None
         if holder is None:
             self.client_by_exchange.pop(cancel.exchange_order_id, None)
-            await self._record_confirmed_cancel_terminal(cancel, None, exchange_name)
+            await self._record_confirmed_cancel_terminal(cancel, None, exchange_name, filled)
             return
         async with holder.fill_lock:
             holder.confirmed_requested_cancel = cancel
-            if not await self._record_confirmed_cancel_terminal(cancel, holder, exchange_name):
+            if not await self._record_confirmed_cancel_terminal(
+                cancel, holder, exchange_name, filled
+            ):
                 return
             if self.pending_orders.get(client_id) is not holder:
                 return
@@ -3820,6 +4002,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         cancel: OrderCancelData,
         holder: PendingOrderState | None,
         exchange_name: OrderExchange,
+        filled: float | None = None,
     ) -> bool:
         """Record the confirmed cancel's ``order_terminal`` once, or hold it for retry.
 
@@ -3835,6 +4018,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             cancel: The cancel request the venue confirmed.
             holder: The tracked entry the caller locked, or ``None``.
             exchange_name: Executor exchange, for lookups and logs.
+            filled: Final cumulative fill the venue reported, when proven.
 
         Returns:
             True when the evidence was recorded, already existed, or the
@@ -3849,6 +4033,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             "client_order_id": client_order_id,
             "status": "canceled",
         }
+        if filled is not None:
+            params["cum_fill_size"] = filled
         instrument = await self._record_or_hold_order_terminal(
             client_order_id, params, holder, exchange_name
         )
@@ -4452,10 +4638,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.oneshot = order_request.prefer_quote_fee
         exchange_client = self._require_exchange_client()
         await self._require_final_live_notional(order, exchange_name)
-        if await self._require_live_halt_clear(order, exchange_name) and venue_supports_reduce_only(
-            exchange_name, leverage=order_request.leverage
-        ):
-            order_request.reduce_only = True
+        await self._require_live_halt_clear(order, exchange_name)
         try:
             result = await self._place_wallet_checked_order(exchange_client, order_request)
         except OrderLimitPriceUnconfirmedError as price_error:
@@ -6418,6 +6601,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if self.exchange_client is None:
             return
         exchange_name = self._get_exchange_name()
+        await self._enforce_live_halt_at_venue(self.exchange_client)
 
         if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
             await self._retry_native_confirmed_terminals(exchange_name)
@@ -8250,6 +8434,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             "client_order_id": client_order_id,
             "status": execution.exec_type,
         }
+        if exchange_name == ExchangeEnum.KRAKEN and execution.cum_qty is not None:
+            params["cum_fill_size"] = execution.cum_qty
         instrument = await self._record_or_hold_order_terminal(
             client_order_id, params, pending, exchange_name
         )

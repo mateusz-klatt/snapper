@@ -28,6 +28,8 @@ from sqlalchemy.schema import DropSchema
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
@@ -37,6 +39,7 @@ from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdm
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -2140,3 +2143,21 @@ async def test_definitive_release_is_idempotent(
     )
     await gate._record_rejection(intent)
     wallet_case.venue.create_order.assert_awaited_once()
+
+
+async def test_stop_before_the_send_claim_refuses_the_order(wallet_case: WalletCase) -> None:
+    """Order the live halt against the durable send claim.
+
+    Given: A reserved buy that passed every earlier check.
+    When: A stop commits just before the claim, and the claim then runs.
+    Then: The claim is refused with the latch code and nothing reaches the venue.
+    """
+    request = wallet_case.request(0.1)
+    await wallet_case.observation("0.5", cash="100")
+    await wallet_case.command(request)
+    async with wallet_case.primary.session() as session:
+        await latch_live_halt(session, "Stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_not_awaited()

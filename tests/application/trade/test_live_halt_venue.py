@@ -1,0 +1,194 @@
+"""Enforce the live halt against the venue's own list of open orders."""
+
+import json
+from collections.abc import AsyncIterator
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy import update
+
+from snapper.application.trade.live_halt_sweep import live_halt_status
+from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
+from snapper.data.models import Control
+from snapper.data.models import LiveHaltLatch
+from snapper.data.models import TradeCommand
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import stop
+
+
+@pytest.fixture
+async def halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide an isolated schema with the seeded released latch."""
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'halt.db'}")
+    await repository.create_all()
+    try:
+        yield repository
+    finally:
+        await repository.engine.dispose()
+
+
+def _snapshot(client_id: str | None, status: ExchangeOrderStatusEnum) -> ExchangeOrderSnapshot:
+    """Build the venue's view of one order."""
+    return ExchangeOrderSnapshot(
+        id=f"venue-{client_id}",
+        client_order_id=client_id,
+        symbol=HALT_MARKET,
+        side=OrderSideEnum.SELL,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=1.0,
+        price=100.0,
+        status=status,
+        filled=0.0,
+        remaining=1.0,
+        timestamp=0.0,
+    )
+
+
+def _venue(
+    repository: SQLAlchemyRepository, *open_ids: str | None
+) -> tuple[LiveHaltVenueGuard, MagicMock]:
+    """Bind a guard to a venue double that lists the given orders as open."""
+    client = MagicMock(spec=ExchangeClientBase)
+    client.get_orders = AsyncMock(
+        return_value=[_snapshot(i, ExchangeOrderStatusEnum.OPEN) for i in open_ids]
+    )
+    client.cancel_order = AsyncMock(
+        return_value=_snapshot("done", ExchangeOrderStatusEnum.CANCELED)
+    )
+    guard = LiveHaltVenueGuard(repository, client, "kraken", HALT_WALLET, SequenceTracker())
+    return guard, client
+
+
+async def _age(repository: SQLAlchemyRepository, minutes: int) -> None:
+    """Move the stop and its cancels into the past."""
+    past = datetime.now(UTC) - timedelta(minutes=minutes)
+    async with repository.session() as session:
+        await session.execute(
+            update(LiveHaltLatch).where(LiveHaltLatch.state == "latched").values(latched_at=past)
+        )
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.command_type == "cancel")
+            .values(timestamp=past, status="dispatched")
+        )
+        await session.commit()
+
+
+async def test_released_latch_never_queries_or_cancels(halt_repo: SQLAlchemyRepository) -> None:
+    """Stay out of the way while live trading is allowed.
+
+    Given: A released latch and an open venue order.
+    When: The guard runs.
+    Then: It makes no venue call.
+    """
+    guard, client = _venue(halt_repo, "manual")
+    await guard.enforce()
+    client.get_orders.assert_not_awaited()
+    client.cancel_order.assert_not_awaited()
+
+
+async def test_orders_without_a_working_command_are_cancelled(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Reach orders that the command sweep cannot see.
+
+    Given: A stop, and open venue orders from a probe, without a client id, and
+        from a command that already ended.
+    When: The guard runs and one cancel fails.
+    Then: Each is cancelled at the venue, and every answer is audited.
+    """
+    await add_rows(halt_repo, halt_order("ended", status="failed"))
+    await stop(halt_repo)
+    guard, client = _venue(halt_repo, "probe", None, "ended")
+    client.cancel_order.side_effect = [
+        _snapshot("probe", ExchangeOrderStatusEnum.CANCELED),
+        RuntimeError("venue down"),
+        _snapshot("ended", ExchangeOrderStatusEnum.CANCELED),
+    ]
+    await guard.enforce()
+    assert [call.args for call in client.cancel_order.await_args_list] == [
+        ("venue-probe", HALT_MARKET),
+        ("venue-None", HALT_MARKET),
+        ("venue-ended", HALT_MARKET),
+    ]
+    async with halt_repo.session() as session:
+        audits = (
+            await session.scalars(
+                select(Control)
+                .where(Control.message_type == "live-halt-venue-cancel")
+                .order_by(Control.id)
+            )
+        ).all()
+    assert [row.outcome for row in audits] == ["ok", "error", "ok"]
+    assert audits[1].detail == "RuntimeError: venue down"
+    assert json.loads(audits[0].payload or "{}")["client_order_id"] == "probe"
+
+
+async def test_admitted_reductions_and_other_wallets_are_left_alone(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Cancel nothing that the latch admitted or that another wallet owns.
+
+    Given: A stop from five minutes ago, a reduction admitted since, and an open
+        order that belongs to another wallet's command.
+    When: The guard runs.
+    Then: It cancels neither.
+    """
+    await stop(halt_repo)
+    await _age(halt_repo, 5)
+    foreign = halt_order("foreign")
+    foreign.wallet_public_id = str(uuid7())
+    await add_rows(halt_repo, halt_order("reduction", age=timedelta(0)), foreign)
+    guard, client = _venue(halt_repo, "reduction", "foreign")
+    await guard.enforce()
+    client.cancel_order.assert_not_awaited()
+
+
+async def test_unknown_cancel_outcome_is_settled_by_the_open_order(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Turn a sent cancel without an answer into a retry when the order is still open.
+
+    Given: A sweep cancel that was sent and never answered.
+    When: The guard sees the order open right away and again minutes later.
+    Then: The fresh cancel is left alone, the old one fails with the evidence, and
+        the next stop retries it.
+    """
+    await add_rows(halt_repo, halt_order("resting"), halt_order("other"))
+    await stop(halt_repo)
+    await _age(halt_repo, 0)
+    guard, client = _venue(halt_repo, "resting")
+    await guard.enforce()
+    assert not await _failed(halt_repo)
+    await _age(halt_repo, 2)
+    await guard.enforce()
+    assert await _failed(halt_repo) == {
+        "resting": "venue still lists the order as open after the cancel"
+    }
+    client.cancel_order.assert_not_awaited()
+    retried = {row.client_order_id: row.attempt for row in (await stop(halt_repo)).results}
+    assert retried == {"resting": 2, "other": 1}
+
+
+async def _failed(repository: SQLAlchemyRepository) -> dict[str, str | None]:
+    """Return the orders whose cancel is recorded as failed."""
+    async with repository.session() as session:
+        report = await live_halt_status(session)
+    return {row.client_order_id: row.cancel_error for row in report.failed}

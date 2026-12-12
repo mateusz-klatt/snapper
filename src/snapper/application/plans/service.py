@@ -887,6 +887,8 @@ class PlanExecutorService(RegisterableProcess):
             idempotency_key=row.get("idempotency_key"),
             execution_exchange=exchange,
             round_to_lot=True,
+            leverage=row.get("leverage"),
+            reduce_only=row.get("reduce_only", False),
         )
         guard = (
             self._caps_enforcer.guard

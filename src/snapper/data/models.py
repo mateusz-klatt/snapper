@@ -36,7 +36,7 @@ from sqlalchemy.types import TypeDecorator
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import CK_LIVE_HALT_ACTOR_KIND
-from snapper.core.live_halt_risk import CK_LIVE_HALT_LATCHED_AT
+from snapper.core.live_halt_risk import CK_LIVE_HALT_EPISODE
 from snapper.core.live_halt_risk import CK_LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
 from snapper.core.types import AliasChannelEnum
@@ -3767,10 +3767,12 @@ class LiveHaltLatch(TemporalMixin, Base):
 
     One active row per ``scope`` (always ``live``) records whether live order
     admission is latched. A latch and an owner reset each close the active
-    version and insert its successor. A latched version's ``session_id`` names
-    the latch episode, and every sweep cancel command carries it in its
-    idempotency key. No row means the latch was never set. The latch never
-    changes ``live_trading_mode``.
+    version and insert its successor. ``episode_id`` names one latch episode:
+    every sweep cancel command carries it in its idempotency key, a reset must
+    present it, and the released successor keeps it for the audit. The
+    migration seeds one ``released`` row, so a missing row means the state is
+    unavailable and live orders are refused. The latch never changes
+    ``live_trading_mode``.
     """
 
     __tablename__ = "live_halt_latches"
@@ -3792,13 +3794,14 @@ class LiveHaltLatch(TemporalMixin, Base):
         CheckConstraint(CK_LIVE_HALT_SCOPE, name="ck_live_halt_latches_scope"),
         CheckConstraint(CK_LIVE_HALT_STATE, name="ck_live_halt_latches_state"),
         CheckConstraint(CK_LIVE_HALT_ACTOR_KIND, name="ck_live_halt_latches_actor_kind"),
-        CheckConstraint(CK_LIVE_HALT_LATCHED_AT, name="ck_live_halt_latches_latched_at"),
+        CheckConstraint(CK_LIVE_HALT_EPISODE, name="ck_live_halt_latches_episode"),
     )
     scope: Mapped[str] = mapped_column(String(16))
     state: Mapped[str] = mapped_column(String(16))
     reason: Mapped[str] = mapped_column(String(256))
     actor_kind: Mapped[str] = mapped_column(String(16))
     actor: Mapped[str] = mapped_column(String(128))
+    episode_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     latched_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
 
 

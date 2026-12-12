@@ -1,0 +1,331 @@
+"""Prove that a set latch admits only orders that can only reduce a live position."""
+
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy import delete
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import may_only_reduce
+from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
+from snapper.application.trade.live_halt_admission import require_live_halt_released
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import PositionProduct
+from snapper.core.live_halt_risk import ReductionEvidence
+from snapper.core.live_halt_risk import reduction_verdict
+from snapper.data.live_halt_store import LiveHaltEvidenceError
+from snapper.data.live_halt_store import live_position_quantity
+from snapper.data.models import LiveHaltLatch
+from snapper.data.models import Position
+from snapper.data.repository import SQLAlchemyRepository
+from tests.helpers.live_halt import HALT_INSTRUMENT
+from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_event
+from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_position
+from tests.helpers.live_halt import stop
+
+_SELL = LiveHaltOrder("kraken", HALT_WALLET, "sell", 1, instrument_public_id=HALT_INSTRUMENT)
+_MARGIN_BUY = replace(_SELL, side="buy", leverage=2, reduce_only=True)
+
+
+@pytest.fixture
+async def halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide an isolated schema with the seeded released latch."""
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'halt.db'}")
+    await repository.create_all()
+    try:
+        yield repository
+    finally:
+        await repository.engine.dispose()
+
+
+async def _refusal(repository: SQLAlchemyRepository, order: LiveHaltOrder) -> str | None:
+    """Return the refusal code of an order, checking both admission entry points agree."""
+    codes: list[str | None] = []
+    try:
+        await require_live_halt_admission(repository, order)
+        codes.append(None)
+    except LiveSubmitRefusalError as exc:
+        codes.append(exc.refusal_reason)
+    async with repository.session() as session:
+        try:
+            await require_fenced_live_halt_admission(session, order)
+            codes.append(None)
+        except LiveSubmitRefusalError as exc:
+            codes.append(exc.refusal_reason)
+    assert codes[0] == codes[1]
+    return codes[0]
+
+
+async def test_latch_admits_only_the_unclaimed_part_of_a_cash_position(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Allow cash sells that fit the position net of other working sells.
+
+    Given: A cash long of two, a resting sell of one, and a set latch.
+    When: Buys, sells of several sizes and malformed orders ask for admission.
+    Then: Only a sell that fits the unclaimed part passes.
+    """
+    await seed_position(halt_repo, 2)
+    assert await _refusal(halt_repo, replace(_SELL, side="buy")) is None
+    await require_live_halt_released(halt_repo)
+    await stop(halt_repo)
+    await add_rows(halt_repo, halt_order("sibling"))
+    assert await _refusal(halt_repo, _SELL) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=2, client_order_id="sibling")) is None
+    by_symbol = replace(_SELL, instrument_public_id=None, native_instrument=HALT_MARKET)
+    assert await _refusal(halt_repo, by_symbol) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN
+    for refused in (
+        replace(_SELL, side="buy"),
+        replace(_SELL, side=None),
+        replace(_SELL, quantity=None),
+        replace(_SELL, quantity=2.01),
+        replace(_SELL, quantity=float("nan")),
+        replace(_SELL, wallet_public_id=None),
+        replace(_SELL, wallet_public_id=HALT_INSTRUMENT),
+    ):
+        assert await _refusal(halt_repo, refused) == LIVE_HALT_LATCHED
+    for unknown in (None, HALT_WALLET):
+        order = replace(_SELL, instrument_public_id=unknown)
+        assert await _refusal(halt_repo, order) == LIVE_HALT_REDUCTION_UNPROVEN
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await require_live_halt_released(halt_repo)
+
+
+async def test_cash_buy_never_reduces_a_margin_short(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep spot cash and margin apart, although both share one net position.
+
+    Given: A margin short of two and a set latch.
+    When: A cash buy, a plain margin buy and a reduce-only margin buy of one arrive.
+    Then: Only the reduce-only margin buy passes, and never beyond the short.
+    """
+    await seed_position(halt_repo, -2, leverage=2)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, side="buy")) == LIVE_HALT_LATCHED
+    assert await _refusal(halt_repo, replace(_MARGIN_BUY, reduce_only=False)) == LIVE_HALT_LATCHED
+    assert await _refusal(halt_repo, _MARGIN_BUY) is None
+    assert await _refusal(halt_repo, replace(_MARGIN_BUY, quantity=3)) == LIVE_HALT_LATCHED
+
+
+async def test_margin_close_never_reduces_cash_inventory(halt_repo: SQLAlchemyRepository) -> None:
+    """Refuse a margin sell against owned coins.
+
+    Given: A cash long and a set latch.
+    When: A reduce-only margin sell arrives.
+    Then: It is refused, because it belongs to another product.
+    """
+    await seed_position(halt_repo, 2)
+    await stop(halt_repo)
+    order = replace(_SELL, leverage=2, reduce_only=True)
+    assert await _refusal(halt_repo, order) == LIVE_HALT_LATCHED
+
+
+async def test_mixed_or_unattributed_position_stays_unproven(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Refuse a reduction when the position's product is not certain.
+
+    Given: A margin long whose last part was bought for cash, then a fill of an
+        order Snapper never stored.
+    When: A cash sell asks for admission after each step.
+    Then: It stays unproven both times.
+    """
+    await seed_position(halt_repo, 1, leverage=2)
+    mixed = halt_event("cash-part", size=1.0)
+    await add_rows(halt_repo, halt_order("cash-part", side="buy", status="filled"), mixed)
+    await _project(halt_repo, 2.0, mixed.id)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+    foreign = halt_event("foreign", size=3.0)
+    await add_rows(halt_repo, foreign)
+    await _project(halt_repo, 5.0, foreign.id)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+    await _project(halt_repo, 50.0, foreign.id)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def _project(repository: SQLAlchemyRepository, quantity: float, event_id: int) -> None:
+    """Move the stored position to a new quantity and consumed event."""
+    async with repository.session() as session:
+        await session.execute(
+            update(Position).values(quantity=quantity, source_venue_event_id=event_id)
+        )
+        await session.commit()
+
+
+async def test_filled_sibling_counts_until_its_fill_reaches_the_position(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Do not sell the same coins twice while a fill report is under way.
+
+    Given: A cash long of one and a sell of one whose venue answer already made
+        it filled, while its fill event has not arrived.
+    When: A second sell asks before the fill, before the projection, and after it.
+    Then: The second sell never passes.
+    """
+    await seed_position(halt_repo, 1)
+    sibling = halt_order("sibling", status="filled", age=timedelta(seconds=1))
+    await add_rows(halt_repo, sibling)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+    fill = halt_event("sibling", side="sell", size=1.0)
+    await add_rows(halt_repo, fill)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+    await _project(halt_repo, 0.0, fill.id)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_LATCHED
+
+
+async def test_old_filled_sibling_counts_when_its_terminal_is_newer_than_the_position(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep a filled order claimed past the settlement window while its fill is missing.
+
+    Given: A sell that the venue reported filled after the position's last fill,
+        long ago, with no fill row.
+    When: Another sell asks for admission.
+    Then: It stays unproven.
+    """
+    await seed_position(halt_repo, 1)
+    await add_rows(
+        halt_repo,
+        halt_order("sibling", status="filled"),
+        halt_event("sibling", side="sell", event_type="order_terminal", total=1.0),
+    )
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def test_cancelled_sibling_counts_until_its_partial_fill_is_explained(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Treat a cancelled order as filled until the venue's total is accounted for.
+
+    Given: A cash long of two and a sell of two that was just cancelled after an
+        unknown partial fill.
+    When: The final total of one arrives, then its fill, then the projection.
+    Then: A sell of one passes only once the position contains the partial fill.
+    """
+    await seed_position(halt_repo, 2)
+    sibling = halt_order("sibling", status="cancelled", quantity=2, age=timedelta(seconds=1))
+    await add_rows(halt_repo, sibling)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+    await add_rows(
+        halt_repo, halt_event("sibling", side="sell", event_type="order_terminal", total=1.0)
+    )
+    assert await _refusal(halt_repo, replace(_SELL, quantity=2)) == LIVE_HALT_REDUCTION_UNPROVEN
+    fill = halt_event("sibling", side="sell", size=1.0)
+    await add_rows(halt_repo, fill)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+    await _project(halt_repo, 1.0, fill.id)
+    assert await _refusal(halt_repo, _SELL) is None
+
+
+async def test_refused_sibling_without_venue_evidence_claims_nothing(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Release the claim of an order that never reached the venue.
+
+    Given: A just rejected sell with no venue event, then one the venue may have seen.
+    When: A sell of the whole position asks for admission.
+    Then: It passes first and is unproven once the sibling's outcome is uncertain.
+    """
+    await seed_position(halt_repo, 1)
+    await add_rows(halt_repo, halt_order("sibling", status="rejected", age=timedelta(seconds=1)))
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, _SELL) is None
+    await add_rows(halt_repo, halt_event("sibling", side="sell", event_type="order_submit_unknown"))
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def test_futures_reduction_needs_the_venue_flag(halt_repo: SQLAlchemyRepository) -> None:
+    """Require the reduce-only flag on a venue that offers it.
+
+    Given: A futures long of one and a set latch.
+    When: A sell arrives with and without the flag.
+    Then: Only the flagged sell passes.
+    """
+    await seed_position(halt_repo, 1, exchange="kraken_futures")
+    await stop(halt_repo)
+    plain = replace(_SELL, exchange="kraken_futures")
+    assert not may_only_reduce(plain)
+    assert await _refusal(halt_repo, plain) == LIVE_HALT_LATCHED
+    assert await _refusal(halt_repo, replace(plain, reduce_only=True)) is None
+
+
+async def test_duplicate_position_rows_are_unproven() -> None:
+    """Refuse to choose between two open position versions.
+
+    Given: A set latch and a position read that returns two open versions.
+    When: A sell asks for admission.
+    Then: It stays unproven.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.scalars.return_value = MagicMock(all=MagicMock(return_value=[1.0, 2.0]))
+    with pytest.raises(LiveHaltEvidenceError, match="ambiguous"):
+        await live_position_quantity(session, HALT_WALLET, HALT_INSTRUMENT, ("kraken", "BTC-USD"))
+
+
+async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyRepository) -> None:
+    """Read an empty latch table as unavailable, never as released.
+
+    Given: A database whose latch row is gone.
+    When: Live and paper orders ask for admission.
+    Then: Live orders are refused as unavailable and paper is unaffected.
+    """
+    async with halt_repo.session() as session:
+        await session.execute(delete(LiveHaltLatch))
+        await session.commit()
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_STATE_UNAVAILABLE
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
+        await require_live_halt_released(halt_repo)
+    await require_live_halt_admission(halt_repo, replace(_SELL, exchange="paper"))
+
+
+def _evidence(
+    position: str, product: PositionProduct | None = "cash", committed: str = "0"
+) -> ReductionEvidence:
+    """Build position evidence from decimal text."""
+    return ReductionEvidence(Decimal(position), product, Decimal(committed))
+
+
+@pytest.mark.parametrize(
+    ("side", "quantity", "evidence", "expected"),
+    [
+        ("buy", "1", _evidence("-3", committed="2"), "reduces"),
+        ("sell", "1", _evidence("-3"), "increases"),
+        ("invalid", "1", _evidence("3"), "increases"),
+        ("sell", "0", _evidence("3"), "increases"),
+        ("sell", "1", _evidence("3", committed="-1"), "unproven"),
+        ("sell", "1", _evidence("NaN"), "unproven"),
+        ("sell", "1", _evidence("3", None), "unproven"),
+        ("sell", "1", _evidence("3", "margin"), "increases"),
+        ("sell", "1", _evidence("1.5", committed="0.6"), "unproven"),
+    ],
+)
+def test_reduction_verdict(
+    side: str, quantity: str, evidence: ReductionEvidence, expected: str
+) -> None:
+    """Judge direction, size, product and sibling claims.
+
+    Given: A signed position with its product and sibling quantity.
+    When: The rule evaluates one order.
+    Then: Only a proven reduction passes and uncertain evidence stays unproven.
+    """
+    assert reduction_verdict(side, Decimal(quantity), "cash", evidence) == expected

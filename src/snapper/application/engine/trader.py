@@ -75,6 +75,7 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
+from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
@@ -6554,6 +6555,16 @@ class TraderCoordinator(RegisterableProcess):
         )
         return asyncio.create_task(self.guard_scanner.run())
 
+    def _create_live_halt_sweeper_task(self) -> asyncio.Task[None] | None:
+        """Create the task that repeats the live halt sweep while the latch is set.
+
+        Every trader instance runs one. The writer lock and the per-attempt
+        idempotency keys make concurrent sweeps safe.
+        """
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return None
+        return asyncio.create_task(LiveHaltSweeper(self.repository).run())
+
     def _awaiting_target_stale_threshold_s(self) -> float:
         """Resolve stale awaiting_target threshold with MagicMock-safe default."""
         raw = getattr(self.settings, "awaiting_target_stale_threshold_s", None)
@@ -6778,6 +6789,7 @@ class TraderCoordinator(RegisterableProcess):
                 instrument=cmd["instrument"],
                 exchange_order_id=resolved_venue_id,
                 client_order_id=cmd["client_order_id"],
+                command_public_id=cmd["public_id"],
                 wallet_public_id=cmd.get("wallet_public_id") or "",
                 operator_public_id=cmd.get("operator_public_id"),
                 user_public_id=cmd.get("user_public_id"),
@@ -7010,6 +7022,9 @@ class TraderCoordinator(RegisterableProcess):
             scanner = self._create_guard_scanner_task()
             if scanner is not None:
                 workers.append(scanner)
+            sweeper = self._create_live_halt_sweeper_task()
+            if sweeper is not None:
+                workers.append(sweeper)
             workers.extend(self._create_reconciliation_tasks())
             await supervise_workers(workers)
         except BaseException as primary:

@@ -69,13 +69,14 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
-from snapper.application.trade.live_halt import LiveHaltOrder
-from snapper.application.trade.live_halt import require_live_halt_admission
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -1322,6 +1323,8 @@ async def _insert_admitted_command(
                 side=side,
                 quantity=quantity,
                 instrument_public_id=instrument_id,
+                leverage=None,
+                reduce_only=False,
             ),
         )
         await require_live_order_notional(
@@ -1329,8 +1332,7 @@ async def _insert_admitted_command(
             LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
         )
     except LiveSubmitRefusalError as exc:
-        await _commit_incident(session, row, utc_now(), exc.refusal_reason)
-        return _HANDLED
+        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason)
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
     if reason is not None:
@@ -1372,8 +1374,7 @@ async def _insert_admitted_command(
         async with session.begin_nested():
             await admission(session)
     except LiveSubmitRefusalError as exc:
-        await _commit_incident(session, row, utc_now(), exc.refusal_reason)
-        return _HANDLED
+        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason)
     session.add(TradeCommand(**command, public_id=identity.command_public_id))
     if side == "buy":
         row.buy_command_public_id = identity.command_public_id
@@ -1382,6 +1383,36 @@ async def _insert_admitted_command(
     row.updated_at = request.now
     await _commit_session(session)
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
+
+
+async def _refuse_admitted_leg(
+    session: AsyncSession, row: OneshotRoundtripJournal, side: str, reason: str
+) -> AdmissionResult:
+    """End the round trip on a refusal, or release the exit claim for another poll.
+
+    The sell only closes the proven long. An unreadable halt latch, or a
+    reduction that is not provable yet, returns the journal to ``buy_filled``,
+    so the next poll claims the exit again with fresh evidence until the exit
+    deadline. Every other refusal, and any refusal of the buy, is an incident.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        side: Command side.
+        reason: Stable refusal code.
+
+    Returns:
+        The handled result after commit.
+    """
+    if side == "buy" or reason not in LIVE_HALT_RETRYABLE_CODES:
+        await _commit_incident(session, row, utc_now(), reason)
+        return _HANDLED
+    logger.warning("One-shot exit for {} waits for the next poll: {}", row.strategy_name, reason)
+    row.phase = PHASE_BUY_FILLED
+    row.sell_signal_public_id = None
+    row.updated_at = utc_now()
+    await _commit_session(session)
+    return _HANDLED
 
 
 def _admitted_leg_incident(row: OneshotRoundtripJournal, side: str, now: datetime) -> str | None:

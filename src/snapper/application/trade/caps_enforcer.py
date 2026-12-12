@@ -52,8 +52,8 @@ from loguru import logger
 from snapper.application.ai_review.citation import validate_ai_review_citation_for_strategy
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
-from snapper.application.trade.live_halt import LiveHaltOrder
-from snapper.application.trade.live_halt import require_live_halt_admission
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
@@ -529,6 +529,8 @@ class TradingCapsEnforcer:
                     side=submission.side,
                     quantity=submission.quantity,
                     instrument_public_id=submission.instrument_public_id,
+                    leverage=submission.leverage,
+                    reduce_only=submission.reduce_only,
                 ),
             )
             await require_live_order_notional(self._repository, terms)

@@ -21,19 +21,29 @@ from snapper.data.models import LiveHaltLatch
 _MIGRATION = import_module("snapper.data.migrations.versions.0082_live_halt_latch")
 
 
-def test_sqlite_migration_refuses_downgrade_until_latch_is_released() -> None:
-    """Keep the active stop across a migration rollback attempt.
+def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
+    """Start released, allow one open row, and keep an active stop across a rollback.
 
-    Given: Revision 0082 on a scratch database with an active latch.
-    When: A downgrade is attempted before and after the latch closes.
-    Then: Only the fully released history can be discarded by downgrade.
+    Given: Revision 0082 applied twice to a scratch database.
+    When: The latch is set and a downgrade runs before and after its release.
+    Then: There is exactly one seeded released row, a second open row is refused,
+        and only a released history can be dropped.
     """
     engine = create_engine("sqlite://")
+    table = LiveHaltLatch.__table__
     try:
         with engine.begin() as connection, Operations.context(
             MigrationContext.configure(connection)
         ):
             _MIGRATION.upgrade()
+            _MIGRATION.upgrade()
+            seeded = connection.execute(table.select()).one()
+            assert (seeded.state, seeded.actor_kind, seeded.actor) == (
+                "released",
+                "system",
+                "migration 0082",
+            )
+            assert seeded.episode_id is None and seeded.latched_at is None
             now = datetime.now(UTC)
             row = insert(LiveHaltLatch).values(
                 session_id=str(uuid7()),
@@ -45,13 +55,17 @@ def test_sqlite_migration_refuses_downgrade_until_latch_is_released() -> None:
                 actor_kind="system",
                 actor="test",
                 latched_at=now,
+                episode_id=str(uuid7()),
+                known_to=KNOWN_TO_MAX,
             )
-            connection.execute(row.values(known_to=KNOWN_TO_MAX))
             with pytest.raises(IntegrityError, match="UNIQUE"):
-                connection.execute(row.values(known_to=KNOWN_TO_MAX))
+                connection.execute(row)
+            connection.execute(table.update().values(known_to=now))
+            with pytest.raises(IntegrityError, match="CHECK"):
+                connection.execute(row.values(episode_id=None))
+            connection.execute(row)
             with pytest.raises(RuntimeError, match="Cannot downgrade"):
                 _MIGRATION.downgrade()
-            table = LiveHaltLatch.__table__
             connection.execute(table.update().values(known_to=now))
             connection.execute(row.values(state="released", latched_at=None))
             _MIGRATION.downgrade()

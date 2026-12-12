@@ -13,6 +13,8 @@ from uuid import UUID
 import ccxt
 from loguru import logger
 
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
@@ -27,6 +29,7 @@ from snapper.core.live_wallet_risk import WalletOrderIntent
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_margin_sizes
+from snapper.core.types import ExchangeEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletReservation
 from snapper.data.models import LiveWalletReservation
@@ -195,6 +198,19 @@ class KrakenWalletAdmission:
                     await reserve_wallet_order(self.repository, store, intent)
                     await store.session.flush()
                 await claim_wallet_send(self.repository, store, intent, evidence)
+                await require_fenced_live_halt_admission(
+                    store.session,
+                    LiveHaltOrder(
+                        exchange=ExchangeEnum.KRAKEN.value,
+                        wallet_public_id=intent.wallet_id,
+                        side=intent.side,
+                        quantity=intent.quantity,
+                        native_instrument=intent.instrument,
+                        client_order_id=intent.client_id,
+                        leverage=intent.leverage,
+                        reduce_only=intent.reduce_only,
+                    ),
+                )
                 if decrypt_if_encrypted(*await store.setting("live_trading_mode")) != "enabled":
                     raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
         except Exception:

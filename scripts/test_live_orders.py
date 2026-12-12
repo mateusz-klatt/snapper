@@ -57,7 +57,7 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.application.services.settings import SettingsService
-from snapper.application.trade.live_halt import require_live_halt_released
+from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
@@ -157,10 +157,27 @@ class LiveOrderProbe:
         )
         try:
             if exchange == "kraken":
-                return await self._submit_kraken(client, prepared, credential)
-            return await client.create_order(prepared)
+                placed = await self._submit_kraken(client, prepared, credential)
+            else:
+                placed = await client.create_order(prepared)
         except OrderLimitPriceUnconfirmedError as exc:
             raise OrderNotionalWireBoundError(str(exc)) from exc
+        await self._cancel_if_stopped(client, placed)
+        return placed
+
+    async def _cancel_if_stopped(
+        self, client: ExchangeClientBase, placed: ExchangeOrderSnapshot
+    ) -> None:
+        """Cancel a probe order when a stop landed while it was being sent.
+
+        A probe has no order command, so the halt sweep cannot see it. The
+        executor's venue check is the second line when this cancel fails.
+        """
+        try:
+            await require_live_halt_released(self.repository)
+        except LiveSubmitRefusalError:
+            await client.cancel_order(placed.id, placed.symbol)
+            raise
 
     async def _submit_kraken(
         self,

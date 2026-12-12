@@ -1398,6 +1398,8 @@ class TradingEngineService:
             source_surface="strategy",
             idempotency_key=None,
             execution_exchange=self.exchange,
+            leverage=intent.options.get("leverage"),
+            reduce_only=intent.options.get("reduce_only", False),
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
         )

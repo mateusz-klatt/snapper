@@ -729,6 +729,8 @@ async def create_order(
         idempotency_key=body.idempotency_key,
         execution_exchange=execution_exchange,
         round_to_lot=True,
+        leverage=body.leverage,
+        reduce_only=body.reduce_only,
         ai_review_public_id=body.ai_review_public_id,
     )
     plan_public_id: str | None = None

@@ -42,13 +42,12 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.ids import is_uuid7
-from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
-from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Symbol
 from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
@@ -63,6 +62,7 @@ from snapper.mcp.tools import _anticipated
 from snapper.mcp.tools import _map_cancel_exception_to_envelope
 from snapper.mcp.tools import _parse_iso8601_utc
 from snapper.mcp.tools import register_mcp_tools
+from tests.helpers.live_admission import live_halt_row
 from tests.helpers.live_admission import sell_limit_mark
 from tests.mcp.raw_dispatch import call_raw_tool
 
@@ -398,7 +398,7 @@ class TestSubmitManualOrderTool:
             (False, 25100.0, False, LIVE_CAPS_ROW_REQUIRED),
             (True, 25100.0, False, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
             (True, 25000.0, False, None),
-            (True, 25000.0, True, LIVE_HALT_LATCHED),
+            (True, 25000.0, True, LIVE_HALT_REDUCTION_UNPROVEN),
         ],
     )
     async def test_live_submit_uses_wallet_and_principal_caps(
@@ -423,7 +423,7 @@ class TestSubmitManualOrderTool:
         )
         repo.session = MagicMock()
         session = repo.session.return_value.__aenter__.return_value
-        rows = [LiveHaltLatch(state="latched")] if latched else []
+        rows = [live_halt_row(latched=latched)]
         session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=rows)))
         session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
         repo.get_active_setting_value.side_effect = lambda key: (LIVE_NOTIONAL_DEFAULTS[key], False)

@@ -31,12 +31,12 @@ from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.types import ExchangeEnum
-from snapper.data.models import LiveHaltLatch
 from snapper.data.repository import Repository
 from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import UsdFxCandleCandidateRow
 from snapper.data.repository_types import UserTradingCapsRow
+from tests.helpers.live_admission import live_halt_row
 
 _LIMIT = LiveOrderTerms("kraken", "btc", "limit", Decimal("0.001"), Decimal("25000"), "buy")
 _NULL_CAPS = UserTradingCapsRow(
@@ -91,7 +91,9 @@ def risk_repository() -> AsyncMock:
     repo.get_instrument_spec.return_value = {"lot_size": 0.00000001}
     repo.get_active_usd_fx_candle_candidates.return_value = []
     session = repo.session.return_value.__aenter__.return_value
-    session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+    session.scalars = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[live_halt_row(latched=False)]))
+    )
     return repo
 
 
@@ -447,7 +449,7 @@ async def test_live_guards_share_latch_refusal(risk_repository: AsyncMock, surfa
     Then: The common caps guard returns the stable latch code.
     """
     session = risk_repository.session.return_value.__aenter__.return_value
-    session.scalars.return_value.all.side_effect = [[LiveHaltLatch(state="latched")], []]
+    session.scalars.return_value.all.side_effect = [[live_halt_row(latched=True)], []]
     session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     risk_repository.get_user_trading_caps.return_value = {**_NULL_CAPS, "max_open_orders": 2}
     guard = TradingCapsEnforcer(risk_repository, USDConverter(risk_repository))

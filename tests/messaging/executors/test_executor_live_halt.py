@@ -1,0 +1,499 @@
+"""Drive the live halt through the executor's real submit, cancel and recovery paths."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy import update
+
+from snapper.application.trade import live_halt_admission
+from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
+from snapper.application.trade.live_halt_sweep import live_halt_status
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.types import OrderExchange
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.messaging.executors import base as base_module
+from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.schemas.data import OrderCancelData
+from snapper.messaging.schemas.data import OrderRequestData
+from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_position
+from tests.helpers.live_halt import stop
+from tests.messaging.executors.test_executor_base import _place_with_test_client
+
+
+class _HaltExecutor(ExchangeExecutorService[ExchangeClientBase]):
+    """Run the production executor against a venue double and a real repository."""
+
+    def __init__(self, repository: SQLAlchemyRepository, client: ExchangeClientBase) -> None:
+        """Bind the private repository and the venue double."""
+        super().__init__(wallet_public_id=HALT_WALLET)
+        self.repository = repository
+        self.exchange_client = client
+        self._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
+
+    def _create_exchange_client(self) -> ExchangeClientBase:
+        """Refuse to open a real venue client."""
+        raise AssertionError("The venue is a double")
+
+    def _get_exchange_name(self) -> OrderExchange:
+        """Return the live venue under test."""
+        return "kraken"
+
+
+@pytest.fixture
+async def halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide an isolated schema with the seeded released latch."""
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'halt.db'}")
+    await repository.create_all()
+    try:
+        yield repository
+    finally:
+        await repository.engine.dispose()
+
+
+def _snapshot(
+    client_id: str,
+    status: ExchangeOrderStatusEnum = ExchangeOrderStatusEnum.OPEN,
+    filled: float = 0.0,
+    amount: float = 1.0,
+) -> ExchangeOrderSnapshot:
+    """Build the venue's view of one order."""
+    return ExchangeOrderSnapshot(
+        id=f"venue-{client_id}",
+        client_order_id=client_id,
+        symbol=HALT_MARKET,
+        side=OrderSideEnum.SELL,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=amount,
+        price=100.0,
+        status=status,
+        filled=filled,
+        remaining=amount - filled,
+        timestamp=0.0,
+    )
+
+
+@pytest.fixture
+def venue() -> MagicMock:
+    """Provide a venue double that accepts orders and lists none as open."""
+    client = MagicMock(spec=ExchangeClientBase)
+    client.create_order = AsyncMock(return_value=_snapshot("order"))
+    client.get_orders = AsyncMock(return_value=[])
+    client.get_balance = AsyncMock(return_value={})
+    return client
+
+
+@pytest.fixture
+def executor(
+    halt_repo: SQLAlchemyRepository, venue: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> _HaltExecutor:
+    """Provide the executor with pricing and the wallet ledger out of the way."""
+    service = _HaltExecutor(halt_repo, venue)
+    monkeypatch.setattr(service, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(
+        service, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
+    monkeypatch.setattr(service, "_publish_order_status", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_publish_cancel_event", AsyncMock(return_value=True))
+    monkeypatch.setattr(base_module, "_LIVE_HALT_RETRY_DELAY_S", 0)
+    return service
+
+
+async def _command(repository: SQLAlchemyRepository, public_id: str | None) -> TradeCommand:
+    """Load the open version of one command."""
+    async with repository.session() as session:
+        return (
+            await session.scalars(
+                select(TradeCommand).where(
+                    TradeCommand.public_id == public_id, TradeCommand.known_to == KNOWN_TO_MAX
+                )
+            )
+        ).one()
+
+
+async def _queued(repository: SQLAlchemyRepository, order: TradeCommand) -> OrderRequestData:
+    """Store an order command and build the frame the trader would send for it."""
+    await add_rows(repository, order)
+    row = await repository.get_active_create_command_by_client_order_id(
+        order.client_order_id, "kraken"
+    )
+    assert row is not None
+    return order_request_from_command(row)
+
+
+async def _stopped_cancel(repository: SQLAlchemyRepository, client_id: str) -> OrderCancelData:
+    """Stop live trading and build the frame of the sweep's cancel for one order."""
+    report = await stop(repository)
+    result = next(row for row in report.results if row.client_order_id == client_id)
+    command_id = result.cancel_command_public_id
+    assert command_id is not None
+    async with repository.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == command_id)
+            .values(status="dispatched")
+        )
+        await session.commit()
+    return OrderCancelData(
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        exchange_order_id=f"venue-{client_id}",
+        client_order_id=client_id,
+        command_public_id=command_id,
+        wallet_public_id=HALT_WALLET,
+        session_id=str(uuid7()),
+        sequence_id=1,
+        public_id=str(uuid7()),
+        timestamp=datetime.now(UTC),
+    )
+
+
+async def test_refused_cancel_is_recorded_and_retried(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Store the venue's refusal on the attempt, so the order is cancelled again.
+
+    Given: A stop whose cancel the venue refuses while the order still works.
+    When: The executor processes the cancel frame and the owner stops again.
+    Then: The attempt is failed with the venue's text and a second attempt exists.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(side_effect=RuntimeError("EOrder:Cancel pending"))
+    venue.get_order = AsyncMock(return_value=_snapshot("resting"))
+    await executor._process_cancel(cancel)
+    attempt = await _command(halt_repo, cancel.command_public_id)
+    assert (attempt.status, attempt.last_error) == ("failed", "EOrder:Cancel pending")
+    retry = (await stop(halt_repo)).results[0]
+    assert (retry.outcome, retry.attempt) == ("requested", 2)
+
+
+async def test_cancel_answered_with_a_working_order_is_a_failed_attempt(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Treat a cancel reply that still shows the order open as a refusal.
+
+    Given: A venue that answers the cancel with an open order.
+    When: The executor processes the frame.
+    Then: The attempt is failed.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(return_value=_snapshot("resting"))
+    await executor._process_cancel(cancel)
+    attempt = await _command(halt_repo, cancel.command_public_id)
+    assert attempt.status == "failed"
+    assert attempt.last_error == "venue reports the order open after the cancel"
+
+
+@pytest.mark.parametrize(
+    "read_back",
+    [
+        RuntimeError("timeout"),
+        _snapshot("resting", ExchangeOrderStatusEnum.CLOSED, filled=1.0),
+    ],
+)
+async def test_unknown_cancel_outcome_is_not_called_a_failure(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    read_back: RuntimeError | ExchangeOrderSnapshot,
+) -> None:
+    """Leave the attempt in flight when the order's fate is unknown or it ended.
+
+    Given: A refused cancel whose order cannot be read back, or was filled.
+    When: The executor processes the frame.
+    Then: The attempt stays dispatched, so nothing is retried blindly.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(side_effect=RuntimeError("EOrder:Unknown order"))
+    venue.get_order = AsyncMock(side_effect=[read_back])
+    await executor._process_cancel(cancel)
+    assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
+    async with halt_repo.session() as session:
+        assert not (await live_halt_status(session)).failed
+
+
+async def test_refused_cancel_of_a_cancelled_order_records_its_final_fill(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Complete a cancel that the venue had already carried out.
+
+    Given: A venue that refuses the cancel because the order is already cancelled
+        after a partial fill.
+    When: The executor reads the order back.
+    Then: The terminal event carries the venue's final fill total.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(side_effect=RuntimeError("EOrder:Unknown order"))
+    venue.get_order = AsyncMock(
+        return_value=_snapshot("resting", ExchangeOrderStatusEnum.CANCELED, filled=0.4)
+    )
+    await executor._process_cancel(cancel)
+    assert await _terminal_total(halt_repo) == 0.4
+
+
+async def _terminal_total(repository: SQLAlchemyRepository) -> float | None:
+    """Return the cumulative fill of the single recorded terminal event."""
+    async with repository.session() as session:
+        event = (
+            await session.scalars(
+                select(VenueEvent).where(VenueEvent.event_type == "order_terminal")
+            )
+        ).one()
+    return event.cum_fill_size
+
+
+async def test_placeholder_cancel_reply_proves_no_fill_total(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Do not read a reply without quantities as an unfilled order.
+
+    Given: A venue that confirms the cancel with zero amounts.
+    When: The executor records the terminal.
+    Then: The event leaves the final fill unknown.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(
+        return_value=_snapshot("resting", ExchangeOrderStatusEnum.CANCELED, amount=0.0)
+    )
+    await executor._process_cancel(cancel)
+    assert await _terminal_total(halt_repo) is None
+
+
+async def test_failure_to_record_a_refusal_is_contained(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Survive a database error while recording a refused cancel.
+
+    Given: A refused cancel and a failing status write.
+    When: The executor processes the frame.
+    Then: It returns normally and the attempt stays dispatched for the venue check.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(side_effect=RuntimeError("refused"))
+    venue.get_order = AsyncMock(return_value=_snapshot("resting"))
+    monkeypatch.setattr(base_module, "fail_cancel_command", AsyncMock(side_effect=OSError))
+    await executor._process_cancel(cancel)
+    assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
+
+
+async def test_stop_during_a_paused_send_cancels_the_order_after_its_ack(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Catch an order that left the process just before the stop.
+
+    Given: A create request paused on the wire while its command is still ``created``.
+    When: The stop commits, the venue then accepts the order, and the sweep repeats.
+    Then: The stop already holds a cancel, and the repeat releases it with the venue id.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    sending, answer = asyncio.Event(), asyncio.Event()
+
+    async def paused(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        sending.set()
+        await answer.wait()
+        return _snapshot("order")
+
+    venue.create_order.side_effect = paused
+    submit = asyncio.create_task(executor._process_order(order))
+    await asyncio.wait_for(sending.wait(), 5)
+    held = (await stop(halt_repo)).results[0]
+    assert (held.target_status, held.cancel_status) == ("created", "awaiting_target")
+    answer.set()
+    await submit
+    await LiveHaltSweeper(halt_repo).run_once()
+    cancel = await _command(halt_repo, held.cancel_command_public_id)
+    assert (cancel.status, cancel.exchange_order_id) == ("created", "venue-order")
+
+
+async def test_order_published_before_the_stop_is_refused_after_it(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Refuse a frame that was still on the bus when the stop committed.
+
+    Given: An exposure-increasing order frame and a stop that commits before it is read.
+    When: The executor processes the frame.
+    Then: It never reaches the venue and ends with the latch code.
+    """
+    order = await _queued(
+        halt_repo, halt_order("order", side="buy", status="created", age=timedelta(0))
+    )
+    await stop(halt_repo)
+    await executor._process_order(order)
+    venue.create_order.assert_not_awaited()
+    assert order.client_order_id not in executor.pending_orders
+    assert not executor._live_halt_retry_tasks
+
+
+async def _drain(executor: _HaltExecutor) -> None:
+    """Run every held reduction until it is sent or refused."""
+    while executor._live_halt_retry_tasks:
+        await asyncio.gather(*executor._live_halt_retry_tasks)
+
+
+async def test_unreadable_latch_only_delays_a_reduction(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry a protective sell after a transient latch read failure.
+
+    Given: A cash long and a latch that cannot be read once.
+    When: The executor processes a closing sell.
+    Then: The sell is held without a rejection and sent on the next check.
+    """
+    await seed_position(halt_repo, 1)
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    read = live_halt_admission.read_live_halt
+    broken = AsyncMock(side_effect=[OSError])
+    monkeypatch.setattr(live_halt_admission, "read_live_halt", broken)
+    await executor._process_order(order)
+    venue.create_order.assert_not_awaited()
+    assert "order" in executor.pending_orders
+    monkeypatch.setattr(live_halt_admission, "read_live_halt", read)
+    await _drain(executor)
+    venue.create_order.assert_awaited_once()
+
+
+async def test_reduction_waits_for_its_evidence_under_a_confirmed_stop(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Send a closing sell once its sibling no longer claims the position.
+
+    Given: A stop, a cash long of one and a sibling sell that is still working.
+    When: The executor processes another sell and the sibling is then refused.
+    Then: The sell is held while unproven and sent afterwards.
+    """
+    await seed_position(halt_repo, 1)
+    sibling = halt_order("sibling", status="dispatched")
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    await add_rows(halt_repo, sibling)
+    await stop(halt_repo)
+    await executor._process_order(order)
+    venue.create_order.assert_not_awaited()
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == sibling.public_id)
+            .values(status="rejected")
+        )
+        await session.commit()
+    await _drain(executor)
+    venue.create_order.assert_awaited_once()
+
+
+async def test_unproven_reduction_ends_after_its_last_retry(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bound the wait for evidence that never arrives.
+
+    Given: A sell that stays unproven and a limit of two retries.
+    When: The executor processes it.
+    Then: It ends as refused with the retryable code and never reaches the venue.
+    """
+    monkeypatch.setattr(base_module, "_LIVE_HALT_MAX_DEFERRALS", 2)
+    refuse = AsyncMock()
+    monkeypatch.setattr(executor, "_handle_interlock_blocked_submit", refuse)
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    await stop(halt_repo)
+    await executor._process_order(order)
+    await _drain(executor)
+    refuse.assert_awaited_once_with(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("gate", ["_reject_if_stale", "_is_live_trading_interlocked"])
+async def test_held_reduction_obeys_ttl_and_live_mode(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: str,
+) -> None:
+    """Never send a held order that expired or whose live mode was turned off.
+
+    Given: A held reduction.
+    When: The dispatch TTL or the live mode refuses it before the retry.
+    Then: It is not sent.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    await stop(halt_repo)
+    await executor._process_order(order)
+    monkeypatch.setattr(executor, gate, AsyncMock(return_value=True))
+    await _drain(executor)
+    venue.create_order.assert_not_awaited()
+
+
+async def test_stopping_the_executor_drops_held_reductions(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Leave no background submit behind after shutdown.
+
+    Given: A held reduction.
+    When: The executor stops.
+    Then: The retry is cancelled and nothing is sent.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    await stop(halt_repo)
+    await executor._process_order(order)
+    tasks = tuple(executor._live_halt_retry_tasks)
+    assert len(tasks) == 1
+    await executor.stop()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert tasks[0].cancelled()
+    venue.create_order.assert_not_awaited()
+
+
+async def test_reconciliation_cancels_an_unclaimed_venue_order(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Run the venue check in every reconciliation cycle, even if it fails once.
+
+    Given: A stop and an open venue order nobody stored.
+    When: The venue check fails in one cycle and works in the next.
+    Then: The first failure is contained and the order is then cancelled.
+    """
+    await stop(halt_repo)
+    venue.get_orders.side_effect = RuntimeError("venue down")
+    await executor._enforce_live_halt_at_venue(venue)
+    venue.get_orders.side_effect = None
+    venue.get_orders.return_value = [_snapshot("probe")]
+    venue.cancel_order = AsyncMock(
+        return_value=_snapshot("probe", ExchangeOrderStatusEnum.CANCELED)
+    )
+    await executor._reconcile_with_exchange()
+    venue.cancel_order.assert_awaited_once_with("venue-probe", HALT_MARKET)

@@ -32,6 +32,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -50,6 +51,7 @@ from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from tests.helpers.live_admission import live_halt_row
 from tests.helpers.live_admission import sell_limit_mark
 
 LiveRunner = Callable[[ProbeSettings, list[str] | None], Awaitable[None]]
@@ -1372,7 +1374,9 @@ def _probe_policy(exchange: str = "kraken") -> tuple[LiveOrderProbe, MagicMock, 
         ),
     )
     session = repository.session.return_value.__aenter__.return_value
-    session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+    session.scalars = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[live_halt_row(latched=False)]))
+    )
     mode = AsyncMock(return_value="enabled")
     return LiveOrderProbe(repository, MagicMock(get_setting_fresh=mode)), repository, mode
 
@@ -1419,6 +1423,29 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
         await policy.submit(exchange, client, _probe_request())
     assert mode.await_count == 2
     client.create_order.assert_awaited_once()
+
+
+async def test_probe_is_cancelled_when_a_stop_lands_during_its_send() -> None:
+    """Close the gap between the probe's latch check and the venue's answer.
+
+    Given: A probe whose send is under way when live trading stops.
+    When: The venue accepts the order.
+    Then: The probe cancels it at once and reports the stop.
+    """
+    policy, repository, _ = _probe_policy("walutomat")
+    scalars = repository.session.return_value.__aenter__.return_value.scalars
+    placed = MagicMock(id="venue-1", symbol="BTC-EUR")
+    client = AsyncMock(spec=ExchangeClientBase)
+
+    async def place(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Commit the stop while the request is on the wire."""
+        scalars.return_value.all.return_value = [live_halt_row(latched=True)]
+        return placed
+
+    client.create_order.side_effect = place
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await policy.submit("walutomat", client, _probe_request())
+    client.cancel_order.assert_awaited_once_with("venue-1", "BTC-EUR")
 
 
 @pytest.mark.parametrize("missing", ["instrument", "mode", "wire-price", "wallet"])

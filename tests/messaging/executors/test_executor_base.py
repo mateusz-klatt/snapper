@@ -37,7 +37,7 @@ import snapper.messaging.executors.base as base_module
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
-from snapper.application.trade.live_halt import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
@@ -346,7 +346,7 @@ def _enable_live_trading[ClientT: ExchangeClientBase](
     service at an ``enabled`` fresh read.
     """
     executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
-    executor._require_live_halt_clear = AsyncMock(return_value=False)
+    executor._require_live_halt_clear = AsyncMock()
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
         executor._place_wallet_checked_order = AsyncMock(side_effect=_place_with_test_client)
@@ -484,7 +484,7 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=_proof)
     executor.repository = cast(Repository, repository)
     executor.wallet_public_id = _INTENT_WALLET
-    executor._require_live_halt_clear = AsyncMock(return_value=False)
+    executor._require_live_halt_clear = AsyncMock()
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
         executor._place_wallet_checked_order = AsyncMock(side_effect=_place_with_test_client)
@@ -5606,6 +5606,7 @@ class TestCancelReplaceHandlers:
         mock_client = AsyncMock()
         mock_result = MagicMock()
         mock_result.status = ExchangeOrderStatusEnum.CANCELED
+        mock_result.amount = 0.0
         mock_client.cancel_order = AsyncMock(return_value=mock_result)
         service_any.exchange_client = mock_client
         cancel_envelope = OrderCancelData(
@@ -5660,6 +5661,7 @@ class TestCancelReplaceHandlers:
         mock_client = AsyncMock()
         mock_result = MagicMock()
         mock_result.status = ExchangeOrderStatusEnum.CANCELED
+        mock_result.amount = 0.0
         mock_client.cancel_order = AsyncMock(return_value=mock_result)
         service_any.exchange_client = mock_client
         cancel_envelope = OrderCancelData(
@@ -5762,7 +5764,7 @@ class TestCancelReplaceHandlers:
             if status == "cancelled"
             else ExchangeOrderStatusEnum.OPEN
         )
-        read_back = AsyncMock(return_value=SimpleNamespace(status=read_status))
+        read_back = AsyncMock(return_value=SimpleNamespace(status=read_status, amount=0.0))
         if status == "unavailable":
             read_back.side_effect = ConnectionError("read-back offline")
         mutation = AsyncMock(side_effect=AmbiguousOrderCancelError("redirect"))
@@ -6863,6 +6865,7 @@ class TestExecutorBasePersistence:
         mock_client = AsyncMock()
         cancel_result = MagicMock()
         cancel_result.status = ExchangeOrderStatusEnum.CANCELED
+        cancel_result.amount = 0.0
         mock_client.cancel_order = AsyncMock(return_value=cancel_result)
         ex.exchange_client = mock_client
         ex.msg_publisher = AsyncMock()
@@ -7219,7 +7222,7 @@ async def test_handle_cancellation_records_terminal_venue_event() -> None:
         request=order_req, db_order_id=1, order_public_id="op-1"
     )
     ex.client_by_exchange["ex-1"] = "cid-1"
-    execution = SimpleNamespace(exec_type="canceled", symbol="BTC-USD")
+    execution = SimpleNamespace(exec_type="canceled", symbol="BTC-USD", cum_qty=None)
     result = await ex._handle_cancellation(execution, "ex-1", "cid-1", "kraken")
     assert result is True
     mock_repo.insert_order_terminal_once.assert_awaited_once()
@@ -7245,7 +7248,7 @@ async def test_handle_cancellation_without_pending_uses_execution_symbol() -> No
     mock_repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
     ex.repository = mock_repo
     ex.exchange_client = None
-    execution = SimpleNamespace(exec_type="expired", symbol="ETH-USD")
+    execution = SimpleNamespace(exec_type="expired", symbol="ETH-USD", cum_qty=None)
     result = await ex._handle_cancellation(execution, "ex-99", "cid-99", "kraken")
     assert result is True
     call_dict = mock_repo.insert_order_terminal_once.call_args.args[0]
@@ -8525,11 +8528,13 @@ class TestDuplicateSubmitGuard:
 
         Given: A cash or leveraged order backed by matching durable intent.
         When: Final pricing completes and the latch admits a reduction or refuses it.
-        Then: Leverage enables the native clamp and no refused order reaches the venue.
+        Then: The latch judges the exact terms, which reach the venue unchanged, and no
+            refused order is sent.
         """
         executor = MergedDummyExecutor()
         command = _durable_command(material={"side": "sell"})
         command["leverage"] = leverage
+        command["reduce_only"] = leverage is not None
         _given_durable_intent(executor, command)
         check_notional = AsyncMock()
         monkeypatch.setattr(executor, "_require_final_live_notional", check_notional)
@@ -8545,13 +8550,15 @@ class TestDuplicateSubmitGuard:
             mode="live",
             side="sell",
             leverage=leverage,
+            reduce_only=leverage is not None,
             wallet_public_id=_INTENT_WALLET,
         )
 
         async def admitted(repository: Repository, order: LiveHaltOrder) -> bool:
             """Provide fresh latch evidence after the final pricing check finishes."""
             check_notional.assert_awaited_once()
-            assert order.side == "sell"
+            assert (order.side, order.leverage) == ("sell", leverage)
+            assert order.reduce_only is (leverage is not None)
             assert repository is executor.repository
             if refusal:
                 raise LiveSubmitRefusalError(refusal)
@@ -8579,7 +8586,7 @@ class TestDuplicateSubmitGuard:
         executor.repository = None
         order = make_order()
         if exchange == "paper":
-            assert not await executor._require_live_halt_clear(order, exchange)
+            await executor._require_live_halt_clear(order, exchange)
             return
         with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
             await executor._require_live_halt_clear(order, exchange)
@@ -10173,7 +10180,7 @@ class TestRestCancelLifecycleLock:
         ex._publish_cancel_event = AsyncMock()
         ex.exchange_client = MagicMock()
         ex.exchange_client.cancel_order = AsyncMock(
-            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED)
+            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, amount=0.0)
         )
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -10224,7 +10231,7 @@ class TestRestCancelLifecycleLock:
         ex._publish_cancel_event = AsyncMock()
         ex.exchange_client = MagicMock()
         ex.exchange_client.cancel_order = AsyncMock(
-            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED)
+            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, amount=0.0)
         )
         ex.client_by_exchange["ex-gone"] = "cid-gone"
         cancel_data = SimpleNamespace(
@@ -13412,7 +13419,7 @@ def _cancel_executor(*, tracked: bool, exchange: str = "kraken") -> tuple[Any, A
     ex.repository = repo
     ex.exchange_client = MagicMock()
     ex.exchange_client.cancel_order = AsyncMock(
-        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED)
+        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, amount=0.0)
     )
     ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=6)
     ex._publish_cancel_event = AsyncMock()
@@ -13912,7 +13919,7 @@ class TestConfirmedCancelTerminal:
         client.repository = repo
         client._tracker = ex._tracker
         client.cancel_order = AsyncMock(
-            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED)
+            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, amount=0.0)
         )
         client._log_order_update_to_db = AsyncMock(return_value=6)
         ex.exchange_client = client
@@ -14026,7 +14033,7 @@ class TestConfirmedCancelTerminal:
         client.repository = None
         client._tracker = ex._tracker
         client.cancel_order = AsyncMock(
-            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED)
+            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, amount=0.0)
         )
         ex.exchange_client = client
         ex._recover_native_inventory_orders = AsyncMock()
@@ -14257,7 +14264,7 @@ class TestConfirmedCancelTerminal:
         async def confirm(_exchange_order_id: str, _instrument: str) -> SimpleNamespace:
             """Confirm the cancel at the venue and signal the confirmation."""
             confirmed.set()
-            return SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED)
+            return SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, amount=0.0)
 
         repo.insert_order_terminal_once = AsyncMock(side_effect=record_once)
         ex.exchange_client.cancel_order = AsyncMock(side_effect=confirm)

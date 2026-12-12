@@ -265,6 +265,7 @@ class ResourceHarness:
         monkeypatch.setattr(self.owner, "_signal_health_monitor", self.workers[0].run)
         monkeypatch.setattr(self.owner, "_funding_accrual_loop", self.workers[1].run)
         monkeypatch.setattr(self.owner, "_create_guard_scanner_task", lambda: None)
+        monkeypatch.setattr(self.owner, "_create_live_halt_sweeper_task", lambda: None)
         monkeypatch.setattr(self.owner, "_create_reconciliation_tasks", lambda: [])
         monkeypatch.setattr(
             self.owner, "_handle_settings_update", lambda payload: self.marker.set()

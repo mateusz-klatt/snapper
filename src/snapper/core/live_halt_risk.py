@@ -1,22 +1,39 @@
 """Reason codes, durable vocabulary and the reduce-only rule of the live halt latch.
 
 The latch is one wallet-wide stop for every live venue. While it is latched, a
-live order may pass only when it strictly reduces the existing position on its
-instrument: a sell against a long or held inventory, or a buy against a short,
-whose quantity plus every other working order on the same side fits inside the
-position. Every other live order is refused with :data:`LIVE_HALT_LATCHED`. An
-unreadable or ambiguous latch refuses with :data:`LIVE_HALT_STATE_UNAVAILABLE`.
+live order may pass only when durable evidence proves that it strictly reduces
+the existing position on its instrument and product:
+
+- a margin or futures position is reduced only by an opposing order that
+  carries the venue's ``reduce_only`` flag
+- cash inventory is reduced only by an unlevered sell
+- the quantity plus every other working or not yet settled order on the same
+  side fits inside the position
+
+Refusal codes separate what can change from what cannot:
+
+- :data:`LIVE_HALT_LATCHED`: the latch is set and the order does not only reduce
+- :data:`LIVE_HALT_REDUCTION_UNPROVEN`: the latch is set and the order may be a
+  reduction, but the evidence is missing, behind or still claimed by a sibling
+- :data:`LIVE_HALT_STATE_UNAVAILABLE`: the latch itself cannot be read
+
+The last two are in :data:`LIVE_HALT_RETRYABLE_CODES`. A system reduction
+retries them instead of treating them as a final answer. Every other order is
+refused.
 """
 
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 from typing import Literal
 
 LIVE_HALT_LATCHED: Final[str] = "live_halt_latched"
+LIVE_HALT_REDUCTION_UNPROVEN: Final[str] = "live_halt_reduction_unproven"
 LIVE_HALT_STATE_UNAVAILABLE: Final[str] = "live_halt_state_unavailable"
-LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
-    {LIVE_HALT_LATCHED, LIVE_HALT_STATE_UNAVAILABLE}
+LIVE_HALT_RETRYABLE_CODES: Final[frozenset[str]] = frozenset(
+    {LIVE_HALT_REDUCTION_UNPROVEN, LIVE_HALT_STATE_UNAVAILABLE}
 )
+LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {LIVE_HALT_LATCHED}
 
 LIVE_HALT_SCOPE: Final[str] = "live"
 """Single latch identity. One latch stops every live wallet and venue."""
@@ -31,8 +48,8 @@ LIVE_HALT_STATE_RELEASED: Final[LiveHaltStateName] = "released"
 CK_LIVE_HALT_SCOPE: Final[str] = "scope = 'live'"
 CK_LIVE_HALT_STATE: Final[str] = "state IN ('latched', 'released')"
 CK_LIVE_HALT_ACTOR_KIND: Final[str] = "actor_kind IN ('owner', 'operator', 'system')"
-CK_LIVE_HALT_LATCHED_AT: Final[str] = (
-    "(state = 'latched' AND latched_at IS NOT NULL) OR "
+CK_LIVE_HALT_EPISODE: Final[str] = (
+    "(state = 'latched' AND latched_at IS NOT NULL AND episode_id IS NOT NULL) OR "
     "(state = 'released' AND latched_at IS NULL)"
 )
 
@@ -40,18 +57,18 @@ LIVE_HALT_CANCEL_KEY_PREFIX: Final[str] = "live-halt"
 """Leading segment of the idempotency key on every sweep cancel command."""
 
 
-def live_halt_cancel_key(latch_public_id: str, target_command_public_id: str, attempt: int) -> str:
+def live_halt_cancel_key(episode_id: str, target_command_public_id: str, attempt: int) -> str:
     """Build the idempotency key of one sweep cancel attempt.
 
     Args:
-        latch_public_id: Latched version that owns the sweep.
+        episode_id: Latch episode that owns the sweep.
         target_command_public_id: Working order command being cancelled.
-        attempt: One-based attempt number for this target in this latch.
+        attempt: One-based attempt number for this target in this episode.
 
     Returns:
-        A key that is unique per latch, target and attempt.
+        A key that is unique per episode, target and attempt.
     """
-    return f"{LIVE_HALT_CANCEL_KEY_PREFIX}:{latch_public_id}:{target_command_public_id}:{attempt}"
+    return f"{LIVE_HALT_CANCEL_KEY_PREFIX}:{episode_id}:{target_command_public_id}:{attempt}"
 
 
 def live_halt_cancel_attempt(key: str | None) -> int | None:
@@ -71,28 +88,59 @@ def live_halt_cancel_attempt(key: str | None) -> int | None:
     return int(parts[3])
 
 
-def strictly_reduces(
-    position: Decimal, side: str, quantity: Decimal, working_same_side: Decimal
-) -> bool:
-    """Return whether an order can only shrink the existing position.
+ReductionVerdict = Literal["reduces", "increases", "unproven"]
+"""Outcome of the reduce-only rule for one order under a set latch."""
+
+PositionProduct = Literal["cash", "margin"]
+"""Product that holds a position: owned inventory, or a borrowed or derivative one."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReductionEvidence:
+    """Durable facts about the position an order claims to reduce.
+
+    Attributes:
+        position: Signed position in base units.
+        product: Product that holds the whole position, or None when its
+            fills are mixed or cannot be attributed.
+        committed_same_side: Quantity of every other order on the same side
+            that is working, or that ended with fills not yet in the position.
+    """
+
+    position: Decimal
+    product: PositionProduct | None
+    committed_same_side: Decimal
+
+
+def reduction_verdict(
+    side: str, quantity: Decimal, product: PositionProduct, evidence: ReductionEvidence
+) -> ReductionVerdict:
+    """Decide whether an order can only shrink the existing position.
 
     Args:
-        position: Signed live position on the order's instrument and wallet.
         side: ``buy`` or ``sell``.
         quantity: Order quantity in the position's base units.
-        working_same_side: Quantity of other working orders on the same side.
+        product: Product the order trades.
+        evidence: Durable facts about the position and its sibling orders.
 
     Returns:
-        True when the order and its same-side siblings fit inside the position.
+        ``reduces`` when every fact is proven, ``increases`` when the order
+        cannot be a pure reduction, and ``unproven`` when the order would fit
+        the position but a fact is missing or a sibling still claims it.
     """
-    if not all(value.is_finite() for value in (position, quantity, working_same_side)):
-        return False
-    if quantity <= 0 or working_same_side < 0:
-        return False
-    if side == "sell":
-        available = position
-    elif side == "buy":
-        available = -position
-    else:
-        return False
-    return available > 0 and quantity + working_same_side <= available
+    if not all(
+        value.is_finite() for value in (evidence.position, quantity, evidence.committed_same_side)
+    ):
+        return "unproven"
+    if quantity <= 0 or side not in ("buy", "sell"):
+        return "increases"
+    available = evidence.position if side == "sell" else -evidence.position
+    if available <= 0 or quantity > available:
+        return "increases"
+    if evidence.product is None:
+        return "unproven"
+    if evidence.product != product:
+        return "increases"
+    if evidence.committed_same_side < 0 or quantity + evidence.committed_same_side > available:
+        return "unproven"
+    return "reduces"

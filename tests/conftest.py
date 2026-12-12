@@ -48,6 +48,8 @@ from collections import Counter
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
 from collections.abc import Generator
+from datetime import UTC
+from datetime import datetime
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -55,6 +57,7 @@ from typing import Any
 from typing import cast
 from unittest import mock
 from unittest.mock import Mock
+from uuid import uuid7
 
 import bcrypt
 import pytest
@@ -65,7 +68,10 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy import insert
+from sqlalchemy import select
 from sqlalchemy.engine import URL
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
@@ -79,12 +85,15 @@ from snapper.config import settings
 from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
+from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
+from snapper.data.models import LiveHaltLatch
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _repository_cache
@@ -781,6 +790,30 @@ def _clear_lru_cache(func: object) -> None:
         cache_clear()
 
 
+def _seed_released_live_halt(connection: Connection) -> None:
+    """Insert the released live halt row that migration 0082 seeds.
+
+    ``create_all`` builds only the schema. Without this row the latch state is
+    unavailable and every live order is refused.
+    """
+    if connection.scalar(select(LiveHaltLatch.id).limit(1)) is not None:
+        return
+    connection.execute(
+        insert(LiveHaltLatch).values(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=0,
+            timestamp=datetime(2020, 1, 1, tzinfo=UTC),
+            known_to=KNOWN_TO_MAX,
+            scope=LIVE_HALT_SCOPE,
+            state=LIVE_HALT_STATE_RELEASED,
+            reason="Initial state",
+            actor_kind="system",
+            actor="test schema",
+        )
+    )
+
+
 _db_template_state: dict[str, Path | None] = {"path": None}
 
 
@@ -805,6 +838,7 @@ def db_template_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     with engine.begin() as connection:
         connection.exec_driver_sql("BEGIN")
         Base.metadata.create_all(connection, checkfirst=False)
+        _seed_released_live_halt(connection)
     with engine.connect() as connection:
         journal_mode: str = connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one()
     engine.dispose()
@@ -835,6 +869,7 @@ async def _patched_create_all_async(self: SQLAlchemyRepository) -> None:
         return
     async with self.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_seed_released_live_halt)
 
 
 def _patched_create_all_sync(self: DatabaseRepository) -> None:
@@ -842,6 +877,8 @@ def _patched_create_all_sync(self: DatabaseRepository) -> None:
     if _try_copy_template(self.engine.url):
         return
     Base.metadata.create_all(self.engine)
+    with self.engine.begin() as connection:
+        _seed_released_live_halt(connection)
 
 
 _patched_create_all_async.__wrapped__ = _ORIGINAL_SQLALCHEMY_CREATE_ALL
