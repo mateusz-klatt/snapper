@@ -824,6 +824,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     switched minute completion on.
     """
 
+    _feed_health_flush_failures: int = 0
+
     def __init__(self, symbols: list[str]) -> None:
         """Initialize the instance.
 
@@ -866,7 +868,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "trade": 0,
             "feed_health": 0,
         }
-        self._feed_health_flush_failures = 0
         self._candle_batch_max_rows: int = 100
         self._tick_batch_max_rows: int = 500
         self._trade_batch_max_rows: int = 500
