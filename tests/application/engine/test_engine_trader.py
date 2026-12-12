@@ -1364,8 +1364,8 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
 
     Given: known in-memory shards for multiple executor scopes,
     When: a kraken executor heartbeat recommends a venue-health halt,
-    Then: only the matching real shard is halted and later healthy heartbeats
-        clear the cold-path scope without auto-unhalting the shard.
+    Then: only the matching real shard is halted, one reachable heartbeat is
+        not enough to release it, and a reported recovery is.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -1408,8 +1408,54 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
         "system.heartbeats.executor.kraken",
         healthy.to_json().encode("utf-8"),
     )
-    assert coord._unhealthy_executor_scopes == set()
+    assert coord._unhealthy_executor_scopes == {"kraken:legacy"}
     assert coord.trade_service.is_halted("kraken.BTC-USD.live") is True
+    recovered = healthy.model_copy(update={"meta": {"venue_health_recovered": True}})
+    coord._handle_executor_heartbeat(
+        "system.heartbeats.executor.kraken",
+        recovered.to_json().encode("utf-8"),
+    )
+    assert coord._unhealthy_executor_scopes == set()
+    assert coord.trade_service.is_halted("kraken.BTC-USD.live") is False
+
+
+def test_venue_recovery_releases_only_its_own_halt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Venue recovery never clears a halt somebody else set.
+
+    Given: A shard halted for venue health and by an operator, and another
+        wallet whose scope name starts with the recovered one,
+    When: The executor reports recovery for the first wallet,
+    Then: The operator halt and the other wallet's venue halt stay in force.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    service = coord.trade_service
+    shared, other = "kraken.BTC-EUR.live.waaaaaaaaaaaa", "kraken.BTC-EUR.live.wbbbbbbbbbbbb"
+    service.halt_shard(shared, "venue-health:kraken:aaaaaaaaaaaa")
+    service.halt_shard(shared, "operator")
+    service.halt_shard(other, "venue-health:kraken:aaaaaaaaaaaab")
+    recovered = HeartbeatData(
+        public_id="hb-recovered",
+        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
+        session_id="session",
+        sequence_id=1,
+        component="executor.kraken.aaaaaaaaaaaa",
+        sequence=1,
+        status="healthy",
+        lag_ms=0,
+        meta={"venue_health_recovered": True},
+    )
+    coord._handle_executor_heartbeat(
+        "system.heartbeats.executor.kraken.aaaaaaaaaaaa",
+        recovered.to_json().encode("utf-8"),
+    )
+    assert service.shard_halt_reasons_with_prefix("") == [
+        (shared, "operator"),
+        (other, "venue-health:kraken:aaaaaaaaaaaab"),
+    ]
+    assert service.is_halted(shared) is True
+    service.unhalt_shard(shared, "operator")
+    assert service.is_halted(shared) is False
 
 
 def test_executor_heartbeat_ignores_invalid_frames(monkeypatch: pytest.MonkeyPatch) -> None:

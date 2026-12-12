@@ -316,6 +316,13 @@ streak is a condition the operator should see building."""
 _VENUE_RECON_FAILURE_HALT_THRESHOLD = 3
 """Consecutive reconciliation failures that recommend venue-scope halting."""
 
+_VENUE_RECON_RECOVERY_THRESHOLD = 2
+"""Consecutive completed reconciliations that end a venue-scope halt.
+
+Cycles are a minute apart, so two prove the venue answered throughout that
+minute. One success can be a blip in an ongoing outage, and a restarted
+executor starts with no success at all."""
+
 _AMBIGUOUS_VERIFY_PER_CYCLE_MAX = 3
 """Fairness cap on parked-ambiguous verifications per recon cycle.
 
@@ -946,6 +953,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._task_streak_started: dict[str, float] = {}
         self._task_deaths_in_streak: dict[str, int] = {}
         self._venue_recon_failure_count = 0
+        self._venue_recon_success_streak = 0
         self._last_venue_recon_error = ""
         self._account_observer_failure_count = 0
         self._order_inflight_started: float | None = None
@@ -4602,6 +4610,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             try:
                 await self._reconcile_with_exchange()
                 self._venue_recon_failure_count = 0
+                self._venue_recon_success_streak += 1
                 self._last_venue_recon_error = ""
                 self._task_last_pass["reconciliation"] = time.monotonic()
             except TimeoutError as exc:
@@ -4625,6 +4634,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     def _record_venue_recon_failure(self, exc: BaseException) -> None:
         """Record a venue REST reconciliation failure for heartbeat consumers."""
         self._venue_recon_failure_count += 1
+        self._venue_recon_success_streak = 0
         self._last_venue_recon_error = str(exc) or exc.__class__.__name__
 
     def _record_portfolio_reconciliation_failure(self, exc: BaseException) -> None:
@@ -9304,6 +9314,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     "venue_rest_reachable": self._venue_recon_failure_count == 0,
                     "venue_health_halt_recommended": (
                         self._venue_recon_failure_count >= _VENUE_RECON_FAILURE_HALT_THRESHOLD
+                    ),
+                    "venue_health_recovered": (
+                        self._venue_recon_success_streak >= _VENUE_RECON_RECOVERY_THRESHOLD
                     ),
                     "last_venue_recon_error": self._last_venue_recon_error,
                     "task_restarts": cast("dict[str, JsonValue]", dict(self._task_restarts)),

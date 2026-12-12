@@ -7573,7 +7573,7 @@ class TraderCoordinator(RegisterableProcess):
         scope = self._signal_executor_health_scope(context)
         if scope not in self._unhealthy_executor_scopes:
             return False
-        self.trade_service.halt_shard(context.shard_key, f"venue-health:{scope}")
+        self.trade_service.halt_shard(context.shard_key, self._venue_health_reason(scope))
         logger.warning(
             f"ZMQTrader: executor venue health halted {scope}, dropping signal "
             f"for shard {context.shard_key}"
@@ -7598,10 +7598,30 @@ class TraderCoordinator(RegisterableProcess):
         scope = self._executor_health_scope(exchange, wallet_short)
         if heartbeat.meta.get("venue_health_halt_recommended") is True:
             self._unhealthy_executor_scopes.add(scope)
-            self._halt_known_executor_scope_shards(exchange, wallet_short, f"venue-health:{scope}")
+            self._halt_known_executor_scope_shards(
+                exchange, wallet_short, self._venue_health_reason(scope)
+            )
             return
-        if heartbeat.meta.get("venue_rest_reachable") is True:
+        if heartbeat.meta.get("venue_health_recovered") is True:
             self._unhealthy_executor_scopes.discard(scope)
+            self._release_venue_health_halts(self._venue_health_reason(scope))
+
+    @staticmethod
+    def _venue_health_reason(scope: str) -> str:
+        """Return the shard halt reason owned by one executor scope."""
+        return f"venue-health:{scope}"
+
+    def _release_venue_health_halts(self, reason: str) -> None:
+        """Release one scope's venue-health halt and nothing else.
+
+        A shard that is also halted for another reason stays halted.
+
+        Args:
+            reason: Exact halt reason of the recovered scope.
+        """
+        for shard_key, held in self.trade_service.shard_halt_reasons_with_prefix(reason):
+            if held == reason:
+                self.trade_service.unhalt_shard(shard_key, reason)
 
     def _halt_known_executor_scope_shards(
         self,

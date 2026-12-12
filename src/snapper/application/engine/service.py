@@ -1642,14 +1642,16 @@ class TradingEngineService:
     ) -> Decimal | None:
         """Resolve the current engine position in base-asset units."""
         if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
-            return self._live_sizing_position(position, desired_decimal, policy)
+            return self._live_sizing_position(Decimal(str(position)), desired_decimal)
         resolved, code, message = self._resolve_live_spec()
         if resolved is None:
             self.last_sizing_refusal_reason = code
             self._log_live_refusal(policy, abs(desired_decimal), message)
             return None
         self.portfolio.set_contract_multiplier(self.instrument, float(resolved.contract_size))
-        return Decimal(str(position)) * resolved.contract_size
+        return self._live_sizing_position(
+            Decimal(str(position)) * resolved.contract_size, desired_decimal
+        )
 
     def _resolve_live_target_decimal(
         self,
@@ -1713,12 +1715,22 @@ class TradingEngineService:
             peak,
         )
 
-    def _live_sizing_position(
-        self, position: float, desired_decimal: Decimal, policy: LiveStrategyOrderPolicy | None
-    ) -> Decimal:
-        """Recover a venue lot from float noise when sizing the exact journaled close."""
-        projected = Decimal(str(position))
-        if policy is None or policy.registry_name != "oneshot_roundtrip" or desired_decimal != 0:
+    def _live_sizing_position(self, projected: Decimal, desired_decimal: Decimal) -> Decimal:
+        """Recover whole venue lots from float noise when sizing a live close.
+
+        The projection is a float sum of fills. One bit below a whole lot would
+        floor the close one lot short and leave dust, or refuse a futures close
+        as fractional. Only a difference within float noise is corrected, so a
+        real partial lot is never rounded up.
+
+        Args:
+            projected: Projected position in base-asset units.
+            desired_decimal: Signed target position.
+
+        Returns:
+            The whole-lot position for a flat target, otherwise the projection.
+        """
+        if desired_decimal != 0:
             return projected
         lot = self._live_lot()
         if lot is None:

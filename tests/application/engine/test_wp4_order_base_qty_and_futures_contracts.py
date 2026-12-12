@@ -1,5 +1,6 @@
 """Verify WP4 explicit order_base_qty sizing and Kraken Futures contract_count lots."""
 
+import math
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC
@@ -1891,3 +1892,57 @@ async def test_paper_and_replay_wire_signals_enforce_unit_ceiling_separately_fro
     async with wp4_db.repo.session() as session:
         cmd = (await session.scalars(select(TradeCommand))).one()
         assert cmd.quantity == pytest.approx(2.5)
+
+
+def test_spot_close_recovers_the_lot_lost_to_float_noise() -> None:
+    """Verify a flat target sells the whole position despite float noise.
+
+    Given: A spot position one representable value below 0.0004,
+    When: An ordinary live strategy asks for flat,
+    Then: The order is the full 0.0004 instead of one lot less.
+    """
+    engine = _spot_engine()
+    engine.position_qty = math.nextafter(0.0004, 0.0)
+    prepared = engine.prepare_desired_units(0.0, 45000.0, _policy())
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal("0.0004")
+
+
+@pytest.mark.parametrize(
+    ("position", "target", "sold"),
+    [
+        (0.000400009, 0.0, "0.0004"),
+        (0.0003999999, 0.0, "0.00039999"),
+        (math.nextafter(0.0004, 0.0), 0.0001, "0.00029999"),
+    ],
+)
+def test_spot_sizing_never_rounds_a_real_difference_up(
+    position: float, target: float, sold: str
+) -> None:
+    """Verify only float noise on a flat target is corrected.
+
+    Given: A genuine partial lot, or a target that is not flat,
+    When: The order is sized,
+    Then: The quantity is floored to what the position covers.
+    """
+    engine = _spot_engine()
+    engine.position_qty = position
+    prepared = engine.prepare_desired_units(target, 45000.0, _policy())
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal(sold)
+
+
+def test_futures_close_is_not_fractional_because_of_float_noise() -> None:
+    """Verify float noise does not turn a futures close into a fractional one.
+
+    Given: A short one representable value below 3 contracts,
+    When: The target is flat,
+    Then: Sizing yields whole contracts and only the disabled venue refuses it.
+    """
+    engine = _futures_engine()
+    engine.position_qty = -math.nextafter(3.0, 0.0)
+    assert engine.prepare_desired_units(0.0, 45000.0, _policy()) is None
+    assert engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    engine.position_qty = -2.5
+    assert engine.prepare_desired_units(0.0, 45000.0, _policy()) is None
+    assert engine.last_sizing_refusal_reason == "fractional-contracts"

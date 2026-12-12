@@ -11085,6 +11085,36 @@ class TestReconCycleTimeout:
         assert ex._venue_recon_failure_count == 3
         assert ex._last_venue_recon_error == "venue down"
 
+    @pytest.mark.asyncio
+    async def test_handler_counts_only_consecutive_completed_cycles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a failure restarts the recovery streak.
+
+        Given: A venue that answers twice, fails once and answers once,
+        When: The periodic handler runs those four cycles,
+        Then: The streak is two, then zero, then one.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        streaks: list[int] = []
+
+        async def recon() -> None:
+            """Record the streak so far, then apply the scripted outcome."""
+            streaks.append(ex._venue_recon_success_streak)
+            if len(streaks) == 3:
+                raise RuntimeError("venue down")
+            if len(streaks) == 4:
+                ex.running = False
+
+        ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
+        monkeypatch.setattr(
+            base_module, "asyncio", SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout)
+        )
+        await ex._reconciliation_handler()
+        assert streaks == [0, 1, 2, 0]
+        assert ex._venue_recon_success_streak == 1
+
 
 class TestStartSiblingContainment:
     """start() never orphans sibling tasks on a crash."""
@@ -11898,6 +11928,13 @@ class TestHonestHeartbeatStatus:
         assert frame.meta["venue_recon_failure_count"] == 3
         assert frame.meta["venue_rest_reachable"] is False
         assert frame.meta["venue_health_halt_recommended"] is True
+        assert frame.meta["venue_health_recovered"] is False
+        ex._venue_recon_failure_count = 0
+        for streak, recovered in ((1, False), (2, True)):
+            ex.running = True
+            ex._venue_recon_success_streak = streak
+            await ex._heartbeat_loop()
+            assert captured[-1].meta["venue_health_recovered"] is recovered
         assert frame.meta["last_venue_recon_error"] == "venue down"
 
     @pytest.mark.asyncio
