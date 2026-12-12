@@ -645,7 +645,8 @@ trigger window; `null` market fields mean that indicator is still
 warming up. A sibling `macro` snapshot reads complete persisted 1m
 `kraken_equities` candles for the selected CME equity-index contract,
 read at the consult time. The section is omitted when the newest candle is
-older than the start of the previous CME session. It carries exactly
+from before the last session while CME is closed, or from before the
+previous session while it is open. It carries exactly
 `symbol`, `as_of` (the time of the newest candle), `age_minutes`, `session`, `change_1h_pct`,
 `change_since_session_open_pct`, and `realized_vol_24h_pct`, with a
 presence-only `stale: true` field on an incident. The percentage fields

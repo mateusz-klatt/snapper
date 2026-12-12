@@ -885,6 +885,71 @@ class TestBuildMacroSnapshot:
         with pytest.raises(ValueError, match=f"No complete macro candles available for {contract}"):
             await _build_macro_snapshot(repo, contract, as_of, DEFAULT_MACRO_STALE_AFTER_MINUTES)
 
+    @pytest.mark.asyncio
+    async def test_closed_market_refuses_a_contract_that_missed_the_last_session(self) -> None:
+        """A contract silent for all of Friday is not sent on Saturday.
+
+        Given: A last print at the end of Thursday's session,
+        When: The snapshot is built while CME is closed for the weekend,
+        Then: It is refused, because the last completed session is missing.
+        """
+        repo = self._contract_repo({"MNQZ6-CME": datetime(2026, 12, 10, 22, 0, tzinfo=UTC)})
+        with pytest.raises(ValueError, match="No complete macro candles available"):
+            await _build_macro_snapshot(
+                repo,
+                "MNQ",
+                datetime(2026, 12, 12, 15, 0, tzinfo=UTC),
+                DEFAULT_MACRO_STALE_AFTER_MINUTES,
+            )
+
+    @pytest.mark.asyncio
+    async def test_contract_expires_at_the_chicago_settlement_time(self) -> None:
+        """Expiry takes effect at 08:30 in Chicago, not at the end of the day.
+
+        Given: Only the December contract has data on its expiry Friday,
+        When: The snapshot is built one minute before and exactly at 08:30,
+        Then: The contract is used before expiry and refused from then on.
+        """
+        expiry = datetime(2026, 12, 18, 14, 30, tzinfo=UTC)
+        repo = self._contract_repo({"MNQZ6-CME": expiry - timedelta(minutes=2)})
+        snapshot = await _build_macro_snapshot(
+            repo, "MNQ", expiry - timedelta(minutes=1), DEFAULT_MACRO_STALE_AFTER_MINUTES
+        )
+        assert snapshot["symbol"] == "MNQZ6-CME"
+        with pytest.raises(ValueError, match="No complete macro candles available"):
+            await _build_macro_snapshot(repo, "MNQ", expiry, DEFAULT_MACRO_STALE_AFTER_MINUTES)
+
+    @pytest.mark.asyncio
+    async def test_late_backfill_does_not_revive_a_silent_contract(self) -> None:
+        """Contracts are compared by candle time, not by storage time.
+
+        Given: An old December candle stored after the newest March candle,
+        When: The snapshot is built during the roll week,
+        Then: The March contract is still selected.
+        """
+        as_of = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+        rows = {
+            "MNQZ6-CME": _macro_desc_rows(
+                [(datetime(2026, 12, 14, 13, 55, tzinfo=UTC), 100.0, 101.0)], as_of
+            ),
+            "MNQH7-CME": _macro_desc_rows(
+                [(datetime(2026, 12, 14, 14, 58, tzinfo=UTC), 102.0, 103.0)],
+                datetime(2026, 12, 14, 14, 59, tzinfo=UTC),
+            ),
+        }
+
+        async def read_candles(symbol: str, *_args: object, **_kwargs: object) -> list[CandleRow]:
+            """Serve the candle history of the requested contract."""
+            return rows[symbol]
+
+        snapshot = await _build_macro_snapshot(
+            AsyncMock(get_candles=AsyncMock(side_effect=read_candles)),
+            "MNQ",
+            as_of,
+            DEFAULT_MACRO_STALE_AFTER_MINUTES,
+        )
+        assert snapshot["symbol"] == "MNQH7-CME"
+
 
 class TestHeartbeatConsultConstruction:
     """Fail-fast validation at construction time."""

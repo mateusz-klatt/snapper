@@ -59,7 +59,6 @@ import math
 import statistics
 from collections.abc import Mapping
 from datetime import UTC
-from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from typing import ClassVar
@@ -74,6 +73,7 @@ from snapper.application.ai_review.strategy_primitive import create_ai_review_an
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
+from snapper.core.market_hours import CME_TZ
 from snapper.core.market_hours import is_cme_closed
 from snapper.core.market_hours import last_cme_reopen
 from snapper.core.types import AiReviewStatusEnum
@@ -166,6 +166,9 @@ movement.
 
 MACRO_QUARTER_CODES = {3: "H", 6: "M", 9: "U", 12: "Z"}
 """CME delivery month codes of the quarterly equity-index contracts."""
+
+MACRO_EXPIRY_MINUTES_CT = 8 * 60 + 30
+"""Chicago time, in minutes after midnight, at which a contract expires on its last day."""
 
 MACRO_CONTRACT_CANDIDATES = 2
 """Quarterly contracts compared when the macro proxy is a product root.
@@ -374,21 +377,24 @@ def _macro_contract_symbols(contract: str, as_of: datetime) -> list[str]:
 
     Args:
         contract: Full native symbol, or a CME product root such as ``MNQ``.
-        as_of: Instant whose date decides which quarterly contracts remain.
+        as_of: Instant that decides which quarterly contracts remain.
 
     Returns:
         The pinned symbol alone, or the nearest quarterly contracts whose
-        third-Friday expiry date has not passed, nearest first.
+        third-Friday expiry, 08:30 in Chicago, is still ahead, nearest first.
     """
     if "-" in contract:
         return [contract]
-    today = as_of.date()
+    hour, minute = divmod(MACRO_EXPIRY_MINUTES_CT, 60)
+    expiry_clock = as_of.astimezone(CME_TZ).replace(
+        day=15, hour=hour, minute=minute, second=0, microsecond=0
+    )
     symbols: list[str] = []
-    for year in (today.year, today.year + 1):
+    for year in (expiry_clock.year, expiry_clock.year + 1):
         for month, code in MACRO_QUARTER_CODES.items():
-            mid_month = date(year, month, 15)
+            mid_month = expiry_clock.replace(year=year, month=month)
             expiry = mid_month + timedelta(days=(4 - mid_month.weekday()) % 7)
-            if expiry >= today:
+            if expiry > as_of:
                 symbols.append(f"{contract}{code}{year % 10}-CME")
     return symbols[:MACRO_CONTRACT_CANDIDATES]
 
@@ -402,8 +408,9 @@ async def _read_macro_rows(repo: Repository, symbol: str, as_of: datetime) -> li
         as_of: Temporal read anchor shared by the consult.
 
     Returns:
-        Candles up to the anchor, or an empty list when the newest one
-        predates the previous CME session. Such a contract has expired or
+        Candles up to the anchor, or an empty list when the newest one is
+        too old: before the last session while CME is closed, or before the
+        previous session while it is open. Such a contract has expired or
         lost its feed, and its values would describe another market.
     """
     rows = await repo.get_candles(
@@ -420,8 +427,10 @@ async def _read_macro_rows(repo: Repository, symbol: str, as_of: datetime) -> li
     ordered = [
         row for row in reversed(rows) if row["open_at"] <= as_of and row["timestamp"] <= as_of
     ]
-    previous_session = last_cme_reopen(last_cme_reopen(as_of) - timedelta(seconds=1))
-    if not ordered or ordered[-1]["open_at"] < previous_session:
+    oldest_allowed = last_cme_reopen(as_of)
+    if not is_cme_closed(as_of):
+        oldest_allowed = last_cme_reopen(oldest_allowed - timedelta(seconds=1))
+    if not ordered or ordered[-1]["open_at"] < oldest_allowed:
         return []
     return ordered
 
@@ -430,6 +439,9 @@ async def _select_macro_contract(
     repo: Repository, contract: str, as_of: datetime, stale_after_minutes: float
 ) -> tuple[str, list[CandleRow]]:
     """Choose the nearest contract whose newest print keeps up with the others.
+
+    Prints are compared by candle time. The bus timestamp would let a late
+    backfill of a silent contract look newer than live data.
 
     Args:
         repo: Repository handle for the candle reads.
@@ -442,7 +454,7 @@ async def _select_macro_contract(
         The selected symbol and its candles, oldest first.
 
     Raises:
-        ValueError: No candidate printed since the previous CME session opened.
+        ValueError: No candidate has a recent enough print.
     """
     candidates = [
         (symbol, rows)
@@ -451,12 +463,10 @@ async def _select_macro_contract(
     ]
     if not candidates:
         raise ValueError(f"No complete macro candles available for {contract}")
-    newest = max(rows[-1]["timestamp"] for _symbol, rows in candidates)
+    newest = max(rows[-1]["open_at"] for _symbol, rows in candidates)
     allowed_lag = timedelta(minutes=stale_after_minutes)
     return next(
-        (symbol, rows)
-        for symbol, rows in candidates
-        if newest - rows[-1]["timestamp"] <= allowed_lag
+        (symbol, rows) for symbol, rows in candidates if newest - rows[-1]["open_at"] <= allowed_lag
     )
 
 
@@ -492,7 +502,7 @@ async def _build_macro_snapshot(
         The ``macro`` envelope section.
 
     Raises:
-        ValueError: No contract printed since the previous CME session opened.
+        ValueError: No contract has a recent enough print.
     """
     symbol, ordered = await _select_macro_contract(repo, contract, as_of, stale_after_minutes)
     latest = ordered[-1]

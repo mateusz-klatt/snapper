@@ -761,11 +761,12 @@ cross-asset snapshot built at consult time from complete persisted 1m
 root `MNQ` (Micro Nasdaq-100 future). A product root needs no quarterly
 action: the strategy reads the two nearest quarterly contracts and uses the
 nearer one until its newest candle lags the next contract by more than
-`macro_stale_after_minutes` (default `10.0`) or its expiry date passes. A
-full symbol such as `MNQH7-CME` pins one contract and never rolls. The
-macro section is omitted when the newest candle is older than the start of
-the previous CME session, so an expired contract never reaches the
-reviewer. The snapshot carries `symbol`, `as_of` (the time of the newest
+`macro_stale_after_minutes` (default `10.0`) or it expires (third Friday,
+08:30 in Chicago). A full symbol such as `MNQH7-CME` pins one contract and
+never rolls. The macro section is omitted when the newest candle is too
+old: from before the last session while CME is closed, or from before the
+previous session while it is open. An expired contract therefore never
+reaches the reviewer. The snapshot carries `symbol`, `as_of` (the time of the newest
 candle, not of the consult), server-computed `age_minutes`, `session`, `change_1h_pct`,
 `change_since_session_open_pct`, and `realized_vol_24h_pct`. The change
 fields use the latest complete print against the print at least one hour
