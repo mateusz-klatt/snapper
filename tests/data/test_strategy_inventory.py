@@ -1,0 +1,352 @@
+"""Tests for the durable proof of what a strategy still holds."""
+
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid7
+
+import pytest
+
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import AiReview
+from snapper.data.models import Execution
+from snapper.data.models import ExecutionAnnulment
+from snapper.data.models import Instrument
+from snapper.data.models import Order
+from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.strategy_inventory import AssetFill
+from snapper.data.strategy_inventory import StrategyInventoryScope
+from snapper.data.strategy_inventory import load_open_owned_quantity
+from snapper.data.strategy_inventory import open_owned_quantity
+
+_AT = datetime(2026, 12, 1, tzinfo=UTC)
+_LOT = Decimal("0.0004")
+
+
+def _btc(side: str, size: str, *, own: bool = False, fee: str = "0") -> AssetFill:
+    """Build a fill on a pair with the held asset as its base."""
+    return AssetFill(side, Decimal(size), Decimal(18), Decimal(fee), True, own)
+
+
+def _eth_btc(side: str, btc: str) -> AssetFill:
+    """Build a fill on a pair quoted in the held asset."""
+    return AssetFill(side, Decimal(1), Decimal(btc), Decimal(0), False, False)
+
+
+@pytest.mark.parametrize(
+    ("fills", "expected"),
+    [
+        ([], "0"),
+        ([_btc("buy", "0.0004", own=True)], "0.0004"),
+        ([_btc("buy", "0.0004")], "0"),
+        ([_btc("buy", "0.0004", own=True), _btc("sell", "0.0004")], "0"),
+        ([_btc("sell", "0.0004"), _btc("buy", "0.0004", own=True)], "0.0004"),
+        ([_btc("buy", "0.0004", own=True), _btc("sell", "0.0001"), _btc("buy", "1")], "0.0003"),
+        ([_btc("buy", "0.0004", own=True, fee="0.000001")], "0.000399"),
+        (
+            [_btc("buy", "0.0004", own=True), _btc("sell", "0.0001", fee="0.000001")],
+            "0.000299",
+        ),
+        ([_btc("buy", "0.0004", own=True), _eth_btc("buy", "0.0003")], "0.0001"),
+        ([_btc("buy", "0.0004", own=True), _eth_btc("sell", "0.0003")], "0.0004"),
+    ],
+)
+def test_fold_never_exceeds_what_the_strategy_opened(fills: list[AssetFill], expected: str) -> None:
+    """Verify the fold over fills in booking order.
+
+    Given: Buys by the strategy or the owner, and outflows by anyone,
+    When: The fills are folded,
+    Then: Every outflow and fee reduces the strategy's share, only its own
+        buys add to it and it never goes below zero.
+    """
+    assert open_owned_quantity(fills) == Decimal(expected)
+
+
+class _Ledger:
+    """Seed reviewed and manual live fills into a fresh repository."""
+
+    def __init__(self, repo: SQLAlchemyRepository) -> None:
+        """Bind a repository and fix the identities of the scope under test."""
+        self.repo = repo
+        self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), "kraken", "BTC-EUR")
+        self.sequence = 0
+
+    def stamp(self) -> dict[str, str | int | datetime]:
+        """Return the provenance columns shared by temporal rows."""
+        return {"session_id": str(uuid7()), "sequence_id": self.sequence, "timestamp": _AT}
+
+    async def instrument(
+        self, native_symbol: str, *, previous_base: str | None = None, retired: bool = False
+    ) -> str:
+        """Insert a Kraken pair with optional historical versions and retirement."""
+        symbol_id, instrument_id = str(uuid7()), str(uuid7())
+        base, quote = native_symbol.split("-")
+        version_at = _AT - timedelta(days=1)
+        async with self.repo.session() as session:
+            if previous_base is not None:
+                session.add(
+                    Symbol(
+                        public_id=symbol_id,
+                        native_symbol=native_symbol,
+                        base=previous_base,
+                        quote=quote,
+                        created_at=version_at,
+                        known_to=_AT,
+                        **(self.stamp() | {"timestamp": version_at}),
+                    )
+                )
+                session.add(
+                    Instrument(
+                        public_id=instrument_id,
+                        symbol_public_id=symbol_id,
+                        exchange="kraken",
+                        known_to=_AT,
+                        **(self.stamp() | {"timestamp": version_at}),
+                    )
+                )
+            session.add(
+                Symbol(
+                    public_id=symbol_id,
+                    native_symbol=native_symbol,
+                    base=base,
+                    quote=quote,
+                    created_at=_AT,
+                    known_to=_AT + timedelta(days=1) if retired else KNOWN_TO_MAX,
+                    **self.stamp(),
+                )
+            )
+            session.add(
+                Instrument(
+                    public_id=instrument_id,
+                    symbol_public_id=symbol_id,
+                    exchange="kraken",
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+        return instrument_id
+
+    def review(self, strategy: str, instrument_id: str) -> AiReview:
+        """Build an approved review of the given strategy."""
+        return AiReview(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=self.sequence,
+            user_public_id=str(uuid7()),
+            operator_public_id=str(uuid7()),
+            wallet_public_id=self.scope.wallet_public_id,
+            instrument_public_id=instrument_id,
+            strategy_public_id=strategy,
+            selected_delegate_public_id=str(uuid7()),
+            responding_delegate_public_id=str(uuid7()),
+            resolution_mode="pick_one_primary",
+            status="resolved_approved",
+            signal_envelope={},
+            signal_snapshot_hash="a" * 64,
+            instrument_metadata={},
+            deadline=_AT + timedelta(minutes=2),
+            fanout_after=_AT + timedelta(minutes=1),
+            decision="approve",
+            dispatch_version=1,
+            created_at=_AT,
+            updated_at=_AT,
+            resolved_at=_AT,
+        )
+
+    async def fill(
+        self,
+        instrument_id: str,
+        side: str = "buy",
+        *,
+        strategy: str | None = None,
+        size_decimal: str | None = "0.0004",
+        fee: tuple[float, str] = (0.0, "EUR"),
+    ) -> str:
+        """Insert one live fill, reviewed when ``strategy`` is given."""
+        self.sequence += 1
+        client_order_id = f"cid-{self.sequence}"
+        wallet = self.scope.wallet_public_id
+        order_id, execution_id = str(uuid7()), str(uuid7())
+        async with self.repo.session() as session:
+            if strategy is not None:
+                review = self.review(strategy, instrument_id)
+                session.add(review)
+                session.add(
+                    TradeCommand(
+                        public_id=str(uuid7()),
+                        command_type="create",
+                        shard_key=f"kraken.BTC-EUR.live.{wallet[-12:]}",
+                        wallet_public_id=wallet,
+                        exchange="kraken",
+                        instrument="BTC-EUR",
+                        mode="live",
+                        strategy_id="signal",
+                        client_order_id=client_order_id,
+                        venue_client_id=client_order_id,
+                        side=side,
+                        order_type="market",
+                        quantity=0.0004,
+                        status="filled",
+                        created_at=_AT,
+                        ai_review_public_id=review.public_id,
+                        **self.stamp(),
+                    )
+                )
+            session.add(
+                Order(
+                    public_id=order_id,
+                    instrument_public_id=instrument_id,
+                    wallet_public_id=wallet,
+                    mode="live",
+                    client_order_id=client_order_id,
+                    created_at=_AT,
+                    side=side,
+                    order_type="market",
+                    size=0.0004,
+                    filled_size=0.0004,
+                    status="filled",
+                    **self.stamp(),
+                )
+            )
+            session.add(
+                Execution(
+                    public_id=execution_id,
+                    order_public_id=order_id,
+                    wallet_public_id=wallet,
+                    exchange="kraken",
+                    mode="live",
+                    scope_sequence=self.sequence,
+                    exec_id=f"exec-{self.sequence}",
+                    side=side,
+                    status="filled",
+                    price=45000.0,
+                    size=0.0004,
+                    fee=fee[0],
+                    fee_asset=fee[1],
+                    size_decimal=size_decimal,
+                    numeric_provenance="venue_raw",
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+        return execution_id
+
+    async def annul(self, execution_id: str) -> None:
+        """Repudiate one fill."""
+        async with self.repo.session() as session:
+            session.add(
+                ExecutionAnnulment(
+                    public_id=str(uuid7()),
+                    target_execution_public_id=execution_id,
+                    target_execution_digest="b" * 64,
+                    wallet_public_id=self.scope.wallet_public_id,
+                    exchange="kraken",
+                    mode="live",
+                    scope_sequence=self.sequence,
+                    annulled_by_user_public_id=str(uuid7()),
+                    correction_time=_AT,
+                    reason="unwitnessed_phantom",
+                    evidence_json="{}",
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+
+    async def owned(self) -> Decimal:
+        """Read the owned quantity through the code under test."""
+        async with self.repo.session() as session:
+            return await load_open_owned_quantity(session, self.scope, datetime.now(UTC))
+
+
+@pytest.mark.asyncio
+async def test_only_reviewed_unsold_fills_count(tmp_path: Path) -> None:
+    """Verify ownership against a real schema.
+
+    Given: Manual, foreign-strategy, other-instrument, annulled and own fills,
+    When: The owned quantity is read as each one lands,
+    Then: Only the strategy's own buys count, and any later sell reduces them.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'owned.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        own = ledger.scope.strategy_public_id
+        btc = await ledger.instrument("BTC-EUR")
+        eth = await ledger.instrument("ETH-EUR")
+        assert await ledger.owned() == 0
+        await ledger.fill(btc)
+        await ledger.fill(btc, strategy=str(uuid7()))
+        await ledger.fill(eth, strategy=own)
+        assert await ledger.owned() == 0
+        phantom = await ledger.fill(btc, strategy=own)
+        assert await ledger.owned() == _LOT
+        await ledger.annul(phantom)
+        assert await ledger.owned() == 0
+        await ledger.fill(btc, strategy=own, size_decimal=None)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(btc, "sell")
+        assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("previous_base", "traded_retired"), [("BTC", False), ("XBT", True)])
+async def test_only_latest_pair_versions_count(
+    tmp_path: Path, previous_base: str, traded_retired: bool
+) -> None:
+    """Verify versioned catalog rows cannot distort the open lot.
+
+    Given: Two versions each of the traded symbol and instrument, and a
+        retired BTC-USD symbol whose newest version identifies BTC,
+    When: An owned buy and then a partial sale on the retired pair are read,
+    Then: The buy counts once, even if its own symbol is retired, and the sale reduces it.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'versions.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        btc = await ledger.instrument(
+            "BTC-EUR", previous_base=previous_base, retired=traded_retired
+        )
+        retired = await ledger.instrument("BTC-USD", previous_base="XBT", retired=True)
+        await ledger.fill(btc, strategy=ledger.scope.strategy_public_id)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(retired, "sell", size_decimal="0.0001")
+        assert await ledger.owned() == Decimal("0.0003")
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_other_pairs_and_fees_of_the_same_asset_count(tmp_path: Path) -> None:
+    """Verify outflows the traded instrument alone would not show.
+
+    Given: An own BTC-EUR lot, and BTC leaving through BTC-USD and ETH-BTC,
+    When: The owner buys the same amount back each time,
+    Then: The bought-back coins are never attributed to the strategy, and a
+        fee charged in BTC shrinks the lot.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'asset.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        own = ledger.scope.strategy_public_id
+        eur = await ledger.instrument("BTC-EUR")
+        usd = await ledger.instrument("BTC-USD")
+        cross = await ledger.instrument("ETH-BTC")
+        await ledger.fill(eur, strategy=own, fee=(0.000001, "BTC"))
+        assert await ledger.owned() == Decimal("0.000399")
+        await ledger.fill(usd, "sell")
+        await ledger.fill(usd)
+        assert await ledger.owned() == 0
+        await ledger.fill(eur, strategy=own)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(cross)
+        assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()

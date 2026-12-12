@@ -7241,7 +7241,12 @@ class TraderCoordinator(RegisterableProcess):
             options["signal_strength"] = signal.strength
         if context.exchange != ExchangeEnum.PAPER:
             engine._check_in_flight_timeout()
-            prepared = engine.prepare_desired_units(desired_units, price, policy)
+            if signal.max_close_base_qty is None:
+                prepared = engine.prepare_desired_units(desired_units, price, policy)
+            else:
+                prepared = engine.prepare_desired_units(
+                    desired_units, price, policy, max_close_base_qty=signal.max_close_base_qty
+                )
             if prepared is None:
                 reason = getattr(engine, "last_sizing_refusal_reason", None) or "sizing"
                 await self._refuse_claimed_oneshot_signal(signal, reason, context.shard_key)

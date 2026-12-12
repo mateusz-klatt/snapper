@@ -28,6 +28,18 @@ class OrderLimitPriceUnconfirmedError(ValueError):
     """The adapter could not preserve the checked limit price before send."""
 
 
+class KrakenOrderNotSentError(Exception):
+    """Kraken order preparation failed before invoking an AddOrder transport."""
+
+
+class KrakenOrderValidationError(ValueError, KrakenOrderNotSentError):
+    """Invalid Kraken order material prevented any placement attempt."""
+
+
+class KrakenOrderCredentialsError(RuntimeError, KrakenOrderNotSentError):
+    """Missing Kraken credentials prevented any placement attempt."""
+
+
 class OrderNotionalWireBoundError(ValueError):
     """Venue formatting could not keep the wire order within its checked notional."""
 

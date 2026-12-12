@@ -63,6 +63,7 @@ from snapper.strategies.models import StrategySignal
 from snapper.strategies.process_wrapper import create_strategy_process
 from snapper.strategies.rsi import RSIReversion
 from tests.helpers.live_admission import admitting_caps_enforcer
+from tests.helpers.live_admission import seed_strategy_wallet_exposure
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -307,6 +308,7 @@ async def wp4_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
     try:
         await repo.create_all()
         await _seed_spot_and_futures_scope(repo)
+        await seed_strategy_wallet_exposure(repo, _WALLET, _SPOT_INSTRUMENT_ID)
         yield _LiveFixture(repo, settings, ProcessRegistrySyncer(settings))
     finally:
         await repo.engine.dispose()
@@ -597,49 +599,49 @@ def test_pure_unit_kraken_futures_decimal_contract_conversion() -> None:
 
 
 @pytest.mark.parametrize("position, price", [(5.0, 40_000.0), (-5.0, 60_000.0)])
-async def test_futures_stop_refuses_before_submitting_contracts(
+async def test_futures_close_refuses_before_submitting_contracts(
     position: float, price: float
 ) -> None:
-    """Keep the futures product gate ahead of stop order creation.
+    """Keep the futures product gate ahead of strategy close order creation.
 
-    Given: Five contracts at a 0.001 base multiplier and a breached stop.
-    When: The futures product gate is enabled.
+    Given: Five long or short contracts at a 0.001 base multiplier.
+    When: A strategy targets a flat position while futures execution is disabled.
     Then: The engine refuses without publishing or allocating an order.
     """
     engine = _futures_engine()
     engine.position_qty = position
-    engine.entry_price = 50_000.0
-    assert await engine._maybe_stop(price) is False
+    assert await engine.execute_desired_units(0.0, price, policy=_policy()) is None
     assert engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
     _assert_no_order_side_effects(engine)
 
 
-@pytest.mark.parametrize("payoff, expected", [("linear", Decimal("0.005")), (None, None)])
-async def test_futures_stop_uses_base_quantity_when_checking_conversion(
-    monkeypatch: pytest.MonkeyPatch, payoff: str | None, expected: Decimal | None
+@pytest.mark.parametrize("payoff", ["linear", None])
+async def test_futures_close_requires_linear_terms_for_contract_conversion(
+    monkeypatch: pytest.MonkeyPatch, payoff: str | None
 ) -> None:
-    """Verify the stop conversion independently of the futures product gate.
+    """Verify strategy close conversion independently of the futures product gate.
 
     Given: A five-contract position with a 0.001 multiplier and varying payoff evidence.
-    When: A triggered stop reaches the mock dispatcher with the product gate stubbed open.
+    When: A strategy targets a flat position with the product gate stubbed open.
     Then: It sizes to five contracts with linear terms and refuses otherwise.
     """
     engine = _futures_engine({"contract_payoff_model": payoff})
     engine.position_qty = 5.0
-    engine.entry_price = 50_000.0
-    submit = AsyncMock(return_value=None)
-    monkeypatch.setattr(engine, "_send_order", submit)
     monkeypatch.setattr(engine, "_futures_submit_not_enabled", lambda: False)
-    assert await engine._maybe_stop(40_000.0) is False
-    if expected is None:
-        submit.assert_not_awaited()
+    result = await engine.execute_desired_units(
+        0.0, 40_000.0, policy=_policy(max_cap=Decimal("0.005"))
+    )
+    if payoff is None:
+        assert result is None
         assert engine.last_sizing_refusal_reason == "instrument-spec"
-    else:
-        assert submit.call_args.kwargs["size"] == expected
-        prepared = engine._prepare_live_quantity(expected, _policy())
-        assert prepared is not None
-        assert prepared.exact == Decimal(5)
-    _assert_no_order_side_effects(engine)
+        _assert_no_order_side_effects(engine)
+        return
+    assert result == "fut-cmd-1"
+    assert engine._repository is not None
+    command = engine._repository.insert_trade_command.call_args.args[0]
+    assert command["quantity"] == 5.0
+    assert command["side"] == "sell"
+    assert command["reduce_only"] is True
 
 
 @pytest.mark.parametrize("direction", [Decimal(1), Decimal(-1)])

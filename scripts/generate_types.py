@@ -3362,12 +3362,18 @@ def _bridge_render_class(
     schema: dict[str, Any] = model.model_json_schema(mode="serialization")
     defs: dict[str, Any] = schema.get(_DEFS_KEY, {})
     properties: dict[str, Any] = schema.get("properties", {})
+    omittable_fields = {
+        field.serialization_alias or field_name
+        for field_name, field in model.model_fields.items()
+        if field.exclude_if is not None
+    }
 
     lines: list[str] = [f"export interface {name} extends FrameEnvelope {{\n"]
     for field_name, prop in properties.items():
         if field_name in envelope_fields:
             continue
-        lines.append(_bridge_render_field(field_name, prop, defs))
+        key = f"{field_name}?" if field_name in omittable_fields else field_name
+        lines.append(_bridge_render_field(key, prop, defs))
     lines.append("}\n")
     return "".join(lines)
 

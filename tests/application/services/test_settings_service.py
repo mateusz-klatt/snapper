@@ -4,6 +4,7 @@ import json as _json
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
@@ -28,6 +29,9 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LiveRiskSettingError
+from snapper.core.live_order_risk import parse_live_risk_setting
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_SETTLEMENT_DELAY_SECONDS
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -1218,7 +1222,8 @@ def test_settings_service_skip_reinit_if_already_initialized() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_cap_setting_validates_and_persists_exact_risk_decimal() -> None:
+@pytest.mark.parametrize("setting_key", [LIVE_MAX_ORDER_NOTIONAL_EUR, LIVE_WALLET_MAX_EXPOSURE_EUR])
+async def test_live_cap_setting_validates_and_persists_exact_risk_decimal(setting_key: str) -> None:
     """Validate before storage and assign the risk settings category.
 
     Given: The live maximum notional setting and a stub write transaction.
@@ -1231,9 +1236,9 @@ async def test_live_cap_setting_validates_and_persists_exact_risk_decimal() -> N
     store = AsyncMock()
     with patch.object(service, "_close_and_insert_setting", store):
         with pytest.raises(LiveRiskSettingError):
-            await service.update_setting(LIVE_MAX_ORDER_NOTIONAL_EUR, "0")
+            await service.update_setting(setting_key, "0")
         store.assert_not_awaited()
-        await service.update_setting(LIVE_MAX_ORDER_NOTIONAL_EUR, "12.000000000000000001")
+        await service.update_setting(setting_key, "12.000000000000000001")
     call = store.await_args
     assert call is not None
     assert call.kwargs["value"] == "12.000000000000000001"
@@ -1909,3 +1914,20 @@ class TestProcessRoutesListRuns:
         )
         assert result.count == 1
         mock_factory.get_recent_runs.assert_awaited_once_with(limit=10, name="filtered_process")
+
+
+@pytest.mark.parametrize(
+    ("raw", "valid"), [("29", False), ("30", True), ("3600", True), ("3601", False)]
+)
+def test_settlement_delay_setting_is_bounded(raw: str, valid: bool) -> None:
+    """Keep the delay above the clock skew that an accepted order deadline allows.
+
+    Given: A proposed settlement delay in seconds.
+    When: The live risk parser validates it.
+    Then: Only 30 to 3600 seconds are accepted.
+    """
+    if valid:
+        assert parse_live_risk_setting(LIVE_WALLET_SETTLEMENT_DELAY_SECONDS, raw) == Decimal(raw)
+        return
+    with pytest.raises(LiveRiskSettingError, match="from 30 to 3600"):
+        parse_live_risk_setting(LIVE_WALLET_SETTLEMENT_DELAY_SECONDS, raw)

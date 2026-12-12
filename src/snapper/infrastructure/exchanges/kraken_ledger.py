@@ -36,7 +36,14 @@ type LedgerPassStatus = Literal[
     "ledger_permission_missing",
 ]
 type KrakenPrivateLookupOperation = Literal[
-    "OpenOrders", "QueryOrders", "QueryTrades", "QueryLedgers"
+    "OpenOrders",
+    "ClosedOrders",
+    "QueryOrders",
+    "QueryTrades",
+    "QueryLedgers",
+    "Balance",
+    "OpenPositions",
+    "GetApiKeyInfo",
 ]
 type KrakenPrivateLookup = Callable[
     [KrakenPrivateLookupOperation, dict[str, object]], Awaitable[dict[str, object]]
