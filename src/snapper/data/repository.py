@@ -1869,6 +1869,18 @@ def where_active(model: type[Any], at: datetime) -> tuple[Any, Any]:
     return model.timestamp <= at, model.known_to > at
 
 
+def where_current_revision(known_to: InstrumentedAttribute[datetime]) -> ColumnElement[bool]:
+    """Select the latest committed version regardless of wall-clock skew.
+
+    Args:
+        known_to: Temporal model column holding the exclusive version end.
+
+    Returns:
+        The sentinel predicate for the current version of a temporal row.
+    """
+    return known_to == KNOWN_TO_MAX
+
+
 _PNL_FX_MINUTE_BATCH: Final[int] = 400
 """Exact-minute batch size, kept well under the strictest driver parameter cap."""
 
@@ -6917,7 +6929,9 @@ class Repository(ABC):
         from a market re-denomination. The candle venue is
         ``Instrument.source_exchange`` when present, otherwise the instrument's
         own exchange. ``instrument_exchange`` separately preserves the owning
-        venue for comparison with immutable execution lineage.
+        venue for comparison with immutable execution lineage. An empty
+        intersection, where ``valid_from`` is not before ``valid_to``, is never
+        returned: a version that was never valid cannot price anything.
 
         Args:
             instrument_public_ids: Instruments to resolve; an empty sequence
@@ -8847,6 +8861,7 @@ class Repository(ABC):
         row: TradeCommandInsertRow,
         *,
         ownership: ShardOwnership | None = None,
+        wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> tuple[int, str]:
         """Insert a new trade command row.
 
@@ -8860,6 +8875,7 @@ class Repository(ABC):
                 plan services) pass ``None`` and rely on downstream
                 filtering (outbox + coordinator) to route commands
                 to the owning coordinator.
+            wallet_admission: Optional live reservation staged under the wallet fence.
 
         Returns:
             Tuple of (id, public_id) for the new command.
@@ -26147,6 +26163,11 @@ class SQLAlchemyRepository(Repository):
 
         See the abstract declaration for the join and projection contract. An
         empty ``instrument_public_ids`` short-circuits without opening a session.
+        Both versions must have a non-empty validity interval. Together with the
+        two overlap predicates this makes every projected intersection non-empty,
+        so a version closed at its own start, such as the source-less version
+        migration 0080 supersedes, never reaches a price-reference proof as a
+        conflicting candidate.
 
         Args:
             instrument_public_ids: Instruments to resolve.
@@ -26181,11 +26202,13 @@ class SQLAlchemyRepository(Repository):
                         Instrument.symbol_public_id == Symbol.public_id,
                         Symbol.timestamp < Instrument.known_to,
                         Instrument.timestamp < Symbol.known_to,
+                        Symbol.timestamp < Symbol.known_to,
                         Symbol.timestamp <= as_of,
                     ),
                 )
                 .where(
                     Instrument.public_id.in_(instrument_public_ids),
+                    Instrument.timestamp < Instrument.known_to,
                     Instrument.timestamp <= as_of,
                 )
             )
@@ -27774,6 +27797,7 @@ class SQLAlchemyRepository(Repository):
         row: TradeCommandInsertRow,
         *,
         ownership: ShardOwnership | None = None,
+        wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> tuple[int, str]:
         """Insert a new trade command row and return (id, public_id).
 
@@ -27792,6 +27816,10 @@ class SQLAlchemyRepository(Repository):
             )
         _require_command_wallet(row)
         async with self.session() as s:
+            if wallet_admission is not None:
+                await self._begin_execution_insert_transaction(s)
+                await self._acquire_execution_fence_lock(s, row["wallet_public_id"])
+                await wallet_admission(s)
             cmd = TradeCommand(**row)
             s.add(cmd)
             await s.commit()
@@ -27855,8 +27883,8 @@ class SQLAlchemyRepository(Repository):
         new_compensation_seq: int,
         command_row: TradeCommandInsertRow,
         bus_time: datetime,
-        session_id: str,
-        sequence_id: int,
+        leg_event: tuple[str, int],
+        wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str | None:
         """Atomically claim a leg for compensation and insert its flatten command.
 
@@ -27887,6 +27915,9 @@ class SQLAlchemyRepository(Repository):
             )
         _require_command_wallet(command_row)
         async with self.session() as s:
+            if wallet_admission is not None:
+                await self._begin_execution_insert_transaction(s)
+                await self._acquire_execution_fence_lock(s, command_row["wallet_public_id"])
             leg = (
                 (
                     await s.execute(
@@ -27903,6 +27934,8 @@ class SQLAlchemyRepository(Repository):
             )
             if leg is None or leg.status != expected_status:
                 return None
+            if wallet_admission is not None:
+                await wallet_admission(s)
             effective_bus_time = max(bus_time, leg.timestamp)
             await s.execute(
                 update(PairedExecutionLeg)
@@ -27916,8 +27949,8 @@ class SQLAlchemyRepository(Repository):
                     filled_signed_qty=leg.filled_signed_qty,
                     exchange_order_id=leg.exchange_order_id,
                     last_venue_event_id=leg.last_venue_event_id,
-                    session_id=session_id,
-                    sequence_id=sequence_id,
+                    session_id=leg_event[0],
+                    sequence_id=leg_event[1],
                     timestamp=effective_bus_time,
                     compensation_seq=new_compensation_seq,
                 )
@@ -37302,6 +37335,14 @@ class SQLAlchemyRepository(Repository):
             return
         else:
             raise NotImplementedError(f"wallet advisory lock not implemented for dialect={dialect}")
+
+    @asynccontextmanager
+    async def live_wallet_writer(self, wallet_id: str) -> AsyncIterator[AsyncSession]:
+        """Hold the execution wallet fence for one admission or venue observation."""
+        async with self.session() as session:
+            await self._begin_execution_insert_transaction(session)
+            await self._acquire_execution_fence_lock(session, wallet_id)
+            yield session
 
     async def _begin_execution_insert_transaction(self, s: AsyncSession) -> None:
         """Open the fill-insert transaction with explicit dialect guarantees.

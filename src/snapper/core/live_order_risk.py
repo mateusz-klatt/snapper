@@ -4,6 +4,9 @@ from decimal import Decimal
 from decimal import DecimalException
 
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 
 LIVE_MAX_ORDER_NOTIONAL_EUR = "live_max_order_notional_eur"
 LIVE_MARKET_ORDER_NOTIONAL_BUFFER = "live_market_order_notional_buffer"
@@ -13,9 +16,15 @@ LIVE_NOTIONAL_DEFAULTS = {
 }
 LIVE_ORDER_NOTIONAL_CAP_EXCEEDED = "live_order_notional_cap_exceeded"
 LIVE_CAPS_ROW_REQUIRED = "live_caps_row_required"
-LIVE_SUBMIT_REFUSAL_CODES = (
-    frozenset({LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, LIVE_CAPS_ROW_REQUIRED}) | LIVE_HALT_REFUSAL_CODES
+LIVE_SUBMIT_REFUSAL_CODES = LIVE_HALT_REFUSAL_CODES | frozenset(
+    {
+        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,
+        LIVE_CAPS_ROW_REQUIRED,
+        LIVE_WALLET_EXPOSURE_CAP_EXCEEDED,
+        LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+    }
 )
+_POSITIVE_SETTINGS = frozenset({LIVE_MAX_ORDER_NOTIONAL_EUR, LIVE_WALLET_MAX_EXPOSURE_EUR})
 
 
 class LiveRiskSettingError(ValueError):
@@ -36,8 +45,8 @@ def parse_live_risk_setting(key: str, raw: str) -> Decimal:
         value = Decimal(raw)
     except DecimalException as exc:
         raise LiveRiskSettingError(f"{key} must be a finite decimal") from exc
-    if not value.is_finite() or value < 0 or (key == LIVE_MAX_ORDER_NOTIONAL_EUR and value == 0):
+    if not value.is_finite() or value < 0 or (key in _POSITIVE_SETTINGS and value == 0):
         raise LiveRiskSettingError(
-            f"{key} must be finite and {'positive' if key == LIVE_MAX_ORDER_NOTIONAL_EUR else 'nonnegative'}"
+            f"{key} must be finite and {'positive' if key in _POSITIVE_SETTINGS else 'nonnegative'}"
         )
     return value

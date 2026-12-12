@@ -22,8 +22,11 @@ from snapper.application.oneshot_roundtrip.venue import _buy_key
 from snapper.application.oneshot_roundtrip.venue import _buy_prefix
 from snapper.application.oneshot_roundtrip.venue import _key
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Candle
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
@@ -36,6 +39,7 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueEvent
+from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
@@ -44,6 +48,7 @@ from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 QUANTITY = Decimal("0.00006")
 WALLET = "00000000-0000-7000-8000-000000000010"
+WALLET_LABEL = "Cash test wallet"
 OPERATOR = "00000000-0000-7000-8000-000000000011"
 NAME = "oneshot_roundtrip"
 INSTRUMENT = "BTC-EUR"
@@ -214,11 +219,19 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
             value=value,
             category="risk",
         )
-        for key, value in LIVE_NOTIONAL_DEFAULTS.items()
+        for key, value in {**LIVE_NOTIONAL_DEFAULTS, LIVE_WALLET_MAX_EXPOSURE_EUR: "100"}.items()
     ]
     await persist(
         repository,
         *risk_settings,
+        Wallet(
+            public_id=WALLET,
+            label=WALLET_LABEL,
+            is_paper=False,
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=NOW,
+        ),
         Candle(
             session_id=str(uuid7()),
             sequence_id=1,
@@ -321,6 +334,7 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
             category="process",
         ),
     )
+    await observe_wallet_inventory(repository, Decimal(0))
     await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
     prefix = _buy_prefix(WALLET, EXCHANGE, (credential_id, NOW))
     proof = BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready")
@@ -337,6 +351,14 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
         ),
     )
     return instrument_id
+
+
+async def observe_wallet_inventory(repository: SQLAlchemyRepository, quantity: Decimal) -> None:
+    """Publish the fixture's authenticated account evidence under the real wallet fence."""
+    async with repository.live_wallet_writer(WALLET) as session:
+        store = await LiveWalletStore.open(session, WALLET)
+        store.record_observation(datetime.now(UTC), WalletEvidence({"BTC": quantity}, {}, {}))
+        await session.commit()
 
 
 def _process_config() -> str:

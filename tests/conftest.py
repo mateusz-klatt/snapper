@@ -82,6 +82,7 @@ from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.repository import DatabaseRepository
@@ -491,11 +492,13 @@ def _sqlite_contract_rows(
 def _require_fresh_seed_fixture(db_path: Path) -> None:
     """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
 
-    Migrations 0078 and 0079 insert the risk and AI limit rows before the
+    Migrations 0078, 0079 and 0081 insert the notional, AI and wallet limits before the
     profile runs. The seed loader keeps them if the profile repeats their keys.
     """
     profile = load_seed_profile("dev")
-    migrated_setting_keys = AI_PRINCIPAL_LIMIT_KEYS | LIVE_NOTIONAL_DEFAULTS.keys()
+    migrated_setting_keys = (
+        AI_PRINCIPAL_LIMIT_KEYS | LIVE_NOTIONAL_DEFAULTS.keys() | {LIVE_WALLET_MAX_EXPOSURE_EUR}
+    )
     declared_wallets = profile.wallets
     expected_wallets = Counter(
         (
@@ -747,6 +750,14 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                     "5",
                     "ai_integration",
                     "Maximum active AI researchers per owner (1–50).",
+                    0,
+                    1,
+                ): 1,
+                (
+                    LIVE_WALLET_MAX_EXPOSURE_EUR,
+                    "100",
+                    "risk",
+                    "Maximum gross EUR exposure per live Kraken wallet.",
                     0,
                     1,
                 ): 1,

@@ -1,4 +1,4 @@
-"""Add the durable live halt latch. Revises 0079.
+"""Add the durable live halt latch. Revises 0081.
 
 The table starts empty, which reads as never latched. A latch or an owner
 reset closes the active version and inserts its successor. Downgrade refuses
@@ -18,8 +18,8 @@ from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
-revision: str = "0080"
-down_revision: str | None = "0079"
+revision: str = "0082"
+down_revision: str | None = "0081"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

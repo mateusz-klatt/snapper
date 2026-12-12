@@ -18,13 +18,13 @@ from sqlalchemy.exc import IntegrityError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveHaltLatch
 
-_MIGRATION = import_module("snapper.data.migrations.versions.0080_live_halt_latch")
+_MIGRATION = import_module("snapper.data.migrations.versions.0082_live_halt_latch")
 
 
 def test_sqlite_migration_refuses_downgrade_until_latch_is_released() -> None:
     """Keep the active stop across a migration rollback attempt.
 
-    Given: Revision 0080 on a scratch database with an active latch.
+    Given: Revision 0082 on a scratch database with an active latch.
     When: A downgrade is attempted before and after the latch closes.
     Then: Only the fully released history can be discarded by downgrade.
     """

@@ -2,7 +2,7 @@ ARG CADDY_TAG=2-alpine
 FROM caddy:${CADDY_TAG} AS caddy-source
 
 FROM node:26-alpine AS ui-build
-ARG COREPACK_VERSION=0.36.0
+ARG COREPACK_VERSION=0.37.0
 WORKDIR /app
 
 RUN (corepack --version 2>/dev/null || \
@@ -19,7 +19,7 @@ RUN pnpm build \
     && chmod -R a+rX dist
 
 FROM python:3.14-slim AS py-build
-ARG POETRY_VERSION=2.5.1
+ARG POETRY_VERSION=2.5.3
 
 ENV PIP_NO_CACHE_DIR=1
 WORKDIR /app

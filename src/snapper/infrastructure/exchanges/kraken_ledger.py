@@ -95,6 +95,44 @@ class KrakenTradeLedgerRefs:
     trade_id: str
     quantity: Decimal
     ledger_ids: tuple[str, ...]
+    closes_position: str | None = None
+
+
+@dataclass(frozen=True)
+class KrakenWalletFillQuery:
+    """The exact venue order and cumulative fill to verify against Kraken's books."""
+
+    order_id: str
+    instrument: str
+    side: str
+    quantity: Decimal
+    leveraged: bool
+
+
+@dataclass(frozen=True)
+class KrakenWalletPosting:
+    """A trade-linked change to a cash balance and its resulting balance."""
+
+    asset: str
+    change: Decimal
+    balance: Decimal
+
+
+@dataclass(frozen=True)
+class KrakenWalletTrade:
+    """One uniquely identified fill with complete, linked account postings."""
+
+    quantity: Decimal
+    postings: tuple[KrakenWalletPosting, ...]
+    closes_position: str | None = None
+
+
+@dataclass(frozen=True)
+class KrakenWalletMarginClose:
+    """Cumulative closed size and the trades that closed an opening position."""
+
+    quantity: Decimal
+    trade_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -312,8 +350,16 @@ def oneshot_trade_ledger_refs(
     Returns:
         The linked ledger IDs for each fill, or an empty list for incomplete evidence.
     """
+    return _trade_ledger_refs(trades, order_id, trade_ids, margin=False)
+
+
+def _trade_ledger_refs(
+    trades: Mapping[str, object], order_id: str, trade_ids: tuple[str, ...], *, margin: bool
+) -> list[KrakenTradeLedgerRefs]:
+    """Bind every named trade to its exact order and check its ledger references."""
     if set(trades) != set(trade_ids):
         return []
+    minimum_ledgers = 1 if margin else 2
     refs: list[KrakenTradeLedgerRefs] = []
     for trade_id in trade_ids:
         trade = _as_mapping(trades[trade_id], "Kraken trade details are malformed")
@@ -321,10 +367,23 @@ def oneshot_trade_ledger_refs(
             return []
         ledger_ids = _lookup_ids(trade.get("ledgers"))
         quantity = Decimal(_decimal_text(trade.get("vol"), "vol"))
-        if len(ledger_ids) < 2 or quantity <= 0:
+        if len(ledger_ids) < minimum_ledgers or quantity <= 0:
             return []
-        refs.append(KrakenTradeLedgerRefs(trade_id, quantity, ledger_ids))
+        closes_position = _closing_position(trade) if margin else None
+        refs.append(KrakenTradeLedgerRefs(trade_id, quantity, ledger_ids, closes_position))
     return refs
+
+
+def _closing_position(trade: Mapping[str, object]) -> str | None:
+    """Identify a closing fill's opening trade, allowing Kraken's legacy placeholder."""
+    position = trade.get("postxid")
+    if position in (None, "", "TKH2SE-M7IF5-CFI7LT"):
+        if "closing" in str(trade.get("misc", "")).split(","):
+            raise ValueError("Kraken closing trade has no opening position reference")
+        return None
+    if not isinstance(position, str) or not position.strip() or "," in position:
+        raise ValueError("Invalid Kraken opening position reference")
+    return position
 
 
 def oneshot_trade_fee_is_quote(
@@ -364,21 +423,21 @@ def oneshot_trade_fee_is_quote(
     return True if assets == {base, quote} else None
 
 
-async def _read_oneshot_ledger_refs(
-    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...]
+async def _read_trade_ledger_refs(
+    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...], *, margin: bool
 ) -> list[KrakenTradeLedgerRefs]:
-    """Collect authoritative ledger references for every trade in the closed order."""
+    """Collect authoritative ledger references for every trade in the order."""
     refs: list[KrakenTradeLedgerRefs] = []
     for batch in batched(trade_ids, _LOOKUP_BATCH_SIZE, strict=False):
         response = await read("QueryTrades", {"txid": ",".join(batch), "ledgers": True})
-        entries = oneshot_trade_ledger_refs(response, order_id, batch)
+        entries = _trade_ledger_refs(response, order_id, batch, margin=margin)
         if not entries:
             return []
         refs.extend(entries)
     return refs
 
 
-async def _read_oneshot_ledger_postings(
+async def _read_trade_ledger_postings(
     read: KrakenPrivateLookup, refs: list[KrakenTradeLedgerRefs]
 ) -> dict[str, object]:
     """Read exact ledger rows in Kraken's bounded private lookup batches."""
@@ -423,16 +482,142 @@ async def read_oneshot_quote_fee_evidence(
     trade_ids = oneshot_order_trade_ids(orders, order_id, quantity)
     if not trade_ids:
         return None
-    refs = await _read_oneshot_ledger_refs(read, order_id, trade_ids)
+    refs = await _read_trade_ledger_refs(read, order_id, trade_ids, margin=False)
     if not refs or sum((trade.quantity for trade in refs), Decimal(0)) != quantity:
         return None
-    postings = await _read_oneshot_ledger_postings(read, refs)
+    postings = await _read_trade_ledger_postings(read, refs)
     verdicts = [
         oneshot_trade_fee_is_quote(postings, trade, base, quote, canonical_asset) for trade in refs
     ]
     if False in verdicts:
         return False
     return None if None in verdicts else True
+
+
+async def read_wallet_trade_postings(
+    read: KrakenPrivateLookup,
+    query: KrakenWalletFillQuery,
+    canonical_asset: Callable[[str], str],
+) -> dict[str, KrakenWalletTrade]:
+    """Read exact order trades and their cash postings through authenticated lookups.
+
+    Args:
+        read: The selected Kraken client's native private lookup.
+        query: The order identity, direction, and cumulative volume under observation.
+        canonical_asset: Decoder for native Kraken asset identifiers.
+
+    Returns:
+        Complete posting evidence keyed by trade ID.
+    """
+    refs = await _wallet_trade_refs(read, query)
+    entries = await _read_trade_ledger_postings(read, refs)
+    if not entries:
+        raise ValueError("Missing Kraken ledger postings for filled order")
+    return {
+        trade.trade_id: _wallet_trade_postings(entries, trade, query, canonical_asset)
+        for trade in refs
+    }
+
+
+async def read_wallet_margin_closures(
+    read: KrakenPrivateLookup, positions: tuple[str, ...]
+) -> dict[str, KrakenWalletMarginClose]:
+    """Read authenticated closing-volume evidence for exact opening trade IDs.
+
+    Args:
+        read: The selected Kraken client's native private lookup.
+        positions: Opening trade IDs obtained from authenticated closing fills.
+
+    Returns:
+        Cumulative closure evidence keyed by opening trade ID.
+    """
+    closures: dict[str, KrakenWalletMarginClose] = {}
+    for batch in batched(positions, _LOOKUP_BATCH_SIZE, strict=False):
+        response = await read("QueryTrades", {"txid": ",".join(batch), "trades": True})
+        if response.keys() != set(batch):
+            raise ValueError("Kraken opening trade closure lookup returned different IDs")
+        for position_id, raw in response.items():
+            trade = _as_mapping(raw, "Kraken opening trade closure evidence is malformed")
+            trade_ids = _lookup_ids(trade.get("trades"))
+            quantity = Decimal(_decimal_text(trade.get("cvol"), "cvol"))
+            if not trade_ids or quantity <= 0:
+                raise ValueError("Kraken opening trade lacks closing-volume evidence")
+            closures[position_id] = KrakenWalletMarginClose(quantity, trade_ids)
+    return closures
+
+
+async def _wallet_trade_refs(
+    read: KrakenPrivateLookup, query: KrakenWalletFillQuery
+) -> list[KrakenTradeLedgerRefs]:
+    """Require the verified order ID and every constituent trade at its observed volume."""
+    order_id = query.order_id
+    if not order_id or "," in order_id:
+        raise ValueError("Invalid Kraken wallet order ID")
+    orders = await read(
+        "QueryOrders", {"txid": order_id, "trades": True, "consolidate_taker": False}
+    )
+    order = _as_mapping(orders.get(order_id), "Missing Kraken wallet order posting evidence")
+    trade_ids = _lookup_ids(order.get("trades"))
+    if not trade_ids or Decimal(_decimal_text(order.get("vol_exec"), "vol_exec")) != query.quantity:
+        raise ValueError("Kraken wallet trade IDs or cumulative volume unavailable")
+    refs = await _read_trade_ledger_refs(read, order_id, trade_ids, margin=query.leveraged)
+    if sum((trade.quantity for trade in refs), Decimal(0)) != query.quantity:
+        raise ValueError("Kraken trade quantities do not reconcile to the filled order")
+    return refs
+
+
+def _wallet_trade_postings(
+    entries: Mapping[str, object],
+    trade: KrakenTradeLedgerRefs,
+    query: KrakenWalletFillQuery,
+    canonical_asset: Callable[[str], str],
+) -> KrakenWalletTrade:
+    """Accept only genuine spot or margin book entries linked to this trade ID."""
+    rows = tuple(
+        _parse_ledger_entry(ledger_id, entries[ledger_id]) for ledger_id in trade.ledger_ids
+    )
+    if any(entry.refid != trade.trade_id for entry in rows):
+        raise ValueError("Kraken ledger reference differs from attributed trade")
+    if query.leveraged:
+        posted = tuple(entry for entry in rows if entry.ledger_type == "margin")
+        if not posted:
+            raise ValueError("Missing Kraken margin ledger posting for filled order")
+    else:
+        posted = _require_spot_wallet_postings(rows, trade, query, canonical_asset)
+    return KrakenWalletTrade(
+        trade.quantity,
+        tuple(
+            KrakenWalletPosting(
+                canonical_asset(entry.asset),
+                Decimal(entry.amount) - Decimal(entry.fee),
+                Decimal(entry.balance),
+            )
+            for entry in posted
+        ),
+        trade.closes_position,
+    )
+
+
+def _require_spot_wallet_postings(
+    rows: tuple[KrakenLedgerEntry, ...],
+    trade: KrakenTradeLedgerRefs,
+    query: KrakenWalletFillQuery,
+    canonical_asset: Callable[[str], str],
+) -> tuple[KrakenLedgerEntry, ...]:
+    """Check the signed base amount and both cash legs of a spot trade."""
+    base, _, quote = query.instrument.partition("-")
+    by_asset = {canonical_asset(entry.asset): entry for entry in rows}
+    if len(rows) != 2 or by_asset.keys() != {base, quote}:
+        raise ValueError("Kraken spot trade lacks distinct base and quote postings")
+    if any(entry.ledger_type != "trade" for entry in rows):
+        raise ValueError("Kraken spot order references a non-trade ledger posting")
+    base_amount = trade.quantity if query.side == "buy" else -trade.quantity
+    if (
+        Decimal(by_asset[base].amount) != base_amount
+        or Decimal(by_asset[quote].amount) * base_amount >= 0
+    ):
+        raise ValueError("Kraken spot ledger amounts differ from attributed trade side or volume")
+    return rows
 
 
 def parse_trade_balance_payload(payload: object) -> KrakenTradeBalance:
