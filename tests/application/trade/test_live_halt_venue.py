@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -14,6 +15,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.trade.live_halt import HaltWrite
+from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
 from snapper.data.models import Control
@@ -28,6 +31,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import stop
@@ -159,6 +163,68 @@ async def test_admitted_reductions_and_other_wallets_are_left_alone(
     guard, client = _venue(halt_repo, "reduction", "foreign")
     await guard.enforce()
     client.cancel_order.assert_not_awaited()
+
+
+async def test_protection_includes_confirmed_venue_only_cancels(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Include audited protective orders placed directly at the venue.
+
+    Given: A stop and venue-only orders with different types and cancel outcomes.
+    When: The guard sweeps the venue and the operator requests status.
+    Then: Only confirmed protective cancels appear in the report.
+    """
+    await stop(halt_repo)
+    guard, client = _venue(halt_repo)
+    client.get_orders.return_value = [
+        replace(
+            _snapshot(None, ExchangeOrderStatusEnum.OPEN), type=ExchangeOrderTypeEnum.STOP_LOSS
+        ),
+        replace(_snapshot("reduce", ExchangeOrderStatusEnum.OPEN), reduce_only=True),
+        replace(_snapshot("refused", ExchangeOrderStatusEnum.OPEN), reduce_only=True),
+        _snapshot("ordinary", ExchangeOrderStatusEnum.OPEN),
+    ]
+    client.cancel_order.side_effect = [
+        _snapshot("done", status)
+        for status in (
+            ExchangeOrderStatusEnum.CANCELED,
+            ExchangeOrderStatusEnum.CANCELED,
+            ExchangeOrderStatusEnum.OPEN,
+            ExchangeOrderStatusEnum.CANCELED,
+        )
+    ]
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        protection = (await live_halt_status(session)).protection
+    assert protection.cancelled_protective_orders is not None
+    assert {
+        (order.client_order_id, order.exchange_order_id, order.order_type, order.reduce_only)
+        for order in protection.cancelled_protective_orders
+    } == {
+        (None, "venue-None", "stop-loss", False),
+        ("reduce", "venue-reduce", "limit", True),
+    }
+
+
+async def test_missing_venue_audit_details_remain_unknown(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep incomplete audit evidence visible as unknown.
+
+    Given: An episode with a venue cancel audit that lacks order details.
+    When: The operator requests status.
+    Then: The protective cancel list is unknown.
+    """
+    stopped = await stop(halt_repo)
+    async with halt_repo.session() as session:
+        audit_live_halt(
+            session,
+            "live-halt-venue-cancel",
+            {"episode_id": stopped.state.episode_id},
+            HaltWrite(SYSTEM_ACTOR, datetime.now(UTC), SequenceTracker()),
+        )
+        await session.commit()
+        protection = (await live_halt_status(session)).protection
+    assert protection.protective_cancels_state == "unknown"
+    assert protection.cancelled_protective_orders is None
 
 
 async def test_unknown_cancel_outcome_is_settled_by_the_open_order(

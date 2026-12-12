@@ -37,6 +37,8 @@ from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import live_halt_cancel_attempt
@@ -110,12 +112,14 @@ class LiveHaltSweepReport:
         results: One entry per working live order the sweep must cancel.
         sweep_error: Failure class of a sweep that did not finish, if any.
             The latch is committed regardless, and the sweep repeats.
+        protection: Confirmed protective cancels and projected open positions.
     """
 
     state: LiveHaltState
     already_latched: bool
     results: tuple[LiveHaltCancelResult, ...]
     sweep_error: str | None = None
+    protection: HaltProtection = HaltProtection()
 
     @property
     def failed(self) -> tuple[LiveHaltCancelResult, ...]:
@@ -184,12 +188,16 @@ async def sweep_live_halt(
         if not state.latched:
             return LiveHaltSweepReport(state=state, already_latched=False, results=())
         write = HaltWrite(actor, datetime.now(UTC), SequenceTracker())
-        sweep = _Sweep(session, _episode(state)[0], write, retry_after)
+        episode_id, latched_at = _episode(state)
+        sweep = _Sweep(session, episode_id, write, retry_after)
         results = [await sweep.cancel(order) for order in await _episode_orders(session, state)]
         if any(r.outcome in ("requested", "unrequested") for r in results):
             audit_live_halt(session, "live-halt-sweep", _sweep_document(state, results), write)
         await session.commit()
-        return LiveHaltSweepReport(state=state, already_latched=True, results=tuple(results))
+        protection = await read_halt_protection(session, episode_id, latched_at)
+        return LiveHaltSweepReport(
+            state=state, already_latched=True, results=tuple(results), protection=protection
+        )
 
 
 async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
@@ -205,7 +213,10 @@ async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
     if not state.latched:
         return LiveHaltSweepReport(state=state, already_latched=False, results=())
     results = tuple(order.result() for order in await _episode_orders(session, state))
-    return LiveHaltSweepReport(state=state, already_latched=True, results=results)
+    protection = await read_halt_protection(session, *_episode(state))
+    return LiveHaltSweepReport(
+        state=state, already_latched=True, results=results, protection=protection
+    )
 
 
 def _episode(state: LiveHaltState) -> tuple[str, datetime]:

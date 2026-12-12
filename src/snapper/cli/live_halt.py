@@ -7,6 +7,7 @@ import typer
 
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltRequestError
+from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
 from snapper.application.trade.live_halt_sweep import stop_live_trading as commit_stop
 from snapper.cli.operator_support import database_identity
@@ -26,6 +27,24 @@ async def _stop(reason: str, operator: str) -> LiveHaltSweepReport:
         )
     finally:
         await dispose_repositories()
+
+
+def _show_protection(protection: HaltProtection) -> None:
+    """Print confirmed cancels and open position projections from the stop."""
+    typer.echo(f"Protective cancel outcomes: {protection.protective_cancels_state}")
+    for order in protection.cancelled_protective_orders or ():
+        modifier = " reduce-only" if order.reduce_only else ""
+        typer.echo(
+            f"Cancelled protection: {order.exchange} {order.instrument} "
+            f"{order.order_type}{modifier} ({order.client_order_id or order.exchange_order_id})"
+        )
+    if protection.open_positions is None:
+        typer.echo("Open positions: unknown")
+    for position in protection.open_positions or ():
+        typer.echo(
+            f"Open position: {position.wallet_public_id} {position.instrument} "
+            f"{position.side} {position.quantity:g}"
+        )
 
 
 def stop_live_trading(
@@ -51,6 +70,7 @@ def stop_live_trading(
     typer.echo(f"Live halt latched (episode {report.state.episode_id})")
     for result in report.results:
         typer.echo(f"{result.exchange} {result.client_order_id}: {result.outcome}")
+    _show_protection(report.protection)
     if report.sweep_error:
         refuse(f"Live trading is stopped, but the cancel sweep failed: {report.sweep_error}")
     if report.failed:

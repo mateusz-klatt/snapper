@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -21,8 +22,13 @@ from snapper.application.notify.portfolio_drift_paging import (
     resolve_portfolio_drift_recipient_operators,
 )
 from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.auth.domain.permissions import Permission
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import SWEEP_GRACE
 from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.live_halt_store import latched_episodes
 from snapper.data.repository import Repository
@@ -67,7 +73,10 @@ async def resolve_live_halt_recipients(repo: Repository, now: datetime) -> dict[
 
 
 def build_live_halt_alert_row(
-    episode: LatchedEpisode, user_public_id: str, operator_public_id: str | None
+    episode: LatchedEpisode,
+    user_public_id: str,
+    operator_public_id: str | None,
+    protection: HaltProtection | None = None,
 ) -> AlertEventInsertRow:
     """Build the safety-critical page for one recipient of one episode.
 
@@ -75,10 +84,13 @@ def build_live_halt_alert_row(
         episode: Latched episode.
         user_public_id: Recipient.
         operator_public_id: Owning operator of the recipient, when known.
+        protection: Details available for the follow-up page.
 
     Returns:
         The alert row for the normal persistence and delivery path.
     """
+    details = _protection_payload(protection or HaltProtection("pending"))
+    follow_up = protection is not None
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -86,10 +98,14 @@ def build_live_halt_alert_row(
         alert_type=LIVE_HALT_ALERT_TYPE,
         priority="high",
         is_safety_critical=True,
-        title="Live trading stopped",
+        title="Live halt protection update" if follow_up else "Live trading stopped",
         body=(
-            f"The live halt was latched: {episode.reason}. Working live orders are being "
-            "cancelled. Positions stay open and may have lost their protective orders."
+            _protection_body(protection)
+            if protection is not None
+            else (
+                f"The live halt was latched: {episode.reason}. Working live orders are being "
+                "cancelled. Protective cancel outcomes are pending. Open positions are unknown."
+            )
         ),
         payload={
             "episode_id": episode.episode_id,
@@ -98,10 +114,88 @@ def build_live_halt_alert_row(
             "actor": episode.actor,
             "latched_at": episode.latched_at.isoformat(),
             "body_suppressed": False,
+            **details,
         },
-        dedup_key=f"live_halt.{episode.episode_id}",
+        dedup_key=_dedup_key(episode, follow_up=follow_up),
         thread_key=f"snapper.live_halt.{episode.episode_id}",
         source_topic=None,
+    )
+
+
+def _dedup_key(episode: LatchedEpisode, *, follow_up: bool) -> str:
+    """Keep the original page key and use one distinct key for the detail page."""
+    suffix = ".protection" if follow_up else ""
+    return f"live_halt.{episode.episode_id}{suffix}"
+
+
+def _protection_payload(protection: HaltProtection) -> JsonObject:
+    """Encode the details without turning unknown evidence into empty lists."""
+    orders = protection.cancelled_protective_orders
+    positions = protection.open_positions
+    order_rows: list[JsonValue] | None = (
+        None if orders is None else [asdict(order) for order in orders]
+    )
+    position_rows: list[JsonValue] | None = (
+        None if positions is None else [asdict(position) for position in positions]
+    )
+    return {
+        "protective_cancels_state": protection.protective_cancels_state,
+        "cancelled_protective_orders": order_rows,
+        "open_positions": position_rows,
+    }
+
+
+def _protection_body(protection: HaltProtection) -> str:
+    """Summarize confirmed cancels and projected positions in the page itself."""
+    orders = ", ".join(
+        f"{order.instrument} {order.order_type}"
+        f"{' reduce-only' if order.reduce_only else ''}"
+        f" ({order.client_order_id or order.exchange_order_id})"
+        for order in protection.cancelled_protective_orders or ()
+    )
+    if not orders:
+        orders = (
+            "none confirmed"
+            if protection.protective_cancels_state == "known"
+            else protection.protective_cancels_state
+        )
+    elif protection.protective_cancels_state != "known":
+        orders += f" (other outcomes {protection.protective_cancels_state})"
+    positions = ", ".join(
+        f"{position.instrument} {position.side} {position.quantity:g}"
+        for position in protection.open_positions or ()
+    )
+    return f"Cancelled protective orders: {orders}. Open positions: {positions or 'unknown'}."
+
+
+async def _wallet_recipients(
+    repo: Repository, protection: HaltProtection, now: datetime
+) -> dict[str, set[str]]:
+    """Resolve wallet ownership before showing any wallet data to a recipient."""
+    wallets = {row.wallet_public_id for row in protection.open_positions or ()}
+    wallets.update(
+        row.wallet_public_id
+        for row in protection.cancelled_protective_orders or ()
+        if row.wallet_public_id is not None
+    )
+    return {
+        wallet: set(
+            await resolve_portfolio_drift_recipient_operators(
+                repo=repo, wallet_public_id=wallet, now=now
+            )
+        )
+        for wallet in sorted(wallets)
+    }
+
+
+def _scoped_protection(protection: HaltProtection, wallets: set[str]) -> HaltProtection:
+    """Keep only details visible to an owner of these wallets."""
+    orders = protection.cancelled_protective_orders
+    return HaltProtection(
+        protection.protective_cancels_state,
+        None if orders is None else tuple(row for row in orders if row.wallet_public_id in wallets),
+        tuple(row for row in protection.open_positions or () if row.wallet_public_id in wallets)
+        or None,
     )
 
 
@@ -168,6 +262,40 @@ class LiveHaltPagingScanner:
         for episode in episodes:
             for user, operator in sorted(recipients.items()):
                 await self._page(build_live_halt_alert_row(episode, user, operator), reference)
+        if recipients:
+            for episode in episodes:
+                await self._page_protection(episode, recipients, reference)
+
+    async def _page_protection(
+        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
+    ) -> None:
+        """Send at most one detail page once the protective cancels settle."""
+        async with self._repo.session() as session:
+            protection = await read_halt_protection(
+                session, episode.episode_id, episode.latched_at, active=episode.active
+            )
+        if not (protection.cancelled_protective_orders or protection.open_positions):
+            return
+        settling = (
+            protection.protective_cancels_state != "known"
+            or not protection.cancelled_protective_orders
+        )
+        if settling and now < episode.latched_at + SWEEP_GRACE:
+            return
+        owners = await _wallet_recipients(self._repo, protection, now)
+        resetters = set(
+            await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value)
+        )
+        for user, operator in sorted(recipients.items()):
+            visible = (
+                protection
+                if user in resetters
+                else _scoped_protection(
+                    protection, {wallet for wallet, users in owners.items() if user in users}
+                )
+            )
+            if visible.cancelled_protective_orders or visible.open_positions:
+                await self._page(build_live_halt_alert_row(episode, user, operator, visible), now)
 
     async def _page(self, row: AlertEventInsertRow, now: datetime) -> None:
         """Emit one page unless it exists, keeping other recipients independent."""

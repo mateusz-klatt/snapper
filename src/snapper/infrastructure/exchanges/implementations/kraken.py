@@ -5058,6 +5058,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             fee_currency=_resolve_kraken_user_fee_currency(
                 native_symbol, _mapping_string_value(payload, "oflags"), fee
             ),
+            reduce_only=payload.get("reduce_only") is True,
         )
 
     def _convert_kraken_native_order(

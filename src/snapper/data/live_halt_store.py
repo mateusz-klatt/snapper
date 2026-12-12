@@ -32,6 +32,7 @@ from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
+from snapper.data.models import is_open_ended_version
 from snapper.data.repository import where_open_version
 
 ORDER_COMMAND_TYPES: Final[tuple[str, ...]] = ("create", "submit")
@@ -118,6 +119,7 @@ class LatchedEpisode:
     actor_kind: str
     actor: str
     latched_at: datetime
+    active: bool
 
 
 async def open_latch_versions(session: AsyncSession) -> Sequence[LiveHaltLatch]:
@@ -158,7 +160,14 @@ async def latched_episodes(session: AsyncSession, since: datetime) -> list[Latch
         .order_by(LiveHaltLatch.id)
     )
     return [
-        LatchedEpisode(row.episode_id, row.reason, row.actor_kind, row.actor, row.latched_at)
+        LatchedEpisode(
+            row.episode_id,
+            row.reason,
+            row.actor_kind,
+            row.actor,
+            row.latched_at,
+            is_open_ended_version(row.known_to),
+        )
         for row in rows.all()
         if row.episode_id is not None and row.latched_at is not None
     ]

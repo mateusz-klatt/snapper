@@ -1633,15 +1633,26 @@ configured database.
     venue.** A cancel sent more than 90 seconds ago whose order is still open
     counts as failed and is retried.
 5. Every owner of an active live wallet and every user with `reset:live_halt`
-    gets one safety-critical `live_halt_latched` alert per stop.
+    gets a safety-critical `live_halt_latched` alert on the next notification scan.
+    The first alert reports that cancels are pending and position details are
+    unknown. Once the scanner can report protective cancels or open positions,
+    it sends at most one follow-up per recipient and episode, including across
+    restarts. Wallet owners see their wallets. Reset permission holders see all
+    available details.
 
 Orders created up to 60 seconds after the latch are swept too. This covers
 orders that were in flight and clocks that differ. It can cancel a closing
 order placed in that minute, so place it again afterwards.
 
 **The stop never closes a position, and it cancels protective orders.** Resting
-stop-loss and take-profit orders at the venue are working orders, so the sweep
-cancels them. Open positions stay open without venue protection until you act.
+stop-loss, take-profit and reduce-only orders are included in the sweep.
+The stop and status responses return `protection` with confirmed protective
+cancels and the available live position projection by wallet, instrument, side
+and quantity. A cancel request or refusal does not count as a cancellation.
+`null` for `open_positions` means the stop has no open position details to
+report. `protective_cancels_state` distinguishes pending and unknown evidence
+from known results. Refresh status for results recorded after the follow-up.
+Open positions may be without venue protection until you act.
 When the stop cancels one leg of a paired trade, the other leg is not flattened
 automatically, also not after a reset. The group moves to
 `manual_intervention`.

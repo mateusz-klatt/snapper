@@ -53,6 +53,7 @@ from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.portfolio_drift_paging import PORTFOLIO_DRIFT_ALERT_TYPE
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
@@ -673,7 +674,7 @@ class NotifySidecar(RegisterableProcess):
         alert_row: AlertEventInsertRow,
         now: datetime,
     ) -> str | None:
-        """Write one event, atomically claiming drift dedup identities."""
+        """Write one event, atomically claiming episode-scoped safety pages."""
         sid = self._tracker.session_id
         seq = self._tracker.next_sequence(_ZMQ_STREAM)
         enriched = AlertEventInsertRow(
@@ -694,7 +695,7 @@ class NotifySidecar(RegisterableProcess):
             thread_key=alert_row.get("thread_key"),
             source_topic=alert_row.get("source_topic"),
         )
-        if enriched["alert_type"] == PORTFOLIO_DRIFT_ALERT_TYPE:
+        if enriched["alert_type"] in (PORTFOLIO_DRIFT_ALERT_TYPE, LIVE_HALT_ALERT_TYPE):
             return await self._repo.insert_alert_event_if_dedup_absent(enriched)
         return await self._repo.insert_alert_event(enriched)
 

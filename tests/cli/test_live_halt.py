@@ -10,6 +10,9 @@ from typer.testing import CliRunner
 
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltState
+from snapper.application.trade.live_halt_protection import HaltOpenPosition
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.application.trade.live_halt_sweep import CancelOutcome
 from snapper.application.trade.live_halt_sweep import LiveHaltCancelResult
 from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
@@ -116,3 +119,31 @@ def _patch_cli_dependencies(
     monkeypatch.setattr(live_halt, "commit_stop", commit)
     monkeypatch.setattr(live_halt, "dispose_repositories", cleanup)
     return repository, cleanup
+
+
+def test_cli_shows_confirmed_protection_and_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Print the protection and position details from the stop.
+
+    Given: A halt report with confirmed protective cancels and an open position.
+    When: The operator runs the stop command.
+    Then: The output identifies each cancelled order and the position side and quantity.
+    """
+    protection = HaltProtection(
+        "known",
+        (
+            HaltProtectiveCancel(
+                "wallet", "kraken", "BTC-EUR", None, "venue-id", "stop-loss", True
+            ),
+            HaltProtectiveCancel(
+                "wallet", "kraken", "BTC-EUR", "profit", "id", "take-profit", False
+            ),
+        ),
+        (HaltOpenPosition("wallet", "BTC-EUR", "long", 2.5),),
+    )
+    report = LiveHaltSweepReport(_STATE, False, (), protection=protection)
+    _patch_cli_dependencies(monkeypatch, AsyncMock(return_value=report))
+    result = CliRunner().invoke(app, _ARGS)
+    assert result.exit_code == 0
+    assert "stop-loss reduce-only (venue-id)" in result.output
+    assert "take-profit (profit)" in result.output
+    assert "Open position: wallet BTC-EUR long 2.5" in result.output

@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.trade import live_halt_protection
 from snapper.application.trade import live_halt_sweep
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import LiveHaltStateError
@@ -33,11 +34,13 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import set_live_mode
 from tests.helpers.live_halt import stop
 
@@ -131,6 +134,104 @@ async def test_refused_cancel_is_retried_with_a_new_attempt(
     await LiveHaltSweeper(halt_repo).run_once()
     latest = (await _status(halt_repo)).results[0]
     assert (latest.outcome, latest.attempt) == ("pending", 3)
+
+
+async def test_protection_reports_only_reconciled_cancels_and_live_positions(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep protective orders in the sweep and count confirmed cancellations.
+
+    Given: A short live position and protective and ordinary resting orders.
+    When: The stop requests every cancel and the outcomes arrive in stages.
+    Then: The responses show the position and only confirmed protective cancels.
+    """
+    await seed_position(halt_repo, -2.5)
+    loss, profit, reduce, ordinary, moot = (
+        halt_order(name) for name in ("loss", "profit", "reduce", "ordinary", "moot")
+    )
+    loss.order_type = "stop-loss"
+    profit.order_type = "take-profit"
+    reduce.reduce_only = True
+    moot.reduce_only = True
+    moot.status = "created"
+    moot.exchange_order_id = None
+    await add_rows(halt_repo, loss, profit, reduce, ordinary, moot)
+
+    report = await stop(halt_repo)
+    assert {row.client_order_id for row in report.results} == {
+        "loss",
+        "profit",
+        "reduce",
+        "ordinary",
+        "moot",
+    }
+    assert report.protection.protective_cancels_state == "pending"
+    assert report.protection.cancelled_protective_orders is None
+    assert report.protection.open_positions is not None
+    (position,) = report.protection.open_positions
+    assert (position.instrument, position.side, position.quantity) == (HALT_MARKET, "short", 2.5)
+
+    cancels = {row.client_order_id: row for row in await _cancels(halt_repo)}
+    for order in (loss, reduce, ordinary, moot):
+        await _settle_order_and_cancel(halt_repo, order, cancels[order.client_order_id])
+    partial = (await _status(halt_repo)).protection
+    assert partial.protective_cancels_state == "pending"
+    assert partial.cancelled_protective_orders is not None
+    assert {row.client_order_id for row in partial.cancelled_protective_orders} == {
+        "loss",
+        "reduce",
+    }
+
+    await _settle_order_and_cancel(halt_repo, profit, cancels["profit"])
+    protection = (await _status(halt_repo)).protection
+    assert protection.protective_cancels_state == "known"
+    assert protection.cancelled_protective_orders is not None
+    assert {
+        (row.order_type, row.reduce_only) for row in protection.cancelled_protective_orders
+    } == {("stop-loss", False), ("take-profit", False), ("limit", True)}
+
+
+async def _settle_order_and_cancel(
+    repo: SQLAlchemyRepository, order: TradeCommand, cancel: TradeCommand
+) -> None:
+    """Store the terminal command versions after the reconciliation result."""
+    now = datetime.now(UTC)
+    for command in (order, cancel):
+        await repo.advance_trade_command_lifecycle(
+            command.public_id,
+            TradeCommandStatusEnum(command.status),
+            TradeCommandStatusEnum.CANCELLED,
+            now,
+            str(uuid7()),
+            1,
+            terminal_at=now,
+        )
+
+
+async def test_stop_commits_when_optional_detail_reads_fail(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the stop and required sweep independent of optional detail reads.
+
+    Given: A working live order and unavailable cancel and position details.
+    When: The operator stops live trading.
+    Then: The stop and audit commit, the cancel is requested, and details are unknown.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    monkeypatch.setattr(
+        live_halt_protection, "latch_cancel_commands", AsyncMock(side_effect=OSError)
+    )
+    monkeypatch.setattr(live_halt_protection, "Position", None)
+    report = await stop(halt_repo)
+    assert report.state.latched and report.sweep_error is None
+    assert report.results[0].outcome == "requested"
+    assert report.protection.protective_cancels_state == "unknown"
+    assert report.protection.cancelled_protective_orders is None
+    assert report.protection.open_positions is None
+    async with halt_repo.session() as session:
+        assert await session.scalar(
+            select(Control.id).where(Control.message_type == "live-halt-latch")
+        )
 
 
 async def _refuse(repository: SQLAlchemyRepository, cancel_id: str | None) -> None:

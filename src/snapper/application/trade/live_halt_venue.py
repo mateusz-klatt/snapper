@@ -115,7 +115,7 @@ class LiveHaltVenueGuard:
         if command is not None and command["wallet_public_id"] != self.wallet_public_id:
             return
         if command is None or command["status"] in TERMINAL_COMMAND_STATUSES:
-            await self._cancel_unclaimed(order, state)
+            await self._cancel_unclaimed(order, state, command)
         elif command["created_at"] <= cutoff:
             await self._settle_unknown_cancels(command["public_id"], episode_id)
 
@@ -137,7 +137,9 @@ class LiveHaltVenueGuard:
                 self.tracker,
             )
 
-    async def _cancel_unclaimed(self, order: ExchangeOrderSnapshot, state: LiveHaltState) -> None:
+    async def _cancel_unclaimed(
+        self, order: ExchangeOrderSnapshot, state: LiveHaltState, command: TradeCommandRow | None
+    ) -> None:
         """Cancel an open order without a working command and audit the answer."""
         error: str | None = None
         answer: str | None = None
@@ -163,6 +165,9 @@ class LiveHaltVenueGuard:
                     "instrument": order.symbol,
                     "exchange_order_id": order.id,
                     "client_order_id": order.client_order_id,
+                    "wallet_public_id": self.wallet_public_id,
+                    "order_type": str(order.type),
+                    "reduce_only": order.reduce_only or bool(command and command["reduce_only"]),
                     "venue_status": answer,
                     "error": error,
                 },

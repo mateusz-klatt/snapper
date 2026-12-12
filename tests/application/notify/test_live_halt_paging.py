@@ -6,8 +6,10 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import update
@@ -18,6 +20,9 @@ from snapper.application.notify.live_halt_paging import resolve_live_halt_recipi
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import reset_live_halt
+from snapper.application.trade.live_halt_protection import HaltOpenPosition
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.data.models import LiveHaltLatch
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
@@ -136,6 +141,114 @@ async def test_old_released_episodes_are_history(
     emit.reset_mock()
     await _scanner(halt_repo, monkeypatch, emit).run_once()
     emit.assert_not_awaited()
+
+
+async def test_protection_page_waits_for_details_and_survives_restart(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliver and deduplicate a scoped detail page.
+
+    Given: A committed halt and three recipients with different wallet access.
+    When: The scanner sees pending details, then confirmed facts, then restarts.
+    Then: The initial alert precedes detail reads and eligible recipients get one follow-up.
+    """
+    episode = await _latch(halt_repo)
+    owner, resetter, other_owner = (str(uuid7()) for _ in range(3))
+    recipients = {owner: "operator-a", resetter: None, other_owner: "operator-b"}
+    emitted: list[AlertEventInsertRow] = []
+
+    async def persist(row: AlertEventInsertRow, now: datetime) -> None:
+        stored = AlertEventInsertRow(**row, session_id=str(uuid7()), sequence_id=1, timestamp=now)
+        if await halt_repo.insert_alert_event_if_dedup_absent(stored):
+            emitted.append(row)
+
+    details = HaltProtection(
+        "known",
+        (
+            HaltProtectiveCancel(
+                "wallet-a", "kraken", "BTC-USD", "loss", "venue-loss", "stop-loss", True
+            ),
+        ),
+        (HaltOpenPosition("wallet-a", "BTC-USD", "long", 2.5),),
+    )
+
+    async def read(
+        _session: object, _episode: str, _latched_at: datetime, *, active: bool
+    ) -> HaltProtection:
+        assert active
+        assert len(emitted) >= 3
+        return details
+
+    monkeypatch.setattr(
+        live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=recipients)
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={owner: "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=[resetter]))
+    scanner = LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist)
+    monkeypatch.setattr(
+        live_halt_paging, "read_halt_protection", AsyncMock(return_value=HaltProtection("pending"))
+    )
+    await scanner.run_once()
+    initial = [row["payload"] for row in emitted]
+    assert len(initial) == 3
+    for payload in initial:
+        assert payload is not None
+        assert payload["protective_cancels_state"] == "pending"
+        assert payload["cancelled_protective_orders"] is payload["open_positions"] is None
+
+    monkeypatch.setattr(live_halt_paging, "read_halt_protection", read)
+    await scanner.run_once()
+    await LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist).run_once()
+    followups = emitted[3:]
+    assert {row["user_public_id"] for row in followups} == {owner, resetter}
+    assert len(followups) == 2
+    for row in followups:
+        assert row["dedup_key"] == f"live_halt.{episode}.protection"
+        assert row["thread_key"] == emitted[0]["thread_key"]
+        assert "BTC-USD stop-loss reduce-only (loss)" in row["body"]
+        assert "BTC-USD long 2.5" in row["body"]
+
+
+@pytest.mark.parametrize(
+    ("state", "confirmed"), [("known", False), ("pending", False), ("pending", True)]
+)
+async def test_position_only_follow_up_after_the_sweep_window(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    state: Literal["known", "pending"],
+    confirmed: bool,
+) -> None:
+    """Report a known position while protective outcomes are still settling.
+
+    Given: A live position and incomplete protective cancel details.
+    When: A scan runs before and after the sweep window.
+    Then: The first page goes out immediately and one follow-up includes available facts.
+    """
+    await _latch(halt_repo)
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    cancels = (
+        (HaltProtectiveCancel("wallet", "kraken", "BTC-USD", None, "venue-id", "stop-loss", False),)
+        if confirmed
+        else None
+    )
+    details = HaltProtection(state, cancels, (HaltOpenPosition("wallet", "BTC-USD", "short", 2.5),))
+    owners = AsyncMock(return_value={"user-a": "operator-a", "user-b": "operator-a"})
+    monkeypatch.setattr(live_halt_paging, "resolve_portfolio_drift_recipient_operators", owners)
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=[]))
+    monkeypatch.setattr(live_halt_paging, "read_halt_protection", AsyncMock(return_value=details))
+    await scanner.run_once()
+    assert emit.await_count == 2
+    await scanner.run_once(datetime.now(UTC) + timedelta(minutes=2))
+    assert emit.await_count == 4
+    body = emit.await_args_list[-1].args[0]["body"]
+    assert "BTC-USD short 2.5" in body
+    if confirmed:
+        assert "(venue-id) (other outcomes pending)" in body
 
 
 async def test_failed_page_is_isolated_and_retried(
