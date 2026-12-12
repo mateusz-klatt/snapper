@@ -38,29 +38,33 @@ async def list_running_strategy_inputs(repository: Repository) -> set[str]:
     A run that ends without a status update, such as one killed with its
     container, stays recorded as running. Only the newest run of each
     process therefore counts: an older running row describes a launch
-    that a later one replaced.
+    that a later one replaced, even when the process has since changed
+    role. Launches recorded at the same instant are ordered by their
+    time-ordered public ID, because a status update writes a new row ID.
 
     Args:
         repository: Database used by the process manager to persist runs.
 
     Returns:
-        Input subscriptions of processes whose newest strategy run is running.
+        Input subscriptions of processes whose newest run is a running strategy.
     """
     recency = (
         func.row_number()
         .over(
             partition_by=ProcessRun.process_name,
-            order_by=(ProcessRun.started_at.desc(), ProcessRun.id.desc()),
+            order_by=(ProcessRun.started_at.desc(), ProcessRun.public_id.desc()),
         )
         .label("recency")
     )
     ranked = (
-        select(ProcessRun.parameters, ProcessRun.status, recency)
-        .where(*where_active_now(ProcessRun), ProcessRun.role == ProcessRoleEnum.STRATEGY)
+        select(ProcessRun.parameters, ProcessRun.role, ProcessRun.status, recency)
+        .where(*where_active_now(ProcessRun))
         .subquery()
     )
     statement = select(ranked.c.parameters).where(
-        ranked.c.recency == 1, ranked.c.status == ProcessRunStatusEnum.RUNNING
+        ranked.c.recency == 1,
+        ranked.c.role == ProcessRoleEnum.STRATEGY,
+        ranked.c.status == ProcessRunStatusEnum.RUNNING,
     )
     async with repository.session() as session:
         runs = list(await session.scalars(statement))

@@ -41,12 +41,18 @@ def _run(name: str, topic: str, hour: int, status: ProcessRunStatusEnum) -> Proc
 async def test_only_newest_run_of_each_process_counts(tmp_path: Path) -> None:
     """Leftover running rows do not contribute input subscriptions.
 
-    Given: A restarted strategy with an old running row, a stopped strategy with an old
-        running row, and two launches recorded at the same instant,
+    Given: A restarted strategy and a stopped strategy that each left an old running row,
+        a strategy replaced by a task of the same name, and two launches recorded at the
+        same instant whose older one is finalized last,
     When: The running strategy inputs are read,
     Then: Each process contributes only its newest run, and only if that run is running.
     """
     running = ProcessRunStatusEnum.RUNNING
+    succeeded = ProcessRunStatusEnum.SUCCEEDED
+    older_tied = _run("tied", "first", 1, succeeded)
+    newer_tied = _run("tied", "second", 1, running)
+    task = _run("repurposed", "task", 1, running)
+    task.role = ProcessRoleEnum.TASK.value
     repository = get_repository(f"sqlite+aiosqlite:///{tmp_path / 'runs.db'}")
     assert isinstance(repository, SQLAlchemyRepository)
     await repository.create_all()
@@ -55,9 +61,11 @@ async def test_only_newest_run_of_each_process_counts(tmp_path: Path) -> None:
             _run("restarted", "new", 2, running),
             _run("restarted", "leftover", 0, running),
             _run("stopped", "killed", 0, running),
-            _run("stopped", "finished", 1, ProcessRunStatusEnum.SUCCEEDED),
-            _run("tied", "first", 1, running),
-            _run("tied", "second", 1, running),
+            _run("stopped", "finished", 1, succeeded),
+            _run("repurposed", "strategy", 0, running),
+            task,
+            newer_tied,
+            older_tied,
         ):
             async with repository.session() as session:
                 session.add(row)
