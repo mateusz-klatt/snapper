@@ -20,6 +20,9 @@ MISSING_CANDLE_GRACE: Final = timedelta(minutes=20)
 _REPORTS_BEFORE_ADVANCING: Final = 3
 """Number of published heartbeats needed by the system degradation rule."""
 
+_RECEIPT_WINDOWS: Final = 64
+"""Number of aligned windows retained per topic, including any gaps."""
+
 _OPTION: Final = "missing_candle_alert"
 _UTC_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -60,59 +63,75 @@ class MissingCandle:
 
     topic: str
     close: datetime
+    other_topics: int = 0
 
     @property
     def reason(self) -> str:
         """Describe the exact missing window for operators.
 
         Returns:
-            The topic and its missed close in UTC.
+            The topic, missed close in UTC, and any additional affected topics.
         """
-        return f"Missing closed candle on {self.topic} at {self.close:%Y-%m-%d %H:%M:%S} UTC"
+        detail = f"Missing closed candle on {self.topic} at {self.close:%Y-%m-%d %H:%M:%S} UTC"
+        if self.other_topics:
+            return f"{detail} (other affected topics: {self.other_topics})"
+        return detail
 
 
 @dataclass
 class _TopicWindows:
-    """Retain the first gap and a grace period of receipts beyond it."""
+    """Keep recent receipts and one active gap on the topic's UTC grid."""
 
     width: timedelta
-    next_open: datetime
+    settled_through: datetime
     received: set[datetime] = field(default_factory=set)
+    first_missed: datetime | None = None
     reports: int = 0
-    compacted_through: datetime = datetime.min.replace(tzinfo=UTC)
 
-    def _advance(self, first_open: datetime) -> None:
-        """Find the next outstanding window from the retained receipts."""
-        self.next_open = first_open
-        while self.next_open in self.received:
-            self.next_open += self.width
-        self.received = {opened for opened in self.received if opened > self.next_open}
-        self.reports = 0
-
-    def receive(self, opened: datetime, now: datetime) -> None:
-        """Apply one aligned receipt while keeping later storage bounded."""
+    def receive(self, opened: datetime) -> None:
+        """Retain the receipt if its open belongs to the UTC grid."""
         if (opened - _UTC_EPOCH) % self.width:
             return
+        self.received.add(opened)
+        floor = self._history_start(max(self.received))
+        self.received = {receipt for receipt in self.received if receipt >= floor}
 
-        latest = max(self.received, default=self.next_open)
-        retained_from = latest - (MISSING_CANDLE_GRACE // self.width) * self.width
-        if opened == self.next_open:
-            self._advance(max(opened, self.compacted_through) + self.width)
-        elif opened >= retained_from and opened not in self.received:
-            self.received.add(opened)
-            if opened > latest:
-                self._accept_newer(opened, now)
+    def _history_start(self, latest: datetime) -> datetime:
+        """Return the oldest opening in the fixed-size lookback."""
+        return latest - (_RECEIPT_WINDOWS - 1) * self.width
 
-    def _accept_newer(self, opened: datetime, now: datetime) -> None:
-        """Coalesce old windows after the gap was reported and flow resumed."""
-        retained_from = opened - (MISSING_CANDLE_GRACE // self.width) * self.width
-        expired = {receipt for receipt in self.received if receipt < retained_from}
-        self.compacted_through = max(expired, default=self.compacted_through)
-        self.received.difference_update(expired)
-        horizon = now - MISSING_CANDLE_GRACE
-        if self.reports >= _REPORTS_BEFORE_ADVANCING and opened + 2 * self.width > horizon:
-            first_unexpired = horizon - (horizon - _UTC_EPOCH) % self.width
-            self._advance(max(self.next_open + self.width, first_unexpired, retained_from))
+    def _find_missing(self, due: datetime) -> datetime | None:
+        """Look for a skipped opening even when the most recent due bar arrived."""
+        latest = max(due, max(self.received, default=due))
+        opened = max(self.settled_through + self.width, self._history_start(latest))
+        while opened <= due:
+            if opened not in self.received:
+                return opened
+            opened += self.width
+        return None
+
+    def _can_settle(self, first_missed: datetime, due: datetime) -> bool:
+        """Require current delivery and either complete receipts or three reports."""
+        if due < first_missed or max(self.received, default=self.settled_through) < due:
+            return False
+        if self.reports >= _REPORTS_BEFORE_ADVANCING:
+            return True
+        received_count = sum(first_missed <= opened <= due for opened in self.received)
+        return received_count == (due - first_missed) // self.width + 1
+
+    def evaluate(self, now: datetime) -> datetime | None:
+        """Reconcile the current deadline and return the active gap's opening."""
+        cutoff = now - MISSING_CANDLE_GRACE - self.width
+        due = cutoff - (cutoff - _UTC_EPOCH) % self.width
+        if self.first_missed is None and due > self.settled_through:
+            self.first_missed = self._find_missing(due)
+            if self.first_missed is None:
+                self.settled_through = due
+        elif self.first_missed is not None and self._can_settle(self.first_missed, due):
+            self.settled_through = due
+            self.first_missed = None
+            self.reports = 0
+        return self.first_missed
 
 
 class MissingCandleTracker:
@@ -125,7 +144,7 @@ class MissingCandleTracker:
         for topic in topics:
             if width := _topic_width(topic):
                 first_open = _UTC_EPOCH - (-elapsed // width) * width
-                self._topics[topic] = _TopicWindows(width, first_open)
+                self._topics[topic] = _TopicWindows(width, first_open - width)
 
     def __bool__(self) -> bool:
         """Return whether there are eligible subscriptions."""
@@ -142,8 +161,8 @@ class MissingCandleTracker:
         windows = self._topics.get(topic)
         opened = candle.open_at
         if windows is not None and candle.complete and opened.utcoffset() is not None:
-            if windows.next_open <= opened <= now:
-                windows.receive(opened.astimezone(UTC), now)
+            if windows.settled_through < opened <= now:
+                windows.receive(opened.astimezone(UTC))
 
     def overdue(self, now: datetime) -> MissingCandle | None:
         """Find the earliest overdue close across the subscriptions.
@@ -154,23 +173,18 @@ class MissingCandleTracker:
         Returns:
             The earliest overdue window, or None when every topic is current.
         """
-        earliest: MissingCandle | None = None
+        gaps: list[tuple[datetime, str]] = []
         for topic, windows in self._topics.items():
-            closed = windows.next_open + windows.width
-            if now >= closed + MISSING_CANDLE_GRACE and (
-                earliest is None or closed < earliest.close
-            ):
-                earliest = MissingCandle(topic, closed)
-        return earliest
+            opened = windows.evaluate(now)
+            if opened is not None:
+                gaps.append((opened + windows.width, topic))
+        if not gaps:
+            return None
+        closed, topic = min(gaps, key=lambda gap: gap[0])
+        return MissingCandle(topic, closed, len(gaps) - 1)
 
-    def mark_reported(self, now: datetime, reason: str) -> None:
-        """Credit a sent heartbeat if it still names the outstanding window.
-
-        Args:
-            now: Timestamp of the heartbeat.
-            reason: Missing candle reason in the published heartbeat.
-        """
-        missing = self.overdue(now)
-        if missing is not None and missing.reason == reason:
-            windows = self._topics[missing.topic]
-            windows.reports = min(windows.reports + 1, _REPORTS_BEFORE_ADVANCING)
+    def mark_reported(self) -> None:
+        """Credit a successfully published missing-candle beat to every active topic."""
+        for windows in self._topics.values():
+            if windows.first_missed is not None:
+                windows.reports = min(windows.reports + 1, _REPORTS_BEFORE_ADVANCING)

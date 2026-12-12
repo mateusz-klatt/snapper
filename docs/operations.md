@@ -1064,14 +1064,18 @@ The first expected candle is the first full UTC window after warmup and
 subscription. Daily candles close at midnight UTC. A candle becomes
 overdue 20 minutes after close, five minutes beyond the publisher's
 15-minute recovery limit. The strategy heartbeat flags the earliest
-overdue close with `missing_closed_candle` and includes its topic and UTC
-close in the `critical_system_error` notification body. The alert follows
-the normal three-heartbeat gate, episode deduplication, and quiet hours.
+overdue close with `missing_closed_candle`. The `critical_system_error`
+notification shows that topic, its UTC close, and how many other topics
+are affected. The alert follows the normal three-heartbeat gate, episode
+deduplication, and quiet hours.
 Existing strategy degradation metadata takes precedence.
 
-The missing window clears when its closed candle arrives. After three
-heartbeats have reported it, a fresh later candle can also clear the old
-gap when delivery resumes. Continuous silence keeps the same gap active.
+Each topic retains receipts for its 64 most recent windows. An active gap
+keeps its first missed close until a candle at or after the latest due
+window has arrived and either all due candles in the gap have arrived or
+three heartbeats have carried the missing-candle code. Each of those
+heartbeats counts for all active topics. Recovery settles all due windows
+in the gap together.
 This alert reports delivery health only and leaves trading and process
 operation unchanged.
 

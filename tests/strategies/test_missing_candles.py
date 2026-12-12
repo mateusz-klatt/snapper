@@ -5,6 +5,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from datetime import tzinfo
+from random import Random
 from typing import ClassVar
 from typing import Self
 from typing import cast
@@ -23,6 +24,7 @@ from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import HealthStatus
 from snapper.core.types import HealthStatusEnum
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -108,11 +110,11 @@ def _bar(opened: datetime, *, complete: bool = True) -> CandleData:
 
 
 def _report_gap(tracker: MissingCandleTracker, now: datetime) -> MissingCandle:
-    """Credit three beats naming the current missed window."""
+    """Credit three beats for the active gaps."""
     missing = tracker.overdue(now)
     assert missing is not None
     for _ in range(3):
-        tracker.mark_reported(now, missing.reason)
+        tracker.mark_reported()
     return missing
 
 
@@ -148,7 +150,6 @@ def test_closed_receipts_use_exact_topic_and_aligned_open() -> None:
     assert tracker.overdue(deadline) == MissingCandle(TOPIC, close)
 
     tracker.record(TOPIC, _bar(START.astimezone(timezone(2 * HOUR))), deadline)
-    tracker.mark_reported(deadline, MissingCandle(TOPIC, close).reason)
     assert tracker.overdue(deadline) is None
 
 
@@ -169,29 +170,28 @@ def test_older_and_duplicate_bars_cannot_cover_next_window() -> None:
     assert tracker.overdue(close + HOUR + 20 * MINUTE) == MissingCandle(TOPIC, close + HOUR)
 
 
-def test_skip_requires_three_reports_and_new_progress() -> None:
-    """Later candles preserve an unreported gap.
+def test_single_skipped_bar_clears_after_three_reports_when_delivery_is_current() -> None:
+    """A skipped bar is reported even though subsequent delivery is current.
 
-    Given: a skipped minute.
-    When: later bars arrive.
-    Then: keep it until three beats and progress.
+    Given: A skipped minute followed by on-time bars.
+    When: Several windows are due at the first evaluation.
+    Then: Report the skipped minute and clear it after three published beats.
     """
     tracker = MissingCandleTracker([MINUTE_TOPIC], START)
-    deadline = START + 21 * MINUTE
-    newer = _bar(START + 19 * MINUTE)
-    tracker.record(MINUTE_TOPIC, newer, deadline)
-    missing = MissingCandle(MINUTE_TOPIC, START + MINUTE)
-    tracker.mark_reported(deadline, missing.reason)
-    tracker.mark_reported(deadline, missing.reason)
-    tracker.record(MINUTE_TOPIC, _bar(START + 20 * MINUTE), deadline)
-    assert tracker.overdue(deadline) == missing
+    now = START + 25 * MINUTE
+    for index in range(1, 25):
+        opened = START + index * MINUTE
+        tracker.record(MINUTE_TOPIC, _bar(opened), opened + MINUTE)
 
-    tracker.mark_reported(deadline, missing.reason)
-    tracker.record(MINUTE_TOPIC, newer, deadline + MINUTE)
-    assert tracker.overdue(deadline + MINUTE) == missing
-    tracker.record(MINUTE_TOPIC, _bar(START + 21 * MINUTE), deadline + MINUTE)
-    assert tracker.overdue(deadline + MINUTE) is None
-    assert tracker.overdue(deadline + 2 * MINUTE) == MissingCandle(MINUTE_TOPIC, START + 3 * MINUTE)
+    missing = MissingCandle(MINUTE_TOPIC, START + MINUTE)
+    assert tracker.overdue(now) == missing
+    for _ in range(2):
+        tracker.mark_reported()
+        assert tracker.overdue(now) == tracker.overdue(now) == missing
+    tracker.mark_reported()
+    assert tracker.overdue(now) is None
+    assert tracker.overdue(now) is None
+    assert tracker.overdue(START + 46 * MINUTE) == MissingCandle(MINUTE_TOPIC, START + 26 * MINUTE)
 
 
 def test_outage_and_partial_backfill_keep_the_same_missing_window() -> None:
@@ -203,55 +203,175 @@ def test_outage_and_partial_backfill_keep_the_same_missing_window() -> None:
     """
     tracker = MissingCandleTracker([MINUTE_TOPIC], START)
     resumed = START + 30 * HOUR
-    missing = _report_gap(tracker, resumed)
-    tracker.mark_reported(resumed, missing.reason)
+    first_deadline = START + 21 * MINUTE
+    missing = _report_gap(tracker, first_deadline)
+    assert tracker.overdue(first_deadline - MINUTE) == missing
+    assert tracker.overdue(resumed) == missing
+    tracker.mark_reported()
     tracker.record(MINUTE_TOPIC, _bar(START + MINUTE), resumed)
     assert tracker.overdue(resumed) == missing
     tracker.record(MINUTE_TOPIC, _bar(resumed - MINUTE), resumed)
     assert tracker.overdue(resumed) is None
 
 
-def test_out_of_order_receipts_preserve_recent_windows_with_bounded_storage() -> None:
-    """Receipt history stays bounded during a prolonged gap.
+def test_late_oldest_receipt_preserves_a_later_skipped_window() -> None:
+    """A late receipt settles only the window that arrived.
 
-    Given: many later receipts.
-    When: the first gap fills.
-    Then: preserve the next recent gap.
+    Given: Two skipped minutes with later delivery resuming.
+    When: Only the oldest missing bar arrives before the first evaluation.
+    Then: Report the other missing bar, even though the newest due bar arrived.
     """
     tracker = MissingCandleTracker([MINUTE_TOPIC], START)
-    resumed = START + 120 * MINUTE
-    for index in range(1, 120):
-        if index not in (105, 110):
-            tracker.record(MINUTE_TOPIC, _bar(START + index * MINUTE), resumed)
-    tracker.record(MINUTE_TOPIC, _bar(START + 110 * MINUTE), resumed)
-    tracker.record(MINUTE_TOPIC, _bar(START + MINUTE), resumed)
-    assert len(tracker._topics[MINUTE_TOPIC].received) <= 21
-    assert tracker.overdue(resumed) == MissingCandle(MINUTE_TOPIC, START + MINUTE)
-
-    tracker.record(MINUTE_TOPIC, _bar(START), resumed)
-    next_close = START + 106 * MINUTE
-    assert tracker.overdue(next_close + 20 * MINUTE) == MissingCandle(MINUTE_TOPIC, next_close)
+    now = START + 45 * MINUTE
+    for index in range(1, 45):
+        if index != 5:
+            tracker.record(MINUTE_TOPIC, _bar(START + index * MINUTE), now)
+    tracker.record(MINUTE_TOPIC, _bar(START), now)
+    assert tracker.overdue(now) == MissingCandle(MINUTE_TOPIC, START + 6 * MINUTE)
 
 
-def test_topics_are_independent_and_daily_close_is_midnight_utc() -> None:
-    """Topics retain independent UTC schedules.
+def test_reports_survive_partial_recovery_of_an_active_gap() -> None:
+    """Filling the original gap does not reset its report count during an outage.
 
-    Given: daily and hourly subscriptions.
-    When: both are late.
-    Then: report each exact gap.
+    Given: A reported gap and a second missed window.
+    When: The oldest bar arrives and later delivery resumes.
+    Then: Clear the episode without another three reports or another fresh bar.
+    """
+    tracker = MissingCandleTracker([TOPIC], START)
+    missing = _report_gap(tracker, START + HOUR + 20 * MINUTE)
+    now = START + 2 * HOUR + 20 * MINUTE
+    tracker.record(TOPIC, _bar(START), now)
+    assert tracker.overdue(now) == missing
+    now = START + 3 * HOUR
+    tracker.record(TOPIC, _bar(START + 2 * HOUR), now)
+    assert tracker.overdue(now) is None
+
+
+def test_out_of_order_hourly_receipts_survive_until_evaluation() -> None:
+    """An hourly receipt stays available when a newer hour arrives first.
+
+    Given: Three complete hourly windows arriving newest first.
+    When: All three windows are due.
+    Then: Every receipt counts.
+    """
+    tracker = MissingCandleTracker([TOPIC], START)
+    now = START + 3 * HOUR
+    for index in (2, 1, 0):
+        tracker.record(TOPIC, _bar(START + index * HOUR), now)
+    assert tracker.overdue(now + 20 * MINUTE) is None
+
+
+def test_receipt_history_stays_bounded_across_sparse_evaluation() -> None:
+    """Evicted receipts cannot be mistaken for missing bars.
+
+    Given: More than 64 timely receipts and no heartbeat evaluations.
+    When: The tracker evaluates after the oldest receipts have fallen out of its history.
+    Then: The receipt history stays bounded and the retained due windows are healthy.
+    """
+    tracker = MissingCandleTracker([MINUTE_TOPIC], START)
+    for index in range(100):
+        opened = START + index * MINUTE
+        tracker.record(MINUTE_TOPIC, _bar(opened), opened + MINUTE)
+    now = START + 100 * MINUTE
+    tracker.record(MINUTE_TOPIC, _bar(START + MINUTE), now)
+    assert len(tracker._topics[MINUTE_TOPIC].received) == 64
+    assert tracker.overdue(now) is None
+
+
+def test_daily_gap_recovers_on_the_next_delivered_close() -> None:
+    """Daily recovery uses the last due UTC window.
+
+    Given: A gap for a midnight UTC close with one published report.
+    When: The following day's bar arrives at midnight.
+    Then: Clear as soon as the remaining two reports go out.
     """
     daily = "market.kraken.ETH-USD.candles.1d"
+    day = timedelta(days=1)
     daily_open = datetime(2026, 12, 13, tzinfo=UTC)
-    daily_close = daily_open + timedelta(days=1)
-    tracker = MissingCandleTracker([daily, TOPIC], START + MINUTE)
-    instant = daily_close + 20 * MINUTE
-    assert tracker.overdue(instant) == MissingCandle(TOPIC, START + 2 * HOUR)
+    daily_close = daily_open + day
+    tracker = MissingCandleTracker([daily], START + MINUTE)
+    deadline = daily_close + 20 * MINUTE
+    assert tracker.overdue(deadline - timedelta(microseconds=1)) is None
+    missing = MissingCandle(daily, daily_close)
+    assert tracker.overdue(deadline) == missing
+    tracker.mark_reported()
 
-    _report_gap(tracker, instant)
-    tracker.record(TOPIC, _bar(daily_close - HOUR), instant)
-    assert tracker.overdue(instant) == MissingCandle(daily, daily_close)
-    tracker.record(daily, _bar(daily_open), instant)
-    assert tracker.overdue(instant) is None
+    resumed = daily_close + day
+    tracker.record(daily, _bar(daily_close), resumed)
+    for seconds in (2, 4):
+        assert tracker.overdue(resumed + timedelta(seconds=seconds)) == missing
+        tracker.mark_reported()
+    assert tracker.overdue(resumed + timedelta(seconds=6)) is None
+
+
+class _Reference:
+    """Enumerate all test windows and receipts without an eviction policy."""
+
+    def __init__(self, openings: list[datetime]) -> None:
+        self.openings = openings
+        self.received: set[datetime] = set()
+        self.settled: set[datetime] = set()
+        self.first_missed: datetime | None = None
+        self.reports = 0
+
+    def evaluate(self, now: datetime) -> MissingCandle | None:
+        """Walk the full schedule and retain the current gap until it can settle."""
+        due = [opened for opened in self.openings if opened + 21 * MINUTE <= now]
+        missing = [opened for opened in due if opened not in self.received | self.settled]
+        if self.first_missed is None and missing:
+            self.first_missed = missing[0]
+        elif due and (
+            not missing
+            or (self.reports >= 3 and any(opened >= due[-1] for opened in self.received))
+        ):
+            self.first_missed = None
+            self.reports = 0
+        if self.first_missed is None:
+            self.settled.update(due)
+            return None
+        return MissingCandle(MINUTE_TOPIC, self.first_missed + MINUTE)
+
+
+def test_seeded_arrival_orders_match_a_brute_force_schedule() -> None:
+    """A bounded receipt history matches an exhaustive reference within its horizon.
+
+    Given: Seeded batches with arbitrary arrival order, late bars and permanent skips.
+    When: Heartbeats evaluate and report the gap on an irregular schedule.
+    Then: The tracker agrees with the brute-force schedule at every evaluation.
+    """
+    rng = Random(14721)
+    openings = [START + index * MINUTE for index in range(63)]
+    for _ in range(12):
+        tracker = MissingCandleTracker([MINUTE_TOPIC], START)
+        reference = _Reference(openings)
+        arrivals = [
+            (opened + rng.randint(1, 25) * MINUTE, opened)
+            for opened in openings[:39]
+            if rng.random() < 0.8
+        ]
+        _compare_schedule(tracker, reference, arrivals, rng)
+
+
+def _compare_schedule(
+    tracker: MissingCandleTracker,
+    reference: _Reference,
+    arrivals: list[tuple[datetime, datetime]],
+    rng: Random,
+) -> None:
+    """Deliver batches between irregular evaluations with a deterministic clock."""
+    for minute in sorted(rng.sample(range(1, 63), 36)):
+        now = START + minute * MINUTE
+        batch = [opened for arrived, opened in arrivals if arrived <= now]
+        arrivals = [(arrived, opened) for arrived, opened in arrivals if arrived > now]
+        rng.shuffle(batch)
+        for opened in batch:
+            tracker.record(MINUTE_TOPIC, _bar(opened), now)
+            reference.received.add(opened)
+        expected = reference.evaluate(now)
+        assert tracker.overdue(now) == tracker.overdue(now) == expected
+        if expected is not None and rng.random() < 0.8:
+            tracker.mark_reported()
+            reference.reports += 1
 
 
 @pytest.mark.parametrize("value", [None, "true", 1])
@@ -435,17 +555,100 @@ def test_rule_label_keeps_code_without_a_displayable_reason(reason: JsonValue) -
     assert _degraded_label("test", CODE, reason) == f"test ({CODE})"
 
 
+def _publishing_strategy(topics: list[str]) -> tuple[BaseStrategy, AsyncMock]:
+    """Arm an opted-in strategy and capture its regular heartbeat sends."""
+    strategy = _strategy(topics, {"missing_candle_alert": True})
+    strategy._running = True
+    strategy._start_missing_candle_alert()
+    sent = AsyncMock()
+    strategy.msg_publisher = Mock(spec=MessagePublisher, tracker=SequenceTracker(), send=sent)
+    return strategy, sent
+
+
+async def _next_heartbeat(strategy: BaseStrategy, sent: AsyncMock) -> HeartbeatData:
+    """Publish and return the exact message passed to the publisher."""
+    await strategy._health_monitor._publish_heartbeat(HEARTBEAT_TOPIC, 0)
+    message: HeartbeatData = sent.call_args.args[1]
+    return message
+
+
+async def test_two_topics_clear_within_three_beats_of_joint_recovery(clock: type[_Clock]) -> None:
+    """A joint heartbeat reports every active gap and retains the earliest close in its reason.
+
+    Given: Two hours due on different topics and a third topic with current delivery.
+    When: The two degraded topics resume after one published gap heartbeat.
+    Then: Both clear together within three beats, with no additional bar required.
+    """
+    second = "market.kraken.ETH-USD.candles.1h"
+    healthy = "market.kraken.SOL-USD.candles.1h"
+    strategy, sent = _publishing_strategy([TOPIC, second, healthy])
+    clock.current += HOUR
+    await strategy._handle_bus_frame(healthy, _bar(START).to_json())
+    clock.current += 20 * MINUTE
+    message = await _next_heartbeat(strategy, sent)
+    assert message.meta[DEGRADED_CODE_META_KEY] == CODE
+    assert message.meta[DEGRADED_REASON_META_KEY] == (
+        f"{MissingCandle(TOPIC, START + HOUR).reason} (other affected topics: 1)"
+    )
+
+    clock.current = START + 2 * HOUR
+    for topic in (TOPIC, second, healthy):
+        await strategy._handle_bus_frame(topic, _bar(START + HOUR).to_json())
+    sent.side_effect = RuntimeError("send failed")
+    with pytest.raises(RuntimeError, match="send failed"):
+        await _next_heartbeat(strategy, sent)
+    sent.side_effect = None
+    for _ in range(2):
+        clock.current += timedelta(seconds=2)
+        message = await _next_heartbeat(strategy, sent)
+        assert message.meta[DEGRADED_CODE_META_KEY] == CODE
+    clock.current += timedelta(seconds=2)
+    assert (await _next_heartbeat(strategy, sent)).status == HealthStatusEnum.HEALTHY
+
+
+async def test_masked_gap_waits_for_its_own_three_published_heartbeats(
+    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Heartbeat credit follows the code sent on the wire.
+
+    Given: Another degradation code masks an outstanding missing candle.
+    When: Delivery resumes and the other code clears.
+    Then: Report the skipped bar for three beats and clear without another candle.
+    """
+    strategy, sent = _publishing_strategy([TOPIC])
+    clock.current += 2 * HOUR
+    await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
+
+    def apply_existing_code(
+        status: HealthStatus, meta: JsonObject, missing: MissingCandle | None
+    ) -> HealthStatus:
+        """Simulate a pre-existing degradation before merging candle metadata."""
+        meta[DEGRADED_CODE_META_KEY] = "existing"
+        return _apply_missing_candle(status, meta, missing)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(health, "_apply_missing_candle", apply_existing_code)
+        for _ in range(3):
+            clock.current += timedelta(seconds=2)
+            message = await _next_heartbeat(strategy, sent)
+            assert message.meta[DEGRADED_CODE_META_KEY] == "existing"
+    for _ in range(3):
+        clock.current += timedelta(seconds=2)
+        message = await _next_heartbeat(strategy, sent)
+        assert message.meta[DEGRADED_CODE_META_KEY] == CODE
+    assert (await _next_heartbeat(strategy, sent)).status == HealthStatusEnum.HEALTHY
+
+
 async def _next_alerts(
     rule: CriticalSystemErrorRule, repo: Repository, sent: AsyncMock, strategy: BaseStrategy
 ) -> list[AlertEventInsertRow]:
     """Publish a strategy heartbeat and evaluate the exact message in the real rule."""
-    await strategy._health_monitor._publish_heartbeat(HEARTBEAT_TOPIC, 0)
-    message: HeartbeatData = sent.call_args.args[1]
+    message = await _next_heartbeat(strategy, sent)
     return await rule.evaluate(HEARTBEAT_TOPIC, message.to_json().encode(), repo, message.timestamp)
 
 
 async def test_real_rule_pages_once_and_closes_after_recovery(
-    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch
+    clock: type[_Clock],
 ) -> None:
     """The existing notification rule owns the full alert episode.
 
@@ -453,12 +656,7 @@ async def test_real_rule_pages_once_and_closes_after_recovery(
     When: three beats reach notify and flow returns.
     Then: page once and close.
     """
-    strategy = _strategy([TOPIC], {"missing_candle_alert": True})
-    strategy._running = True
-    strategy._start_missing_candle_alert()
-    sent = AsyncMock()
-    publisher = Mock(spec=MessagePublisher, tracker=SequenceTracker(), send=sent)
-    monkeypatch.setattr(strategy, "msg_publisher", publisher)
+    strategy, sent = _publishing_strategy([TOPIC])
     repo = cast(
         Repository,
         Mock(

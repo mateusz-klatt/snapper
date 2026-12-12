@@ -129,20 +129,16 @@ class StrategyHealthMonitor:
         )
 
     async def _publish_heartbeat(self, topic: str, lag_ms: int) -> None:
-        """Publish the beat and credit an overdue window after a successful send."""
+        """Credit all active gaps after successfully publishing the missing-candle code."""
         message = self.build_heartbeat_envelope(lag_ms, topic)
         publisher: MessagePublisher | None = self.strategy.msg_publisher
         if publisher is None:
             return
         candles: MissingCandleTracker | None = self.strategy._missing_candles
         await publisher.send(topic, message)
-        reason = message.meta.get(DEGRADED_REASON_META_KEY)
-        if (
-            candles is not None
-            and message.meta.get(DEGRADED_CODE_META_KEY) == DEGRADED_MISSING_CLOSED_CANDLE
-            and isinstance(reason, str)
-        ):
-            candles.mark_reported(message.timestamp, reason)
+        code = message.meta.get(DEGRADED_CODE_META_KEY)
+        if candles is not None and code == DEGRADED_MISSING_CLOSED_CANDLE:
+            candles.mark_reported()
 
     async def heartbeat_loop(self) -> None:
         """Background loop for emitting strategy heartbeats."""
