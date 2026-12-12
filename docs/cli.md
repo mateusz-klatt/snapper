@@ -1339,6 +1339,45 @@ snapper caps-set --user ada --operator ops --max-open-orders 5 \
 
 Errors are printed to stderr.
 
+### `live-wallet-release`
+
+Releases one reservation of a live Kraken wallet that Kraken's own evidence
+cannot settle. This happens when Kraken reports a finished order without an
+executed quantity, or acknowledged an order that it later lists nowhere. After
+the release the order no longer counts towards
+[`live_wallet_max_exposure_eur`](configuration.md#live-trading-interlock-kill-switch),
+so check the account at Kraken first.
+
+The operator must be an active user whose role has `configure:system`, which
+only `admin` has. The command reads Kraken under the wallet fence. It refuses
+while the order is open, when Kraken cannot be read, when the wallet's key
+belongs to another Kraken account than the order, and until the settlement
+delay has passed after the order's deadline and its last report. The release
+and one `control` audit row (`transport=cli`,
+`message_type=live-wallet-release`) commit in one transaction. The row holds
+the operator, the wallet, the client order id, the reason and Kraken's answer.
+
+```bash
+snapper live-wallet-release --wallet WALLET --client-order-id ID --operator USER --reason TEXT
+```
+
+**Options:**
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `--wallet` | string | (required) | Live wallet public id |
+| `--client-order-id` | string | (required) | Client order id of the reservation |
+| `--operator` | string | (required) | Public id or username of an active administrator |
+| `--reason` | string | (required) | Justification stored on the audit row |
+| `--dry-run` | flag | off | Run every check and write nothing |
+
+**Exit codes:**
+
+- `0` — The evidence was printed. A run without `--dry-run` also committed the release and its audit row.
+- `1` — The operator is not an active administrator, or the reservation cannot be released on the current evidence.
+
+Errors are printed to stderr.
+
 ## Symbol Synchronization
 
 ### `update-kraken-symbols`
