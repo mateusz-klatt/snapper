@@ -1444,6 +1444,21 @@ that output retains the zero's contribution. A later catchup change can queue a
 historical repair once all source minutes for that window are committed; the
 stored synthesized candle is corrected only after that repair commits.
 
+A feed break, including a Kraken SDK reconnect, voids every higher-timeframe
+window that was open at that moment, so the live roll-up never publishes it.
+In trade-built mode the interrupted minute itself counts as lost, so a break in
+a window's opening minute voids that window too.
+The break itself queues a historical repair of each voided window for the
+moment the window settles. Once that repair commits, the stored row is published
+once on its ordinary candle topic, as long as the window closed less than one
+timeframe and less than 15 minutes ago. A failed send or a still incomplete
+source grid is retried every 15 seconds within that limit. Every other
+historical repair stays silent on the bus. The frame's `timestamp` is the
+publication time, so a consumer can measure how late the bar is against the
+window's close. Only Kraken Spot in trade-built mode has this recovery; other
+venues do not recover a window lost to a break, and a publisher restart drops
+its pending recoveries.
+
 Append-only batch writes do NOT use the SCD2 close-insert pattern and
 split into two shapes:
 
