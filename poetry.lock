@@ -1835,14 +1835,14 @@ tests = ["asttokens (>=2.1.0)", "coverage-enable-subprocess", "coverage[toml]", 
 
 [[package]]
 name = "fastapi"
-version = "0.167.0"
+version = "0.168.0"
 description = "FastAPI framework, high performance, easy to learn, fast to code, ready for production"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "fastapi-0.167.0-py3-none-any.whl", hash = "sha256:22199e232db1f211319e78da9a3eaea1ed18e1060d9c712d194f430a86cf68da"},
-    {file = "fastapi-0.167.0.tar.gz", hash = "sha256:824ab1a0aaed21e2bfea98c9e4b77e673d5d75a26e7e2d61c599319b822cd432"},
+    {file = "fastapi-0.168.0-py3-none-any.whl", hash = "sha256:9f16e57ab409c564c4e344bc40630150a37777f68166e83cac170ec23617bc98"},
+    {file = "fastapi-0.168.0.tar.gz", hash = "sha256:7f7f382445916c61eea70106ba4929099f661c17caf63f4e1d05e8013ec4e78d"},
 ]
 
 [package.dependencies]
@@ -4571,14 +4571,14 @@ test = ["pytest", "pytest-cov", "scipy"]
 
 [[package]]
 name = "pbs-installer"
-version = "2026.12.10"
+version = "2026.12.11"
 description = "Installer for Python Build Standalone"
 optional = false
 python-versions = ">=3.10"
 groups = ["dev"]
 files = [
-    {file = "pbs_installer-2026.12.10-py3-none-any.whl", hash = "sha256:cc63efaeb807bf4ca3a579ee456673ce9ee7e4655f2b8237b646981c873fc427"},
-    {file = "pbs_installer-2026.12.10.tar.gz", hash = "sha256:2ef30f2d5419983c8efcc8fd2b1d43f271827014be7cee65b63c404032c390a3"},
+    {file = "pbs_installer-2026.12.11-py3-none-any.whl", hash = "sha256:71d56870efda5dde596e7d6b4da62bba76cc3a13d00fb667417da23b7e55e8cd"},
+    {file = "pbs_installer-2026.12.11.tar.gz", hash = "sha256:8c1edbac2a6d7d0b5bf525bc2b22c59d4ea5c16f1876f3adff96d1e712eaf8f1"},
 ]
 
 [package.dependencies]
@@ -8284,4 +8284,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "9b05fb4211ad2f7487b4ae187f17c5e0b97a8da37d9fba043ef38aa99677d0ee"
+content-hash = "b63ca4a918917ac9e8769da1ef8a1b258f340af7d5f39db39ef5153039143af6"
