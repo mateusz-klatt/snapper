@@ -64,6 +64,9 @@ from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import get_repository
+from snapper.data.strategy_inventory import DUST_FRACTION
+from snapper.data.strategy_inventory import INVENTORY_CLOCK_SKEW
+from snapper.data.strategy_inventory import READ_TIMEOUT_SECONDS
 from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.data.strategy_inventory import load_open_owned_quantity
 from snapper.messaging.schemas.data import CandleData
@@ -108,20 +111,11 @@ ENTRY_BAR_MAX_AGE = timedelta(minutes=5)
 ENTRY_SETTLE_GRACE = timedelta(minutes=10)
 """How long an entry that shows nothing in the wallet is still tracked."""
 
-INVENTORY_CLOCK_SKEW = timedelta(minutes=1)
-"""Read horizon slack, so a row stamped by a fast clock is not missed."""
-
-READ_TIMEOUT_SECONDS = 10.0
-"""Longest wait for one database read before it counts as unavailable."""
-
 PASS_TIMEOUT_SECONDS = 45.0
 """Longest time one guard pass or entry may hold the wallet lock."""
 
 EXIT_ALERT_ATTEMPTS = 3
 """Number of dedicated-wallet attempts before reporting an unsettled exit."""
-
-DUST_FRACTION = Decimal("0.01")
-"""Relative tolerance for wallet balances and differences in ownership."""
 
 DEFAULT_STOP_LOSS_PCT = 3.0
 """Default stop below the entry price, in percent."""
@@ -300,6 +294,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
     """
 
     PAPER_ONLY: ClassVar[bool] = False
+    EXITS_IN_PROCESS: ClassVar[bool] = True
 
     def __init__(self, config: StrategyConfig) -> None:
         """Validate the live venue, lot, exit and ceiling parameters.

@@ -65,12 +65,16 @@ class PortfolioDriftRecoveryScanner:
         repo: Repository,
         emit_alert_row: AlertRowEmitter,
         interval_seconds: float | None = None,
+        strategy_scan: (
+            Callable[[Repository, datetime], Awaitable[list[AlertEventInsertRow]]] | None
+        ) = None,
     ) -> None:
         """Wire the scanner, sink, and environment-configurable cadence.
 
         Args:
             repo: Repository used only for episode, ownership, and dedup reads.
             emit_alert_row: Existing notify-sidecar persistence and fanout sink.
+            strategy_scan: Live strategy observer shared with the heartbeat rule.
             interval_seconds: Cadence override. ``None`` reads
                 ``PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS`` with a 60-second
                 default.
@@ -78,6 +82,7 @@ class PortfolioDriftRecoveryScanner:
         raw_interval = (
             os.environ.get(_INTERVAL_ENV_VAR) if interval_seconds is None else str(interval_seconds)
         )
+        self._strategy_scan = strategy_scan
         self._repo = repo
         self._emit_alert_row = emit_alert_row
         self._interval_seconds = _resolve_interval(raw_interval)
@@ -145,13 +150,19 @@ class PortfolioDriftRecoveryScanner:
     async def run_once(self, now: datetime | None = None) -> None:
         """Scan and page every current open episode missing its owner alert.
 
-        Stalled live wallet fills are paged first, in a pass of their own.
+        Missing strategy guards and stalled wallet fills each get an isolated pass.
 
         Args:
             now: Entry-boundary timestamp override for deterministic tests;
                 ``None`` uses the current UTC time.
         """
         reference_now = now if now is not None else datetime.now(UTC)
+        if self._strategy_scan is not None:
+            try:
+                for row in await self._strategy_scan(self._repo, reference_now):
+                    await self._emit_alert_row(row, reference_now)
+            except Exception:
+                logger.exception("Live strategy guard scan or page failed, retrying next tick")
         await self._guarded_wallet_pass(reference_now)
         episodes = await self._repo.list_open_portfolio_drift_episodes()
         for episode in episodes:

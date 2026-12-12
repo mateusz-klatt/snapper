@@ -31,8 +31,10 @@ Example:
 
 import json
 from collections.abc import Container
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -49,6 +51,7 @@ from fastapi import HTTPException
 from fastapi import Request
 from sqlalchemy import select
 
+from snapper.api.schemas.base import MessageResponse
 from snapper.api.schemas.process import AvailableProcess
 from snapper.api.schemas.process import AvailableProcessesResponse
 from snapper.api.schemas.process import ConfiguredProcess
@@ -84,6 +87,8 @@ from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.application.process_manager.strategy_guard import StrategyChange
+from snapper.application.process_manager.strategy_guard import StrategyGuardError
 from snapper.application.process_manager.strategy_scope import StrategyGrantScopeError
 from snapper.application.process_manager.strategy_scope import StrategyOperatorScopeError
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
@@ -1381,7 +1386,63 @@ async def start_process(
     )
 
 
-@router.post("/{name}/stop")
+@contextmanager
+def _process_conflicts(name: str) -> Iterator[None]:
+    """Translate fenced writer errors without dropping the guard reason code."""
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured") from exc
+    except StrategyGuardError as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": exc.code, "message": str(exc)}
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/{name}",
+    dependencies=[Depends(validate_csrf_token)],
+    responses=_PROCESS_DESIRED_STATE_RESPONSES,
+)
+async def delete_strategy_config(
+    request: Request,
+    name: str,
+    factory: Annotated[ProcessLauncherService, Depends(get_process_factory)],
+    user: Annotated[AuthPrincipal, Depends(require_permission(Permission.CONFIGURE_STRATEGIES))],
+    override_live_guard: bool = False,
+) -> MessageResponse:
+    """Close the current version of a disabled strategy configuration.
+
+    Args:
+        request: REST provenance source.
+        name: Strategy process key.
+        factory: Fenced process writer.
+        user: Authenticated editor.
+        override_live_guard: Accept and audit an unprotected live lot.
+
+    Returns:
+        Confirmation of the temporal deletion.
+    """
+    enforce_permission(user, Permission.STOP_STRATEGIES)
+    with _process_conflicts(name):
+        await factory.delete_strategy_config(name, user.username, override_live_guard)
+    sid, seq, pid, ts = _mint_provenance(request)
+    return MessageResponse(
+        session_id=sid,
+        sequence_id=seq,
+        public_id=pid,
+        timestamp=ts,
+        payload=f"Deleted strategy configuration '{name}'",
+    )
+
+
+@router.post(
+    "/{name}/stop",
+    dependencies=[Depends(validate_csrf_token)],
+    responses=_PROCESS_DESIRED_STATE_RESPONSES,
+)
 async def stop_process(
     request: Request,
     name: str,
@@ -1395,7 +1456,7 @@ async def stop_process(
             )
         ),
     ],
-    _csrf: Annotated[None, Depends(validate_csrf_token)],
+    override_live_guard: bool = False,
 ) -> ProcessStopResponse:
     role = await _resolve_process_role_for_stop(factory, name)
     enforce_permission(
@@ -1406,7 +1467,14 @@ async def stop_process(
             else Permission.MANAGE_PROCESSES
         ),
     )
-    result = await factory.stop_process_by_name(name)
+    with _process_conflicts(name):
+        if role is ProcessRoleEnum.STRATEGY:
+            result = await factory.stop_process_by_name(
+                name,
+                operator_action=StrategyChange(name, "stop", user.username, override_live_guard),
+            )
+        else:
+            result = await factory.stop_process_by_name(name)
     sid, seq, pid, ts = _mint_provenance(request)
     data = ProcessStopData(
         session_id=sid,
@@ -1574,18 +1642,15 @@ async def set_process_desired_state(
         principal,
         repo,
     )
-    try:
+    with _process_conflicts(name):
         await factory.update_process_config(
             name=name,
             enabled=enabled,
             restart_nonce=restart_nonce,
             updated_by=principal.username,
+            override_live_guard=body.payload.override_live_guard,
             is_strategy=is_strategy,
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     _, coordinator, managed_remotely = _resolve_ownership(
         factory, cache, config, local_running=name in factory.started_processes
     )
@@ -1750,16 +1815,13 @@ async def update_process_scope_config(
         new_parameters["params"] = nested
     _require_live_strategy_cap(new_parameters)
     await _enforce_strategy_scope(dict(new_parameters), config.role, principal, repo)
-    try:
+    with _process_conflicts(name):
         persisted = await factory.update_process_config_parameters(
             name=name,
             parameters=new_parameters,
             updated_by=principal.username,
+            override_live_guard=body.payload.override_live_guard,
         )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Process '{name}' is not configured") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     sid, seq, pid, ts = _mint_provenance(http_request)
     data = ProcessConfigScopeData(
         session_id=sid,

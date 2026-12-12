@@ -896,6 +896,7 @@ class ProcessDesiredStateBody(StrictBody):
     """Body for the desired-state PATCH: enable / disable / restart a process.
 
     Attributes:
+        override_live_guard: Explicitly accept and audit loss of live exits.
         action: The desired-state transition to apply.
         restart_nonce: A client-minted idempotency token, REQUIRED for the
             ``restart`` action and ignored otherwise. Re-sending the same
@@ -908,6 +909,7 @@ class ProcessDesiredStateBody(StrictBody):
             caller bloat the config row.
     """
 
+    override_live_guard: bool = False
     action: ProcessDesiredStateAction = Field(
         description="Desired-state transition: enable, disable, or restart",
         examples=["enable", "disable", "restart"],
@@ -985,6 +987,7 @@ class ProcessConfigScopeBody(StrictBody):
     does NOT restart the process. The trader reads the current cap on each live signal.
 
     Attributes:
+        override_live_guard: Explicitly accept and audit loss of live exits.
         operator_public_id: New operator scope — a wallet-operator public_id or
             a ``label:<operator>`` reference. Omit (``None``) to leave unchanged;
             an empty string clears it (deferred wallet-mode resolution).
@@ -998,6 +1001,7 @@ class ProcessConfigScopeBody(StrictBody):
             the persisted ``parameters.params`` subtree. Omit to leave unchanged.
     """
 
+    override_live_guard: bool = False
     operator_public_id: str | None = Field(
         None, max_length=256, description="Operator public_id or label:<operator>"
     )

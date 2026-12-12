@@ -68,7 +68,9 @@ from snapper.application.notify.routing import route_alert_to_devices
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.strategy_guard_watch import StrategyGuardWatch
 from snapper.application.process_manager.models import RegisterableProcess
+from snapper.application.process_manager.registry import discover_processes
 from snapper.core.json_types import JsonObject
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertDeliveryAttemptCancelWrite
@@ -333,7 +335,8 @@ class NotifySidecar(RegisterableProcess):
         self._workers: list[asyncio.Task[None] | asyncio.Task[bool]] = []
         self._running = False
         self._cleanup_complete = False
-        self._registry = registry or load_default_registry()
+        watch = StrategyGuardWatch()
+        self._registry = registry or load_default_registry(watch)
         self._scope_revalidator = scope_revalidator or ScopeRevalidator(tracker=tracker)
         self._push_beta_provider = push_beta_provider
         self._clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -346,6 +349,7 @@ class NotifySidecar(RegisterableProcess):
             else PortfolioDriftRecoveryScanner(
                 repo=repo,
                 emit_alert_row=self._persist_and_fanout_row,
+                strategy_scan=watch.scan,
             )
         )
 
@@ -373,6 +377,7 @@ class NotifySidecar(RegisterableProcess):
         self._running = True
         primary: BaseException | None = None
         try:
+            discover_processes()
             for prefix in self._registry.all_subscribe_prefixes():
                 self._subscriber.subscribe(prefix)
             self._subscriber.subscribe("admin.scope_revoked")

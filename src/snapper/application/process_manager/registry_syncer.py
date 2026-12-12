@@ -19,6 +19,7 @@ from uuid import uuid7
 
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.delegate_config_guard import (
@@ -28,6 +29,8 @@ from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.application.process_manager.strategy_admission import validate_process_config_write
+from snapper.application.process_manager.strategy_guard import StrategyChange
+from snapper.application.process_manager.strategy_guard import guard_strategy_change
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ProcessLifecycleEnum
@@ -41,6 +44,7 @@ from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import get_repository
 from snapper.data.repository import upsert_scd2
 from snapper.data.repository import where_active_now
+from snapper.data.repository import where_current_revision
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SETTINGS_TOPIC = "settings"
@@ -557,11 +561,39 @@ class ProcessRegistrySyncer:
             )
             await session.commit()
 
+    async def check_strategy_action(self, change: StrategyChange) -> None:
+        """Authorize a local stop or close a disabled strategy configuration.
+
+        Args:
+            change: Operator action and explicit override, if supplied.
+        """
+        repo = get_repository(self.settings.db_url)
+        async with repo.session() as session:
+            await begin_process_config_write(session)
+            row = await session.scalar(
+                select(Setting)
+                .where(
+                    Setting.key == f"process_{change.name}",
+                    where_current_revision(Setting.known_to),
+                )
+                .with_for_update()
+            )
+            if row is None:
+                raise KeyError(change.name)
+            await guard_strategy_change(repo, session, change, row)
+            if change.action == "delete":
+                config: JsonObject = json.loads(row.value)
+                if config.get("role") != ProcessRoleEnum.STRATEGY or config.get("enabled"):
+                    raise ValueError("Only disabled strategy configurations can be deleted")
+                await session.execute(
+                    update(Setting).where(Setting.id == row.id).values(known_to=datetime.now(UTC))
+                )
+            await session.commit()
+
     async def _mutate_existing_process_config(
         self,
         *,
-        name: str,
-        updated_by: str,
+        change: StrategyChange,
         mutate: Callable[[dict[str, Any]], None],
         validate: bool = True,
     ) -> dict[str, Any]:
@@ -571,6 +603,7 @@ class ProcessRegistrySyncer:
         initial locked lookup yields ``None`` after a PostgreSQL ``READ COMMITTED``
         EvalPlanQual lock wake.
         """
+        name = change.name
         repository = get_repository(self.settings.db_url)
         config_key = f"process_{name}"
         persisted_config: dict[str, Any] = {}
@@ -592,10 +625,25 @@ class ProcessRegistrySyncer:
                 "category": existing.category,
                 "description": existing.description,
                 "is_encrypted": existing.is_encrypted,
-                "updated_by": updated_by,
+                "updated_by": change.operator,
                 "session_id": self._tracker.session_id,
                 "sequence_id": self._tracker.next_sequence(_SETTINGS_TOPIC),
             }
+
+        async def _checked_mutation(existing: Setting | None) -> Mapping[str, object] | None:
+            """Check the exact old version under the same lock as its successor."""
+            values = _decide_mutate(existing)
+            if existing is not None and change.action in {"disable", "scope"}:
+                await guard_strategy_change(
+                    repository,
+                    session,
+                    change,
+                    existing,
+                    persisted_config if change.action == "scope" else None,
+                )
+            if validate:
+                await validate_process_config_write(repository, session, name, persisted_config)
+            return values
 
         async with repository.session() as session:
             await begin_process_config_write(session)
@@ -604,9 +652,7 @@ class ProcessRegistrySyncer:
                 config_key,
                 _decide_mutate,
                 return_if_deleted=False,
-                decide_async=(
-                    _validate_write(repository, session, name, _decide_mutate) if validate else None
-                ),
+                decide_async=_checked_mutation,
             )
             await session.commit()
             return persisted_config
@@ -618,6 +664,7 @@ class ProcessRegistrySyncer:
         enabled: bool | None = None,
         restart_nonce: str | None = None,
         updated_by: str,
+        override_live_guard: bool = False,
     ) -> None:
         """Mutate the desired-state fields of an existing process config.
 
@@ -640,6 +687,7 @@ class ProcessRegistrySyncer:
             restart_nonce: New restart generation token (a client-minted
                 uuid), or None to leave it unchanged. A changed nonce makes
                 the reconcile loop bounce the process.
+            override_live_guard: Accept and audit an unprotected live lot.
             updated_by: Principal recorded in the temporal audit trail so
                 operator edits are distinguishable from ``sync_registry``.
 
@@ -655,8 +703,9 @@ class ProcessRegistrySyncer:
                 config_dict["restart_nonce"] = restart_nonce
 
         await self._mutate_existing_process_config(
-            name=name,
-            updated_by=updated_by,
+            change=StrategyChange(
+                name, "disable" if enabled is False else "start", updated_by, override_live_guard
+            ),
             mutate=_apply_desired_state,
             validate=enabled is not False or restart_nonce is not None,
         )
@@ -667,6 +716,7 @@ class ProcessRegistrySyncer:
         name: str,
         parameters: dict[str, Any],
         updated_by: str,
+        override_live_guard: bool = False,
     ) -> dict[str, Any]:
         """Replace the ``parameters`` subtree of an existing process config.
 
@@ -683,6 +733,7 @@ class ProcessRegistrySyncer:
         Args:
             name: Process name whose parameters to replace.
             parameters: The new full ``parameters`` dict to persist.
+            override_live_guard: Accept and audit an unprotected live lot.
             updated_by: Principal recorded in the temporal audit trail so
                 operator edits are distinguishable from ``sync_registry``.
 
@@ -705,8 +756,7 @@ class ProcessRegistrySyncer:
             config_dict["parameters"] = parameters
 
         persisted_config = await self._mutate_existing_process_config(
-            name=name,
-            updated_by=updated_by,
+            change=StrategyChange(name, "scope", updated_by, override_live_guard),
             mutate=_apply_parameters,
         )
         return dict(persisted_config["parameters"])

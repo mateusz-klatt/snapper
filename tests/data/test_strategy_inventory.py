@@ -77,6 +77,7 @@ class _Ledger:
         self.command_wallet: str | None = None
         self.execution_wallet: str | None = None
         self.order_known_to = KNOWN_TO_MAX
+        self.order_status = "filled"
         self.execution_sequence: int | None = None
 
     def stamp(self) -> dict[str, str | int | datetime]:
@@ -212,7 +213,7 @@ class _Ledger:
                     order_type="market",
                     size=0.0004,
                     filled_size=0.0004,
-                    status="filled",
+                    status=self.order_status,
                     known_to=self.order_known_to,
                     **self.stamp(),
                 )

@@ -88,7 +88,7 @@ def _dead_strategy_task(
 
 def create_strategy_process(
     process_name: str,
-    strategy_class: str,
+    strategy_class: str | type[BaseStrategy],
     default_config: dict[str, Any],
     reference_identity_params: Mapping[str, str] | None = None,
     seeded_identity_params: tuple[str, ...] = (),
@@ -100,7 +100,7 @@ def create_strategy_process(
 
     Args:
         process_name: Name for the process.
-        strategy_class: Name of the strategy class.
+        strategy_class: Registered strategy class or its legacy name.
         default_config: Default configuration for the strategy.
         reference_identity_params: Scoped-strategy nested identity references
             (name -> kind) read from the strategy class, empty otherwise.
@@ -110,13 +110,14 @@ def create_strategy_process(
     Returns:
         The dynamically created process class.
     """
+    class_name = strategy_class if isinstance(strategy_class, str) else strategy_class.__name__
 
     @register_process(
         process_name,
-        description=f"Strategy: {strategy_class} ({default_config.get('name', 'unnamed')})",
+        description=f"Strategy: {class_name} ({default_config.get('name', 'unnamed')})",
         priority=50,
         role=ProcessRoleEnum.STRATEGY,
-        tags=("strategy", strategy_class.lower()),
+        tags=("strategy", class_name.lower()),
         parameters_model=StrategyProcessParameters,
         enabled=False,
         mode=ProcessModeEnum.THREAD,
@@ -124,6 +125,8 @@ def create_strategy_process(
         seeded_identity_params=seeded_identity_params,
     )
     class StrategyProcess(RegisterableProcess):
+        EXITS_IN_PROCESS = getattr(strategy_class, "EXITS_IN_PROCESS", False)
+
         @staticmethod
         def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
             """Return a fresh copy of the strategy's default config.
@@ -148,7 +151,7 @@ def create_strategy_process(
             self.process_name = process_name
             self.config = StrategyConfig(
                 name=name,
-                strategy_class=strategy_class,
+                strategy_class=class_name,
                 inputs=inputs,
                 outputs=outputs,
                 exchange=exchange,

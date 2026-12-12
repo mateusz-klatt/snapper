@@ -3,6 +3,7 @@
 import math
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime
 from datetime import timedelta
 from typing import Final
@@ -146,13 +147,23 @@ class CriticalSystemErrorRule(AlertRule):
     thread_key_prefix = "snapper.system"
     suppression_window_seconds = _EPISODE_REMINDER_SECONDS
 
-    def __init__(self) -> None:
+    def __init__(
+        self, observe: Callable[[str, str, datetime, JsonObject], None] | None = None
+    ) -> None:
         """Start with empty windows and the configured exit reminder."""
+        self._observe = observe
         self._exit_reminder = _resolve_reminder(os.environ.get(_EXIT_UNSETTLED_REMINDER_ENV_VAR))
         self._rolling_window: dict[InstanceKey, list[tuple[datetime, str]]] = {}
         self._last_fired: dict[EpisodeKey, datetime] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
         self._healthy_streak: dict[InstanceKey, int] = {}
+
+    def _observe_heartbeat(
+        self, component: str, name: str, now: datetime, data: HeartbeatData
+    ) -> None:
+        """Share only validated heartbeat arrivals with the silence check."""
+        if self._observe is not None:
+            self._observe(component, name, now, data.meta or {})
 
     def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
         """Reset the rolling window and close paged episodes on HEALTHY.
@@ -273,6 +284,7 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         if not isinstance(data, HeartbeatData):
             return []
+        self._observe_heartbeat(component, name, now, data)
         if data.status == HealthStatusEnum.HEALTHY:
             self._record_healthy((component, name), now)
             return []

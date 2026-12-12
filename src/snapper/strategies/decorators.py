@@ -58,10 +58,9 @@ def create_strategy_process[T: type[BaseStrategy]](
     """
 
     def decorator(cls: T) -> T:
-        strategy_class_name = cls.__name__
         _ = _create_strategy_process(
             process_name=process_name,
-            strategy_class=strategy_class_name,
+            strategy_class=cls,
             default_config=default_config,
             reference_identity_params=cls.REFERENCE_IDENTITY_PARAMS,
             seeded_identity_params=cls.SEEDED_IDENTITY_PARAMS,
