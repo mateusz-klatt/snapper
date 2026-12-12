@@ -44,6 +44,7 @@ from snapper.strategies.heartbeat_consult import DEFAULT_CONSULT_DEADLINE_SECOND
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_ENTRY_NOTIONAL
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_HOLD_HOURS
 from snapper.strategies.heartbeat_consult_live import DEFAULT_STOP_LOSS_PCT
+from snapper.strategies.heartbeat_consult_live import Degradation
 from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
 from snapper.strategies.heartbeat_consult_live import _int_param
 from snapper.strategies.heartbeat_consult_live import _positive_float_param
@@ -255,8 +256,9 @@ class _Wallet:
         return [{"close": self.price, "open_at": as_of - self.price_age}]
 
 
-async def _load_owned(session: _Wallet, scope: StrategyInventoryScope) -> Decimal:
+async def _load_owned(session: _Wallet, scope: StrategyInventoryScope, as_of: datetime) -> Decimal:
     """Stand in for the recorded-fill read of the fake wallet."""
+    assert as_of > datetime.now(UTC)
     assert (scope.exchange, scope.instrument) == ("kraken", _INSTRUMENT)
     return session.recorded()
 
@@ -952,6 +954,8 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.strengths() == [_LOT, 0.0, 0.0, 0.0, 0.0]
         assert set(harness.reasons()[1:]) == {"stop loss 3.0%"}
         assert "not settled after 4 attempts" in str(harness.strategy.degraded_reason)
+        assert harness.strategy.degraded_code == "exit_unsettled"
+        assert harness.strategy._guard_failure(TimeoutError()).code == "exit_unsettled"
         await harness.feed(1)
         assert harness.consult.await_count == 1
 
@@ -1247,12 +1251,12 @@ class TestHeartbeatConsultLiveLifecycle:
         exited = asyncio.Event()
         harness.emit.side_effect = [RuntimeError("publisher down"), None]
         real_set = harness.strategy._set_degraded
-        reported: list[str | None] = []
+        reported: list[tuple[str, str] | None] = []
 
-        def _record(reason: str | None) -> None:
+        def _record(problem: Degradation | None) -> None:
             """Record each reported state and signal the recovered pass."""
-            reported.append(reason)
-            real_set(reason)
+            reported.append(None if problem is None else (problem.code, problem.reason))
+            real_set(problem)
             if len(reported) == 2:
                 exited.set()
 
@@ -1271,7 +1275,8 @@ class TestHeartbeatConsultLiveLifecycle:
         await harness.strategy.stop()
         assert task.cancelled()
         assert harness.strategy._guard_task is None
-        assert reported[:2] == ["wallet guard failed: RuntimeError('publisher down')", None]
+        failure = ("guard_failed", "wallet guard failed: RuntimeError('publisher down')")
+        assert reported[:2] == [failure, None]
         assert harness.strengths()[:2] == [0.0, 0.0]
 
     @pytest.mark.asyncio
@@ -1312,6 +1317,7 @@ class TestHeartbeatConsultLiveLifecycle:
         assert degraded.status == HealthStatusEnum.WARNING
         assert degraded.meta is not None
         assert "order kraken:ETH-EUR" in str(degraded.meta["degraded_reason"])
+        assert degraded.meta["degraded_code"] == "foreign_inventory"
         assert monitor.build_heartbeat_envelope(60000, topic).status == HealthStatusEnum.ERROR
 
     @pytest.mark.asyncio

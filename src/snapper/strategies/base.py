@@ -344,6 +344,18 @@ class BaseStrategy(ABC):
         return None
 
     @property
+    def degraded_code(self) -> str | None:
+        """Report a stable code for :attr:`degraded_reason`.
+
+        Each code pages as its own alert episode; see
+        :mod:`snapper.core.degraded_codes`.
+
+        Returns:
+            The code, or ``None`` by default.
+        """
+        return None
+
+    @property
     def order_base_qty(self) -> Decimal | None:
         """Return the validated base-asset target quantity when configured.
 

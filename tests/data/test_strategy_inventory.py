@@ -216,7 +216,7 @@ class _Ledger:
     async def owned(self) -> Decimal:
         """Read the owned quantity through the code under test."""
         async with self.repo.session() as session:
-            return await load_open_owned_quantity(session, self.scope)
+            return await load_open_owned_quantity(session, self.scope, datetime.now(UTC))
 
 
 @pytest.mark.asyncio

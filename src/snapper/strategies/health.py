@@ -12,6 +12,8 @@ from datetime import datetime
 from typing import Any
 from uuid import uuid7
 
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
 from snapper.interface.websocket.schemas import HealthStatus
@@ -97,7 +99,8 @@ class StrategyHealthMonitor:
         }
         reason = self.strategy.degraded_reason
         if isinstance(reason, str):
-            meta["degraded_reason"] = reason
+            meta[DEGRADED_REASON_META_KEY] = reason
+            meta[DEGRADED_CODE_META_KEY] = self.strategy.degraded_code
             if status == HealthStatusEnum.HEALTHY:
                 status = HealthStatusEnum.WARNING
         return HeartbeatData(

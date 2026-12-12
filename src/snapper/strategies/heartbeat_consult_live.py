@@ -47,8 +47,9 @@ for a small owner-capped account. The decision rule is deliberately simple:
 Blocked entries, unreadable inventory, a missing price while holding and an
 exit that does not settle are reported through
 :attr:`HeartbeatConsultLive.degraded_reason`, which turns the strategy
-heartbeat to WARNING and pages the operators through the existing
-system-degradation alert.
+heartbeat to WARNING and pages the operators through the system-degradation
+alert. Each kind of problem pages separately, and an unsettled exit keeps
+paging until it clears.
 """
 
 import asyncio
@@ -66,6 +67,12 @@ from loguru import logger
 from snapper.application.ai_review.service import AiReviewDecisionOutcome
 from snapper.application.data_quality.candle_audit import candle_timeframe_seconds
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
+from snapper.core.degraded_codes import DEGRADED_FOREIGN_INVENTORY
+from snapper.core.degraded_codes import DEGRADED_GUARD_FAILED
+from snapper.core.degraded_codes import DEGRADED_INVENTORY_UNAVAILABLE
+from snapper.core.degraded_codes import DEGRADED_NO_FRESH_PRICE
+from snapper.core.degraded_codes import DEGRADED_UNOWNED_POSITION
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -167,6 +174,19 @@ class WalletInventory:
             True with no position and no working order on the instrument.
         """
         return self.quantity == 0 and not self.working
+
+
+@dataclass(frozen=True, slots=True)
+class Degradation:
+    """A condition that needs operator attention.
+
+    Attributes:
+        code: Stable code from :mod:`snapper.core.degraded_codes`.
+        reason: Human-readable description.
+    """
+
+    code: str
+    reason: str
 
 
 @dataclass(slots=True)
@@ -317,7 +337,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         self.consult_signal_strength = float(lot)
         self._window_open_at: datetime | None = None
         self._entry: TrackedEntry | None = None
-        self._degraded_reason: str | None = None
+        self._degraded: Degradation | None = None
         self._wallet_lock = asyncio.Lock()
         self._guard_task: asyncio.Task[None] | None = None
 
@@ -338,7 +358,16 @@ class HeartbeatConsultLive(HeartbeatConsult):
         Returns:
             The blocking condition, or ``None`` while operating normally.
         """
-        return self._degraded_reason
+        return None if self._degraded is None else self._degraded.reason
+
+    @property
+    def degraded_code(self) -> str | None:
+        """Report the stable code of the blocking condition.
+
+        Returns:
+            The code, or ``None`` while operating normally.
+        """
+        return None if self._degraded is None else self._degraded.code
 
     async def start(self) -> None:
         """Start the strategy, then its wallet guard."""
@@ -361,8 +390,24 @@ class HeartbeatConsultLive(HeartbeatConsult):
             try:
                 await self._check_wallet()
             except Exception as exc:
-                self._set_degraded(f"wallet guard failed: {exc!r}")
+                self._set_degraded(self._guard_failure(exc))
             await asyncio.sleep(GUARD_INTERVAL_SECONDS)
+
+    def _guard_failure(self, exc: Exception) -> Degradation:
+        """Describe a failed guard pass, keeping an unsettled exit urgent.
+
+        Args:
+            exc: The failure.
+
+        Returns:
+            The condition to report.
+        """
+        entry = self._entry
+        overdue = entry is not None and entry.exit_attempts > EXIT_ALERT_ATTEMPTS
+        return Degradation(
+            DEGRADED_EXIT_UNSETTLED if overdue else DEGRADED_GUARD_FAILED,
+            f"wallet guard failed: {exc!r}",
+        )
 
     async def on_candle(self, instrument: str, candle: CandleData) -> StrategySignal | None:
         """Consult once per completed window while the wallet is empty.
@@ -467,12 +512,11 @@ class HeartbeatConsultLive(HeartbeatConsult):
             repo = get_repository(get_bootstrap_settings().db_url)
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 now = datetime.now(UTC)
+                horizon = now + INVENTORY_CLOCK_SKEW
                 orders = await repo.get_active_orders_for_recovery(None, now, wallet)
-                positions = await repo.get_positions(
-                    now + INVENTORY_CLOCK_SKEW, wallet_public_ids=[wallet]
-                )
+                positions = await repo.get_positions(horizon, wallet_public_ids=[wallet])
                 async with repo.session() as session:
-                    owned = await load_open_owned_quantity(session, scope)
+                    owned = await load_open_owned_quantity(session, scope, horizon)
         except Exception as exc:
             logger.warning(f"Strategy {self.name}: wallet inventory unavailable — {exc!r}")
             return None
@@ -495,7 +539,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         )
         return WalletInventory(quantity, average_price, bool(own_orders), tuple(foreign), owned)
 
-    def _inventory_problem(self, inventory: WalletInventory | None) -> str | None:
+    def _inventory_problem(self, inventory: WalletInventory | None) -> Degradation | None:
         """Describe why the wallet is not exclusively this strategy's.
 
         Args:
@@ -505,16 +549,23 @@ class HeartbeatConsultLive(HeartbeatConsult):
             The problem, or ``None`` for a wallet holding at most one lot.
         """
         if inventory is None:
-            return "wallet inventory unavailable"
-        if inventory.foreign:
-            return f"wallet is not dedicated: {', '.join(inventory.foreign)}"
+            return Degradation(DEGRADED_INVENTORY_UNAVAILABLE, "wallet inventory unavailable")
         if inventory.quantity != 0 and not self._is_own_lot(inventory):
-            return (
+            return Degradation(
+                DEGRADED_UNOWNED_POSITION,
                 f"position {inventory.quantity} is not the strategy's to close "
-                f"(recorded {inventory.owned}, lot {self.lot})"
+                f"(recorded {inventory.owned}, lot {self.lot})",
+            )
+        if inventory.foreign:
+            return Degradation(
+                DEGRADED_FOREIGN_INVENTORY,
+                f"wallet is not dedicated: {', '.join(inventory.foreign)}",
             )
         if inventory.working and not self.in_position:
-            return "open order on the traded instrument that the strategy is not tracking"
+            return Degradation(
+                DEGRADED_FOREIGN_INVENTORY,
+                "open order on the traded instrument that the strategy is not tracking",
+            )
         return None
 
     def _is_own_lot(self, inventory: WalletInventory) -> bool:
@@ -530,15 +581,15 @@ class HeartbeatConsultLive(HeartbeatConsult):
         covered = min(self.lot, inventory.owned) * (1 + LOT_TOLERANCE)
         return 0 < inventory.quantity <= covered
 
-    def _set_degraded(self, reason: str | None) -> None:
-        """Record the attention state and log each change once.
+    def _set_degraded(self, problem: Degradation | None) -> None:
+        """Record the attention state and log each change of kind once.
 
         Args:
-            reason: The blocking condition, or ``None`` when clear.
+            problem: The blocking condition, or ``None`` when clear.
         """
-        if reason is not None and reason != self._degraded_reason:
-            logger.warning(f"Strategy {self.name}: degraded — {reason}")
-        self._degraded_reason = reason
+        if problem is not None and problem.code != self.degraded_code:
+            logger.warning(f"Strategy {self.name}: degraded — {problem.reason}")
+        self._degraded = problem
 
     def _sync_entry(self, inventory: WalletInventory, now: datetime) -> None:
         """Reconcile the tracked entry with what the wallet really holds.
@@ -606,7 +657,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         age = datetime.now(UTC) - rows[0]["open_at"]
         return float(rows[0]["close"]), age <= PRICE_MAX_AGE
 
-    async def _manage_entry(self, entry: TrackedEntry) -> str | None:
+    async def _manage_entry(self, entry: TrackedEntry) -> Degradation | None:
         """Apply the exit rules, or re-assert an exit that has not settled.
 
         The exit latches before the emit, so a failed or dropped flat target
@@ -624,11 +675,14 @@ class HeartbeatConsultLive(HeartbeatConsult):
         if entry.exit_reason is None:
             entry.exit_reason = self._exit_rule(entry, latest, now)
         if entry.exit_reason is None:
-            stop_armed = latest is not None and latest[1]
-            return None if stop_armed else "no fresh price for the stop"
+            if latest is not None and latest[1]:
+                return None
+            return Degradation(DEGRADED_NO_FRESH_PRICE, "no fresh price for the stop")
         price = entry.price if latest is None else latest[0]
         if price is None:
-            return f"exit has no reference price: {entry.exit_reason}"
+            return Degradation(
+                DEGRADED_EXIT_UNSETTLED, f"exit has no reference price: {entry.exit_reason}"
+            )
         entry.exit_attempts += 1
         instrument = self.outputs[0]
         logger.info(
@@ -637,7 +691,10 @@ class HeartbeatConsultLive(HeartbeatConsult):
         )
         await self.emit_signal(self.emit_flat(instrument, entry.exit_reason, price, now))
         if entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
-            return f"exit not settled after {entry.exit_attempts} attempts: {entry.exit_reason}"
+            return Degradation(
+                DEGRADED_EXIT_UNSETTLED,
+                f"exit not settled after {entry.exit_attempts} attempts: {entry.exit_reason}",
+            )
         return None
 
     def _exit_rule(
@@ -757,4 +814,4 @@ class HeartbeatConsultLive(HeartbeatConsult):
         async with self._wallet_lock:
             self._entry = None
             self._window_open_at = None
-            self._degraded_reason = None
+            self._degraded = None

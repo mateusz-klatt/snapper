@@ -8,6 +8,7 @@ by one of that strategy's AI reviews.
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import exists
@@ -15,7 +16,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.types import TradeSideEnum
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiReview
 from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
@@ -23,6 +23,7 @@ from snapper.data.models import Instrument
 from snapper.data.models import Order
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.repository import where_active
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,12 +64,15 @@ def open_owned_quantity(fills: Iterable[tuple[str, Decimal, bool]]) -> Decimal:
     return owned
 
 
-async def load_open_owned_quantity(session: AsyncSession, scope: StrategyInventoryScope) -> Decimal:
+async def load_open_owned_quantity(
+    session: AsyncSession, scope: StrategyInventoryScope, as_of: datetime
+) -> Decimal:
     """Read the strategy's open quantity from live, non-annulled fills.
 
     Args:
         session: Open database session.
         scope: Strategy, wallet and instrument.
+        as_of: Read horizon for the order rows.
 
     Returns:
         The recorded open quantity, zero without any proven entry.
@@ -84,7 +88,6 @@ async def load_open_owned_quantity(session: AsyncSession, scope: StrategyInvento
             TradeCommand.client_order_id == Order.client_order_id,
             TradeCommand.wallet_public_id == scope.wallet_public_id,
             TradeCommand.mode == "live",
-            TradeCommand.known_to == KNOWN_TO_MAX,
             AiReview.public_id == TradeCommand.ai_review_public_id,
             AiReview.strategy_public_id == scope.strategy_public_id,
         )
@@ -98,7 +101,7 @@ async def load_open_owned_quantity(session: AsyncSession, scope: StrategyInvento
             Execution.wallet_public_id == scope.wallet_public_id,
             Execution.exchange == scope.exchange,
             Execution.mode == "live",
-            Order.known_to == KNOWN_TO_MAX,
+            *where_active(Order, as_of),
             Order.instrument_public_id.in_(instruments),
             ~annulled,
         )

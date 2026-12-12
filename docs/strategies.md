@@ -710,7 +710,8 @@ lot left by a restart. A position it cannot prove it opened is reported and
 left to the owner. Disabling the process
 stops its exits too, so close the position first. While blocked, or when an exit does not
 settle, the strategy heartbeat reports WARNING with `meta.degraded_reason`,
-which triggers the system-degradation alert.
+which triggers the system-degradation alert. `meta.degraded_code` names the
+kind of problem; `exit_unsettled` pages again until the exit completes.
 
 It takes the `HeartbeatConsult` parameters except
 `heartbeat_signal_strength`, which has no effect here, plus:
