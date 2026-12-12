@@ -1,4 +1,8 @@
-"""Owner controls and cancel status for the wallet-wide live halt."""
+"""Stop, status and owner reset of the wallet-wide live halt.
+
+Stop and status require ``stop:live_trading``. Reset requires
+``reset:live_halt``, which only a human owner role holds.
+"""
 
 from functools import partial
 from typing import Annotated
@@ -14,50 +18,58 @@ from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import LiveHaltStateError
-from snapper.application.trade.live_halt import LiveHaltSweepReport
 from snapper.application.trade.live_halt import commit_live_halt_write
-from snapper.application.trade.live_halt import latch_live_halt
-from snapper.application.trade.live_halt import live_halt_status
 from snapper.application.trade.live_halt import reset_live_halt
+from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
+from snapper.application.trade.live_halt_sweep import live_halt_status
+from snapper.application.trade.live_halt_sweep import stop_live_trading
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
-from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
-from snapper.config.settings import get_bootstrap_settings
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.data.repository import Repository
 from snapper.server.dependencies import get_repository_dependency
 
 router = APIRouter(prefix="/live-halt", tags=["live-halt"])
 
+_StopPrincipal = Annotated[AuthPrincipal, Depends(require_permission(Permission.STOP_LIVE_TRADING))]
+_ResetPrincipal = Annotated[AuthPrincipal, Depends(require_permission(Permission.RESET_LIVE_HALT))]
+_Repository = Annotated[Repository, Depends(get_repository_dependency)]
 
-class LiveHaltRequest(StrictBody):
-    """Record the owner's reason for a stop or reset."""
+
+class LiveHaltStopRequest(StrictBody):
+    """Record why live trading stops."""
 
     reason: str = Field(min_length=1, max_length=256)
 
 
-def _owner(
-    principal: Annotated[AuthPrincipal, Depends(require_permission(Permission.CONFIGURE_SYSTEM))],
-) -> LiveHaltActor:
-    """Require the deployment's named owner and system configuration permission."""
-    owner_public_id = get_bootstrap_settings().live_halt_owner_public_id
-    if (
-        principal.role != UserRole.ADMIN
-        or not owner_public_id
-        or principal.user_public_id != owner_public_id
-    ):
-        raise HTTPException(403, detail={"error_code": "live_halt_owner_only"})
-    return LiveHaltActor("owner", principal.user_public_id, "rest")
+class LiveHaltResetRequest(StrictBody):
+    """Record why the owner releases one reviewed stop."""
+
+    reason: str = Field(min_length=1, max_length=256)
+    episode_id: str = Field(
+        min_length=1, max_length=64, description="Episode returned by the live halt status"
+    )
 
 
-_Owner = Annotated[LiveHaltActor, Depends(_owner)]
-_Repository = Annotated[Repository, Depends(get_repository_dependency)]
+def _actor(principal: AuthPrincipal) -> LiveHaltActor:
+    """Record the authenticated human as the actor."""
+    return LiveHaltActor("owner", principal.user_public_id or principal.username, "rest")
 
 
-@router.get("/status", dependencies=[Depends(_owner)])
-async def get_live_halt_status(repository: _Repository) -> LiveHaltSweepReport:
-    """Return the active episode and cancel outcomes for its working orders.
+def _unavailable(exc: Exception) -> HTTPException:
+    """Report an unreadable or unwritable latch without its internals."""
+    return HTTPException(
+        503, detail={"error_code": LIVE_HALT_STATE_UNAVAILABLE, "message": type(exc).__name__}
+    )
+
+
+@router.get("/status")
+async def get_live_halt_status(
+    repository: _Repository, _principal: _StopPrincipal
+) -> LiveHaltSweepReport:
+    """Return the active episode and the cancel outcome of its working orders.
 
     Args:
         repository: Configured repository for latch and cancel reads.
@@ -69,52 +81,58 @@ async def get_live_halt_status(repository: _Repository) -> LiveHaltSweepReport:
         async with repository.session() as session:
             return await live_halt_status(session)
     except (SQLAlchemyError, LiveHaltStateError) as exc:
-        raise HTTPException(503, detail={"error_code": "live_halt_state_unavailable"}) from exc
+        raise _unavailable(exc) from exc
 
 
 @router.post("/stop", dependencies=[Depends(validate_csrf_token)])
-async def stop_live_trading(
-    body: LiveHaltRequest, repository: _Repository, owner: _Owner
+async def stop_live_orders(
+    body: LiveHaltStopRequest, repository: _Repository, principal: _StopPrincipal
 ) -> LiveHaltSweepReport:
-    """Set the latch and request cancels, or retry cancels for the existing episode.
+    """Commit the stop, then request cancels for every working live order.
+
+    Repeating the stop keeps the episode and retries refused cancels.
 
     Args:
-        body: Owner's stop reason.
-        repository: Configured repository for the stop transaction.
-        owner: Authenticated owner bound to the deployment.
+        body: Stop reason.
+        repository: Configured repository for the stop.
+        principal: Authenticated holder of the stop permission.
 
     Returns:
-        Committed latch and cancel sweep results.
+        Committed latch state and cancel sweep results.
     """
     try:
-        return await commit_live_halt_write(
-            repository, partial(latch_live_halt, reason=body.reason, actor=owner)
-        )
+        return await stop_live_trading(repository, body.reason, _actor(principal))
     except LiveHaltRequestError as exc:
         raise HTTPException(422, detail={"error_code": exc.code, "message": str(exc)}) from exc
     except (SQLAlchemyError, LiveHaltStateError) as exc:
-        raise HTTPException(503, detail={"error_code": "live_halt_state_unavailable"}) from exc
+        raise _unavailable(exc) from exc
 
 
 @router.post("/reset", dependencies=[Depends(validate_csrf_token)])
 async def reset_live_trading(
-    body: LiveHaltRequest, repository: _Repository, owner: _Owner
+    body: LiveHaltResetRequest, repository: _Repository, principal: _ResetPrincipal
 ) -> LiveHaltState:
-    """Release the owner's latch with a recorded reason while live mode stays halted.
+    """Release the reviewed stop while ``live_trading_mode`` stays halted.
 
     Args:
-        body: Owner's reason for clearing the latch.
+        body: Owner's reason and the episode returned by status.
         repository: Configured repository for the reset transaction.
-        owner: Authenticated owner bound to the deployment.
+        principal: Authenticated holder of the owner-only reset permission.
 
     Returns:
         The committed released latch state.
     """
     try:
         return await commit_live_halt_write(
-            repository, partial(reset_live_halt, reason=body.reason, actor=owner)
+            repository,
+            partial(
+                reset_live_halt,
+                reason=body.reason,
+                actor=_actor(principal),
+                episode_id=body.episode_id,
+            ),
         )
     except LiveHaltRequestError as exc:
         raise HTTPException(409, detail={"error_code": exc.code, "message": str(exc)}) from exc
     except (SQLAlchemyError, LiveHaltStateError) as exc:
-        raise HTTPException(503, detail={"error_code": "live_halt_state_unavailable"}) from exc
+        raise _unavailable(exc) from exc

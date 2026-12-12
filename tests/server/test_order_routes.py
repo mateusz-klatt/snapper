@@ -35,7 +35,6 @@ from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnership
-from snapper.data.models import LiveHaltLatch
 from snapper.data.repository_types import InstrumentSourceResolution
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -43,6 +42,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.order_routes import router as order_router
+from tests.helpers.live_admission import live_halt_row
 from tests.helpers.live_admission import sell_limit_mark
 
 
@@ -466,7 +466,7 @@ class TestCreateOrder:
         )
         repo.session = MagicMock()
         session = repo.session.return_value.__aenter__.return_value
-        rows = [LiveHaltLatch(state="latched")] if latched else []
+        rows = [live_halt_row(latched=latched)]
         session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=rows)))
         session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
         repo.get_active_setting_value = AsyncMock(

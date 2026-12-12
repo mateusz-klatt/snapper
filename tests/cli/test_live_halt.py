@@ -1,15 +1,18 @@
 """Verify the operator stop command output and exit status."""
 
+from datetime import UTC
+from datetime import datetime
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
 from typer.testing import CliRunner
 
-from snapper.application.trade.live_halt import LiveHaltCancelResult
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltState
-from snapper.application.trade.live_halt import LiveHaltSweepReport
+from snapper.application.trade.live_halt_sweep import CancelOutcome
+from snapper.application.trade.live_halt_sweep import LiveHaltCancelResult
+from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
 from snapper.cli import live_halt
 from snapper.cli.app import app
 from snapper.config.bootstrap import BootstrapSettingsLoader
@@ -18,15 +21,29 @@ from snapper.data.repository import SQLAlchemyRepository
 _ARGS = ["stop-live-trading", "--operator", "desk", "--reason", "Manual stop"]
 
 
-@pytest.mark.parametrize("outcome", ["requested", "failed"])
-def test_cli_reports_each_cancel_and_its_status(
-    outcome: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Show the durable stop and the cancellation result through the real CLI entry point.
+_STATE = LiveHaltState(
+    latched=True,
+    episode_id="episode-id",
+    reason="Manual stop",
+    actor_kind="operator",
+    actor="desk",
+    latched_at=datetime.now(UTC),
+    changed_at=datetime.now(UTC),
+)
 
-    Given: A committed latch with a cancellation request or failure.
+
+@pytest.mark.parametrize(
+    ("outcome", "exit_code"),
+    [("requested", 0), ("pending", 0), ("failed", 1), ("unrequested", 1)],
+)
+def test_cli_reports_each_cancel_and_its_status(
+    outcome: CancelOutcome, exit_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Show the stop and each cancel, and fail only when a cancel needs attention.
+
+    Given: A committed latch whose cancel is new, in flight, refused or missing.
     When: An operator invokes the CLI stop.
-    Then: The command reports the database, latch and cancel, and flags the failure.
+    Then: A cancel in flight is no error, while a refused or missing one is.
     """
     row = LiveHaltCancelResult(
         target_command_public_id="target",
@@ -35,16 +52,16 @@ def test_cli_reports_each_cancel_and_its_status(
         instrument="BTC-EUR",
         target_status="accepted",
         cancel_command_public_id="cancel-id",
-        cancel_status="created" if outcome == "requested" else "failed",
+        cancel_status=None,
         cancel_error=None,
         attempt=1,
-        outcome="requested" if outcome == "requested" else "failed",
+        outcome=outcome,
     )
-    report = LiveHaltSweepReport(LiveHaltState(True, "latch-id"), False, (row,))
+    report = LiveHaltSweepReport(_STATE, False, (row,))
     repository, cleanup = _patch_cli_dependencies(monkeypatch, AsyncMock(return_value=report))
     result = CliRunner().invoke(app, _ARGS)
-    assert result.exit_code == int(outcome == "failed")
-    assert "Live halt latched (latch-id)" in result.output
+    assert result.exit_code == exit_code
+    assert "Live halt latched (episode episode-id)" in result.output
     assert f"kraken client-id: {outcome}" in result.output
     assert "database=snapper_test" in result.output
     assert "fake-secret" not in result.output
@@ -59,8 +76,8 @@ def test_cli_reports_each_cancel_and_its_status(
         (RuntimeError("fake-secret"), None, "Could not commit live halt: RuntimeError"),
         (
             None,
-            LiveHaltSweepReport(LiveHaltState(True), False, (), "RuntimeError"),
-            "Cancel sweep failed: RuntimeError",
+            LiveHaltSweepReport(_STATE, False, (), "RuntimeError"),
+            "the cancel sweep failed: RuntimeError",
         ),
     ],
 )
@@ -96,6 +113,6 @@ def _patch_cli_dependencies(
     cleanup = AsyncMock()
     monkeypatch.setattr(live_halt, "get_bootstrap_settings", lambda: bootstrap)
     monkeypatch.setattr(live_halt, "get_repository", repository)
-    monkeypatch.setattr(live_halt, "commit_live_halt_write", commit)
+    monkeypatch.setattr(live_halt, "commit_stop", commit)
     monkeypatch.setattr(live_halt, "dispose_repositories", cleanup)
     return repository, cleanup
