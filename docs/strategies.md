@@ -684,6 +684,43 @@ from snapper.strategies.heartbeat_consult import HeartbeatConsult
 The registered paper process is `strategy_heartbeat_consult_btc_1h`
 (1h BTC-USD candles).
 
+### HeartbeatConsultLive
+
+The live variant of `HeartbeatConsult`. It rejects the paper exchange and
+trades exactly one instrument with a fixed lot (`order_base_qty`).
+
+**Entries** need an AI approval. While the wallet is empty, each completed
+candle opens one consult. Anything other than an approval, including a
+timeout, is a veto. An approval is also discarded when a newer window has
+arrived, the window closed more than 5 minutes ago, the wallet is no longer
+empty, the newest 1m price is older than 5 minutes, or the lot costs more
+than `max_entry_notional`.
+
+**Exits** never wait for AI or for an input candle. A guard loop reads the
+wallet and the newest 1m price every minute. It emits a flat target once the
+position reaches `max_hold_hours` or the price falls `stop_loss_pct` percent
+below the entry, and repeats it until the wallet shows no position and no
+working order.
+
+**The wallet must be dedicated.** A flat target closes the whole wallet
+position, so the strategy refuses to arm while the wallet holds any other
+position, any open order, or more than one lot. A single leftover lot, for
+example after a restart, is closed. While blocked, or when an exit does not
+settle, the strategy heartbeat reports WARNING with `meta.degraded_reason`,
+which triggers the system-degradation alert.
+
+It takes the `HeartbeatConsult` parameters except
+`heartbeat_signal_strength`, which has no effect here, plus:
+
+| Parameter | Default | Description |
+| --------- | ------- | ----------- |
+| `max_hold_hours` | `24` | Wall-clock hold before the time exit, bounded `[1, 720]`. |
+| `stop_loss_pct` | `3.0` | Stop distance below the entry price in percent, at most `50`. |
+| `max_entry_notional` | `20.0` | Entry ceiling in quote currency. Keep it below the server-side order cap, so a price rise does not push the closing order over that cap. |
+
+The registered process is `strategy_heartbeat_consult_live_btc_eur_1h`
+(1h BTC-EUR candles). It is registered disabled.
+
 ## Proprietary strategies
 
 When the proprietary submodule is present, additional strategy classes

@@ -51,6 +51,12 @@ _ENTRY_CLOSE = 50000.0
 
 
 @pytest.fixture(autouse=True)
+def _recent_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anchor window 0 so that it closes as each test starts."""
+    monkeypatch.setitem(globals(), "_OPEN_AT", datetime.now(UTC) - timedelta(hours=1))
+
+
+@pytest.fixture(autouse=True)
 def _mock_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replace signal persistence with a no-op for these unit tests."""
     monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
@@ -689,6 +695,40 @@ class TestHeartbeatConsultLiveEntry:
         harness.consult.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("seconds", "consults"), [(290, 1), (301, 0)])
+    async def test_late_bar_does_not_consult(
+        self, monkeypatch: pytest.MonkeyPatch, seconds: int, consults: int
+    ) -> None:
+        """Verify a bar delivered long after its window closed opens nothing.
+
+        Given: A window that closed just inside or outside the five-minute limit,
+        When: Its bar finally arrives,
+        Then: Only the bar inside the limit consults.
+        """
+        monkeypatch.setitem(globals(), "_OPEN_AT", _OPEN_AT - timedelta(seconds=seconds))
+        harness = _Harness(monkeypatch)
+        await harness.feed(0)
+        assert harness.consult.await_count == consults
+
+    @pytest.mark.asyncio
+    async def test_late_bar_never_delays_an_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify the age limit applies to entries only.
+
+        Given: A lot past its maximum hold,
+        When: A bar arrives hours late,
+        Then: The exit is emitted and nothing consults.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        harness.age_entry(timedelta(hours=3))
+        late = _candle(1)
+        monkeypatch.setattr(harness.strategy, "_window_open_at", None)
+        late = late.model_copy(update={"open_at": late.open_at - timedelta(hours=9)})
+        assert await harness.strategy.on_candle(_INSTRUMENT, late) is None
+        assert harness.strengths() == [_LOT, 0.0]
+        assert harness.consult.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_approval_after_newer_window_is_discarded(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -716,7 +756,9 @@ class TestHeartbeatConsultLiveEntry:
         assert not harness.strategy.in_position
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("change", ["position", "foreign", "unreadable", "stale", "missing"])
+    @pytest.mark.parametrize(
+        "change", ["position", "foreign", "unreadable", "stale", "missing", "late"]
+    )
     async def test_approval_is_discarded_when_conditions_changed(
         self, monkeypatch: pytest.MonkeyPatch, change: str
     ) -> None:
@@ -738,6 +780,8 @@ class TestHeartbeatConsultLiveEntry:
                 harness.wallet.error = RuntimeError("db down")
             elif change == "stale":
                 harness.wallet.price_age = timedelta(minutes=6)
+            elif change == "late":
+                monkeypatch.setattr(live_module, "ENTRY_BAR_MAX_AGE", timedelta(0))
             else:
                 harness.wallet.price = None
             return _approved_outcome()

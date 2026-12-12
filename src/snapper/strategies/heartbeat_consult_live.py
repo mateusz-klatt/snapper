@@ -9,7 +9,9 @@ for a small owner-capped account. The decision rule is deliberately simple:
   superseded and failed rounds are a VETO: the window is skipped and the
   strategy never falls through to a non-AI decision. An approval is also
   discarded when a newer window arrived during the consult, when the wallet
-  stopped being empty, or when there is no fresh price.
+  stopped being empty, or when there is no fresh price. A bar is refused once
+  its window closed more than ``ENTRY_BAR_MAX_AGE`` ago, both when it arrives
+  and when the approval comes back. Exits never look at the age of a bar.
 - **Notional ceiling.** The entry is refused when the lot at the fresh price
   exceeds ``max_entry_notional`` (quote currency; EUR for the default
   ``BTC-EUR`` pair). This is a strategy-side guard only. The authoritative
@@ -56,6 +58,7 @@ from typing import ClassVar
 from loguru import logger
 
 from snapper.application.ai_review.service import AiReviewDecisionOutcome
+from snapper.application.data_quality.candle_audit import candle_timeframe_seconds
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExchangeEnum
@@ -89,6 +92,9 @@ PRICE_MAX_AGE = timedelta(minutes=5)
 One-minute candles normally land 73 to 85 seconds after they open and at
 worst a few minutes after.
 """
+
+ENTRY_BAR_MAX_AGE = timedelta(minutes=5)
+"""Longest time after its window closed that a bar may still open a position."""
 
 ENTRY_SETTLE_GRACE = timedelta(minutes=10)
 """How long an entry that shows nothing in the wallet is still tracked."""
@@ -356,9 +362,28 @@ class HeartbeatConsultLive(HeartbeatConsult):
         if self._window_open_at is not None and candle.open_at <= self._window_open_at:
             return None
         self._window_open_at = candle.open_at
-        if not self._can_enter(await self._check_wallet()):
+        if not self._can_enter(await self._check_wallet()) or self._is_late(candle):
             return None
         return await super().on_candle(instrument, candle)
+
+    def _is_late(self, candle: CandleData) -> bool:
+        """Refuse an entry decision on a bar whose window closed long ago.
+
+        Args:
+            candle: The completed candle behind the entry.
+
+        Returns:
+            True once the window closed more than ``ENTRY_BAR_MAX_AGE`` ago.
+        """
+        window_end = candle.open_at + timedelta(seconds=candle_timeframe_seconds(candle.timeframe))
+        age = datetime.now(UTC) - window_end
+        if age <= ENTRY_BAR_MAX_AGE:
+            return False
+        logger.warning(
+            f"Strategy {self.name}: entry refused — window {candle.open_at.isoformat()} "
+            f"closed {age.total_seconds():.0f} s ago"
+        )
+        return True
 
     def _can_enter(self, inventory: WalletInventory | None) -> bool:
         """Decide whether the wallet admits a new entry.
@@ -644,6 +669,8 @@ class HeartbeatConsultLive(HeartbeatConsult):
             latest = await self._latest_price(now)
             if self._window_open_at != candle.open_at:
                 logger.warning(f"Strategy {self.name}: approval discarded — newer window arrived")
+                return
+            if self._is_late(candle):
                 return
             if not self._can_enter(inventory):
                 logger.warning(f"Strategy {self.name}: approval discarded — wallet is not empty")

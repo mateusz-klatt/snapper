@@ -164,6 +164,7 @@ Built-in strategies:
 - `MACDCrossover` (`macd.py`) — MACD crossover
 - `CointegrationPairs` (`cointegration.py`) — Pairs trading
 - `HeartbeatConsult` (`heartbeat_consult.py`) — Scoped paper-only AI consultation exercise
+- `HeartbeatConsultLive` (`heartbeat_consult_live.py`) — Live variant with AI-approved entries and rule-based exits
 
 ### Indicators (`src/snapper/indicators/`)
 
