@@ -1,5 +1,6 @@
 """Verify WP4 explicit order_base_qty sizing and Kraken Futures contract_count lots."""
 
+import math
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC
@@ -1891,3 +1892,96 @@ async def test_paper_and_replay_wire_signals_enforce_unit_ceiling_separately_fro
     async with wp4_db.repo.session() as session:
         cmd = (await session.scalars(select(TradeCommand))).one()
         assert cmd.quantity == pytest.approx(2.5)
+
+
+def test_spot_close_recovers_the_lot_lost_to_float_noise() -> None:
+    """Verify a flat target sells the whole position despite float noise.
+
+    Given: A spot position one representable value below 0.0004,
+    When: An ordinary live strategy asks for flat,
+    Then: The order is the full 0.0004 instead of one lot less.
+    """
+    engine = _spot_engine()
+    engine.position_qty = math.nextafter(0.0004, 0.0)
+    prepared = engine.prepare_desired_units(0.0, 45000.0, _policy())
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal("0.0004")
+
+
+@pytest.mark.parametrize(
+    ("position", "target", "sold"),
+    [
+        (0.000400009, 0.0, "0.0004"),
+        (0.0003999999, 0.0, "0.00039999"),
+        (99999.99999999, 0.0, "99999.99999999"),
+        (99999.9999999999, 0.0, "99999.99999999"),
+        (2992.384149998, 0.0, "2992.38414999"),
+        (math.nextafter(0.0004, 0.0), 0.0001, "0.00029999"),
+    ],
+)
+def test_spot_sizing_never_rounds_a_real_difference_up(
+    position: float, target: float, sold: str
+) -> None:
+    """Verify only float noise on a flat target is corrected.
+
+    Given: A genuine partial lot, or a target that is not flat,
+    When: The order is sized,
+    Then: The quantity is floored to what the position covers.
+    """
+    engine = _spot_engine()
+    engine.position_qty = position
+    prepared = engine.prepare_desired_units(target, 45000.0, _policy(max_cap=Decimal(100_000)))
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal(sold)
+
+
+def test_coarse_lot_close_never_exceeds_a_base_fee_remainder() -> None:
+    """Verify a remainder left by a base-asset fee is not mistaken for noise.
+
+    Given: A 0.00001 lot and 2992.384149998 held after a base-asset fee,
+    When: The target is flat,
+    Then: The close stays below the holding.
+    """
+    engine = _spot_engine({"lot_size": 1e-5})
+    engine.position_qty = 2992.384149998
+    prepared = engine.prepare_desired_units(0.0, 0.01, _policy(max_cap=Decimal(100_000)))
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal("2992.38414")
+
+
+@pytest.mark.parametrize(
+    ("registry_name", "sold"),
+    [("oneshot_roundtrip", "0.00023777"), ("wp4_strategy", "0.00023776")],
+)
+def test_fragmented_fills_close_fully_only_for_the_journaled_one_shot(
+    registry_name: str, sold: str
+) -> None:
+    """Verify summation error over many fills does not shorten a one-shot close.
+
+    Given: A position summed as floats from 31 fills of 0.00000767,
+    When: The one-shot round trip or another strategy asks for flat,
+    Then: The one-shot sells every lot, since its journal checks the size, and
+        the other strategy stays within the projected position.
+    """
+    engine = _spot_engine()
+    for _ in range(31):
+        engine.position_qty += 0.00000767
+    prepared = engine.prepare_desired_units(0.0, 45000.0, _policy(registry_name=registry_name))
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal(sold)
+
+
+def test_futures_close_is_not_fractional_because_of_float_noise() -> None:
+    """Verify float noise does not turn a futures close into a fractional one.
+
+    Given: A short one representable value below 3 contracts,
+    When: The target is flat,
+    Then: Sizing yields whole contracts and only the disabled venue refuses it.
+    """
+    engine = _futures_engine()
+    engine.position_qty = -math.nextafter(3.0, 0.0)
+    assert engine.prepare_desired_units(0.0, 45000.0, _policy()) is None
+    assert engine.last_sizing_refusal_reason == "futures_execution_not_enabled"
+    engine.position_qty = -2.5
+    assert engine.prepare_desired_units(0.0, 45000.0, _policy()) is None
+    assert engine.last_sizing_refusal_reason == "fractional-contracts"
