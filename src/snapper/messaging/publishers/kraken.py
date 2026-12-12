@@ -28,6 +28,7 @@ Register and run via process manager::
 """
 
 import asyncio
+import math
 import time
 from collections import deque
 from collections.abc import AsyncIterator
@@ -37,6 +38,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from functools import partial
+from itertools import islice
 from time import monotonic
 from typing import Any
 from typing import Final
@@ -47,6 +49,7 @@ from sqlalchemy.exc import DBAPIError
 
 from snapper.application.process_manager.process_parameters import PublisherSymbolsParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.process_manager.run_recorder import list_running_strategy_inputs
 from snapper.config.settings import AppSettings
 from snapper.core.candle_identity import deterministic_candle_public_id
 from snapper.core.json_types import JsonObject
@@ -89,6 +92,7 @@ from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_w
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
+from snapper.messaging.topics.builders import parse_market_topic
 
 apply_kraken_retry_after_honoring()
 apply_kraken_already_subscribed_filter()
@@ -112,6 +116,10 @@ the kraken-sdk patches.
 _FORCE_WS_RESTART_BACKOFF_S: Final[float] = 5.0
 _CATCHUP_REPAIR_SOURCE_ROW_LIMIT: Final[int] = 2880
 """Bound a 120-minute reconciliation expanded to complete enclosing UTC days."""
+_STRATEGY_SYMBOL_REFRESH_S: Final = 60.0
+_STRATEGY_SYMBOL_FAILURE_RETRY_S: Final = 10.0
+_STRATEGY_SYMBOL_READ_TIMEOUT_S: Final = 5.0
+_STRATEGY_CATCHUP_PREFIX_LIMIT: Final = 5
 _LIVENESS_RECOVERY_THRESHOLD_S: Final[int] = 60
 """Message-silence threshold (seconds) before Spot liveness recovery fires.
 
@@ -194,6 +202,26 @@ class _IdentitySnapshot:
     covered: frozenset[str]
     excluded: frozenset[str]
     identities: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _KrakenStrategySymbols:
+    """Native Kraken symbols covered by exact subscriptions or topic prefixes."""
+
+    symbols: frozenset[str] = frozenset()
+    prefixes: tuple[str, ...] = ()
+
+    def __contains__(self, symbol: object) -> bool:
+        """Match a native symbol on the live and Kraken-sourced paper topic namespaces."""
+        if not isinstance(symbol, str):
+            return False
+        return symbol in self.symbols or (
+            bool(self.prefixes)
+            and (
+                f"market.kraken.{symbol}.candles.".startswith(self.prefixes)
+                or f"market.paper.kraken.{symbol}.candles.".startswith(self.prefixes)
+            )
+        )
 
 
 @register_process(
@@ -489,6 +517,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._force_ws_restart_task: asyncio.Task[None] | None = None
         self._startup_liveness_armed = False
         self._candle_catchup: KrakenCandleCatchup | None = None
+        self._strategy_symbols = _KrakenStrategySymbols()
+        self._strategy_symbol_refresh_at = -math.inf
+        self._strategy_symbol_refresh_task: asyncio.Task[None] | None = None
+        self._strategy_symbol_read_failed = False
         self._producer_stall_warned_at: float | None = None
         self._candle_identity_gate = asyncio.Lock()
         self._pending_candle_identities: dict[tuple[str, str, datetime], str] = {}
@@ -1256,6 +1288,85 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             ]
         )
 
+    def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
+        """Use cached strategy subscriptions while a bounded refresh runs independently."""
+        if self.settings.spot_candle_source != "trade_built":
+            return None
+        if self.running and (
+            self._strategy_symbol_read_failed
+            or not self._voided_candle_windows.isdisjoint(self._pending_candle_repairs)
+        ):
+            retry_at = self._request_strategy_symbol_refresh()
+            if self._strategy_symbol_read_failed:
+                self._next_candle_repair_at = min(self._next_candle_repair_at, retry_at)
+        return self._strategy_symbols
+
+    def _request_strategy_symbol_refresh(self) -> float:
+        """Start at most one lookup per cache lifetime and join it on publisher stop.
+
+        Returns:
+            Next lookup deadline, or infinity if a lookup is in progress.
+        """
+        now = monotonic()
+        task = self._strategy_symbol_refresh_task
+        if task is not None and not task.done():
+            return math.inf
+        if now < self._strategy_symbol_refresh_at:
+            return self._strategy_symbol_refresh_at
+        self._strategy_symbol_refresh_at = now + _STRATEGY_SYMBOL_REFRESH_S
+        task = asyncio.create_task(self._refresh_strategy_symbols())
+        self._strategy_symbol_refresh_task = task
+        self._recovery_tasks.add(task)
+        task.add_done_callback(self._recovery_tasks.discard)
+        return math.inf
+
+    async def _refresh_strategy_symbols(self) -> None:
+        """Replace the cached native symbols and prefixes after a successful read."""
+        try:
+            async with asyncio.timeout(_STRATEGY_SYMBOL_READ_TIMEOUT_S):
+                topics = await list_running_strategy_inputs(self._require_repository())
+            symbols = frozenset(
+                parsed.instrument
+                for topic in topics
+                if (parsed := parse_market_topic(topic)) is not None
+                and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN
+            )
+            prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
+            self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
+            self._strategy_symbol_read_failed = False
+        except Exception as error:
+            self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
+            if not self._strategy_symbol_read_failed:
+                logger.warning(
+                    "Kraken candle recovery strategy lookup failed ({})", type(error).__name__
+                )
+            self._strategy_symbol_read_failed = True
+            self._candle_repair_event.set()
+
+    def _catchup_strategy_priority(
+        self, symbols: list[str], configured: tuple[str, ...]
+    ) -> list[str]:
+        """Use exact strategy inputs and limit the expansion of broad subscriptions.
+
+        Args:
+            symbols: Permitted native symbols in deterministic order.
+            configured: Catchup symbols already in the priority pool.
+
+        Returns:
+            Exact matches followed by up to five additional prefix matches.
+        """
+        if self.running:
+            self._request_strategy_symbol_refresh()
+        cached = self._strategy_symbols
+        exact = [symbol for symbol in symbols if symbol in cached.symbols]
+        fair = [
+            symbol
+            for symbol in symbols
+            if symbol not in cached.symbols and symbol not in configured
+        ]
+        prefix_limit = min(_STRATEGY_CATCHUP_PREFIX_LIMIT, max(0, len(fair) - 1))
+        return [*exact, *islice((symbol for symbol in fair if symbol in cached), prefix_limit)]
+
     def _feed_break_resume_at(self) -> datetime:
         """Resume at the next minute in trade-built mode, where a break loses its own minute.
 
@@ -1367,6 +1478,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                     tracker=self._tracker,
                     insert_missing=self._insert_catchup_candle_rows,
                     correct_zero=self._correct_catchup_candle_rows,
+                    strategy_priority=self._catchup_strategy_priority,
                 ),
             )
             return [asyncio.create_task(self._candle_catchup.run())]

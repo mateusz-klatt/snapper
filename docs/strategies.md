@@ -3,7 +3,9 @@
 Snapper provides a framework for creating trading strategies based on
 ZeroMQ messaging. Strategies subscribe to market data and publish signals.
 Strategies produce intent only; the trade runtime owns order lifecycle,
-positions, and cash projections.
+positions, and cash projections. The engine places no protective stop
+of its own: each strategy signals when to reduce or close its position. Separate
+[trailing stop plans](#trailing-stop-plans) and bracket orders can also close one.
 
 ## Strategy Architecture
 
@@ -92,8 +94,7 @@ The trading engine reads the persisted policy (`order_base_qty` and
 - While `kraken_futures` order submission is gated off by `product_execution_refusal`,
   the engine refuses `kraken_futures` orders at command creation with
   `futures_execution_not_enabled` before writing any durable `TradeCommand` or
-  paired-execution group. Futures stops convert their contract position to base
-  units and hit the same submission gate.
+  paired-execution group. This covers signals that close a position too.
 
 A quantity equal to the limit is allowed. Repeated orders can accumulate wallet
 exposure beyond the per-order limit.

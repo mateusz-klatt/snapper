@@ -1,5 +1,6 @@
 """Tests for process management REST API routes."""
 
+import importlib
 import json as _json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -30,10 +31,12 @@ from snapper.api.schemas.process import ProcessDesiredStateResponse
 from snapper.api.schemas.process import ProcessStartBody
 from snapper.api.schemas.process import ProcessStartRequest
 from snapper.api.schemas.process import ProcessSummaryData
+from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import ProcessStopResult
+from snapper.application.process_manager.run_recorder import list_running_strategy_inputs
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
 from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -43,10 +46,12 @@ from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.settings import AppSettings
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import Setting
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import get_repository
 from snapper.data.repository_types import WalletRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ProcessSummaryItem
@@ -104,6 +109,68 @@ def _scoped_operator(
         permissions=[permission.value for permission in permissions],
         permission_scope_version=3,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "module,template,topics",
+    [
+        (
+            "heartbeat_consult",
+            "strategy_heartbeat_consult_btc_1h",
+            {"market.kraken.BTC-USD.candles.1h"},
+        ),
+        ("rsi", "strategy_rsi_eth_1h", {"market.kraken.ETH-USD.candles.1h"}),
+        (
+            "cointegration",
+            "strategy_cointegration_btc_eth",
+            {"market.paper.kraken.BTC-USD.candles.1h", "market.paper.kraken.ETH-USD.candles.1h"},
+        ),
+    ],
+)
+async def test_strategy_run_records_input_defaults_from_real_template(
+    tmp_path: Path, module: str, template: str, topics: set[str]
+) -> None:
+    """The recovery reader sees input subscriptions inherited at template creation.
+
+    Given: A real registered strategy template and a create request with only a name override.
+    When: The route persists the configuration and the launcher reads it and records the run.
+    Then: The stored run exposes every default input via the running-strategy reader.
+    """
+    importlib.import_module(f"snapper.strategies.{module}")
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'template-run.db'}"
+    repository = get_repository(db_url)
+    assert isinstance(repository, SQLAlchemyRepository)
+    settings = MagicMock(spec=AppSettings, db_url=db_url)
+    factory = ProcessLauncherService(settings)
+    name = "strategy_template_probe"
+    body = ProcessCreateRequest(
+        session_id="template-probe",
+        sequence_id=1,
+        public_id="template-probe",
+        timestamp=datetime.now(UTC),
+        payload=ProcessCreateBody(name=name, template=template, parameters={"name": name}),
+    )
+    await repository.create_all()
+    try:
+        await create_process_configuration(
+            http_request=_make_rest_request(),
+            body=body,
+            factory=factory,
+            settings=settings,
+            user=_operator_principal(),
+            repo=repository,
+            _csrf=None,
+        )
+        (config,) = await factory.get_process_configs()
+        assert config.parameters["name"] == name
+        assert set(factory._validate_parameters(config)["inputs"]) == topics
+        with patch.object(factory, "_start_in_process", AsyncMock()) as launch:
+            await factory.start_process(config)
+        launch.assert_awaited_once_with(config)
+        assert await list_running_strategy_inputs(repository) == topics
+    finally:
+        await repository.engine.dispose()
 
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncIterator[None]:
