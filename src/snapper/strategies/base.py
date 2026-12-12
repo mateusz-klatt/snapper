@@ -71,6 +71,8 @@ from snapper.strategies.frame_context import restore_frame_provenance
 from snapper.strategies.frame_context import set_frame_provenance
 from snapper.strategies.frame_context import snapshot_frame_provenance
 from snapper.strategies.health import StrategyHealthMonitor
+from snapper.strategies.missing_candles import MissingCandleTracker
+from snapper.strategies.missing_candles import missing_candle_alert_enabled
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
 from snapper.strategies.models import StrategySignalResult
@@ -292,6 +294,8 @@ class BaseStrategy(ABC):
     rotated once populated. Non-scoped strategies leave this empty.
     """
 
+    SUPPORTS_MISSING_CANDLE_ALERT: ClassVar[bool] = True
+
     def __init__(self, config: StrategyConfig) -> None:
         """Initialize the strategy.
 
@@ -323,6 +327,7 @@ class BaseStrategy(ABC):
         self._target: dict[str, StrategySignal] = {}
         self._listen_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._missing_candles: MissingCandleTracker | None = None
         self.last_data_timestamp: float = time.time()
         self.heartbeat_seq: int = 0
         self._feed_heartbeats: dict[str, dict[str, Any]] = {}
@@ -590,6 +595,7 @@ class BaseStrategy(ABC):
         the dying task raises during an intentional stop is suppressed.
         """
         self._running = False
+        self._missing_candles = None
         if self._listen_task and not self._listen_task.done():
             self._listen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -699,8 +705,23 @@ class BaseStrategy(ABC):
                 f"Strategy {self.name}: Auto-subscribing to system.replay. (paper input detected)"
             )
             self.subscriber.subscribe("system.replay.")
+        self._start_missing_candle_alert()
         self._listen_task = asyncio.create_task(self._listen_loop())
         await asyncio.sleep(0)
+
+    def _start_missing_candle_alert(self) -> None:
+        """Start the alert clock after warmup and the live subscriptions."""
+        if not self.SUPPORTS_MISSING_CANDLE_ALERT or not missing_candle_alert_enabled(self.params):
+            return
+        tracker = MissingCandleTracker(self.inputs, datetime.now(UTC))
+        if tracker:
+            self._missing_candles = tracker
+        else:
+            logger.warning(
+                "Strategy %s: missing_candle_alert enabled without an exact Kraken candle topic "
+                "with a supported timeframe",
+                self.name,
+            )
 
     async def _unsubscribe_inputs(self) -> None:
         """Unsubscribe from all input topics."""
@@ -845,7 +866,9 @@ class BaseStrategy(ABC):
         finally:
             restore_frame_provenance(provenance_token)
 
-    async def _handle_candle_data(self, instrument: str, payload: str) -> list[StrategySignal]:
+    async def _handle_candle_data(
+        self, instrument: str, payload: str, *, topic: str | None = None
+    ) -> list[StrategySignal]:
         """Handle incoming candle data.
 
         Warm-up floor: bars at or before the instrument's warm-up
@@ -861,6 +884,7 @@ class BaseStrategy(ABC):
         Args:
             instrument: The instrument symbol.
             payload: The JSON payload string.
+            topic: Exact bus topic when monitoring candle receipts.
 
         Returns:
             The validated signal group from ``on_candle`` (empty when the
@@ -869,6 +893,8 @@ class BaseStrategy(ABC):
             before return, so callers receive only publishable signals.
         """
         candle = CandleData.from_json(payload)
+        if topic is not None and self._missing_candles is not None:
+            self._missing_candles.record(topic, candle, datetime.now(UTC))
         set_frame_provenance(candle.origin, candle.replay_window_start, candle.replay_window_end)
         self._last_data_ts = candle.open_at.timestamp()
         self._buffer_candle(instrument, candle)
@@ -1383,6 +1409,8 @@ class BaseStrategy(ABC):
             when no handler matched or the handler produced no signal).
         """
         if ".candles." in topic:
+            if self._missing_candles is not None:
+                return await self._handle_candle_data(instrument, payload, topic=topic)
             return await self._handle_candle_data(instrument, payload)
         if ".ticks" in topic:
             tick = TickData.from_json(payload)

@@ -1050,6 +1050,31 @@ burst. `GET /health` additionally reports ERROR while any process is
 parked — checked before every other branch, including API-only mode —
 as the backstop for a lost burst.
 
+#### Missing closed strategy candles
+
+Set `missing_candle_alert` to the JSON boolean `true` in a strategy's
+existing `params` to monitor exact `market.kraken.<symbol>.candles.<timeframe>`
+subscriptions on its next start. For `strategy_heartbeat_consult_btc_1h`,
+add `"missing_candle_alert": true` alongside the existing keys in
+`params`. The paper strategy reads the live Kraken BTC-USD hourly topic.
+The option defaults to off. Prefixes, ticks, trades, replay topics,
+backtests, and one-shot strategies are outside this alert's scope.
+
+The first expected candle is the first full UTC window after warmup and
+subscription. Daily candles close at midnight UTC. A candle becomes
+overdue 20 minutes after close, five minutes beyond the publisher's
+15-minute recovery limit. The strategy heartbeat flags the earliest
+overdue close with `missing_closed_candle` and includes its topic and UTC
+close in the `critical_system_error` notification body. The alert follows
+the normal three-heartbeat gate, episode deduplication, and quiet hours.
+Existing strategy degradation metadata takes precedence.
+
+The missing window clears when its closed candle arrives. After three
+heartbeats have reported it, a fresh later candle can also clear the old
+gap when delivery resumes. Continuous silence keeps the same gap active.
+This alert reports delivery health only and leaves trading and process
+operation unchanged.
+
 ### Fault-injection testing
 
 `scripts/resilience_fault_injection.py` simulates a real exchange outage and
