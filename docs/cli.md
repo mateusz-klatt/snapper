@@ -1351,7 +1351,8 @@ so check the account at Kraken first.
 The operator must be an active user whose role has `configure:system`, which
 only `admin` has. The command reads Kraken under the wallet fence. It refuses
 while the order is open, when Kraken cannot be read, when the wallet's key
-belongs to another Kraken account than the order, and until the settlement
+belongs to another Kraken account than the order unless
+`--old-account-unreachable` is given, and until the settlement
 delay has passed after the order's deadline and its last report. The release
 and one `control` audit row (`transport=cli`,
 `message_type=live-wallet-release`) commit in one transaction. The row holds
@@ -1369,6 +1370,7 @@ snapper live-wallet-release --wallet WALLET --client-order-id ID --operator USER
 | `--client-order-id` | string | (required) | Client order id of the reservation |
 | `--operator` | string | (required) | Public id or username of an active administrator |
 | `--reason` | string | (required) | Justification stored on the audit row |
+| `--old-account-unreachable` | flag | off | Release an order of a Kraken account that the wallet can no longer reach. Nothing is verified there, so positions and orders on it no longer count. Refused for orders of the current account |
 | `--dry-run` | flag | off | Run every check and write nothing |
 
 **Exit codes:**
@@ -2460,7 +2462,8 @@ retrying network-outage failures with 15-minute-capped backoff until `expires_at
 It also eagerly scans current open portfolio-drift episodes and repeats
 that recovery every `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` (default
 60), restoring any `drift.<episode_public_id>` page whose real-time bus
-event was lost. APNs configuration comes from the `apns_*` settings provisioned
+event was lost. The same pass pages filled live wallet orders that have not
+settled for 10 minutes. APNs configuration comes from the `apns_*` settings provisioned
 through the seed profile. Android is disabled unless an explicit
 `SNAPPER_ANDROID_PUSH_CONFIG_FILE` configures its sender; `apns_enabled:false`
 permits FCM-only startup without APNs credentials. See [Android push](android-push.md).
