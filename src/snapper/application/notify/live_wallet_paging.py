@@ -1,9 +1,10 @@
-"""Page administrators about filled live wallet orders that do not close.
+"""Page administrators about live wallet orders that do not close.
 
 One pair of agreeing account snapshots closes one filled order. An order that
 waits much longer keeps its capacity and may need ``live-wallet-release``. The
 page starts from the durable terminal report, so a restart cannot lose it, and
-each user receives it once per order.
+each user receives it once per order. An order that was reserved and never sent
+keeps its capacity too, so it is paged the same way, from its command.
 """
 
 from datetime import datetime
@@ -12,7 +13,9 @@ from typing import Literal
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import STALLED_FILL_AFTER
+from snapper.data.live_wallet_fills import UnsentWalletOrder
 from snapper.data.live_wallet_fills import stalled_wallet_fills
+from snapper.data.live_wallet_fills import unsent_wallet_orders
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.messaging.schemas.data import AlertType
@@ -78,7 +81,7 @@ async def build_wallet_safety_alert_rows(
 async def build_stalled_fill_alert_rows(
     repo: Repository, now: datetime
 ) -> list[AlertEventInsertRow]:
-    """Build the missing pages for every filled order that waited too long.
+    """Build the missing pages for every filled or unsent order that waited too long.
 
     Args:
         repo: Repository for the reservation and recipient reads.
@@ -89,7 +92,8 @@ async def build_stalled_fill_alert_rows(
     """
     async with repo.session() as session:
         stalled = await stalled_wallet_fills(session, now - STALLED_FILL_AFTER)
-    if not stalled:
+        unsent = await unsent_wallet_orders(session, now - STALLED_FILL_AFTER)
+    if not stalled and not unsent:
         return []
     recipients = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
     rows: list[AlertEventInsertRow] = []
@@ -121,4 +125,30 @@ async def build_stalled_fill_alert_rows(
                     source_topic=None,
                 )
             )
-    return rows
+    return rows + [_unsent_page(order, user_id) for order in unsent for user_id in recipients]
+
+
+def _unsent_page(order: UnsentWalletOrder, user_id: str) -> AlertEventInsertRow:
+    """Describe one reservation that still holds capacity for an order never sent."""
+    return AlertEventInsertRow(
+        user_public_id=user_id,
+        operator_public_id=None,
+        wallet_public_id=None,
+        alert_type="order_unknown",
+        priority="high",
+        is_safety_critical=True,
+        title="Live wallet order not sent",
+        body=(
+            f"{order.instrument} order {order.client_id} was created more than 10 minutes ago"
+            " and never sent to Kraken. It still uses live wallet capacity."
+        ),
+        payload={
+            "deep_link_path": f"/orders/{order.client_id}",
+            "client_order_id": order.client_id,
+            "live_wallet_public_id": order.wallet_id,
+            "body_suppressed": False,
+        },
+        dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}unsent.{order.client_id}",
+        thread_key=f"snapper.order.{order.client_id}",
+        source_topic=None,
+    )

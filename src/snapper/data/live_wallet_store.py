@@ -180,6 +180,28 @@ class LiveWalletStore:
             is not None
         )
 
+    async def close_unsent(self, client_id: str) -> bool:
+        """Close a reservation whose order provably never left.
+
+        The send claim commits under the wallet fence before anything is sent,
+        so under the same fence a missing claim proves that nothing was. The
+        claim needs an open reservation, so no later frame can send either.
+
+        Args:
+            client_id: Client order ID.
+
+        Returns:
+            Whether the order was reserved and never claimed. It stays True once closed.
+        """
+        key = (self.wallet_id, client_id)
+        if await self.session.get(LiveWalletReservation, key) is None or await self.has_send_claim(
+            client_id
+        ):
+            return False
+        if await self.session.get(LiveWalletReservationFact, (*key, "closed")) is None:
+            self.record_fact(client_id, "closed", {"basis": "never_sent"})
+        return True
+
     async def last_snapshot(self) -> WalletSnapshot | None:
         """Read the most recent attempt to observe the account.
 

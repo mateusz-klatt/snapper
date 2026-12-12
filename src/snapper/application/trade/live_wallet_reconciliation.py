@@ -150,6 +150,23 @@ class KrakenWalletAdmission:
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
 
+    async def close_unsent(self, client_id: str) -> bool:
+        """Return the capacity of an order that was never claimed for sending.
+
+        This uses no venue evidence, so it works while Kraken cannot be read.
+
+        Args:
+            client_id: Client order ID of a command that no delivery is pending for.
+
+        Returns:
+            Whether the order provably never left and never can.
+        """
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            store = await LiveWalletStore.open(session, self._wallet_id)
+            unsent = await store.close_unsent(client_id)
+            await session.commit()
+        return unsent
+
     async def reconcile_probe(self, client_id: str) -> bool:
         """Try to settle a probe order and report whether it still uses capacity.
 

@@ -1,4 +1,4 @@
-"""Find filled live wallet orders whose reservations have not closed."""
+"""Find live wallet orders that keep their capacity for too long."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,6 +12,8 @@ from sqlalchemy.orm import aliased
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import TradeCommand
+from snapper.data.repository import where_current_revision
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,53 @@ class StalledWalletFill:
     client_id: str
     instrument: str
     reported_at: datetime
+
+
+@dataclass(frozen=True)
+class UnsentWalletOrder:
+    """A reserved order that was never claimed for sending."""
+
+    wallet_id: str
+    client_id: str
+    instrument: str
+
+
+async def unsent_wallet_orders(
+    session: AsyncSession, created_before: datetime
+) -> list[UnsentWalletOrder]:
+    """Find reservations that are neither claimed for sending nor closed.
+
+    Args:
+        session: Any session. No fence is needed for this read.
+        created_before: Latest command creation time to include.
+
+    Returns:
+        Open unsent reservations of every live wallet.
+    """
+    rows = await session.scalars(
+        select(LiveWalletReservation).where(
+            ~exists().where(
+                LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
+                LiveWalletReservationFact.client_id == LiveWalletReservation.client_id,
+                LiveWalletReservationFact.fact.in_(("started", "closed")),
+            )
+        )
+    )
+    unsent = {row.client_id: row for row in rows}
+    old = await session.scalars(
+        select(TradeCommand.client_order_id)
+        .where(
+            TradeCommand.client_order_id.in_(unsent),
+            TradeCommand.command_type != "cancel",
+            TradeCommand.created_at <= created_before,
+            where_current_revision(TradeCommand.known_to),
+        )
+        .order_by(TradeCommand.created_at)
+    )
+    return [
+        UnsentWalletOrder(unsent[key].wallet_id, key, str(unsent[key].intent["instrument"]))
+        for key in old
+    ]
 
 
 async def stalled_wallet_fills(

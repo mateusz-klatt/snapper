@@ -26,6 +26,7 @@ from uuid import uuid7
 
 import ccxt
 import pytest
+from sqlalchemy import delete
 from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy import text
@@ -42,6 +43,7 @@ from sqlalchemy.schema import DropSchema
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
+from snapper.application.notify.live_wallet_paging import build_stalled_fill_alert_rows
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
@@ -55,6 +57,7 @@ from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdm
 from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
@@ -69,6 +72,7 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.core.types import OrderEventEnum
 from snapper.data import live_wallet_store
 from snapper.data.live_wallet_fills import stalled_wallet_fills
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -1076,6 +1080,279 @@ async def test_filled_order_that_does_not_close_is_paged_once(
     assert "closed" in await wallet_case.facts(client_id)
     async with wallet_case.primary.session() as session:
         assert await stalled_wallet_fills(session, reported + timedelta(days=1)) == []
+
+
+async def _dispatch(
+    wallet_case: WalletCase, request: ExchangeOrderRequest, created: float, dispatched: float | None
+) -> None:
+    """Reserve a command and date its creation and dispatch this many seconds ago."""
+    await wallet_case.command(request)
+    now = datetime.now(UTC)
+    async with wallet_case.primary.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.client_order_id == request.client_order_id)
+            .values(
+                status="dispatched",
+                created_at=now - timedelta(seconds=created),
+                dispatched_at=None if dispatched is None else now - timedelta(seconds=dispatched),
+            )
+        )
+        await session.commit()
+
+
+def _sweep_executor(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, *, ttl: float, published: bool = True
+) -> tuple[KrakenOrderExecutor, AsyncMock, AsyncMock]:
+    """Build an executor whose venue lookup fails and whose broker answers as told."""
+    executor = _wallet_executor(wallet_case)
+    lookup, publish = AsyncMock(side_effect=TimeoutError), AsyncMock(return_value=published)
+    monkeypatch.setattr(executor.settings, "trade_command_dispatch_ttl_s", ttl)
+    monkeypatch.setattr(wallet_case.client, "find_order_by_client_id", lookup)
+    monkeypatch.setattr(executor, "_publish_order_status", publish)
+    return executor, lookup, publish
+
+
+@pytest.mark.parametrize("ttl", [0.0, 30.0])
+@pytest.mark.parametrize(
+    ("created", "dispatched"), [(200, None), (200, 190), (7_200, 7_190), (864_000, 863_000)]
+)
+async def test_unsent_command_is_ended_at_any_age(
+    wallet_case: WalletCase,
+    monkeypatch: pytest.MonkeyPatch,
+    ttl: float,
+    created: float,
+    dispatched: float | None,
+) -> None:
+    """End a dispatched command whose frame was dropped, without asking Kraken.
+
+    Given: A covered sale whose frame was dropped, at any age, with and without the dispatch
+        time limit, while the venue lookup keeps failing.
+    When: The executor verifies its dispatched commands and the frame then arrives late.
+    Then: The units can be sold again, the order is rejected like any other rejection, and the
+        late frame reaches Kraken neither before nor after another verification.
+    """
+    await wallet_case.observation("0.2")
+    sale = wallet_case.request(0.2, OrderSideEnum.SELL)
+    await _dispatch(wallet_case, sale, created, dispatched)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=ttl)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        sale.client_order_id, "kraken"
+    )
+    assert command is not None
+    await executor._verify_unresolved_dispatched(set())
+    lookup.assert_not_awaited()
+    assert await wallet_case.facts(sale.client_order_id) == {"closed"}
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    events = await wallet_case.primary.get_order_lifecycle_events([sale.client_order_id])
+    assert [(entry["event_type"], entry["error"]) for entry in events] == [
+        ("order_rejected", "dispatched command was never sent to the venue")
+    ]
+    await ReconciliationLoop("kraken", wallet_case.primary, MagicMock())._reconcile_cycle()
+    stored = await wallet_case.primary.get_current_trade_command_status(command["public_id"])
+    assert stored == "rejected"
+    monkeypatch.setattr(executor, "_refuse_before_live_submit", AsyncMock(return_value=False))
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    await executor._process_order(order_request_from_command(command))
+    await executor._verify_unresolved_dispatched(set())
+    wallet_case.venue.create_order.assert_not_awaited()
+    again = wallet_case.request(0.2, OrderSideEnum.SELL)
+    await wallet_case.command(again)
+    await wallet_case.gate().submit(again)
+    assert wallet_case.venue.sent().client_order_id == again.client_order_id
+
+
+@pytest.mark.parametrize("state", ["claimed", "just_dispatched", "unreadable", "unreserved"])
+async def test_possibly_sent_command_still_asks_the_venue(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """Treat a command as never sent only when the ledger proves it.
+
+    Given: An old command that holds a claim, left the outbox a moment ago, whose ledger cannot
+        be read, or that has no reservation.
+    When: The executor verifies its dispatched commands.
+    Then: It asks Kraken as before, publishes nothing and leaves the reservation alone.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await _dispatch(wallet_case, request, 7_200, 5 if state == "just_dispatched" else 7_190)
+    if state == "claimed":
+        await wallet_case.gate().submit(request)
+    if state == "unreserved":
+        async with wallet_case.primary.session() as session:
+            await session.execute(delete(LiveWalletReservation))
+            await session.commit()
+    if state == "unreadable":
+        monkeypatch.setattr(LiveWalletStore, "close_unsent", AsyncMock(side_effect=OSError))
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    await executor._verify_unresolved_dispatched(set())
+    lookup.assert_awaited_once()
+    publish.assert_not_awaited()
+    expected = {"started"} if state == "claimed" else set()
+    assert await wallet_case.facts(request.client_order_id) == expected
+
+
+@pytest.mark.parametrize("lost", ["publish", "event"])
+async def test_unsent_command_is_rejected_again_after_a_lost_step(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    """Finish the rejection after a broker or database failure between its steps.
+
+    Given: A reservation that closed as never sent while its rejection could not be published
+        or recorded.
+    When: A restarted executor verifies the same command.
+    Then: It publishes and records the rejection, and the reservation stays closed once.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await _dispatch(wallet_case, request, 300, 290)
+    first, _, _ = _sweep_executor(wallet_case, monkeypatch, ttl=30.0, published=lost != "publish")
+    if lost == "event":
+        monkeypatch.setattr(first, "_record_venue_event", AsyncMock(side_effect=OSError))
+    await first._verify_unresolved_dispatched(set())
+    assert await wallet_case.facts(request.client_order_id) == {"closed"}
+    read = wallet_case.primary.get_order_lifecycle_events
+    assert await read([request.client_order_id]) == []
+    second, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    await second._verify_unresolved_dispatched(set())
+    publish.assert_awaited_once()
+    events = await read([request.client_order_id])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+
+
+async def test_unsent_command_that_cannot_be_rebuilt_frees_its_capacity(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Return the capacity even when no rejection can be addressed.
+
+    Given: A never sent command with terms the dispatch payload does not accept.
+    When: The executor verifies it.
+    Then: The reservation closes and nothing is published.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await _dispatch(wallet_case, request, 300, 290)
+    executor, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    monkeypatch.setattr(executor, "_reconstruct_dispatched_order", MagicMock(return_value=None))
+    await executor._verify_unresolved_dispatched(set())
+    assert await wallet_case.facts(request.client_order_id) == {"closed"}
+    publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize("first", ["claim", "close"])
+async def test_claim_and_never_sent_close_exclude_each_other(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Let exactly one of the send claim and the never sent close win the wallet fence.
+
+    Given: One reserved order, a late frame about to claim it and a second connection that is
+        about to close it as never sent.
+    When: The first holds the fence with its work uncommitted while the other one starts.
+    Then: A claim keeps the reservation and is sent once, a close refuses the frame before the
+        transport, and a replay of the frame is never sent again.
+    """
+    await wallet_case.observation("0.2")
+    request = wallet_case.request(0.2, OrderSideEnum.SELL)
+    await wallet_case.command(request)
+    recorded, holding, release = (asyncio.Event() for _ in range(3))
+    record, commit = LiveWalletStore.record_fact, AsyncSession.commit
+
+    def noted(store: LiveWalletStore, client_id: str, fact: str, detail: JsonObject) -> None:
+        """Notice the first ledger step of either side."""
+        record(store, client_id, fact, detail)
+        recorded.set()
+
+    async def held_commit(session: AsyncSession) -> None:
+        """Keep the fence over the first ledger step until the other side has started."""
+        if recorded.is_set() and not holding.is_set():
+            await session.flush()
+            holding.set()
+            await release.wait()
+        await commit(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LiveWalletStore, "record_fact", noted)
+        patch.setattr(AsyncSession, "commit", held_commit)
+        claim = wallet_case.gate().submit
+        close = wallet_case.gate(wallet_case.rival).close_unsent
+        if first == "claim":
+            winner = asyncio.create_task(claim(request))
+            await holding.wait()
+            loser = asyncio.create_task(close(request.client_order_id))
+        else:
+            winner = asyncio.create_task(close(request.client_order_id))
+            await holding.wait()
+            loser = asyncio.create_task(claim(request))
+        await asyncio.sleep(0.3)
+        assert not winner.done() and not loser.done()
+        wallet_case.venue.create_order.assert_not_awaited()
+        release.set()
+        results = await asyncio.gather(winner, loser, return_exceptions=True)
+    if first == "claim":
+        assert results[1] is False
+        assert await wallet_case.facts(request.client_order_id) == {"started"}
+    else:
+        assert results[0] is True
+        assert isinstance(results[1], LiveSubmitRefusalError)
+        assert await wallet_case.facts(request.client_order_id) == {"closed"}
+    sent = 1 if first == "claim" else 0
+    with pytest.raises((LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError)):
+        await claim(request)
+    assert wallet_case.venue.create_order.await_count == sent
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+@pytest.mark.parametrize("first", ["claim", "close"])
+async def test_postgresql_claim_and_never_sent_close_exclude_each_other(
+    monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Run both orders of the same race through PostgreSQL advisory locks.
+
+    Given: Two independent engines on an opt-in scratch database with an isolated schema.
+    When: A late frame claims and another connection closes the same reservation.
+    Then: The wallet fence lets exactly one of them win, in either order.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await test_claim_and_never_sent_close_exclude_each_other(case, monkeypatch, first)
+
+
+async def test_reservation_that_is_never_sent_is_paged(wallet_case: WalletCase) -> None:
+    """Tell administrators about an order that keeps capacity without being sent.
+
+    Given: An old queued command, one that was sent, one that closed and one created just now.
+    When: The wallet scan runs.
+    Then: Each administrator gets one page, for the queued order only, and none once it closes.
+    """
+    await wallet_case.observation("0")
+    requests = [wallet_case.request(0.1) for _ in range(4)]
+    queued, sent, closed, _ = requests
+    for request in requests:
+        await wallet_case.command(request)
+    await wallet_case.gate().submit(sent)
+    assert await wallet_case.gate().close_unsent(closed.client_order_id)
+    now = datetime.now(UTC)
+    async with wallet_case.primary.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(
+                TradeCommand.client_order_id.in_([item.client_order_id for item in requests[:3]])
+            )
+            .values(created_at=now - timedelta(minutes=11))
+        )
+        await session.commit()
+    repository = MagicMock(
+        session=wallet_case.primary.session,
+        list_users_with_permission=AsyncMock(return_value=["one", "two"]),
+    )
+    rows = await build_stalled_fill_alert_rows(repository, now)
+    key = f"live_wallet_unsent.{queued.client_order_id}"
+    assert [(row["user_public_id"], row["dedup_key"]) for row in rows] == [
+        ("one", key),
+        ("two", key),
+    ]
+    assert "never sent" in str(rows[0]["body"])
+    assert await wallet_case.gate().close_unsent(queued.client_order_id)
+    assert await build_stalled_fill_alert_rows(repository, now) == []
 
 
 async def test_absence_counts_no_sooner_than_thirty_seconds_after_the_deadline(

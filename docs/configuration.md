@@ -672,7 +672,10 @@ pair still have to be complete and agree.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with
-`read:system_status`.
+`read:system_status`. It sends the same alert once for an order that was created
+more than 10 minutes ago, still holds its reservation and was never sent. The
+executor normally ends such an order itself, so the alert means that the command
+still waits in the outbox or that the wallet's executor is not running.
 
 A submit without an answer closes only when Kraken lists the client order ID
 in neither open nor closed orders, in a lookup made after the order's deadline

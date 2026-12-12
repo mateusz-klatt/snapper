@@ -883,7 +883,15 @@ engine intent. Absence never auto-rejects when
 the dispatch TTL is disabled (nothing expires frames, so one may
 legitimately still be in flight at any age) or past the hour bound
 (venue closed-order lookback makes absence non-authoritative) — those
-cases WARN for operator attention instead. Consecutive executor venue
+cases WARN for operator attention instead. A live Kraken Spot command whose
+wallet reservation holds no send claim is the exception. The claim commits
+before anything is sent, so the order provably never left. Once the command is
+older than 120 s and twice the TTL, counted from its dispatch, the executor
+closes the reservation and rejects the command at any age, also with the TTL
+disabled, without a venue lookup. The `order_rejected` event then carries
+`dispatched command was never sent to the venue`. A frame that arrives later
+finds the reservation closed and is refused before the send. A command still in
+`created` belongs to the outbox and keeps its reservation. Consecutive executor venue
 reconciliation failures are exposed on executor heartbeats; after
 three failures, the coordinator halts known real shard keys for that
 exchange/wallet scope and drops new cold-path signals for the same

@@ -29,17 +29,24 @@ import asyncio
 from datetime import UTC
 from datetime import datetime
 
+from loguru import logger
+
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
+from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
 from snapper.messaging.executors.base import ExchangeExecutorService
+
+_NEVER_SENT_ERROR = "dispatched command was never sent to the venue"
 
 
 @register_process(
@@ -107,6 +114,81 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         while self.running:
             await refresh_venue_evidence(repository, client, revision, datetime.now(UTC))
             await asyncio.sleep(1)
+
+    async def _verify_one_dispatched_command(
+        self, cmd: TradeCommandRow, *, allow_reject: bool = True
+    ) -> None:
+        """End a command that was never sent, or verify it against venue truth.
+
+        A command without a wallet send claim needs no venue lookup. Its
+        reservation closes first, which stops any late frame, and it is then
+        rejected at any age and with the dispatch TTL disabled.
+
+        Args:
+            cmd: The unresolved dispatched command row.
+            allow_reject: Whether venue absence alone may reject the command.
+        """
+        if await self._close_never_sent_command(cmd):
+            await self._reject_never_sent_command(cmd)
+            return
+        await super()._verify_one_dispatched_command(cmd, allow_reject=allow_reject)
+
+    async def _close_never_sent_command(self, cmd: TradeCommandRow) -> bool:
+        """Close the wallet reservation of a command that was never sent.
+
+        The age counts from the dispatch, so a command that waited in the outbox
+        keeps its normal delivery. Without proof the venue lookup decides.
+
+        Args:
+            cmd: The unresolved dispatched command row.
+
+        Returns:
+            True when the order never left and its frame can no longer be sent.
+        """
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        min_age_s = max(_DISPATCHED_VERIFY_MIN_AGE_S, self._resolve_dispatch_ttl() * 2)
+        age = datetime.now(UTC) - (cmd["dispatched_at"] or cmd["created_at"])
+        if admission is None or age.total_seconds() < min_age_s:
+            return False
+        try:
+            return await admission.close_unsent(cmd["client_order_id"])
+        except Exception as exc:
+            logger.warning(
+                "Cannot close unsent live wallet order {}: {}", cmd["client_order_id"], exc
+            )
+            return False
+
+    async def _reject_never_sent_command(self, cmd: TradeCommandRow) -> None:
+        """Release the engine's intent and the order status as any rejection does.
+
+        The durable event follows a confirmed publish only. Otherwise the next
+        cycle finds the command again and repeats both.
+
+        Args:
+            cmd: Command whose reservation is already closed as never sent.
+        """
+        exchange_name = self._get_exchange_name()
+        client_id = cmd["client_order_id"]
+        order = self._reconstruct_dispatched_order(cmd, client_id, exchange_name)
+        if order is None or not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+            logger.warning("Rejection of unsent order {} is not published yet", client_id)
+            return
+        try:
+            await self._record_venue_event(
+                {
+                    "event_type": "order_rejected",
+                    "exchange_name": exchange_name,
+                    "instrument": cmd["instrument"],
+                    "client_order_id": client_id,
+                    "side": cmd["side"],
+                    "error": _NEVER_SENT_ERROR,
+                    "strategy_tag": order.strategy_tag,
+                }
+            )
+        except Exception as exc:
+            logger.warning("Rejection of unsent order {} is not recorded yet: {}", client_id, exc)
+            return
+        logger.warning("Rejected order {}: {}", client_id, _NEVER_SENT_ERROR)
 
     def _create_exchange_client(self) -> KrakenExchangeClient:
         """Create authenticated Kraken client.
