@@ -37,6 +37,7 @@ from snapper.messaging.schemas.data import OrderCancelData
 from tests.helpers.command_material import MATERIAL_WALLET
 from tests.helpers.command_material import active_command
 from tests.helpers.command_material import seed_command_history
+from tests.messaging.executors.test_executor_base import _place_with_test_client
 
 
 class MaterialExecutor(ExchangeExecutorService[ExchangeClientBase]):
@@ -262,6 +263,9 @@ async def test_distinct_new_false_intent_reaches_existing_create_transport(
     client = _client()
     executor = MaterialExecutor(executor_material_repository, client)
     monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(
+        executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
     assert await executor._execute_live_order(request) == "venue-created"
     send = cast(AsyncMock, client.create_order)
@@ -522,6 +526,9 @@ async def test_non_sql_repository_contract_requires_explicit_matching_material(
     executor = MaterialExecutor(executor_material_repository, client)
     executor.repository = repository
     monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(
+        executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
     assert await executor._execute_live_order(request) == "venue-created"
     repository.get_active_create_command_by_client_order_id.assert_awaited_once_with(
