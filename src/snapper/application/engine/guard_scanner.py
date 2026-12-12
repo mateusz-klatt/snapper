@@ -47,6 +47,7 @@ from snapper.application.trade.execution_modifiers import venue_supports_reduce_
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
@@ -702,15 +703,23 @@ class PairedExecutionGuardScanner:
         await self._ensure_group_compensating(group, now)
         new_seq = leg["compensation_seq"] + 1
         side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
-        inserted = await self._repo.claim_leg_and_insert_flatten_command(
-            leg_public_id=leg["public_id"],
-            expected_status=leg["status"],
-            new_compensation_seq=new_seq,
-            command_row=self._flatten_command_row(group, leg, side, flatten_qty, new_seq, now),
-            bus_time=now,
-            session_id=self._tracker.session_id,
-            sequence_id=self._tracker.next_sequence("guard.flatten"),
-        )
+        command = self._flatten_command_row(group, leg, side, flatten_qty, new_seq, now)
+        try:
+            inserted = await self._repo.claim_leg_and_insert_flatten_command(
+                leg_public_id=leg["public_id"],
+                expected_status=leg["status"],
+                new_compensation_seq=new_seq,
+                command_row=command,
+                bus_time=now,
+                leg_event=(self._tracker.session_id, self._tracker.next_sequence("guard.flatten")),
+                wallet_admission=wallet_command_admission(self._repo, command),
+            )
+        except LiveSubmitRefusalError as exc:
+            logger.error(
+                "Paired compensation refused for leg {}: {}", leg["public_id"], exc.refusal_reason
+            )
+            await self._escalate_to_manual(group, leg, now)
+            return
         if inserted is not None and self._outbox is not None:
             self._outbox.notify()
 
