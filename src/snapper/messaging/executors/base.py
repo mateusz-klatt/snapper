@@ -4618,6 +4618,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     self._last_venue_recon_error = ""
                 else:
                     self._venue_recon_success_streak = 0
+                    if self._venue_recon_failure_count < _VENUE_RECON_FAILURE_HALT_THRESHOLD:
+                        self._venue_recon_failure_count = 0
                 self._task_last_pass["reconciliation"] = time.monotonic()
             except TimeoutError as exc:
                 self._record_venue_recon_failure(exc)

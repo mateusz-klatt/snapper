@@ -1915,6 +1915,7 @@ def test_spot_close_recovers_the_lot_lost_to_float_noise() -> None:
         (0.0003999999, 0.0, "0.00039999"),
         (99999.99999999, 0.0, "99999.99999999"),
         (99999.9999999999, 0.0, "99999.99999999"),
+        (2992.384149998, 0.0, "2992.38414999"),
         (math.nextafter(0.0004, 0.0), 0.0001, "0.00029999"),
     ],
 )
@@ -1932,6 +1933,20 @@ def test_spot_sizing_never_rounds_a_real_difference_up(
     prepared = engine.prepare_desired_units(target, 45000.0, _policy(max_cap=Decimal(100_000)))
     assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
     assert prepared.quantity.base_amount == Decimal(sold)
+
+
+def test_coarse_lot_close_never_exceeds_a_base_fee_remainder() -> None:
+    """Verify a remainder left by a base-asset fee is not mistaken for noise.
+
+    Given: A 0.00001 lot and 2992.384149998 held after a base-asset fee,
+    When: The target is flat,
+    Then: The close stays below the holding.
+    """
+    engine = _spot_engine({"lot_size": 1e-5})
+    engine.position_qty = 2992.384149998
+    prepared = engine.prepare_desired_units(0.0, 0.01, _policy(max_cap=Decimal(100_000)))
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal("2992.38414")
 
 
 def test_futures_close_is_not_fractional_because_of_float_noise() -> None:

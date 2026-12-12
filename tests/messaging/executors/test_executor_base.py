@@ -9928,6 +9928,33 @@ class TestReconInterplay:
         assert calls == ["handler", "recon", "handler"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("failures", "kept"), [(2, 0), (3, 3)])
+    async def test_unanswered_cycle_neither_adds_nor_ends_a_halt(
+        self, monkeypatch: pytest.MonkeyPatch, failures: int, kept: int
+    ) -> None:
+        """An unanswered cycle breaks a failure streak but not an active halt.
+
+        Given: Two failures so far, or the three that recommend a halt,
+        When: One cycle returns without an answer from the venue,
+        Then: Only the active halt keeps its count.
+        """
+        ex: Any = MergedDummyExecutor()
+        ex.running = True
+        ex._venue_recon_failure_count = failures
+
+        async def recon() -> bool:
+            """Stop after one unanswered cycle."""
+            ex.running = False
+            return False
+
+        ex._reconcile_with_exchange = AsyncMock(side_effect=recon)
+        monkeypatch.setattr(
+            base_module, "asyncio", SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout)
+        )
+        await ex._reconciliation_handler()
+        assert ex._venue_recon_failure_count == kept
+
+    @pytest.mark.asyncio
     async def test_post_reconnect_reconcile_swallows_failure(self) -> None:
         """A failing heal never blocks the resubscribe attempt."""
         ex: Any = MergedDummyExecutor()
@@ -11121,8 +11148,7 @@ class TestReconCycleTimeout:
         Given: A venue that answers twice, fails, answers, is unavailable
             without raising and answers again,
         When: The periodic handler runs those cycles,
-        Then: The streak restarts after each gap, and the unanswered cycle
-            leaves the failure count alone.
+        Then: The streak restarts after each gap.
         """
         ex: Any = MergedDummyExecutor()
         ex.running = True

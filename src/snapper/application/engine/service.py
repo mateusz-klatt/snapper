@@ -14,6 +14,7 @@ from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
 from math import isfinite
+from math import ulp
 from typing import TypedDict
 from typing import Unpack
 from uuid import uuid7
@@ -23,7 +24,6 @@ from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.oneshot_roundtrip import workflow
-from snapper.application.oneshot_roundtrip.constants import projection_matches
 from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
@@ -206,8 +206,18 @@ class _OrderIdentity:
 _LIVE_DECIMAL_CONTEXT = Context(prec=650)
 """Enough precision to add and subtract any two finite Float operands exactly."""
 
-_FLOAT_NOISE_MAX_LOTS = Decimal("0.001")
-"""Largest share of one lot that can pass as float noise when closing."""
+_FLOAT_NOISE_MAX_ULPS = 8
+"""Largest float-summation error of a position, in units in the last place.
+
+Every fill adds at most half a unit.
+"""
+
+_FLOAT_NOISE_MAX = Decimal("5e-11")
+"""Absolute ceiling for float noise, half of the tenth decimal.
+
+Kraken keeps spot balances to at most ten decimals, so a larger difference can
+be a real remainder however big the position is.
+"""
 
 
 def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
@@ -1723,9 +1733,9 @@ class TradingEngineService:
 
         The projection is a float sum of fills. One bit below a whole lot would
         floor the close one lot short and leave dust, or refuse a futures close
-        as fractional. A difference counts as noise only within a relative
-        1e-12 and a thousandth of a lot, so a real partial lot is never
-        rounded up, however large the position.
+        as fractional. Only a difference of a few units in the last place of
+        the float counts as noise, so a real remainder, such as one left by a
+        base-asset fee, is never rounded up.
 
         Args:
             projected: Projected position in base-asset units.
@@ -1740,8 +1750,8 @@ class TradingEngineService:
         if lot is None:
             return projected
         nearest = (projected / lot).to_integral_value() * lot
-        is_noise = abs(projected - nearest) <= lot * _FLOAT_NOISE_MAX_LOTS
-        return nearest if is_noise and projection_matches(projected, nearest) else projected
+        noise = min(Decimal(ulp(float(nearest))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
+        return nearest if abs(projected - nearest) <= noise else projected
 
     async def execute_desired_units(
         self,
