@@ -547,8 +547,18 @@ class NotifySidecar(RegisterableProcess):
         except ValidationError:
             logger.warning("Ignoring malformed live wallet safety page")
             return
-        for row in await build_wallet_safety_alert_rows(self._repo, notice):
-            await self._persist_and_fanout_row(row, now)
+        try:
+            rows = await build_wallet_safety_alert_rows(self._repo, notice)
+        except Exception as exc:
+            logger.warning(
+                "Could not resolve live wallet safety recipients: {}", type(exc).__name__
+            )
+            return
+        for row in rows:
+            try:
+                await self._persist_and_fanout_row(row, now)
+            except Exception as exc:
+                logger.warning("Could not handle live wallet safety page: {}", type(exc).__name__)
 
     async def _dispatch_admin_revocation(
         self,

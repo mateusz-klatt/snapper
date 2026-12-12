@@ -989,7 +989,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ] = {}
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
-        self._wallet_credential_page_scheduled = False
+        self._pending_kraken_order_ids: dict[str, str] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -4494,17 +4494,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._schedule_wallet_safety_page(WalletSafetyIssue())
             return None
         return KrakenWalletAdmission(
-            repository, client, credential, self._schedule_wallet_safety_page
+            repository,
+            client,
+            credential,
+            self._schedule_wallet_safety_page,
+            pending_order_ids=self._pending_kraken_order_ids,
         )
 
     def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
         """Queue a safety page without waiting on the broker in the trading path."""
         if self.msg_publisher is None:
             return
-        if issue.client_id is None:
-            if self._wallet_credential_page_scheduled:
-                return
-            self._wallet_credential_page_scheduled = True
         task = asyncio.create_task(self._publish_wallet_safety_page(self.msg_publisher, issue))
         self._portfolio_drift_notification_tasks.add(task)
         task.add_done_callback(self._portfolio_drift_notification_tasks.discard)
@@ -4527,8 +4527,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             await publisher.send(LIVE_WALLET_SAFETY_TOPIC, notice, flags=zmq.NOBLOCK)
         except Exception as exc:
-            if issue.client_id is None:
-                self._wallet_credential_page_scheduled = False
             logger.warning("Could not publish live wallet safety alert: {}", exc)
 
     async def _refresh_kraken_wallet_exposure(self) -> None:

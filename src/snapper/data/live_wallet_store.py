@@ -240,7 +240,7 @@ class LiveWalletStore:
 
         Args:
             client_id: Client order ID.
-            fact: ``started``, ``accepted``, ``terminal``, ``settled`` or ``closed``.
+            fact: Ledger step or ``unusable_report`` for a terminal report without usable quantity.
             detail: Evidence for the step.
             recorded_at: When the evidence arrived, by default now.
         """
@@ -422,6 +422,7 @@ def _reservation(
 ) -> WalletReservation:
     """Rebuild the state of one reservation from its facts."""
     started, terminal = facts.get("started"), facts.get("terminal")
+    unusable = facts.get("unusable_report")
     send = report = None
     if started is not None:
         detail = started.detail or {}
@@ -441,4 +442,5 @@ def _reservation(
         report,
         "settled" in facts,
         "accepted" in facts,
+        None if unusable is None else unusable.recorded_at,
     )

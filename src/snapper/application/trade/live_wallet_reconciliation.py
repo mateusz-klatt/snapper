@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -62,6 +63,10 @@ class KrakenWalletAdmission:
     client: KrakenExchangeClient
     credential: CredentialVersion
     on_safety_issue: Callable[[WalletSafetyIssue], None] | None = None
+    pending_order_ids: dict[str, str] = field(
+        default_factory=dict, kw_only=True, repr=False, compare=False
+    )
+    """Venue IDs awaiting a successful ledger write, shared across executor refreshes."""
 
     @property
     def _wallet_id(self) -> str:
@@ -128,6 +133,8 @@ class KrakenWalletAdmission:
         The questions run after the snapshot committed and without the fence, so
         a slow or failing lookup can neither block nor invalidate it.
         """
+        for client_id, exchange_id in tuple(self.pending_order_ids.items()):
+            await self._remember_order(client_id, exchange_id)
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
                 store = await self._open_current(session)
@@ -230,9 +237,12 @@ class KrakenWalletAdmission:
     ) -> JsonObject:
         """Close the reservation once its deadline and last report are old enough."""
         cutoff = datetime.now(UTC) - await store.settlement_delay()
-        if (reservation.send is not None and reservation.send.deadline > cutoff) or (
-            reservation.terminal is not None and reservation.terminal.received_at > cutoff
-        ):
+        boundaries = (
+            reservation.send.deadline if reservation.send is not None else None,
+            reservation.terminal.received_at if reservation.terminal is not None else None,
+            reservation.unusable_report_at,
+        )
+        if any(boundary is not None and boundary > cutoff for boundary in boundaries):
             raise WalletReleaseRefusedError("the settlement delay of this order has not passed")
         evidence: JsonObject = {
             "basis": "operator",
@@ -398,14 +408,14 @@ class KrakenWalletAdmission:
         report: WalletOrderReport,
         received_at: datetime | None = None,
     ) -> bool:
-        """Append the first usable terminal report."""
-        if (
-            reservation.terminal is not None
-            or report.working
-            or report.filled is None
-            or report.filled > reservation.counted
-        ):
+        """Append the first report of each terminal evidence kind."""
+        if reservation.terminal is not None or report.working:
             return False
+        if report.filled is None or report.filled > reservation.counted:
+            if reservation.unusable_report_at is not None:
+                return False
+            store.record_fact(reservation.client_id, "unusable_report", recorded_at=received_at)
+            return True
         store.record_fact(
             reservation.client_id,
             "terminal",
@@ -429,7 +439,10 @@ class KrakenWalletAdmission:
                 await session.commit()
         except Exception as exc:
             logger.warning("Cannot store the Kraken ID of order {}: {}", client_id, exc)
+            self.pending_order_ids[client_id] = exchange_id
             self._signal(WalletSafetyIssue(client_id))
+        else:
+            self.pending_order_ids.pop(client_id, None)
 
     async def _close_rejected(self, client_id: str) -> None:
         """Close a claimed send after a definitive refusal. Failure leaves it reserved."""

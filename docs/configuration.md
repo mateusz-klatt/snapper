@@ -715,6 +715,13 @@ Two operating rules are not enforced across hosts:
 After a Kraken credential rotation, restart the executor. The old executor
 refuses new orders and cannot settle reservations with the old credential.
 It can still use the loaded credential to cancel orders it already placed.
+Each wallet refresh resends the credential alert while the mismatch persists.
+If Snapper cannot store an accepted order's Kraken ID, the running executor
+keeps that ID and retries the ledger write at each wallet refresh. It resends
+the alert until the write succeeds. These retries only write the ledger.
+Notify logs errors handling a safety notice and keeps listening. It records
+one alert per user with `read:system_status` for each stale credential revision
+or order ID.
 A key of another Kraken account is refused while orders sent to the old
 account are unresolved.
 Put the old key back to let them settle. If that account is unreachable, an
@@ -726,12 +733,16 @@ The other refusals are `live_wallet_exposure_cap_exceeded` and
 missing, failed, or older than 90 seconds. The executor refreshes it at
 startup, during reconciliation, and before each submit.
 
-Two cases need an operator: Kraken reports a finished order without an
-executed quantity, or it acknowledged an order that it later lists nowhere.
+Two cases need an operator: Kraken reports a finished order with an executed
+quantity that is missing or larger than reserved, or it acknowledged an order
+that it later lists nowhere.
 Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
-If the release command is the first to see a terminal report with a usable
-executed quantity, it saves the report and refuses release until the
-settlement delay passes. A dry run leaves the ledger untouched.
+The settlement delay starts when periodic reconciliation or a release attempt
+first sees the finished order, even if its executed quantity is unusable.
+The first real release attempt that sees the report saves it even when release
+is refused. An unusable report keeps the full reservation in place, and a later
+usable report starts its own settlement delay. A dry run leaves the ledger
+untouched.
 
 The remaining risk is a stale answer from Kraken. If it served the same
 outdated position in two snapshots, both requested after the settlement delay,

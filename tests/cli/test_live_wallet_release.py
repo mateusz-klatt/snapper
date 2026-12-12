@@ -20,6 +20,7 @@ from click.testing import Result
 from sqlalchemy import select
 from typer.testing import CliRunner
 
+from snapper.application.trade import live_wallet_reconciliation
 from snapper.auth.domain.roles import UserRole
 from snapper.cli import live_wallet_release as release_module
 from snapper.cli.app import app
@@ -202,20 +203,32 @@ def case(make_case: _Factory) -> _Case:
     return make_case({"api_key": "key", "api_secret": SECRET})
 
 
-def test_admin_releases_with_evidence_and_audit(case: _Case) -> None:
+def test_admin_releases_with_evidence_and_audit(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Close the reservation and record who, why and what Kraken said.
 
     Given: An order Kraken lists as closed without an executed quantity.
-    When: An administrator releases it with a reason.
-    Then: The closing fact and one audit row commit together and no secret is printed.
+    When: An administrator attempts release before and after the settlement delay.
+    Then: The first attempt refuses; the closing fact and audit commit together later.
     """
     case.venue.accept(_request())
     case.venue.finish("O1", None)
+    preview = case.run(dry_run="yes")
+    assert preview.exit_code == 1 and "has not passed" in preview.output
+    assert case.stored() == ({"started"}, [])
+    refused = case.run()
+    assert refused.exit_code == 1 and "has not passed" in refused.output
+    assert case.stored() == ({"started", "accepted", "unusable_report"}, [])
+    later = datetime.now(UTC) + timedelta(hours=1)
+    monkeypatch.setattr(
+        live_wallet_reconciliation, "datetime", SimpleNamespace(now=lambda _: later)
+    )
     result = case.run()
     assert result.exit_code == 0, result.output
     assert "action=released" in result.output and SECRET not in result.output
     facts, controls = case.stored()
-    assert facts == {"started", "closed"}
+    assert facts == {"started", "accepted", "unusable_report", "closed"}
     (control,) = controls
     assert (control.transport, control.message_type, control.outcome) == (
         "cli",

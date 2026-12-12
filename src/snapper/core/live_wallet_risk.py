@@ -416,6 +416,8 @@ class WalletReservation:
     settled: bool = False
     accepted: bool = False
     """Whether Kraken ever named this order, so its absence proves nothing."""
+    unusable_report_at: datetime | None = None
+    """When Kraken first reported a finished order without a usable executed quantity."""
 
     @property
     def counted(self) -> Decimal:

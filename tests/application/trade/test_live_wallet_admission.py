@@ -559,12 +559,18 @@ async def test_missing_executed_quantity_is_never_zero(wallet_case: WalletCase) 
     wallet_case.venue.finish(txid, None)
     for _ in range(4):
         await wallet_case.refresh_after(70)
-    assert await wallet_case.facts(client_id) == {"started"}
+    assert await wallet_case.facts(client_id) == {"started", "unusable_report"}
     wallet_case.venue.closed[txid]["vol_exec"] = "0.2"
     wallet_case.venue.balances["XXBT"] = "0.2"
     for _ in range(3):
         await wallet_case.refresh_after(70)
-    assert await wallet_case.facts(client_id) == {"started", "terminal", "settled", "closed"}
+    assert await wallet_case.facts(client_id) == {
+        "started",
+        "unusable_report",
+        "terminal",
+        "settled",
+        "closed",
+    }
     await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
     await wallet_case.require_room(0.8)
 
@@ -885,7 +891,7 @@ async def test_report_is_validated_and_recorded_once(
     wallet_case.venue.finish(txid, "0.3")
     wallet_case.venue.closed[txid]["vol"] = "0.3"
     await wallet_case.refresh_after(1)
-    assert await wallet_case.facts(client_id) == {"started"}
+    assert await wallet_case.facts(client_id) == {"started", "unusable_report"}
     wallet_case.venue.closed[txid] |= {"vol": "0.2", "vol_exec": "0.2"}
     read = wallet_case.client.read_wallet_order_report
     rival = replace(
@@ -900,7 +906,7 @@ async def test_report_is_validated_and_recorded_once(
 
     monkeypatch.setattr(wallet_case.client, "read_wallet_order_report", slow)
     await wallet_case.refresh_after(1)
-    assert await wallet_case.facts(client_id) == {"started", "terminal"}
+    assert await wallet_case.facts(client_id) == {"started", "unusable_report", "terminal"}
 
 
 async def test_cancelled_order_without_fill_returns_its_capacity(wallet_case: WalletCase) -> None:
@@ -1156,13 +1162,14 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
     """Return Kraken's answer even when its ID cannot be stored at once.
 
     Given: A database that fails right after Kraken accepted an order.
-    When: The order rests and the next snapshot runs.
-    Then: The caller gets the answer and the snapshot stores the ID. An answer without an ID
-        stores nothing.
+    When: Periodic refreshes run during and after the database fault.
+    Then: The caller gets the answer, and retries alert until they store the ID. An answer
+        without an ID stores nothing.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
     await wallet_case.command(request)
+    writer = wallet_case.rival.live_wallet_writer
 
     def accept(_request: ExchangeOrderRequest) -> SimpleNamespace:
         """Break the writer while Kraken's answer is in flight."""
@@ -1182,9 +1189,18 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
     await asyncio.gather(*executor._portfolio_drift_notification_tasks)
     publisher.send.assert_awaited_once()
     assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
-    wallet_case.venue.accept(wallet_case.venue.sent())
-    await wallet_case.gate().refresh()
+    await executor._refresh_kraken_wallet_exposure()
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    assert publisher.send.await_count == 2
+    assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
+    assert await wallet_case.venue_id(request.client_order_id) is None
+    monkeypatch.setattr(wallet_case.rival, "live_wallet_writer", writer)
+    await executor._refresh_kraken_wallet_exposure()
     assert await wallet_case.venue_id(request.client_order_id) == "O1"
+    await executor._refresh_kraken_wallet_exposure()
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    assert publisher.send.await_count == 2
+    wallet_case.venue.create_order.assert_awaited_once()
     unnamed = wallet_case.request(0.1)
     await wallet_case.command(unnamed)
     wallet_case.venue.create_order.side_effect = None
@@ -1500,14 +1516,14 @@ async def test_running_executor_refuses_rotated_credential(wallet_case: WalletCa
     wallet_case.venue.create_order.assert_not_awaited()
 
 
-async def test_rotated_executor_pages_once_and_can_cancel(
+async def test_rotated_executor_resends_and_can_cancel(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Keep the original client available for cancels even with a stalled pager.
 
     Given: The loaded credential rotates after the executor sends an order.
     When: The stale executor refreshes twice and cancels its existing order.
-    Then: One safety notice is sent without holding up either refresh or cancellation.
+    Then: Both refreshes send the safety notice without holding up refresh or cancellation.
     """
     executor = _wallet_executor(wallet_case)
     send_started = asyncio.Event()
@@ -1533,7 +1549,7 @@ async def test_rotated_executor_pages_once_and_can_cancel(
     await _cancel_wallet_order(executor, request, placed.id, monkeypatch)
     send_allowed.set()
     await asyncio.gather(*executor._portfolio_drift_notification_tasks)
-    publisher.send.assert_awaited_once()
+    assert publisher.send.await_count == 2
     topic, page = publisher.send.await_args.args
     assert topic == LIVE_WALLET_SAFETY_TOPIC
     assert page.wallet_public_id == request.wallet_public_id and page.client_order_id is None
@@ -1620,11 +1636,11 @@ async def test_probe_refuses_rotation_even_when_alert_handoff_fails(
 async def test_executor_contains_wallet_page_transport_errors(
     wallet_case: WalletCase, order_id: str | None
 ) -> None:
-    """Keep transport failures isolated and let a failed credential page be attempted again.
+    """Keep transport failures isolated and let a failed page be attempted again.
 
     Given: The notify transport throws during a wallet page.
     When: The executor's detached publisher task finishes.
-    Then: The task succeeds from the executor's perspective and the credential page can retry.
+    Then: The task succeeds from the executor's perspective and the page can retry.
     """
     executor = _wallet_executor(wallet_case)
     send = AsyncMock(side_effect=[RuntimeError("bus down"), None])
@@ -1641,36 +1657,70 @@ async def test_notify_persists_one_wallet_safety_page(
 ) -> None:
     """Route and persist executor safety pages through the notify sidecar.
 
-    Given: A safety notice delivered twice to notify after a malformed message.
+    Given: Notify misses the first notice, and lookup and persistence each fail once.
     When: The sidecar dispatches the notices.
-    Then: The recipient sees one safety-critical alert with the actionable detail.
+    Then: The sidecar stays up and each recipient sees one safety-critical alert.
     """
     repo = wallet_case.primary
-    recipient = str(uuid7())
-    monkeypatch.setattr(repo, "list_users_with_permission", AsyncMock(return_value=[recipient]))
+    recipients = [str(uuid7()), str(uuid7())]
+    lookup = AsyncMock(
+        side_effect=[RuntimeError("recipient database unavailable"), *[recipients] * 5]
+    )
+    monkeypatch.setattr(repo, "list_users_with_permission", lookup)
+    insert = repo.insert_alert_event_if_dedup_absent
+
+    async def insert_after_failure(row: AlertEventInsertRow) -> str | None:
+        """Leave the first recipient's failed write eligible for a resend."""
+        if write.await_count == 1:
+            raise RuntimeError("alert database unavailable")
+        return await insert(row)
+
+    write = AsyncMock(side_effect=insert_after_failure)
+    monkeypatch.setattr(repo, "insert_alert_event_if_dedup_absent", write)
     tracker = SequenceTracker()
     send = AsyncMock()
     sidecar = NotifySidecar(
         MagicMock(), repo, None, "", tracker, MagicMock(send=send, tracker=tracker)
     )
-    now = datetime.now(UTC)
-    notice = LiveWalletSafetyPage(
-        wallet_public_id=wallet_case.credential.wallet_public_id,
-        revision=wallet_case.credential.timestamp.isoformat(),
-        client_order_id=order_id,
-        timestamp=now,
-        session_id=tracker.session_id,
-        sequence_id=1,
-        public_id=str(uuid7()),
-    )
-    payload = notice.publish_to(LIVE_WALLET_SAFETY_TOPIC)
-    for data in (b"{}", payload, payload):
-        await sidecar._dispatch(LIVE_WALLET_SAFETY_TOPIC, data, now)
-    send.assert_awaited_once()
+    executor = _wallet_executor(wallet_case)
+    publisher = MagicMock(tracker=SequenceTracker(), send=AsyncMock())
+    executor.msg_publisher = publisher
+    await _rotate_credential(wallet_case)
+    await _send_wallet_notice(executor, order_id)
+    publisher.send.assert_awaited_once()
+    lookup.assert_not_awaited()
+
+    async def forward(topic: str, notice: LiveWalletSafetyPage, *, flags: int) -> None:
+        """Deliver a resent notice now that notify has subscribed."""
+        await sidecar._dispatch(topic, notice.publish_to(topic), datetime.now(UTC))
+
+    await sidecar._dispatch(LIVE_WALLET_SAFETY_TOPIC, b"{}", datetime.now(UTC))
+    topic, missed_notice = publisher.send.await_args.args
+    await forward(topic, missed_notice, flags=0)
+    send.assert_not_awaited()
     async with repo.session() as session:
-        (alert,) = list(await session.scalars(select(AlertEvent)))
-    assert alert.user_public_id == recipient and alert.is_safety_critical
-    assert (order_id or "Restart the Kraken executor") in alert.body
+        assert not list(await session.scalars(select(AlertEvent)))
+    publisher.send.side_effect = forward
+    await _send_wallet_notice(executor, order_id)
+    send.assert_awaited_once()
+    for _ in range(4):
+        await _send_wallet_notice(executor, order_id)
+    assert lookup.await_count == 6 and send.await_count == 2
+    async with repo.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    assert {alert.user_public_id for alert in alerts} == set(recipients)
+    assert len(alerts) == 2
+    assert all(alert.is_safety_critical for alert in alerts)
+    assert all((order_id or "Restart the Kraken executor") in alert.body for alert in alerts)
+
+
+async def _send_wallet_notice(executor: KrakenOrderExecutor, order_id: str | None) -> None:
+    """Resend a stale credential or an order ID notice and drain detached bus writes."""
+    if order_id is None:
+        await executor._refresh_kraken_wallet_exposure()
+    else:
+        executor._schedule_wallet_safety_page(WalletSafetyIssue(order_id))
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
 
 
 @pytest.mark.parametrize("refresh_fails", [False, True])
@@ -1796,29 +1846,41 @@ async def test_unidentified_account_refuses(wallet_case: WalletCase, iban: objec
         await wallet_case.command(wallet_case.request(0.1))
 
 
-@pytest.mark.parametrize("stuck", ["no_quantity", "vanished", "unsent"])
+@pytest.mark.parametrize("stuck", ["no_quantity", "oversized_quantity", "vanished", "unsent"])
 async def test_operator_releases_a_dead_order(wallet_case: WalletCase, stuck: str) -> None:
     """Release what Kraken no longer works on and cannot settle by itself.
 
-    Given: An order without an executed quantity, one Kraken lost, or a queued command.
+    Given: A report with unusable quantity, an order Kraken lost, or a queued command.
     When: The operator releases it after the settlement delay.
     Then: The reservation closes with Kraken's evidence, and a queued command cannot be sent.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
+    unusable = stuck in {"no_quantity", "oversized_quantity"}
     if stuck == "unsent":
         await wallet_case.command(request)
     else:
         txid = await wallet_case.place(request)
-        if stuck == "no_quantity":
-            wallet_case.venue.finish(txid, None)
+        if unusable:
+            wallet_case.venue.finish(txid, None if stuck == "no_quantity" else "0.3")
+            wallet_case.venue.closed[txid]["vol"] = "0.3"
+            await wallet_case.refresh_after(100)
+            async with wallet_case.primary.live_wallet_writer(request.wallet_public_id) as session:
+                with pytest.raises(WalletReleaseRefusedError, match="has not passed"):
+                    await wallet_case.gate().release(session, request.client_order_id)
+            assert await wallet_case.facts(request.client_order_id) == {
+                "started",
+                "unusable_report",
+            }
+            await wallet_case.refresh_after(31)
+            await wallet_case.refresh_after(30)
         else:
             del wallet_case.venue.open[txid]
-        _Clock.offset += timedelta(seconds=100)
+            _Clock.offset += timedelta(seconds=100)
     async with wallet_case.primary.live_wallet_writer(request.wallet_public_id) as session:
         evidence = await wallet_case.gate().release(session, request.client_order_id)
         await session.commit()
-    expected = "terminal" if stuck == "no_quantity" else "absent"
+    expected = "terminal" if unusable else "absent"
     assert (evidence["basis"], evidence["venue"]) == ("operator", expected)
     assert "closed" in await wallet_case.facts(request.client_order_id)
     with pytest.raises((LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError)):

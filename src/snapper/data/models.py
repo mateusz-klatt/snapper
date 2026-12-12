@@ -4094,7 +4094,7 @@ class LiveWalletReservation(Base):
 
 
 class LiveWalletReservationFact(Base):
-    """One append-only step: started, accepted, terminal, settled or closed."""
+    """One append-only fact: started, accepted, unusable_report, terminal, settled or closed."""
 
     __tablename__ = "live_wallet_reservation_facts"
     __table_args__ = (
