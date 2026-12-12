@@ -635,11 +635,18 @@ wallet. The total is the sum of three counts:
 3. Every reservation that is not closed.
 
 Exactly 100 EUR is allowed at the default cap. The same fill may count twice
-for a while. The order command and its reservation commit together under a
+for a while. A covered exit and the holding it sells are one exposure and count
+once. The order command and its reservation commit together under a
 database fence for the wallet, so concurrent principals and processes share
 one total. Before each send the executor takes a new account snapshot,
 repeats the check with current marks, and records a one-time send claim with
 the quantity and deadline it sends.
+
+An order is budgeted at the larger of two values: its own price, and the EUR
+mark that will value the position it opens. The cap is checked when an order is
+admitted and again when it is sent. Later price moves can take the wallet above
+100 EUR, and a market order has no price bound at Kraken, so its fill can cost
+more than the estimate.
 
 A reservation moves in these steps:
 
@@ -655,26 +662,56 @@ A reservation moves in these steps:
     balance for a cash order, or the long and short sizes of the pair for a
     margin order. Deposits of other assets, fees and later closes do not
     prevent agreement. A failed or partial read starts the count again.
+4. One pair of snapshots closes at most one filled order, the one Kraken
+    reported first, and neither snapshot serves another pair. Several filled
+    orders therefore close one after the other.
+
+A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
+pair still have to be complete and agree.
+
+When a filled order has not closed 10 minutes after Kraken's report, the notify
+sidecar sends one safety-critical alert per order to every user with
+`read:system_status`.
 
 A submit without an answer closes only when Kraken lists the client order ID
 in neither open nor closed orders, in a lookup made after the order's deadline
-plus the settlement delay. Every AddOrder carries a `deadline` 30 seconds
+plus the settlement delay. Snapper stores the first Kraken order ID it sees for
+an order, from any answer. Once it knows one, the order never closes by absence.
+Every AddOrder carries a `deadline` 30 seconds
 ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
-An exit is an order that only reduces a held spot balance or the opposite
-margin side of the same pair. It is admitted without the wallet total when the
-held quantity covers it, after every other working or unsettled exit of that
-holding is subtracted. Cash and margin do not cover each other. At the send
-boundary a cash sell or reduce-only order that is not covered is refused with
-`live_wallet_exit_not_covered`. A second exit of the same units can therefore
-be refused until the first one has settled.
+An exit is an order that can only reduce a holding: a cash sell, a margin order
+with `reduce_only` against the opposite side of the same pair, or a limit buy of
+`EUR-USD`, which pays with held USD. It is admitted without the wallet total when
+the held quantity covers it, after every other working or unsettled order that
+can use up the same holding is subtracted. Cash and margin do not cover each
+other. A margin order without `reduce_only` could open the opposite side, so it
+counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
+in full too. At the send boundary a cash sell or reduce-only order that is not
+covered is refused with `live_wallet_exit_not_covered`. A second exit of the same
+units can therefore be refused until the first one has settled.
 
-One Kraken account can back one live wallet. Snapper reads the account's
-internal identifier from Kraken with each API key and refuses a second wallet
-on the same account while the first one is live or has a counted order there.
-Rotating the API key of a wallet does not change its account.
+Selling BTC for USD swaps one counted exposure for another, because USD cash
+counts. Only a sale for EUR lowers the total.
+
+Two operating rules are not enforced across hosts:
+
+- One Kraken account backs one live wallet. Snapper reads the account's internal
+  identifier with each API key and refuses a second wallet on the same account
+  while the first one is live or has a counted order there. Two databases cannot
+  see each other.
+- All processes that submit or reconcile live orders run on one host with a
+  synchronized clock. The absence rule compares the local clock with a deadline
+  that Kraken enforces. The settlement delay is at least 30 seconds, so absence
+  never counts sooner than 30 seconds after the deadline.
+
+Rotating the API key of a wallet does not change its account. A key of another
+Kraken account is refused while orders sent to the old account are unresolved.
+Put the old key back to let them settle. If that account is unreachable, an
+administrator can release them one by one with
+`snapper live-wallet-release --old-account-unreachable`.
 
 The other refusals are `live_wallet_exposure_cap_exceeded` and
 `live_wallet_exposure_unverifiable`, which means that account evidence is
@@ -687,10 +724,11 @@ Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
 
 The remaining risk is a stale answer from Kraken. If it served the same
 outdated position in two snapshots, both requested after the settlement delay,
-the fill would stop counting too early. One order could then exceed the cap by
-at most its own per-order cap.
+one filled order would stop counting too early. Each further pair of stale
+snapshots could release one more order. The total above the cap is therefore not
+limited to one order's per-order cap. It grows with every stale pair.
 
-Migration 0081 refuses a schema downgrade while durable reservation rows exist.
+Migration 0081 refuses a schema downgrade while any of its three ledger tables has rows.
 
 The standalone `scripts/test_live_orders.py` probe requires
 `--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
