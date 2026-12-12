@@ -14,6 +14,7 @@ import asyncio
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -451,6 +452,33 @@ class TestReassertCodeReviewFixes:
         emitted.clear()
         await _feed(strategy, _OPEN_AT + timedelta(hours=1))
         assert [s.strength for s in emitted] == [0.0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("live", [True, False])
+    async def test_bounded_close_reasserts_only_on_paper(
+        self, monkeypatch: pytest.MonkeyPatch, live: bool
+    ) -> None:
+        """Treat a live bounded close as one decision while preserving paper reassertions."""
+        config = _config(reassert=True)
+        if live:
+            config.exchange = "kraken"
+            config.max_order_base_qty = 1.0
+        flat = _flat_exit()
+        flat.max_close_base_qty = Decimal("0.01")
+        strategy = _ScriptStrategy(config, [flat, None])
+        emit = AsyncMock()
+        monkeypatch.setattr(strategy, "emit_signal", emit)
+        await _feed(strategy, _OPEN_AT)
+        emit.assert_awaited_once_with(flat)
+        emit.reset_mock()
+
+        await _feed(strategy, _OPEN_AT + timedelta(hours=1))
+
+        if live:
+            emit.assert_not_awaited()
+        else:
+            emit.assert_awaited_once()
+            assert emit.call_args.args[0].max_close_base_qty == flat.max_close_base_qty
 
     @pytest.mark.asyncio
     async def test_reassert_reason_does_not_stack(self, monkeypatch: pytest.MonkeyPatch) -> None:

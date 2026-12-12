@@ -14,6 +14,7 @@ from abc import abstractmethod
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Container
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -24,6 +25,8 @@ from enum import Enum
 from enum import StrEnum
 from functools import lru_cache
 from functools import partial
+from itertools import batched
+from operator import itemgetter
 from time import monotonic
 from time import perf_counter_ns
 from time import time as wall_clock
@@ -523,6 +526,10 @@ class _CandleRepairKey:
     window_begin: datetime
 
 
+type _CandleRepairEntry = tuple[_CandleRepairKey, int | None, frozenset[datetime] | None]
+type _CandleRepairGroup = list[_CandleRepairEntry]
+
+
 @dataclass
 class _PendingCandleRepair:
     """Repair state retained until the exact synthesized replacement commits."""
@@ -536,6 +543,8 @@ class _PendingCandleRepair:
     historical_only: bool = False
     lock_deferrals: int = 0
     retry_at: float = -math.inf
+    recovery_retry_at: float = -math.inf
+    last_repair_round: int = -1
 
 
 @dataclass(frozen=True)
@@ -912,6 +921,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_write_sequence_references: dict[int, int] = {}
         self._candle_repair_output_keys: dict[int, _CandleRepairKey] = {}
         self._next_candle_repair_at: float = math.inf
+        self._candle_repair_backlog = False
+        self._candle_repair_round = 0
 
     def _initialize_completion_state(self) -> None:
         """Initialize the aggregator slot and the state of consumer-driven completion.
@@ -2055,10 +2066,26 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Returns:
             True for a lost, closed, unannounced window that is recent enough.
         """
+        return self._voided_candle_announcement_expiry(key, datetime.now(UTC)) is not None
+
+    def _voided_candle_announcement_expiry(
+        self, key: _CandleRepairKey, now: datetime
+    ) -> datetime | None:
+        """Find the announcement deadline of a closed voided window that is still recent.
+
+        Args:
+            key: Candle window to check.
+            now: UTC clock shared by the batch's priority decisions.
+
+        Returns:
+            The exclusive announcement deadline, or None outside the announcement window.
+        """
         if key not in self._voided_candle_windows:
-            return False
-        limit = min(window_seconds(key.timeframe), _RECOVERED_CANDLE_MAX_AGE_S)
-        return 0 <= self._candle_window_age_s(key, datetime.now(UTC)) < limit
+            return None
+        width = window_seconds(key.timeframe)
+        closed_at = key.window_begin + timedelta(seconds=width)
+        expires_at = closed_at + timedelta(seconds=min(width, _RECOVERED_CANDLE_MAX_AGE_S))
+        return expires_at if closed_at <= now < expires_at else None
 
     def _spawn_recovery(self, reason: str, *, require_candle_progress: bool = False) -> None:
         """Schedule a tracked liveness recovery task with deduplication.
@@ -3682,7 +3709,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if revised:
                 self._forget_candle_repair_output(pending)
                 self._set_pending_candle_repair(
-                    key, replace(pending, attempts=0, last_observed_minute_count=None)
+                    key,
+                    replace(
+                        pending,
+                        attempts=0,
+                        last_observed_minute_count=None,
+                        recovery_retry_at=-math.inf,
+                        last_repair_round=-1,
+                    ),
                 )
             self._candle_repair_event.set()
             return
@@ -3882,10 +3916,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                self._candle_repair_backlog = False
                 logger.error(f"Candle repair loop error: {e}")
 
     async def _wait_for_candle_repair(self) -> None:
-        """Debounce new work or wake directly when the earliest lock deferral expires."""
+        """Yield between ready batches and debounce signals when the queue has caught up."""
+        if self._candle_repair_backlog:
+            self._candle_repair_event.clear()
+            await asyncio.sleep(0)
+            return
         deadline = self._next_candle_repair_at
         if deadline == math.inf:
             await self._candle_repair_event.wait()
@@ -3899,25 +3938,152 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         await asyncio.sleep(_CANDLE_REPAIR_DEBOUNCE_S)
 
     async def _run_due_candle_repairs(self, exchange: MarketDataExchange) -> None:
-        """Repair every pending key whose source commit and frontier are ready.
+        """Repair ready keys, rechecking priority between recovery batches.
 
         Args:
             exchange: Exchange name for synthesized repair publication.
         """
-        groups = self._due_candle_repair_groups()
-        if not groups:
-            return
+        groups = list(self._due_candle_repair_groups().values())
+        strategy_symbols = self._candle_repair_priority_symbols()
+        if strategy_symbols is not None:
+            groups = self._next_candle_repair_batch(groups, strategy_symbols)
+        if groups:
+            await self._run_candle_repair_groups((groups,), exchange, len(groups))
+
+    def _candle_repair_priority_symbols(self) -> Container[str] | None:
+        """Return the strategy symbols for recovery batching when the venue enables it."""
+        return None
+
+    def _next_candle_repair_batch(
+        self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
+    ) -> list[_CandleRepairGroup]:
+        """Take one bounded batch from the oldest unfinished round of ready work.
+
+        A failed key can rejoin once the other ready keys have had their turn.
+        The round spans all priorities, so reeligible recoveries cannot keep
+        lower tiers from getting a turn.
+
+        Args:
+            groups: Ready repairs in their original order.
+            strategy_symbols: Native symbols read by running strategies.
+
+        Returns:
+            The next batch from the highest available priority.
+        """
+        remaining = self._untried_candle_repair_groups(groups)
+        if groups and not remaining:
+            self._candle_repair_round += 1
+            remaining = groups
+        strategy, recent, ordinary = self._prioritize_candle_repair_groups(
+            remaining, strategy_symbols
+        )
+        batch = (strategy or recent or ordinary)[:_CANDLE_REPAIR_MAX_CONCURRENCY]
+        for entries in batch:
+            for key, _, _ in entries:
+                self._pending_candle_repairs[key].last_repair_round = self._candle_repair_round
+        self._candle_repair_backlog = sum(map(len, groups)) > sum(map(len, batch))
+        return batch
+
+    def _untried_candle_repair_groups(
+        self, groups: list[_CandleRepairGroup]
+    ) -> list[_CandleRepairGroup]:
+        """Keep only the entries that have yet to run in the current round.
+
+        Args:
+            groups: Ready repairs in their original order.
+
+        Returns:
+            Nonempty groups of repairs whose turn is still pending.
+        """
+        remaining: list[_CandleRepairGroup] = []
+        for group in groups:
+            untried = [
+                entry
+                for entry in group
+                if self._pending_candle_repairs[entry[0]].last_repair_round
+                != self._candle_repair_round
+            ]
+            if untried:
+                remaining.append(untried)
+        return remaining
+
+    def _prioritize_candle_repair_groups(
+        self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
+    ) -> tuple[list[_CandleRepairGroup], list[_CandleRepairGroup], list[_CandleRepairGroup]]:
+        """Order recent voided strategy windows, other recent windows, and remaining work.
+
+        Recent recoveries are independent so they can be ordered by expiry.
+        Other entries retain their original grouping and order.
+
+        Args:
+            groups: Ready repairs in their original order.
+            strategy_symbols: Native symbols read by running strategies.
+
+        Returns:
+            The three priority tiers, with expiration ties resolved by original queue order.
+        """
+        if not self._voided_candle_windows:
+            return [], [], groups
+        now = datetime.now(UTC)
+        strategy: list[tuple[datetime, _CandleRepairEntry]] = []
+        recent: list[tuple[datetime, _CandleRepairEntry]] = []
+        ordinary: list[_CandleRepairGroup] = []
+        for group in groups:
+            remaining: _CandleRepairGroup = []
+            for entry in group:
+                key = entry[0]
+                expires_at = self._voided_candle_announcement_expiry(key, now)
+                if expires_at is None:
+                    remaining.append(entry)
+                else:
+                    priority = strategy if key.symbol in strategy_symbols else recent
+                    priority.append((expires_at, entry))
+            if remaining:
+                ordinary.append(remaining)
+        return (
+            [[entry] for _, entry in sorted(strategy, key=itemgetter(0))],
+            [[entry] for _, entry in sorted(recent, key=itemgetter(0))],
+            ordinary,
+        )
+
+    async def _run_candle_repair_groups(
+        self,
+        priorities: tuple[list[_CandleRepairGroup], ...],
+        exchange: MarketDataExchange,
+        batch_size: int,
+    ) -> None:
+        """Run the selected groups and keep the original generation through result handling.
+
+        Args:
+            priorities: Selected groups partitioned by priority.
+            exchange: Exchange name for synthesized repair publication.
+            batch_size: Maximum number of groups to schedule together.
+        """
         generations = {
             key: self._pending_candle_repairs.get(key)
-            for entries in groups.values()
+            for groups in priorities
+            for entries in groups
             for key, _sequence, _minutes in entries
         }
         semaphore = asyncio.Semaphore(_CANDLE_REPAIR_MAX_CONCURRENCY)
-        tasks = [
-            asyncio.create_task(self._repair_candle_group(entries, exchange, semaphore))
-            for entries in groups.values()
-        ]
-        results_by_group = await asyncio.gather(*tasks)
+        for groups in priorities:
+            for batch in batched(groups, batch_size, strict=False):
+                results = await asyncio.gather(
+                    *(self._repair_candle_group(entries, exchange, semaphore) for entries in batch)
+                )
+                self._apply_candle_repair_results(results, generations)
+
+    def _apply_candle_repair_results(
+        self,
+        results_by_group: list[list[_CandleRepairResult]],
+        generations: dict[_CandleRepairKey, _PendingCandleRepair | None],
+    ) -> None:
+        """Apply repair outcomes only to the generation selected for that attempt.
+
+        Args:
+            results_by_group: Outcomes of the completed repair groups.
+            generations: Pending objects at the time the groups were selected.
+        """
         retry = False
         for results in results_by_group:
             for result in results:
@@ -3981,6 +4147,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     ) -> bool:
         """Record a failed repair attempt and decide whether it may retry.
 
+        Event-driven retries normally wait through the debounce. During a
+        ready backlog, set that delay on the failed key so other repairs can
+        keep moving without spending the failed key's remaining attempts early.
+
         Args:
             key: Repair key that failed to produce a candle.
             required_sequence: Correction sequence used by the failed attempt,
@@ -3994,8 +4164,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if pending is None or pending.required_sequence != required_sequence:
             return False
         if self._voided_candle_window_is_current(key):
-            pending.retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
-            self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
+            pending.recovery_retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
+            self._next_candle_repair_at = min(
+                self._next_candle_repair_at, pending.recovery_retry_at
+            )
             return False
         pending.attempts += 1
         max_attempts = (
@@ -4004,6 +4176,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             else _CANDLE_REPAIR_MAX_ATTEMPTS
         )
         if pending.attempts < max_attempts:
+            if self._candle_repair_backlog:
+                pending.retry_at = monotonic() + _CANDLE_REPAIR_DEBOUNCE_S
             return True
         self._drop_pending_candle_repair(key)
         self._cleanup_committed_candle_write_sequence(required_sequence)
@@ -4037,7 +4211,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         if not self._pending_candle_repairs:
             return
-        await self._run_due_candle_repairs(exchange)
+        groups = list(self._due_candle_repair_groups().values())
+        strategy_symbols = self._candle_repair_priority_symbols()
+        priorities = (
+            (groups,)
+            if strategy_symbols is None
+            else self._prioritize_candle_repair_groups(groups, strategy_symbols)
+        )
+        await self._run_candle_repair_groups(priorities, exchange, _CANDLE_REPAIR_MAX_CONCURRENCY)
 
     def _abandon_remaining_candle_repairs(self) -> None:
         """Log and clear repair state that cannot be completed on shutdown."""
@@ -4060,26 +4241,23 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
     def _due_candle_repair_groups(
         self,
-    ) -> dict[
-        tuple[str, datetime], list[tuple[_CandleRepairKey, int | None, frozenset[datetime] | None]]
-    ]:
+    ) -> dict[tuple[str, datetime], _CandleRepairGroup]:
         """Collect repair keys whose writer sequence and frontier are ready.
 
         Returns:
             Pending repair entries grouped by native symbol and window start.
         """
+        self._candle_repair_backlog = False
         self._next_candle_repair_at = math.inf
         aggregator = self._candle_aggregator
         if aggregator is None:
             return {}
-        groups: dict[
-            tuple[str, datetime],
-            list[tuple[_CandleRepairKey, int | None, frozenset[datetime] | None]],
-        ] = {}
+        groups: dict[tuple[str, datetime], _CandleRepairGroup] = {}
         now = monotonic()
         for key, pending in self._pending_candle_repairs.items():
-            if pending.retry_at > now:
-                self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
+            retry_at = max(pending.retry_at, pending.recovery_retry_at)
+            if retry_at > now:
+                self._next_candle_repair_at = min(self._next_candle_repair_at, retry_at)
                 continue
             if pending.output_sequence is not None:
                 continue
@@ -4124,7 +4302,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
     async def _repair_candle_group(
         self,
-        entries: list[tuple[_CandleRepairKey, int | None, frozenset[datetime] | None]],
+        entries: _CandleRepairGroup,
         exchange: MarketDataExchange,
         semaphore: asyncio.Semaphore,
     ) -> list[_CandleRepairResult]:

@@ -280,10 +280,14 @@ class ValidatedSubscriber:
     def has_pending(self) -> bool:
         """Report whether a received message is still waiting to be read.
 
+        Reads the events through the asyncio socket's own ``get``. The
+        inherited ``getsockopt`` consumes the wake-up without rescheduling it,
+        which can stall a receive that is waiting in another task.
+
         Returns:
             True while the reader is behind its own receive queue.
         """
-        return bool(int(self._socket.getsockopt(zmq.EVENTS)) & zmq.POLLIN)
+        return bool(int(self._socket.get(zmq.EVENTS)) & zmq.POLLIN)
 
     def close(self) -> None:
         """Close the underlying socket."""

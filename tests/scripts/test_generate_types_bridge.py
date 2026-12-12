@@ -289,6 +289,11 @@ class TestBridgeRenderClass:
         block = _bridge_render_class("WSAuthFailedResponse", WSAuthFailedResponse, envelope_fields)
         assert "readonly reason: string | null;" in block
 
+    def test_signal_close_maximum_is_omittable_on_the_wire(self, tmp_path: Path) -> None:
+        """Generated consumers accept both old and bounded signal frames."""
+        content = generate_bridge_wire_contract(tmp_path / "wire-contract.ts", tmp_path)
+        assert "readonly max_close_base_qty?: string | null;" in content
+
     def test_jsonobject_field_emits_record_unknown(self) -> None:
         """JsonObject Pydantic fields emit as ``Readonly<Record<string, unknown>>``."""
         envelope_fields, _ = _bridge_envelope_spec()
