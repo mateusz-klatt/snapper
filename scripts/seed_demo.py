@@ -1066,9 +1066,9 @@ def _seed_demo_alerts_for_user(
 ) -> int:
     """Insert one realistic alert per ``AlertType`` for the given user.
 
-    Seven rows total (one per ``AlertType`` literal): order_fill_full,
+    Eight rows total (one per ``AlertType`` literal): order_fill_full,
     order_rejected, order_unknown, position_stop_loss_fired,
-    margin_warning, critical_system_error, drift. Spaced by 30 minutes so
+    margin_warning, critical_system_error, drift, live_halt_latched. Spaced by 30 minutes so
     the iOS Alerts tab renders chronologically. Returns the count
     inserted.
     """
@@ -1161,6 +1161,14 @@ def _seed_demo_alerts_for_user(
                 "mode": "live",
                 "mismatch_count": 3,
             },
+        ),
+        (
+            "live_halt_latched",
+            "high",
+            True,
+            "Live trading stopped",
+            "The live halt was latched: demo stop. Working live orders are being cancelled.",
+            {"episode_id": str(uuid7()), "reason": "demo stop", "actor_kind": "owner"},
         ),
     ]
     for offset, (alert_type, priority, critical, title, body, payload) in enumerate(alerts):

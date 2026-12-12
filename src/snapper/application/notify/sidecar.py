@@ -53,6 +53,7 @@ from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.portfolio_drift_paging import PORTFOLIO_DRIFT_ALERT_TYPE
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
@@ -343,6 +344,9 @@ class NotifySidecar(RegisterableProcess):
                 emit_alert_row=self._persist_and_fanout_row,
             )
         )
+        self._live_halt_paging_scanner = LiveHaltPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -374,6 +378,7 @@ class NotifySidecar(RegisterableProcess):
             self._subscriber.subscribe("admin.user_deactivated")
             self._subscriber.subscribe("admin.membership_revoked")
             await self._drain_outbox(self._clock())
+            await self._live_halt_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -457,11 +462,13 @@ class NotifySidecar(RegisterableProcess):
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 primary = self._retain_failure(primary, result, "worker")
         scanner_results = await asyncio.gather(
-            self._portfolio_drift_recovery_scanner.stop(), return_exceptions=True
+            self._portfolio_drift_recovery_scanner.stop(),
+            self._live_halt_paging_scanner.stop(),
+            return_exceptions=True,
         )
-        scanner_failure = scanner_results[0]
-        if isinstance(scanner_failure, BaseException):
-            primary = self._retain_failure(primary, scanner_failure, "scanner")
+        for scanner_failure in scanner_results:
+            if isinstance(scanner_failure, BaseException):
+                primary = self._retain_failure(primary, scanner_failure, "scanner")
         return primary
 
     @staticmethod

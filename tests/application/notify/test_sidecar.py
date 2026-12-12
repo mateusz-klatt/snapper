@@ -32,6 +32,7 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
+from snapper.application.notify import live_halt_paging
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import _map_result
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
@@ -49,9 +50,12 @@ from snapper.application.notify.sidecar import _is_pg_serialization_failure
 from snapper.application.notify.sidecar import _OutageDelay
 from snapper.application.notify.sidecar import _PrefetchedBatchCaches
 from snapper.application.notify.sidecar import _priority_to_apns
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
 from snapper.core.json_types import JsonObject
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
+from snapper.data.models import AlertEvent
 from snapper.data.models import NotificationDevice
 from snapper.data.models import User
 from snapper.data.repository import Repository
@@ -1659,6 +1663,53 @@ class TestSidecarStart:
 
         scanner.start.assert_awaited_once()
         assert scanner.stop.await_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_live_halt_page_is_stored_by_the_running_sidecar(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stop from any source reaches the owner through the normal alert path.
+
+        Given: A trigger that only committed the latch, and one recipient.
+        When: The sidecar starts.
+        Then: It stores one safety-critical alert and stops the scanner on exit.
+        """
+        async with repo.session() as session:
+            await latch_live_halt(session, "Drawdown", LiveHaltActor("system", "dd", "system"))
+            await session.commit()
+        monkeypatch.setattr(
+            live_halt_paging,
+            "resolve_live_halt_recipients",
+            AsyncMock(return_value={"user-1": None}),
+        )
+        sidecar, _ = _make_sidecar(repo)
+        stored = asyncio.Event()
+        persist = sidecar._live_halt_paging_scanner._emit_alert_row
+
+        async def observed(row: AlertEventInsertRow, now: datetime) -> None:
+            """Run the real persistence path and signal its completion."""
+            await persist(row, now)
+            stored.set()
+
+        async def _blocks_forever() -> tuple[str, bytes]:
+            """Keep the receive loop alive until the test stops the process."""
+            await asyncio.sleep(3600)
+            return ("", b"")
+
+        monkeypatch.setattr(sidecar._live_halt_paging_scanner, "_emit_alert_row", observed)
+        sidecar._subscriber.recv_multipart = _blocks_forever
+        task = asyncio.create_task(sidecar.start())
+        await asyncio.wait_for(stored.wait(), timeout=5.0)
+        await sidecar.stop()
+        await asyncio.wait_for(task, timeout=2.0)
+        async with repo.session() as session:
+            alert = (
+                await session.scalars(
+                    select(AlertEvent).where(AlertEvent.alert_type == "live_halt_latched")
+                )
+            ).one()
+        assert alert.is_safety_critical and alert.user_public_id == "user-1"
+        assert sidecar._live_halt_paging_scanner._loop_task is None
 
     @pytest.mark.asyncio
     async def test_start_subscribes_registry_prefixes(
