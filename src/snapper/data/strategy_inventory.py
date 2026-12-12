@@ -16,9 +16,12 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import exists
+from sqlalchemy import func
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql import Subquery
 
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import AiReview
@@ -110,6 +113,21 @@ def _exact(value: str | None, fallback: float) -> Decimal:
     return Decimal(str(fallback) if value is None else value)
 
 
+def _rank_versions(model: type[Instrument] | type[Symbol]) -> Subquery:
+    """Rank catalog versions newest first, including closed rows.
+
+    Args:
+        model: The catalog model to rank.
+
+    Returns:
+        Catalog rows with a version rank within each public identity.
+    """
+    rank = func.row_number().over(
+        partition_by=model.public_id, order_by=(model.timestamp.desc(), model.id.desc())
+    )
+    return select(model, rank.label("version_rank")).subquery()
+
+
 async def load_open_owned_quantity(
     session: AsyncSession, scope: StrategyInventoryScope, as_of: datetime
 ) -> Decimal:
@@ -126,14 +144,24 @@ async def load_open_owned_quantity(
     Raises:
         sqlalchemy.exc.NoResultFound: The traded instrument is not registered.
     """
+    instrument_versions = _rank_versions(Instrument)
+    symbol_versions = _rank_versions(Symbol)
+    instrument = aliased(Instrument, instrument_versions)
+    symbol = aliased(Symbol, symbol_versions)
+    latest_versions = (
+        instrument_versions.c.version_rank == 1,
+        symbol_versions.c.version_rank == 1,
+    )
     asset = (
         await session.execute(
-            select(Symbol.base)
-            .join(Instrument, Instrument.symbol_public_id == Symbol.public_id)
+            select(symbol.base)
+            .join(instrument, instrument.symbol_public_id == symbol.public_id)
             .where(
-                Instrument.exchange == scope.exchange,
-                Symbol.native_symbol == scope.instrument,
+                *latest_versions,
+                instrument.exchange == scope.exchange,
+                symbol.native_symbol == scope.instrument,
             )
+            .order_by(symbol.timestamp.desc(), symbol.id.desc())
             .limit(1)
         )
     ).scalar_one()
@@ -150,16 +178,17 @@ async def load_open_owned_quantity(
     )
     annulled = exists().where(ExecutionAnnulment.target_execution_public_id == Execution.public_id)
     result = await session.execute(
-        select(Execution, Symbol.base, Symbol.native_symbol, is_own)
+        select(Execution, symbol.base, symbol.native_symbol, is_own)
         .join(Order, Order.public_id == Execution.order_public_id)
-        .join(Instrument, Instrument.public_id == Order.instrument_public_id)
-        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .join(instrument, instrument.public_id == Order.instrument_public_id)
+        .join(symbol, symbol.public_id == instrument.symbol_public_id)
         .where(
+            *latest_versions,
             Execution.wallet_public_id == scope.wallet_public_id,
             Execution.exchange == scope.exchange,
             Execution.mode == "live",
             *where_active(Order, as_of),
-            or_(Symbol.base == asset, Symbol.quote == asset),
+            or_(symbol.base == asset, symbol.quote == asset),
             ~annulled,
         )
         .order_by(Execution.scope_sequence)

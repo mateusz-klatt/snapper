@@ -44,6 +44,8 @@ from snapper.strategies.heartbeat_consult import DEFAULT_CONSULT_DEADLINE_SECOND
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_ENTRY_NOTIONAL
 from snapper.strategies.heartbeat_consult_live import DEFAULT_MAX_HOLD_HOURS
 from snapper.strategies.heartbeat_consult_live import DEFAULT_STOP_LOSS_PCT
+from snapper.strategies.heartbeat_consult_live import ENTRY_SETTLE_GRACE
+from snapper.strategies.heartbeat_consult_live import EXIT_ALERT_ATTEMPTS
 from snapper.strategies.heartbeat_consult_live import Degradation
 from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
 from snapper.strategies.heartbeat_consult_live import _int_param
@@ -1035,29 +1037,68 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.reasons()[-1] == "unmanaged position"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("seen_filled", [True, False])
+    @pytest.mark.parametrize("position_returns", [True, False])
     async def test_recorded_fill_without_position_row_is_flattened(
-        self, monkeypatch: pytest.MonkeyPatch, seen_filled: bool
+        self, monkeypatch: pytest.MonkeyPatch, position_returns: bool
     ) -> None:
         """Verify a lost position row does not end tracking.
 
         Given: An entry whose fill is recorded while the wallet reads empty,
-        When: Guard passes run past the grace and the fills then net to zero,
-        Then: Flat targets repeat until the recorded quantity is gone.
+        When: The retry budget is exhausted and the position either returns
+            or the fills net to zero,
+        Then: Tracking blocks entries while records disagree, exits resume
+            for a visible lot, and tracking ends when the record clears.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
-        await harness.enter(fill=seen_filled)
+        await harness.enter(fill=position_returns)
         harness.wallet.positions = []
         harness.wallet.owned = _LOT
         harness.age_entry(timedelta(minutes=10))
-        await harness.check()
-        await harness.check()
-        assert harness.strengths() == [_LOT, 0.0, 0.0]
+        for _ in range(EXIT_ALERT_ATTEMPTS):
+            await harness.check()
+        assert harness.strengths() == [_LOT, *([0.0] * EXIT_ALERT_ATTEMPTS)]
         assert harness.reasons()[-1] == "recorded fill without a position"
+        await harness.feed(1)
+        await harness.check()
+        assert harness.emit.await_count == 1 + EXIT_ALERT_ATTEMPTS
+        assert harness.consult.await_count == 1
+        assert harness.strategy.in_position
+        assert harness.strategy.degraded_code == "position_unguarded"
+        assert "reconcile" in str(harness.strategy.degraded_reason).lower()
+        if position_returns:
+            harness.wallet.hold()
+            await harness.check()
+            assert harness.emit.await_count == 2 + EXIT_ALERT_ATTEMPTS
+            assert harness.strategy.degraded_code == "exit_unsettled"
+            harness.wallet.positions = []
         harness.wallet.owned = 0.0
+        emitted = harness.emit.await_count
         await harness.check()
         assert not harness.strategy.in_position
-        assert harness.emit.await_count == 3
+        assert harness.emit.await_count == emitted
+        assert harness.strategy.degraded_code is None
+
+    @pytest.mark.asyncio
+    async def test_stale_order_without_a_fill_is_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify an order alone cannot block new entries silently.
+
+        Given: A tracked entry with an open order, zero quantity and no fills,
+        When: The order remains open past the entry settle grace,
+        Then: The guard reports foreign inventory and blocks new entries.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter(fill=False)
+        harness.wallet.order()
+        await harness.check()
+        assert harness.strategy.degraded_code is None
+        harness.age_entry(ENTRY_SETTLE_GRACE)
+        await harness.feed(1)
+        assert harness.strategy.degraded_code == "foreign_inventory"
+        assert "open order" in str(harness.strategy.degraded_reason)
+        assert harness.consult.await_count == 1
+        assert harness.strengths() == [_LOT]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("owned", [0.0, _LOT / 2])
@@ -1106,8 +1147,8 @@ class TestHeartbeatConsultLiveGuard:
         """Verify no flat target goes out before the entry is known to be filled.
 
         Given: An entry still on its way while the price drops through the stop,
-        When: Guard passes run before and after its fill is recorded,
-        Then: Only the later pass emits the exit.
+        When: Guard passes run before and after its fill is recorded and the price recovers,
+        Then: The later pass emits the latched stop.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter(fill=False)
@@ -1115,30 +1156,70 @@ class TestHeartbeatConsultLiveGuard:
         await harness.check()
         assert harness.strategy.in_position
         assert harness.strengths() == [_LOT]
+        harness.wallet.price = _ENTRY_CLOSE
         harness.wallet.owned = _LOT
         await harness.check()
         assert harness.strengths() == [_LOT, 0.0]
+        assert harness.reasons()[-1] == "stop loss 3.0%"
 
     @pytest.mark.asyncio
-    async def test_restart_recovers_a_recorded_fill_without_a_position(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("wallet_unreadable", [True, False])
+    async def test_crossed_stop_is_latched_while_exit_is_blocked(
+        self, monkeypatch: pytest.MonkeyPatch, wallet_unreadable: bool
+    ) -> None:
+        """Verify the stop survives recovery while the position cannot be sold.
+
+        Given: A tracked lot whose inventory is unreadable or whose fill is unproven,
+        When: The price crosses the stop and recovers before the inventory clears,
+        Then: Each pass reads the price once, and only the cleared pass emits a flat target.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        latest = AsyncMock(wraps=harness.strategy._latest_price)
+        monkeypatch.setattr(harness.strategy, "_latest_price", latest)
+        if wallet_unreadable:
+            harness.wallet.error = RuntimeError("db down")
+        else:
+            harness.wallet.owned = 0.0
+        harness.wallet.price = 48000.0
+        await harness.check()
+        latest.assert_awaited_once()
+        assert harness.strengths() == [_LOT]
+        harness.wallet.price = _ENTRY_CLOSE
+        harness.wallet.error = None
+        harness.wallet.owned = _LOT
+        await harness.check()
+        assert latest.await_count == 2
+        assert harness.strengths() == [_LOT, 0.0]
+        assert harness.reasons()[-1] == "stop loss 3.0%"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("position_present", [True, False])
+    async def test_restart_recovers_a_recorded_fill_with_a_working_order(
+        self, monkeypatch: pytest.MonkeyPatch, position_present: bool
     ) -> None:
         """Verify a restart does not forget a fill whose position row is missing.
 
-        Given: A fresh strategy, an empty wallet and a recorded open fill,
-        When: A working order is still listed, then gone, then the fills net out,
-        Then: No consult starts, the exit goes out once the order is gone, and
-            the strategy is ready again at the end.
+        Given: A fresh strategy with a recorded open fill and a working order,
+        When: The guard runs with or without a visible position,
+        Then: It adopts the lot immediately and sends the exit, with no consult.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         harness.wallet.owned = _LOT
         harness.wallet.order()
+        if position_present:
+            harness.wallet.hold()
         await harness.feed(0)
-        assert not harness.strategy.in_position
+        assert harness.strategy.in_position
+        expected = "unmanaged position" if position_present else "recorded fill without a position"
+        assert harness.reasons() == [expected]
+        if position_present:
+            for _ in range(EXIT_ALERT_ATTEMPTS):
+                await harness.check()
+            assert harness.strategy.degraded_code == "exit_unsettled"
         harness.wallet.orders = []
-        await harness.feed(1)
-        assert harness.reasons() == ["recorded fill without a position"]
         harness.consult.assert_not_awaited()
+        harness.wallet.positions = []
         harness.wallet.owned = 0.0
         await harness.check()
         assert not harness.strategy.in_position

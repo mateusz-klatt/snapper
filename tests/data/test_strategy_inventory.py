@@ -9,6 +9,7 @@ from uuid import uuid7
 
 import pytest
 
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiReview
 from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
@@ -78,11 +79,35 @@ class _Ledger:
         """Return the provenance columns shared by temporal rows."""
         return {"session_id": str(uuid7()), "sequence_id": self.sequence, "timestamp": _AT}
 
-    async def instrument(self, native_symbol: str) -> str:
-        """Insert one Kraken instrument and return its identity."""
+    async def instrument(
+        self, native_symbol: str, *, previous_base: str | None = None, retired: bool = False
+    ) -> str:
+        """Insert a Kraken pair with optional historical versions and retirement."""
         symbol_id, instrument_id = str(uuid7()), str(uuid7())
         base, quote = native_symbol.split("-")
+        version_at = _AT - timedelta(days=1)
         async with self.repo.session() as session:
+            if previous_base is not None:
+                session.add(
+                    Symbol(
+                        public_id=symbol_id,
+                        native_symbol=native_symbol,
+                        base=previous_base,
+                        quote=quote,
+                        created_at=version_at,
+                        known_to=_AT,
+                        **(self.stamp() | {"timestamp": version_at}),
+                    )
+                )
+                session.add(
+                    Instrument(
+                        public_id=instrument_id,
+                        symbol_public_id=symbol_id,
+                        exchange="kraken",
+                        known_to=_AT,
+                        **(self.stamp() | {"timestamp": version_at}),
+                    )
+                )
             session.add(
                 Symbol(
                     public_id=symbol_id,
@@ -90,6 +115,7 @@ class _Ledger:
                     base=base,
                     quote=quote,
                     created_at=_AT,
+                    known_to=_AT + timedelta(days=1) if retired else KNOWN_TO_MAX,
                     **self.stamp(),
                 )
             )
@@ -264,6 +290,34 @@ async def test_only_reviewed_unsold_fills_count(tmp_path: Path) -> None:
         assert await ledger.owned() == _LOT
         await ledger.fill(btc, "sell")
         assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("previous_base", "traded_retired"), [("BTC", False), ("XBT", True)])
+async def test_only_latest_pair_versions_count(
+    tmp_path: Path, previous_base: str, traded_retired: bool
+) -> None:
+    """Verify versioned catalog rows cannot distort the open lot.
+
+    Given: Two versions each of the traded symbol and instrument, and a
+        retired BTC-USD symbol whose newest version identifies BTC,
+    When: An owned buy and then a partial sale on the retired pair are read,
+    Then: The buy counts once, even if its own symbol is retired, and the sale reduces it.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'versions.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        btc = await ledger.instrument(
+            "BTC-EUR", previous_base=previous_base, retired=traded_retired
+        )
+        retired = await ledger.instrument("BTC-USD", previous_base="XBT", retired=True)
+        await ledger.fill(btc, strategy=ledger.scope.strategy_public_id)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(retired, "sell", size_decimal="0.0001")
+        assert await ledger.owned() == Decimal("0.0003")
     finally:
         await repo.engine.dispose()
 
