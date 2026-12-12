@@ -1367,7 +1367,7 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
     Given: known in-memory shards for multiple executor scopes,
     When: a kraken executor heartbeat recommends a venue-health halt,
     Then: only the matching real shard is halted, one reachable heartbeat is
-        not enough to release it, and a reported recovery is.
+        not enough to release it, and a sustained recovery is.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -1414,10 +1414,14 @@ def test_executor_heartbeat_halts_known_real_shards(monkeypatch: pytest.MonkeyPa
     assert coord._unhealthy_executor_scopes == {"kraken:legacy"}
     assert coord.trade_service.is_halted("kraken.BTC-USD.live") is True
     recovered = healthy.model_copy(update={"sequence": 3, "meta": {"venue_health_recovered": True}})
-    coord._handle_executor_heartbeat(
-        "system.heartbeats.executor.kraken",
-        recovered.to_json().encode("utf-8"),
-    )
+    clock = iter(float(second) for second in range(0, 12, 2))
+    monkeypatch.setattr(trader_module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    for _ in range(6):
+        assert coord.trade_service.is_halted("kraken.BTC-USD.live") is True
+        coord._handle_executor_heartbeat(
+            "system.heartbeats.executor.kraken",
+            recovered.to_json().encode("utf-8"),
+        )
     assert coord._unhealthy_executor_scopes == set()
     assert coord.trade_service.is_halted("kraken.BTC-USD.live") is False
 
@@ -1448,10 +1452,13 @@ def test_venue_recovery_releases_only_its_own_halt(monkeypatch: pytest.MonkeyPat
         lag_ms=0,
         meta={"venue_health_recovered": True},
     )
-    coord._handle_executor_heartbeat(
-        "system.heartbeats.executor.kraken.aaaaaaaaaaaa",
-        recovered.to_json().encode("utf-8"),
-    )
+    clock = iter(float(second) for second in range(0, 12, 2))
+    monkeypatch.setattr(trader_module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    for _ in range(6):
+        coord._handle_executor_heartbeat(
+            "system.heartbeats.executor.kraken.aaaaaaaaaaaa",
+            recovered.to_json().encode("utf-8"),
+        )
     assert service.shard_halt_reasons_with_prefix("") == [
         (shared, "operator"),
         (other, "venue-health:kraken:aaaaaaaaaaaab"),
@@ -1461,32 +1468,33 @@ def test_venue_recovery_releases_only_its_own_halt(monkeypatch: pytest.MonkeyPat
     assert service.is_halted(shared) is False
 
 
-def test_executor_heartbeats_apply_in_session_order_without_clocks(
+def test_venue_halt_is_released_only_by_sustained_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only the newest frame of the current executor session moves the halt.
+    """Old or reordered frames cannot release a venue halt.
 
-    Given: Frames whose timestamps are skewed or have no timezone,
-    When: They arrive repeated, reordered, from a retired session, from the
-        launcher and from a restarted executor,
-    Then: Sequence and session alone decide which of them apply.
+    Given: Frames whose own timestamps are skewed or have no timezone,
+    When: Recovery arrives in a burst, from two sessions in turn, around a
+        corrective halt and a stall, then from one session for ten seconds,
+    Then: Every halt applies at once and only the sustained recovery ends it.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
     shard = "kraken.BTC-USD.live"
     coord.trade_service.get_position(shard)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(trader_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
 
-    def _halted_after(
-        session: str, sequence: int, meta: JsonObject, sent: datetime | None = None
-    ) -> bool:
+    def _halted_after(at: float, session: str, meta: JsonObject, sent: datetime) -> bool:
         """Deliver one frame and return whether the shard is halted."""
+        clock.now = at
         frame = HeartbeatData(
             public_id="hb",
-            timestamp=sent or datetime.now(UTC),
+            timestamp=sent,
             session_id=session,
-            sequence_id=sequence,
+            sequence_id=1,
             component="executor.kraken",
-            sequence=sequence,
+            sequence=1,
             status="healthy",
             lag_ms=0,
             meta=meta,
@@ -1499,17 +1507,20 @@ def test_executor_heartbeats_apply_in_session_order_without_clocks(
     halt: JsonObject = {"venue_health_halt_recommended": True, "venue_health_recovered": False}
     recovery: JsonObject = {"venue_health_recovered": True}
     ahead = datetime.now(UTC) + timedelta(minutes=10)
-    behind = datetime.now(UTC) - timedelta(minutes=10)
-    assert _halted_after("first", 20, halt) is True
-    assert _halted_after("first", 19, recovery) is True
-    assert _halted_after("first", 20, recovery) is True
-    assert _halted_after("first", 21, recovery, ahead) is False
-    assert _halted_after("first", 20, halt) is False
-    assert _halted_after("launcher", 1, {"parked": True}) is False
-    assert _halted_after("first", 22, halt, behind) is True
-    assert _halted_after("second", 1, recovery, behind) is False
-    assert _halted_after("first", 99, halt, ahead) is False
-    assert _halted_after("second", 2, halt, datetime(2024, 1, 1)) is True
+    naive = datetime(2024, 1, 1)
+    assert _halted_after(100.0, "new", halt, naive) is True
+    for at in (100.1, 100.2, 103.0, 106.0, 109.0):
+        assert _halted_after(at, "new", recovery, ahead) is True
+    assert _halted_after(109.5, "old", recovery, naive) is True
+    for at in (110.0, 113.0, 116.0, 119.0):
+        assert _halted_after(at, "new", recovery, ahead) is True
+    assert _halted_after(119.5, "new", halt, naive) is True
+    assert _halted_after(120.0, "new", recovery, ahead) is True
+    for at in (135.0, 138.0, 141.0, 144.0):
+        assert _halted_after(at, "new", recovery, naive) is True
+    assert _halted_after(144.5, "launcher", {"parked": True}, ahead) is True
+    assert _halted_after(145.0, "new", recovery, naive) is False
+    assert _halted_after(145.1, "old", halt, naive) is True
 
 
 def test_executor_heartbeat_ignores_invalid_frames(monkeypatch: pytest.MonkeyPatch) -> None:

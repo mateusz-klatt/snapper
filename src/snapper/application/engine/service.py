@@ -24,6 +24,7 @@ from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.oneshot_roundtrip import workflow
+from snapper.application.oneshot_roundtrip.constants import projection_matches
 from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
@@ -1655,7 +1656,7 @@ class TradingEngineService:
     ) -> Decimal | None:
         """Resolve the current engine position in base-asset units."""
         if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
-            return self._live_sizing_position(Decimal(str(position)), desired_decimal)
+            return self._live_sizing_position(Decimal(str(position)), desired_decimal, policy)
         resolved, code, message = self._resolve_live_spec()
         if resolved is None:
             self.last_sizing_refusal_reason = code
@@ -1663,7 +1664,7 @@ class TradingEngineService:
             return None
         self.portfolio.set_contract_multiplier(self.instrument, float(resolved.contract_size))
         return self._live_sizing_position(
-            Decimal(str(position)) * resolved.contract_size, desired_decimal
+            Decimal(str(position)) * resolved.contract_size, desired_decimal, policy
         )
 
     def _resolve_live_target_decimal(
@@ -1728,18 +1729,25 @@ class TradingEngineService:
             peak,
         )
 
-    def _live_sizing_position(self, projected: Decimal, desired_decimal: Decimal) -> Decimal:
+    def _live_sizing_position(
+        self,
+        projected: Decimal,
+        desired_decimal: Decimal,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> Decimal:
         """Recover whole venue lots from float noise when sizing a live close.
 
         The projection is a float sum of fills. One bit below a whole lot would
         floor the close one lot short and leave dust, or refuse a futures close
         as fractional. Only a difference of a few units in the last place of
         the float counts as noise, so a real remainder, such as one left by a
-        base-asset fee, is never rounded up.
+        base-asset fee, is never rounded up. A one-shot close may differ by
+        more, because its journal then checks the size against proven fills.
 
         Args:
             projected: Projected position in base-asset units.
             desired_decimal: Signed target position.
+            policy: Policy of the strategy that closes, when known.
 
         Returns:
             The whole-lot position for a flat target, otherwise the projection.
@@ -1750,6 +1758,8 @@ class TradingEngineService:
         if lot is None:
             return projected
         nearest = (projected / lot).to_integral_value() * lot
+        if policy is not None and policy.registry_name == "oneshot_roundtrip":
+            return nearest if projection_matches(projected, nearest) else projected
         noise = min(Decimal(ulp(float(nearest))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
         return nearest if abs(projected - nearest) <= noise else projected
 

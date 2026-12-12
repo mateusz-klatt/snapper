@@ -1949,6 +1949,28 @@ def test_coarse_lot_close_never_exceeds_a_base_fee_remainder() -> None:
     assert prepared.quantity.base_amount == Decimal("2992.38414")
 
 
+@pytest.mark.parametrize(
+    ("registry_name", "sold"),
+    [("oneshot_roundtrip", "0.00023777"), ("wp4_strategy", "0.00023776")],
+)
+def test_fragmented_fills_close_fully_only_for_the_journaled_one_shot(
+    registry_name: str, sold: str
+) -> None:
+    """Verify summation error over many fills does not shorten a one-shot close.
+
+    Given: A position summed as floats from 31 fills of 0.00000767,
+    When: The one-shot round trip or another strategy asks for flat,
+    Then: The one-shot sells every lot, since its journal checks the size, and
+        the other strategy stays within the projected position.
+    """
+    engine = _spot_engine()
+    for _ in range(31):
+        engine.position_qty += 0.00000767
+    prepared = engine.prepare_desired_units(0.0, 45000.0, _policy(registry_name=registry_name))
+    assert prepared is not None and isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.base_amount == Decimal(sold)
+
+
 def test_futures_close_is_not_fractional_because_of_float_noise() -> None:
     """Verify float noise does not turn a futures close into a fractional one.
 

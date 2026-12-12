@@ -156,8 +156,19 @@ from snapper.messaging.topics.builders import parse_signal_topic
 
 _bootstrap_settings = get_bootstrap_settings()
 
-_VENUE_HEALTH_META_KEYS = frozenset({"venue_health_halt_recommended", "venue_health_recovered"})
-"""Keys only a real executor sends; the launcher's frames for a parked one lack them."""
+_VENUE_RECOVERY_HOLD_SECONDS = 10.0
+"""How long one executor session must keep reporting recovery before a release.
+
+Executors send a heartbeat every second by default. Buffered old frames arrive
+in a burst, so they cannot span this time.
+"""
+
+_VENUE_RECOVERY_MAX_GAP_SECONDS = 3.0
+"""Longest silence between two claims before the wait starts again.
+
+Without it, one claim before a stall and one buffered behind it would look
+like a long recovery.
+"""
 
 _RECOVERY_MAX_ATTEMPTS = 3
 _REARM_RETIRED_CIDS_MAX = 10_000
@@ -442,7 +453,7 @@ class TraderCoordinator(RegisterableProcess):
         self._rearm_retired_cids: OrderedDict[str, None] = OrderedDict()
         self._wallet_short_to_id: dict[str, str] = {}
         self._unhealthy_executor_scopes: set[str] = set()
-        self._executor_heartbeat_marks: dict[str, dict[str, int]] = {}
+        self._venue_recovery_claims: dict[str, tuple[str, float, float]] = {}
         self._ownership: ShardOwnership | None = None
         self._caps_enforcer: TradingCapsEnforcer | None = None
 
@@ -7600,42 +7611,39 @@ class TraderCoordinator(RegisterableProcess):
             logger.warning(f"ZMQTrader: invalid executor heartbeat payload on {topic}: {exc}")
             return
         scope = self._executor_health_scope(exchange, wallet_short)
-        if not _VENUE_HEALTH_META_KEYS & heartbeat.meta.keys():
-            return
-        if self._is_superseded_heartbeat(scope, heartbeat):
-            logger.warning(f"ZMQTrader: out-of-order executor heartbeat ignored for {scope}")
-            return
         if heartbeat.meta.get("venue_health_halt_recommended") is True:
+            self._venue_recovery_claims.pop(scope, None)
             self._unhealthy_executor_scopes.add(scope)
             self._halt_known_executor_scope_shards(
                 exchange, wallet_short, self._venue_health_reason(scope)
             )
             return
-        if heartbeat.meta.get("venue_health_recovered") is True:
+        if heartbeat.meta.get("venue_health_recovered") is True and self._is_recovery_sustained(
+            scope, heartbeat.session_id
+        ):
             self._unhealthy_executor_scopes.discard(scope)
             self._release_venue_health_halts(self._venue_health_reason(scope))
 
-    def _is_superseded_heartbeat(self, scope: str, heartbeat: HeartbeatData) -> bool:
-        """Accept one scope's heartbeats in order and report the rest.
+    def _is_recovery_sustained(self, scope: str, session_id: str) -> bool:
+        """Report whether one session has claimed recovery for long enough.
 
-        The order comes from sequences and sessions, never from clocks. Within
-        a session the sequence must grow. A session seen for the first time is
-        a restarted executor and takes over, which retires the earlier ones.
+        A halt applies at once, whichever session or order it arrives in, and
+        restarts the wait, as do a claim from another session and a silence
+        longer than ``_VENUE_RECOVERY_MAX_GAP_SECONDS``. Only this process's monotonic clock is read, so skewed clocks have no effect.
 
         Args:
             scope: Executor venue-health scope.
-            heartbeat: The received heartbeat.
+            session_id: Session of the heartbeat that reports recovery.
 
         Returns:
-            True when a newer heartbeat was already applied.
+            True once the claims span ``_VENUE_RECOVERY_HOLD_SECONDS``.
         """
-        sessions = self._executor_heartbeat_marks.setdefault(scope, {})
-        current = next(reversed(sessions), None)
-        known = sessions.get(heartbeat.session_id)
-        if known is not None and (heartbeat.session_id != current or heartbeat.sequence <= known):
-            return True
-        sessions[heartbeat.session_id] = heartbeat.sequence
-        return False
+        now = time.monotonic()
+        session, since, latest = self._venue_recovery_claims.get(scope, ("", now, now))
+        if session != session_id or now - latest > _VENUE_RECOVERY_MAX_GAP_SECONDS:
+            since = now
+        self._venue_recovery_claims[scope] = (session_id, since, now)
+        return now - since >= _VENUE_RECOVERY_HOLD_SECONDS
 
     @staticmethod
     def _venue_health_reason(scope: str) -> str:
