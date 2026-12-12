@@ -1,121 +1,96 @@
-"""Reconcile wallet reservations against authenticated Kraken account evidence."""
+"""Observe a Kraken account, settle wallet reservations and place claimed orders."""
 
 import asyncio
-from collections import defaultdict
 from dataclasses import dataclass
-from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
-from decimal import Decimal
 from uuid import UUID
 
 import ccxt
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
+from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
 from snapper.application.trade.live_wallet_admission import reserve_wallet_order
+from snapper.application.trade.live_wallet_admission import wallet_limit_price
 from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
-from snapper.core.live_wallet_risk import WalletMarginPosition
-from snapper.core.live_wallet_risk import WalletMarginSize
-from snapper.core.live_wallet_risk import WalletOrderIntent
-from snapper.core.live_wallet_risk import WalletVenueOrder
-from snapper.core.live_wallet_risk import wallet_decimal
-from snapper.core.live_wallet_risk import wallet_margin_sizes
+from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletReservation
+from snapper.core.live_wallet_risk import WalletSend
+from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
-from snapper.data.live_wallet_store import WalletReservation
-from snapper.data.models import LiveWalletReservation
-from snapper.data.models import Order
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
-from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import KrakenOrderNotSentError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletFillQuery
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletMarginClose
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletPosting
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
-from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
-_OBSERVATION_TIMEOUT_S = 15
-_VENUE_TERMINALS = frozenset({ExchangeOrderStatusEnum.CANCELED, ExchangeOrderStatusEnum.EXPIRED})
-_FULL_FILL = frozenset({ExchangeOrderStatusEnum.CLOSED, ExchangeOrderStatusEnum.FILLED})
+_VENUE_READ_TIMEOUT_S = 15
 
 
-@dataclass(frozen=True)
-class _ObservedFill:
-    """The venue order identity and cumulative executed quantity in this observation."""
-
-    exchange_id: str
-    quantity: Decimal
-
-
-@dataclass(frozen=True)
-class _MarginFill:
-    """A proved margin trade and the order terms attributed to it."""
-
-    query: KrakenWalletFillQuery
-    trade: KrakenWalletTrade
-
-
-@dataclass
-class _FillProof:
-    """New trade-linked account changes and the durable watermarks they advance."""
-
-    prior: WalletEvidence
-    fills: dict[str, Decimal]
-    trade_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    cash: dict[str, list[KrakenWalletPosting]] = field(default_factory=lambda: defaultdict(list))
-    margin: dict[str, list[Decimal]] = field(default_factory=lambda: defaultdict(list))
-    margin_fills: dict[str, _MarginFill] = field(default_factory=dict)
+class WalletReleaseRefusedError(Exception):
+    """An operator release cannot proceed on the current evidence."""
 
 
 @dataclass(frozen=True)
 class KrakenWalletAdmission:
-    """Use a selected Kraken client and its credential revision for the wallet fence."""
+    """Guard one live wallet through the Kraken client that trades for it."""
 
     repository: SQLAlchemyRepository
     client: KrakenExchangeClient
     credential: CredentialVersion
 
+    @property
+    def _wallet_id(self) -> str:
+        """Return the canonical wallet identity that names the fence."""
+        return str(UUID(self.credential.wallet_public_id))
+
     async def submit(
         self, request: ExchangeOrderRequest, *, probe: bool = False
     ) -> ExchangeOrderSnapshot:
-        """Claim and place the exact request, retaining claims on ambiguous failures.
+        """Claim and place one order, keeping its reservation on any unknown outcome.
+
+        The request goes out with the claimed wire quantity and deadline. Only a
+        definitive refusal, or a failure before the transport, closes the
+        reservation here.
 
         Args:
             request: Prepared venue order, including its wallet and client identities.
-            probe: Allow admission in this transaction for the direct operator probe.
+            probe: Reserve in the same transaction for the direct operator probe.
 
         Returns:
             The authenticated venue answer for the claimed order.
         """
+        quantity = self.client.wallet_wire_quantity(request)
         try:
-            intent = WalletOrderIntent(
-                request.wallet_public_id,
-                request.client_order_id,
+            if str(UUID(request.wallet_public_id)) != self._wallet_id:
+                raise ValueError("Live order wallet differs from the selected account")
+            terms = WalletOrderTerms(
                 request.symbol,
                 request.side.value,
                 request.type.value,
-                request.amount,
-                request.price,
+                quantity,
+                wallet_limit_price(request.type.value, request.price),
                 request.leverage,
-                request.reduce_only,
             )
         except ValueError as exc:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
-        await self._refresh_and_claim(intent, probe=probe)
+        send = WalletSendRequest(request.client_order_id, terms, request.reduce_only)
+        deadline = await self._claim(send, probe=probe)
         try:
-            return await self.client.create_order(request)
+            return await self.client.create_order(
+                replace(request, amount=float(quantity), venue_deadline=deadline)
+            )
         except (
             ccxt.BadRequest,
             ccxt.InvalidOrder,
@@ -127,411 +102,201 @@ class KrakenWalletAdmission:
             OrderLimitPriceUnconfirmedError,
             OrderNotionalWireBoundError,
         ):
-            await self._record_rejection(intent)
+            await self._close_rejected(request.client_order_id)
             raise
 
     async def refresh(self) -> None:
-        """Refresh durable admission evidence without interrupting order reconciliation."""
-        try:
-            await self._refresh_and_claim(None)
-        except LiveSubmitRefusalError as exc:
-            logger.warning("Kraken wallet exposure observation unavailable: {}", exc.__cause__)
+        """Snapshot the account, then ask Kraken about every order still in doubt.
 
-    async def _refresh_and_claim(
-        self, intent: WalletOrderIntent | None, *, probe: bool = False
-    ) -> None:
-        """Commit refreshed evidence and, if requested, the once-only send claim."""
+        The questions run after the snapshot committed and without the fence, so
+        a slow or failing lookup can neither block nor invalidate it.
+        """
         try:
-            wallet_id = str(UUID(self.credential.wallet_public_id))
-            async with self.repository.live_wallet_writer(wallet_id) as session:
-                store = await LiveWalletStore.open(session, wallet_id)
-                store.require_credential(self.credential.public_id, self.credential.timestamp)
-                if intent is not None:
-                    await self._require_unused_claim(store, intent)
-                await self._observe_and_commit(store, intent, probe=probe)
+            async with self.repository.live_wallet_writer(self._wallet_id) as session:
+                store = await LiveWalletStore.open(session, self._wallet_id)
+                snapshot = await self._observe(store)
+                doubtful = _doubtful_sends(await store.reservations(), snapshot)
+                await session.commit()
+        except Exception as exc:
+            logger.warning("Kraken wallet snapshot unavailable: {}", exc)
+            return
+        for client_id, send in doubtful.items():
+            try:
+                await self._resolve_send(client_id, send)
+            except Exception as exc:
+                logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+
+    async def release(self, session: AsyncSession, client_id: str) -> JsonObject:
+        """Stage the operator's release of one reservation that cannot settle by itself.
+
+        The caller holds the wallet fence, authorizes the operator and commits
+        the audit row in the same transaction. Kraken is read here, and any
+        failed read refuses the release.
+
+        Args:
+            session: Fenced wallet transaction.
+            client_id: Client order ID of the stuck reservation.
+
+        Returns:
+            What Kraken reported about the order at the moment of release.
+
+        Raises:
+            WalletReleaseRefusedError: If the reservation is not releasable yet.
+        """
+        store = await LiveWalletStore.open(session, self._wallet_id)
+        reservation = (await store.reservations()).get(client_id)
+        if reservation is None:
+            raise WalletReleaseRefusedError("no such unreleased reservation in this wallet")
+        async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+            account_id = await self.client.read_wallet_account_id()
+            report = await self.client.read_wallet_order_report(client_id)
+        if reservation.send is not None and reservation.send.account_id != account_id:
+            raise WalletReleaseRefusedError("the order was sent to another Kraken account")
+        if report is not None and report.working:
+            raise WalletReleaseRefusedError("Kraken still shows the order open")
+        cutoff = datetime.now(UTC) - await store.settlement_delay()
+        if (reservation.send is not None and reservation.send.deadline > cutoff) or (
+            reservation.terminal is not None and reservation.terminal.received_at > cutoff
+        ):
+            raise WalletReleaseRefusedError("the settlement delay of this order has not passed")
+        evidence: JsonObject = {"basis": "operator", "venue": "absent"}
+        if report is not None:
+            filled = None if report.filled is None else str(report.filled)
+            evidence |= {"venue": "terminal", "exchange_id": report.exchange_id, "filled": filled}
+        store.record_fact(client_id, "closed", evidence)
+        return evidence
+
+    async def _claim(self, send: WalletSendRequest, *, probe: bool) -> datetime:
+        """Commit a fresh snapshot and, when the order fits, its once-only send claim."""
+        try:
+            async with self.repository.live_wallet_writer(self._wallet_id) as session:
+                store = await LiveWalletStore.open(session, self._wallet_id)
+                if await store.has_send_claim(send.client_id):
+                    raise LiveWalletSubmitAlreadyStartedError(send.client_id)
+                snapshot = await self._observe(store)
+                try:
+                    async with session.begin_nested():
+                        if probe:
+                            await reserve_wallet_order(
+                                self.repository,
+                                store,
+                                send.client_id,
+                                send.terms,
+                                snapshot.evidence,
+                            )
+                            await session.flush()
+                        deadline = await self._claim_observed(store, send, snapshot)
+                finally:
+                    await session.commit()
+                return deadline
         except (LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError):
             raise
         except Exception as exc:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
-    @staticmethod
-    async def _require_unused_claim(store: LiveWalletStore, intent: WalletOrderIntent) -> None:
-        """Keep a duplicate delivery from refusing or reconciling its in-flight original."""
-        if await store.has_send_claim(intent.client_id):
-            raise LiveWalletSubmitAlreadyStartedError(intent.client_id)
+    async def _claim_observed(
+        self, store: LiveWalletStore, send: WalletSendRequest, snapshot: WalletSnapshot
+    ) -> datetime:
+        """Stage the claim under a live trading mode read in the same transaction."""
+        deadline = await claim_wallet_send(self.repository, store, send, snapshot)
+        if await store.setting("live_trading_mode") != "enabled":
+            raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
+        return deadline
 
-    async def _observe_and_commit(
-        self, store: LiveWalletStore, intent: WalletOrderIntent | None, *, probe: bool
-    ) -> None:
-        """Append evidence even when placement is refused, then propagate the refusal."""
-        observed_at = datetime.now(UTC)
+    async def _observe(self, store: LiveWalletStore) -> WalletSnapshot:
+        """Record one attempt to read the account and move reservations it confirms.
+
+        A failed or partial read is recorded as a failed attempt, which also
+        breaks the sequence of consecutive snapshots.
+        """
+        requested_at = datetime.now(UTC)
         try:
-            async with asyncio.timeout(_OBSERVATION_TIMEOUT_S):
-                evidence = await self._capture(store)
+            async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+                snapshot = await self._read_account(requested_at)
+            await self.repository._acquire_execution_fence_lock(store.session, snapshot.account_id)
+            await store.require_sole_account(snapshot.account_id)
         except Exception:
-            store.record_observation(observed_at, None)
+            store.record_snapshot(requested_at, None)
             await store.session.commit()
             raise
-        store.record_observation(observed_at, evidence)
+        await self._settle(store, snapshot)
+        store.record_snapshot(requested_at, snapshot)
         await store.session.flush()
-        if intent is not None:
-            await self._admit_or_commit_observation(store, intent, evidence, probe=probe)
-        await store.session.commit()
+        return snapshot
 
-    async def _admit_or_commit_observation(
-        self,
-        store: LiveWalletStore,
-        intent: WalletOrderIntent,
-        evidence: WalletEvidence,
-        *,
-        probe: bool
-    ) -> None:
-        """Keep observations but roll back any failed placement staging."""
-        try:
-            async with store.session.begin_nested():
-                if intent.wallet_id != store.wallet_id:
-                    raise ValueError("Live order wallet differs from the selected account")
-                if probe:
-                    await reserve_wallet_order(self.repository, store, intent)
-                    await store.session.flush()
-                await claim_wallet_send(self.repository, store, intent, evidence)
-                if decrypt_if_encrypted(*await store.setting("live_trading_mode")) != "enabled":
-                    raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
-        except Exception:
-            await store.session.commit()
-            raise
-
-    async def _capture(self, store: LiveWalletStore) -> WalletEvidence:
-        """Bracket balances and margin with identical native order identities and fills."""
-        await store.require_reserved_commands()
-        reservations = await store.reservations()
-        local = await store.local_orders()
-        before = await self.client.read_wallet_open_orders()
-        working = _working_remainders(before, local, reservations)
-        await store.require_reserved_local_orders(local)
-        finished = await self._confirmed_releases(store, reservations, local, working)
-        fills = {
-            order.client_id: _ObservedFill(order.exchange_id, order.filled)
-            for order in before.values()
-        } | finished
-        proof = await self._read_fill_proof(store, reservations, fills)
-        closing_ids = tuple(sorted(_closing_fills(proof)))
-        closures = await self.client.read_wallet_margin_closures(closing_ids) if closing_ids else {}
+    async def _read_account(self, requested_at: datetime) -> WalletSnapshot:
+        """Read open orders before positions, so a fill in between counts twice, not never."""
+        account_id = await self.client.read_wallet_account_id()
+        orders = await self.client.read_wallet_open_orders()
         inventory = await self.client.read_wallet_spot_totals()
-        positions = await self.client.read_wallet_margin_positions()
-        if before != await self.client.read_wallet_open_orders():
-            raise ValueError("Kraken working orders changed during the account observation")
-        evidence = WalletEvidence(
-            inventory,
-            wallet_margin_sizes(positions.values()),
-            working,
-            proof.fills,
-            proof.trade_ids,
-            positions,
-        )
-        _require_fills_reflected(proof, evidence, closures)
-        for client_id in finished:
-            store.record_fact(client_id, "released")
-        return evidence
+        margin = await self.client.read_wallet_margin_sizes()
+        return WalletSnapshot(requested_at, account_id, WalletEvidence(inventory, margin, orders))
 
-    async def _read_fill_proof(
-        self,
-        store: LiveWalletStore,
-        reservations: dict[str, WalletReservation],
-        observed: dict[str, _ObservedFill],
-    ) -> _FillProof:
-        """Locate new order postings before reading the balances they must explain."""
-        started = [reservation.row for reservation in reservations.values() if reservation.started]
-        fills = {client_id: fill.quantity for client_id, fill in observed.items()}
-        prior, floors = await store.reconciliation_baseline(required=bool(started))
-        proof = _FillProof(prior, fills)
-        pairs = {native: (base, quote) for _, native, base, quote in await store.instruments()}
-        for row in started:
-            await self._attribute_order_fills(proof, row, observed, pairs)
-        if any(
-            client_id not in proof.trade_ids or proof.fills[client_id] < floor
-            for client_id, floor in floors.items()
-        ):
-            raise ValueError("Kraken fill does not reach the unproved wallet watermark")
-        return proof
+    @staticmethod
+    async def _settle(store: LiveWalletStore, snapshot: WalletSnapshot) -> None:
+        """Advance every reservation that this snapshot, or its command, resolves."""
+        delay = await store.settlement_delay()
+        previous = await store.last_snapshot()
+        for client_id, reservation in (await store.reservations()).items():
+            if reservation.send is None:
+                if await store.command_failed_before_send(client_id):
+                    store.record_fact(client_id, "closed", {"basis": "never_sent"})
+                continue
+            fact = reservation.next_fact(previous, snapshot, delay)
+            if fact is not None:
+                store.record_fact(client_id, fact, {"basis": "snapshot"})
 
-    async def _attribute_order_fills(
-        self,
-        proof: _FillProof,
-        row: LiveWalletReservation,
-        observed: dict[str, _ObservedFill],
-        pairs: dict[str, tuple[str, str]],
-    ) -> None:
-        """Keep old credits and attribute only the new cumulative quantity to this order."""
-        client_id = row.client_id
-        before = proof.prior.fills.get(client_id, Decimal(0))
-        after = proof.fills.setdefault(client_id, before)
-        old_ids = proof.prior.fill_trade_ids.get(client_id, ())
-        if after < before:
-            raise ValueError("Kraken cumulative fill regressed")
-        instrument = str(row.intent["instrument"])
-        leveraged = row.intent["leverage"] is not None
-        base, quote = pairs[instrument]
-        proof.cash.setdefault(quote, [])
-        if leveraged:
-            proof.margin.setdefault(instrument, [])
-        else:
-            proof.cash.setdefault(base, [])
-        proof.trade_ids[client_id] = old_ids
-        if after > before:
-            side = str(row.intent["side"])
-            query = KrakenWalletFillQuery(
-                observed[client_id].exchange_id, instrument, side, after, leveraged
-            )
-            trades = await self.client.read_wallet_fill_postings(query)
-            new = _new_trade_postings(trades, old_ids, before, after)
-            proof.trade_ids[client_id] = tuple(sorted(trades))
-            if leveraged:
-                _attribute_margin_fills(proof, query, new)
-                proof.margin[instrument].append(
-                    (after - before) if side == "buy" else (before - after)
+    async def _resolve_send(self, client_id: str, send: WalletSend) -> None:
+        """Record Kraken's terminal report, or the proven absence of an expired send."""
+        requested_at = datetime.now(UTC)
+        async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+            report = await self.client.read_wallet_order_report(client_id)
+        received_at = datetime.now(UTC)
+        if report is not None and report.working:
+            return
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            store = await LiveWalletStore.open(session, self._wallet_id)
+            reservation = (await store.reservations()).get(client_id)
+            if reservation is None or reservation.terminal is not None:
+                return
+            if report is None:
+                if requested_at < send.deadline + await store.settlement_delay():
+                    return
+                if await store.has_venue_order(client_id):
+                    raise ValueError("Kraken accepted this order and no longer lists it")
+                store.record_fact(client_id, "closed", {"basis": "never_accepted"})
+            elif report.filled is None or report.filled > reservation.counted:
+                raise ValueError("Kraken did not state a usable executed quantity")
+            else:
+                store.record_fact(
+                    client_id,
+                    "terminal",
+                    {"exchange_id": report.exchange_id, "filled": str(report.filled)},
+                    recorded_at=received_at,
                 )
-            for trade in new.values():
-                for posting in trade.postings:
-                    proof.cash[posting.asset].append(posting)
+            await session.commit()
 
-    async def _confirmed_releases(
-        self,
-        store: LiveWalletStore,
-        reservations: dict[str, WalletReservation],
-        local: dict[str, Order],
-        working: dict[str, Decimal],
-    ) -> dict[str, _ObservedFill]:
-        """Collect final cumulative fills before verifying their balance effects."""
-        confirmed: dict[str, _ObservedFill] = {}
-        by_client = {order.client_order_id: exchange_id for exchange_id, order in local.items()}
-        for client_id, reservation in reservations.items():
-            row = reservation.row
-            store.require_credential(row.credential_id, row.credential_at)
-            if client_id not in working:
-                filled = await self._terminal_fill(store, reservation, by_client.get(client_id))
-                if filled is not None:
-                    confirmed[client_id] = filled
-        return confirmed
-
-    async def _terminal_fill(
-        self, store: LiveWalletStore, reservation: WalletReservation, exchange_id: str | None
-    ) -> _ObservedFill | None:
-        """Use a positive terminal response with cumulative size, even for cancels."""
-        row = reservation.row
-        if not reservation.started:
-            if exchange_id is None and await store.command_failed_before_send(row.client_id):
-                return _ObservedFill("", Decimal(0))
-            return None
-        native = str(row.intent["instrument"])
-        if exchange_id is None:
-            order = await self.client.find_order_by_client_id(row.client_id, native)
-            if order is None:
-                return None
-        else:
-            order = await self.client.get_order(exchange_id, native)
-            if order.id != exchange_id:
-                raise ValueError("Kraken terminal query returned a different venue order")
-        return _ObservedFill(order.id, _require_terminal_fill(order, row))
-
-    async def _record_rejection(self, intent: WalletOrderIntent) -> None:
-        """Release a claimed send only when the caller has a definitive refusal."""
+    async def _close_rejected(self, client_id: str) -> None:
+        """Close a claimed send after a definitive refusal. Failure leaves it reserved."""
         try:
-            async with self.repository.live_wallet_writer(intent.wallet_id) as session:
-                store = await LiveWalletStore.open(session, intent.wallet_id)
-                store.require_credential(self.credential.public_id, self.credential.timestamp)
-                reservation = (await store.reservations()).get(intent.client_id)
-                if (
-                    reservation is not None
-                    and reservation.started
-                    and reservation.row.intent == intent.document()
-                ):
-                    store.record_fact(intent.client_id, "released")
-                    await session.commit()
+            async with self.repository.live_wallet_writer(self._wallet_id) as session:
+                store = await LiveWalletStore.open(session, self._wallet_id)
+                store.record_fact(client_id, "closed", {"basis": "rejected"})
+                await session.commit()
         except Exception as exc:
-            logger.warning("Cannot record definitive live wallet rejection: {}", exc)
+            logger.warning("Cannot close rejected live wallet order: {}", exc)
 
 
-def _working_remainders(
-    venue: dict[str, WalletVenueOrder],
-    local: dict[str, Order],
-    reservations: dict[str, WalletReservation],
-) -> dict[str, Decimal]:
-    """Bind every venue order to its local identity and exactly one started reservation."""
-    working: dict[str, Decimal] = {}
-    for exchange_id, order in venue.items():
-        local_order = local.get(exchange_id)
-        reservation = reservations.get(order.client_id)
-        if local_order is None or reservation is None or not reservation.started:
-            raise ValueError("Kraken working order is missing local exposure evidence")
-        _require_matching_working(order, local_order, reservation.row)
-        if order.client_id in working:
-            raise ValueError("Kraken client identity matches multiple working orders")
-        working[order.client_id] = order.quantity - order.filled
-    return working
-
-
-def _require_matching_working(
-    order: WalletVenueOrder, local: Order, reservation: LiveWalletReservation
-) -> None:
-    """Refuse altered size, side, instrument or local client linkage."""
-    if local.client_order_id != order.client_id or order.quantity != wallet_decimal(local.size):
-        raise ValueError("Kraken working order differs from its local order")
-    intent = reservation.intent
-    if (order.instrument, order.side, order.quantity) != (
-        intent["instrument"],
-        intent["side"],
-        wallet_decimal(intent["quantity"]),
-    ):
-        raise ValueError("Kraken working order differs from its reservation")
-    if not 0 <= order.filled < order.quantity:
-        raise ValueError("Kraken working remainder is inconsistent")
-    _require_matching_venue_terms(order, intent)
-
-
-def _require_matching_venue_terms(order: WalletVenueOrder, intent: JsonObject) -> None:
-    """Detect changes to order material that can increase the authorized notional."""
-    if (order.order_type, order.leverage) != (intent["order_type"], intent["leverage"]):
-        raise ValueError("Kraken working order type or leverage differs from its reservation")
-    if order.order_type == "limit" and (
-        order.price is None or not 0 < order.price <= wallet_decimal(intent["price"])
-    ):
-        raise ValueError("Kraken working limit differs from its reserved price bound")
-
-
-def _require_terminal_fill(
-    order: ExchangeOrderSnapshot, reservation: LiveWalletReservation
-) -> Decimal:
-    """Recognize an exact cancellation, expiry or complete fill for this intent."""
-    intent = reservation.intent
-    quantity = wallet_decimal(intent["quantity"])
-    amount = wallet_decimal(order.amount_decimal or order.amount)
-    filled = wallet_decimal(order.filled_decimal or order.filled)
-    if (order.client_order_id, order.symbol, order.side.value, amount) != (
-        reservation.client_id,
-        intent["instrument"],
-        intent["side"],
-        quantity,
-    ) or filled > quantity:
-        raise ValueError("Venue terminal does not match the live wallet reservation")
-    if order.status in _VENUE_TERMINALS or (order.status in _FULL_FILL and filled == quantity):
-        return filled
-    raise ValueError("Missing or inconsistent Kraken terminal confirmation")
-
-
-def _new_trade_postings(
-    trades: dict[str, KrakenWalletTrade], old_ids: tuple[str, ...], before: Decimal, after: Decimal
-) -> dict[str, KrakenWalletTrade]:
-    """Ensure successive cumulative lookups include the exact previously credited trades."""
-    old = set(old_ids)
-    if old - trades.keys() or sum((trades[key].quantity for key in old), Decimal(0)) != before:
-        raise ValueError("Previously credited Kraken trades are missing or changed")
-    new = {key: trade for key, trade in trades.items() if key not in old}
-    if sum((trade.quantity for trade in new.values()), Decimal(0)) != after - before:
-        raise ValueError("Attributed Kraken trades do not match the new fill quantity")
-    return new
-
-
-def _attribute_margin_fills(
-    proof: _FillProof, query: KrakenWalletFillQuery, trades: dict[str, KrakenWalletTrade]
-) -> None:
-    """Retain the order and trade identities of every new leveraged fill."""
-    if proof.margin_fills.keys() & trades.keys():
-        raise ValueError("Kraken margin trade was attributed to multiple orders")
-    proof.margin_fills.update(
-        {trade_id: _MarginFill(query, trade) for trade_id, trade in trades.items()}
-    )
-
-
-def _closing_fills(proof: _FillProof) -> dict[str, dict[str, _MarginFill]]:
-    """Group closing trades by the exact opening trade they closed."""
-    closing: dict[str, dict[str, _MarginFill]] = defaultdict(dict)
-    for trade_id, fill in proof.margin_fills.items():
-        if fill.trade.closes_position is not None:
-            closing[fill.trade.closes_position][trade_id] = fill
-    return closing
-
-
-def _require_fills_reflected(
-    proof: _FillProof, evidence: WalletEvidence, closures: dict[str, KrakenWalletMarginClose]
-) -> None:
-    """Require both posted account changes and a matching observation before crediting fills."""
-    for asset, postings in proof.cash.items():
-        before = proof.prior.inventory.get(asset, Decimal(0))
-        after = evidence.inventory.get(asset, Decimal(0))
-        change = _require_matching_change(after - before, [posting.change for posting in postings])
-        direction = -1 if change < 0 else 1
-        for posting in sorted(postings, key=lambda row: (direction * row.balance, not row.change)):
-            before += posting.change
-            if before != posting.balance:
-                raise ValueError(
-                    "Attributed Kraken ledger postings do not span the observed balance"
-                )
-    _require_margin_fills_reflected(proof, evidence, closures)
-    for native, deltas in proof.margin.items():
-        after = _signed_margin(evidence, native)
-        before = _signed_margin(proof.prior, native)
-        _require_matching_change(after - before, deltas)
-
-
-def _require_margin_fills_reflected(
-    proof: _FillProof, evidence: WalletEvidence, closures: dict[str, KrakenWalletMarginClose]
-) -> None:
-    """Verify the exact open or closed volume for every attributed margin fill."""
-    for trade_id, fill in proof.margin_fills.items():
-        if fill.trade.closes_position is None:
-            _require_margin_open(proof.prior, evidence, trade_id, fill)
-    for position_id, fills in _closing_fills(proof).items():
-        before = proof.prior.margin_positions.get(position_id)
-        after = evidence.margin_positions.get(position_id)
-        if before is None:
-            raise ValueError("Kraken closing fill lacks a previously observed opening trade")
-        _require_margin_close(before, after, fills, closures[position_id])
-
-
-def _require_margin_open(
-    prior: WalletEvidence, evidence: WalletEvidence, trade_id: str, fill: _MarginFill
-) -> None:
-    """Require the opening trade to appear at the exact order, side and size."""
-    query = fill.query
-    expected = WalletMarginPosition(
-        query.order_id, query.instrument, query.side, fill.trade.quantity, Decimal(0)
-    )
-    if trade_id in prior.margin_positions or evidence.margin_positions.get(trade_id) != expected:
-        raise ValueError("Kraken opening fill does not match its observed margin position")
-
-
-def _require_margin_close(
-    before: WalletMarginPosition,
-    after: WalletMarginPosition | None,
-    fills: dict[str, _MarginFill],
-    closure: KrakenWalletMarginClose,
-) -> None:
-    """Require opening trade evidence and the same exact closed-volume change in positions."""
-    if any(
-        (fill.query.instrument != before.instrument or fill.query.side == before.side)
-        for fill in fills.values()
-    ):
-        raise ValueError("Kraken closing fill does not match its opening pair or side")
-    quantity = before.closed + sum((fill.trade.quantity for fill in fills.values()), Decimal(0))
-    if quantity != closure.quantity or fills.keys() - set(closure.trade_ids):
-        raise ValueError("Kraken opening trade does not attribute its closed volume to these fills")
-    expected = replace(before, closed=quantity)
-    if after != expected and (after is not None or expected.remaining):
-        raise ValueError("Kraken closed volume does not match its observed margin position")
-
-
-def _require_matching_change(observed: Decimal, changes: list[Decimal]) -> Decimal:
-    """Require exact agreement without treating offsetting movements as proof."""
-    change = sum(changes, Decimal(0))
-    if abs(change) != sum(map(abs, changes), Decimal(0)):
-        raise ValueError("Opposing Kraken fills cannot be verified from net account balances")
-    if observed != change:
-        raise ValueError("Attributed Kraken postings differ from the observed account change")
-    return change
-
-
-def _signed_margin(evidence: WalletEvidence, native: str) -> Decimal:
-    """Read signed base units for one margin pair."""
-    position = evidence.margin.get(native, WalletMarginSize())
-    return position.long - position.short
+def _doubtful_sends(
+    reservations: dict[str, WalletReservation], snapshot: WalletSnapshot
+) -> dict[str, WalletSend]:
+    """Select sent orders of this account that are neither open nor reported terminal."""
+    working = {order.client_id for order in snapshot.evidence.orders}
+    return {
+        client_id: item.send
+        for client_id, item in reservations.items()
+        if item.send is not None
+        and item.terminal is None
+        and item.send.account_id == snapshot.account_id
+        and client_id not in working
+    }

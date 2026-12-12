@@ -11,14 +11,16 @@ from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
-from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Candle
 from snapper.data.models import Setting
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ActiveCandlePriceRow
+from tests.helpers.kraken_account import ACCOUNT_A
 
 
 @asynccontextmanager
@@ -88,12 +90,12 @@ async def seed_strategy_wallet_exposure(
                 **stamp,
             )
         )
-        admission_settings = {**LIVE_NOTIONAL_DEFAULTS, LIVE_WALLET_MAX_EXPOSURE_EUR: "100"}
+        admission_settings = {**LIVE_NOTIONAL_DEFAULTS, **LIVE_WALLET_DEFAULTS}
         session.add_all(
             Setting(key=key, value=value, category="risk", **stamp)
             for key, value in admission_settings.items()
         )
         await session.flush()
         store = await LiveWalletStore.open(session, wallet_id)
-        store.record_observation(now, WalletEvidence({}, {}, {}))
+        store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, WalletEvidence({}, {})))
         await session.commit()

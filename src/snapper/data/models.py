@@ -4089,14 +4089,12 @@ class LiveWalletReservation(Base):
 
     wallet_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    credential_id: Mapped[str] = mapped_column(String(36))
-    credential_at: Mapped[datetime] = mapped_column(TZDateTime())
     intent: Mapped[JsonObject] = mapped_column(JSON())
     upper_eur: Mapped[str] = mapped_column(String(128))
 
 
 class LiveWalletReservationFact(Base):
-    """A once-only venue-send claim or terminal release of an existing intent."""
+    """One append-only step of a reservation: started, terminal, settled or closed."""
 
     __tablename__ = "live_wallet_reservation_facts"
     __table_args__ = (
@@ -4110,20 +4108,23 @@ class LiveWalletReservationFact(Base):
     client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     fact: Mapped[str] = mapped_column(String(16), primary_key=True)
     recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+    detail: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
 
 
 class LiveWalletObservation(Base):
-    """Bracketed account read, including explicit failed observations."""
+    """One attempt to read a whole Kraken account. A failed attempt has no account or evidence."""
 
     __tablename__ = "live_wallet_observations"
-    __table_args__ = (Index("ix_live_wallet_observations_wallet_id", "wallet_id", "id"),)
+    __table_args__ = (
+        Index("ix_live_wallet_observations_wallet_id", "wallet_id", "id"),
+        Index("ix_live_wallet_observations_account_id", "account_id", "wallet_id"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
     wallet_id: Mapped[str] = mapped_column(String(36))
     observed_at: Mapped[datetime] = mapped_column(TZDateTime())
-    credential_id: Mapped[str] = mapped_column(String(36))
-    credential_at: Mapped[datetime] = mapped_column(TZDateTime())
-    evidence: Mapped[JsonObject | None] = mapped_column(JSON())
+    account_id: Mapped[str | None] = mapped_column(String(32))
+    evidence: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
 
 
 class WalletCredential(TemporalMixin, Base):
