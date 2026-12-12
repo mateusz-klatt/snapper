@@ -3404,6 +3404,14 @@ class Control(TemporalMixin, Base):
     __tablename__ = "control"
     __table_args__ = (
         Index(
+            "ix_control_client_message",
+            "client_public_id",
+            "message_type",
+            "id",
+            sqlite_where=text("client_public_id IS NOT NULL"),
+            postgresql_where=text("client_public_id IS NOT NULL"),
+        ),
+        Index(
             "ix_control_public_id",
             "public_id",
             unique=True,

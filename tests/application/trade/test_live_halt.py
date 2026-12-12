@@ -165,6 +165,8 @@ async def test_reset_needs_owner_episode_and_halted_mode(
         "reason": "Reviewed",
         "episode_id": first.episode_id,
         "latched_at": iso_time(first.latched_at),
+        "override_unresolved": False,
+        "unresolved_orders": [],
     }
 
 
@@ -307,6 +309,34 @@ async def test_rest_owner_stops_reviews_and_resets(halt_repo: SQLAlchemyReposito
         episode = (await client.get("/api/live-halt/status")).json()["state"]["episode_id"]
         reset = await client.post("/api/live-halt/reset", json=body | {"episode_id": episode})
         assert reset.status_code == 200 and not reset.json()["latched"]
+
+
+async def test_rest_override_audits_unresolved_targets(halt_repo: SQLAlchemyRepository) -> None:
+    """Never release a working target without explicit acknowledgment in the audit.
+
+    Given: A working order still awaits cancellation.
+    When: The owner requests a reset with and without an override.
+    Then: Only the override succeeds and the audit identifies the order.
+    """
+    await set_live_mode(halt_repo, "halted")
+    order = halt_order("unresolved")
+    await add_rows(halt_repo, order)
+    episode = (await stop(halt_repo)).state.episode_id
+    body = {"reason": "Manual review", "episode_id": episode}
+    async with _client(halt_repo, _OWNER) as client:
+        refused = await client.post("/api/live-halt/reset", json=body)
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["error_code"] == "live_halt_unresolved_orders"
+        assert (await _state(halt_repo)).latched
+        reset = await client.post("/api/live-halt/reset", json=body | {"override_unresolved": True})
+        assert reset.status_code == 200
+    async with halt_repo.session() as session:
+        payload = await session.scalar(
+            select(Control.payload).where(Control.message_type == "live-halt-reset")
+        )
+    audit = json.loads(payload or "{}")
+    assert audit["override_unresolved"] is True
+    assert audit["unresolved_orders"] == [order.public_id]
 
 
 def _principal(role: UserRole, *permissions: Permission) -> AuthPrincipal:

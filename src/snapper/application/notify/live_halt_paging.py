@@ -28,7 +28,6 @@ from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
-from snapper.data.live_halt_store import SWEEP_GRACE
 from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.live_halt_store import latched_episodes
 from snapper.data.repository import Repository
@@ -36,6 +35,7 @@ from snapper.data.repository_types import AlertEventInsertRow
 
 LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
 LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
+_FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode is history and no longer worth a page."""
 
@@ -161,6 +161,8 @@ def _protection_body(protection: HaltProtection) -> str:
         )
     elif protection.protective_cancels_state != "known":
         orders += f" (other outcomes {protection.protective_cancels_state})"
+    if protection.protective_cancels_state != "known":
+        orders += ". Venue inventory or final cancel outcomes remain unknown"
     positions = ", ".join(
         f"{position.instrument} {position.side} {position.quantity:g}"
         for position in protection.open_positions or ()
@@ -274,13 +276,12 @@ class LiveHaltPagingScanner:
             protection = await read_halt_protection(
                 session, episode.episode_id, episode.latched_at, active=episode.active
             )
-        if not (protection.cancelled_protective_orders or protection.open_positions):
+        incomplete = protection.protective_cancels_state != "known"
+        if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:
             return
-        settling = (
-            protection.protective_cancels_state != "known"
-            or not protection.cancelled_protective_orders
-        )
-        if settling and now < episode.latched_at + SWEEP_GRACE:
+        if not incomplete and not (
+            protection.cancelled_protective_orders or protection.open_positions
+        ):
             return
         owners = await _wallet_recipients(self._repo, protection, now)
         resetters = set(
@@ -294,7 +295,7 @@ class LiveHaltPagingScanner:
                     protection, {wallet for wallet, users in owners.items() if user in users}
                 )
             )
-            if visible.cancelled_protective_orders or visible.open_positions:
+            if incomplete or visible.cancelled_protective_orders or visible.open_positions:
                 await self._page(build_live_halt_alert_row(episode, user, operator, visible), now)
 
     async def _page(self, row: AlertEventInsertRow, now: datetime) -> None:

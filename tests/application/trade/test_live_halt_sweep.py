@@ -34,6 +34,7 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.application.trade.test_live_halt_venue import _venue
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
@@ -183,12 +184,85 @@ async def test_protection_reports_only_reconciled_cancels_and_live_positions(
     }
 
     await _settle_order_and_cancel(halt_repo, profit, cancels["profit"])
+    assert (await _status(halt_repo)).protection.protective_cancels_state == "pending"
+    guard, client = _venue(halt_repo)
+    client.get_orders.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await guard.enforce()
+    assert (await _status(halt_repo)).protection.protective_cancels_state == "pending"
+    client.get_orders.side_effect = None
+    await guard.enforce()
     protection = (await _status(halt_repo)).protection
     assert protection.protective_cancels_state == "known"
     assert protection.cancelled_protective_orders is not None
     assert {
         (row.order_type, row.reduce_only) for row in protection.cancelled_protective_orders
     } == {("stop-loss", False), ("take-profit", False), ("limit", True)}
+
+
+async def test_failed_cancel_then_venue_confirmed_target(halt_repo: SQLAlchemyRepository) -> None:
+    """A failed request cannot erase the venue-backed cancellation of the target.
+
+    Given: The first attempt failed.
+    When: The venue confirms the target was cancelled.
+    Then: The protection report counts that order once.
+    """
+    loss = halt_order("loss")
+    loss.reduce_only = True
+    await add_rows(halt_repo, loss)
+    report = await stop(halt_repo)
+    await _refuse(halt_repo, report.results[0].cancel_command_public_id)
+    now = datetime.now(UTC)
+    await halt_repo.advance_trade_command_lifecycle(
+        loss.public_id,
+        TradeCommandStatusEnum.ACCEPTED,
+        TradeCommandStatusEnum.CANCELLED,
+        now,
+        str(uuid7()),
+        1,
+        terminal_at=now,
+    )
+    guard, _ = _venue(halt_repo)
+    await guard.enforce()
+    protection = (await _status(halt_repo)).protection
+    assert protection.protective_cancels_state == "known"
+    assert protection.cancelled_protective_orders
+    assert protection.cancelled_protective_orders[0].exchange_order_id == loss.exchange_order_id
+
+
+async def test_venue_timeout_preserves_positions_and_caller(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout in venue evidence leaves the other sessions usable.
+
+    Given: An exposed wallet and a venue evidence timeout.
+    When: The operator reads status.
+    Then: Positions and the caller's latch transaction remain available.
+    """
+    await seed_position(halt_repo, 1)
+    await stop(halt_repo)
+    monkeypatch.setattr(live_halt_protection, "_venue_cancels", AsyncMock(side_effect=TimeoutError))
+    async with halt_repo.session() as session:
+        protection = (await live_halt_status(session)).protection
+        assert protection.protective_cancels_state == "unknown"
+        assert protection.open_positions
+        assert (await read_live_halt(session)).latched
+
+
+async def test_position_timeout_does_not_claim_final_protection(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing projection prevents a premature follow-up.
+
+    Given: The venue and command reads succeed.
+    When: Only the open position read times out.
+    Then: The report explicitly keeps protection unknown.
+    """
+    await stop(halt_repo)
+    monkeypatch.setattr(
+        live_halt_protection, "_open_positions", AsyncMock(side_effect=TimeoutError)
+    )
+    assert (await _status(halt_repo)).protection.protective_cancels_state == "unknown"
 
 
 async def _settle_order_and_cancel(

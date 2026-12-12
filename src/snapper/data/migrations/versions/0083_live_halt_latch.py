@@ -76,6 +76,14 @@ def upgrade() -> None:
             postgresql_where=sa.text(_KNOWN_TO_ACTIVE_PG),
             if_not_exists=True,
         )
+    op.create_index(
+        "ix_control_client_message",
+        "control",
+        ["client_public_id", "message_type", "id"],
+        sqlite_where=sa.text("client_public_id IS NOT NULL"),
+        postgresql_where=sa.text("client_public_id IS NOT NULL"),
+        if_not_exists=True,
+    )
     _seed_released()
     _seed_cap_exemption()
 
@@ -133,6 +141,8 @@ def downgrade() -> None:
     """
     latches = _latches()
     bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        bind.execute(sa.text("LOCK TABLE live_halt_latches IN ACCESS EXCLUSIVE MODE"))
     latched = bind.scalar(
         sa.select(sa.func.count())
         .select_from(latches)
@@ -143,6 +153,7 @@ def downgrade() -> None:
     op.drop_index("uq_live_halt_latches_scope", table_name=_TABLE)
     op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE)
     op.drop_table(_TABLE)
+    op.drop_index("ix_control_client_message", table_name="control")
 
 
 def _seed_cap_exemption() -> None:

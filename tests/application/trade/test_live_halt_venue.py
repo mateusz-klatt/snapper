@@ -1,5 +1,6 @@
 """Enforce the live halt against the venue's own list of open orders."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -16,11 +17,15 @@ from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.application.trade.live_halt import HaltWrite
+from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import audit_live_halt
+from snapper.application.trade.live_halt import reset_live_halt
+from snapper.application.trade.live_halt_protection import unresolved_halt_orders
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
@@ -29,11 +34,15 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_position
+from tests.helpers.live_halt import set_live_mode
 from tests.helpers.live_halt import stop
 
 
@@ -165,6 +174,92 @@ async def test_admitted_reductions_and_other_wallets_are_left_alone(
     client.cancel_order.assert_not_awaited()
 
 
+async def test_reset_waits_for_an_unclaimed_order_on_the_wire(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Refuse a reset between venue order discovery and the cancel response.
+
+    Given: A venue-only order and a committed stop.
+    When: The executor stops before the cancellation returns.
+    Then: Reset requires an explicit override and records the venue identity.
+    """
+    await set_live_mode(halt_repo, "halted")
+    state = (await stop(halt_repo)).state
+    assert state.episode_id
+    guard, client = _venue(halt_repo, "manual")
+    client.cancel_order.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await guard.enforce()
+    async with halt_repo.session() as session:
+        with pytest.raises(LiveHaltRequestError, match="unresolved"):
+            await reset_live_halt(session, "review", OWNER_ACTOR, episode_id=state.episode_id)
+    async with halt_repo.session() as session:
+        await reset_live_halt(
+            session, "review", OWNER_ACTOR, episode_id=state.episode_id, override_unresolved=True
+        )
+        await session.commit()
+        payload = await session.scalar(
+            select(Control.payload).where(Control.message_type == "live-halt-reset")
+        )
+    assert json.loads(payload or "{}")["unresolved_orders"] == [
+        f"{HALT_WALLET}:kraken:venue-manual"
+    ]
+
+
+async def test_audit_failure_cannot_prevent_venue_cancel(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve the cancel even if its preliminary audit fails.
+
+    Given: The pending-target write fails.
+    When: The executor sees a venue order.
+    Then: The cancel still goes to the venue.
+    """
+    await stop(halt_repo)
+    guard, client = _venue(halt_repo, "manual")
+    monkeypatch.setattr(
+        LiveHaltVenueGuard, "_record_target", AsyncMock(side_effect=[OSError, None])
+    )
+    await guard.enforce()
+    client.cancel_order.assert_awaited_once_with("venue-manual", HALT_MARKET)
+
+
+async def test_every_exposed_wallet_needs_its_own_completed_inventory(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """An empty inventory covers just the wallet that was queried.
+
+    Given: Two non-flat live wallets and a stop.
+    When: The first wallet is scanned twice and the second once.
+    Then: The report becomes known only after both scans succeed.
+    """
+    await seed_position(halt_repo, 1)
+    other = str(uuid7())
+    async with halt_repo.session() as session:
+        session.add(
+            Position(
+                wallet_public_id=other,
+                instrument_public_id=HALT_INSTRUMENT,
+                mode="live",
+                quantity=2,
+                realized_pnl=0,
+                timestamp=datetime.now(UTC),
+                session_id=str(uuid7()),
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+    assert (await stop(halt_repo)).protection.protective_cancels_state == "pending"
+    guard, _ = _venue(halt_repo)
+    await guard.enforce()
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert (await live_halt_status(session)).protection.protective_cancels_state == "pending"
+    await replace(guard, wallet_public_id=other).enforce()
+    async with halt_repo.session() as session:
+        assert (await live_halt_status(session)).protection.protective_cancels_state == "known"
+
+
 async def test_protection_includes_confirmed_venue_only_cancels(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
@@ -174,7 +269,7 @@ async def test_protection_includes_confirmed_venue_only_cancels(
     When: The guard sweeps the venue and the operator requests status.
     Then: Only confirmed protective cancels appear in the report.
     """
-    await stop(halt_repo)
+    state = (await stop(halt_repo)).state
     guard, client = _venue(halt_repo)
     client.get_orders.return_value = [
         replace(
@@ -196,6 +291,10 @@ async def test_protection_includes_confirmed_venue_only_cancels(
     await guard.enforce()
     async with halt_repo.session() as session:
         protection = (await live_halt_status(session)).protection
+        assert state.episode_id and state.latched_at
+        assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == [
+            f"{HALT_WALLET}:kraken:venue-refused"
+        ]
     assert protection.cancelled_protective_orders is not None
     assert {
         (order.client_order_id, order.exchange_order_id, order.order_type, order.reduce_only)
@@ -223,6 +322,10 @@ async def test_missing_venue_audit_details_remain_unknown(halt_repo: SQLAlchemyR
         )
         await session.commit()
         protection = (await live_halt_status(session)).protection
+        assert stopped.state.episode_id and stopped.state.latched_at
+        assert await unresolved_halt_orders(
+            session, stopped.state.episode_id, stopped.state.latched_at
+        ) == ["unknown-venue-order"]
     assert protection.protective_cancels_state == "unknown"
     assert protection.cancelled_protective_orders is None
 

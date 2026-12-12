@@ -36,6 +36,7 @@ from sqlalchemy import text
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade.live_halt_protection import unresolved_halt_orders
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
@@ -236,7 +237,12 @@ async def latch_live_halt(
 
 
 async def reset_live_halt(
-    session: AsyncSession, reason: str, actor: LiveHaltActor, *, episode_id: str
+    session: AsyncSession,
+    reason: str,
+    actor: LiveHaltActor,
+    *,
+    episode_id: str,
+    override_unresolved: bool = False,
 ) -> LiveHaltState:
     """Release one latch episode for the owner while live mode stays halted.
 
@@ -249,6 +255,7 @@ async def reset_live_halt(
         episode_id: Episode the owner reviewed, as returned by status. It is
             compared under the writer lock, so a stale reset never clears a
             newer stop.
+        override_unresolved: Explicitly accept and audit unresolved orders.
 
     Returns:
         The released state.
@@ -273,6 +280,13 @@ async def reset_live_halt(
             "live_halt_episode_mismatch", "A different stop is active. Read its status first"
         )
     await _require_halted_mode(session)
+    assert previous.latched_at is not None
+    unresolved = await unresolved_halt_orders(session, episode_id, previous.latched_at)
+    if unresolved and not override_unresolved:
+        raise LiveHaltRequestError(
+            "live_halt_unresolved_orders",
+            "Stop targets remain unresolved. Review the orders before overriding.",
+        )
     state = await _write_state(session, LIVE_HALT_STATE_RELEASED, reason, episode_id, write)
     audit_live_halt(
         session,
@@ -281,6 +295,8 @@ async def reset_live_halt(
             "reason": reason,
             "episode_id": episode_id,
             "latched_at": iso_time(previous.latched_at),
+            "override_unresolved": override_unresolved,
+            "unresolved_orders": [*unresolved],
         },
         write,
     )
@@ -439,10 +455,12 @@ def audit_live_halt(
             direction="inbound",
             message_type=message_type,
             outcome="error" if error else "ok",
-            detail=error if isinstance(error, str) else None,
+            detail=(
+                document.get("wallet_public_id") if message_type == "live-halt-inventory" else error
+            ),
             payload=json.dumps(payload, sort_keys=True, separators=(",", ":")),
             client_session_id=None,
-            client_public_id=None,
+            client_public_id=document.get("episode_id"),
             session_id=write.tracker.session_id,
             sequence_id=write.tracker.next_sequence("live_halt.control"),
             timestamp=write.now,
