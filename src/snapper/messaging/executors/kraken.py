@@ -31,6 +31,7 @@ from datetime import datetime
 
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
+from snapper.application.trade.live_loss_sampler import LiveLossSampler
 from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
@@ -81,7 +82,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
     """
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
-        """Supervise private round-trip evidence on the credentialed executor."""
+        """Supervise round-trip evidence and the loss samples on the credentialed executor."""
         tasks = super()._create_supervised_tasks(supports_ws)
         revision = self.loaded_credential_revision()
         repository = self.repository
@@ -93,6 +94,17 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                         "oneshot_venue",
                         lambda: self._oneshot_venue_loop(repository, client, revision),
                     )
+                )
+            )
+            sampler = LiveLossSampler(
+                repository,
+                client,
+                revision.wallet_public_id,
+                lambda: self._margin_ledger_reads_paused(client),
+            )
+            tasks.append(
+                asyncio.create_task(
+                    self._supervise_loop("live_loss", lambda: sampler.run(lambda: self.running))
                 )
             )
         return tasks

@@ -36,6 +36,7 @@ from sqlalchemy import text
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade.live_loss_reset import live_loss_reset_refusal
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
@@ -273,6 +274,8 @@ async def reset_live_halt(
             "live_halt_episode_mismatch", "A different stop is active. Read its status first"
         )
     await _require_halted_mode(session)
+    if refusal := await live_loss_reset_refusal(session):
+        raise LiveHaltRequestError(*refusal)
     state = await _write_state(session, LIVE_HALT_STATE_RELEASED, reason, episode_id, write)
     audit_live_halt(
         session,

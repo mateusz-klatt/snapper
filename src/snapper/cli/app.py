@@ -172,6 +172,7 @@ from snapper.cli.kraken_spot_trade_import import import_kraken_spot_trades
 from snapper.cli.kraken_spot_trade_recovery import PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT
 from snapper.cli.kraken_spot_trade_recovery import plan_kraken_spot_trade_recovery
 from snapper.cli.live_halt import stop_live_trading
+from snapper.cli.live_loss import live_loss_app
 from snapper.cli.live_wallet_release import live_wallet_release
 from snapper.cli.mcp_oauth import mcp_oauth_app
 from snapper.cli.oneshot_cash_attestation import oneshot_attest_cash
@@ -3222,6 +3223,7 @@ app.command(name="oneshot-attest-cash")(oneshot_attest_cash)
 app.add_typer(annulment_app, name="annulment")
 app.add_typer(daily_partitions_app, name="daily-partitions")
 app.add_typer(fx_proofs_app, name="fx-proofs")
+app.add_typer(live_loss_app, name="live-loss")
 app.add_typer(mcp_oauth_app, name="mcp-oauth")
 app.add_typer(pnl_minimum_gate_app, name="pnl-minimum-gate")
 app.add_typer(token_app, name="token")

@@ -20,6 +20,7 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_cap_exemption import exempt_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
+from snapper.application.trade.live_loss_gate import require_live_loss_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
@@ -121,6 +122,10 @@ def wallet_command_admission(
             async with asyncio.timeout(5):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
+                request = WalletSendRequest(row["client_order_id"], terms)
+                await require_live_loss_admission(
+                    session, _halt_order(store, request), snapshot.account_id
+                )
                 await reserve_wallet_order(
                     repository, store, row["client_order_id"], terms, snapshot.evidence
                 )
@@ -216,7 +221,9 @@ async def claim_wallet_send(
     counted = [order for order, _ in pending_quantities(snapshot.evidence, others)]
     if closing and uncovered_quantity(snapshot.evidence, terms, counted):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
-    await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
+    halt_order = _halt_order(store, request)
+    await require_fenced_live_halt_admission(store.session, halt_order)
+    await require_live_loss_admission(store.session, halt_order, snapshot.account_id)
     await _require_exposure(repository, store, request, snapshot.evidence, others)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(

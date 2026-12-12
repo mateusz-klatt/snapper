@@ -87,6 +87,10 @@ from snapper.data.models import Control
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
@@ -127,6 +131,7 @@ from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import seed_cap_reduction_exemption
+from tests.helpers.live_loss import seed_loss_anchor
 
 _PAIR = "BTC-EUR"
 
@@ -357,6 +362,7 @@ async def _seed_wallet_case(
         )
         await session.commit()
     credential = await _add_wallet(primary, "live test")
+    await seed_loss_anchor(primary, credential.wallet_public_id)
     venue = KrakenAccount()
     return WalletCase(primary, rival, credential, venue, venue.client(monkeypatch), instrument_id)
 
@@ -469,6 +475,10 @@ async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Wal
                 LiveWalletReservation,
                 LiveWalletReservationFact,
                 LiveWalletObservation,
+                LiveLossAnchor,
+                LiveLossSample,
+                LiveLossFunding,
+                LiveLossOutage,
             )
         ]
         async with primary.engine.begin() as connection:

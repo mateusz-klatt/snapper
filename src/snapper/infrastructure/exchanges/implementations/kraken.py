@@ -2835,6 +2835,41 @@ class KrakenExchangeClient(ExchangeClientBase):
             balances[asset] = wallet_decimal(raw_amount)
         return balances
 
+    async def read_account_balances(self) -> dict[str, Decimal]:
+        """Read every account balance, with EUR and the amounts held by open orders.
+
+        Kraken documents Balance as "all cash balances, net of pending
+        withdrawals". It does not subtract amounts that open orders hold.
+
+        Returns:
+            Signed units by canonical asset.
+
+        Raises:
+            ValueError: When two entries name one asset or an amount is no number.
+        """
+        result = await self._read_oneshot_private_result("Balance", {})
+        balances: dict[str, Decimal] = {}
+        for raw_asset, raw_amount in result.items():
+            asset = self._oneshot_currency_code(raw_asset)
+            if not asset or asset in balances:
+                raise ValueError("Ambiguous Kraken balance asset")
+            amount = Decimal(str(raw_amount))
+            if not amount.is_finite():
+                raise ValueError("Nonfinite Kraken balance")
+            balances[asset] = amount
+        return balances
+
+    def ledger_asset(self, asset: str) -> str:
+        """Decode the asset of a ledger entry like the asset of a balance.
+
+        Args:
+            asset: Kraken asset code.
+
+        Returns:
+            Canonical asset code.
+        """
+        return self._oneshot_currency_code(asset)
+
     async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
         """Read the gross long and short size of every open margin pair.
 
@@ -2983,6 +3018,24 @@ class KrakenExchangeClient(ExchangeClientBase):
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostTradeBalance,
             {},
+            "privatePostTradeBalance",
+            parse_trade_balance_payload,
+        )
+
+    async def read_eur_trade_balance(self) -> KrakenTradeBalance:
+        """Read TradeBalance valued in EUR.
+
+        Returns:
+            Evidence fields, with every amount in EUR.
+
+        Raises:
+            RuntimeError: When API credentials are missing.
+            KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
+            ValueError: When the envelope is malformed.
+        """
+        return await self._read_private_ledger_payload(
+            self._get_ledger_ccxt_client().privatePostTradeBalance,
+            {"asset": "ZEUR"},
             "privatePostTradeBalance",
             parse_trade_balance_payload,
         )

@@ -56,6 +56,7 @@ from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
+from snapper.application.notify.live_loss_paging import LiveLossPagingScanner
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
@@ -353,6 +354,9 @@ class NotifySidecar(RegisterableProcess):
         self._live_halt_paging_scanner = LiveHaltPagingScanner(
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
+        self._live_loss_paging_scanner = LiveLossPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -386,6 +390,7 @@ class NotifySidecar(RegisterableProcess):
             self._subscriber.subscribe(LIVE_WALLET_SAFETY_TOPIC)
             await self._drain_outbox(self._clock())
             await self._live_halt_paging_scanner.start()
+            await self._live_loss_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -471,6 +476,7 @@ class NotifySidecar(RegisterableProcess):
         scanner_results = await asyncio.gather(
             self._portfolio_drift_recovery_scanner.stop(),
             self._live_halt_paging_scanner.stop(),
+            self._live_loss_paging_scanner.stop(),
             return_exceptions=True,
         )
         for scanner_failure in scanner_results:

@@ -39,6 +39,7 @@ from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import read_halt_protection
+from snapper.application.trade.live_loss_watch import watch_live_loss
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import live_halt_cancel_attempt
@@ -414,6 +415,7 @@ class LiveHaltSweeper:
                 await self.run_once()
             except Exception as exc:
                 logger.error("Live halt sweep cycle failed, will retry: {}", type(exc).__name__)
+            await watch_live_loss(self._repository)
             await asyncio.sleep(self._interval)
 
     async def run_once(self) -> None:
