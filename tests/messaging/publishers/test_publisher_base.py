@@ -11355,6 +11355,8 @@ async def test_repair_candle_group_runs_entries_under_semaphore() -> None:
     pub = DummyPublisher(symbols=["BTC-USD"])
     first = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
     second = _CandleRepairKey("BTC-USD", "1h", _candle_minute(10, 0))
+    pub._set_pending_candle_repair(first, _PendingCandleRepair(required_sequence=1))
+    pub._set_pending_candle_repair(second, _PendingCandleRepair(required_sequence=2))
     pub._repair_candle_key = AsyncMock(side_effect=[True, False])
     results = await pub._repair_candle_group(
         [(first, 1, None), (second, 2, None)],

@@ -2717,17 +2717,20 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return False
 
     def _handle_trade_candle_break(self, brk: TradeCandleBreak) -> None:
-        """Run the discard path for an overflow or a lag discard of the stream.
+        """Run the break path of the stream without a venue-side reset.
 
-        The builder was kept, so only the aggregator is suspended: no window
-        spanning the lost minutes is published as complete. The emitter bars
+        Only the aggregator is suspended: no window spanning the lost minutes is
+        published as complete. A kept builder still holds the current minute; a
+        rebuilt one lost it, so live minutes are whole again only after it. The emitter bars
         the settle window and arms its floor, the state waits for the new
         generation's first mark, and the catchup is asked to reconcile.
 
         Args:
             brk: The break, from the stream or from a lag discard.
         """
-        self._suspend_aggregator_across_break(datetime.now(UTC))
+        self._suspend_aggregator_across_break(
+            datetime.now(UTC) if brk.builder_kept else self._feed_break_resume_at()
+        )
         self._note_trade_candle_break(brk)
         self._request_candle_catchup()
         logger.warning(
@@ -4114,9 +4117,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     ) -> list[_CandleRepairResult]:
         """Repair a group of keys under the shared concurrency cap.
 
-        A key whose source dependency changed while the group waited for its slot
-        is skipped: the new write may not be committed yet, and its commit wakes
-        the loop again.
+        A key that was dropped, or whose source dependency changed, while the
+        group waited for its slot is skipped: the new write may not be committed
+        yet, and its commit wakes the loop again.
 
         Args:
             entries: Pending repair keys, required sequences, and count gates.
@@ -4130,7 +4133,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             results: list[_CandleRepairResult] = []
             for key, required_sequence, expected_source_minutes in entries:
                 queued = self._pending_candle_repairs.get(key)
-                if queued is not None and queued.required_sequence != required_sequence:
+                if queued is None or queued.required_sequence != required_sequence:
                     continue
                 outcome = await self._repair_candle_key(key, exchange, expected_source_minutes)
                 pending = self._pending_candle_repairs.get(key)
