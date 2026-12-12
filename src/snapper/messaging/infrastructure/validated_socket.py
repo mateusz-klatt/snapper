@@ -277,6 +277,14 @@ class ValidatedSubscriber:
         logger.debug(f"ZMQ SUB: Received {topic} ({len(payload)} bytes)")
         return topic, payload
 
+    def has_pending(self) -> bool:
+        """Report whether a received message is still waiting to be read.
+
+        Returns:
+            True while the reader is behind its own receive queue.
+        """
+        return bool(int(self._socket.getsockopt(zmq.EVENTS)) & zmq.POLLIN)
+
     def close(self) -> None:
         """Close the underlying socket."""
         with contextlib.suppress(Exception):

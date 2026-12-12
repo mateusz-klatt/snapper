@@ -1059,7 +1059,8 @@ drop new cold-path signals for that scope. When the executor reports
 `venue_health_recovered`, the engine releases only that venue-health halt;
 a shard halted for any other reason stays halted. A halt applies at once.
 It is released only after one executor session has reported recovery for
-ten seconds, without a new halt or a silence longer than three seconds.
+ten seconds, without a new halt or a silence longer than three seconds,
+and the engine has no unread messages that could hold a newer halt.
 
 Kraken Futures startup recovery and periodic reconciliation use the independent
 [native inventory lifecycle](order-execution.md#native-inventory-observations).

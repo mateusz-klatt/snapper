@@ -1523,6 +1523,65 @@ def test_venue_halt_is_released_only_by_sustained_recovery(
     assert _halted_after(145.1, "old", halt, naive) is True
 
 
+@pytest.mark.asyncio
+async def test_venue_halt_survives_a_slowly_drained_backlog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery read from a backlog waits for the halt queued behind it.
+
+    Given: A halted scope and a listener that reads old recovery frames two
+        seconds apart, with a newer halt last in its queue,
+    When: The backlog is drained, and then twelve seconds of recovery arrive
+        with an empty queue,
+    Then: The shard stays halted through the backlog and is released after it.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    shard = "kraken.BTC-USD.live"
+    coord.trade_service.get_position(shard)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(trader_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def _frame(meta: JsonObject) -> tuple[str, bytes]:
+        """Build one executor heartbeat message."""
+        heartbeat = HeartbeatData(
+            public_id="hb",
+            timestamp=datetime.now(UTC),
+            session_id="session",
+            sequence_id=1,
+            component="executor.kraken",
+            sequence=1,
+            status="healthy",
+            lag_ms=0,
+            meta=meta,
+        )
+        return "system.heartbeats.executor.kraken", heartbeat.to_json().encode()
+
+    halt = _frame({"venue_health_halt_recommended": True})
+    recovery = _frame({"venue_health_recovered": True})
+    queue: list[tuple[str, bytes]] = []
+    seen: list[bool] = []
+
+    async def _receive() -> tuple[str, bytes]:
+        """Record the halt state, then hand over the next queued message."""
+        seen.append(coord.trade_service.is_halted(shard))
+        clock.now += 2.0
+        if not queue:
+            raise asyncio.CancelledError
+        return queue.pop(0)
+
+    subscriber = SimpleNamespace(recv_multipart=_receive, has_pending=lambda: bool(queue))
+    coord.signal_subscriber = cast(Any, subscriber)
+    queue.extend([halt, *[recovery] * 8, halt])
+    with pytest.raises(asyncio.CancelledError):
+        await coord._listen_signals()
+    assert seen == [False, *[True] * 10]
+    queue.extend([recovery] * 6)
+    with pytest.raises(asyncio.CancelledError):
+        await coord._listen_signals()
+    assert seen[-2:] == [True, False]
+
+
 def test_executor_heartbeat_ignores_invalid_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     """Invalid executor heartbeat frames are ignored.
 
