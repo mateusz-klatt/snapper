@@ -51,7 +51,6 @@ from fastapi import HTTPException
 from fastapi import Request
 from sqlalchemy import select
 
-from snapper.api.schemas.base import MessageResponse
 from snapper.api.schemas.process import AvailableProcess
 from snapper.api.schemas.process import AvailableProcessesResponse
 from snapper.api.schemas.process import ConfiguredProcess
@@ -1399,43 +1398,6 @@ def _process_conflicts(name: str) -> Iterator[None]:
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@router.delete(
-    "/{name}",
-    dependencies=[Depends(validate_csrf_token)],
-    responses=_PROCESS_DESIRED_STATE_RESPONSES,
-)
-async def delete_strategy_config(
-    request: Request,
-    name: str,
-    factory: Annotated[ProcessLauncherService, Depends(get_process_factory)],
-    user: Annotated[AuthPrincipal, Depends(require_permission(Permission.CONFIGURE_STRATEGIES))],
-    override_live_guard: bool = False,
-) -> MessageResponse:
-    """Close the current version of a disabled strategy configuration.
-
-    Args:
-        request: REST provenance source.
-        name: Strategy process key.
-        factory: Fenced process writer.
-        user: Authenticated editor.
-        override_live_guard: Accept and audit an unprotected live lot.
-
-    Returns:
-        Confirmation of the temporal deletion.
-    """
-    enforce_permission(user, Permission.STOP_STRATEGIES)
-    with _process_conflicts(name):
-        await factory.delete_strategy_config(name, user.username, override_live_guard)
-    sid, seq, pid, ts = _mint_provenance(request)
-    return MessageResponse(
-        session_id=sid,
-        sequence_id=seq,
-        public_id=pid,
-        timestamp=ts,
-        payload=f"Deleted strategy configuration '{name}'",
-    )
 
 
 @router.post(

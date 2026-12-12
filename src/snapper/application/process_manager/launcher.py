@@ -4485,23 +4485,6 @@ class ProcessLauncherService:
                 await task
         del self.process_tasks[name]
 
-    async def delete_strategy_config(
-        self, name: str, updated_by: str, override_live_guard: bool
-    ) -> None:
-        """Retire a disabled strategy and refresh process snapshots.
-
-        Args:
-            name: Strategy process key.
-            updated_by: Authenticated editor.
-            override_live_guard: Accept and audit an unprotected live lot.
-        """
-        await self._registry_syncer.check_strategy_action(
-            StrategyChange(name, "delete", updated_by, override_live_guard)
-        )
-        await self._emit_configured_snapshot()
-        await self._emit_summary_snapshot()
-        await self._emit_strategy_list_snapshot()
-
     async def stop_process_by_name(
         self, name: str, *, operator_action: StrategyChange | None = None
     ) -> ProcessStopResult:
@@ -4550,7 +4533,7 @@ class ProcessLauncherService:
             Typed result with operation status and message.
         """
         if operator_action is not None:
-            await self._registry_syncer.check_strategy_action(operator_action)
+            await self._registry_syncer.check_strategy_stop(operator_action)
         self._desired_state[name] = _DesiredState.STOPPED
         await self._cancel_pending_restart(name)
         was_strategy = self.process_roles.get(name) is ProcessRoleEnum.STRATEGY

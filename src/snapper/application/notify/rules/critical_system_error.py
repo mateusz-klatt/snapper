@@ -85,6 +85,15 @@ def _resolve_reminder(env_value: str | None) -> timedelta:
     return timedelta(seconds=parsed)
 
 
+def exit_reminder_interval() -> timedelta:
+    """Read the shared reminder interval for unsettled and unguarded exits.
+
+    Returns:
+        Configured spacing between live exit safety pages.
+    """
+    return _resolve_reminder(os.environ.get(_EXIT_UNSETTLED_REMINDER_ENV_VAR))
+
+
 def _degraded_code(meta: JsonObject | None) -> str:
     """Read the component's stable degradation code.
 
@@ -152,7 +161,7 @@ class CriticalSystemErrorRule(AlertRule):
     ) -> None:
         """Start with empty windows and the configured exit reminder."""
         self._observe = observe
-        self._exit_reminder = _resolve_reminder(os.environ.get(_EXIT_UNSETTLED_REMINDER_ENV_VAR))
+        self._exit_reminder = exit_reminder_interval()
         self._rolling_window: dict[InstanceKey, list[tuple[datetime, str]]] = {}
         self._last_fired: dict[EpisodeKey, datetime] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}

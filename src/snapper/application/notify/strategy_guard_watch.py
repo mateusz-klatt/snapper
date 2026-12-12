@@ -10,6 +10,7 @@ from typing import cast
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.notify.rules.critical_system_error import exit_reminder_interval
 from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.application.process_manager.config_resolver import read_current_process_configs
 from snapper.application.process_manager.strategy_guard import guarded_parameters
@@ -34,7 +35,7 @@ class StrategyGuardWatch:
         self._last_override = 0
         self._started: datetime | None = None
         self._beats: dict[str, datetime] = {}
-        self._recovered: dict[str, datetime] = {}
+        self._reminder = exit_reminder_interval()
 
     def observe(
         self, component: str, name: str, now: datetime, meta: JsonObject | None = None
@@ -63,7 +64,7 @@ class StrategyGuardWatch:
                 .where(
                     Control.id > self._last_override,
                     Control.message_type == "live-strategy-override",
-                    Control.detail.in_(("delete", "scope")),
+                    Control.detail == "scope",
                 )
                 .order_by(Control.id)
             )
@@ -97,10 +98,7 @@ class StrategyGuardWatch:
                 configs = await self._read_targets(repo)
         except Exception:
             logger.exception("Live strategy catalogue unavailable")
-            return await self._pages(
-                repo, "catalogue", "Live strategy catalogue unavailable", _EPOCH
-            )
-        self._recovered["catalogue"] = now
+            return await self._pages(repo, "catalogue", "Live strategy catalogue unavailable", now)
         for process, config in configs:
             params = guarded_parameters(process, config)
             if params is None:
@@ -117,7 +115,7 @@ class StrategyGuardWatch:
                         repo,
                         f"read.{process}",
                         f"{process}: ownership unavailable while strategy heartbeat is missing",
-                        _EPOCH,
+                        now,
                     )
                 )
         return list({(row["user_public_id"], row["dedup_key"]): row for row in rows}.values())
@@ -133,10 +131,8 @@ class StrategyGuardWatch:
                 return []
             async with repo.session() as session:
                 owned = await lot.quantity(session, now)
-        self._recovered[f"read.{process}"] = now
         beat = max(self._beats.get(lot.name, _EPOCH), self._beats.get(key, _EPOCH))
         if owned <= lot.dust or now - beat < _SILENCE:
-            self._recovered[key] = now
             return []
         return await self._pages(
             repo,
@@ -144,13 +140,18 @@ class StrategyGuardWatch:
             f"{process} has sent no heartbeat for five minutes. "
             f"{owned} on {lot.scope.instrument} has no exit guard. "
             "Restore the guard or close the position.",
-            beat,
+            now,
         )
 
     async def _pages(
-        self, repo: Repository, key: str, body: str, since: datetime
+        self, repo: Repository, key: str, body: str, now: datetime
     ) -> list[AlertEventInsertRow]:
-        """Use durable per-recipient dedup since recovery, even after a restart."""
+        """Deduplicate per recipient across restarts, including the first scan.
+
+        The database lower bound is inclusive. Exclude a page exactly one
+        interval old so the next reminder is due on that scan.
+        """
+        since = now - self._reminder + timedelta.resolution
         dedup = f"sys_error#strategy.{key}.missing_guard"
         rows: list[AlertEventInsertRow] = []
         for user in await repo.list_users_with_permission("read:system_status"):
@@ -158,7 +159,7 @@ class StrategyGuardWatch:
                 repo=repo,
                 user_public_id=user,
                 dedup_key=dedup,
-                since=max(since, self._recovered.get(key, _EPOCH)),
+                since=since,
             ):
                 continue
             rows.append(

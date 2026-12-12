@@ -19,7 +19,6 @@ from uuid import uuid7
 
 from loguru import logger
 from sqlalchemy import select
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.delegate_config_guard import (
@@ -561,8 +560,8 @@ class ProcessRegistrySyncer:
             )
             await session.commit()
 
-    async def check_strategy_action(self, change: StrategyChange) -> None:
-        """Authorize a local stop or close a disabled strategy configuration.
+    async def check_strategy_stop(self, change: StrategyChange) -> None:
+        """Check the current scope and commit any override before a local stop.
 
         Args:
             change: Operator action and explicit override, if supplied.
@@ -571,23 +570,14 @@ class ProcessRegistrySyncer:
         async with repo.session() as session:
             await begin_process_config_write(session)
             row = await session.scalar(
-                select(Setting)
-                .where(
+                select(Setting).where(
                     Setting.key == f"process_{change.name}",
                     where_current_revision(Setting.known_to),
                 )
-                .with_for_update()
             )
             if row is None:
                 raise KeyError(change.name)
             await guard_strategy_change(repo, session, change, row)
-            if change.action == "delete":
-                config: JsonObject = json.loads(row.value)
-                if config.get("role") != ProcessRoleEnum.STRATEGY or config.get("enabled"):
-                    raise ValueError("Only disabled strategy configurations can be deleted")
-                await session.execute(
-                    update(Setting).where(Setting.id == row.id).values(known_to=datetime.now(UTC))
-                )
             await session.commit()
 
     async def _mutate_existing_process_config(

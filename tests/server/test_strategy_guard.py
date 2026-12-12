@@ -138,7 +138,7 @@ def _body(kind: str, payload: JsonObject) -> JsonObject:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["disable", "stop", "delete", "scope"])
+@pytest.mark.parametrize("action", ["disable", "stop", "scope"])
 async def test_refusal_then_audited_override(guarded: GuardCase, action: str) -> None:
     """Protect an owned lot through each operator endpoint.
 
@@ -152,8 +152,6 @@ async def test_refusal_then_audited_override(guarded: GuardCase, action: str) ->
             flag = {"override_live_guard": override}
             if action == "stop":
                 result = await guarded.client.post(path + "/stop", params=flag)
-            elif action == "delete":
-                result = await guarded.client.delete(path, params=flag)
             elif action == "scope":
                 result = await guarded.client.patch(
                     path + "/config",
@@ -178,7 +176,7 @@ async def test_refusal_then_audited_override(guarded: GuardCase, action: str) ->
     assert evidence["wallet_public_id"] == guarded.ledger.scope.wallet_public_id
     assert evidence["owned"] == "0.0004" and evidence["instrument"] == "BTC-EUR"
     assert evidence["strategy_public_id"] == guarded.ledger.scope.strategy_public_id
-    assert bool(await guarded.factory.get_process_configs()) is (action != "delete")
+    assert await guarded.factory.get_process_configs()
 
 
 @pytest.mark.asyncio
@@ -243,11 +241,11 @@ async def test_read_failure_and_restart(guarded: GuardCase) -> None:
 
 @pytest.mark.asyncio
 async def test_guard_page_and_recovery(guarded: GuardCase) -> None:
-    """Page a disabled clone once per silence, including quiet hours.
+    """Page a disabled clone during quiet hours and recognize a recovery.
 
     Given: Its runtime heartbeat name differs from the process name.
     When: Five minutes elapse, a beat arrives and another five minutes elapse.
-    Then: Two episodes page, neither an early tick nor repeated scans page.
+    Then: Both episodes page and early scans do not.
     """
     now = datetime.now(UTC)
     admin = str(uuid7())
@@ -299,7 +297,7 @@ async def test_guard_page_and_recovery(guarded: GuardCase) -> None:
             },
         )
         assert allows_device_alert("d", event, [pref], [], now.replace(hour=12))
-        await scan(now + timedelta(days=1))
+        await scan(now + timedelta(seconds=331))
         publish.assert_awaited_once()
         recovered = now + timedelta(days=1, minutes=1)
         await beat(recovered)
@@ -445,14 +443,29 @@ async def test_failed_checks_are_visible_and_isolated(guarded: GuardCase) -> Non
 
 
 @pytest.mark.asyncio
-async def test_delete_target_and_audit_rollback(guarded: GuardCase) -> None:
+async def test_stop_requires_current_strategy_config(guarded: GuardCase) -> None:
+    """Keep the guard running when the launcher has no persisted scope to check.
+
+    Given: The launcher tracks a strategy missing from the current catalogue.
+    When: An operator tries to stop it.
+    Then: The request fails before the process is stopped.
+    """
+    process = MagicMock(stop=AsyncMock())
+    guarded.factory.started_processes["missing"] = process
+    guarded.factory.process_roles["missing"] = ProcessRoleEnum.STRATEGY
+    response = await guarded.client.post("/processes/missing/stop")
+    assert response.status_code == 404
+    process.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_audit_rollback(guarded: GuardCase) -> None:
     """Keep the original version when the edit or audit fails.
 
-    Given: A missing target, an enabled process or an invalid replacement.
-    When: An operator tries to delete or override an invalid change.
-    Then: No unauthorized deletion or misleading committed audit remains.
+    Given: A held lot and an explicit override.
+    When: The replacement is invalid or the audit fails.
+    Then: Neither a misleading audit nor a disable is committed.
     """
-    assert (await guarded.client.delete("/processes/unknown")).status_code == 404
     with pytest.raises(ValueError):
         await guarded.factory.update_process_config_parameters(
             name="clone",
@@ -463,10 +476,6 @@ async def test_delete_target_and_audit_rollback(guarded: GuardCase) -> None:
     assert not await guarded.audit()
     with patch("snapper.application.process_manager.registry_syncer.validate_process_config_write"):
         await guarded.factory.update_process_config(name="clone", enabled=True, updated_by="alice")
-    assert (
-        await guarded.client.delete("/processes/clone?override_live_guard=true")
-    ).status_code == 409
-    assert not await guarded.audit()
     with (
         patch(
             "snapper.application.process_manager.strategy_guard.Control",
@@ -481,23 +490,19 @@ async def test_delete_target_and_audit_rollback(guarded: GuardCase) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["delete", "scope"])
-async def test_override_does_not_hide_previous_wallet(guarded: GuardCase, action: str) -> None:
-    """Retain visibility after the operator removes or retargets the config.
+async def test_override_does_not_hide_previous_wallet(guarded: GuardCase) -> None:
+    """Retain visibility after the operator retargets the config.
 
     Given: The old wallet still owns the lot.
     When: A fresh sidecar sees only the override history for that wallet.
-    Then: The old lot pages once and a later sale clears the alert condition.
+    Then: The old lot pages and a later sale clears the alert condition.
     """
-    if action == "delete":
-        await guarded.factory.delete_strategy_config("clone", "alice", True)
-    else:
-        await guarded.factory.update_process_config_parameters(
-            name="clone",
-            parameters={**guarded.params, "wallet_public_id": str(uuid7())},
-            updated_by="alice",
-            override_live_guard=True,
-        )
+    await guarded.factory.update_process_config_parameters(
+        name="clone",
+        parameters={**guarded.params, "wallet_public_id": str(uuid7())},
+        updated_by="alice",
+        override_live_guard=True,
+    )
     watch = StrategyGuardWatch()
     now = datetime.now(UTC)
     with patch.object(
@@ -511,3 +516,88 @@ async def test_override_does_not_hide_previous_wallet(guarded: GuardCase, action
         assert "BTC-EUR" in row["body"]
         await guarded.ledger.fill(await guarded.ledger.instrument("BTC-USD"), "sell")
         assert await watch.scan(guarded.repo, now + timedelta(minutes=6)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("unreadable", "seconds"), [(False, 900), (True, 600)])
+async def test_guard_reminders_survive_restart(
+    guarded: GuardCase, monkeypatch: pytest.MonkeyPatch, unreadable: bool, seconds: int
+) -> None:
+    """Deduplicate persisted reminders independently for each recipient.
+
+    Given: A missing guard with a held lot or an unreadable balance.
+    When: The notifier restarts and a second recipient joins mid-interval.
+    Then: Each receives a reminder only when their own interval expires.
+    """
+    monkeypatch.delenv("EXIT_UNSETTLED_REMINDER_SECONDS", raising=False)
+    if unreadable:
+        monkeypatch.setenv("EXIT_UNSETTLED_REMINDER_SECONDS", str(seconds))
+        monkeypatch.setattr(
+            "snapper.application.process_manager.strategy_guard.load_open_owned_quantity",
+            AsyncMock(side_effect=TimeoutError),
+        )
+    first, second = str(uuid7()), str(uuid7())
+    recipients = [first]
+    published = AsyncMock()
+
+    def notifier() -> NotifySidecar:
+        """Start a new listener over the same alert history."""
+        sidecar = NotifySidecar(MagicMock(), guarded.repo, None, "", SequenceTracker(), MagicMock())
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", published)
+        return sidecar
+
+    monkeypatch.setattr(
+        guarded.repo, "list_users_with_permission", AsyncMock(return_value=recipients)
+    )
+    now = datetime.now(UTC)
+    scan = notifier()._portfolio_drift_recovery_scanner.run_once
+    await scan(now)
+    fired = now + timedelta(minutes=5)
+    await scan(fired)
+    published.assert_awaited_once()
+    assert published.await_args is not None
+    assert ("unavailable" in published.await_args.args[0]["body"]) is unreadable
+    scan = notifier()._portfolio_drift_recovery_scanner.run_once
+    await scan(fired)
+    recipients.append(second)
+    await scan(fired + timedelta(minutes=5))
+    due = fired + timedelta(seconds=seconds)
+    await scan(due - timedelta(microseconds=1))
+    assert published.await_count == 2
+    await scan(due)
+    await scan(due)
+    assert published.await_count == 3
+    await scan(due + timedelta(minutes=5))
+    assert [call.args[0]["user_public_id"] for call in published.await_args_list] == [
+        first,
+        second,
+        first,
+        second,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_manual_sale_ends_guard_pages_and_allows_disable(guarded: GuardCase) -> None:
+    """Verify a manual sale against the same wallet and instrument.
+
+    Given: A disabled strategy's recorded lot has triggered a page.
+    When: A live sell is booked without a strategy command or review.
+    Then: Ownership is zero, reminders stop and disable needs no override.
+    """
+    watch = StrategyGuardWatch()
+    now = datetime.now(UTC)
+    with patch.object(
+        guarded.repo, "list_users_with_permission", AsyncMock(return_value=[str(uuid7())])
+    ):
+        await watch.scan(guarded.repo, now)
+        assert len(await watch.scan(guarded.repo, now + timedelta(minutes=5))) == 1
+        async with guarded.repo.session() as session:
+            instrument = (await session.scalars(select(Instrument.public_id))).one()
+        await guarded.ledger.fill(instrument, "sell")
+        assert await guarded.ledger.owned() == 0
+        assert not await watch.scan(guarded.repo, now + timedelta(days=1))
+    response = await guarded.client.patch(
+        "/processes/clone/desired-state", json=_body("desired_state", {"action": "disable"})
+    )
+    assert response.status_code == 200
+    assert not await guarded.audit()

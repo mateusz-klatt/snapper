@@ -2593,7 +2593,7 @@ the generated `executor_<exchange>_w<wallet_short>` instance instead.
 
 ### Live strategy exit protection
 
-For a live strategy with in-process exits, stop, disable, delete and scope
+For a live strategy with in-process exits, stop, disable and scope
 changes check the **old** wallet, instrument, lot and mode. HTTP 409 with
 `detail.code=live_strategy_exposed` means the strategy owns more than dust
 or has a working order. Cancel its orders and close its position first.
@@ -2601,17 +2601,10 @@ or has a working order. Cancel its orders and close its position first.
 
 To accept the risk explicitly, set `payload.override_live_guard` to `true`
 on the desired-state or config PATCH, or use `?override_live_guard=true` on
-stop or DELETE. The `live-strategy-override` control record includes the
+stop. The `live-strategy-override` control record includes the
 editor, timestamp and original exposure, with unknown amounts recorded as
 null. Normal permissions and CSRF still apply. Restart and supervisor
 shutdown need no override. None of these actions sells the lot.
-
-### DELETE /api/processes/{name}
-
-Retire a disabled strategy configuration by closing its current version.
-Requires `configure:strategies` and `stop:strategies`. Wait for the owning
-coordinator to stop the strategy before deleting it. Registry sync can
-recreate a registered template with its defaults.
 
 ### POST /api/processes/{name}/stop
 
