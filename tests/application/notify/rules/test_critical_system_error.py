@@ -673,7 +673,7 @@ class TestDegradedCodes:
         assert len(await harness.beat(start, "no_fresh_price")) == 1
         rows = await harness.beat(start + timedelta(minutes=1), "exit_unsettled")
         assert len(rows) == 1
-        assert rows[0]["dedup_key"] == "sys_error.strategy.live_btc#exit_unsettled"
+        assert rows[0]["dedup_key"] == "sys_error#strategy.live_btc.exit_unsettled"
         assert "live_btc (exit_unsettled)" in rows[0]["body"]
         payload = rows[0]["payload"]
         assert payload is not None
@@ -703,19 +703,24 @@ class TestDegradedCodes:
         assert await harness.beat(later, "no_fresh_price") == []
 
     @pytest.mark.asyncio
-    async def test_coded_key_never_collides_with_a_longer_instance_name(self) -> None:
-        """A code and a name segment with the same text stay separate.
+    @pytest.mark.parametrize("separator", [".", "#"])
+    async def test_coded_key_never_collides_with_another_instance_name(
+        self, separator: str
+    ) -> None:
+        """A code and a name with the same text stay separate.
 
         Given: A page for ``live_btc`` with the code ``exit_unsettled``,
-        When: The five-segment instance ``live_btc.exit_unsettled`` degrades
+        When: An instance whose own name ends in ``exit_unsettled`` degrades
             without any code,
         Then: It still pages.
         """
         harness = _CodedHarness()
         await harness.beat(_base_now(), "exit_unsettled")
-        harness.TOPIC = "system.heartbeats.strategy.live_btc.exit_unsettled"
+        harness.TOPIC = f"system.heartbeats.strategy.live_btc{separator}exit_unsettled"
         rows = await harness.beat(_base_now())
-        assert [row["dedup_key"] for row in rows] == ["sys_error.strategy.live_btc.exit_unsettled"]
+        assert [row["dedup_key"] for row in rows] == [
+            f"sys_error.strategy.live_btc{separator}exit_unsettled"
+        ]
 
     @pytest.mark.asyncio
     async def test_streaks_count_the_instance_across_codes(self) -> None:
