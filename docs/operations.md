@@ -1591,16 +1591,6 @@ and candle regeneration remain separate operations.
 sample-version bump, the minimum-activation report counts as evidence only once
 the new version's correction frontier has passed the entire report window.
 
-## Live caps and closing orders
-
-An order that is proven to only reduce a position may exceed the EUR cap per
-order, the strategy's `max_order_base_qty` and the wallet exposure cap. The
-proof is the one described under [Orders while the latch is
-set](#orders-while-the-latch-is-set), and it applies with and without a stop.
-Each exemption adds a control audit row `live-cap-exemption` with reason code
-`live_cap_exempt_reduction` and the cap it passed. Without the proof the caps
-apply. All other caps always apply.
-
 ## Wallet-wide live halt
 
 One durable latch stops live trading on every wallet and venue. Three sources
@@ -1656,8 +1646,7 @@ A live order passes only when durable evidence proves all of the following:
     side, fits inside the position
 - the position already contains every stored fill
 
-Trading mode still applies, and so do the caps as described under
-[Live caps and closing orders](#live-caps-and-closing-orders).
+Trading mode and order caps still apply.
 
 | Reason code | Meaning | System reductions |
 | ----------- | ------- | ----------------- |

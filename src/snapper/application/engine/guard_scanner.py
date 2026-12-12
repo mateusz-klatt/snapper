@@ -46,11 +46,11 @@ from loguru import logger
 
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
-from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
@@ -702,20 +702,21 @@ class PairedExecutionGuardScanner:
             await self._escalate_to_manual(group, leg, now)
             return
         side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
-        order = LiveHaltOrder(
-            exchange=leg["exchange"],
-            wallet_public_id=leg["wallet_public_id"],
-            side=side,
-            quantity=flatten_qty,
-            instrument_public_id=instrument_public_id,
-            reduce_only=True,
-        )
         try:
-            await require_live_halt_admission(self._repo, order)
-            await require_live_notional_or_reduction(
+            await require_live_halt_admission(
+                self._repo,
+                LiveHaltOrder(
+                    exchange=leg["exchange"],
+                    wallet_public_id=leg["wallet_public_id"],
+                    side=side,
+                    quantity=flatten_qty,
+                    instrument_public_id=instrument_public_id,
+                    reduce_only=True,
+                ),
+            )
+            await require_live_order_notional(
                 self._repo,
                 LiveOrderTerms(leg["exchange"], instrument_public_id, "market", flatten_qty, None),
-                order,
             )
         except LiveSubmitRefusalError as exc:
             await self._refuse_flatten(group, leg, now, exc.refusal_reason)

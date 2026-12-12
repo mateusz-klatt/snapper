@@ -14,7 +14,6 @@ from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
 from math import isfinite
-from typing import Final
 from typing import TypedDict
 from typing import Unpack
 from uuid import uuid7
@@ -43,8 +42,6 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
-from snapper.application.trade.live_cap_exemption import commit_exemption
-from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
@@ -128,7 +125,6 @@ class _LiveQuantity:
     serialized: float
     base_qty: Decimal | None = None
     requires_order_qty: bool = True
-    over_cap: bool = False
 
     @property
     def base_amount(self) -> Decimal:
@@ -225,14 +221,10 @@ def _split_live_delta(exact_position: Decimal, delta: Decimal) -> tuple[Decimal,
     return closing, abs(delta) - closing
 
 
-_OVER_STRATEGY_CAP: Final = "quantity exceeds live strategy cap"
-"""Refusal of a quantity above ``max_order_base_qty``."""
-
-
 def _live_limit_excess(qty: Decimal, cap: Decimal, order_qty: Decimal | None) -> str | None:
     """Return the refusal for a quantity above its applicable live limits."""
     if qty > cap:
-        return _OVER_STRATEGY_CAP
+        return "quantity exceeds live strategy cap"
     if order_qty is not None and qty > order_qty:
         return "quantity exceeds live strategy order_base_qty"
     return None
@@ -1020,8 +1012,7 @@ class TradingEngineService:
     ) -> _LiveQuantity | None:
         """Check policy caps on base_qty and verify lossless Float serialization of venue_qty."""
         reason = self._live_refusal_reason(base_qty, policy, requires_order_qty=requires_order_qty)
-        over_cap = reason == _OVER_STRATEGY_CAP and not requires_order_qty
-        if reason is not None and not over_cap:
+        if reason is not None:
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, base_qty, reason)
             return None
@@ -1030,7 +1021,7 @@ class TradingEngineService:
             self.last_sizing_refusal_reason = "float-roundtrip"
             self._log_live_refusal(policy, base_qty, "quantity cannot round-trip through Float")
             return None
-        return _LiveQuantity(venue_qty, serialized, base_qty, requires_order_qty, over_cap)
+        return _LiveQuantity(venue_qty, serialized, base_qty, requires_order_qty)
 
     def _prepare_futures_contract_quantity(
         self,
@@ -1109,7 +1100,7 @@ class TradingEngineService:
         reason = self._live_refusal_reason(
             size.base_amount, policy, requires_order_qty=size.requires_order_qty
         )
-        if reason is not None and not (size.over_cap and reason == _OVER_STRATEGY_CAP):
+        if reason is not None:
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, size.base_amount, reason)
             return None
@@ -1157,37 +1148,6 @@ class TradingEngineService:
         except (ShardOwnershipError, RoundtripStoreError):
             return False
 
-    async def _over_cap_close_is_exempt(
-        self, side: TradeSide, size: float | Decimal | _LiveQuantity, options: _OrderOptions
-    ) -> bool:
-        """Let a pure close above the strategy cap pass only with a durable reduction proof.
-
-        Sizing cannot read the database, so it marks such a close and this
-        check decides right before the command is written.
-        """
-        if not isinstance(size, _LiveQuantity) or not size.over_cap:
-            return True
-        assert self._repository is not None, "Live sizing requires a repository"
-        try:
-            await commit_exemption(
-                self._repository,
-                LiveHaltOrder(
-                    exchange=str(self.exchange),
-                    wallet_public_id=self.wallet_public_id,
-                    side=side,
-                    quantity=size.serialized,
-                    native_instrument=self.instrument,
-                    leverage=options.get("leverage"),
-                    reduce_only=options.get("reduce_only", False),
-                ),
-                LiveSubmitRefusalError(_OVER_STRATEGY_CAP),
-            )
-        except LiveSubmitRefusalError as refusal:
-            self.last_sizing_refusal_reason = refusal.refusal_reason
-            self._log_live_refusal(options.get("policy"), size.base_amount, refusal.refusal_reason)
-            return False
-        return True
-
     async def _send_order(
         self,
         side: TradeSide,
@@ -1200,7 +1160,7 @@ class TradingEngineService:
         """Admit and dispatch a market order, returning no ids on refusal."""
         policy = options.get("policy")
         quantity = self._send_quantity(size, policy)
-        if quantity is None or not await self._over_cap_close_is_exempt(side, size, options):
+        if quantity is None:
             provenance = options.get("provenance")
             signal_id = provenance.signal_public_id if provenance is not None else None
             await self.refuse_claimed_oneshot_signal(

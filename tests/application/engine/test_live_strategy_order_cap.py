@@ -688,16 +688,12 @@ def _engine(
     publisher = MagicMock(spec=MessagePublisher)
     publisher.tracker = MagicMock(spec=SequenceTracker)
     publisher.send = AsyncMock()
-    repository = MagicMock(spec=SQLAlchemyRepository)
-    repository.session.return_value.__aenter__.return_value.execute = AsyncMock(
-        return_value=MagicMock(all=MagicMock(return_value=[]))
-    )
     return TradingEngineService(
         _INSTRUMENT,
         publisher,
         exchange="kraken",
         wallet_public_id=_WALLET,
-        repository=repository,
+        repository=MagicMock(spec=SQLAlchemyRepository),
         outbox=MagicMock(spec=OutboxDispatcher),
         caps_enforcer=admitting_caps_enforcer(),
         instrument_specs={

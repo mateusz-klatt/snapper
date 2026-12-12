@@ -18,7 +18,6 @@ from snapper.application.trade import live_halt_admission
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_halt_sweep import live_halt_status
-from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.types import OrderExchange
 from snapper.data.models import KNOWN_TO_MAX
@@ -498,28 +497,3 @@ async def test_reconciliation_cancels_an_unclaimed_venue_order(
     )
     await executor._reconcile_with_exchange()
     venue.cancel_order.assert_awaited_once_with("venue-probe", HALT_MARKET)
-
-
-@pytest.mark.parametrize(("quantity", "exempt"), [(1.0, True), (1.1, False)])
-async def test_final_cap_check_passes_only_a_proven_reduction(
-    halt_repo: SQLAlchemyRepository,
-    venue: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-    quantity: float,
-    exempt: bool,
-) -> None:
-    """Apply the reduction exemption to the last check before the venue.
-
-    Given: A held unit and an EUR cap that no order can meet.
-    When: The executor rechecks a sell right before it is sent.
-    Then: A sell of the whole position passes, a larger one keeps the refusal.
-    """
-    await seed_position(halt_repo, 1.0)
-    service = _HaltExecutor(halt_repo, venue)
-    monkeypatch.setattr(service, "_require_current_submit_caps", AsyncMock())
-    order = await _queued(halt_repo, halt_order("closing", quantity=quantity))
-    if exempt:
-        await service._require_final_live_notional(order, "kraken")
-        return
-    with pytest.raises(LiveSubmitRefusalError, match="live_order_notional_cap_exceeded"):
-        await service._require_final_live_notional(order, "kraken")

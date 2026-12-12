@@ -85,7 +85,6 @@ from snapper.application.trade.futures_inventory_read import CurrentFuturesInven
 from snapper.application.trade.futures_inventory_read import refresh_current_futures_inventory
 from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.application.trade.futures_open_inventory import FuturesOpenPositionsSnapshot
-from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
@@ -93,6 +92,7 @@ from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
 from snapper.application.trade.live_halt_venue import fail_cancel_command
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
@@ -2636,7 +2636,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 instrument_id = await repository.get_instrument_public_id_by_symbol(
                     order.instrument, exchange_name, now
                 )
-                await require_live_notional_or_reduction(
+                await require_live_order_notional(
                     repository,
                     LiveOrderTerms(
                         exchange_name,
@@ -2646,7 +2646,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         order.price,
                         order.side,
                     ),
-                    self._live_halt_order(order, exchange_name),
                 )
         except LiveSubmitRefusalError:
             raise

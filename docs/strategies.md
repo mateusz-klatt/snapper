@@ -77,9 +77,7 @@ The trading engine reads the persisted policy (`order_base_qty` and
 - A signal that only reduces or closes an existing position toward flat (never
   crossing zero) is admitted even when `order_base_qty` is omitted. Its order size is
   derived strictly from the current position (never exceeding it). The independent
-  `max_order_base_qty` applies to the submitted reduction unless stored fills prove
-  that it only reduces the position, see
-  [Live caps and closing orders](operations.md#live-caps-and-closing-orders). Any configured
+  `max_order_base_qty` applies to the submitted reduction, and any configured
   `order_base_qty` must still be valid
   and `<= max_order_base_qty`.
 - On spot `base_asset` venues, the engine floors the order quantity to the venue lot.

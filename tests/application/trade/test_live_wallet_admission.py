@@ -1,7 +1,6 @@
 """Exercise live Kraken wallet admission on real isolated database connections."""
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from dataclasses import replace
@@ -43,7 +42,6 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
-from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
@@ -58,14 +56,12 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Base
 from snapper.data.models import Candle
-from snapper.data.models import Control
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Order
-from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
@@ -90,9 +86,6 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenWalletTrade
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
 from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
-from tests.helpers.live_halt import add_rows
-from tests.helpers.live_halt import halt_event
-from tests.helpers.live_halt import halt_order
 
 _PAIR = "BTC-EUR"
 
@@ -2168,67 +2161,3 @@ async def test_stop_before_the_send_claim_refuses_the_order(wallet_case: WalletC
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
         await wallet_case.gate().submit(request)
     wallet_case.venue.create_order.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("order_cap", "wallet_cap", "refused"),
-    [
-        ("25", "100", LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
-        ("200", "50", LIVE_WALLET_EXPOSURE_CAP_EXCEEDED),
-    ],
-)
-async def test_proven_reduction_passes_the_wallet_caps(
-    wallet_case: WalletCase, order_cap: str, wallet_cap: str, refused: str
-) -> None:
-    """Reserve and send a full close that a cap would otherwise block.
-
-    Given: Coins worth 100 EUR under a lower order cap or wallet cap.
-    When: The owner sells them before and after the position is stored.
-    Then: Only the proven close is reserved and sent, and each gate audits it.
-    """
-    await wallet_case.set_order_cap(order_cap)
-    async with wallet_case.primary.session() as session:
-        await session.execute(
-            update(Setting)
-            .where(Setting.key == LIVE_WALLET_MAX_EXPOSURE_EUR)
-            .values(value=wallet_cap)
-        )
-        await session.commit()
-    await wallet_case.observation("1")
-    with pytest.raises(CapsViolationError, match=refused):
-        await wallet_case.command(wallet_case.request(1.0, OrderSideEnum.SELL))
-    await _store_cash_position(wallet_case, 1.0)
-    request = wallet_case.request(1.0, OrderSideEnum.SELL)
-    await wallet_case.command(request)
-    await wallet_case.gate().submit(request)
-    wallet_case.venue.create_order.assert_awaited_once_with(request)
-    async with wallet_case.primary.session() as session:
-        rows = await session.scalars(
-            select(Control.payload).where(Control.message_type == "live-cap-exemption")
-        )
-        assert [json.loads(payload or "{}")["cap"] for payload in rows] == [refused, refused]
-
-
-async def _store_cash_position(wallet_case: WalletCase, quantity: float) -> None:
-    """Store the filled buy, its fill and the position that resulted from them."""
-    opening = halt_order("opening", side="buy", quantity=quantity, status="filled")
-    fill = halt_event("opening", side="buy", size=quantity)
-    for row in (opening, fill):
-        row.wallet_public_id = wallet_case.credential.wallet_public_id
-        row.instrument = _PAIR
-    await add_rows(wallet_case.primary, opening, fill)
-    async with wallet_case.primary.session() as session:
-        session.add(
-            Position(
-                wallet_public_id=wallet_case.credential.wallet_public_id,
-                instrument_public_id=wallet_case.instrument_id,
-                mode="live",
-                quantity=quantity,
-                realized_pnl=0,
-                source_venue_event_id=fill.id,
-                timestamp=datetime.now(UTC),
-                session_id=str(uuid7()),
-                sequence_id=1,
-            )
-        )
-        await session.commit()
