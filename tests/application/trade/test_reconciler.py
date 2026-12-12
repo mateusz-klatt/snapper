@@ -1499,7 +1499,7 @@ class TestStaleAwaitingTargetMonitoring:
                 t0 + timedelta(seconds=240 + 60 * idx),
             )
             assert rows == []
-        assert rule._episode_closed(("reconciler", "kraken")) is True
+        assert rule._episode_closed(("reconciler", "kraken", "")) is True
 
     @pytest.mark.asyncio
     async def test_heartbeat_publish_failure_does_not_fail_reconcile_cycle(self) -> None:
