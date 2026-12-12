@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from datetime import tzinfo
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -340,6 +341,22 @@ class _Harness:
     def reasons(self) -> list[str]:
         """Return the reason of every emitted signal, in order."""
         return [call.args[0].reason for call in self.emit.await_args_list]
+
+
+def _advance_clock(monkeypatch: pytest.MonkeyPatch, elapsed: timedelta) -> None:
+    """Advance the strategy clock and the fake repository's view of it."""
+    instant = datetime.now(UTC) + elapsed
+
+    class AdvancedClock(datetime):
+        """Return the chosen instant while preserving datetime behavior."""
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Read the fixed instant in the requested timezone."""
+            return cls.fromtimestamp(instant.timestamp(), tz)
+
+    monkeypatch.setattr(live_module, "datetime", AdvancedClock)
+    monkeypatch.setitem(globals(), "datetime", AdvancedClock)
 
 
 class TestParamValidators:
@@ -1064,6 +1081,9 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.strengths() == [_LOT]
         assert harness.consult.await_count == 1
         assert harness.strategy.in_position
+        assert harness.strategy.degraded_code is None
+        _advance_clock(monkeypatch, timedelta(seconds=121))
+        await harness.check()
         assert harness.strategy.degraded_code == "position_unguarded"
         harness.wallet.hold()
         harness.wallet.price = _ENTRY_CLOSE
@@ -1175,10 +1195,7 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.strengths() == [_LOT, 0.0]
         assert harness.emit.await_args_list[-1].args[0].max_close_base_qty == Decimal(str(_LOT))
         assert harness.strategy.degraded_code == "exit_unsettled"
-        clock = MagicMock(wraps=datetime)
-        clock.now.return_value = datetime.now(UTC) + timedelta(seconds=61)
-        monkeypatch.setattr(live_module, "datetime", clock)
-        monkeypatch.setitem(globals(), "datetime", clock)
+        _advance_clock(monkeypatch, timedelta(seconds=61))
         harness.wallet.hold(float(remaining))
         harness.wallet.owned = float(recorded)
         if working:
@@ -1190,6 +1207,8 @@ class TestHeartbeatConsultLiveGuard:
         harness.wallet.hold(_LOT)
         harness.wallet.owned = 0.0
         await harness.feed(1)
+        _advance_clock(monkeypatch, timedelta(seconds=121))
+        await harness.check()
         assert not harness.strategy.in_position
         assert harness.strategy.degraded_code == "unowned_position"
         assert harness.strengths() == [_LOT, 0.0]
@@ -1288,13 +1307,16 @@ class TestHeartbeatConsultLiveGuard:
         await harness.feed(0)
         assert harness.strategy.in_position
         assert harness.reasons() == (["unmanaged position"] if position_present else [])
-        assert harness.strategy.degraded_code == (
-            None if position_present else "position_unguarded"
-        )
+        assert harness.strategy.degraded_code is None
         if position_present:
             for _ in range(EXIT_ALERT_ATTEMPTS):
                 await harness.check()
             assert harness.strategy.degraded_code == "exit_unsettled"
+        else:
+            _advance_clock(monkeypatch, timedelta(seconds=121))
+            await harness.check()
+            assert harness.strategy.degraded_code == "position_unguarded"
+            harness.emit.assert_not_awaited()
         harness.wallet.orders = []
         harness.consult.assert_not_awaited()
         harness.wallet.positions = []
@@ -1303,75 +1325,149 @@ class TestHeartbeatConsultLiveGuard:
         assert not harness.strategy.in_position
 
     @pytest.mark.asyncio
-    async def test_position_ahead_of_its_fill_record_pages_only_after_the_grace(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("fill_first", [False, True], ids=["position-first", "record-first"])
+    @pytest.mark.parametrize("overdue", [False, True], ids=["inside-grace", "past-grace"])
+    async def test_entry_mismatch_grace_starts_at_first_observation(
+        self, monkeypatch: pytest.MonkeyPatch, fill_first: bool, overdue: bool
     ) -> None:
-        """Verify the write order of position and fill causes no false page.
+        """Give late entry rows the full mismatch grace in either write order.
 
-        Given: A tracked entry whose position shows before its recorded fill,
-        When: Guard passes run inside and past the ownership grace,
-        Then: The first stays quiet, the second reports it and neither sells.
-        """
-        harness = _Harness(monkeypatch, _approved_outcome())
-        await harness.enter()
-        harness.wallet.owned = 0.0
-        await harness.check()
-        assert harness.strategy.degraded_reason is None
-        harness.age_entry(timedelta(hours=3))
-        await harness.check()
-        assert harness.strategy.degraded_code == "unowned_position"
-        assert harness.strengths() == [_LOT]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("fill_first", [False, True])
-    async def test_entry_position_and_fill_can_arrive_in_either_order(
-        self, monkeypatch: pytest.MonkeyPatch, fill_first: bool
-    ) -> None:
-        """A torn entry settles once the position and ownership both land.
-
-        Given: A new entry with either the position or the record visible first,
-        When: Both agree inside the grace and a later price hits the stop,
-        Then: The dedicated exit can retry and the catch-up never pages.
+        Given: An entry emitted three minutes before either wallet read reflects its fill,
+        When: One read leads and the other catches up inside or past the grace,
+        Then: Only a prolonged mismatch pages and a prolonged surplus limits the exit.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter(fill=False)
+        harness.age_entry(timedelta(minutes=3))
         harness.wallet.owned = _LOT if fill_first else 0.0
         if not fill_first:
             harness.wallet.hold()
         await harness.check()
-        assert harness.strategy.degraded_code == ("position_unguarded" if fill_first else None)
+        assert harness.strategy.degraded_code is None
+
+        _advance_clock(monkeypatch, timedelta(seconds=121 if overdue else 60))
+        await harness.check()
+        expected = "position_unguarded" if fill_first else "unowned_position"
+        assert harness.strategy.degraded_code == (expected if overdue else None)
+
         harness.wallet.hold()
         harness.wallet.owned = _LOT
         await harness.check()
-        assert harness.strategy.degraded_code is None
         harness.wallet.price = 48000.0
         await harness.check()
         await harness.check()
-        assert harness.strengths() == [_LOT, 0.0, 0.0]
+        single_exit = overdue and not fill_first
+        assert harness.strengths() == ([_LOT, 0.0] if single_exit else [_LOT, 0.0, 0.0])
+        assert harness.strategy.degraded_code == ("exit_unsettled" if single_exit else None)
 
     @pytest.mark.asyncio
-    async def test_dedicated_exit_caps_retry_to_the_remaining_partial_lot(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("fill_first", [False, True], ids=["position-first", "record-first"])
+    @pytest.mark.parametrize("overdue", [False, True], ids=["inside-grace", "past-grace"])
+    @pytest.mark.parametrize("remaining", [0.0, _LOT / 2], ids=["full", "partial"])
+    async def test_exit_mismatch_blocks_retries_in_either_order(
+        self, monkeypatch: pytest.MonkeyPatch, fill_first: bool, overdue: bool, remaining: float
     ) -> None:
-        """Use the reduced ownership once both views reflect a partial fill.
+        """Wait for both reads after a full or partial sale.
 
-        Given: A dedicated lot whose stop has been partially filled,
-        When: The position updates before the ownership record,
-        Then: The interim pass is blocked and the retry caps at the remainder.
+        Given: A dedicated lot whose stop has been emitted and one read reflects a sale,
+        When: The other read catches up inside or past the mismatch grace,
+        Then: Only a prolonged mismatch pages and an agreed partial can retry inside the grace.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter()
         harness.wallet.price = 48000.0
         await harness.check()
-        harness.wallet.hold(_LOT / 2)
-        harness.wallet.owned = _LOT
+
+        harness.wallet.hold(_LOT if fill_first else remaining)
+        harness.wallet.owned = remaining if fill_first else _LOT
         await harness.check()
         assert harness.strengths() == [_LOT, 0.0]
-        assert harness.strategy.degraded_code == "position_unguarded"
+        assert harness.strategy.degraded_code is None
+
+        _advance_clock(monkeypatch, timedelta(seconds=121 if overdue else 60))
+        await harness.check()
+        assert harness.strengths() == [_LOT, 0.0]
+        expected = (
+            ("exit_unsettled" if remaining else "unowned_position")
+            if fill_first
+            else "position_unguarded"
+        )
+        assert harness.strategy.degraded_code == (expected if overdue else None)
+
+        harness.wallet.hold(remaining)
+        harness.wallet.owned = remaining
+        await harness.check()
+        if remaining and not overdue:
+            assert harness.strengths() == [_LOT, 0.0, 0.0]
+            assert harness.emit.await_args_list[-1].args[0].max_close_base_qty == Decimal(
+                str(remaining)
+            )
+        else:
+            assert harness.strengths() == [_LOT, 0.0]
+        assert harness.strategy.in_position == bool(remaining)
+        assert harness.strategy.degraded_code == (
+            "exit_unsettled" if remaining and overdue else None
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first_filled", [False, True])
+    async def test_adopted_partial_record_can_finish_closing_after_catch_up(
+        self, monkeypatch: pytest.MonkeyPatch, first_filled: bool
+    ) -> None:
+        """Let an adopted entry finish closing once the reads catch up.
+
+        Given: A restart with a full position and ownership proven for only half,
+        When: The first exit is dropped or fills and both reads catch up within the grace,
+        Then: A second exit can close what remains.
+        """
+        harness = _Harness(monkeypatch)
+        harness.wallet.hold()
         harness.wallet.owned = _LOT / 2
         await harness.check()
-        assert harness.strengths() == [_LOT, 0.0, 0.0]
+        assert harness.strengths() == [0.0]
         assert harness.emit.await_args_list[-1].args[0].max_close_base_qty == Decimal(str(_LOT / 2))
+        await harness.check()
+        assert harness.strengths() == [0.0]
+
+        _advance_clock(monkeypatch, timedelta(seconds=60))
+        remaining = _LOT / 2 if first_filled else _LOT
+        harness.wallet.hold(remaining)
+        harness.wallet.owned = remaining
+        await harness.check()
+        assert harness.strengths() == [0.0, 0.0]
+        assert harness.emit.await_args_list[-1].args[0].max_close_base_qty == Decimal(
+            str(remaining)
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("observe_expiry", [False, True])
+    async def test_manual_replacement_cannot_reopen_exit_after_missing_sale_record(
+        self, monkeypatch: pytest.MonkeyPatch, observe_expiry: bool
+    ) -> None:
+        """Keep a spent exit blocked when a hand buy restores stale ownership parity.
+
+        Given: A sale whose position vanishes while the record remains open,
+        When: An equally sized manual buy appears after the grace,
+        Then: Agreement clears the deficit report and the original attempt bars another sale.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        harness.wallet.price = 48000.0
+        await harness.check()
+        harness.wallet.positions = []
+        harness.wallet.owned = _LOT
+        await harness.check()
+        assert harness.strategy.degraded_code is None
+        _advance_clock(monkeypatch, timedelta(seconds=121))
+        if observe_expiry:
+            await harness.check()
+            assert harness.strategy.degraded_code == "position_unguarded"
+
+        harness.wallet.hold()
+        await harness.check()
+        assert harness.strengths() == [_LOT, 0.0]
+        assert harness.strategy.degraded_code == "exit_unsettled"
+        assert harness.strategy.in_position
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

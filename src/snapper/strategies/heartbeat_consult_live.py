@@ -23,12 +23,12 @@ for a small owner-capped account. The decision rule is deliberately simple:
   input candle can neither delay nor skip one.
 - **Exit.** The guard latches the time or price stop even while it cannot
   sell. A flat target is capped at the smaller of the configured lot and
-  durable ownership. An unreadable wallet or a position below that record
-  blocks emission.
-- **Dedicated wallet.** A hand buy leaves the first capped exit available.
-  A tracked entry with surplus inventory gets one attempt in total and
-  pages if it remains unsettled. Keep the wallet dedicated so a failed
-  exit can retry automatically. See docs/strategies.md for the limits.
+  durable ownership. A position below that record blocks emission. A
+  mismatch blocks retries immediately and has two minutes to settle.
+- **Dedicated wallet.** A surplus above the lot or a prolonged mismatch
+  can limit an entry to one attempt. Hand sales also reduce the durable
+  record and can leave the stop unable to sell. See docs/strategies.md
+  for the limits.
 
 Blocked entries, unreadable inventory, a missing price while holding and an
 exit that does not settle are reported through
@@ -86,10 +86,10 @@ GUARD_INTERVAL_SECONDS = 60.0
 """Pause between wallet guard passes, which bounds the exit reaction time."""
 
 OWNERSHIP_SETTLE_GRACE = timedelta(minutes=2)
-"""Time after an entry in which its position may be ahead of its fill record.
+"""Time for the position and recorded ownership to agree after a mismatch.
 
-The position and the fill are written by different processes. Until this has
-passed, an unexplained position blocks the exit but does not page.
+The position and fills are written by different processes. The guard blocks
+unsafe emissions from the first observation and lets ordinary lag settle.
 """
 
 PRICE_TIMEFRAME = "1m"
@@ -181,7 +181,8 @@ class TrackedEntry:
         filled: Whether the wallet has shown a position since.
         exit_reason: Latched exit reason, or ``None`` while holding.
         exit_attempts: Flat targets emitted for this exit.
-        shared: Whether this entry has been seen alongside surplus inventory.
+        single_exit: Whether this entry is limited to one exit attempt.
+        mismatch_since: When the current disagreement was first observed.
     """
 
     price: float | None
@@ -189,7 +190,21 @@ class TrackedEntry:
     filled: bool = False
     exit_reason: str | None = None
     exit_attempts: int = 0
-    shared: bool = False
+    single_exit: bool = False
+    mismatch_since: datetime | None = None
+
+    def mismatch_overdue(self, now: datetime) -> bool:
+        """Report whether a recorded mismatch has reached its grace deadline.
+
+        Args:
+            now: Time at which inventory was observed.
+
+        Returns:
+            Whether the mismatch has lasted at least the grace period.
+        """
+        return (
+            self.mismatch_since is not None and now - self.mismatch_since >= OWNERSHIP_SETTLE_GRACE
+        )
 
 
 def _exit_unsettled(entry: TrackedEntry) -> Degradation:
@@ -402,7 +417,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         entry = self._entry
         if entry is None:
             return Degradation(idle_code, reason)
-        overdue = entry.exit_attempts > (0 if entry.shared else EXIT_ALERT_ATTEMPTS)
+        overdue = entry.exit_attempts > (0 if entry.single_exit else EXIT_ALERT_ATTEMPTS)
         return Degradation(
             DEGRADED_EXIT_UNSETTLED if overdue else DEGRADED_POSITION_UNGUARDED, reason
         )
@@ -477,7 +492,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 self._sync_entry(inventory, now)
             problem = None
             if self._entry is not None:
-                problem = await self._manage_entry(self._entry, inventory)
+                problem = await self._manage_entry(self._entry, inventory, now)
             self._set_degraded(problem or self._inventory_problem(inventory, now))
             return inventory
 
@@ -556,18 +571,21 @@ class HeartbeatConsultLive(HeartbeatConsult):
         entry = self._entry
         has_position = abs(inventory.quantity) > self._dust
         if has_position and not self._has_record(inventory):
-            if entry is not None and now - entry.opened_at < OWNERSHIP_SETTLE_GRACE:
+            if (
+                entry is not None
+                and entry.mismatch_since is not None
+                and not entry.mismatch_overdue(now)
+            ):
                 return None
             return Degradation(
                 DEGRADED_UNOWNED_POSITION,
                 f"position {inventory.quantity} is not the strategy's to close "
                 f"(recorded {inventory.owned}, lot {self.lot})",
             )
-        if entry is not None and entry.shared:
+        if entry is not None and entry.single_exit and not entry.exit_attempts:
             return Degradation(
                 DEGRADED_FOREIGN_INVENTORY,
-                f"surplus on the traded instrument (position {inventory.quantity}, "
-                f"recorded {inventory.owned})",
+                "surplus was observed on the traded instrument",
             )
         if inventory.foreign:
             return Degradation(
@@ -626,29 +644,59 @@ class HeartbeatConsultLive(HeartbeatConsult):
         has_record = self._has_record(inventory)
         has_position = abs(inventory.quantity) > self._dust
         if entry is None:
-            if has_record:
-                self._entry = TrackedEntry(
-                    price=inventory.average_price,
-                    opened_at=now,
-                    filled=True,
-                    exit_reason="unmanaged position",
-                )
-            return
-        surplus = inventory.quantity - inventory.owned > self._dust
-        if surplus and (entry.exit_attempts or now - entry.opened_at >= OWNERSHIP_SETTLE_GRACE):
-            entry.shared = True
+            if not has_record:
+                return
+            entry = TrackedEntry(
+                price=inventory.average_price,
+                opened_at=now,
+                filled=True,
+                exit_reason="unmanaged position",
+            )
+            self._entry = entry
+        self._sync_mismatch(entry, inventory, now)
         if has_record:
-            if has_position and not surplus and inventory.quantity > 0:
+            if (
+                inventory.quantity > self._dust
+                and inventory.quantity - inventory.owned <= self._dust
+            ):
                 entry.filled = True
                 entry.price = inventory.average_price or entry.price
             return
-        if inventory.working or (has_position and not (entry.shared and entry.exit_attempts)):
+        if inventory.working or (
+            has_position and not (entry.exit_attempts and entry.mismatch_overdue(now))
+        ):
             return
         if not entry.filled and now - entry.opened_at < ENTRY_SETTLE_GRACE:
             return
         outcome = "position closed" if entry.filled else "entry left no position"
         logger.info(f"Strategy {self.name}: {outcome} (exit: {entry.exit_reason})")
         self._entry = None
+
+    def _sync_mismatch(
+        self, entry: TrackedEntry, inventory: WalletInventory, now: datetime
+    ) -> None:
+        """Track continuous disagreement and keep its exit restriction latched.
+
+        Assess the grace before clearing the timestamp. Agreement first seen
+        after the deadline cannot prove that a sent exit's missing fill had
+        settled before the deadline.
+
+        Args:
+            entry: The tracked entry.
+            inventory: The readable inventory.
+            now: Time at which the two quantities were observed.
+        """
+        delta = inventory.quantity - inventory.owned
+        overdue = entry.mismatch_overdue(now)
+        if abs(delta) <= self._dust:
+            entry.mismatch_since = None
+        elif entry.mismatch_since is None:
+            entry.mismatch_since = now
+        surplus = delta > self._dust
+        if (overdue and (surplus or entry.exit_attempts)) or (
+            surplus and inventory.quantity - self.lot > self._dust
+        ):
+            entry.single_exit = True
 
     async def _latest_price(self) -> tuple[float, bool] | None:
         """Read the newest final one-minute close of the traded instrument.
@@ -680,7 +728,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         return float(rows[0]["close"]), age <= PRICE_MAX_AGE
 
     async def _manage_entry(
-        self, entry: TrackedEntry, inventory: WalletInventory | None
+        self, entry: TrackedEntry, inventory: WalletInventory | None, now: datetime
     ) -> Degradation | None:
         """Apply the exit rules, or re-assert an exit that has not settled.
 
@@ -691,30 +739,38 @@ class HeartbeatConsultLive(HeartbeatConsult):
         Args:
             entry: The tracked entry.
             inventory: The wallet inventory, or ``None`` when unreadable.
+            now: Time at which the inventory was reconciled.
 
         Returns:
             The condition to report, or ``None`` when all is well.
         """
         latest = await self._latest_price()
-        now = datetime.now(UTC)
         if entry.exit_reason is None:
             entry.exit_reason = self._exit_rule(entry, latest, now)
         if inventory is None:
             return None
         has_record = self._has_record(inventory)
         if has_record and inventory.owned - inventory.quantity > self._dust:
+            if not entry.mismatch_overdue(now):
+                return None
             return Degradation(
                 DEGRADED_POSITION_UNGUARDED,
                 "wallet position is smaller than the recorded fills. Reconcile the records.",
             )
-        if entry.shared and entry.exit_attempts:
+        if entry.single_exit and entry.exit_attempts:
             return _exit_unsettled(entry)
         if not has_record or inventory.quantity <= self._dust:
             return None
         if entry.exit_reason is None:
-            if entry.shared or (latest is not None and latest[1]):
+            if (
+                entry.single_exit
+                or entry.mismatch_since is not None
+                or (latest is not None and latest[1])
+            ):
                 return None
             return Degradation(DEGRADED_NO_FRESH_PRICE, "no fresh price for the stop")
+        if entry.exit_attempts and entry.mismatch_since is not None:
+            return None
         return await self._emit_exit(entry, inventory, latest, now)
 
     async def _emit_exit(
@@ -742,8 +798,6 @@ class HeartbeatConsultLive(HeartbeatConsult):
             return Degradation(
                 DEGRADED_EXIT_UNSETTLED, f"exit has no reference price: {entry.exit_reason}"
             )
-        if inventory.quantity - inventory.owned > self._dust:
-            entry.shared = True
         entry.exit_attempts += 1
         instrument = self.outputs[0]
         logger.info(
@@ -755,7 +809,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
                 instrument, reason, price, now, max_close_base_qty=min(self.lot, inventory.owned)
             )
         )
-        if entry.shared or entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
+        if entry.single_exit or entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
             return _exit_unsettled(entry)
         return None
 
