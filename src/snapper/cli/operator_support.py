@@ -12,12 +12,17 @@ from pathlib import Path
 from typing import Final
 from typing import NoReturn
 from typing import cast
+from uuid import UUID
 
 import typer
+from sqlalchemy import select
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.updaters.historical.guarded_candle_write import WriteOptions
 from snapper.application.updaters.historical.guarded_candle_write import error_fields
+from snapper.data.models import User
+from snapper.data.plan_settlement_reads import filter_open_versions
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 
@@ -52,6 +57,46 @@ def database_identity(db_url: str) -> str:
         f"dialect={url.get_backend_name()} "
         f"host={url.host or '(local)'} database={url.database or '(none)'}"
     )
+
+
+def parse_public_id(text: str) -> str | None:
+    """Return a canonical UUID for a public-id lookup.
+
+    Args:
+        text: Operator-supplied text.
+
+    Returns:
+        The canonical UUID, or None when the text is not one.
+    """
+    try:
+        return str(UUID(text))
+    except ValueError:
+        return None
+
+
+async def resolve_active_user(session: AsyncSession, key: str, *, lock: bool) -> User | None:
+    """Resolve the open version of an enabled user by public id, then by username.
+
+    Args:
+        session: Reserved write session.
+        key: Public id or username.
+        lock: Serialize edits resolved through either username or public id.
+
+    Returns:
+        The active user, or None when nobody matches.
+    """
+    versions = select(User).order_by(User.id)
+    if lock:
+        versions = versions.with_for_update()
+    user: User | None = None
+    public_id = parse_public_id(key)
+    if public_id is not None:
+        rows = await session.scalars(versions.where(User.public_id == public_id))
+        user = next(iter(filter_open_versions(rows.all())), None)
+    if user is None:
+        rows = await session.scalars(versions.where(User.username == key))
+        user = next(iter(filter_open_versions(rows.all())), None)
+    return user if user is not None and user.is_active else None
 
 
 def configured_repository(

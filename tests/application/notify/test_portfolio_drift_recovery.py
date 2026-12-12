@@ -73,6 +73,7 @@ def _repo(
     """Build a repository mock for one recovery pass."""
     repo = MagicMock(spec=Repository)
     repo.list_open_portfolio_drift_episodes = AsyncMock(return_value=episodes)
+    repo.session.return_value.__aenter__.return_value.execute = AsyncMock(return_value=[])
     repo.list_active_scope_grants_for_wallet = AsyncMock(return_value=[_grant()])
     repo.list_users_with_operator_membership = AsyncMock(return_value=["user-1"])
     repo.list_alert_events_with_dedup_key = AsyncMock(
@@ -187,6 +188,17 @@ class TestIntervalResolution:
 
 class TestRecoveryPass:
     """Open filtering, deduplication, parity, and per-episode isolation."""
+
+    @pytest.mark.asyncio
+    async def test_wallet_scan_failure_does_not_stop_the_drift_pass(self) -> None:
+        """A failing live wallet read leaves drift recovery unaffected."""
+        repo = _repo([_episode()])
+        repo.session = MagicMock(side_effect=RuntimeError("down"))
+        emitted: list[tuple[AlertEventInsertRow, datetime]] = []
+
+        await _scanner(repo, emitted).run_once(_NOW + timedelta(minutes=1))
+
+        assert len(emitted) == 1
 
     @pytest.mark.asyncio
     async def test_open_unpaged_episode_emits_one_page(self) -> None:
