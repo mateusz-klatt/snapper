@@ -1056,6 +1056,7 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        floor_contracts: bool = False,
     ) -> _LiveQuantity | None:
         """Snap or convert once and admit the exact quantity that will be serialized."""
         resolved, code, message = self._resolve_live_spec()
@@ -1064,6 +1065,8 @@ class TradingEngineService:
             self._log_live_refusal(policy, quantity, message)
             return None
         if resolved.is_contracts:
+            if floor_contracts:
+                quantity = _snap_live_quantity(quantity, resolved.lot * resolved.contract_size)
             return self._prepare_futures_contract_quantity(
                 quantity, resolved, policy, requires_order_qty=requires_order_qty
             )
@@ -1524,6 +1527,8 @@ class TradingEngineService:
         desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None = None,
+        *,
+        max_close_base_qty: Decimal | None = None,
     ) -> PreparedStrategyOrder | None:
         """Size a strategy order and check live admission before group creation.
 
@@ -1531,6 +1536,8 @@ class TradingEngineService:
             desired_units: Signed target position.
             current_price: Reference price for risk sizing.
             policy: Persisted live strategy cap and identity, when applicable.
+            max_close_base_qty: Maximum base quantity for a live long close.
+                Paper accepts and ignores it.
 
         Returns:
             A prepared order if the target warrants an eligible submission.
@@ -1545,7 +1552,7 @@ class TradingEngineService:
             return None
         if self.exchange == ExchangeEnum.PAPER:
             return self._prepare_paper_order(float(desired_units), current_price)
-        return self._prepare_live_order(desired_units, current_price, policy)
+        return self._prepare_live_order(desired_units, current_price, policy, max_close_base_qty)
 
     def _prepare_paper_order(
         self, desired_units: float, current_price: float
@@ -1681,11 +1688,34 @@ class TradingEngineService:
         self._log_live_refusal(policy, Decimal("NaN"), "invalid live sizing inputs")
         return None
 
+    def _bound_live_close(
+        self,
+        closing: Decimal,
+        target: Decimal,
+        maximum: Decimal | None,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> Decimal | None:
+        """Apply a valid ceiling to a long flatten or report invalid use."""
+        if maximum is None:
+            return closing
+        if target != 0:
+            reason = "close-maximum-requires-flat-target"
+        elif self.position_qty < 0:
+            reason = "close-maximum-requires-long"
+        elif not maximum.is_finite() or maximum <= 0:
+            reason = "invalid-close-maximum"
+        else:
+            return min(closing, maximum)
+        self.last_sizing_refusal_reason = reason
+        self._log_live_refusal(policy, maximum, reason)
+        return None
+
     def _prepare_live_order(
         self,
         desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None,
+        max_close_base_qty: Decimal | None,
     ) -> PreparedStrategyOrder | None:
         """Combine the closing and cash-limited opening quantities before lot snapping."""
         desired_decimal = self._resolve_live_target_decimal(desired_units, current_price, policy)
@@ -1699,10 +1729,15 @@ class TradingEngineService:
             equity = self.portfolio.cash + float(exact_position) * current_price
             peak = max(self.peak_equity, equity)
             delta = desired_decimal - exact_position
+            requested_close, opening = _split_live_delta(exact_position, delta)
+            closing = self._bound_live_close(
+                requested_close, desired_decimal, max_close_base_qty, policy
+            )
+            if closing is None:
+                return None
             if abs(delta) < Decimal("1e-12"):
                 self.last_sizing_refusal_reason = "target-reached"
                 return None
-            closing, opening = _split_live_delta(exact_position, delta)
             admitted_opening = self._admit_live_opening(
                 abs(desired_decimal), closing, opening, policy
             )
@@ -1715,7 +1750,10 @@ class TradingEngineService:
                 return None
             opening = self._live_opening_qty(gated_opening, closing, current_price, policy)
             size = self._prepare_live_quantity(
-                closing + opening, policy, requires_order_qty=opening > 0
+                closing + opening,
+                policy,
+                requires_order_qty=opening > 0,
+                floor_contracts=max_close_base_qty is not None,
             )
         if size is None or self._refuse_disabled_futures_submit(size.base_amount, policy):
             return None

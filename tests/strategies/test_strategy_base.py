@@ -2561,6 +2561,21 @@ class TestEmitSignal:
         assert published_signal.exchange == "kraken"
 
     @pytest.mark.asyncio
+    async def test_emit_flat_publishes_exact_close_maximum(
+        self, strategy_config: StrategyConfig
+    ) -> None:
+        """The flat builder and publisher preserve the optional Decimal ceiling."""
+        strategy = SimpleTestStrategy(strategy_config)
+        publisher = MagicMock(send=AsyncMock(), tracker=SequenceTracker())
+        strategy.msg_publisher = publisher
+        maximum = Decimal("0.000059999999999999999999999999999999999")
+        flat = strategy.emit_flat(strategy.outputs[0], "exit", 100.0, max_close_base_qty=maximum)
+        await strategy.emit_signal(flat)
+        published: SignalData = publisher.send.call_args.args[1]
+        assert published.strength == 0.0
+        assert published.max_close_base_qty == maximum
+
+    @pytest.mark.asyncio
     async def test_emit_signal_preserves_existing_timestamp(self) -> None:
         """Verify emit_signal preserves pre-set signal timestamp.
 
