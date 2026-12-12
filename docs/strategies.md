@@ -702,16 +702,24 @@ position reaches `max_hold_hours` or the price falls `stop_loss_pct` percent
 below the entry, and repeats it until the wallet shows no position and no
 working order.
 
-**The wallet must be dedicated.** A flat target closes the whole wallet
-position, so the strategy refuses to enter while the wallet holds any other
-position, any open order, or more than one lot. It sells only what its own
-AI-approved buys still hold according to the recorded fills, for example a
-lot left by a restart. A position it cannot prove it opened is reported and
-left to the owner. Disabling the process
-stops its exits too, so close the position first. While blocked, or when an exit does not
-settle, the strategy heartbeat reports WARNING with `meta.degraded_reason`,
-which triggers the system-degradation alert. `meta.degraded_code` names the
-kind of problem; `exit_unsettled` pages again until the exit completes.
+**The wallet must be dedicated. Do not trade in it by hand while the strategy
+runs.** A flat target closes the whole wallet position. The strategy
+therefore refuses to enter while the wallet holds any other position, any
+open order, or more than one lot.
+
+It sells only what its own AI-approved buys still hold according to the
+recorded fills, for example a lot left by a restart. Every other outflow of
+the same asset counts against that record. If you buy the same asset by hand,
+the position becomes larger than the record. The stop and the time exit are
+then suspended and you are paged until the difference is gone. Nothing is
+sold while the wallet cannot be read, either.
+
+**Disabling the process stops its exits**, so close the position first.
+
+While blocked, or when an exit does not settle, the strategy heartbeat
+reports WARNING with `meta.degraded_reason`, which triggers the
+system-degradation alert. `meta.degraded_code` names the kind of problem;
+`exit_unsettled` pages again until the exit completes.
 
 It takes the `HeartbeatConsult` parameters except
 `heartbeat_signal_strength`, which has no effect here, plus:

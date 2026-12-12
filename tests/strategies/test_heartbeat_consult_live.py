@@ -955,7 +955,11 @@ class TestHeartbeatConsultLiveGuard:
         assert set(harness.reasons()[1:]) == {"stop loss 3.0%"}
         assert "not settled after 4 attempts" in str(harness.strategy.degraded_reason)
         assert harness.strategy.degraded_code == "exit_unsettled"
-        assert harness.strategy._guard_failure(TimeoutError()).code == "exit_unsettled"
+        harness.wallet.error = RuntimeError("db down")
+        await harness.check()
+        assert harness.strategy.degraded_code == "exit_unsettled"
+        assert harness.emit.await_count == 5
+        harness.wallet.error = None
         await harness.feed(1)
         assert harness.consult.await_count == 1
 
@@ -986,14 +990,14 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.reasons()[1:] == ["max hold 2 hours", "max hold 2 hours"]
 
     @pytest.mark.asyncio
-    async def test_unreadable_wallet_still_exits_on_time(
+    async def test_unreadable_wallet_holds_the_exit_and_pages(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify a failing wallet read does not suspend the exit rules.
+        """Verify nothing is sold without proof of ownership.
 
         Given: A tracked lot past its maximum hold and an unreadable wallet,
-        When: A guard pass runs,
-        Then: The flat target is emitted and the read failure is reported.
+        When: A guard pass runs, then the wallet can be read again,
+        Then: The first reports an unguarded position and the second exits.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter()
@@ -1001,8 +1005,12 @@ class TestHeartbeatConsultLiveGuard:
         harness.wallet.error = RuntimeError("db down")
         harness.wallet.price_error = RuntimeError("db down")
         await harness.check()
-        assert harness.strengths() == [_LOT, 0.0]
+        assert harness.strengths() == [_LOT]
         assert harness.strategy.degraded_reason == "wallet inventory unavailable"
+        assert harness.strategy.degraded_code == "position_unguarded"
+        harness.wallet.error = None
+        await harness.check()
+        assert harness.strengths() == [_LOT, 0.0]
 
     @pytest.mark.asyncio
     async def test_unfilled_entry_is_forgotten_after_the_grace(
@@ -1094,32 +1102,76 @@ class TestHeartbeatConsultLiveGuard:
         assert harness.strengths() == [_LOT, 0.0]
 
     @pytest.mark.asyncio
-    async def test_early_stop_on_unfilled_entry_is_not_forgotten_within_grace(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Verify repeated flat targets alone do not end tracking.
+    async def test_stop_waits_for_a_recorded_fill(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify no flat target goes out before the entry is known to be filled.
 
         Given: An entry still on its way while the price drops through the stop,
-        When: Five guard passes run inside the grace,
-        Then: Each one re-asserts the exit and the entry stays tracked.
+        When: Guard passes run before and after its fill is recorded,
+        Then: Only the later pass emits the exit.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter(fill=False)
         harness.wallet.price = 48000.0
-        for _ in range(5):
-            await harness.check()
+        await harness.check()
         assert harness.strategy.in_position
-        assert harness.strengths() == [_LOT] + [0.0] * 5
+        assert harness.strengths() == [_LOT]
+        harness.wallet.owned = _LOT
+        await harness.check()
+        assert harness.strengths() == [_LOT, 0.0]
 
     @pytest.mark.asyncio
-    async def test_stalled_read_does_not_suspend_the_exit(
+    async def test_restart_recovers_a_recorded_fill_without_a_position(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify a read that never returns counts as unavailable.
+        """Verify a restart does not forget a fill whose position row is missing.
 
-        Given: A lot past its maximum hold and a wallet read that hangs,
-        When: A guard pass runs,
-        Then: The read times out and the flat target is still emitted.
+        Given: A fresh strategy, an empty wallet and a recorded open fill,
+        When: A working order is still listed, then gone, then the fills net out,
+        Then: No consult starts, the exit goes out once the order is gone, and
+            the strategy is ready again at the end.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        harness.wallet.owned = _LOT
+        harness.wallet.order()
+        await harness.feed(0)
+        assert not harness.strategy.in_position
+        harness.wallet.orders = []
+        await harness.feed(1)
+        assert harness.reasons() == ["recorded fill without a position"]
+        harness.consult.assert_not_awaited()
+        harness.wallet.owned = 0.0
+        await harness.check()
+        assert not harness.strategy.in_position
+
+    @pytest.mark.asyncio
+    async def test_position_ahead_of_its_fill_record_pages_only_after_the_grace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify the write order of position and fill causes no false page.
+
+        Given: A tracked entry whose position shows before its recorded fill,
+        When: Guard passes run inside and past the ownership grace,
+        Then: The first stays quiet, the second reports it and neither sells.
+        """
+        harness = _Harness(monkeypatch, _approved_outcome())
+        await harness.enter()
+        harness.wallet.owned = 0.0
+        await harness.check()
+        assert harness.strategy.degraded_reason is None
+        harness.age_entry(timedelta(hours=3))
+        await harness.check()
+        assert harness.strategy.degraded_code == "unowned_position"
+        assert harness.strengths() == [_LOT]
+
+    @pytest.mark.asyncio
+    async def test_stalled_read_counts_as_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a read that never returns cannot hold the guard.
+
+        Given: A lot past its maximum hold and a wallet read that hangs once,
+        When: Two guard passes run,
+        Then: The first times out and reports it, and the second exits.
         """
         harness = _Harness(monkeypatch, _approved_outcome())
         await harness.enter()
@@ -1127,8 +1179,11 @@ class TestHeartbeatConsultLiveGuard:
         harness.wallet.stall = asyncio.Event()
         monkeypatch.setattr(live_module, "READ_TIMEOUT_SECONDS", 0.01)
         await asyncio.wait_for(harness.check(), timeout=5)
+        assert harness.strengths() == [_LOT]
+        assert harness.strategy.degraded_code == "position_unguarded"
+        harness.wallet.stall = None
+        await harness.check()
         assert harness.strengths() == [_LOT, 0.0]
-        assert harness.strategy.degraded_reason == "wallet inventory unavailable"
 
     @pytest.mark.asyncio
     async def test_stalled_emit_releases_the_wallet(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1275,7 +1330,7 @@ class TestHeartbeatConsultLiveLifecycle:
         await harness.strategy.stop()
         assert task.cancelled()
         assert harness.strategy._guard_task is None
-        failure = ("guard_failed", "wallet guard failed: RuntimeError('publisher down')")
+        failure = ("position_unguarded", "wallet guard failed: RuntimeError('publisher down')")
         assert reported[:2] == [failure, None]
         assert harness.strengths()[:2] == [0.0, 0.0]
 

@@ -17,6 +17,7 @@ from snapper.data.models import Order
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.strategy_inventory import AssetFill
 from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.data.strategy_inventory import load_open_owned_quantity
 from snapper.data.strategy_inventory import open_owned_quantity
@@ -25,26 +26,41 @@ _AT = datetime(2026, 12, 1, tzinfo=UTC)
 _LOT = Decimal("0.0004")
 
 
+def _btc(side: str, size: str, *, own: bool = False, fee: str = "0") -> AssetFill:
+    """Build a fill on a pair with the held asset as its base."""
+    return AssetFill(side, Decimal(size), Decimal(18), Decimal(fee), True, own)
+
+
+def _eth_btc(side: str, btc: str) -> AssetFill:
+    """Build a fill on a pair quoted in the held asset."""
+    return AssetFill(side, Decimal(1), Decimal(btc), Decimal(0), False, False)
+
+
 @pytest.mark.parametrize(
     ("fills", "expected"),
     [
         ([], "0"),
-        ([("buy", _LOT, True)], "0.0004"),
-        ([("buy", _LOT, False)], "0"),
-        ([("buy", _LOT, True), ("sell", _LOT, False)], "0"),
-        ([("sell", _LOT, False), ("buy", _LOT, True)], "0.0004"),
-        ([("buy", _LOT, False), ("sell", _LOT, False), ("buy", _LOT, True)], "0.0004"),
-        ([("buy", _LOT, True), ("sell", Decimal("0.0001"), False)], "0.0003"),
+        ([_btc("buy", "0.0004", own=True)], "0.0004"),
+        ([_btc("buy", "0.0004")], "0"),
+        ([_btc("buy", "0.0004", own=True), _btc("sell", "0.0004")], "0"),
+        ([_btc("sell", "0.0004"), _btc("buy", "0.0004", own=True)], "0.0004"),
+        ([_btc("buy", "0.0004", own=True), _btc("sell", "0.0001"), _btc("buy", "1")], "0.0003"),
+        ([_btc("buy", "0.0004", own=True, fee="0.000001")], "0.000399"),
+        (
+            [_btc("buy", "0.0004", own=True), _btc("sell", "0.0001", fee="0.000001")],
+            "0.000299",
+        ),
+        ([_btc("buy", "0.0004", own=True), _eth_btc("buy", "0.0003")], "0.0001"),
+        ([_btc("buy", "0.0004", own=True), _eth_btc("sell", "0.0003")], "0.0004"),
     ],
 )
-def test_fold_never_exceeds_what_the_strategy_opened(
-    fills: list[tuple[str, Decimal, bool]], expected: str
-) -> None:
+def test_fold_never_exceeds_what_the_strategy_opened(fills: list[AssetFill], expected: str) -> None:
     """Verify the fold over fills in booking order.
 
-    Given: Buys by the strategy or the owner, and sells by anyone,
+    Given: Buys by the strategy or the owner, and outflows by anyone,
     When: The fills are folded,
-    Then: Only the strategy's unsold buys remain and sells never go below zero.
+    Then: Every outflow and fee reduces the strategy's share, only its own
+        buys add to it and it never goes below zero.
     """
     assert open_owned_quantity(fills) == Decimal(expected)
 
@@ -122,6 +138,7 @@ class _Ledger:
         *,
         strategy: str | None = None,
         size_decimal: str | None = "0.0004",
+        fee: tuple[float, str] = (0.0, "EUR"),
     ) -> str:
         """Insert one live fill, reviewed when ``strategy`` is given."""
         self.sequence += 1
@@ -182,8 +199,8 @@ class _Ledger:
                     status="filled",
                     price=45000.0,
                     size=0.0004,
-                    fee=0.0,
-                    fee_asset="EUR",
+                    fee=fee[0],
+                    fee_asset=fee[1],
                     size_decimal=size_decimal,
                     numeric_provenance="venue_raw",
                     **self.stamp(),
@@ -246,6 +263,36 @@ async def test_only_reviewed_unsold_fills_count(tmp_path: Path) -> None:
         await ledger.fill(btc, strategy=own, size_decimal=None)
         assert await ledger.owned() == _LOT
         await ledger.fill(btc, "sell")
+        assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_other_pairs_and_fees_of_the_same_asset_count(tmp_path: Path) -> None:
+    """Verify outflows the traded instrument alone would not show.
+
+    Given: An own BTC-EUR lot, and BTC leaving through BTC-USD and ETH-BTC,
+    When: The owner buys the same amount back each time,
+    Then: The bought-back coins are never attributed to the strategy, and a
+        fee charged in BTC shrinks the lot.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'asset.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        own = ledger.scope.strategy_public_id
+        eur = await ledger.instrument("BTC-EUR")
+        usd = await ledger.instrument("BTC-USD")
+        cross = await ledger.instrument("ETH-BTC")
+        await ledger.fill(eur, strategy=own, fee=(0.000001, "BTC"))
+        assert await ledger.owned() == Decimal("0.000399")
+        await ledger.fill(usd, "sell")
+        await ledger.fill(usd)
+        assert await ledger.owned() == 0
+        await ledger.fill(eur, strategy=own)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(cross)
         assert await ledger.owned() == 0
     finally:
         await repo.engine.dispose()
