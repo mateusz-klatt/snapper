@@ -7,12 +7,14 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from typing import Literal
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from uuid import uuid7
 
 import pytest
 from freezegun import freeze_time
@@ -21,9 +23,15 @@ from sqlalchemy.exc import DBAPIError
 
 from snapper.config.app import AppSettings
 from snapper.core.candle_identity import deterministic_candle_public_id
+from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import MarketDataExchange
+from snapper.core.types import ProcessLifecycleEnum
+from snapper.core.types import ProcessRoleEnum
+from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
+from snapper.data.models import ProcessRun
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleRow
@@ -35,6 +43,8 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBreak
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBreakReason
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.publishers.base import _CANDLE_REPAIR_DEBOUNCE_S
+from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
 from snapper.messaging.publishers.base import MarketDataPublisherService
 from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.base import _PendingCandleRepair
@@ -3449,6 +3459,343 @@ def _live_hour_publisher() -> tuple[KrakenMarketDataPublisher, AsyncMock]:
 def _settled() -> datetime:
     """Return an instant safely after the hour's settled close."""
     return HOUR_END + timedelta(seconds=60)
+
+
+def _process_run(
+    parameters: JsonObject | None,
+    *,
+    role: ProcessRoleEnum = ProcessRoleEnum.STRATEGY,
+    status: ProcessRunStatusEnum = ProcessRunStatusEnum.RUNNING,
+    known_to: datetime = KNOWN_TO_MAX,
+) -> ProcessRun:
+    """Create one version of a process run using the launcher's persisted shape."""
+    public_id = str(uuid7())
+    return ProcessRun(
+        public_id=public_id,
+        process_name=public_id,
+        role=role,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        status=status,
+        parameters=parameters,
+        started_at=HOUR,
+        timestamp=HOUR,
+        known_to=known_to,
+        session_id="strategies",
+        sequence_id=1,
+    )
+
+
+async def _seed_strategy_runs(repository: SQLAlchemyRepository) -> None:
+    """Store an active paper pair alongside live, irrelevant and stale records."""
+    pair: JsonObject = {
+        "mode": "thread",
+        "parameters": {
+            "exchange": "paper",
+            "inputs": [
+                "market.paper.kraken.ZZZ-USD.candles.1h",
+                "market.paper.kraken.BBB-USD.candles.1h",
+            ],
+            "outputs": ["ZZZ-USD", "BBB-USD"],
+        },
+    }
+    other_subscriptions: JsonObject = {
+        "parameters": {
+            "exchange": "paper",
+            "inputs": [
+                "market.kraken.BRK.B.candles.1h",
+                "market.kraken.LIVE-PREFIX.",
+                "market.paper.kraken.PAPER-PREFIX.candles.",
+                "market.paper.polygon.AAA-USD.candles.1h",
+                "market.kraken_futures.AAA-USD.candles.1h",
+                "system.heartbeats.feed.kraken",
+            ],
+            "outputs": ["TRADE-USD"],
+        },
+    }
+    unrelated: JsonObject = {"parameters": {"inputs": ["market.kraken.AAA-USD.candles.1h"]}}
+    async with repository.session() as session:
+        session.add_all(
+            [
+                _process_run(pair),
+                _process_run(other_subscriptions),
+                _process_run(unrelated, role=ProcessRoleEnum.CORE),
+                _process_run(unrelated, status=ProcessRunStatusEnum.CANCELLED),
+                _process_run(unrelated, known_to=HOUR + timedelta(minutes=10)),
+                _process_run(None),
+                _process_run({"parameters": {"inputs": "invalid"}}),
+                _process_run({"parameters": {"inputs": [17]}}),
+            ]
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_running_strategy_leg_is_repaired_and_announced_before_other_symbols(
+    tmp_path: Path,
+) -> None:
+    """The live retry order follows the persisted strategy's market-data legs.
+
+    Given: A running paper pair, stopped and non-strategy runs, and two voided hours.
+    When: The hours settle after the strategy subscriptions load from the test DB.
+    Then: The stored hour for the late-alphabet Kraken leg commits and is sent first.
+    """
+    publisher, send = _live_hour_publisher()
+    candles = publisher.repository
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'strategy-runs.db'}")
+    await repository.create_all()
+    try:
+        await _seed_strategy_runs(repository)
+        publisher.repository = repository
+        early = _CandleRepairKey("AAA-USD", "1h", HOUR)
+        late = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
+        with freeze_time(HOUR_END - timedelta(seconds=5), real_asyncio=True) as clock:
+            publisher._recover_voided_candle_windows([early, late])
+            await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+            refresh = publisher._strategy_symbol_refresh_task
+            assert refresh is not None
+            await refresh
+            cached = publisher._strategy_symbols
+            assert cached.symbols == {"BBB-USD", "BRK.B", late.symbol}
+            assert cached.prefixes == (
+                "market.kraken.LIVE-PREFIX.",
+                "market.paper.kraken.PAPER-PREFIX.candles.",
+            )
+            assert "LIVE-PREFIX" in cached
+            assert "PAPER-PREFIX" in cached
+            assert "AAA-USD" not in cached
+            assert 17 not in cached
+            publisher.repository = candles
+            clock.move_to(HOUR_END + timedelta(seconds=20))
+            await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+            assert list(publisher._pending_candle_repairs) == [early]
+            assert send.await_count == 1
+            await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert [call.args[0] for call in send.await_args_list] == [
+            "market.kraken.ZZZ-USD.candles.1h",
+            "market.kraken.AAA-USD.candles.1h",
+        ]
+    finally:
+        await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_newly_due_strategy_symbol_runs_after_only_the_current_batch() -> None:
+    """The live loop recomputes priorities after each bounded batch.
+
+    Given: A long backlog and a known strategy hour with a later eligibility deadline.
+    When: The strategy hour becomes due while the first batch is in progress.
+    Then: The strategy hour starts next and the remaining work drains promptly.
+    """
+    publisher, _ = _live_hour_publisher()
+    limit = _CANDLE_REPAIR_MAX_CONCURRENCY
+    backlog = [_CandleRepairKey(f"AAA{i}-USD", "1h", HOUR) for i in range(2 * limit + 1)]
+    strategy = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
+    batch_started, finish_batch = asyncio.Event(), asyncio.Event()
+    started: list[_CandleRepairKey] = []
+
+    async def repair(
+        key: _CandleRepairKey, _exchange: MarketDataExchange, _minutes: frozenset[datetime] | None
+    ) -> bool:
+        """Hold the first batch until the strategy repair becomes due."""
+        started.append(key)
+        if key == backlog[limit - 1]:
+            batch_started.set()
+        if key == backlog[0]:
+            await finish_batch.wait()
+        if key == backlog[-1]:
+            publisher.running = False
+        return True
+
+    publisher._repair_candle_key = AsyncMock(side_effect=repair)
+    with (
+        freeze_time(_settled(), real_asyncio=True) as clock,
+        patch(
+            "snapper.messaging.publishers.kraken.list_running_strategy_inputs",
+            AsyncMock(return_value={"market.kraken.ZZZ-USD.candles.1h"}),
+        ),
+    ):
+        publisher._recover_voided_candle_windows([*backlog, strategy])
+        publisher._pending_candle_repairs[strategy].retry_at = monotonic() + 2
+        loop = asyncio.create_task(publisher._candle_repair_loop(ExchangeEnum.KRAKEN))
+        try:
+            await asyncio.wait_for(batch_started.wait(), timeout=5)
+            assert started == backlog[:limit]
+            clock.tick(timedelta(seconds=2))
+            finish_batch.set()
+            await asyncio.wait_for(loop, timeout=5)
+        finally:
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
+    assert started == [*backlog[:limit], strategy, *backlog[limit:]]
+    assert not publisher._pending_candle_repairs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_ready_repair_backlog_skips_writer_debounce_but_paces_retries(
+    fail_first: bool,
+) -> None:
+    """A writer commit can wake the loop without delaying ready backlog work.
+
+    Given: Three batches of ready repairs and a writer acknowledgement during each batch.
+    When: The loop drains the backlog, optionally with a failure in the first batch.
+    Then: The loop yields between batches and waits a full debounce before retrying.
+    """
+    publisher, _ = _live_hour_publisher()
+    limit = _CANDLE_REPAIR_MAX_CONCURRENCY
+    keys = [_CandleRepairKey(f"SYMBOL-{index}", "1h", HOUR) for index in range(2 * limit + 1)]
+    minutes = frozenset(HOUR + timedelta(minutes=index) for index in range(60))
+    clock = _MonotonicClock()
+    sleep = asyncio.sleep
+    waits: list[float] = []
+    attempted: list[tuple[_CandleRepairKey, float]] = []
+    first = keys[0]
+    last = first if fail_first else keys[-1]
+    failures_left = 2 if fail_first else 0
+
+    async def record_wait(seconds: float) -> None:
+        """Record the scheduler's pauses while yielding to other tasks."""
+        waits.append(seconds)
+        clock.now += seconds
+        await sleep(0)
+
+    async def repair(
+        key: _CandleRepairKey, _exchange: MarketDataExchange, _minutes: frozenset[datetime] | None
+    ) -> bool:
+        """Acknowledge every successful attempt through the writer's commit path."""
+        nonlocal failures_left
+        attempted.append((key, clock.now))
+        if key == first and failures_left:
+            failures_left -= 1
+            return False
+        row = _native_identity_row(publisher)
+        publisher._assign_candle_write_sequence(row)
+        publisher._mark_candle_writes_committed([row])
+        if key == last:
+            publisher.running = False
+        return True
+
+    publisher._repair_candle_key = AsyncMock(side_effect=repair)
+    with (
+        freeze_time(_settled(), real_asyncio=True),
+        patch("snapper.messaging.publishers.base.monotonic", clock),
+        patch("snapper.messaging.publishers.base.asyncio.sleep", record_wait),
+    ):
+        for key in keys:
+            publisher._schedule_seeded_incomplete_candle_repair_key(
+                key, minutes, historical_only=True
+            )
+        await asyncio.wait_for(publisher._candle_repair_loop(ExchangeEnum.KRAKEN), timeout=5)
+
+    debounce = _CANDLE_REPAIR_DEBOUNCE_S
+    expected = [(key, 100.0 + debounce) for key in keys]
+    retries = [(first, 100.0 + count * debounce) for count in (2, 3)] if fail_first else []
+    assert attempted == expected + retries
+    assert waits == [debounce, 0, 0] + [debounce] * len(retries)
+    assert not publisher._pending_candle_repairs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain", [False, True])
+async def test_recent_recoveries_use_expiry_then_keep_other_repairs_in_queue_order(
+    drain: bool,
+) -> None:
+    """Expiry sorts recent windows independently of closure time and alphabetical order.
+
+    Given: Recent windows with different or tied deadlines, an ordinary repair and expired history.
+    When: The publisher runs successive batches in the live loop or its shutdown drain.
+    Then: Earlier expiry wins, ties are stable, and the ordinary remainder retains its order.
+    """
+    publisher, _ = _live_hour_publisher()
+    publisher.running = False
+    publisher._candle_aggregator = CandleAggregator(["5m", "15m", "1h"])
+    later = HOUR_KEY
+    tied = _CandleRepairKey("AAA-USD", "15m", HOUR_END - timedelta(minutes=15))
+    soon = _CandleRepairKey("ZZZ-USD", "5m", HOUR_END)
+    expired = _CandleRepairKey("CCC-USD", "5m", HOUR_END - timedelta(minutes=10))
+    ordinary = _CandleRepairKey(later.symbol, "5m", later.window_begin)
+    repair = AsyncMock(return_value=True)
+    publisher._repair_candle_key = repair
+    with freeze_time(HOUR_END + timedelta(minutes=6)):
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            ordinary, frozenset(HOUR + timedelta(minutes=i) for i in range(5)), historical_only=True
+        )
+        publisher._recover_voided_candle_windows([later, expired, tied, soon])
+        if drain:
+            await publisher._drain_candle_repairs_on_shutdown(ExchangeEnum.KRAKEN)
+        else:
+            await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+            assert [call.args[0] for call in repair.await_args_list] == [soon, later, tied]
+            await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert [call.args[0] for call in repair.await_args_list] == [
+        soon,
+        later,
+        tied,
+        ordinary,
+        expired,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_strategy_symbol_cache_refresh_is_nonblocking_and_retains_last_success() -> None:
+    """A slow or failed roster read leaves the current strategy priorities available.
+
+    Given: A strategy roster read, an expired cache, and a DB refresh that stalls and fails.
+    When: Repairs consult the cache before, during, and after the failed refresh.
+    Then: The last roster stays usable, the error is logged once, and the next refresh can clear it.
+    """
+    publisher, _ = _live_hour_publisher()
+    publisher._voided_candle_windows.add(HOUR_KEY)
+    publisher._set_pending_candle_repair(HOUR_KEY, _PendingCandleRepair())
+    release = asyncio.Event()
+    clock = MagicMock(return_value=100.0)
+    calls = 0
+
+    async def read(_repository: Repository) -> set[str]:
+        """Return the initial roster, fail the second read and then recover."""
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"market.kraken.BTC-USD.candles.1h"}
+        if calls == 2:
+            await release.wait()
+            raise OSError("database unavailable")
+        return set()
+
+    with (
+        patch("snapper.messaging.publishers.kraken.monotonic", clock),
+        patch("snapper.messaging.publishers.kraken.list_running_strategy_inputs", read),
+        patch("snapper.messaging.publishers.kraken.logger.warning") as warning,
+    ):
+        initial = publisher._candle_repair_priority_symbols()
+        assert initial is not None and "BTC-USD" not in initial
+        first = publisher._strategy_symbol_refresh_task
+        assert first is not None
+        await first
+        cached = publisher._candle_repair_priority_symbols()
+        assert cached is not None and "BTC-USD" in cached
+        assert publisher._strategy_symbol_refresh_task is first
+        clock.return_value = 160.0
+        assert publisher._candle_repair_priority_symbols() is cached
+        failed = publisher._strategy_symbol_refresh_task
+        assert failed is not None and failed is not first
+        clock.return_value = 220.0
+        assert publisher._candle_repair_priority_symbols() is cached
+        assert publisher._strategy_symbol_refresh_task is failed
+        clock.return_value = 219.0
+        release.set()
+        await failed
+        assert publisher._candle_repair_priority_symbols() is cached
+        warning.assert_called_once()
+        clock.return_value = 220.0
+        publisher._candle_repair_priority_symbols()
+        recovered = publisher._strategy_symbol_refresh_task
+        assert recovered is not None and recovered is not failed
+        await recovered
+        assert publisher._strategy_symbols.symbols == frozenset()
+        assert calls == 3
+        publisher.settings.spot_candle_source = "native"
+        assert publisher._candle_repair_priority_symbols() is None
 
 
 @pytest.mark.asyncio

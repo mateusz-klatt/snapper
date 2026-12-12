@@ -1449,15 +1449,22 @@ window that was open at that moment, so the live roll-up never publishes it.
 In trade-built mode the interrupted minute itself counts as lost, so a break in
 a window's opening minute voids that window too.
 The break itself queues a historical repair of each voided window for the
-moment the window settles. Once that repair commits, the stored row is published
-once on its ordinary candle topic, as long as the window closed less than one
-timeframe and less than 15 minutes ago. A failed send or a still incomplete
-source grid is retried every 15 seconds within that limit. Every other
-historical repair stays silent on the bus. The frame's `timestamp` is the
-publication time, so a consumer can measure how late the bar is against the
-window's close. Only Kraken Spot in trade-built mode has this recovery; other
-venues do not recover a window lost to a break, and a publisher restart drops
-its pending recoveries.
+moment the window settles. Kraken Spot in trade-built mode runs due repairs in
+batches of up to four groups, checking the queue again after each batch.
+The repair loop yields between batches while ready work remains and applies
+the debounce delay to individual event-driven retries during that backlog.
+Recent voided windows for running strategies go first, followed by other
+recent voided windows in expiration order, then by the remaining repairs in
+queue order. The publisher reads market-data subscriptions from current
+running strategy records, including Kraken-sourced paper subscriptions, and
+refreshes the cache in the background at most once per minute. A failed read
+keeps the previous cache. Once a recovery commits, the stored row is published
+once on its ordinary candle topic if it closed less than one timeframe and
+less than 15 minutes ago. A failed send or a still incomplete source grid is
+retried every 15 seconds within that limit. Every other historical repair
+stays silent on the bus. The frame's `timestamp` is the publication time, so a
+consumer can measure how late the bar is against the window's close. Pending
+recoveries are local to the publisher process and are lost on restart.
 
 Append-only batch writes do NOT use the SCD2 close-insert pattern and
 split into two shapes:
