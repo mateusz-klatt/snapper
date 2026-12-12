@@ -7,7 +7,6 @@ from decimal import Decimal
 
 import pytest
 
-from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import MAX_LOSS_LIMIT_EUR
 from snapper.core.live_loss_risk import AssetMark
 from snapper.core.live_loss_risk import FundingClaim
@@ -20,7 +19,6 @@ from snapper.core.live_loss_risk import effective_loss_limit
 from snapper.core.live_loss_risk import halt_reason
 from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
-from snapper.core.live_loss_risk import is_fresh
 from snapper.core.live_loss_risk import is_funding
 from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import outage_stage
@@ -82,20 +80,6 @@ def test_outage_stages(seconds: int, stage: str) -> None:
     Then: Each boundary belongs to the stricter stage.
     """
     assert outage_stage(_NOW - timedelta(seconds=seconds), _NOW) == stage
-
-
-def test_fresh_sample_bounds() -> None:
-    """Accept a sample only inside its age limit.
-
-    Given: A 60 second limit.
-    When: Samples are exactly at, past and ahead of the limit.
-    Then: The limit itself and ordinary clock skew are accepted.
-    """
-    limit = timedelta(seconds=60)
-    assert is_fresh(_NOW - limit, _NOW, limit)
-    assert not is_fresh(_NOW - limit - timedelta(microseconds=1), _NOW, limit)
-    assert is_fresh(_NOW + CLOCK_SKEW, _NOW, limit)
-    assert not is_fresh(_NOW + timedelta(seconds=6), _NOW, limit)
 
 
 def test_equity_is_the_lower_of_two_readings() -> None:

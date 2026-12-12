@@ -141,6 +141,7 @@ from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import true
 from sqlalchemy import tuple_
+from sqlalchemy import union
 from sqlalchemy import update
 from sqlalchemy import values as sql_values
 from sqlalchemy.dialects import postgresql
@@ -309,6 +310,9 @@ from snapper.data.models import InstrumentFeedHealth
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import MarketView
 from snapper.data.models import MarketViewSource
@@ -45229,6 +45233,23 @@ class DatabaseRepository:
             if pub_id not in seen or (ts, row_id) < seen[pub_id]:
                 seen[pub_id] = (ts, row_id)
         return {row_id for _ts, row_id in seen.values()}
+
+    def get_retained_loss_sample_ids(self) -> set[int]:
+        """Return the live loss samples that retention must keep.
+
+        Returns:
+            Row IDs of breaching samples and of samples that an anchor version
+            or an outage refers to.
+        """
+        cited = union(select(LiveLossAnchor.sample_id), select(LiveLossOutage.sample_id))
+        with self.get_session() as session:
+            return set(
+                session.scalars(
+                    select(LiveLossSample.id).where(
+                        or_(LiveLossSample.breach, LiveLossSample.public_id.in_(cited))
+                    )
+                )
+            )
 
     def resolve_native_to_archive_symbol(self, native_symbol: str) -> str | None:
         """Resolve a current native_symbol to its stable archive_symbol.

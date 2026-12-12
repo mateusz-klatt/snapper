@@ -64,6 +64,7 @@ class RetentionPolicy:
 
 RETENTION_POLICIES: tuple[RetentionPolicy, ...] = (
     RetentionPolicy(table="telemetry", retain_days=1, backlog_lookback_days=30),
+    RetentionPolicy(table="live_loss_samples", retain_days=30, backlog_lookback_days=30),
 )
 
 

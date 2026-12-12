@@ -39,6 +39,9 @@ from snapper.core.live_halt_risk import CK_LIVE_HALT_ACTOR_KIND
 from snapper.core.live_halt_risk import CK_LIVE_HALT_EPISODE
 from snapper.core.live_halt_risk import CK_LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
+from snapper.core.live_loss_risk import CK_LIVE_LOSS_ANCHOR_KIND
+from snapper.core.live_loss_risk import CK_LIVE_LOSS_FUNDING_STATE
+from snapper.core.live_loss_risk import CK_LIVE_LOSS_OUTAGE_STEP
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import RelationshipTypeEnum
@@ -3803,6 +3806,127 @@ class LiveHaltLatch(TemporalMixin, Base):
     actor: Mapped[str] = mapped_column(String(128))
     episode_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     latched_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+
+
+class LiveLossAnchor(TemporalMixin, Base):
+    """Sealed equity from which the automatic loss halt measures one Kraken account.
+
+    One active row per wallet and account. ``public_id`` stays the same over all
+    versions, while ``anchor_id`` names one version, so an admin confirms
+    exactly the anchor that was reviewed. Confirmed funding inserts a successor
+    that keeps ``budget_started_at``. Only a seal or a re-anchor starts a new
+    loss budget. Amounts are exact decimal text.
+    """
+
+    __tablename__ = "live_loss_anchors"
+    __table_args__ = (
+        Index(
+            "uq_live_loss_anchors_account",
+            "wallet_id",
+            "account_id",
+            unique=True,
+            sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
+            postgresql_where=_KNOWN_TO_ACTIVE_PG,
+        ),
+        CheckConstraint(CK_LIVE_LOSS_ANCHOR_KIND, name="ck_live_loss_anchors_kind"),
+    )
+    anchor_id: Mapped[str] = mapped_column(UUIDColumn(), unique=True)
+    wallet_id: Mapped[str] = mapped_column(String(36))
+    account_id: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(16))
+    equity_eur: Mapped[str] = mapped_column(String(80))
+    sample_id: Mapped[str] = mapped_column(UUIDColumn())
+    """Public ID of the sample that was sealed."""
+    budget_started_at: Mapped[datetime] = mapped_column(TZDateTime())
+    ledger_through: Mapped[datetime] = mapped_column(TZDateTime())
+    holdings: Mapped[JsonObject] = mapped_column(JSON)
+    reason: Mapped[str] = mapped_column(String(256))
+    actor_kind: Mapped[str] = mapped_column(String(16))
+    actor: Mapped[str] = mapped_column(String(128))
+
+
+class LiveLossSample(TemporalMixin, Base):
+    """One attempt of the executor to measure the equity of a live Kraken account.
+
+    Append-only. ``timestamp`` is when the row was stored and ``requested_at``
+    when the first venue read began, which is the age that counts. An invalid
+    sample keeps whatever was measured and the reason it proves nothing.
+    """
+
+    __tablename__ = "live_loss_samples"
+    __table_args__ = (
+        Index("ix_live_loss_samples_wallet_id", "wallet_id", "id"),
+        Index("ix_live_loss_samples_valid", "wallet_id", "account_id", "valid", "id"),
+        Index("ix_live_loss_samples_public_id", "public_id", unique=True),
+        Index("ix_live_loss_samples_timestamp", "timestamp"),
+    )
+    wallet_id: Mapped[str] = mapped_column(String(36))
+    account_id: Mapped[str | None] = mapped_column(String(32))
+    requested_at: Mapped[datetime] = mapped_column(TZDateTime())
+    valid: Mapped[bool] = mapped_column(Boolean)
+    invalid_reason: Mapped[str | None] = mapped_column(String(64))
+    kraken_eur: Mapped[str | None] = mapped_column(String(80))
+    own_eur: Mapped[str | None] = mapped_column(String(80))
+    equity_eur: Mapped[str | None] = mapped_column(String(80))
+    loss_eur: Mapped[str | None] = mapped_column(String(80))
+    breach: Mapped[bool] = mapped_column(Boolean)
+    exposure: Mapped[bool] = mapped_column(Boolean)
+    """Whether the account may hold a position or a working order."""
+    anchor_id: Mapped[str | None] = mapped_column(UUIDColumn())
+    ledger_through: Mapped[datetime | None] = mapped_column(TZDateTime())
+    """End of the last ledger read that was complete when this sample was taken."""
+    evidence: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
+
+
+class LiveLossFunding(TemporalMixin, Base):
+    """One Kraken ledger entry that is not a trading result.
+
+    ``baseline`` entries were seen before an anchor existed. ``pending`` ones
+    block new exposure until an admin confirms their EUR value.
+    """
+
+    __tablename__ = "live_loss_funding"
+    __table_args__ = (
+        Index(
+            "uq_live_loss_funding_entry",
+            "account_id",
+            "ledger_id",
+            unique=True,
+            sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
+            postgresql_where=_KNOWN_TO_ACTIVE_PG,
+        ),
+        CheckConstraint(CK_LIVE_LOSS_FUNDING_STATE, name="ck_live_loss_funding_state"),
+    )
+    wallet_id: Mapped[str] = mapped_column(String(36))
+    account_id: Mapped[str] = mapped_column(String(32))
+    ledger_id: Mapped[str] = mapped_column(String(64))
+    entry_type: Mapped[str] = mapped_column(String(64))
+    subtype: Mapped[str] = mapped_column(String(64))
+    asset: Mapped[str] = mapped_column(String(32))
+    amount: Mapped[str] = mapped_column(String(80))
+    fee: Mapped[str] = mapped_column(String(80))
+    ledger_time: Mapped[datetime] = mapped_column(TZDateTime())
+    detected_at: Mapped[datetime] = mapped_column(TZDateTime())
+    detected_eur: Mapped[str | None] = mapped_column(String(80))
+    state: Mapped[str] = mapped_column(String(16))
+    confirmed_eur: Mapped[str | None] = mapped_column(String(80))
+    actor: Mapped[str | None] = mapped_column(String(128))
+
+
+class LiveLossOutage(Base):
+    """One step of an outage, which the last valid sample before it identifies.
+
+    ``blind`` is recorded once the outage blocks new exposure and pages, and
+    ``latched`` when it latched the halt. Each happens once per outage, also
+    after a restart or a reset.
+    """
+
+    __tablename__ = "live_loss_outages"
+    __table_args__ = (CheckConstraint(CK_LIVE_LOSS_OUTAGE_STEP, name="ck_live_loss_outages_step"),)
+    sample_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    step: Mapped[str] = mapped_column(String(16), primary_key=True)
+    wallet_id: Mapped[str] = mapped_column(String(36))
+    recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
 
 
 class TradeProjectionCheckpoint(TemporalMixin, Base):

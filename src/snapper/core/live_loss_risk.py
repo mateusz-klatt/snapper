@@ -60,7 +60,9 @@ BREACH_RETAKE_SPAN: Final[timedelta] = timedelta(seconds=14)
 """How long invalid retakes repeat quickly, so that they spare Kraken's call counter."""
 
 BREACH_WINDOW: Final[timedelta] = timedelta(seconds=60)
-LEDGER_INTERVAL: Final[timedelta] = timedelta(seconds=60)
+LEDGER_INTERVAL: Final[timedelta] = timedelta(seconds=35)
+"""Reads the ledger with every second sample, so a sealable sample is always at hand."""
+
 LEDGER_OVERLAP: Final[timedelta] = timedelta(minutes=30)
 LEDGER_MAX_AGE: Final[timedelta] = timedelta(minutes=3)
 """Three missed ledger reads. Older evidence cannot rule out unseen funding."""
@@ -362,20 +364,6 @@ def outage_stage(last_valid: datetime, now: datetime) -> OutageStage:
     if age >= LATCH_AFTER:
         return "latch"
     return "block" if age >= BLOCK_AFTER or age < -CLOCK_SKEW else "none"
-
-
-def is_fresh(requested_at: datetime, now: datetime, limit: timedelta) -> bool:
-    """Check that a sample is neither older than the limit nor from the future.
-
-    Args:
-        requested_at: When the sample began.
-        now: Evaluation time.
-        limit: Largest accepted age.
-
-    Returns:
-        Whether the sample may be used.
-    """
-    return -CLOCK_SKEW <= now - requested_at <= limit
 
 
 def parse_loss_limit(value: str) -> Decimal:

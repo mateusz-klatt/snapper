@@ -1,0 +1,568 @@
+"""Reads and writes behind the live loss halt, inside the caller's transaction.
+
+Every transaction that touches these tables reads ``live_loss_anchors`` first,
+which is the order migration 0084 locks them in on a downgrade. Writers hold
+the live halt writer lock, so a sample, a seal, a confirmation and a reset
+never interleave.
+"""
+
+from collections.abc import Iterable
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Final
+from uuid import uuid7
+
+from loguru import logger
+from sqlalchemy import func
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.core.live_loss_risk import BREACH_WINDOW
+from snapper.core.live_loss_risk import CLOCK_SKEW
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
+from snapper.core.live_loss_risk import FundingClaim
+from snapper.core.live_loss_risk import effective_loss_limit
+from snapper.core.live_loss_risk import loss_eur
+from snapper.core.live_loss_risk import pending_incoming_eur
+from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
+from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import Setting
+from snapper.data.repository import Scd2UpsertSpec
+from snapper.data.repository import upsert_scd2
+from snapper.data.repository import where_open_setting
+from snapper.data.repository import where_open_version
+from snapper.infrastructure.security.encryption import decrypt_if_encrypted
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+_SEQUENCE: Final[str] = "live_loss"
+
+
+@dataclass(frozen=True, slots=True)
+class StoreClock:
+    """Event time and provenance shared by every row of one transaction."""
+
+    now: datetime
+    tracker: SequenceTracker
+
+    def columns(self) -> dict[str, str | int | datetime]:
+        """Return the temporal columns of one new append-only row.
+
+        Returns:
+            Session, sequence and event time.
+        """
+        return {
+            "session_id": self.tracker.session_id,
+            "sequence_id": self.tracker.next_sequence(_SEQUENCE),
+            "timestamp": self.now,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LossPosition:
+    """Where one account stands against its anchor, from stored rows.
+
+    Attributes:
+        anchor: Open anchor of the wallet and account.
+        sample: Newest valid sample of the account, if any.
+        pending: Funding that waits for an admin, oldest first.
+        limit: Loss limit in force.
+        last_breach: When the newest breaching sample of this budget began.
+    """
+
+    anchor: LiveLossAnchor
+    sample: LiveLossSample | None
+    pending: Sequence[LiveLossFunding]
+    limit: Decimal
+    last_breach: datetime | None
+
+    @property
+    def loss(self) -> Decimal | None:
+        """Return the loss of the newest valid sample against the open anchor.
+
+        Returns:
+            The loss, or None without a sample or with incoming funds of unknown value.
+        """
+        pending_in = pending_incoming_eur(funding_claim(row) for row in self.pending)
+        if self.sample is None or self.sample.equity_eur is None or pending_in is None:
+            return None
+        return loss_eur(
+            Decimal(self.anchor.equity_eur), Decimal(self.sample.equity_eur), pending_in
+        )
+
+    @property
+    def seen_at(self) -> datetime:
+        """Return when the account was last seen. The anchor itself was a valid sample.
+
+        Returns:
+            Start of the newest valid sample.
+        """
+        return self.anchor.budget_started_at if self.sample is None else self.sample.requested_at
+
+    @property
+    def outage_id(self) -> str:
+        """Identify the outage that follows the last valid sample.
+
+        Returns:
+            Public ID of that sample.
+        """
+        return self.anchor.sample_id if self.sample is None else self.sample.public_id
+
+    def recent_breach(self, now: datetime) -> bool:
+        """Check for a breaching sample that a second one could still confirm.
+
+        Args:
+            now: Evaluation time.
+
+        Returns:
+            Whether the breach window is open.
+        """
+        return self.last_breach is not None and now - self.last_breach <= BREACH_WINDOW
+
+
+def funding_claim(
+    row: LiveLossFunding,
+    *,
+    current_eur: Decimal | None = None,
+    budget_start: datetime | None = None,
+) -> FundingClaim:
+    """Express a stored entry for the valuation rules.
+
+    Args:
+        row: Stored funding entry.
+        current_eur: Signed value at the current mark, if known.
+        budget_start: Start of the sealed sample, when the entry is to be confirmed.
+
+    Returns:
+        The entry with its known values.
+    """
+    return FundingClaim(
+        asset=row.asset,
+        amount=Decimal(row.amount),
+        detected_eur=None if row.detected_eur is None else Decimal(row.detected_eur),
+        current_eur=current_eur,
+        before_anchor=budget_start is not None and row.ledger_time <= budget_start + CLOCK_SKEW,
+    )
+
+
+async def read_loss_limit(session: AsyncSession) -> Decimal:
+    """Read the limit in force. A missing, invalid or unreadable value means 50.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        The loss limit.
+    """
+    try:
+        async with session.begin_nested():
+            row = (
+                await session.execute(
+                    select(Setting.value, Setting.is_encrypted).where(
+                        *where_open_setting(LIVE_WALLET_LOSS_LIMIT_EUR)
+                    )
+                )
+            ).one_or_none()
+            value = None if row is None else decrypt_if_encrypted(row[0], row[1])
+    except Exception as exc:
+        logger.error("Loss limit unreadable, using the default: {}", type(exc).__name__)
+        value = None
+    return effective_loss_limit(value)
+
+
+async def open_anchors(session: AsyncSession) -> Sequence[LiveLossAnchor]:
+    """Load the open anchor of every wallet and account.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        Open anchors, oldest first.
+    """
+    rows = await session.scalars(
+        select(LiveLossAnchor).where(where_open_version(LiveLossAnchor)).order_by(LiveLossAnchor.id)
+    )
+    return rows.all()
+
+
+@dataclass(frozen=True, slots=True)
+class LiveLossStore:
+    """Session-bound access to the loss evidence of one live wallet."""
+
+    session: AsyncSession
+    wallet_id: str
+
+    async def anchor(self, account_id: str) -> LiveLossAnchor | None:
+        """Read the open anchor of this wallet on one Kraken account.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+
+        Returns:
+            The anchor, or None. Another account's anchor never counts.
+        """
+        return (
+            await self.session.scalars(
+                select(LiveLossAnchor).where(
+                    LiveLossAnchor.wallet_id == self.wallet_id,
+                    LiveLossAnchor.account_id == account_id,
+                    where_open_version(LiveLossAnchor),
+                )
+            )
+        ).one_or_none()
+
+    async def position(self, anchor: LiveLossAnchor) -> LossPosition:
+        """Load where an anchored account stands.
+
+        Args:
+            anchor: Open anchor of this wallet.
+
+        Returns:
+            The newest evidence about the account.
+        """
+        return LossPosition(
+            anchor,
+            await self.last_valid(anchor.account_id),
+            await self.pending(anchor.account_id),
+            await read_loss_limit(self.session),
+            await self.session.scalar(
+                select(func.max(LiveLossSample.requested_at)).where(
+                    LiveLossSample.wallet_id == self.wallet_id,
+                    LiveLossSample.account_id == anchor.account_id,
+                    LiveLossSample.valid,
+                    LiveLossSample.breach,
+                    LiveLossSample.requested_at > anchor.budget_started_at,
+                )
+            ),
+        )
+
+    async def last_valid(self, account_id: str) -> LiveLossSample | None:
+        """Read the newest valid sample of an account.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+
+        Returns:
+            The sample, or None.
+        """
+        return (
+            await self.session.scalars(
+                select(LiveLossSample)
+                .where(
+                    LiveLossSample.wallet_id == self.wallet_id,
+                    LiveLossSample.account_id == account_id,
+                    LiveLossSample.valid,
+                )
+                .order_by(LiveLossSample.id.desc())
+                .limit(1)
+            )
+        ).one_or_none()
+
+    async def newest_sample(self) -> LiveLossSample | None:
+        """Read the newest attempt that identified its account, valid or not.
+
+        Returns:
+            The sample, or None. Its account is the wallet's current one.
+        """
+        return (
+            await self.session.scalars(
+                select(LiveLossSample)
+                .where(
+                    LiveLossSample.wallet_id == self.wallet_id,
+                    LiveLossSample.account_id.is_not(None),
+                )
+                .order_by(LiveLossSample.id.desc())
+                .limit(1)
+            )
+        ).one_or_none()
+
+    async def sealable_sample(self, account_id: str, since: datetime) -> LiveLossSample | None:
+        """Read the newest valid sample that a later complete ledger read covers.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+            since: Oldest accepted start of the sample.
+
+        Returns:
+            The sample, or None while every recent one lacks such a read.
+        """
+        through = await self.ledger_through(account_id)
+        if through is None:
+            return None
+        return (
+            await self.session.scalars(
+                select(LiveLossSample)
+                .where(
+                    LiveLossSample.wallet_id == self.wallet_id,
+                    LiveLossSample.account_id == account_id,
+                    LiveLossSample.valid,
+                    LiveLossSample.requested_at >= since,
+                    LiveLossSample.requested_at <= through,
+                )
+                .order_by(LiveLossSample.id.desc())
+                .limit(1)
+            )
+        ).one_or_none()
+
+    async def ledger_through(self, account_id: str) -> datetime | None:
+        """Read up to when the account ledger is completely known.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+
+        Returns:
+            End of the last complete read, or the anchor's one, or None.
+        """
+        anchor = await self.anchor(account_id)
+        stored = await self.session.scalar(
+            select(LiveLossSample.ledger_through)
+            .where(
+                LiveLossSample.wallet_id == self.wallet_id,
+                LiveLossSample.account_id == account_id,
+                LiveLossSample.ledger_through.is_not(None),
+            )
+            .order_by(LiveLossSample.id.desc())
+            .limit(1)
+        )
+        return stored or (None if anchor is None else anchor.ledger_through)
+
+    async def pending(self, account_id: str) -> Sequence[LiveLossFunding]:
+        """Load the funding that waits for an admin.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+
+        Returns:
+            Unconfirmed entries, oldest first.
+        """
+        rows = await self.session.scalars(
+            select(LiveLossFunding)
+            .where(
+                LiveLossFunding.wallet_id == self.wallet_id,
+                LiveLossFunding.account_id == account_id,
+                LiveLossFunding.state == "pending",
+                where_open_version(LiveLossFunding),
+            )
+            .order_by(LiveLossFunding.detected_at, LiveLossFunding.id)
+        )
+        return rows.all()
+
+    async def has_funding_since(self, account_id: str, since: datetime) -> bool:
+        """Check whether any funding entry turned up after a moment.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+            since: Exclusive lower bound of the detection time.
+
+        Returns:
+            Whether an entry of any state was detected later.
+        """
+        return (
+            await self.session.scalar(
+                select(LiveLossFunding.id)
+                .where(
+                    LiveLossFunding.account_id == account_id,
+                    LiveLossFunding.detected_at > since,
+                )
+                .limit(1)
+            )
+        ) is not None
+
+    async def known_ledger_ids(self, account_id: str, ledger_ids: Iterable[str]) -> set[str]:
+        """Find the ledger entries that are already stored.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+            ledger_ids: IDs of the entries just read.
+
+        Returns:
+            The stored subset.
+        """
+        rows = await self.session.scalars(
+            select(LiveLossFunding.ledger_id).where(
+                LiveLossFunding.account_id == account_id,
+                LiveLossFunding.ledger_id.in_(list(ledger_ids)),
+            )
+        )
+        return set(rows)
+
+    async def claimed_since(self, since: datetime) -> bool:
+        """Check whether any order was claimed for sending after a moment.
+
+        Args:
+            since: Exclusive lower bound.
+
+        Returns:
+            Whether a newer send claim exists.
+        """
+        return (
+            await self.session.scalar(
+                select(LiveWalletReservationFact.client_id)
+                .where(
+                    LiveWalletReservationFact.wallet_id == self.wallet_id,
+                    LiveWalletReservationFact.fact == "started",
+                    LiveWalletReservationFact.recorded_at > since,
+                )
+                .limit(1)
+            )
+        ) is not None
+
+    async def may_have_orders_or_margin(self) -> bool:
+        """Check the wallet's own records for working orders, sends and margin positions.
+
+        The wallet reconciliation already reads Kraken's open orders and
+        positions, so the loss sample does not read them again.
+
+        Returns:
+            True also when the last account snapshot is missing or failed.
+        """
+        store = LiveWalletStore(self.session, self.wallet_id)
+        if any(item.send is not None for item in (await store.reservations()).values()):
+            return True
+        snapshot = await store.last_snapshot()
+        return (
+            snapshot is None
+            or bool(snapshot.evidence.orders)
+            or any(size != WalletMarginSize() for size in snapshot.evidence.margin.values())
+        )
+
+    async def outage_steps(self, sample_id: str) -> set[str]:
+        """Read which steps of an outage already happened.
+
+        Args:
+            sample_id: Outage identity from :attr:`LossPosition.outage_id`.
+
+        Returns:
+            Any of ``blind`` and ``latched``.
+        """
+        rows = await self.session.scalars(
+            select(LiveLossOutage.step).where(LiveLossOutage.sample_id == sample_id)
+        )
+        return set(rows)
+
+    async def write_anchor(
+        self, account_id: str, values: dict[str, object], clock: StoreClock
+    ) -> LiveLossAnchor:
+        """Close the open anchor version, if any, and insert its successor.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+            values: Every other anchor column.
+            clock: Event time and provenance.
+
+        Returns:
+            The new open version.
+        """
+        result = await upsert_scd2(
+            self.session,
+            Scd2UpsertSpec(
+                model=LiveLossAnchor,
+                match_filters=[
+                    LiveLossAnchor.wallet_id == self.wallet_id,
+                    LiveLossAnchor.account_id == account_id,
+                ],
+                bus_time=clock.now,
+                decide=lambda _: {
+                    "wallet_id": self.wallet_id,
+                    "account_id": account_id,
+                    "anchor_id": str(uuid7()),
+                    **values,
+                    "session_id": clock.tracker.session_id,
+                    "sequence_id": clock.tracker.next_sequence(_SEQUENCE),
+                },
+                allow_insert=True,
+                active_only=True,
+            ),
+        )
+        assert result.row is not None
+        return result.row
+
+    async def confirm_funding(
+        self, row: LiveLossFunding, confirmed_eur: Decimal, actor: str, clock: StoreClock
+    ) -> None:
+        """Close a pending entry and insert its confirmed successor.
+
+        Args:
+            row: Pending entry.
+            confirmed_eur: Signed EUR value an admin confirmed.
+            actor: Admin who confirmed it.
+            clock: Event time and provenance.
+        """
+        kept = {
+            column: getattr(row, column)
+            for column in (
+                "wallet_id",
+                "account_id",
+                "ledger_id",
+                "entry_type",
+                "subtype",
+                "asset",
+                "amount",
+                "fee",
+                "ledger_time",
+                "detected_at",
+                "detected_eur",
+            )
+        }
+        await upsert_scd2(
+            self.session,
+            Scd2UpsertSpec(
+                model=LiveLossFunding,
+                match_filters=[
+                    LiveLossFunding.account_id == row.account_id,
+                    LiveLossFunding.ledger_id == row.ledger_id,
+                ],
+                bus_time=clock.now,
+                decide=lambda _: {
+                    **kept,
+                    "state": "confirmed",
+                    "confirmed_eur": str(confirmed_eur),
+                    "actor": actor,
+                    "session_id": clock.tracker.session_id,
+                    "sequence_id": clock.tracker.next_sequence(_SEQUENCE),
+                },
+                allow_insert=False,
+                active_only=True,
+            ),
+        )
+
+
+async def alertable_outages(session: AsyncSession, since: datetime) -> Sequence[LiveLossOutage]:
+    """Load the recent outages that block new exposure.
+
+    Args:
+        session: Caller-owned session.
+        since: Oldest outage still worth a page.
+
+    Returns:
+        One ``blind`` row per outage.
+    """
+    rows = await session.scalars(
+        select(LiveLossOutage).where(
+            LiveLossOutage.step == "blind", LiveLossOutage.recorded_at >= since
+        )
+    )
+    return rows.all()
+
+
+async def alertable_funding(session: AsyncSession) -> Sequence[LiveLossFunding]:
+    """Load every funding entry that waits for an admin.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        Pending entries, oldest first.
+    """
+    rows = await session.scalars(
+        select(LiveLossFunding)
+        .where(LiveLossFunding.state == "pending", where_open_version(LiveLossFunding))
+        .order_by(LiveLossFunding.id)
+    )
+    return rows.all()

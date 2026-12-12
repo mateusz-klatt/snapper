@@ -233,13 +233,21 @@ def test_resolve_event_path_flat() -> None:
 
 
 def test_event_table_specs_cover_all_tables() -> None:
-    """EVENT_TABLES dict contains all six append-only tables.
+    """EVENT_TABLES dict contains all seven append-only tables.
 
     Given: EVENT_TABLES configuration,
     When: Keys are inspected,
-    Then: All six event tables are present.
+    Then: All seven event tables are present.
     """
-    expected = {"ticks", "trades", "signals", "executions", "telemetry", "control"}
+    expected = {
+        "ticks",
+        "trades",
+        "signals",
+        "executions",
+        "telemetry",
+        "control",
+        "live_loss_samples",
+    }
     assert set(EVENT_TABLES.keys()) == expected
 
 

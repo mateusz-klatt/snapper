@@ -55,6 +55,7 @@ from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveLossSample
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import Order
 from snapper.data.models import Position
@@ -631,6 +632,27 @@ EVENT_TABLES: dict[str, EventTableSpec] = {
         ),
         group_column=None,
     ),
+    "live_loss_samples": EventTableSpec(
+        model=LiveLossSample,
+        columns=(
+            *_TEMPORAL_COLUMNS,
+            "wallet_id",
+            "account_id",
+            "requested_at",
+            "valid",
+            "invalid_reason",
+            "kraken_eur",
+            "own_eur",
+            "equity_eur",
+            "loss_eur",
+            "breach",
+            "exposure",
+            "anchor_id",
+            "ledger_through",
+            "evidence",
+        ),
+        group_column=None,
+    ),
     "control": EventTableSpec(
         model=Control,
         columns=(
@@ -929,7 +951,7 @@ class EventArchiver:
       exchange and archive_symbol via ``instrument_public_id``.
     - **Order-bound** (Execution): partitioned by exchange and
       archive_symbol via ``order_public_id`` -> Order -> Instrument.
-    - **Flat** (Telemetry, Control): no instrument partitioning.
+    - **Flat** (Telemetry, Control, LiveLossSample): no instrument partitioning.
 
     CSV files contain full temporal metadata (``public_id``, ``timestamp``,
     ``known_to``, ``session_id``, ``sequence_id``) plus all domain columns.
@@ -975,7 +997,8 @@ class EventArchiver:
 
         Args:
             table: Event table name (``ticks``, ``trades``, ``signals``,
-                ``executions``, ``telemetry``, ``control``).
+                ``executions``, ``telemetry``, ``control``,
+                ``live_loss_samples``).
             exchange: Filter by exchange (instrument/order-bound only).
             archive_symbol: Filter by archive_symbol.
             day_start: First day (inclusive) of timestamp range.
@@ -1044,13 +1067,29 @@ class EventArchiver:
 
         rows_purged = 0
         if purge and row_ids:
-            rows_purged = self._repo.delete_rows_by_id(spec.model, row_ids)
+            purge_ids = self._apply_purge_protection(spec, row_ids)
+            rows_purged = self._repo.delete_rows_by_id(spec.model, purge_ids)
 
         return ExportResult(
             files_written=files_written,
             rows_exported=len(row_ids),
             rows_purged=rows_purged,
         )
+
+    def _apply_purge_protection(self, spec: EventTableSpec, row_ids: list[int]) -> list[int]:
+        """Keep the loss samples that an anchor, a breach or an outage refers to.
+
+        Args:
+            spec: Event table specification.
+            row_ids: All exported row IDs.
+
+        Returns:
+            Row IDs safe to purge.
+        """
+        if spec.model is not LiveLossSample:
+            return row_ids
+        kept = self._repo.get_retained_loss_sample_ids()
+        return [row_id for row_id in row_ids if row_id not in kept]
 
     def _group_rows(
         self,
