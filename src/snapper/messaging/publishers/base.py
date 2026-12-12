@@ -285,6 +285,12 @@ covers typical kraken OHLC frame latency while keeping a forward-filled bar at m
 _CANDLE_REPAIR_DEBOUNCE_S: Final = 1.0
 """Debounce interval for coalescing late 1m corrections into one repair key."""
 
+_RECOVERED_CANDLE_MAX_AGE_S: Final = 900
+"""Oldest close at which a window lost to a feed break may still reach live consumers.
+
+Native history catchup visits a priority symbol every few minutes, so a repair
+normally lands within about ten minutes of the close."""
+
 _CANDLE_REPAIR_MAX_CONCURRENCY: Final = 4
 """Maximum concurrent durable re-derivation groups run by the repair loop."""
 
@@ -887,6 +893,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         the first mark.
         """
         self._candle_aggregator: CandleAggregator | None = None
+        self._synthesis_live_since: datetime | None = None
+        self._newest_published_window: dict[tuple[str, str], datetime] = {}
         self._completion_clock: CompletionClock = CompletionClock.WALL
         self._completion_through: datetime | None = None
         self._stale_trade_candle_marks: int = 0
@@ -1275,6 +1283,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             symbols_to_subscribe, supported_higher, datetime.now(UTC)
         )
         self._candle_aggregator.set_live_epoch(self._candle_live_epoch())
+        self._synthesis_live_since = datetime.now(UTC)
         self._candle_repair_loop_task = asyncio.create_task(
             self._candle_repair_loop(self._get_data_exchange())
         )
@@ -3532,7 +3541,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             key: Synthesized candle natural key to repair.
             counted_minutes: Distinct complete 1m minutes folded live or from
                 the seed before the bucket was suppressed.
-            historical_only: Persist repair output without live strategy publication.
+            historical_only: Persist repair output directly, and publish it only
+                while its window is still current for live consumers.
             revised: Whether a source minute in this window changed, requiring
                 a new pending object so an earlier attempt cannot clear the
                 refreshed request.
@@ -4093,7 +4103,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     async def _commit_historical_candle_repair(
         self, candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str
     ) -> bool:
-        """Commit historical repairs under source ownership without market events.
+        """Commit a historical repair, then announce it only if it is still current.
+
+        Settled history stays silent on the bus. A window that the live path lost
+        to a feed break is announced once, see
+        :meth:`_recovered_candle_is_current`; otherwise a running strategy would
+        never receive that bar.
 
         Args:
             candle: Complete synthesized repair derived from committed inputs.
@@ -4130,6 +4145,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "price_basis": self._candle_price_basis_for(timeframe),
         }
         await self._persist_historical_candle_rows([row])
+        await self._publish_recovered_candle(candle, exchange, timeframe)
         return True
 
     async def _persist_historical_candle_rows(self, rows: list[CandleUpsertRow]) -> None:
@@ -4431,17 +4447,51 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         public_id = await self._resolve_live_candle_public_id(
             instrument_public_id, timeframe, candle.interval_begin, native_symbol
         )
+        topic, candle_msg = self._synthesized_candle_message(candle, exchange, timeframe, public_id)
+        row = self._build_candle_row(
+            candle_msg,
+            instrument_public_id,
+            source="synthesized",
+            complete=candle.complete,
+            price_basis=self._candle_price_basis_for(timeframe),
+        )
+        await self._publish_message(topic, candle_msg)
+        self._note_synthesized_publication(candle, timeframe)
+        if self._should_persist_row("candles", exchange, native_symbol):
+            sequence = self._assign_candle_write_sequence(row)
+            evicted = _enqueue_or_drop_oldest_candle_write(
+                self._candle_write_queue, row, self._get_exchange_name()
+            )
+            if evicted is not None:
+                self._forget_candle_write_sequence(evicted)
+            return sequence
+        return None
+
+    def _synthesized_candle_message(
+        self, candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str, public_id: str
+    ) -> tuple[str, CandleData]:
+        """Build the bus frame of one synthesized candle, taking its next topic sequence.
+
+        Args:
+            candle: Synthesized candle to announce.
+            exchange: Exchange name for message provenance.
+            timeframe: Explicit timeframe label of the candle.
+            public_id: Identity shared with the candle's durable row.
+
+        Returns:
+            The topic and the frame to send on it.
+        """
         topic = self._build_data_topic(
-            native_symbol, MarketDataTypeEnum.CANDLES, timeframe=timeframe
+            candle.symbol, MarketDataTypeEnum.CANDLES, timeframe=timeframe
         )
         frame_origin, frame_window_start, frame_window_end = self._get_frame_provenance()
-        candle_msg = CandleData(
+        message = CandleData(
             public_id=public_id,
             timestamp=datetime.now(UTC) if candle.acquired_at is None else candle.acquired_at,
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence(topic),
             exchange=exchange,
-            instrument=native_symbol,
+            instrument=candle.symbol,
             volume=candle.volume,
             timeframe=timeframe,
             open_at=candle.interval_begin,
@@ -4456,23 +4506,81 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             replay_window_start=frame_window_start,
             replay_window_end=frame_window_end,
         )
-        row = self._build_candle_row(
-            candle_msg,
-            instrument_public_id,
-            source="synthesized",
-            complete=candle.complete,
-            price_basis=self._candle_price_basis_for(timeframe),
+        return topic, message
+
+    def _note_synthesized_publication(self, candle: CandleUpdate, timeframe: str) -> None:
+        """Remember the newest synthesized window announced on the bus.
+
+        Args:
+            candle: Synthesized candle that was just published.
+            timeframe: Explicit timeframe label of the candle.
+        """
+        key = (candle.symbol, timeframe)
+        newest = self._newest_published_window.get(key)
+        if newest is None or candle.interval_begin > newest:
+            self._newest_published_window[key] = candle.interval_begin
+
+    def _recovered_candle_is_current(self, candle: CandleUpdate, timeframe: str) -> bool:
+        """Return whether a repaired window is still news to live consumers.
+
+        A feed break voids every open higher-timeframe window, so the live path
+        never announces it. Its repair may announce it instead only while that
+        cannot be mistaken for history: the window closed after this publisher
+        went live, it closed at most one timeframe and at most
+        :data:`_RECOVERED_CANDLE_MAX_AGE_S` ago, and neither it nor a later
+        window of the same series has been announced.
+
+        Args:
+            candle: Repaired candle.
+            timeframe: Explicit timeframe label of the candle.
+
+        Returns:
+            True when the candle may be published to live consumers.
+        """
+        live_since = self._synthesis_live_since
+        if live_since is None:
+            return False
+        width = window_seconds(timeframe)
+        closed_at = candle.interval_begin + timedelta(seconds=width)
+        if closed_at <= live_since:
+            return False
+        age = (datetime.now(UTC) - closed_at).total_seconds()
+        if not 0 <= age <= min(width, _RECOVERED_CANDLE_MAX_AGE_S):
+            return False
+        newest = self._newest_published_window.get((candle.symbol, timeframe))
+        return newest is None or candle.interval_begin > newest
+
+    async def _publish_recovered_candle(
+        self, candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str
+    ) -> None:
+        """Announce a repaired window that the live path lost to a feed break.
+
+        Runs after the repair's row is committed, so it only publishes. The
+        window is checked again after the identity lookup, because the live path
+        may announce a later window while that lookup waits.
+
+        Args:
+            candle: Repaired candle whose row is committed.
+            exchange: Exchange name for message provenance.
+            timeframe: Explicit timeframe label of the candle.
+        """
+        if not self._recovered_candle_is_current(candle, timeframe):
+            return
+        instrument_public_id = await self._ensure_instrument(candle.symbol)
+        if instrument_public_id is None:
+            return
+        public_id = await self._resolve_live_candle_public_id(
+            instrument_public_id, timeframe, candle.interval_begin, candle.symbol
         )
-        await self._publish_message(topic, candle_msg)
-        if self._should_persist_row("candles", exchange, native_symbol):
-            sequence = self._assign_candle_write_sequence(row)
-            evicted = _enqueue_or_drop_oldest_candle_write(
-                self._candle_write_queue, row, self._get_exchange_name()
-            )
-            if evicted is not None:
-                self._forget_candle_write_sequence(evicted)
-            return sequence
-        return None
+        if not self._recovered_candle_is_current(candle, timeframe):
+            return
+        topic, message = self._synthesized_candle_message(candle, exchange, timeframe, public_id)
+        await self._publish_message(topic, message)
+        self._note_synthesized_publication(candle, timeframe)
+        logger.info(
+            f"published recovered candle after a feed break: symbol={candle.symbol} "
+            f"timeframe={timeframe} window={candle.interval_begin.isoformat()}"
+        )
 
     async def _seed_aggregator_from_db(
         self, symbols: list[str], higher: list[str], now: datetime | None = None

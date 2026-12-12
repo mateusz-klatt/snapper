@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from freezegun import freeze_time
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
@@ -3369,3 +3370,223 @@ async def test_two_publishers_publish_the_id_that_storage_keeps_after_the_cutove
 
     assert published == [deterministic_candle_public_id(INSTRUMENT_ID, "1m", START)] * 2
     assert stored == published[0]
+
+
+HOUR = datetime(2026, 12, 8, 8, tzinfo=UTC)
+
+
+def _hour_minute(index: int) -> CandleUpdate:
+    """Build one distinct closed minute of the hour under test."""
+    return CandleUpdate(
+        "BTC-USD",
+        100.0 + index,
+        101.0 + index,
+        99.0 + index,
+        100.5 + index,
+        100.0 + index,
+        3,
+        1.0,
+        HOUR + timedelta(minutes=index),
+        60,
+    )
+
+
+def _hour_row(index: int) -> CandleRow:
+    """Build the committed row of one minute of the hour under test."""
+    minute = _hour_minute(index)
+    row = _row(0)
+    row.update(
+        {
+            "open_at": minute.interval_begin,
+            "open": minute.open,
+            "high": minute.high,
+            "low": minute.low,
+            "close": minute.close,
+            "vwap": minute.vwap,
+            "volume": minute.volume,
+            "trades": minute.trades,
+            "public_id": f"hour-minute-{index}",
+        }
+    )
+    return row
+
+
+def _live_hour_publisher() -> KrakenMarketDataPublisher:
+    """Build a publisher that went live before the hour under test."""
+    publisher = _publisher()
+    publisher._ensure_instrument = AsyncMock(return_value=INSTRUMENT_ID)
+    publisher._resolve_live_candle_public_id = AsyncMock(return_value=OTHER_INSTRUMENT_ID)
+    publisher._publish_message = AsyncMock()
+    publisher._synthesis_live_since = HOUR - timedelta(hours=1)
+    repository = MagicMock(spec=Repository)
+    repository.upsert_historical_synthesized_candles = AsyncMock(return_value=1)
+    repository.get_candles = AsyncMock(return_value=[_hour_row(index) for index in range(60)])
+    publisher.repository = repository
+    return publisher
+
+
+def _hour_candle() -> CandleUpdate:
+    """Build the repaired hourly candle itself."""
+    return replace(_hour_minute(0), interval=3600)
+
+
+@pytest.mark.asyncio
+async def test_hour_voided_by_a_reconnect_reaches_strategies_once_repaired() -> None:
+    """A reconnect inside the hour must not hide that hour from live strategies.
+
+    Given: Sixty observed minutes with one feed break in the middle of the hour.
+    When: The live roll-up stays silent and the native repair later commits.
+    Then: The exact repaired hour is published once, and a repeated repair is silent.
+    """
+    publisher = _live_hour_publisher()
+    aggregator = CandleAggregator(["1h"], live_epoch=HOUR, forward_fill=True)
+    publisher._candle_aggregator = aggregator
+    live: list[tuple[str, CandleUpdate]] = []
+    for index in range(60):
+        live += aggregator.fold(_hour_minute(index))
+        if index == 30:
+            aggregator.suspend_across_feed_break(HOUR + timedelta(minutes=31))
+    live += aggregator.flush(HOUR + timedelta(hours=1, seconds=12))
+    assert live == []
+    key = _CandleRepairKey("BTC-USD", "1h", HOUR)
+    minutes = frozenset(HOUR + timedelta(minutes=index) for index in range(60))
+    with freeze_time(HOUR + timedelta(hours=1, seconds=453)):
+        for _ in range(2):
+            publisher._schedule_seeded_incomplete_candle_repair_key(
+                key, minutes, historical_only=True
+            )
+            await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+            assert key not in publisher._pending_candle_repairs
+    publisher._publish_message.assert_awaited_once()
+    topic, message = publisher._publish_message.await_args.args
+    assert topic == "market.kraken.BTC-USD.candles.1h"
+    assert (message.open_at, message.complete, message.public_id) == (
+        HOUR,
+        True,
+        OTHER_INSTRUMENT_ID,
+    )
+    assert (message.open, message.high, message.low, message.close) == (100.0, 160.0, 99.0, 159.5)
+    assert (message.volume, message.trades) == (60.0, 180)
+    repository = cast(MagicMock, publisher.repository)
+    assert repository.upsert_historical_synthesized_candles.await_count == 2
+    assert publisher._candle_write_queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,age_s,published",
+    [
+        ("current", 900, True),
+        ("too_old", 901, False),
+        ("still_open", -1, False),
+        ("not_live", 300, False),
+        ("closed_before_live", 300, False),
+        ("already_published", 300, False),
+        ("later_published", 300, False),
+        ("earlier_published", 300, True),
+    ],
+)
+async def test_only_a_current_unannounced_window_is_published(
+    case: str, age_s: int, published: bool
+) -> None:
+    """Settled history stays silent and the bus never steps backwards.
+
+    Given: A committed hourly repair at one boundary of the publication rule.
+    When: The repair commit completes.
+    Then: Only a recent window newer than every announced one is published.
+    """
+    publisher = _live_hour_publisher()
+    if case == "not_live":
+        publisher._synthesis_live_since = None
+    if case == "closed_before_live":
+        publisher._synthesis_live_since = HOUR + timedelta(hours=1)
+    announced = {"already_published": 0, "later_published": 1, "earlier_published": -1}
+    if case in announced:
+        previous = replace(_hour_candle(), interval_begin=HOUR + timedelta(hours=announced[case]))
+        publisher._note_synthesized_publication(previous, "1h")
+    with freeze_time(HOUR + timedelta(hours=1, seconds=age_s)):
+        assert await publisher._commit_historical_candle_repair(
+            _hour_candle(), ExchangeEnum.KRAKEN, "1h"
+        )
+    assert publisher._publish_message.await_count == int(published)
+
+
+@pytest.mark.asyncio
+async def test_short_timeframe_is_current_for_at_most_its_own_width() -> None:
+    """A five-minute bar is stale as soon as the next one has closed.
+
+    Given: A repaired five-minute window that closed just over five minutes ago.
+    When: Its repair commits.
+    Then: Nothing is published.
+    """
+    publisher = _live_hour_publisher()
+    with freeze_time(HOUR + timedelta(minutes=10, seconds=1)):
+        assert await publisher._commit_historical_candle_repair(
+            _hour_candle(), ExchangeEnum.KRAKEN, "5m"
+        )
+    publisher._publish_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["identity", "overtaken"])
+async def test_recovered_publication_rechecks_after_identity_lookup(fault: str) -> None:
+    """A lookup that fails or is overtaken by a later window publishes nothing.
+
+    Given: A current repaired window whose identity lookup takes time.
+    When: The instrument is unresolved, or a later window is announced meanwhile.
+    Then: The recovered window is not published and takes no topic sequence.
+    """
+    publisher = _live_hour_publisher()
+
+    async def overtake(*_args: object) -> str:
+        later = replace(_hour_candle(), interval_begin=HOUR + timedelta(hours=1))
+        publisher._note_synthesized_publication(later, "1h")
+        return OTHER_INSTRUMENT_ID
+
+    if fault == "identity":
+        publisher._ensure_instrument = AsyncMock(return_value=None)
+    else:
+        publisher._resolve_live_candle_public_id = AsyncMock(side_effect=overtake)
+    with freeze_time(HOUR + timedelta(hours=1, seconds=300)):
+        await publisher._publish_recovered_candle(_hour_candle(), ExchangeEnum.KRAKEN, "1h")
+    publisher._publish_message.assert_not_awaited()
+    topic = publisher._build_data_topic("BTC-USD", "candles", timeframe="1h")
+    assert publisher._tracker.next_sequence(topic) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_recovered_publication_is_retried() -> None:
+    """A bus failure after the commit keeps the repair pending for another attempt.
+
+    Given: A current window whose first publication fails after its row committed.
+    When: The pending repair runs again.
+    Then: The window is published on the second attempt and the repair completes.
+    """
+    publisher = _live_hour_publisher()
+    publisher._candle_aggregator = CandleAggregator(["1h"])
+    publisher._publish_message = AsyncMock(side_effect=[ConnectionError("bus down"), None])
+    key = _CandleRepairKey("BTC-USD", "1h", HOUR)
+    minutes = frozenset(HOUR + timedelta(minutes=index) for index in range(60))
+    publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
+    with freeze_time(HOUR + timedelta(hours=1, seconds=300)):
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert key in publisher._pending_candle_repairs
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert key not in publisher._pending_candle_repairs
+    assert publisher._publish_message.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_live_synthesized_publication_silences_its_later_repair() -> None:
+    """A window the live path announced is never announced again by its repair.
+
+    Given: An hourly candle published by the live roll-up.
+    When: A historical repair of the same window commits minutes later.
+    Then: The bus still carries exactly one frame for that window.
+    """
+    publisher = _live_hour_publisher()
+    with freeze_time(HOUR + timedelta(hours=1, seconds=12)):
+        await publisher._publish_synthesized_candle(_hour_candle(), ExchangeEnum.KRAKEN, "1h")
+    with freeze_time(HOUR + timedelta(hours=1, seconds=300)):
+        await publisher._commit_historical_candle_repair(_hour_candle(), ExchangeEnum.KRAKEN, "1h")
+    publisher._publish_message.assert_awaited_once()
