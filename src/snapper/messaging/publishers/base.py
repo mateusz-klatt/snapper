@@ -237,6 +237,12 @@ the current state into ``instrument_feed_health`` so operators can query
 which symbols are dark, when each last received data, and why — after the
 fact."""
 
+_FEED_HEALTH_FLUSH_ALERT_AFTER: Final = 3
+"""Consecutive failed feed-health flushes before the heartbeat turns WARNING.
+
+One failed flush holds its state for a whole interval, long enough for several
+heartbeats, so counting the first one would page on any brief database blip."""
+
 _CANDLE_FLUSH_INTERVAL_S = 30.0
 """Cadence for the time-driven higher-TF candle flush (Phase 1b forward-fill).
 
@@ -854,7 +860,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._instrument_cache: dict[str, str] = {}
         self._candle_id_cache: dict[tuple[str, str], tuple[datetime, str]] = {}
         self._exchange_client: T | None = None
-        self._flush_errors: dict[str, int] = {"candle": 0, "tick": 0, "trade": 0}
+        self._flush_errors: dict[str, int] = {
+            "candle": 0,
+            "tick": 0,
+            "trade": 0,
+            "feed_health": 0,
+        }
+        self._feed_health_flush_failures = 0
         self._candle_batch_max_rows: int = 100
         self._tick_batch_max_rows: int = 500
         self._trade_batch_max_rows: int = 500
@@ -6195,7 +6207,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
         Wrapped in a broad try/except: any failure (no client / no repo /
         DB error) is logged and swallowed so the flush loop survives and
-        the publisher hot path is never affected.
+        the publisher hot path is never affected. Repeated failures count
+        as flush errors until the next success, which turns the heartbeat
+        WARNING: a frozen table would otherwise go unnoticed.
 
         Args:
             None.
@@ -6219,7 +6233,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 )
             rows = self._build_feed_health_rows(snapshot)
             await repository.upsert_instrument_feed_health(rows)
+            self._feed_health_flush_failures = 0
+            self._flush_errors["feed_health"] = 0
         except Exception as exc:
+            self._feed_health_flush_failures += 1
+            if self._feed_health_flush_failures >= _FEED_HEALTH_FLUSH_ALERT_AFTER:
+                self._flush_errors["feed_health"] = self._feed_health_flush_failures
             logger.error(
                 f"{self._get_exchange_name()}_feed_publisher: feed-health flush failed: {exc}"
             )
