@@ -1446,6 +1446,8 @@ stored synthesized candle is corrected only after that repair commits.
 
 A feed break, including a Kraken SDK reconnect, voids every higher-timeframe
 window that was open at that moment, so the live roll-up never publishes it.
+In trade-built mode the interrupted minute itself counts as lost, so a break in
+a window's opening minute voids that window too.
 The break itself queues a historical repair of each voided window for the
 moment the window settles. Once that repair commits, the stored row is published
 once on its ordinary candle topic, as long as the window closed less than one

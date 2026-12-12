@@ -787,9 +787,9 @@ class TestSuspendAcrossFeedBreak:
         """The caller learns exactly which windows the live path can no longer emit.
 
         Given an ended but unsealed window and an open window without a bucket,
-        When a break is recorded in the middle of the open window, and again
-            exactly on a window boundary,
-        Then the first break reports both windows and the second reports none.
+        When a break is recorded in the middle of the open window, and another
+            on its end before it was sealed,
+        Then the first break reports both windows and the second the unsealed one.
         """
         agg = CandleAggregator(["5m"], live_epoch=_at(10, 0), forward_fill=True)
         for minute in range(6):
@@ -798,7 +798,35 @@ class TestSuspendAcrossFeedBreak:
             ("A", "5m", _at(10, 0)),
             ("A", "5m", _at(10, 5)),
         ]
-        assert agg.suspend_across_feed_break(_at(10, 10)) == []
+        assert agg.suspend_across_feed_break(_at(10, 10)) == [("A", "5m", _at(10, 5))]
+
+    def test_break_on_a_boundary_spares_sealed_windows(self) -> None:
+        """A window the live path already emitted is never reported as lost.
+
+        Given a window sealed by the wall-clock flush,
+        When a break is recorded exactly on the next window's start,
+        Then no window is reported.
+        """
+        agg = CandleAggregator(["5m"], live_epoch=_at(10, 0), forward_fill=True)
+        for minute in range(5):
+            agg.fold(_candle("A", _at(10, minute), close=50.0))
+        assert len(agg.flush(_at_s(10, 5, 30))) == 1
+        assert agg.suspend_across_feed_break(_at(10, 5)) == []
+
+    def test_break_reports_windows_known_only_from_a_held_minute(self) -> None:
+        """A symbol whose first minute is still held loses its window too.
+
+        Given a symbol with one held minute and nothing finalized yet,
+        When a break is recorded in the same window, or in the next one,
+        Then every window the held minute and the break touch is reported.
+        """
+        agg = CandleAggregator(["5m"], live_epoch=_at(10, 0), forward_fill=True)
+        agg.fold(_candle("A", _at(10, 1), close=50.0))
+        assert agg.suspend_across_feed_break(_at(10, 2)) == [("A", "5m", _at(10, 0))]
+        assert agg.suspend_across_feed_break(_at(10, 6)) == [
+            ("A", "5m", _at(10, 0)),
+            ("A", "5m", _at(10, 5)),
+        ]
 
     def test_fill_resumes_only_after_a_fresh_real_bar(self) -> None:
         """Self-healing: the first real bar after the break re-seeds the carry.

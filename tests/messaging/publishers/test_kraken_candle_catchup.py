@@ -3491,6 +3491,7 @@ async def test_hour_voided_by_reconnects_is_announced_once_after_it_settles() ->
         159.25,
         _settled(),
     )
+    assert (message.vwap, message.trades) == (None, 3)
     repository = cast(MagicMock, publisher.repository)
     written = repository.upsert_historical_synthesized_candles.await_args_list[0].args[0][0]
     assert (written["open"], written["high"], written["low"]) == (100.0, 160.0, 99.0)
@@ -3509,7 +3510,7 @@ async def test_failed_send_keeps_the_recovery_pending_until_it_succeeds() -> Non
     publisher, send = _live_hour_publisher()
     send.side_effect = [ConnectionError("bus down"), None]
     with freeze_time(HOUR + timedelta(minutes=31)) as clock:
-        publisher._schedule_voided_candle_recovery(HOUR_KEY)
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
         clock.move_to(_settled())
         await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
         assert publisher._pending_candle_repairs[HOUR_KEY].attempts == 0
@@ -3554,7 +3555,8 @@ def test_only_a_recent_voided_window_is_news(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fault,settled", [("unreadable", False), ("superseded", True), ("expired", True)]
+    "fault,settled",
+    [("unreadable", False), ("superseded", True), ("corrected", True), ("expired", True)],
 )
 async def test_announcement_rechecks_after_reading_the_stored_row(
     fault: str, settled: bool
@@ -3567,7 +3569,7 @@ async def test_announcement_rechecks_after_reading_the_stored_row(
     """
     publisher, send = _live_hour_publisher()
     with freeze_time(HOUR + timedelta(minutes=31)) as clock:
-        publisher._schedule_voided_candle_recovery(HOUR_KEY)
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
         pending = publisher._pending_candle_repairs[HOUR_KEY]
         clock.move_to(_settled())
 
@@ -3576,12 +3578,16 @@ async def test_announcement_rechecks_after_reading_the_stored_row(
                 return []
             if fault == "superseded":
                 publisher._pending_candle_repairs[HOUR_KEY] = replace(pending)
+            elif fault == "corrected":
+                pending.required_sequence = 7
             else:
                 clock.move_to(HOUR_END + timedelta(seconds=900))
             return [_stored_hour()]
 
         cast(MagicMock, publisher.repository).get_candles = AsyncMock(side_effect=read)
-        result = await publisher._announce_recovered_candle(HOUR_KEY, pending, ExchangeEnum.KRAKEN)
+        result = await publisher._announce_recovered_candle(
+            HOUR_KEY, pending, None, ExchangeEnum.KRAKEN
+        )
     assert result is settled
     send.assert_not_awaited()
 
@@ -3626,6 +3632,67 @@ def test_only_persisted_trade_built_windows_are_recovered(
     assert (HOUR_KEY in publisher._voided_candle_windows) is queued
 
 
+@pytest.mark.asyncio
+async def test_reconnect_in_the_opening_minute_never_publishes_a_truncated_hour() -> None:
+    """The minute a reconnect interrupts is lost, so its hour must be recovered.
+
+    Given: A reconnect 25 seconds into an hour, after which the opening minute is absent.
+    When: The remaining minutes arrive live and the hour settles.
+    Then: The live path emits no truncated bar and the stored full hour is sent once.
+    """
+    publisher, send = _live_hour_publisher()
+    aggregator = cast(CandleAggregator, publisher._candle_aggregator)
+    with freeze_time(HOUR) as clock:
+        aggregator.fold(replace(_hour_minute(0), interval_begin=HOUR - timedelta(minutes=2)))
+        aggregator.fold(replace(_hour_minute(0), interval_begin=HOUR - timedelta(minutes=1)))
+        clock.move_to(HOUR + timedelta(seconds=25))
+        publisher._suspend_candle_synthesis_across_break()
+        assert HOUR_KEY in publisher._voided_candle_windows
+        live: list[tuple[str, CandleUpdate]] = []
+        for index in range(1, 60):
+            live += aggregator.fold(_hour_minute(index))
+        clock.move_to(_settled())
+        live += aggregator.flush(_settled())
+        assert HOUR not in [bar.interval_begin for _label, bar in live]
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    sent = [call.args[1].open_at for call in send.await_args_list]
+    assert sent.count(HOUR) == 1
+
+
+def test_native_mode_resumes_at_the_break_itself() -> None:
+    """Only the trade builder discards the interrupted minute.
+
+    Given: A publisher in native candle mode.
+    When: A feed break asks when live minutes are whole again.
+    Then: The answer is the current instant.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher.settings.spot_candle_source = "native"
+    with freeze_time(HOUR):
+        assert publisher._feed_break_resume_at() == HOUR
+
+
+def test_recovery_deadlines_survive_reregistration_and_a_longer_grace() -> None:
+    """A second break keeps a later backoff, and a longer settle still has a timer.
+
+    Given: A pending recovery with a retry deadline later than its settled close.
+    When: Another break registers it again, then the settle grace grows past the deadline.
+    Then: The backoff is kept, and the unready window arms another wake-up.
+    """
+    publisher, _send = _live_hour_publisher()
+    with freeze_time(HOUR + timedelta(minutes=31)) as clock:
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
+        pending = publisher._pending_candle_repairs[HOUR_KEY]
+        pending.retry_at += 5.0
+        deadline = pending.retry_at
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
+        assert publisher._pending_candle_repairs[HOUR_KEY].retry_at == deadline
+        clock.move_to(_settled())
+        with patch.object(publisher, "_candle_flush_grace_seconds", return_value=120.0):
+            assert publisher._due_candle_repair_groups() == {}
+        assert publisher._next_candle_repair_at < float("inf")
+
+
 def test_expired_recovery_claims_are_forgotten() -> None:
     """Claims of windows that are no longer news do not accumulate.
 
@@ -3636,7 +3703,46 @@ def test_expired_recovery_claims_are_forgotten() -> None:
     publisher, _send = _live_hour_publisher()
     later = _CandleRepairKey("BTC-USD", "1h", HOUR + timedelta(hours=2))
     with freeze_time(HOUR + timedelta(minutes=31)) as clock:
-        publisher._schedule_voided_candle_recovery(HOUR_KEY)
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
         clock.move_to(HOUR + timedelta(hours=2, minutes=5))
-        publisher._schedule_voided_candle_recovery(later)
+        publisher._schedule_voided_candle_recoveries([later])
     assert publisher._voided_candle_windows == {later}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("break_s", [20, 70])
+async def test_hour_published_live_is_not_repeated_after_a_reconnect_and_repair(
+    break_s: int,
+) -> None:
+    """A reconnect just after the close never doubles an hour that was sent live.
+
+    Given: An hour the live roll-up sealed and sent on the bus.
+    When: A reconnect follows within or after the next hour's first minute, and a
+        catchup repair of the finished hour then commits.
+    Then: The repair writes its row but the bus carries exactly one frame.
+    """
+    publisher, send = _live_hour_publisher()
+    publisher._resolve_live_candle_public_id = AsyncMock(return_value=OTHER_INSTRUMENT_ID)
+    aggregator = cast(CandleAggregator, publisher._candle_aggregator)
+    with freeze_time(HOUR) as clock:
+        for index in range(60):
+            assert aggregator.fold(_hour_minute(index)) == []
+        clock.move_to(HOUR_END + timedelta(seconds=12))
+        sealed = aggregator.flush(HOUR_END + timedelta(seconds=12))
+        assert [(label, bar.interval_begin) for label, bar in sealed] == [("1h", HOUR)]
+        await publisher._publish_synthesized_candle(sealed[0][1], ExchangeEnum.KRAKEN, "1h")
+        send.assert_awaited_once()
+        clock.move_to(HOUR_END + timedelta(seconds=break_s))
+        publisher._suspend_candle_synthesis_across_break()
+        assert HOUR_KEY not in publisher._voided_candle_windows
+        clock.move_to(HOUR_END + timedelta(seconds=300))
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            HOUR_KEY,
+            frozenset(HOUR + timedelta(minutes=index) for index in range(60)),
+            historical_only=True,
+        )
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert HOUR_KEY not in publisher._pending_candle_repairs
+    repository = cast(MagicMock, publisher.repository)
+    repository.upsert_historical_synthesized_candles.assert_awaited_once()
+    send.assert_awaited_once()

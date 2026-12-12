@@ -612,20 +612,32 @@ class CandleAggregator:
         ]
 
     def _open_windows_before_epoch(self) -> set[tuple[str, str, int]]:
-        """Return each observed symbol's windows that contain the live epoch mid-window.
+        """Return the pre-epoch windows that no bucket represents but that are lost too.
 
-        Covers a window whose only minutes were still held, or were dropped by an
-        earlier break, so that no bucket represented it at the break.
+        These are the windows containing the live epoch, for every observed
+        symbol, and the windows of minutes still held at the break: finalizing
+        such a minute later creates a bucket that can never become complete.
 
         Returns:
             ``(symbol, timeframe, window_begin)`` keys with UNIX window starts.
         """
+        epoch = self._live_epoch_ts
+        minutes = {symbol: {epoch} for symbol in self._watermark}
+        for symbol, held in self._open_minutes.items():
+            minutes.setdefault(symbol, {epoch}).update(held)
         windows: set[tuple[str, str, int]] = set()
-        epoch = datetime.fromtimestamp(self._live_epoch_ts, UTC)
-        for timeframe, width in self._tf_seconds.items():
-            begin_ts = int(self._floor(epoch, width).timestamp())
-            if begin_ts < self._live_epoch_ts:
-                windows.update((symbol, timeframe, begin_ts) for symbol in self._watermark)
+        for symbol, stamps in minutes.items():
+            for timeframe, width in self._tf_seconds.items():
+                sealed = self._closed_window.get((symbol, timeframe))
+                begins = {
+                    int(self._floor(datetime.fromtimestamp(stamp, UTC), width).timestamp())
+                    for stamp in stamps
+                }
+                windows.update(
+                    (symbol, timeframe, begin)
+                    for begin in begins
+                    if begin < epoch and (sealed is None or begin > sealed)
+                )
         return windows
 
     def timeframe_seconds(self, timeframe: str) -> int:

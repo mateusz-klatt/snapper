@@ -1247,9 +1247,28 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         if self.settings.spot_candle_source != "trade_built":
             return
         policy = self._persist_policy
-        for key in voided:
-            if policy is None or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol):
-                self._schedule_voided_candle_recovery(key)
+        self._schedule_voided_candle_recoveries(
+            [
+                key
+                for key in voided
+                if policy is None
+                or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
+            ]
+        )
+
+    def _feed_break_resume_at(self) -> datetime:
+        """Resume at the next minute in trade-built mode, where a break loses its own minute.
+
+        The trade builder withholds the minute a break interrupted. Trusting a
+        window that opened with that minute would publish a truncated bar.
+
+        Returns:
+            The instant from which live minutes are whole again.
+        """
+        resumed = super()._feed_break_resume_at()
+        if self.settings.spot_candle_source != "trade_built":
+            return resumed
+        return resumed + timedelta(minutes=1)
 
     def _catchup_symbols(self, subscribed: list[str]) -> list[str]:
         """Resolve only subscribed instruments allowed by candle persistence policy.

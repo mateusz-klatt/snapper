@@ -1948,7 +1948,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return
         voided = [
             _CandleRepairKey(symbol, timeframe, begin)
-            for symbol, timeframe, begin in aggregator.suspend_across_feed_break(datetime.now(UTC))
+            for symbol, timeframe, begin in aggregator.suspend_across_feed_break(
+                self._feed_break_resume_at()
+            )
         ]
         self._recover_voided_candle_windows(voided)
 
@@ -1962,32 +1964,49 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             voided: Windows the live path can no longer emit.
         """
 
-    def _schedule_voided_candle_recovery(self, key: _CandleRepairKey) -> None:
-        """Queue the repair of one lost window for the moment it settles.
+    def _feed_break_resume_at(self) -> datetime:
+        """Return the instant from which live minutes are whole again after a break.
+
+        Returns:
+            The current time; a venue that discards the interrupted minute
+            overrides this with the next one.
+        """
+        return datetime.now(UTC)
+
+    def _schedule_voided_candle_recoveries(self, voided: list[_CandleRepairKey]) -> None:
+        """Queue the repair of each lost window for the moment it settles.
 
         The history catchup only queues windows that are closed when it commits,
-        so a gap filled before the window's end would never be repaired. This
-        repair waits for the settled close instead, and its output is announced
-        once, see :meth:`_announce_recovered_candle`.
+        so a gap filled before the window's end would never be repaired. These
+        repairs wait for the settled close instead, and their output is announced
+        once, see :meth:`_announce_recovered_candle`. Symbols share one minute
+        grid per window, because a break can void thousands of keys at once.
 
         Args:
-            key: Window the live path can no longer emit.
+            voided: Windows the live path can no longer emit.
         """
         now = datetime.now(UTC)
         self._voided_candle_windows = {
-            voided
-            for voided in self._voided_candle_windows
-            if self._candle_window_age_s(voided, now) < _RECOVERED_CANDLE_MAX_AGE_S
+            key
+            for key in self._voided_candle_windows
+            if self._candle_window_age_s(key, now) < _RECOVERED_CANDLE_MAX_AGE_S
         }
-        self._voided_candle_windows.add(key)
-        width = window_seconds(key.timeframe)
-        self._schedule_seeded_incomplete_candle_repair_key(
-            key,
-            frozenset(key.window_begin + timedelta(minutes=i) for i in range(width // 60)),
-            historical_only=True,
-        )
-        wait = self._candle_flush_grace_seconds() - self._candle_window_age_s(key, now)
-        self._pending_candle_repairs[key].retry_at = monotonic() + wait
+        self._voided_candle_windows.update(voided)
+        grids: dict[tuple[str, datetime], frozenset[datetime]] = {}
+        grace = self._candle_flush_grace_seconds()
+        for key in voided:
+            window = (key.timeframe, key.window_begin)
+            if window not in grids:
+                width = window_seconds(key.timeframe)
+                grids[window] = frozenset(
+                    key.window_begin + timedelta(minutes=i) for i in range(width // 60)
+                )
+            self._schedule_seeded_incomplete_candle_repair_key(
+                key, grids[window], historical_only=True
+            )
+            pending = self._pending_candle_repairs[key]
+            settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
+            pending.retry_at = max(pending.retry_at, settles_at)
 
     @staticmethod
     def _candle_window_age_s(key: _CandleRepairKey, now: datetime) -> float:
@@ -4046,6 +4065,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             ):
                 continue
             if not self._candle_repair_window_ready(key, pending, aggregator):
+                if key in self._voided_candle_windows:
+                    self._next_candle_repair_at = min(
+                        self._next_candle_repair_at, now + _RECOVERED_CANDLE_RETRY_S
+                    )
                 continue
             group_key = (key.symbol, key.window_begin)
             groups.setdefault(group_key, []).append(
@@ -4139,7 +4162,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if pending is not None and pending.historical_only:
                 return await self._commit_historical_candle_repair(
                     candle, exchange, key.timeframe
-                ) and await self._announce_recovered_candle(key, pending, exchange)
+                ) and await self._announce_recovered_candle(
+                    key, pending, required_sequence, exchange
+                )
             output_sequence = await self._publish_synthesized_candle(
                 candle, exchange, key.timeframe
             )
@@ -4220,7 +4245,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return True
 
     async def _announce_recovered_candle(
-        self, key: _CandleRepairKey, pending: _PendingCandleRepair, exchange: MarketDataExchange
+        self,
+        key: _CandleRepairKey,
+        pending: _PendingCandleRepair,
+        required_sequence: int | None,
+        exchange: MarketDataExchange,
     ) -> bool:
         """Publish a repaired window once if the live path lost it to a feed break.
 
@@ -4232,6 +4261,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Args:
             key: Repaired candle window whose row is committed.
             pending: Repair generation that produced the row.
+            required_sequence: Source write the repair depended on when it read
+                the minutes; a newer dependency supersedes this result.
             exchange: Exchange name for message provenance.
 
         Returns:
@@ -4248,7 +4279,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             datetime.now(UTC),
             complete=True,
         )
-        superseded = self._pending_candle_repairs.get(key) is not pending
+        superseded = (
+            self._pending_candle_repairs.get(key) is not pending
+            or pending.required_sequence != required_sequence
+        )
         if superseded or not self._voided_candle_window_is_current(key):
             return True
         if not rows:
@@ -4257,6 +4291,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         topic, message = self._synthesized_candle_message(
             candle, exchange, key.timeframe, rows[0]["public_id"]
         )
+        message.vwap = rows[0]["vwap"]
+        message.trades = rows[0]["trades"]
         if await self._publish_message(topic, message) is None:
             return False
         self._voided_candle_windows.discard(key)
