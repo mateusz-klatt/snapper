@@ -24,13 +24,23 @@ from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
 from snapper.data.models import Candle
+from snapper.data.models import Control
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
+from snapper.data.models import InstrumentSpecObservationSpan
+from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossSample
+from snapper.data.models import LiveWalletObservation
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PortfolioSpotReconciliationAnchor
+from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
@@ -38,6 +48,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueEvent
+from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
@@ -62,17 +73,28 @@ from tests.application.oneshot_roundtrip.support import seed
 from tests.application.oneshot_roundtrip.test_review_fixes import _prove
 from tests.application.oneshot_roundtrip.test_venue_events import SCOPE
 from tests.application.oneshot_roundtrip.test_venue_events import venue_event
+from tests.helpers.live_admission import live_halt_row
 
 _MODELS = (
     AccrualLedger,
     Candle,
+    Control,
     Execution,
     Instrument,
     InstrumentSpec,
+    InstrumentSpecObservationSpan,
+    LiveHaltLatch,
+    LiveLossAnchor,
+    LiveLossFunding,
+    LiveLossSample,
+    LiveWalletObservation,
+    LiveWalletReservation,
+    LiveWalletReservationFact,
     OneshotRoundtripJournal,
     Order,
     PairedExecutionHalt,
     PortfolioSpotReconciliationAnchor,
+    Position,
     Setting,
     Signal,
     Symbol,
@@ -80,6 +102,7 @@ _MODELS = (
     TradeProjectionCheckpoint,
     VenueAccountState,
     VenueEvent,
+    Wallet,
     WalletCredential,
 )
 _POSTGRES_URL = os.environ.get("PNL_TEST_POSTGRES_URL", "").strip()
@@ -138,6 +161,7 @@ async def postgres_repo() -> AsyncIterator[tuple[SQLAlchemyRepository, str]]:
                         f"RENAME TO {quote(original_name)}"
                     )
                 )
+        await persist(repository, live_halt_row(latched=False))
         yield repository, schema
     finally:
         async with repository.engine.begin() as connection:
