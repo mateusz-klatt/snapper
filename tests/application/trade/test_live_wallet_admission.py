@@ -1515,6 +1515,16 @@ async def test_rounded_quantity_is_what_is_reserved_and_settled(wallet_case: Wal
     assert "closed" in await wallet_case.facts(request.client_order_id)
 
 
+async def _require_new_budget(case: WalletCase, account: str) -> None:
+    """A usable wallet still needs its own seal, both at reservation and at claim."""
+    with pytest.raises(CapsViolationError, match="live_loss_anchor_missing"):
+        await case.command(case.request(0.1))
+    with pytest.raises(LiveSubmitRefusalError, match="live_loss_anchor_missing"):
+        await case.gate().submit(case.request(0.1), probe=True)
+    await seed_loss_anchor(case.primary, case.credential.wallet_public_id, account_id=account)
+    assert await case.command(case.request(0.1))
+
+
 async def test_existing_duplicate_wallet_is_refused_until_the_first_retires(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1559,7 +1569,7 @@ async def test_existing_duplicate_wallet_is_refused_until_the_first_retires(
     await wallet_case.refresh_after(70)
     await credential_until(datetime.now(UTC))
     await twin.gate().refresh()
-    assert await twin.command(twin.request(0.1))
+    await _require_new_budget(twin, ACCOUNT_A)
 
 
 async def _rotate_credential(case: WalletCase) -> CredentialVersion:
@@ -1899,7 +1909,7 @@ async def test_account_change_is_refused_while_orders_are_unresolved(
         await wallet_case.refresh_after(seconds)
     assert "closed" in await wallet_case.facts(client_id)
     await moved.gate().refresh()
-    assert await moved.command(moved.request(0.1))
+    await _require_new_budget(moved, ACCOUNT_B)
 
 
 async def test_lost_account_is_released_only_by_an_explicit_override(
@@ -1929,7 +1939,7 @@ async def test_lost_account_is_released_only_by_an_explicit_override(
         await session.commit()
     assert evidence == {"basis": "operator", "venue": "account_unreachable"}
     await moved.gate().refresh()
-    assert await moved.command(moved.request(0.1))
+    await _require_new_budget(moved, ACCOUNT_B)
 
 
 @pytest.mark.parametrize("iban", [None, "DE89370400440532013000", "aa11 n84g wow6 wq7z"])

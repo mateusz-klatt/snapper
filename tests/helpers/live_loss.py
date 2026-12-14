@@ -124,7 +124,12 @@ def loss_funding(
 
 
 async def seed_loss_anchor(
-    repository: SQLAlchemyRepository, wallet_id: str, equity: str = "100", *, age: float = 0
+    repository: SQLAlchemyRepository,
+    wallet_id: str,
+    equity: str = "100",
+    *,
+    age: float = 0,
+    account_id: str = ACCOUNT_A,
 ) -> LiveLossAnchor:
     """Commit a sealed anchor with the sample it was sealed from.
 
@@ -133,11 +138,13 @@ async def seed_loss_anchor(
         wallet_id: Live wallet on the fixture's Kraken account.
         equity: Sealed equity.
         age: Seconds since the sample began.
+        account_id: Account to which the budget belongs.
 
     Returns:
         The stored anchor.
     """
     sample = loss_sample(wallet_id, equity, age=age)
+    sample.account_id = account_id
     anchor = loss_anchor(sample)
     async with repository.session() as session:
         session.add_all((sample, anchor))
