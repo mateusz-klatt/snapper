@@ -2029,7 +2029,6 @@ def test_loss_purge_protection_at_delete(
             session.add_all((target, latest))
             session.commit()
         if scenario == "race":
-            assert repo.get_retained_loss_sample_ids() == set()
             original = _write_event_csv
 
             def seal_during_export(

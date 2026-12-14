@@ -4927,7 +4927,7 @@ triage, manual venue resolution, attestation — is documented in
 | `GET /api/live-loss/status` | `stop:live_trading` | Array of wallet statuses |
 | `POST /api/live-loss/seal` | `reset:live_halt` | `wallet_public_id` (UUID), `reason` (1–256 characters) and `confirm_no_pending_withdrawals` set to `true` |
 | `POST /api/live-loss/confirm-funding` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id` (UUID) and nonempty `amounts_eur` mapping ledger IDs to signed decimal strings |
-| `POST /api/live-loss/re-anchor` | `reset:live_halt` | Seal fields, current `anchor_id` and `confirm_new_budget` set to `true` |
+| `POST /api/live-loss/re-anchor` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id`, `confirm_no_pending_withdrawals` and `confirm_new_budget` both set to `true` |
 
 Writes require an active human administrator and CSRF validation for cookie
 sessions. They return the updated wallet status and commit the control audit
@@ -4938,11 +4938,17 @@ Status includes `wallet_public_id`, `account_id`, `anchor`, `limit_eur`,
 `loss_eur`, `breach`, `blindness`, `exposure_block` and `pending_funding`.
 Compare `newest_sample` and `last_valid_sample` for validity, age in seconds,
 `kraken_eur`, `own_eur`, `equity_eur`, exposure and holdings. An unknown
-loss is null. An invalid valuation can still show a breach if both readings
-support it. Before starting a budget, check for pending withdrawals in Kraken
-and confirm their absence with the JSON boolean `true`. Each funding item
-includes `minimum_eur` and an optional `proposed_eur`. A positive deposit
-always requires a strictly positive EUR valuation, even without a mark.
+loss is null. Invalid samples can still prove loss through both fresh
+valuations, or through Kraken alone if local marks are stale. A split verdict
+blocks new exposure immediately and latches after two unresolved minutes.
+
+Before seal or re-anchor, check Kraken for pending withdrawals. Both requests
+require `"confirm_no_pending_withdrawals": true`. Omitting the field or using
+a string or number returns 422. A visible pending withdrawal, an unidentified
+latest attempt or missing ledger coverage returns 409. Re-anchoring requires
+a new sample. Each funding item includes `minimum_eur` and an optional
+`proposed_eur`. A zero minimum for a positive deposit means that confirmation
+must wait for a known EUR valuation.
 See the [operating procedure](operations.md#automatic-live-loss-halt).
 
 ## Live halt

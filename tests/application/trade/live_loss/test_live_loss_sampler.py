@@ -493,7 +493,7 @@ async def test_stale_ledger_and_repair(halt_repo: SQLAlchemyRepository) -> None:
     Then the latch is repaired.
     """
     await seed_loss_anchor(halt_repo, HALT_WALLET, age=200)
-    assert await _record(halt_repo, replace(_seen("40"), ledger=None)) == "invalid"
+    assert await _record(halt_repo, replace(_seen("40"), ledger=None)) == "breach"
     assert (await _last(halt_repo)).invalid_reason == "ledger_stale"
     async with halt_repo.session() as session:
         await session.execute(delete(LiveHaltLatch))
@@ -674,7 +674,7 @@ async def test_stalled_ledger_retains_funding_within_read_budget(
 async def test_disputed_loss_uses_both_readings(
     halt_repo: SQLAlchemyRepository, kraken: str, own: str, stale: bool
 ) -> None:
-    """Count the minimum corroborated loss on invalid samples.
+    """Use both fresh readings or only Kraken when local marks are stale.
 
     Given two low readings,
     When only valuation is disputed,
@@ -689,7 +689,7 @@ async def test_disputed_loss_uses_both_readings(
     assert await _record(halt_repo, seen) == "breach"
     assert not (await _state(halt_repo)).latched
     row = await _last(halt_repo)
-    assert row.breach and not row.valid and row.loss_eur == "50"
+    assert row.breach and not row.valid and row.loss_eur == ("51" if stale else "50")
     async with halt_repo.session() as session:
         position = await LiveLossStore(session, HALT_WALLET).position(anchor)
         assert position.sample and position.sample.public_id == anchor.sample_id
@@ -907,3 +907,104 @@ async def test_old_credit_cannot_pay_for_a_new_buy(halt_repo: SQLAlchemyReposito
     )
     assert await _record(halt_repo, seen) == "invalid"
     assert (await _last(halt_repo)).invalid_reason == "unexplained_inflow"
+
+
+async def test_uncertainty_after_breach_keeps_fast_retake(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retake uncertainty promptly within an existing breach window.
+
+    Given a breach,
+    When the next sample straddles the limit,
+    Then continue rapid retries before slowing down.
+    """
+    worker = LiveLossSampler(
+        halt_repo, KrakenAccount().client(monkeypatch), _REVISION, lambda: False
+    )
+    assert worker._next_delay("breach", 0).total_seconds() == 4
+    assert worker._next_delay("uncertain", 4).total_seconds() == 4
+    assert worker._next_delay("invalid", 8).total_seconds() == 4
+    assert worker._next_delay("uncertain", 16).total_seconds() == 20
+    assert worker._next_delay("valid", 36).total_seconds() == 20
+    assert worker._next_delay("uncertain", 56).total_seconds() == 4
+
+
+@pytest.mark.parametrize("kraken,stale_mark,expected", [(45, 80, "breach"), (80, 45, "invalid")])
+async def test_stale_local_mark_is_no_vote(
+    halt_repo: SQLAlchemyRepository, kraken: int, stale_mark: int, expected: str
+) -> None:
+    """Let the fresh valuation decide when the local price is obsolete.
+
+    Given a stale local valuation,
+    When the two readings straddle the threshold,
+    Then only two low Kraken readings can trigger the stop.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    seen = replace(
+        _seen("0", _entry("asset", "trade", "1", "1", "BTC"), _entry("cash", "trade", "-100", "0")),
+        reading=AccountReading({"BTC": D(1)}, D(kraken), D(0), False),
+        marks={"BTC": AssetMark(D(stale_mark), True)},
+    )
+    assert await _record(halt_repo, seen) == expected
+    assert not (await _state(halt_repo)).latched
+    assert not (await _last(halt_repo)).valid
+    assert await _record(halt_repo, seen) == ("latched" if kraken == 45 else "invalid")
+    assert (await _state(halt_repo)).latched == (kraken == 45)
+
+
+@pytest.mark.parametrize("fault", ["ledger_stale", "unexplained_inflow"])
+async def test_invalid_ledger_can_still_prove_loss(
+    halt_repo: SQLAlchemyRepository, fault: str
+) -> None:
+    """A missing credit can only increase the loss.
+
+    Given two low readings without usable funding evidence,
+    When the loss persists,
+    Then block and latch without advancing the last valid sample.
+    """
+    anchor = await seed_loss_anchor(
+        halt_repo, HALT_WALLET, age=200 if fault == "ledger_stale" else 60
+    )
+    if fault == "ledger_stale":
+        seen = replace(_seen("40"), ledger=None)
+    else:
+        seen = replace(
+            _seen("0"),
+            reading=AccountReading({"BTC": D(1)}, D(40), D(0), False),
+            marks={"BTC": AssetMark(D(40))},
+        )
+    assert await _record(halt_repo, seen) == "breach"
+    row = await _last(halt_repo)
+    assert row.breach and not row.valid and row.invalid_reason == fault
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert position.sample and position.sample.public_id == anchor.sample_id
+        assert exposure_block(position, datetime.now(UTC)) == "live_loss_limit_reached"
+    assert await _record(halt_repo, seen) == "latched"
+    assert (await _state(halt_repo)).latched
+
+
+@pytest.mark.parametrize("reason", ["account_moved", "negative_balance"])
+async def test_unreliable_balances_cannot_confirm_loss(
+    halt_repo: SQLAlchemyRepository, reason: str
+) -> None:
+    """Reject incoherent account evidence even when a breach is waiting.
+
+    Given an initial breach,
+    When the next bracket is split or a non-cash balance is negative,
+    Then the sampler records the failure without confirming the loss.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    assert await _record(halt_repo, _seen("50")) == "breach"
+    if reason == "account_moved":
+        seen = Observation(datetime.now(UTC), ACCOUNT_A, fault=reason)
+    else:
+        seen = replace(
+            _seen("0"),
+            reading=AccountReading({"BTC": D(-1)}, D(0), D(0), False),
+            marks={"BTC": AssetMark(D(40))},
+        )
+    assert await _record(halt_repo, seen) == "invalid"
+    row = await _last(halt_repo)
+    assert row.invalid_reason == reason and not row.valid and not row.breach
+    assert not (await _state(halt_repo)).latched

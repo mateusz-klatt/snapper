@@ -1,9 +1,11 @@
 """Outages, funding deadlines, and safe exits through the real wallet gate."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
@@ -13,10 +15,13 @@ from sqlalchemy import delete
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.notify import live_halt_paging as halt_paging
 from snapper.application.notify import live_loss_paging as paging
 from snapper.application.trade import live_loss_watch as watch
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_gate import exposure_block
+from snapper.application.trade.live_loss_sampler import Observation
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
@@ -32,6 +37,8 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.trade.live_loss.test_live_loss_sampler import _record
+from tests.application.trade.live_loss.test_live_loss_sampler import _seen
 from tests.application.trade.test_live_halt import _state
 from tests.application.trade.test_live_wallet_admission import OrderSideEnum
 from tests.application.trade.test_live_wallet_admission import WalletCase
@@ -320,7 +327,7 @@ async def test_proven_exit_under_block(
     await _cancel_stopped_wallet_order(case, _wallet_executor(case), sell, venue_id, monkeypatch)
 
 
-@pytest.mark.parametrize("state", _LOSS_BLOCKS)
+@pytest.mark.parametrize("state", [*_LOSS_BLOCKS, "straddle"])
 @pytest.mark.parametrize("snapshot_short", ["1.2", "0.4"])
 async def test_proven_short_cover_under_block(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str, snapshot_short: str
@@ -335,7 +342,10 @@ async def test_proven_short_cover_under_block(
     await case.observation("0", short=snapshot_short)
     await _store_booked_short(case)
     await seed_cap_reduction_exemption(case.primary, "true")
-    await _block(case, state, monkeypatch)
+    if state == "straddle":
+        await _freeze(case)
+    else:
+        await _block(case, state, monkeypatch)
     cover = _margin(case.request(1.2), 2)
     command_id = await case.command(cover)
     at_insert = [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
@@ -513,3 +523,69 @@ async def test_outage_waiting_to_page_after_move(wallet_case: WalletCase) -> Non
         await session.commit()
     async with case.primary.session() as session:
         assert not await alertable_outages(session, since)
+
+
+async def _freeze(case: WalletCase) -> Observation:
+    """Commit a fresh split verdict to an anchored wallet."""
+    uncertain = replace(
+        _seen("90"), reading=AccountReading({"EUR": Decimal(90)}, Decimal(40), Decimal(0), False)
+    )
+    assert await _record(case.primary, uncertain, case.credential) == "uncertain"
+    return uncertain
+
+
+async def test_straddle_deadline_latches_and_pages(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persist the first uncertain time even after another disputed sample.
+
+    Given last known flat and no sends,
+    When readings straddle the limit for two minutes,
+    Then latch once and issue the high priority live halt alert.
+    """
+    case = wallet_case
+    uncertain = await _freeze(case)
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    for seconds in (119, 120, 121):
+        clock.now.return_value = uncertain.requested_at + timedelta(seconds=seconds)
+        if seconds == 119:
+            later = replace(uncertain, requested_at=clock.now.return_value)
+            assert await _record(case.primary, later, case.credential) == "uncertain"
+        await watch.watch_live_loss(case.rival)
+        assert (await _state(case.primary)).latched == (seconds >= 120)
+    emit = AsyncMock()
+    monkeypatch.setattr(
+        halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value={"owner": None})
+    )
+    monkeypatch.setattr(halt_paging, "check_dedup_since", AsyncMock(return_value=False))
+    await halt_paging.LiveHaltPagingScanner(repo=case.primary, emit_alert_row=emit).run_once()
+    alert = emit.await_args_list[0].args[0]
+    assert alert["alert_type"] == "live_halt_latched" and alert["is_safety_critical"]
+    assert "disagree" in alert["body"]
+
+
+async def test_straddle_allows_exit_and_clears_on_valid_sample(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real reduction remains available during the freeze.
+
+    Given conflicting readings with booked inventory,
+    When the wallet reduces exposure and receives a valid sample,
+    Then no timeout survives recovery.
+    """
+    case = wallet_case
+    await case.observation("0.1")
+    await _store_cash_position(case, 0.1)
+    uncertain = await _freeze(case)
+    with pytest.raises(CapsViolationError, match="live_loss_sample_stale"):
+        await case.command(case.request(0.1))
+    sell = case.request(0.1, OrderSideEnum.SELL)
+    await case.command(sell)
+    assert (await case.gate().submit(sell)).id
+    assert await _record(case.primary, _seen("90"), case.credential) == "valid"
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = uncertain.requested_at + timedelta(seconds=121)
+    await watch.watch_live_loss(case.primary)
+    assert not (await _state(case.primary)).latched

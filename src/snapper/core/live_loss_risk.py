@@ -168,7 +168,7 @@ class LedgerBalance:
     asset: str
     ledger_time: Decimal
     balance: Decimal
-    change: Decimal = Decimal(0)
+    change: Decimal
     trade_id: str | None = None
 
 
@@ -286,7 +286,7 @@ def has_unexplained_inflow(
         return True
     entries = tuple(ledger)
     newest = _newest_balances(entries)
-    if not _purchases_reconciled(entries, grown, previous, current, newest):
+    if not _trades_reconciled(entries, grown, previous, current, prices):
         return True
     return not all(
         _matches_balance(current.get(asset, Decimal(0)), prices.get(asset), newest.get(asset, ()))
@@ -295,65 +295,74 @@ def has_unexplained_inflow(
     )
 
 
-def _purchases_reconciled(
+def _trades_reconciled(
     entries: tuple[LedgerBalance, ...],
     grown: set[str],
     previous: Mapping[str, Decimal],
     current: Mapping[str, Decimal],
-    newest: Mapping[str, tuple[Decimal, ...]],
+    prices: Mapping[str, Decimal],
 ) -> bool:
-    """Require the debit of a visible buy even if a deposit exactly offset it.
+    """Trace every increase, then the debits paying for every trade credit.
 
-    A matching closing balance alone cannot establish that the ledger has
-    published the deposit. Trace payments back to the last sampled quantity.
-    Older overlapping entries need not belong to this sample.
+    A sale grows EUR just as a purchase grows inventory. Always trace the
+    counter-leg through its debit even when a deposit left that asset flat.
+    A payment chain may itself contain a trade financed by a third asset.
     """
-    buys = {
-        row.trade_id
-        for row in entries
-        if row.trade_id is not None
-        and row.change > 0
-        and row.asset in grown
-        and row.asset != SETTLEMENT_CURRENCY
-        and row.balance in newest[row.asset]
-    }
-    debits = [row for row in entries if row.trade_id in buys and row.change < 0]
-    if buys != {row.trade_id for row in debits}:
-        return False
-    return all(
-        _payment_explained(
-            entries,
-            debit,
-            previous.get(debit.asset, Decimal(0)),
-            current.get(debit.asset, Decimal(0)),
+    by_asset: dict[str, list[LedgerBalance]] = {}
+    debits: dict[str, set[LedgerBalance]] = {}
+    for entry in entries:
+        by_asset.setdefault(entry.asset, []).append(entry)
+        if entry.trade_id is not None and entry.change < 0:
+            debits.setdefault(entry.trade_id, set()).add(entry)
+    required: dict[str, set[LedgerBalance]] = {asset: set() for asset in grown}
+    checked: set[str] = set()
+    while required:
+        asset, payments = required.popitem()
+        trade_ids = _trace_balance(
+            by_asset.get(asset, []),
+            previous.get(asset, Decimal(0)),
+            current.get(asset, Decimal(0)),
+            prices.get(asset),
+            payments,
         )
-        for debit in debits
-    )
+        if trade_ids is None or not trade_ids <= debits.keys():
+            return False
+        for trade in trade_ids - checked:
+            for debit in debits[trade]:
+                required.setdefault(debit.asset, set()).add(debit)
+        checked.update(trade_ids)
+    return True
 
 
-def _payment_explained(
-    entries: tuple[LedgerBalance, ...], debit: LedgerBalance, previous: Decimal, current: Decimal
-) -> bool:
-    """Trace the debit back to the prior balance, including entries tied on time.
+def _trace_balance(
+    entries: list[LedgerBalance],
+    previous: Decimal,
+    current: Decimal,
+    price: Decimal | None,
+    payments: set[LedgerBalance],
+) -> set[str] | None:
+    """Return all trade credits on a continuous path back to the prior sample.
 
-    An unrelated earlier credit can have the right amount but the wrong
-    running balance. Stop at a gap instead of counting that credit twice.
+    Start with the closing balance and undo each posting at its own reported
+    balance. Tied timestamps are ordered by the running balances. Rounding
+    at the boundary must not accumulate as we follow the chain.
     """
-    payments = (row for row in entries if row.asset == debit.asset)
-    ordered = sorted(payments, key=lambda row: row.ledger_time, reverse=True)
-    paid = False
+    ordered = sorted(entries, key=lambda row: row.ledger_time, reverse=True)
+    trade_ids: set[str] = set()
     for _, group in groupby(ordered, key=lambda row: row.ledger_time):
         tied = list(group)
         while tied:
-            matched = next((row for row in tied if row.balance == current), None)
-            if matched is None:
-                return False
+            matched = min(tied, key=lambda row: abs(row.balance - current))
+            if not _matches_balance(current, price, (matched.balance,)):
+                return None
             tied.remove(matched)
-            current -= matched.change
-            paid |= matched is debit
-            if paid and current == previous:
-                return True
-    return False
+            payments.discard(matched)
+            if matched.change > 0 and matched.trade_id is not None:
+                trade_ids.add(matched.trade_id)
+            current = matched.balance - matched.change
+            if not payments and _matches_balance(current, price, (previous,)):
+                return trade_ids
+    return None
 
 
 def _matches_balance(actual: Decimal, price: Decimal | None, balances: tuple[Decimal, ...]) -> bool:

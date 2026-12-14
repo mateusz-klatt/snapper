@@ -126,7 +126,8 @@ class LiveLossSampler:
     _walker: LedgerWalker | None = field(default=None, init=False)
     _tracker: SequenceTracker = field(default_factory=SequenceTracker, init=False)
     _ledger_account: str | None = field(default=None, init=False)
-    _retake_started: float | None = field(default=None, init=False)
+    _breach_started: float | None = field(default=None, init=False)
+    _uncertain_retried: bool = field(default=False, init=False)
 
     @property
     def wallet_id(self) -> str:
@@ -157,18 +158,22 @@ class LiveLossSampler:
 
     def _next_delay(self, outcome: SampleOutcome, started: float) -> timedelta:
         """Retake a breaching sample at once, and an unreadable retake for a short while."""
-        if outcome == "uncertain" and self._retake_started is not None:
-            return SAMPLE_INTERVAL
-        if outcome in ("breach", "uncertain"):
-            self._retake_started = started
+        if outcome == "breach":
+            self._breach_started = started
+            self._uncertain_retried = False
             return BREACH_RETAKE_DELAY
-        retaking = (
-            self._retake_started is not None
-            and started - self._retake_started <= BREACH_RETAKE_SPAN.total_seconds()
-        )
-        if outcome == "invalid" and retaking:
+        if outcome == "uncertain" and not self._uncertain_retried:
+            self._uncertain_retried = True
             return BREACH_RETAKE_DELAY
-        self._retake_started = None
+        if outcome in ("invalid", "uncertain"):
+            if (
+                self._breach_started is not None
+                and started - self._breach_started <= BREACH_RETAKE_SPAN.total_seconds()
+            ):
+                return BREACH_RETAKE_DELAY
+        else:
+            self._uncertain_retried = False
+        self._breach_started = None
         return SAMPLE_INTERVAL
 
     async def sample(self) -> SampleOutcome:
@@ -329,7 +334,7 @@ def _judge(
     holdings = account_holdings(seen.reading.balances, seen.marks)
     equity = read_equity(seen.reading.kraken_eur, seen.reading.unrealized_eur, holdings)
     entries = seen.ledger.balances() if seen.ledger is not None and seen.ledger.complete else None
-    reason = seen.fault
+    reason = seen.fault or equity.invalid
     if reason is None and (through is None or seen.requested_at - through > LEDGER_MAX_AGE):
         reason = "ledger_stale"
     if (
@@ -341,7 +346,7 @@ def _judge(
     ):
         reason = "unexplained_inflow"
     return _Judgement(
-        reason or equity.invalid,
+        reason,
         equity,
         holdings,
         seen.reading.margin_open or holds_assets(holdings),
@@ -424,18 +429,24 @@ async def _measure_loss(
 def _supported_loss(
     row: LiveLossSample, sealed: Decimal, pending: Decimal, limit: Decimal
 ) -> Decimal | None:
-    """Keep normal valuation for valid samples. Disputed valuations can only prove loss.
+    """Separate proof of a loss from permission to reset or start a budget.
 
-    Subtracting the higher valuation gives the minimum loss supported by
-    both readings. A straddle freezes exposure, without confirming a breach
-    or advancing the last valid sample. Other faults provide no evidence.
+    An unexplained credit may mask a still larger loss. Require the higher
+    valuation to prove a breach when the ledger or fresh readings disagree.
+    A known stale local mark has no vote. Neither path restores freshness.
     """
     if row.valid:
         return loss_eur(sealed, Decimal(str(row.equity_eur)), pending)
-    if row.invalid_reason not in ("stale_mark", "readings_disagree"):
+    if row.invalid_reason not in (
+        "stale_mark",
+        "readings_disagree",
+        "unexplained_inflow",
+        "ledger_stale",
+    ):
         return None
     assert row.evidence is not None and row.own_eur is not None and row.kraken_eur is not None
-    own, kraken = Decimal(row.own_eur), Decimal(row.kraken_eur)
+    kraken = Decimal(row.kraken_eur)
+    own = kraken if row.invalid_reason == "stale_mark" else Decimal(row.own_eur)
     if loss_eur(sealed, min(own, kraken), pending) >= limit:
         row.evidence["possible_breach"] = True
     lower_bound = loss_eur(sealed, max(own, kraken), pending)

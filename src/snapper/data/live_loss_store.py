@@ -15,6 +15,7 @@ from typing import Final
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -77,6 +78,7 @@ class LossPosition:
         limit: Loss limit in force.
         last_breach: Newest breaching sample of this budget.
         disputed: Whether an unresolved valuation could breach the limit.
+        straddle_since: First unresolved split verdict in the current budget.
     """
 
     anchor: LiveLossAnchor
@@ -85,6 +87,7 @@ class LossPosition:
     limit: Decimal
     last_breach: LiveLossSample | None
     disputed: bool
+    straddle_since: datetime | None
 
     @property
     def loss(self) -> Decimal | None:
@@ -329,22 +332,26 @@ class LiveLossStore:
             .order_by(LiveLossSample.id.desc())
             .limit(1)
         )
-        disputed = await self.session.scalar(
-            select(LiveLossSample.id)
-            .where(
-                *scope,
-                LiveLossSample.id > (valid.id if valid else 0),
-                LiveLossSample.evidence["possible_breach"].as_boolean().is_(True),
+        disputed, straddle_since = (
+            await self.session.execute(
+                select(
+                    func.count(),
+                    func.min(LiveLossSample.requested_at).filter(LiveLossSample.breach.is_(False)),
+                ).where(
+                    *scope,
+                    LiveLossSample.id > (valid.id if valid else 0),
+                    LiveLossSample.evidence["possible_breach"].as_boolean().is_(True),
+                )
             )
-            .limit(1)
-        )
+        ).one()
         return LossPosition(
             anchor,
             valid,
             await self.pending(anchor.account_id),
             await read_loss_limit(self.session),
             breach,
-            disputed is not None,
+            disputed > 0,
+            straddle_since,
         )
 
     async def last_valid(self, account_id: str) -> LiveLossSample | None:
@@ -387,33 +394,18 @@ class LiveLossStore:
             )
         ).one_or_none()
 
-    async def sealable_sample(self, account_id: str, since: datetime) -> LiveLossSample | None:
-        """Read the newest valid sample that a later complete ledger read covers.
-
-        Args:
-            account_id: Account identity reported by Kraken.
-            since: Oldest accepted start of the sample.
+    async def latest_attempt(self) -> LiveLossSample | None:
+        """Read the latest attempt even if it failed before identifying the account.
 
         Returns:
-            The sample, or None while every recent one lacks such a read.
+            The newest attempt for the wallet, or None before sampling begins.
         """
-        through = await self.ledger_through(account_id)
-        if through is None:
-            return None
-        return (
-            await self.session.scalars(
-                select(LiveLossSample)
-                .where(
-                    LiveLossSample.wallet_id == self.wallet_id,
-                    LiveLossSample.account_id == account_id,
-                    LiveLossSample.valid,
-                    LiveLossSample.requested_at >= since,
-                    LiveLossSample.requested_at <= through,
-                )
-                .order_by(LiveLossSample.id.desc())
-                .limit(1)
-            )
-        ).one_or_none()
+        return await self.session.scalar(
+            select(LiveLossSample)
+            .where(LiveLossSample.wallet_id == self.wallet_id)
+            .order_by(LiveLossSample.id.desc())
+            .limit(1)
+        )
 
     async def ledger_through(self, account_id: str) -> datetime | None:
         """Read up to when the account ledger is completely known.

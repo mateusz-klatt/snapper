@@ -17,6 +17,7 @@ from httpx import ASGITransport
 from httpx import AsyncClient
 from sqlalchemy import delete
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy import update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import commit_live_halt_write
+from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_halt import reset_live_halt
 from snapper.application.trade.live_loss_admin import LiveLossStatus
 from snapper.application.trade.live_loss_admin import LossAdminRequest
@@ -46,6 +48,7 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server import live_loss_routes
 from snapper.server.dependencies import get_repository_dependency
@@ -623,3 +626,152 @@ async def test_pg_credential_pin_allows_readers_but_excludes_rotation(
             with pytest.raises(DBAPIError) as blocked:
                 await other.scalar(query.with_for_update(nowait=True))
             assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+
+
+@pytest.mark.parametrize("condition", ["uncovered", "unidentified", "reuse"])
+async def test_budget_requires_newest_complete_reading(
+    wallet_case: WalletCase, condition: str
+) -> None:
+    """Never start a new budget against a previous reading.
+
+    Given an older valid balance,
+    When a newer attempt lacks coverage or identity or the same sample is reused,
+    Then the old sample cannot authorize the budget.
+    """
+    case = wallet_case
+    await case.observation("0")
+    await case.set_value("live_trading_mode", "halted")
+    request = _request(case)
+    if condition != "reuse":
+        await _unseal(case)
+        row = loss_sample(request.wallet_id)
+        async with case.primary.session() as session:
+            prior = (await session.scalars(select(LiveLossSample))).one()
+            row.ledger_through = prior.requested_at
+            if condition == "unidentified":
+                row.account_id, row.valid, row.invalid_reason = None, False, "account_unreadable"
+            session.add(row)
+            await session.commit()
+        with pytest.raises(LiveHaltRequestError, match="newest"):
+            await commit_live_halt_write(case.primary, partial(seal_anchor, request=request))
+    else:
+        status = await _status(case)
+        assert status.anchor
+        with pytest.raises(LiveHaltRequestError, match="new sample"):
+            await commit_live_halt_write(
+                case.primary, partial(re_anchor, request=request, anchor_id=status.anchor.anchor_id)
+            )
+
+
+async def test_token_deposit_requires_a_valuation_floor(wallet_case: WalletCase) -> None:
+    """Refuse a token amount that cannot be checked.
+
+    Given a deposit without any EUR price,
+    When a human types a nominal positive amount,
+    Then confirmation waits for evidence and keeps the original budget.
+    """
+    case = wallet_case
+    request = _request(case)
+    incoming = loss_funding(request.wallet_id, "2", asset="NEW")
+    async with case.primary.session() as session:
+        session.add(incoming)
+        await session.commit()
+    status = await _status(case)
+    assert status.anchor
+    with pytest.raises(LiveHaltRequestError, match="valuation"):
+        await commit_live_halt_write(
+            case.primary,
+            partial(
+                confirm_funding,
+                request=request,
+                amounts={incoming.ledger_id: Decimal("0.01")},
+                anchor_id=status.anchor.anchor_id,
+            ),
+        )
+    assert (await _status(case)).anchor == status.anchor
+    sample = loss_sample(request.wallet_id, "106")
+    assert sample.evidence is not None
+    sample.evidence["other_prices_eur"] = {"NEW": "3"}
+    async with case.primary.session() as session:
+        session.add(sample)
+        await session.commit()
+    confirmed = await commit_live_halt_write(
+        case.primary,
+        partial(
+            confirm_funding,
+            request=request,
+            amounts={incoming.ledger_id: Decimal(6)},
+            anchor_id=status.anchor.anchor_id,
+        ),
+    )
+    assert confirmed.loss_eur == "0" and not confirmed.pending_funding
+
+
+async def _blocked_by(session: AsyncSession, holder: int, lock: str) -> int:
+    """Wait for a specific PostgreSQL dependency, without timing the competing clients."""
+    async with asyncio.timeout(5):
+        while True:
+            waiting = await session.scalar(
+                text(
+                    "SELECT pid FROM pg_locks WHERE NOT granted AND locktype = :lock "
+                    "AND :pid = ANY(pg_blocking_pids(pid))"
+                ),
+                {"pid": holder, "lock": lock},
+            )
+            if isinstance(waiting, int):
+                return waiting
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_send_sampler_and_real_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Order a real credential update between two readers that share the halt.
+
+    Given the sampler holds the halt and a send is waiting with a pinned credential,
+    When a real rotation queues behind that send before the sampler pins its key,
+    Then the stop wins, no task deadlocks and the old executor stops writing.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await case.observation("0")
+        order = case.request(0.1)
+        await case.command(order)
+        revision = case.credential
+        assert await _record(case.primary, _seen("50"), revision) == "breach"
+        async with (
+            asyncio.timeout(12),
+            asyncio.TaskGroup() as tasks,
+            case.primary.session() as session,
+        ):
+            await reserve_live_halt_write(session)
+            writer = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(writer, int)
+            send = tasks.create_task(_expect_halt(case, order))
+            claimant = await _blocked_by(session, writer, "advisory")
+            rotation = tasks.create_task(
+                case.rival.rotate_wallet_credential(
+                    revision.public_id, "rotated", "test", str(uuid7()), 1, datetime.now(UTC)
+                )
+            )
+            await _blocked_by(session, claimant, "transactionid")
+            assert (
+                await store_observation(
+                    LiveLossStore(session, revision.wallet_public_id),
+                    _seen("49"),
+                    SequenceTracker(),
+                    credential=revision,
+                )
+                == "latched"
+            )
+            assert not rotation.done() and not send.done()
+            await session.commit()
+        assert rotation.result()["public_id"] != revision.public_id
+        assert await _record(case.primary, _seen("48"), revision) == "invalid"
+        assert (await _state(case.primary)).latched
+        assert not await case.facts(order.client_order_id)
+        case.venue.create_order.assert_not_awaited()
+
+
+async def _expect_halt(case: WalletCase, order: ExchangeOrderRequest) -> None:
+    """Run the real claim and require a durable refusal before the venue call."""
+    with pytest.raises(LiveSubmitRefusalError, match="live_halt_latched"):
+        await case.gate(case.rival).submit(order)

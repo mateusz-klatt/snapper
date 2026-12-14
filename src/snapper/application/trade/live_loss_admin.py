@@ -342,22 +342,31 @@ class _Work:
         """Anchor the equity of a fresh sample while the account is at rest."""
         await _require_halted(self.store.session)
         if self.request.confirm_no_pending_withdrawals is not True:
-            raise _unusable("Check the account and confirm there are no pending withdrawals")
+            raise _unusable(
+                "Check Kraken for pending withdrawals and confirm none remain with "
+                "--confirm-no-pending-withdrawals or confirm_no_pending_withdrawals=true"
+            )
         if await self.store.pending(self.account_id):
             raise LiveHaltRequestError(
                 "live_loss_funding_unconfirmed", "Confirm the pending account funding first"
             )
-        sample = await self.store.sealable_sample(self.account_id, self.clock.now - SEAL_MAX_AGE)
-        if sample is None or sample.equity_eur is None or sample.ledger_through is None:
-            raise _unusable("No valid sample with a ledger read from the last minute. Try again")
-        newest = await self.store.newest_sample()
-        assert newest is not None
-        if (sample.evidence or {}).get("pending_withdrawal") or (newest.evidence or {}).get(
-            "pending_withdrawal"
+        sample = await self.store.latest_attempt()
+        assert sample is not None
+        if (
+            not sample.valid
+            or sample.account_id != self.account_id
+            or sample.equity_eur is None
+            or sample.ledger_through is None
+            or sample.requested_at > sample.ledger_through
+            or sample.requested_at < self.clock.now - SEAL_MAX_AGE
         ):
+            raise _unusable(
+                "The newest attempt must be valid, ledger-covered and at most 60 seconds old"
+            )
+        if self.anchor is not None and self.anchor.sample_id == sample.public_id:
+            raise _unusable("Wait for a new sample before re-anchoring")
+        if (sample.evidence or {}).get("pending_withdrawal"):
             raise _unusable("Wait for the pending withdrawal to settle")
-        if not newest.valid:
-            raise _unusable("The newest account reading is invalid")
         if await self.store.has_funding_since(self.account_id, sample.requested_at):
             raise _unusable("Account funding was just detected. Try again after the next sample")
         await self._require_rest(sample)
@@ -460,9 +469,10 @@ async def _require_halted(session: AsyncSession) -> None:
 def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal) -> None:
     """Refuse a confirmed amount that has the wrong sign or would grant loss budget."""
     outgoing = Decimal(row.amount) < 0
-    if Decimal(row.amount) > 0 and amount.is_zero():
+    if Decimal(row.amount) > 0 and (floor <= 0 or amount.is_zero()):
         raise LiveHaltRequestError(
-            "live_loss_amount_refused", "A deposit needs a positive EUR valuation"
+            "live_loss_amount_refused",
+            "A deposit needs a positive EUR valuation backed by a known price",
         )
     if not amount.is_finite() or amount < floor or (outgoing and amount > 0):
         raise LiveHaltRequestError(

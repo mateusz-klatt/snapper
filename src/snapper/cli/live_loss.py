@@ -47,11 +47,10 @@ live_loss_app = typer.Typer(help="Automatic loss halt of the live Kraken wallet"
 _Wallet = Annotated[str, typer.Option(help="Live wallet public id")]
 _Reason = Annotated[str, typer.Option(help="Reason recorded in the anchor and the audit")]
 _Operator = Annotated[str, typer.Option(help="Public id or username of an admin")]
+_WITHDRAWAL_HELP = "Required after checking Kraken for pending withdrawals. Confirm none remain."
 _Settled = Annotated[
     bool,
-    typer.Option(
-        "--confirm-no-pending-withdrawals", help="Verified no pending withdrawals in Kraken"
-    ),
+    typer.Option("--confirm-no-pending-withdrawals", help=_WITHDRAWAL_HELP),
 ]
 _Anchor = Annotated[str, typer.Option(help="Anchor id shown by the status")]
 
@@ -145,6 +144,8 @@ def status() -> None:
 def seal(wallet: _Wallet, reason: _Reason, operator: _Operator, settled: _Settled = False) -> None:
     """Seal the first anchor of the wallet's Kraken account.
 
+    Check Kraken first. Pass --confirm-no-pending-withdrawals only if none remain.
+
     Args:
         wallet: Live wallet public id.
         reason: Reason recorded in the anchor and the audit.
@@ -198,7 +199,12 @@ def replace_anchor(ctx: typer.Context) -> None:
     parser.add_argument("--operator", required=True, help="Public id or username of an admin")
     parser.add_argument("--anchor-id", required=True, help="Anchor id shown by the status")
     parser.add_argument("--confirm-new-budget", action="store_true", required=True)
-    parser.add_argument("--confirm-no-pending-withdrawals", action="store_true", required=True)
+    parser.add_argument(
+        "--confirm-no-pending-withdrawals",
+        action="store_true",
+        required=True,
+        help=_WITHDRAWAL_HELP,
+    )
     try:
         args = parser.parse_args(ctx.args)
     except UsageError as error:

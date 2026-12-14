@@ -1650,14 +1650,22 @@ the same account or releasing the halt leaves the anchor in place.
     activity against independent account records. Resolve unexpected balances
     or transfers before sealing. Verify margin currency, ledger lag, withdrawal
     reversals and private request limits on the intended account before use.
+    Real-account validation is still required for balance and ledger precision.
+    Check running balances and fees across partial fills, buys and sales above
+    5 EUR, especially when a transfer and a fill share a timestamp.
 3. With no working orders, unresolved sends or pending confirmations, seal a
     valid reading at most 60 seconds old covered by a complete ledger read.
     The wallet snapshot must be fresh and agree on the account. A send or
     newly detected funding since the reading requires new evidence. Before
     sealing or re-anchoring, independently check Kraken for pending withdrawals.
     Balance already deducts them, and a later cancellation could mask a loss.
-    The ledger has no reliable clearance signal. Both actions require an explicit
-    confirmation and reject a visible pending withdrawal or a newer invalid sample.
+    The ledger has no reliable clearance signal. Set the JSON boolean
+    `confirm_no_pending_withdrawals` to `true` or pass the CLI flag
+    `--confirm-no-pending-withdrawals` only after that check. Both actions
+    refuse a visible pending withdrawal. The newest attempt must identify the
+    account and have a valid reading with complete ledger coverage. After a
+    failed attempt, wait for a new one. Re-anchoring requires a different
+    sample from the one that started the current budget.
 4. Save the returned anchor ID for review. A second seal is refused. Changing
     the wallet or Kraken account requires a separate seal. A surviving
     `enabled` setting alone cannot authorize an exposure increase.
@@ -1673,15 +1681,23 @@ A difference above 3 EUR invalidates the sample. Stale marks are allowed
 only below 0.50 EUR combined. An unmarked positive balance contributes zero
 locally and must still fit the 3 EUR comparison.
 
-If disagreement or stale marks invalidate a sample, it stays invalid for
-visibility, sealing and reset.
-For the stop alone, use the smaller loss supported by both readings. Subtract
-unconfirmed incoming funds from the higher equity, then subtract that result
+A sample with stale marks, conflicting readings, stale ledger evidence or
+an unexplained inflow cannot refresh visibility or authorize a new budget.
+It can still prove a loss. For two fresh valuations on an invalid sample,
+subtract pending inflows from the higher equity, then subtract that result
 from the anchor. With a 100 EUR anchor and no funding, 40 and 50 EUR prove
-at least 50 EUR of loss. Readings of 40 and 90 EUR leave the loss uncertain.
-That uncertainty immediately blocks increases and reset until a valid reading
-arrives. It prompts a quick retake and cannot confirm a breach. Split reads,
-stale ledger evidence and unexplained inflows cannot prove a breach either.
+at least 50 EUR of loss. If local marks are known to be stale above the dust
+allowance, only Kraken's valuation counts toward the two required breaches.
+A split account read cannot prove a loss.
+
+With fresh readings of 40 and 90 EUR, only one valuation breaches. The
+executor immediately blocks new exposure and reset, then retakes the sample.
+Proven reductions and cancels stay available. A valid sample clears the
+dispute. If it remains unresolved for two minutes from the first split
+verdict, the trader latches the halt even when the last valid sample showed
+no exposure. It checks every five seconds using stored evidence. Repeated
+disagreements and restarts do not extend the deadline. The existing
+`live_halt_latched` alert reports the reason.
 
 A first breach blocks new exposure and schedules a retake four seconds from
 the start of the sample. If a pass takes longer, the next starts immediately
@@ -1701,8 +1717,11 @@ and deduplicating by ledger ID. A full page requires another page. Only a
 complete walk advances coverage. The overlap starts from the earlier of
 the last complete read and the last valid sample, even after a long outage.
 Gross increases above 5 EUR require matching ledger balances for the changed
-assets. A purchase must also reconcile its debit and the running balances
-back to the last valid sample, even when a deposit leaves cash unchanged.
+assets. Trace every grown balance, including EUR sale proceeds, back to
+the last valid sample. Each trade credit needs a matching debit on the
+payment asset's running balance chain, even if a deposit left that asset
+unchanged. Priced quantities allow up to one cent of EUR rounding.
+Unpriced quantities must match exactly.
 A ledger position more than three minutes old invalidates a reading.
 
 Deposits, withdrawals, transfers, rewards and unfamiliar types require review.
@@ -1710,7 +1729,9 @@ Trades, fees, margin, rollover and settled entries do not. New funding alerts
 the owner and blocks increased exposure. Pending inflows are subtracted and
 outflows receive no credit. Confirm signed EUR values per ledger ID after
 checking settlement and cancellations. EUR entries have proposed values.
-Supply the valuation for other assets. Deposits require a positive EUR value.
+Supply the valuation for other assets. A deposit requires a positive EUR
+amount at least as large as its highest known value at detection or at the
+latest valid sample. Wait for a price if neither provides a valuation.
 A pre-anchor withdrawal cannot earn credit. Confirmation versions the anchor
 and preserves the original budget start. Funding still pending after 15 minutes
 with possible exposure triggers a stop and can trigger another after release.
@@ -1722,7 +1743,7 @@ dust, margin, a working order, a newer send claim or missing evidence means
 exposure is possible. Claims for the current account count from five seconds
 before the sample. An unresolved send counts regardless of age. Watch and
 paging follow the active wallet and its latest identified account. A
-demonstrably flat account stays blocked without a new stop. Restore the
+demonstrably flat account with no disputed loss stays blocked without a new stop. Restore the
 executor and reconcile the account before recovery.
 
 Automatic and manual purges keep 30 days of samples, the latest identified

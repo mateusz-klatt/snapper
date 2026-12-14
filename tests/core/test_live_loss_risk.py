@@ -186,11 +186,6 @@ def test_exposure_ignores_dust_but_not_unknown_assets(
     assert holds_assets(holdings) is expected
 
 
-def _entry(asset: str, at: str, balance: str) -> LedgerBalance:
-    """Build one ledger balance."""
-    return LedgerBalance(asset, Decimal(at), Decimal(balance))
-
-
 def test_market_moves_and_ledger_backed_trades_are_no_inflow() -> None:
     """Distinguish price changes from large transfers.
 
@@ -208,7 +203,16 @@ def test_market_moves_and_ledger_backed_trades_are_no_inflow() -> None:
         (held, _balances(EUR="104")),
     ):
         assert has_unexplained_inflow(previous, current, marks, None)
-        ledger = [_entry(asset, "1", str(current.get(asset, 0))) for asset in ("EUR", "BTC")]
+        ledger = [
+            _posting(
+                asset,
+                1,
+                str(current.get(asset, 0) - previous.get(asset, 0)),
+                str(current.get(asset, 0)),
+                "fill",
+            )
+            for asset in ("EUR", "BTC")
+        ]
         assert not has_unexplained_inflow(previous, current, marks, ledger)
 
 
@@ -232,14 +236,14 @@ def test_inflow_is_explained_by_the_newest_matching_ledger_balance() -> None:
     Then: Only the read whose newest entry matches explains it.
     """
     before, after = _balances(EUR="100"), _balances(EUR="120")
-    old, deposit = _entry("EUR", "1.0", "100"), _entry("EUR", "2.0", "120")
+    old, deposit = _posting("EUR", 1, "100", "100"), _posting("EUR", 2, "20", "120")
     assert has_unexplained_inflow(before, after, {}, [])
     assert has_unexplained_inflow(before, after, {}, [old])
     assert not has_unexplained_inflow(before, after, {}, [deposit, old])
     assert not has_unexplained_inflow(before, after, {}, [old, deposit])
-    tied = _entry("EUR", "2.0", "110")
+    tied = _posting("EUR", 2, "10", "110")
     assert not has_unexplained_inflow(before, after, {}, [tied, deposit])
-    assert has_unexplained_inflow(before, after, {}, [deposit, _entry("EUR", "3.0", "90")])
+    assert has_unexplained_inflow(before, after, {}, [deposit, _posting("EUR", 3, "-30", "90")])
 
 
 def test_unpriced_inflow_needs_an_exact_ledger_balance() -> None:
@@ -251,8 +255,8 @@ def test_unpriced_inflow_needs_an_exact_ledger_balance() -> None:
     """
     before, after = _balances(EUR="1"), _balances(EUR="1", NEW="1000")
     assert has_unexplained_inflow(before, after, {}, None)
-    assert has_unexplained_inflow(before, after, {}, [_entry("NEW", "1", "1000.1")])
-    assert not has_unexplained_inflow(before, after, {}, [_entry("NEW", "1", "1000")])
+    assert has_unexplained_inflow(before, after, {}, [_posting("NEW", 1, "1000", "1000.1")])
+    assert not has_unexplained_inflow(before, after, {}, [_posting("NEW", 1, "1000", "1000")])
 
 
 def test_ledger_types() -> None:
@@ -369,7 +373,7 @@ def test_negative_cash_repaid_to_omitted_zero() -> None:
     When repayment removes the balance,
     Then match the ledger zero.
     """
-    assert not has_unexplained_inflow(_balances(EUR="-10"), {}, {}, [_entry("EUR", "1", "0")])
+    assert not has_unexplained_inflow(_balances(EUR="-10"), {}, {}, [_posting("EUR", 1, "10", "0")])
 
 
 def test_backward_clock_is_not_a_confirming_sample() -> None:
@@ -380,3 +384,90 @@ def test_backward_clock_is_not_a_confirming_sample() -> None:
     Then start a new window.
     """
     assert breach_verdict(Decimal(50), Decimal(50), _NOW, _NOW + timedelta(seconds=1)) == "breach"
+
+
+def _posting(
+    asset: str, tick: int, change: str, balance: str, trade: str | None = None
+) -> LedgerBalance:
+    """Describe one posting and its balance after fees."""
+    return LedgerBalance(asset, Decimal(tick), Decimal(balance), Decimal(change), trade)
+
+
+@pytest.mark.parametrize("scenario", ["two_buys", "partial_sale", "sold_deposit"])
+def test_trace_every_trade_back_to_prior_balances(scenario: str) -> None:
+    """Require the missing credit even when the last trade alone balances.
+
+    Given an unpublished deposit,
+    When the wallet buys twice, sells part or sells the deposit for EUR,
+    Then only the ledger containing the deposit reconciles.
+    """
+    previous = _balances(EUR="100")
+    deposit = _posting("EUR", 1, "50", "150")
+    entries = [_posting("BTC", 2, "1", "1", "T1"), _posting("EUR", 2, "-50", "100", "T1")]
+    if scenario == "two_buys":
+        current = _balances(EUR="99.80", BTC="1.01")
+        entries += [
+            _posting("BTC", 3, "0.01", "1.01", "T2"),
+            _posting("EUR", 3, "-0.20", "99.80", "T2"),
+        ]
+    elif scenario == "partial_sale":
+        current = _balances(EUR="104", BTC="0.8")
+        entries += [_posting("BTC", 3, "-0.2", "0.8", "S"), _posting("EUR", 3, "4", "104", "S")]
+    else:
+        previous, current = _balances(BTC="1"), _balances(BTC="1", EUR="50")
+        deposit = _posting("BTC", 1, "1", "2")
+        entries = [_posting("BTC", 2, "-1", "1", "S"), _posting("EUR", 2, "50", "50", "S")]
+    marks = {"BTC": AssetMark(Decimal(50))}
+    assert has_unexplained_inflow(previous, current, marks, entries)
+    assert not has_unexplained_inflow(previous, current, marks, [deposit, *entries])
+
+
+@pytest.mark.parametrize("cash", ["50.009", "50.01"])
+def test_trade_chain_tolerates_priced_rounding(cash: str) -> None:
+    """Apply the cent tolerance to a payment too.
+
+    Given a reconciled buy,
+    When a sampled balance differs by up to one cent,
+    Then rounding alone does not invalidate it.
+    """
+    entries = [_posting("BTC", 1, "0.001", "0.001", "T"), _posting("EUR", 1, "-50", "50", "T")]
+    previous = _balances(EUR="100")
+    assert not has_unexplained_inflow(
+        previous, _balances(EUR=cash, BTC="0.001"), {"BTC": _BTC}, entries
+    )
+    assert has_unexplained_inflow(
+        previous, _balances(EUR="50.011", BTC="0.001"), {"BTC": _BTC}, entries
+    )
+
+
+def test_missing_intermediate_posting_on_grown_asset() -> None:
+    """Check the entire acquisition history even without a visible purchase.
+
+    Given a ledger with the right closing balance,
+    When an earlier credit is missing,
+    Then the newer deposit alone cannot make the inflow trustworthy.
+    """
+    assert has_unexplained_inflow(
+        _balances(EUR="100"), _balances(EUR="125"), {}, [_posting("EUR", 2, "5", "125")]
+    )
+
+
+def test_payment_chain_follows_intermediate_asset() -> None:
+    """Trace a purchase whose funding was converted first.
+
+    Given an unreported deposit converted through an intermediate asset,
+    When the intermediate asset ends flat,
+    Then the original debit must also reconcile.
+    """
+    before = _balances(EUR="100")
+    after = _balances(EUR="100", BTC="1")
+    entries = [
+        _posting("EUR", 2, "-40", "100", "E"),
+        _posting("ETH", 2, "2", "2", "E"),
+        _posting("ETH", 3, "-2", "0", "B"),
+        _posting("BTC", 3, "1", "1", "B"),
+    ]
+    prices = {"BTC": AssetMark(Decimal(40))}
+    assert has_unexplained_inflow(before, after, prices, entries)
+    entries.append(_posting("EUR", 1, "40", "140"))
+    assert not has_unexplained_inflow(before, after, prices, entries)

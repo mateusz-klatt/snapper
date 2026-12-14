@@ -102,6 +102,7 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     review = "--confirm-no-pending-withdrawals"
     refusal = runner.invoke(app, ["live-loss", "seal", *args])
     assert refusal.exit_code == 1 and "pending withdrawals" in refusal.output
+    assert review in refusal.output
     result = runner.invoke(app, ["live-loss", "seal", *args, review])
     assert result.exit_code == 0, result.output
     anchor = json.loads(result.stdout)[0]["anchor"]["anchor_id"]
@@ -168,3 +169,18 @@ def test_bad_wallet_and_redacted_failure(monkeypatch: pytest.MonkeyPatch) -> Non
         and "RuntimeError" in failure.output
         and "secret" not in failure.output
     )
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor"])
+def test_withdrawal_help_explains_required_review(action: str) -> None:
+    """Make the settlement check discoverable.
+
+    Given a human starting a budget,
+    When asking for help,
+    Then explain the required independent Kraken check.
+    """
+    help_text = CliRunner().invoke(app, ["live-loss", action, "--help"], terminal_width=160)
+    assert help_text.exit_code == 0
+    rendered = " ".join(help_text.output.replace("│", "").split())
+    assert "--confirm-no-pending-withdrawals" in rendered
+    assert "Required after checking Kraken" in rendered

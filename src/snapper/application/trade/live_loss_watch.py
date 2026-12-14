@@ -20,6 +20,7 @@ from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.core.live_loss_risk import BLOCK_AFTER
 from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LATCH_AFTER
 from snapper.core.live_loss_risk import outage_stage
@@ -91,13 +92,18 @@ async def _judge(
         and bool(position.pending)
         and now - position.pending[0].detected_at >= LATCH_AFTER
     )
-    if stage == "none" and not overdue:
+    straddle = position.straddle_since
+    unresolved = straddle is not None and now - straddle >= BLOCK_AFTER
+    if stage == "none" and not overdue and not unresolved:
         return _Finding(position, (), None)
     done = await store.outage_steps(position.outage_id)
     exposed = (stage == "latch" or overdue) and await _may_be_exposed(store, position)
     steps: tuple[str, ...] = () if stage == "none" or "blind" in done else ("blind",)
     reason = None
-    if stage == "latch" and exposed and "latched" not in done:
+    if unresolved and "latched" not in done:
+        steps += ("latched",)
+        reason = "Live equity readings disagree across the loss limit for 2 minutes"
+    elif stage == "latch" and exposed and "latched" not in done:
         steps += ("latched",)
         reason = (
             f"No valid equity sample since {position.seen_at.isoformat(timespec='seconds')} "

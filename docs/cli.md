@@ -2209,9 +2209,12 @@ snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New b
 
 Re-anchoring forgets the accumulated loss. Sealing and re-anchoring require
 halted mode, fresh evidence and a settled wallet. Check Kraken for pending
-withdrawals before passing `--confirm-no-pending-withdrawals`. The current
-balance alone cannot prove settlement. A positive deposit needs a positive
-EUR valuation. Neither action releases a stop.
+withdrawals before passing `--confirm-no-pending-withdrawals`. Omitting that
+flag refuses both commands. The current balance alone cannot prove settlement.
+Wait for the latest attempt to identify the account and include a valid
+ledger-covered sample. Re-anchoring requires a new sample. Neither action
+releases a stop. A positive deposit cannot be confirmed until a known EUR
+valuation establishes the minimum amount.
 See [operations](operations.md#automatic-live-loss-halt).
 
 ## Data Archive
