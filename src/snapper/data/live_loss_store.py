@@ -19,6 +19,7 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import BREACH_WINDOW
 from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
@@ -89,7 +90,8 @@ class LossPosition:
         Returns:
             The loss, or None without a sample or with incoming funds of unknown value.
         """
-        pending_in = pending_incoming_eur(funding_claim(row) for row in self.pending)
+        prices = sample_prices(self.sample)
+        pending_in = pending_incoming_eur(marked_funding(row, prices) for row in self.pending)
         if self.sample is None or self.sample.equity_eur is None or pending_in is None:
             return None
         return loss_eur(
@@ -124,6 +126,60 @@ class LossPosition:
             Whether the breach window is open.
         """
         return self.last_breach is not None and now - self.last_breach <= BREACH_WINDOW
+
+
+def sample_prices(sample: LiveLossSample | None) -> dict[str, Decimal]:
+    """Read the latest balance evidence for funding valuation and status.
+
+    Args:
+        sample: Stored reading, if available.
+
+    Returns:
+        EUR marks including pending funding in assets no longer held.
+    """
+    evidence = None if sample is None else sample.evidence
+    other = None if evidence is None else evidence.get("other_prices_eur")
+    prices = {
+        asset: Decimal(str(price))
+        for asset, price in (other.items() if isinstance(other, dict) else ())
+    }
+    return prices | {
+        asset: Decimal(str(item["price_eur"]))
+        for asset, item in sample_holdings(sample).items()
+        if item["price_eur"] is not None
+    }
+
+
+def sample_holdings(sample: LiveLossSample | None) -> dict[str, JsonObject]:
+    """Read the latest balance evidence for funding valuation and status.
+
+    Args:
+        sample: Stored reading, if available.
+
+    Returns:
+        Stored evidence by asset.
+    """
+    evidence = None if sample is None else sample.evidence
+    held = None if evidence is None else evidence["holdings"]
+    return {
+        asset: item
+        for asset, item in (held.items() if isinstance(held, dict) else ())
+        if isinstance(item, dict)
+    }
+
+
+def marked_funding(row: LiveLossFunding, prices: dict[str, Decimal]) -> FundingClaim:
+    """Value pending funding using the same evidence at sampling, admission and reset.
+
+    Args:
+        row: Pending ledger entry.
+        prices: Sample prices in EUR per unit.
+
+    Returns:
+        The claim including its value at detection and at the latest mark.
+    """
+    price = prices.get(row.asset)
+    return funding_claim(row, current_eur=None if price is None else Decimal(row.amount) * price)
 
 
 def funding_claim(
@@ -420,16 +476,17 @@ class LiveLossStore:
         positions, so the loss sample does not read them again.
 
         Returns:
-            True also when the last account snapshot is missing or failed.
+            True also when the last account snapshot is missing, stale or failed.
         """
         store = LiveWalletStore(self.session, self.wallet_id)
         if any(item.send is not None for item in (await store.reservations()).values()):
             return True
-        snapshot = await store.last_snapshot()
-        return (
-            snapshot is None
-            or bool(snapshot.evidence.orders)
-            or any(size != WalletMarginSize() for size in snapshot.evidence.margin.values())
+        try:
+            snapshot = await store.fresh_snapshot()
+        except ValueError:
+            return True
+        return bool(snapshot.evidence.orders) or any(
+            size != WalletMarginSize() for size in snapshot.evidence.margin.values()
         )
 
     async def outage_steps(self, sample_id: str) -> set[str]:

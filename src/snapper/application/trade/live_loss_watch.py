@@ -76,6 +76,7 @@ async def _findings(session: AsyncSession, now: datetime) -> list[_Finding]:
         finding = await _judge(store, await store.position(anchor), now, latched=latched)
         if finding.steps or finding.reason:
             findings.append(finding)
+            latched = latched or finding.reason is not None
     return findings
 
 
@@ -111,11 +112,14 @@ async def _judge(
 
 async def _may_be_exposed(store: LiveLossStore, position: LossPosition) -> bool:
     """Check the last valid sample and every send claimed after it. Doubt means yes."""
-    return (
-        position.sample is None
-        or position.sample.exposure
-        or await store.claimed_since(position.seen_at)
-    )
+    if position.sample is None or position.sample.exposure:
+        return True
+    try:
+        async with store.session.begin_nested():
+            return await store.claimed_since(position.seen_at)
+    except Exception as exc:
+        logger.error("Cannot rule out a live send since the last sample: {}", type(exc).__name__)
+        return True
 
 
 async def _is_latched(session: AsyncSession) -> bool:

@@ -186,18 +186,18 @@ class PatientReader:
             Its result.
 
         Raises:
-            TimeoutError: When the connection stayed busy until the deadline.
+            TimeoutError: When waiting for the connection or reading exceeds the budget.
         """
         loop = asyncio.get_running_loop()
-        while True:
-            if not self.busy():
-                try:
-                    return await call()
-                except PrivateRestBusyError:
-                    logger.debug("Live loss read yields to another private call")
-            if loop.time() >= self.deadline:
-                raise TimeoutError("Kraken connection stayed busy")
-            await asyncio.sleep(_PAUSE_SECONDS)
+        async with asyncio.timeout_at(self.deadline):
+            while loop.time() < self.deadline:
+                if not self.busy():
+                    try:
+                        return await call()
+                    except PrivateRestBusyError:
+                        logger.debug("Live loss read yields to another private call")
+                await asyncio.sleep(_PAUSE_SECONDS)
+        raise TimeoutError("Kraken private read budget exhausted")
 
 
 async def read_account(client: KrakenAccountReader, reader: PatientReader) -> AccountReading:
@@ -255,6 +255,9 @@ class LedgerWalker:
     async def advance(self, reader: PatientReader, through: datetime) -> LedgerPass:
         """Read up to three pages.
 
+        Return already observed funding even if a later page fails. Only a
+        completed walk may advance the cursor or explain a balance increase.
+
         Args:
             reader: Policy that yields to order traffic.
             through: End of the last complete read.
@@ -265,10 +268,13 @@ class LedgerWalker:
         walk = self._walk
         if walk is None:
             walk = self._walk = _Walk(datetime.now(UTC), through - LEDGER_OVERLAP)
-        for _ in range(_LEDGER_PAGES_PER_PASS):
-            if await walk.next_page(self.client, reader):
-                self._walk = None
-                return walk.result(complete=True)
+        try:
+            for _ in range(_LEDGER_PAGES_PER_PASS):
+                if await walk.next_page(self.client, reader):
+                    self._walk = None
+                    return walk.result(complete=True)
+        except Exception as exc:
+            logger.warning("Live loss ledger read failed: {}", type(exc).__name__)
         return walk.result(complete=False)
 
 

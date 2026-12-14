@@ -60,7 +60,8 @@ from snapper.core.live_loss_risk import read_equity
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import StoreClock
-from snapper.data.live_loss_store import funding_claim
+from snapper.data.live_loss_store import marked_funding
+from snapper.data.live_loss_store import sample_prices
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
@@ -118,14 +119,14 @@ class LiveLossSampler:
     client: KrakenAccountReader
     wallet_id: str
     busy: Callable[[], bool]
-    _walker: LedgerWalker = field(init=False)
+    _walker: LedgerWalker | None = field(default=None, init=False)
     _tracker: SequenceTracker = field(default_factory=SequenceTracker, init=False)
+    _ledger_account: str | None = field(default=None, init=False)
     _breached_at: datetime | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
-        """Use the canonical wallet identity and one ledger walk for the task's life."""
+        """Use the canonical wallet identity for stored evidence."""
         self.wallet_id = str(UUID(self.wallet_id))
-        self._walker = LedgerWalker(self.client)
 
     async def run(self, running: Callable[[], bool]) -> None:
         """Sample until the executor stops. A failed pass is retried at the next one.
@@ -180,29 +181,28 @@ class LiveLossSampler:
         try:
             async with asyncio.timeout(2 * READ_DEADLINE.total_seconds()):
                 account_id = await reader.read(self.client.read_wallet_account_id)
+                if self._walker is None or account_id != self._ledger_account:
+                    self._walker = LedgerWalker(self.client)
+                    self._ledger_account = account_id
                 seen = replace(seen, account_id=account_id)
                 reading = await read_account(self.client, reader)
                 history = await self._history(account_id)
                 marks = await read_marks(
-                    self.repository, self.wallet_id, {*history.balances, *reading.balances}
+                    self.repository,
+                    self.wallet_id,
+                    {*history.balances, *reading.balances, *history.pending_assets},
                 )
                 seen = replace(seen, reading=reading, marks=marks)
                 if history.needs_ledger(seen):
-                    seen = replace(seen, ledger=await self._walk(reader, history.ledger_through))
+                    seen = replace(
+                        seen, ledger=await self._walker.advance(reader, history.ledger_through)
+                    )
         except SplitReadingError:
             return replace(seen, fault="account_moved")
         except Exception as exc:
             logger.warning("Live loss account read failed: {}", type(exc).__name__)
             return replace(seen, fault="account_unreadable")
         return seen
-
-    async def _walk(self, reader: PatientReader, through: datetime) -> LedgerPass | None:
-        """Advance the ledger walk. A failed read leaves older evidence to age."""
-        try:
-            return await self._walker.advance(reader, through)
-        except Exception as exc:
-            logger.warning("Live loss ledger read failed: {}", type(exc).__name__)
-            return None
 
     async def _history(self, account_id: str) -> _History:
         """Read what earlier samples established about the account."""
@@ -211,6 +211,7 @@ class LiveLossSampler:
             anchor = await store.anchor(account_id)
             return _History(
                 sample_balances(await store.last_valid(account_id)),
+                {item.asset for item in await store.pending(account_id)},
                 anchor is not None,
                 await store.ledger_through(account_id) or datetime.now(UTC),
             )
@@ -218,9 +219,10 @@ class LiveLossSampler:
 
 @dataclass(frozen=True, slots=True)
 class _History:
-    """Last valid balances, whether an anchor exists and the ledger position."""
+    """Balance, funding and ledger history for one account."""
 
     balances: dict[str, Decimal]
+    pending_assets: set[str]
     anchored: bool
     ledger_through: datetime
 
@@ -360,10 +362,8 @@ async def _measure_loss(
     """Compare the sample with its anchor and latch on a confirmed breach."""
     position = await store.position(anchor)
     row.anchor_id = anchor.anchor_id
-    pending_in = pending_incoming_eur(
-        funding_claim(item, current_eur=_value(item.asset, Decimal(item.amount), seen.marks))
-        for item in position.pending
-    )
+    prices = sample_prices(row)
+    pending_in = pending_incoming_eur(marked_funding(item, prices) for item in position.pending)
     if row.valid and pending_in is None:
         row.valid, row.invalid_reason = False, "funding_unvalued"
     if not row.valid or row.equity_eur is None or pending_in is None:
@@ -426,6 +426,11 @@ def _evidence(seen: Observation, judged: _Judgement) -> JsonObject | None:
     }
     return {
         "holdings": holdings,
+        "other_prices_eur": {
+            asset: str(mark.price_eur)
+            for asset, mark in seen.marks.items()
+            if asset not in holdings
+        },
         "unrealized_eur": str(seen.reading.unrealized_eur),
         "margin_open": seen.reading.margin_open,
     }

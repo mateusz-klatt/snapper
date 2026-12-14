@@ -37,6 +37,8 @@ from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import funding_claim
 from snapper.data.live_loss_store import open_anchors
 from snapper.data.live_loss_store import read_loss_limit
+from snapper.data.live_loss_store import sample_holdings
+from snapper.data.live_loss_store import sample_prices
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import LiveLossAnchor
@@ -226,7 +228,7 @@ async def confirm_funding(
         raise LiveHaltRequestError(
             "live_loss_funding_unknown", "Name at least one entry, and only entries still pending"
         )
-    prices = _prices(await work.store.last_valid(anchor.account_id))
+    prices = sample_prices(await work.store.last_valid(anchor.account_id))
     for ledger_id, amount in amounts.items():
         _require_amount(pending[ledger_id], amount, _floor(pending[ledger_id], anchor, prices))
     for ledger_id, amount in amounts.items():
@@ -276,7 +278,7 @@ async def wallet_loss_status(session: AsyncSession, wallet_id: str) -> LiveLossS
     position = None if anchor is None else await store.position(anchor)
     valid = None if account_id is None else await store.last_valid(account_id)
     loss = None if position is None else position.loss
-    prices = _prices(valid)
+    prices = sample_prices(valid)
     return LiveLossStatus(
         wallet_public_id=wallet_id,
         account_id=account_id,
@@ -462,26 +464,6 @@ def _floor(row: LiveLossFunding, anchor: LiveLossAnchor, prices: dict[str, Decim
     )
 
 
-def _prices(sample: LiveLossSample | None) -> dict[str, Decimal]:
-    """Read the EUR prices that a stored sample used."""
-    return {
-        asset: Decimal(str(item["price_eur"]))
-        for asset, item in _holdings(sample).items()
-        if item["price_eur"] is not None
-    }
-
-
-def _holdings(sample: LiveLossSample | None) -> dict[str, JsonObject]:
-    """Read the stored holdings of a sample."""
-    evidence = None if sample is None else sample.evidence
-    held = None if evidence is None else evidence["holdings"]
-    return {
-        asset: item
-        for asset, item in (held.items() if isinstance(held, dict) else ())
-        if isinstance(item, dict)
-    }
-
-
 def _anchor_status(anchor: LiveLossAnchor) -> LossAnchorStatus:
     """Project the anchor for the status."""
     return LossAnchorStatus(
@@ -516,7 +498,7 @@ def _sample_status(sample: LiveLossSample | None, now: datetime) -> LossSampleSt
                 None if item["value_eur"] is None else str(item["value_eur"]),
                 item["stale"] is True,
             )
-            for asset, item in _holdings(sample).items()
+            for asset, item in sample_holdings(sample).items()
         ],
     )
 

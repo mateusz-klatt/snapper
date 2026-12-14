@@ -1,0 +1,322 @@
+"""Outages, funding deadlines, and safe exits through the real wallet gate."""
+
+import asyncio
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import delete
+from sqlalchemy import select
+from sqlalchemy import update
+
+from snapper.application.notify import live_loss_paging as paging
+from snapper.application.trade import live_loss_watch as watch
+from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_loss_gate import exposure_block
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.data.live_loss_store import LiveLossStore
+from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
+from snapper.data.repository import SQLAlchemyRepository
+from tests.application.trade.test_live_halt import _state
+from tests.application.trade.test_live_wallet_admission import OrderSideEnum
+from tests.application.trade.test_live_wallet_admission import WalletCase
+from tests.application.trade.test_live_wallet_admission import _cancel_stopped_wallet_order
+from tests.application.trade.test_live_wallet_admission import _store_cash_position
+from tests.application.trade.test_live_wallet_admission import _wallet_executor
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_loss import loss_anchor
+from tests.helpers.live_loss import loss_funding
+from tests.helpers.live_loss import loss_sample
+from tests.helpers.live_loss import seed_loss_anchor
+
+
+@pytest.mark.parametrize("exposed", [False, True])
+async def test_restart_outage_boundaries(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, exposed: bool
+) -> None:
+    """Only exposed wallets stop at fifteen minutes.
+
+    Given a dead executor,
+    When the trader restarts,
+    Then only exposed wallets stop at fifteen minutes.
+    """
+    sample = loss_sample(HALT_WALLET)
+    sample.exposure = exposed
+    anchor = loss_anchor(sample)
+    async with halt_repo.session() as session:
+        session.add_all((sample, anchor))
+        await session.commit()
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    for seconds in (119, 120, 899, 900, 901):
+        now = sample.requested_at + timedelta(seconds=seconds)
+        clock.now.return_value = now
+        restart = SQLAlchemyRepository(halt_repo.db_url)
+        try:
+            await watch.watch_live_loss(restart)
+        finally:
+            await restart.engine.dispose()
+        async with halt_repo.session() as session:
+            store = LiveLossStore(session, HALT_WALLET)
+            steps = await store.outage_steps(sample.public_id)
+            assert ("blind" in steps) == (seconds >= 120)
+            assert ("latched" in steps) == (seconds >= 900 and exposed)
+            assert (exposure_block(await store.position(anchor), now) is not None) == (
+                seconds >= 120
+            )
+        assert (await _state(halt_repo)).latched == (seconds >= 900 and exposed)
+
+
+@pytest.mark.parametrize(
+    "condition", ["new_send", "unreadable", "missing_sample", "margin", "overdue_funding"]
+)
+async def test_uncertain_exposure_stops(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    """Fail closed.
+
+    Given last known flat,
+    When a later send or missing evidence makes exposure possible,
+    Then fail closed.
+    """
+    case = wallet_case
+    wallet = case.credential.wallet_public_id
+    if condition == "new_send":
+        await case.observation("0")
+        await case.place(case.request(0.1))
+    if condition == "unreadable":
+        monkeypatch.setattr(
+            LiveLossStore, "claimed_since", AsyncMock(side_effect=RuntimeError("read failed"))
+        )
+    old = datetime.now(UTC) - timedelta(minutes=16)
+    async with case.primary.session() as session:
+        if condition == "missing_sample":
+            await session.execute(delete(LiveLossSample))
+            await session.execute(update(LiveLossAnchor).values(budget_started_at=old))
+        elif condition == "overdue_funding":
+            session.add(loss_funding(wallet, age=901))
+            await session.execute(update(LiveLossSample).values(exposure=True))
+        else:
+            await session.execute(
+                update(LiveLossSample).values(requested_at=old, exposure=condition == "margin")
+            )
+        await session.commit()
+    await watch.watch_live_loss(case.primary)
+    state = await _state(case.primary)
+    assert state.latched
+    assert ("funding" in state.reason) == (condition == "overdue_funding")
+
+
+async def test_two_outages_one_stop_and_repair(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repair once and record both outages.
+
+    Given two blind accounts and a missing latch,
+    When watched,
+    Then repair once and record both outages.
+    """
+    async with halt_repo.session() as session:
+        await session.execute(delete(LiveHaltLatch))
+        for wallet in (HALT_WALLET, "00000000-0000-7000-8000-000000000222"):
+            sample = loss_sample(wallet, age=930)
+            sample.exposure = True
+            session.add_all((sample, loss_anchor(sample)))
+        await session.commit()
+    latch = AsyncMock(wraps=watch.latch_live_halt)
+    monkeypatch.setattr(watch, "latch_live_halt", latch)
+    await watch.watch_live_loss(halt_repo)
+    await watch.watch_live_loss(halt_repo)
+    assert (await _state(halt_repo)).latched
+    latch.assert_awaited_once()
+    async with halt_repo.session() as session:
+        assert sorted(await session.scalars(select(LiveLossOutage.step))) == [
+            "blind",
+            "blind",
+            "latched",
+            "latched",
+        ]
+
+
+async def test_watch_read_failure_retries(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The five second sweep survives and retries.
+
+    Given a broken connection,
+    When the watch runs,
+    Then the five second sweep survives and retries.
+    """
+    read = AsyncMock(side_effect=[RuntimeError(), []])
+    monkeypatch.setattr(watch, "open_anchors", read)
+    await watch.watch_live_loss(halt_repo)
+    await watch.watch_live_loss(halt_repo)
+    assert read.await_count == 2
+
+
+async def test_paging_survives_restart(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deduplicate by durable evidence.
+
+    Given blind and funding alerts,
+    When delivery fails or the scanner restarts,
+    Then deduplicate by durable evidence.
+    """
+    emit = AsyncMock(side_effect=[RuntimeError(), None, None])
+    recipients = AsyncMock(return_value={})
+    known = AsyncMock(side_effect=[False, False, False, True, True, True])
+    monkeypatch.setattr(paging, "resolve_live_halt_recipients", recipients)
+    monkeypatch.setattr(paging, "check_dedup_since", known)
+    scanner = paging.LiveLossPagingScanner(repo=halt_repo, emit_alert_row=emit)
+    await scanner.run_once()
+    recipients.assert_not_awaited()
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=121)
+    funding = loss_funding(HALT_WALLET)
+    async with halt_repo.session() as session:
+        session.add(funding)
+        await session.commit()
+    await watch.watch_live_loss(halt_repo)
+    await scanner.run_once()
+    emit.assert_not_awaited()
+    recipients.return_value = {"owner": None}
+    for _ in range(3):
+        await paging.LiveLossPagingScanner(repo=halt_repo, emit_alert_row=emit).run_once()
+    assert emit.await_count == 3
+    outage, deposit, retry = [call.args[0] for call in emit.await_args_list]
+    assert outage == retry and outage["dedup_key"].endswith(anchor.sample_id)
+    assert deposit["dedup_key"].endswith(funding.ledger_id)
+    assert deposit["is_safety_critical"] and outage["priority"] == "high"
+    assert known.await_args_list[-1].kwargs["since"] == funding.detected_at
+
+
+async def test_scan_loop_recovers(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The supervised task can still shut down.
+
+    Given a failed scan,
+    When a second scan succeeds,
+    Then the supervised task can still shut down.
+    """
+    done = asyncio.Event()
+    scanner = paging.LiveLossPagingScanner(
+        repo=halt_repo, emit_alert_row=AsyncMock(), interval_seconds=0
+    )
+
+    async def scan() -> None:
+        """Fail once and signal the next scan."""
+        if not failed.is_set():
+            failed.set()
+            raise RuntimeError
+        done.set()
+
+    failed = asyncio.Event()
+    monkeypatch.setattr(scanner, "run_once", scan)
+    await scanner.stop()
+    await scanner.start()
+    await asyncio.wait_for(done.wait(), timeout=3)
+    await scanner.stop()
+
+
+async def _block(case: WalletCase, state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Introduce a loss refusal after an order has been reserved."""
+    async with case.primary.session() as session:
+        if state == "anchor_missing":
+            await session.execute(delete(LiveLossAnchor))
+        elif state == "sample_stale":
+            await session.execute(
+                update(LiveLossSample).values(requested_at=datetime.now(UTC) - timedelta(minutes=3))
+            )
+        elif state == "limit_reached":
+            session.add(loss_sample(case.credential.wallet_public_id, "50"))
+        elif state == "funding_unconfirmed":
+            session.add(loss_funding(case.credential.wallet_public_id))
+        else:
+            monkeypatch.setattr(LiveLossStore, "anchor", AsyncMock(side_effect=RuntimeError()))
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["anchor_missing", "sample_stale", "limit_reached", "funding_unconfirmed", "state_unavailable"],
+)
+async def test_exit_and_cancel_remain_available(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """Recheck the loss gate at the send claim and at every reservation.
+
+    Given a reserved buy,
+    When risk deteriorates,
+    Then block new buys and refuse an unproven exit before contacting the venue.
+    """
+    case = wallet_case
+    await case.observation("0.1")
+    buy = case.request(0.1)
+    await case.command(buy)
+    await _block(case, state, monkeypatch)
+    with pytest.raises(LiveSubmitRefusalError, match=f"live_loss_{state}"):
+        await case.gate().submit(buy)
+    with pytest.raises(CapsViolationError, match=f"live_loss_{state}"):
+        await case.command(case.request(0.1))
+    with pytest.raises(CapsViolationError, match="live_halt_reduction_unproven"):
+        await case.command(case.request(0.1, OrderSideEnum.SELL))
+    case.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["anchor_missing", "sample_stale", "limit_reached", "funding_unconfirmed", "state_unavailable"],
+)
+async def test_proven_exit_under_block(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """The sale and its sweep cancel still pass.
+
+    Given booked inventory,
+    When loss blocks exposure,
+    Then the sale and its sweep cancel still pass.
+    """
+    case = wallet_case
+    await case.observation("0.1")
+    await _store_cash_position(case, 0.1)
+    await _block(case, state, monkeypatch)
+    sell = case.request(0.1, OrderSideEnum.SELL)
+    command_id = await case.command(sell)
+    venue_id = (await case.gate().submit(sell)).id
+    await case.primary.update_trade_command_status(
+        command_id, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
+    )
+    await _cancel_stopped_wallet_order(case, _wallet_executor(case), sell, venue_id, monkeypatch)
+
+
+@pytest.mark.parametrize("exposed", [False, True])
+async def test_funding_deadline_with_fresh_equity(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, exposed: bool
+) -> None:
+    """Distinguish funding age from the age of the last valid sample.
+
+    Given an unconfirmed deposit and a fresh sample,
+    When the deposit reaches fifteen minutes,
+    Then the watch latches only the exposed account.
+    """
+    funding = loss_funding(HALT_WALLET, age=899)
+    sample = loss_sample(HALT_WALLET, "120")
+    sample.exposure = exposed
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=1000)
+    async with halt_repo.session() as session:
+        session.add_all((sample, funding))
+        await session.commit()
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    for age in (899, 900):
+        clock.now.return_value = funding.detected_at + timedelta(seconds=age)
+        await watch.watch_live_loss(halt_repo)
+        assert (await _state(halt_repo)).latched == (age == 900 and exposed)
