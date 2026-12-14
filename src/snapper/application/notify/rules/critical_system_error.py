@@ -13,6 +13,7 @@ from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
+from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.degraded_codes import UNPROTECTED_POSITION_CODES
 from snapper.core.json_types import JsonObject
@@ -97,6 +98,13 @@ def _degraded_code(meta: JsonObject | None) -> str:
     if isinstance(code, str) and _DEGRADED_CODE_PATTERN.fullmatch(code):
         return code
     return ""
+
+
+def _degraded_label(name: str, code: str, reason: JsonValue) -> str:
+    """Include the missed window in the existing localized instance label."""
+    if code == DEGRADED_MISSING_CLOSED_CANDLE and isinstance(reason, str) and reason:
+        return f"{name} ({code}: {reason})"
+    return f"{name} ({code})" if code else name
 
 
 class CriticalSystemErrorRule(AlertRule):
@@ -293,7 +301,8 @@ class CriticalSystemErrorRule(AlertRule):
         spacing = self._reopen_floor(state_key) if closed else self._reminder(state_key)
         if last_fired is not None and (now - last_fired) < spacing:
             return []
-        label = f"{name} ({code})" if code else name
+        reason = (data.meta or {}).get(DEGRADED_REASON_META_KEY)
+        label = _degraded_label(name, code, reason)
         dedup_key = (
             f"sys_error#{component}.{name}.{code}" if code else f"sys_error.{component}.{name}"
         )
@@ -307,7 +316,6 @@ class CriticalSystemErrorRule(AlertRule):
                 nm=name,
             )
             return []
-        reason = (data.meta or {}).get(DEGRADED_REASON_META_KEY)
         rows: list[AlertEventInsertRow] = []
         for admin_user_id in admin_user_ids:
             if await check_dedup_since(
