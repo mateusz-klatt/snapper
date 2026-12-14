@@ -34,6 +34,7 @@ from snapper.core.types import HealthStatusEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
+from snapper.data.models import ExecutionPlan
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
@@ -47,6 +48,8 @@ from snapper.data.models import UserTradingCaps
 from snapper.data.models import Wallet
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
+from snapper.data.repository_types import ExecutionPlanRow
+from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.messaging.schemas.data import TickData
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
@@ -251,6 +254,269 @@ def _build_service(repo: SQLAlchemyRepository) -> PlanExecutorService:
     return service
 
 
+async def _committed_close(repo: SQLAlchemyRepository, plan_id: str) -> TradeCommand:
+    """Recreate a committed bracket close from a previous executor."""
+    child = halt_order("own-close", leverage=2)
+    child.strategy_id = "bracket"
+    child.plan_public_id = plan_id
+    child.reduce_only = True
+    child.idempotency_key = f"{plan_id}:0"
+    await add_rows(repo, child)
+    return child
+
+
+@pytest.mark.parametrize("fault", ["exception", "ahead"])
+async def test_protective_activation_links_child_in_one_revision(
+    plan_halt_repo: SQLAlchemyRepository, fault: str
+) -> None:
+    """An unreliable standalone transition cannot strand a working protective close.
+
+    Given: A bracket whose old status write would raise or miss a future-dated row.
+    When: Two breach ticks arrive.
+    Then: The sole successor is active with its original child and only one close exists.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    if fault == "ahead":
+        async with repo.session() as session:
+            await session.execute(
+                update(ExecutionPlan)
+                .where(ExecutionPlan.public_id == plan_id)
+                .values(timestamp=datetime.now(UTC) + timedelta(minutes=1))
+            )
+            await session.commit()
+    with patch.object(
+        repo,
+        "update_execution_plan_status",
+        side_effect=Exception("transition unavailable") if fault == "exception" else None,
+        wraps=repo.update_execution_plan_status,
+    ):
+        await service._handle_tick(topic, _tick(94, datetime.now(UTC)))
+    await service._handle_tick(topic, _tick(93, datetime.now(UTC)))
+    (child,) = await _plan_commands(repo, plan_id)
+    async with repo.session() as session:
+        versions = list(
+            await session.scalars(
+                select(ExecutionPlan)
+                .where(ExecutionPlan.public_id == plan_id)
+                .order_by(ExecutionPlan.id)
+            )
+        )
+    assert [row.status for row in versions] == ["armed", "active"]
+    assert versions[0].known_to == versions[1].timestamp >= versions[0].timestamp
+    assert versions[1].params["child_client_order_ids"] == [child.client_order_id]
+    assert service.plans[plan_id]["status"] == "active"
+    assert service.plans[plan_id]["params"]["child_client_order_ids"] == [child.client_order_id]
+
+
+async def test_failed_protective_revision_retries_link_without_emitting_again(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep the original close even when the atomic link transaction fails.
+
+    Given: The outbox commit succeeds but a plain exception aborts the plan revision.
+    When: The running executor sees the next breach.
+    Then: The original unlinked plan gains one active child without a second emission.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="trailing_stop")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    with patch(
+        "snapper.data.protective_plan_recovery.close_and_insert_existing",
+        side_effect=Exception("write interrupted"),
+    ):
+        await service._handle_tick(topic, _tick(94, datetime.now(UTC)))
+    (child,) = await _plan_commands(repo, plan_id)
+    before = await repo.get_execution_plan(plan_id, as_of=None)
+    assert before is not None and before["status"] == "armed"
+    assert "child_client_order_ids" not in before["params"]
+    with patch.object(service, "_emit_trade_command", wraps=service._emit_trade_command) as emit:
+        await service._handle_tick(topic, _tick(93, datetime.now(UTC)))
+        emit.assert_not_awaited()
+    after = await repo.get_execution_plan(plan_id, as_of=None)
+    assert after is not None and after["status"] == "active"
+    assert after["params"]["child_client_order_ids"] == [child.client_order_id]
+    assert service.plans[plan_id]["status"] == "active"
+
+
+async def test_protective_activation_respects_concurrent_terminal_revision(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Do not revive a plan another writer settled after command commit.
+
+    Given: The outbox command exists and the plan is still armed.
+    When: A cancellation commits before the protective revision can be written.
+    Then: The cancellation survives and the executor retires both in-memory indexes.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    service = _build_service(repo)
+    await service._recover_plans()
+    emit = service._emit_trade_command
+
+    async def emit_then_cancel(row: TradeCommandInsertRow, *, plan: ExecutionPlanRow) -> None:
+        """Settle the plan just after the real command commit."""
+        await emit(row, plan=plan)
+        assert await repo.update_execution_plan_status(
+            plan_id, "cancelled", datetime.now(UTC), str(uuid7()), 1
+        )
+
+    with patch.object(service, "_emit_trade_command", side_effect=emit_then_cancel):
+        await service._handle_tick(
+            f"market.kraken.{HALT_MARKET}.ticks", _tick(94, datetime.now(UTC))
+        )
+    (child,) = await _plan_commands(repo, plan_id)
+    after = await repo.get_execution_plan(plan_id, as_of=None)
+    assert after is not None and after["status"] == "cancelled"
+    assert plan_id not in service.plans
+    assert child.client_order_id not in service._client_order_id_index
+
+
+async def test_protective_dispatch_respects_a_concurrently_linked_child(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Do not trust a stale in-memory plan over a committed link.
+
+    Given: Two executors loaded an armed bracket.
+    When: One activates a close and the other sees the same breach.
+    Then: The second executor leaves the first close and active plan intact.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    first, second = _build_service(repo), _build_service(repo)
+    await first._recover_plans()
+    await second._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    await first._handle_tick(topic, _tick(94, datetime.now(UTC)))
+    (child,) = await _plan_commands(repo, plan_id)
+    with patch.object(second, "_emit_trade_command", wraps=second._emit_trade_command) as emit:
+        await second._handle_tick(topic, _tick(93, datetime.now(UTC)))
+        emit.assert_not_awaited()
+    after = await repo.get_execution_plan(plan_id, as_of=None)
+    assert after is not None and after["status"] == "active"
+    assert after["params"]["child_client_order_ids"] == [child.client_order_id]
+
+
+@pytest.mark.parametrize("link", ["list", "legacy", "different"])
+async def test_armed_link_never_reemits_and_only_own_child_activates(
+    plan_halt_repo: SQLAlchemyRepository, link: str
+) -> None:
+    """Repair a stranded link only when it matches the durable close.
+
+    Given: An armed bracket with a persisted child id and a committed keyed command.
+    When: A new executor recovers and sees another breach.
+    Then: It activates only a matching child and never emits a second order.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    child = await _committed_close(repo, plan_id)
+    linked_id = "other-child" if link == "different" else child.client_order_id
+    params: JsonObject = {"child_client_order_ids": [linked_id]}
+    if link == "legacy":
+        params = {"child_client_order_id": linked_id}
+    await repo.revise_execution_plan_params(plan_id, params, datetime.now(UTC), str(uuid7()), 1)
+    restarted = _build_service(repo)
+    await restarted._recover_plans()
+    with patch.object(
+        restarted, "_emit_trade_command", wraps=restarted._emit_trade_command
+    ) as emit:
+        await restarted._handle_tick(
+            f"market.kraken.{HALT_MARKET}.ticks", _tick(93, datetime.now(UTC))
+        )
+        emit.assert_not_awaited()
+    stored = await repo.get_execution_plan(plan_id, as_of=None)
+    assert stored is not None
+    assert stored["status"] == ("armed" if link == "different" else "active")
+    assert restarted.plans[plan_id]["status"] == stored["status"]
+    assert restarted._extract_child_ids(stored["params"]) == [linked_id]
+    assert restarted._client_order_id_index[linked_id] == plan_id
+
+
+async def test_recovery_never_dates_a_revision_before_its_plan(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Recover a committed close even after a backward clock step.
+
+    Given: An armed plan and a close already in the outbox.
+    When: The recovery writer sees a clock earlier than the plan timestamp.
+    Then: Its active revision starts at the plan timestamp and retains the close.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    child = await _committed_close(repo, plan_id)
+    before = await repo.get_execution_plan(plan_id, as_of=None)
+    assert before is not None
+    service = _build_service(repo)
+    with patch("snapper.data.protective_plan_recovery.datetime") as clock:
+        clock.now.return_value = before["timestamp"] - timedelta(minutes=1)
+        await service._recover_plans()
+    assert service.plans[plan_id]["timestamp"] == before["timestamp"]
+    assert service.plans[plan_id]["status"] == "active"
+    assert service._client_order_id_index[child.client_order_id] == plan_id
+
+
+async def test_recovery_reloads_after_concurrent_cancel_without_local_write(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Drop stale armed rows even when the local recovery did no work.
+
+    Given: Startup has loaded an armed plan.
+    When: Another executor cancels it while recovery is running.
+    Then: Its old armed version is never registered for ticks.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    service = _build_service(repo)
+
+    async def cancel(*args: object) -> bool:
+        """Commit a competing revision before the local recovery returns."""
+        assert await repo.update_execution_plan_status(
+            plan_id, "cancelled", datetime.now(UTC), str(uuid7()), 1
+        )
+        return False
+
+    with patch("snapper.application.plans.service.recover_protective_children", side_effect=cancel):
+        await service._recover_plans()
+    assert plan_id not in service.plans
+    assert plan_id not in service.evaluators
+
+
+async def test_unrelated_command_holding_protective_key_blocks_next_tick(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Treat an idempotency collision as a failed close, never an adopted one.
+
+    Given: Another plan owns the command stored with this bracket's key.
+    When: A recovered bracket receives its next breach tick.
+    Then: The collision is visible as a failure without a new order or reservation.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type="bracket")
+    other = halt_order("unrelated", leverage=2)
+    other.plan_public_id = str(uuid7())
+    other.idempotency_key = f"{plan_id}:0"
+    other.instrument = "ETH-USD"
+    await add_rows(repo, other)
+    service = _build_service(repo)
+    await service._recover_plans()
+    await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(93, datetime.now(UTC)))
+    stored = await repo.get_execution_plan(plan_id, as_of=None)
+    assert stored is not None and stored["status"] == "failed"
+    assert "child_client_order_ids" not in stored["params"]
+    assert "unrelated" not in service._client_order_id_index
+    assert await _plan_commands(repo, plan_id) == []
+    assert [row.public_id for row in await _plan_commands(repo, other.plan_public_id)] == [
+        other.public_id
+    ]
+    async with repo.session() as session:
+        assert await session.scalar(select(LiveWalletReservation)) is None
+
+
 @pytest.mark.parametrize("mismatch", ["key", "instrument", "wallet"])
 async def test_restart_ignores_unrelated_protective_command(
     plan_halt_repo: SQLAlchemyRepository, mismatch: str
@@ -280,17 +546,10 @@ async def test_restart_ignores_unrelated_protective_command(
 
 
 @pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
-@pytest.mark.parametrize(
-    ("interrupted", "before"),
-    [
-        ("_transition_plan", ExecutionPlanStatusEnum.ARMED),
-        ("_record_emitted_children", ExecutionPlanStatusEnum.ACTIVE),
-    ],
-)
+@pytest.mark.parametrize("before", [ExecutionPlanStatusEnum.ARMED, ExecutionPlanStatusEnum.ACTIVE])
 async def test_restart_recovers_committed_protective_child(
     plan_halt_repo: SQLAlchemyRepository,
     plan_type: str,
-    interrupted: str,
     before: ExecutionPlanStatusEnum,
 ) -> None:
     """Reconnect the committed child without issuing another close.
@@ -306,10 +565,14 @@ async def test_restart_recovers_committed_protective_child(
     await service._recover_plans()
     topic = f"market.kraken.{HALT_MARKET}.ticks"
     with (
-        patch.object(service, interrupted, side_effect=CancelledError),
+        patch.object(service, "_activate_protective_close", side_effect=CancelledError),
         pytest.raises(CancelledError),
     ):
         await service._handle_tick(topic, _tick(94, datetime.now(UTC)))
+    if before == ExecutionPlanStatusEnum.ACTIVE:
+        assert await repo.update_execution_plan_status(
+            plan_id, before, datetime.now(UTC), str(uuid7()), 1
+        )
     stored = await repo.get_execution_plan(plan_id, as_of=None)
     assert stored is not None and stored["status"] == before
     assert "child_client_order_ids" not in stored["params"]
