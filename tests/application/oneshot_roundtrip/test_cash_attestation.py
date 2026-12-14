@@ -401,6 +401,7 @@ def test_required_buy_quote_rejects_invalid_inputs_and_includes_limit_fee() -> N
         ("4.80", 80_000.0, False),
         ("4.8192", 80_000.0, False),
         ("4.867392", 80_000.0, False),
+        ("4.886783", 80_000.0, False),
         ("4.886784", 80_000.0, True),
         ("10.0", 80_000.0, True),
     ],
