@@ -7517,20 +7517,36 @@ def test_fee_outside_the_quote_asset_keeps_the_usd_equivalent(
 
 
 def test_single_tiny_quote_fee_ignores_only_exact_zeros() -> None:
-    """Keep the exact quote charge even at the fallback threshold.
+    """Keep a small quote charge when the only other entry is an exact zero.
 
-    Given: A tiny EUR fee alongside a zero BTC entry,
+    Given: A 2e-12 EUR fee alongside a zero BTC entry,
     When: The executor checks for split fees,
     Then: The sole nonzero charge is booked in EUR.
     """
     execution = _kraken_fee_stream(make_order(instrument="BTC-EUR"))
     execution.fees = [
         ExecutionFeeBreakdown(asset="BTC", quantity=0.0),
-        ExecutionFeeBreakdown(asset="EUR", quantity=1e-12),
+        ExecutionFeeBreakdown(asset="EUR", quantity=2e-12),
     ]
     assert base_module.ExchangeExecutorService._resolve_fee(execution, quote_asset="EUR") == (
-        1e-12,
+        2e-12,
         "EUR",
+    )
+
+
+def test_quote_fee_at_replay_threshold_falls_back() -> None:
+    """Book a negligible quote fee the way the restart replay rebuilds it.
+
+    Given: A lone 1e-12 EUR fee and no USD equivalent,
+    When: The executor resolves the fee with EUR as the quote asset,
+    Then: No fee is booked, matching the replay that drops fees at or below 1e-12.
+    """
+    execution = _kraken_fee_stream(make_order(instrument="BTC-EUR"))
+    execution.fees = [ExecutionFeeBreakdown(asset="EUR", quantity=1e-12)]
+    execution.fee_usd_equiv = None
+    assert base_module.ExchangeExecutorService._resolve_fee(execution, quote_asset="EUR") == (
+        0.0,
+        "",
     )
 
 

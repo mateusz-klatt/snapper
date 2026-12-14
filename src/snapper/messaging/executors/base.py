@@ -8550,6 +8550,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         fee_usd_equiv (USD, incl. negative rebates), then non-zero entries
         from fees breakdown (native currency). Only exact zeros can be
         ignored when deciding whether the quote fee covers the whole charge.
+        A quote fee at or below 1e-12 falls back to the rules below, so the
+        restart replay, which drops such fees, publishes the same fee.
 
         Args:
             execution: Execution update with optional fee fields.
@@ -8561,7 +8563,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         if quote_asset:
             match [entry for entry in execution.fees or [] if entry.quantity != 0]:
-                case [fee] if fee.asset == quote_asset and math.isfinite(fee.quantity):
+                case [fee] if (
+                    fee.asset == quote_asset
+                    and math.isfinite(fee.quantity)
+                    and abs(fee.quantity) > 1e-12
+                ):
                     return fee.quantity, quote_asset
         if execution.fee_usd_equiv is not None and abs(execution.fee_usd_equiv) > 1e-12:
             return execution.fee_usd_equiv, "USD"
