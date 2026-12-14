@@ -890,10 +890,16 @@ wallet reservation holds no send claim is the exception. The claim commits
 before anything is sent, so the order provably never left. Once the command is
 older than 120 s and twice the TTL, counted from its dispatch, the executor
 closes the reservation without a venue lookup, even when the open-order read
-fails or the TTL is disabled. Rejection still requires proof of the command's
-identity, unchanged history and executor scope. A conflict leaves the command unresolved while returning its capacity, pages
-operators once (`live_wallet_material_conflict.<wallet>.<client_order_id>`),
-and skips repeated rechecks until the command is retired manually. A proven
+fails or the TTL is disabled. Local refusals, including interlock and caps
+failures, must also close the unsent reservation under the wallet fence. If
+another executor has claimed it or the ledger cannot prove it was unsent,
+the executor drops the frame and leaves the command for reconciliation.
+Rejection still requires proof of the command's identity, unchanged history
+and executor scope. The next sweep retries unavailable proof. A confirmed
+conflict returns capacity but leaves the command unresolved. The executor
+stops rechecking the conflict and retries the notice until manual retirement.
+The notification sidecar pages each operator once per command
+(`live_wallet_material_conflict.<wallet>.<client_order_id>`). A proven
 rejection carries the error `dispatched command was never sent to the venue`. A
 frame that arrives later finds the reservation closed and is dropped before a
 venue lookup or a `submitted` event. A command still in `created` belongs to the
@@ -901,8 +907,13 @@ outbox and keeps its reservation.
 
 For claimed Kraken Spot orders the executor counts absences only after the send
 deadline plus the configured settlement delay, and only without evidence of
-acceptance. A young dispatch or unavailable ledger cannot contribute an
-absence. An order found at the venue can still be adopted.
+acceptance. After a negative lookup, the executor rechecks the claim under
+the wallet fence and discards the absence count if eligibility changed.
+A young dispatch or unavailable ledger cannot contribute an absence. An
+order found at the venue can still be adopted. If the current account
+differs from the one that claimed the order, verify the original account
+before releasing the reservation. Operators receive one page per client ID
+(`live_wallet_claim_account_mismatch.<wallet>.<client_order_id>`).
 
 A dispatched Kraken Spot create/submit command that has **no** row in
 `live_wallet_reservations` (for example, a legacy row left over from before live
@@ -942,28 +953,32 @@ for a wallet carries a JSON `null` balance, an older executor fails every
 refresh without appending a new row and refuses every wallet command, covered
 exits included.
 
-Before rolling back to an earlier release:
-
-1. **Preferred — wait for a clean snapshot first.** Resolve or move any
-    unresolved balance named in `Live wallet refuses an order`, let the running
-    executor complete a refresh, and confirm the newest
-    `live_wallet_observations` row for each live Kraken wallet has an empty
-    `unresolved` map (no JSON `null` values in `inventory`) before deploying the
-    older release.
-2. **Emergency — append a failed observation row.** If you must roll back while
-    the newest row still contains a JSON `null` balance, stop the Kraken
-    executor (or set `live_trading_mode=halted`) and append one failed-attempt
-    observation row per affected wallet:
+1. **Stop every observation writer** for every affected wallet on every host.
+    Stop executors, probes and other refresh jobs, disable automatic restarts
+    and wait for in-flight writes to finish. Keep live trading halted.
+    Setting `live_trading_mode=halted` alone still allows observations.
+2. **Check the newest row** in `live_wallet_observations` for each live Kraken
+    wallet by descending `id`. Keep writers stopped through deployment.
+    Prefer a complete snapshot with no unresolved balances and no JSON `null`
+    in `inventory`. If needed, resolve the balance at Kraken, run one refresh
+    with the current release and repeat steps 1 and 2.
+3. **Emergency rollback only.** If the newest evidence is incompatible and
+    rollback cannot wait, append a failed observation per affected wallet
+    while all writers remain stopped. Preserve the existing history.
 
     ```sql
     INSERT INTO live_wallet_observations (wallet_id, observed_at, account_id, evidence, spent)
     VALUES ('<wallet_public_id>', CURRENT_TIMESTAMP, NULL, NULL, false);
     ```
 
-    The older executor reads `last_snapshot() is None`, breaks any prior
-    snapshot pair fail-closed, and records a fresh observation on its first
-    refresh. Confirm that a new complete observation row lands before resuming
-    live trading.
+    Recheck that the failed observation is the newest row for each affected
+    wallet. The older reader will see `last_snapshot() is None` and discard the
+    previous snapshot pair. **Unresolved venue balances can still block the
+    older release** from completing a refresh and admitting orders.
+4. **Deploy the older release** only after verifying the newest rows. Restart
+    observation and confirm a fresh, complete snapshot for every wallet before
+    resuming live trading. If refresh still fails, keep trading halted and
+    resolve the balance or restore the compatible release.
 
 This release's own `_observe()` / `_settle()` tolerates an undecodable prior
 observation row by treating the prior snapshot as absent (fail-closed) and

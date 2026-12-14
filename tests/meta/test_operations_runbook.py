@@ -40,6 +40,21 @@ def _read_runbook() -> str:
     return RUNBOOK_PATH.read_text(encoding="utf-8")
 
 
+def test_kraken_rollback_requires_quiescent_observations() -> None:
+    """Keep the compatibility check valid through the wallet rollback.
+
+    Given: The rollback procedure for the Kraken observation format.
+    When: An operator follows it before deploying an older reader.
+    Then: Every writer stops before the last check and venue risk remains explicit.
+    """
+    section = _read_runbook().split("### Live Kraken wallet exposure rollback")[1]
+    steps = " ".join(section.split("\n##", 1)[0].lower().split())
+    stop = steps.index("stop every observation writer")
+    check = steps.index("check the newest", stop)
+    assert check < steps.index("deploy the older release", check)
+    assert "unresolved venue balances can still block" in steps
+
+
 def test_runbook_file_exists() -> None:
     """The operations runbook must live at ``docs/operations.md``.
 
