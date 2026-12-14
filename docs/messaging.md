@@ -1499,7 +1499,8 @@ Reconciliation retries held evidence. For exchanges that recheck disappeared
 orders, this also retries the row update, including when terminal evidence
 was already recorded. Before observing native inventory, Kraken Futures
 reconciliation retries locally retained cancel confirmations and stream
-terminals whose evidence was recorded. On restart it parks active orders
+terminals whose evidence was recorded. On restart it restores confirmed
+terminals from the order's durable events. It parks other active orders
 because inventory absence alone cannot establish terminal status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
@@ -1516,17 +1517,30 @@ For live orders outside the one-shot journal, `cancelled` and `expired`
 events can include `cumulative_filled_quantity` in venue units. Deploy
 readers before live executors because readers validate the payload strictly.
 The executor uses the highest quantity reported by REST or the stream.
+Kraken Futures reads back the order when a cancel reply lacks order details.
+If that read fails, the executor follows the ambiguous-cancel path.
 The 60-second submission timeout leaves the dispatch shard and full wallet
 available to identify the owner of a resting order. A later terminal blocks
 that engine from sizing new orders until it books the reported quantity.
 An already booked cumulative adds no delay. Booking the missing fill or
 reaching the 420-second timeout releases the hold and removes both routes.
 
+When a confirmation reports zero, omits the quantity or reports only
+booked fills, the trader releases the guard. It remembers the shard and
+wallet in its bounded retired-order index for up to 420 seconds. The
+executor keeps live correlation until the first reconciliation at least
+60 seconds later. This lets a stronger report from the other source start
+a fill hold and lets a trailing fill use the original order's watermarks.
+Retries preserve the highest quantity and resend a failed notification.
+
 The executor keeps the row active for late stream fills and reconciliation.
 It closes tracking on the first reconciliation after the deadline if the
 gap persists. Each process starts a fresh 420-second window when it
-recovers a gap. The trader uses the highest recorded terminal quantity
-for that order. Duplicate reports within a window do not extend it.
+recovers a gap. Both use the highest recorded terminal quantity for the
+same client order, shard and wallet. Venue IDs must agree when both
+are present. A lower or unavailable venue snapshot cannot erase that
+evidence. Duplicate reports and deferred corrections do not reset the
+deadline.
 
 An untracked cancel or an id-less fill discarded as a duplicate can leave
 the engine waiting the full 420 seconds. Both processes log an error on

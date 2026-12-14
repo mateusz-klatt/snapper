@@ -39,6 +39,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.trade_service import PositionProjection
 from snapper.config.app import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import FundingRateRow
@@ -7114,3 +7115,112 @@ def test_recovered_routes_survive_repeat_registration(monkeypatch: pytest.Monkey
     assert "terminal" not in coord._engines_by_pending_coid
     assert coord._find_engine_by_pending_client_order_id("terminal") is None
     assert engine.pending_client_order_id == "working"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instances", [1, 2])
+@pytest.mark.parametrize("booked", [0.0, 0.25])
+async def test_weak_terminal_route_survives_for_larger_report(
+    monkeypatch: pytest.MonkeyPatch, instances: int, booked: float
+) -> None:
+    """Recover a recently retired route without routing by instrument.
+
+    Given: A weak terminal releases order A and a different order B starts,
+    When: A larger terminal arrives through the partitioned broker,
+    Then: A waits for the remaining delta without displacing B or the other wallet.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    owner = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET)
+    coord.engines["owner"] = owner
+    coord._ownership = ShardOwnership(
+        instance_id=ShardOwnership._hash(owner._shard_key) % instances, instance_count=instances
+    )
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    coord._sync_fill_to_trade_service = AsyncMock()
+    assert coord._mark_order_in_flight(owner, "A")
+    owner.booked_by_order["A"] = Decimal(str(booked))
+    event = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="cancel-A",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="A",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+        cumulative_filled_quantity=booked or None,
+    )
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    assert not owner.order_in_flight
+    assert coord._mark_order_in_flight(owner, "B")
+    stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
+    await coord._dispatch_order_event(topic, stronger.publish_to(topic))
+    assert owner.pending_intents["A"].terminal_quantity == 0.5
+    assert coord._order_shard_wallets["A"] == WALLET
+    fill = _make_fill(client_order_id="A", last_size=0.5 - booked, status="partial")
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    assert set(owner.pending_intents) == {"B"}
+    assert "A" not in coord._order_shard_keys
+    weak_b = event.model_copy(update={"client_order_id": "B", "cumulative_filled_quantity": None})
+    await coord._dispatch_order_event(topic, weak_b.publish_to(topic))
+    with patch.object(trader_module, "time", wraps=time) as clock:
+        clock.monotonic.return_value = time.monotonic() + 421.0
+        late = stronger.model_copy(update={"client_order_id": "B"})
+        await coord._dispatch_order_event(topic, late.publish_to(topic))
+        assert not owner.order_in_flight
+        assert "B" not in coord._order_shard_keys
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["terminal", "fill", "order"])
+async def test_recovery_missing_venue_id_keeps_owned_evidence(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Allow an absent venue ID while preserving shard and wallet scope.
+
+    Given: A replayed fill and a confirmed cancel with one missing venue ID,
+    When: Recovery joins them by client ID, wallet and shard,
+    Then: It holds only for an outstanding delta and counts the booked fill once.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["owner"] = engine
+    fill = _make_fill(status="partial", size=0.25, last_size=0.25)
+    assert engine.apply_fill(fill)
+    engine.booked_by_order.clear()
+    row = coord._live_fill_event(fill, engine)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    repo.get_order_lifecycle_events.return_value = [
+        {**row, "exchange_order_id": None if missing == "fill" else "exec-456"},
+        {
+            **row,
+            "event_type": "order_terminal",
+            "exchange_order_id": "" if missing == "terminal" else "exec-456",
+            "cum_fill_size": 0.25 if missing == "fill" else 0.5,
+        },
+    ]
+    order = {
+        "client_order_id": fill.client_order_id,
+        "exchange_order_id": None if missing == "order" else "exec-456",
+        "exchange": "kraken",
+    }
+    coord._load_active_orders_for_recovery = AsyncMock(return_value=[order])
+    coord._recover_active_order_row = AsyncMock(
+        side_effect=lambda *_: coord._mark_order_in_flight(engine, fill.client_order_id)
+    )
+    await coord._recover_active_orders(datetime.now(UTC))
+    assert engine.booked_by_order[fill.client_order_id] == Decimal("0.25")
+    if missing == "fill":
+        assert not engine.order_in_flight
+        assert coord._find_engine_for_fill(fill) is engine
+        assert coord._recent_terminal_route(fill.client_order_id) is not None
+    else:
+        assert engine.pending_intents[fill.client_order_id].terminal_quantity == 0.5

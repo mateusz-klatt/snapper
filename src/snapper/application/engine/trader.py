@@ -80,6 +80,8 @@ from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
+from snapper.application.trade.terminal_evidence import highest_terminal
+from snapper.application.trade.terminal_evidence import scoped_order_events
 from snapper.application.trade.trade_service import FillProjection
 from snapper.application.trade.trade_service import PositionProjection
 from snapper.application.trade.trade_service import ShardState
@@ -96,6 +98,7 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
+from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionMode
 from snapper.core.types import ExecutionModeEnum
@@ -285,6 +288,15 @@ def _funding_charge(
 
 
 @dataclass(frozen=True)
+class _RetiredOrderRoute:
+    """Short-lived ownership evidence for a fill or a stronger terminal."""
+
+    expires_at: float
+    shard: str
+    wallet: str
+
+
+@dataclass(frozen=True)
 class SignalRoutingContext:
     """Parsed routing data for one signal delivery."""
 
@@ -459,7 +471,7 @@ class TraderCoordinator(RegisterableProcess):
         self._unowned_fill_scopes: set[tuple[str, str]] = set()
         self._checkpoint_recovered_shard_keys: set[str] = set()
         self._checkpoint_recovered_shard_wallets: dict[str, str] = {}
-        self._rearm_retired_cids: OrderedDict[str, None] = OrderedDict()
+        self._rearm_retired_cids: OrderedDict[str, _RetiredOrderRoute | None] = OrderedDict()
         self._wallet_short_to_id: dict[str, str] = {}
         self._unhealthy_executor_scopes: set[str] = set()
         self._venue_recovery_claims: dict[str, tuple[str, float, float]] = {}
@@ -837,6 +849,7 @@ class TraderCoordinator(RegisterableProcess):
         self.engines = _EngineRegistry(self._register_engine_for_lookup)
         self._order_shard_keys.clear()
         self._order_shard_wallets.clear()
+        self._rearm_retired_cids.clear()
         self._poisoned_client_order_ids.clear()
         self._scope_shard_keys.clear()
         self._legacy_scope_shard_keys.clear()
@@ -3458,32 +3471,18 @@ class TraderCoordinator(RegisterableProcess):
         engine = self._find_engine_by_pending_client_order_id(client_id)
         if engine is None:
             return
-        scoped = [
-            event
-            for event in events
-            if event["exchange_order_id"] == order["exchange_order_id"]
-            and event["shard_key"] == engine._shard_key
-            and event["wallet_public_id"] == engine.wallet_public_id
-        ]
+        scoped = scoped_order_events(order, events, engine._shard_key, engine.wallet_public_id)
         engine.booked_by_order[client_id] = max(
             engine.booked_by_order.get(client_id, Decimal(0)),
             self._recovered_order_booked_quantity(engine, scoped),
         )
-        quantity = max(
-            (
-                amount
-                for event in scoped
-                if event["event_type"] in ("order_terminal", "order_terminal_quantity")
-                and is_positive_finite(amount := event["cum_fill_size"])
-            ),
-            default=None,
-        )
-        if quantity is None:
+        terminal = highest_terminal(scoped)
+        if terminal is None or not is_positive_finite(quantity := terminal["cum_fill_size"]):
             return
         self._retire_rearmable_cid(client_id)
         if not engine.hold_terminal_fill(client_id, quantity):
             engine.clear_pending_intent(client_id)
-            self._forget_terminal_order_route(client_id)
+            self._retire_weak_order_route(client_id, ExecutionModeEnum.LIVE)
 
     @staticmethod
     def _recovered_order_booked_quantity(
@@ -4529,6 +4528,12 @@ class TraderCoordinator(RegisterableProcess):
             logger.debug(f"ZMQTrader: Ignoring orders.events message type={msg.type} on {topic}")
             return
         client_order_id = msg.client_order_id
+        retired = (
+            None if isinstance(msg, OrderData) else self._recent_terminal_route(client_order_id)
+        )
+        owned_shard_key = self._order_shard_keys.get(client_order_id) or (
+            retired.shard if retired else None
+        )
         if self._ownership is not None and self._ownership.instance_count > 1:
             if not client_order_id:
                 logger.debug(
@@ -4537,7 +4542,7 @@ class TraderCoordinator(RegisterableProcess):
                     topic,
                 )
                 return
-            if client_order_id not in self._order_shard_keys:
+            if not owned_shard_key:
                 logger.debug(
                     "ZMQTrader: dropping venue event with unknown client_order_id "
                     "under N>1 partitioning: cid={}, topic={}",
@@ -4545,12 +4550,7 @@ class TraderCoordinator(RegisterableProcess):
                     topic,
                 )
                 return
-        if (
-            self._ownership is not None
-            and client_order_id
-            and client_order_id in self._order_shard_keys
-        ):
-            owned_shard_key = self._order_shard_keys[client_order_id]
+        if self._ownership is not None and client_order_id and owned_shard_key:
             if not self._ownership.owns(owned_shard_key):
                 logger.debug(
                     "ZMQTrader: dropping venue event for foreign shard: cid={}, shard={}",
@@ -4564,6 +4564,14 @@ class TraderCoordinator(RegisterableProcess):
             await self._handle_order_status(topic, msg)
         else:
             await self._handle_order_event(topic, msg)
+
+    def _recent_terminal_route(self, client_id: str) -> _RetiredOrderRoute | None:
+        """Look up a recently released terminal in the bounded retired-order index."""
+        route = self._rearm_retired_cids.get(client_id)
+        if route is not None and time.monotonic() >= route.expires_at:
+            self._rearm_retired_cids[client_id] = None
+            return None
+        return route
 
     def _find_engine_for_fill(
         self, fill: ExecutionData | OrderEventData
@@ -4636,12 +4644,14 @@ class TraderCoordinator(RegisterableProcess):
             return exact_match
         if mapped_shard is not None:
             return self._find_engine_by_mapped_shard(fill, mapped_shard)
+        if retired := self._recent_terminal_route(fill.client_order_id):
+            return self._find_engine_by_mapped_shard(fill, retired.shard, retired.wallet)
         if isinstance(fill, OrderEventData):
             return None
         return self._find_engine_by_fill_scope(fill)
 
     def _find_engine_by_mapped_shard(
-        self, fill: ExecutionData | OrderEventData, mapped_shard: str
+        self, fill: ExecutionData | OrderEventData, mapped_shard: str, retired_wallet: str = ""
     ) -> TradingEngineService | None:
         """Resolve a dispatched-shard mapping to exactly one wallet-verified engine.
 
@@ -4659,7 +4669,7 @@ class TraderCoordinator(RegisterableProcess):
         ownership still fails global certification. A lost fill is recoverable
         by reconciliation, a mis-applied fill corrupts a position.
         """
-        mapping_wallet = self._order_wallet_map().get(fill.client_order_id, "")
+        mapping_wallet = retired_wallet or self._order_wallet_map().get(fill.client_order_id, "")
         fill_wallet = fill.wallet_public_id or ""
         if fill_wallet and mapping_wallet and fill_wallet != mapping_wallet:
             logger.error(
@@ -5090,7 +5100,7 @@ class TraderCoordinator(RegisterableProcess):
         """
         if not client_order_id:
             return
-        self._rearm_retired_cids[client_order_id] = None
+        self._rearm_retired_cids.setdefault(client_order_id, None)
         while len(self._rearm_retired_cids) > _REARM_RETIRED_CIDS_MAX:
             self._rearm_retired_cids.popitem(last=False)
 
@@ -5227,6 +5237,11 @@ class TraderCoordinator(RegisterableProcess):
             event.exchange != ExchangeEnum.PAPER
             and engine.hold_terminal_fill(client_id, event.cumulative_filled_quantity) is True
         ):
+            if self._recent_terminal_route(client_id):
+                self._register_order_shard_key(
+                    client_id, engine._shard_key, engine.wallet_public_id
+                )
+                self._rearm_retired_cids[client_id] = None
             return True
         if engine.clear_pending_intent(client_id):
             logger.info(
@@ -5930,7 +5945,17 @@ class TraderCoordinator(RegisterableProcess):
         }
         self.trade_service.apply_venue_event(venue_event)
         if not route_held:
-            self._forget_terminal_order_route(order_event.client_order_id)
+            self._retire_weak_order_route(order_event.client_order_id, mode)
+
+    def _retire_weak_order_route(self, client_id: str, mode: ExecutionMode) -> None:
+        """Release active routing while keeping a bounded hint for a stronger report."""
+        if mode == ExecutionModeEnum.LIVE and client_id in self._order_shard_keys:
+            self._rearm_retired_cids[client_id] = _RetiredOrderRoute(
+                time.monotonic() + TERMINAL_FILL_TIMEOUT_SECONDS,
+                self._order_shard_keys[client_id],
+                self._order_wallet_map().get(client_id, ""),
+            )
+        self._forget_terminal_order_route(client_id)
 
     def _forget_terminal_order_route(self, client_order_id: str) -> None:
         """Retire the terminal order's routing and wallet attribution together."""
