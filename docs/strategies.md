@@ -645,9 +645,11 @@ self-contained `market` snapshot (SMA 20/50, Wilder RSI 14, 1-bar and
 computed from the trailing 200 complete persisted bars bounded at the
 trigger window; `null` market fields mean that indicator is still
 warming up. A sibling `macro` snapshot reads complete persisted 1m
-`kraken_equities` candles for the configured CME equity-index contract
-at the same consult-time `as_of` anchor. It carries exactly `symbol`,
-`as_of`, `age_minutes`, `session`, `change_1h_pct`,
+`kraken_equities` candles for the selected CME equity-index contract,
+read at the consult time. The section is omitted when the newest candle is
+from before the last session while CME is closed, or from before the
+previous session while it is open. It carries exactly
+`symbol`, `as_of` (the time of the newest candle), `age_minutes`, `session`, `change_1h_pct`,
 `change_since_session_open_pct`, and `realized_vol_24h_pct`, with a
 presence-only `stale: true` field on an incident. The percentage fields
 compare the latest complete print with the print at least one hour
@@ -677,7 +679,7 @@ affected section and never prevents the consult.
 | `ai_review_strategy_public_id` | `""` | Stable UUID7 identifying this strategy instance; seeded-once (minted fill-if-empty), never label-resolved. |
 | `ai_review_deadline_seconds` | `25` | Per-round decision deadline, bounded `[5, 300]`. |
 | `heartbeat_signal_strength` | `0.0` | Approved-round emit strength, bounded `[0.0, 1.0]`; `0.0` = target-flat. |
-| `macro_contract_symbol` | `"MNQU6-CME"` | Native quarterly CME contract used for the macro snapshot. The default is the September 2026 Micro Nasdaq-100 future; update this parameter during the operator's quarterly contract roll. |
+| `macro_contract_symbol` | `"MNQ"` | CME product root or full contract symbol used for the macro snapshot. A root follows the quarterly contracts automatically; a full symbol such as `MNQH7-CME` pins one contract and never rolls. |
 | `macro_stale_after_minutes` | `10.0` | Maximum healthy age for the newest complete 1m candle while CME is open. Exceeding it marks the session halted and suppresses derived values; scheduled closures are exempt. |
 
 ```python
