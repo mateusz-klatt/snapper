@@ -13,14 +13,31 @@ from typing import Any
 from uuid import uuid7
 
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
 from snapper.interface.websocket.schemas import HealthStatus
+from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.topics.builders import heartbeat_topic_from_component
+from snapper.strategies.missing_candles import MissingCandle
+from snapper.strategies.missing_candles import MissingCandleTracker
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_missing_candle(
+    status: HealthStatus, meta: JsonObject, missing: MissingCandle | None
+) -> HealthStatus:
+    """Flag overdue candles on a healthy heartbeat with no degradation metadata."""
+    if missing is None or status != HealthStatusEnum.HEALTHY:
+        return status
+    if DEGRADED_CODE_META_KEY in meta or DEGRADED_REASON_META_KEY in meta:
+        return status
+    meta[DEGRADED_CODE_META_KEY] = DEGRADED_MISSING_CLOSED_CANDLE
+    meta[DEGRADED_REASON_META_KEY] = missing.reason
+    return HealthStatusEnum.WARNING
 
 
 class StrategyHealthMonitor:
@@ -89,6 +106,7 @@ class StrategyHealthMonitor:
             Complete heartbeat data with provenance set.
         """
         tracker = self.strategy.msg_publisher.tracker if self.strategy.msg_publisher else None
+        now = datetime.now(UTC)
         status = self.classify_health_status(lag_ms)
         meta: JsonObject = {
             "inputs": self.strategy.inputs,
@@ -103,9 +121,12 @@ class StrategyHealthMonitor:
             meta[DEGRADED_CODE_META_KEY] = self.strategy.degraded_code
             if status == HealthStatusEnum.HEALTHY:
                 status = HealthStatusEnum.WARNING
+        candles: MissingCandleTracker | None = self.strategy._missing_candles
+        missing = candles.overdue(now) if candles is not None and self.strategy._running else None
+        status = _apply_missing_candle(status, meta, missing)
         return HeartbeatData(
             public_id=str(uuid7()),
-            timestamp=datetime.now(UTC),
+            timestamp=now,
             session_id=tracker.session_id if tracker else "",
             sequence_id=tracker.next_sequence(topic) if tracker else 0,
             component=f"strategy.{self.strategy.name}",
@@ -114,6 +135,18 @@ class StrategyHealthMonitor:
             lag_ms=lag_ms,
             meta=meta,
         )
+
+    async def _publish_heartbeat(self, topic: str, lag_ms: int) -> None:
+        """Credit all active gaps after successfully publishing the missing-candle code."""
+        message = self.build_heartbeat_envelope(lag_ms, topic)
+        publisher: MessagePublisher | None = self.strategy.msg_publisher
+        if publisher is None:
+            return
+        candles: MissingCandleTracker | None = self.strategy._missing_candles
+        await publisher.send(topic, message)
+        code = message.meta.get(DEGRADED_CODE_META_KEY)
+        if candles is not None and code == DEGRADED_MISSING_CLOSED_CANDLE:
+            candles.mark_reported()
 
     async def heartbeat_loop(self) -> None:
         """Background loop for emitting strategy heartbeats."""
@@ -126,9 +159,7 @@ class StrategyHealthMonitor:
                     lag_ms = int((time.time() - self.strategy.last_data_timestamp) * 1000)
                     component = f"strategy.{self.strategy.name}"
                     hb_topic = heartbeat_topic_from_component(component)
-                    hb_msg = self.build_heartbeat_envelope(lag_ms, hb_topic)
-                    if self.strategy.msg_publisher:
-                        await self.strategy.msg_publisher.send(hb_topic, hb_msg)
+                    await self._publish_heartbeat(hb_topic, lag_ms)
                 except Exception as e:
                     logger.exception(f"Strategy {self.strategy.name}: Heartbeat error: {e}")
         except asyncio.CancelledError:
