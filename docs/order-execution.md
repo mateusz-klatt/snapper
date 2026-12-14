@@ -227,9 +227,10 @@ override this preference. Manual and plan orders keep the venue default.
 For ordinary spot orders, including manual and plan orders, Snapper books a
 streamed quote fee in the quote currency. It uses the USD equivalent when
 Kraken charges the traded coin or splits the fee across assets. After a
-publish failure, restart or adoption, reconciliation retries recorded fills
-with their original execution IDs and fees before correcting any remaining
-quantity.
+publish failure, restart or adoption, the executor retries recorded fills
+in order before publishing a later stream fill or correcting a gap. Each
+retry keeps the recorded execution ID, fee amount and fee currency, even
+when a cumulative fee adjustment is tiny or zero.
 
 **Known limitation for missing trades.** The Kraken spot order snapshot
 reports a cumulative commission. The native adapter infers its currency
