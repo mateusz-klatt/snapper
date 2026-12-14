@@ -556,7 +556,7 @@ async def test_deferred_reduction_rechecks_command_before_send(
     assert (await _command(halt_repo, command.public_id)).status == status
 
 
-@pytest.mark.parametrize("change", ["replaced", "unreadable", "during_mode_read"])
+@pytest.mark.parametrize("change", ["replaced", "unreadable"])
 async def test_deferred_reduction_requires_current_pending_and_command(
     halt_repo: SQLAlchemyRepository,
     executor: _HaltExecutor,
@@ -577,15 +577,8 @@ async def test_deferred_reduction_requires_current_pending_and_command(
     assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
     replacement = PendingOrderState(request=order)
 
-    async def read_mode() -> str:
-        """Simulate adoption while the executor waits for the interlock."""
-        executor.pending_orders["order"] = replacement
-        return "enabled"
-
     if change == "replaced":
         executor.pending_orders["order"] = replacement
-    elif change == "during_mode_read":
-        monkeypatch.setattr(executor, "_read_live_trading_mode", read_mode)
     else:
         monkeypatch.setattr(
             halt_repo,
@@ -596,6 +589,109 @@ async def test_deferred_reduction_requires_current_pending_and_command(
     venue.create_order.assert_not_awaited()
     publish.assert_not_awaited()
     assert executor.pending_orders.get("order") is (None if change == "unreadable" else replacement)
+
+
+@pytest.mark.parametrize("mode", ["enabled", "halted", "reduce_only", "unavailable"])
+async def test_deferred_reduction_adopted_during_mode_read(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Keep the reconciler's order intact for every interlock result.
+
+    Given: The executor deferred a dispatched reduction.
+    When: Reconciliation adopts its venue order while the mode read yields.
+    Then: The old retry neither submits nor records or publishes a refusal.
+    """
+    command = halt_order("order", status="dispatched", age=timedelta(0))
+    order = await _queued(halt_repo, command)
+    executor.pending_orders["order"] = PendingOrderState(request=order)
+    replacement = PendingOrderState(request=order, exchange_order_id="venue-order")
+    publish = AsyncMock(return_value=True)
+
+    async def read_mode() -> str:
+        """Adopt the venue order before returning the durable mode."""
+        executor.pending_orders["order"] = replacement
+        executor.client_by_exchange["venue-order"] = "order"
+        return base_module._LIVE_TRADING_UNAVAILABLE if mode == "unavailable" else mode
+
+    monkeypatch.setattr(executor, "_publish_order_status", publish)
+    monkeypatch.setattr(executor, "_read_live_trading_mode", read_mode)
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    await _drain(executor)
+    venue.create_order.assert_not_awaited()
+    assert not await halt_repo.has_venue_event("order", "order_interlock_blocked")
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+    publish.assert_not_awaited()
+    assert executor.pending_orders["order"] is replacement
+    assert executor.client_by_exchange["venue-order"] == "order"
+
+
+async def test_deferred_reduction_cancelled_during_mode_read(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revalidate the command after reading the interlock.
+
+    Given: The retry has seen a dispatched command and still owns the frame.
+    When: Another writer commits cancellation during an enabled mode read.
+    Then: The retry releases the old frame and leaves the cancellation intact.
+    """
+    command = halt_order("order", status="dispatched", age=timedelta(0))
+    order = await _queued(halt_repo, command)
+    executor.pending_orders["order"] = PendingOrderState(request=order)
+
+    async def read_mode() -> str:
+        """Commit a terminal revision before the last submit check."""
+        assert await halt_repo.update_trade_command_status(
+            command.public_id, "cancelled", datetime.now(UTC), str(uuid7()), 1
+        )
+        return "enabled"
+
+    monkeypatch.setattr(executor, "_read_live_trading_mode", read_mode)
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    await _drain(executor)
+    venue.create_order.assert_not_awaited()
+    assert (await _command(halt_repo, command.public_id)).status == "cancelled"
+    assert "order" not in executor.pending_orders
+
+
+async def test_deferred_reduction_adopted_during_final_status_read(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the replacement even when adoption races the last durable lookup.
+
+    Given: The interlock has enabled a deferred order.
+    When: Reconciliation adopts the order during the final command read.
+    Then: The old frame cannot submit or remove the adopted order.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    executor.pending_orders["order"] = PendingOrderState(request=order)
+    replacement = PendingOrderState(request=order, exchange_order_id="venue-order")
+    lookup = halt_repo.get_active_create_command_by_client_order_id
+
+    async def adopt(client_id: str, exchange: str) -> TradeCommandRow | None:
+        """Replace ownership before returning an otherwise sendable command."""
+        executor.pending_orders[client_id] = replacement
+        return await lookup(client_id, exchange)
+
+    async def read_mode() -> str:
+        """Let the next command read race adoption."""
+        monkeypatch.setattr(halt_repo, "get_active_create_command_by_client_order_id", adopt)
+        return "enabled"
+
+    monkeypatch.setattr(executor, "_read_live_trading_mode", read_mode)
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    await _drain(executor)
+    venue.create_order.assert_not_awaited()
+    assert executor.pending_orders["order"] is replacement
 
 
 @pytest.mark.parametrize("gate", ["_reject_if_stale", "_is_live_trading_interlocked"])

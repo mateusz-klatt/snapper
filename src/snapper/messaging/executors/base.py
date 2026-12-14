@@ -2755,22 +2755,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning("Cannot verify deferred reduction {}: {}", client_id, type(exc).__name__)
             return False
 
+    async def _owns_sendable_reduction(self, client_id: str, pending: PendingOrderState) -> bool:
+        """Retire a stale command only while its original retry still owns the frame."""
+        sendable = await self._deferred_command_sendable(client_id)
+        if self.pending_orders.get(client_id) is not pending:
+            return False
+        if not sendable:
+            self._forget_pending_order(client_id)
+        return sendable
+
     async def _retry_deferred_reduction(
         self, order: OrderRequestData, pending: PendingOrderState
     ) -> None:
         """Retry only our own held frame and preserve any replacement from adoption."""
         await asyncio.sleep(_LIVE_HALT_RETRY_DELAY_S)
         client_id = order.client_order_id
-        sendable = await self._deferred_command_sendable(client_id)
-        if self.pending_orders.get(client_id) is not pending:
+        if not await self._owns_sendable_reduction(client_id, pending):
             return
-        if not sendable or await self._reject_if_stale(order):
+        if await self._reject_if_stale(order):
             if self.pending_orders.get(client_id) is pending:
                 self._forget_pending_order(client_id)
             return
-        if await self._is_live_trading_interlocked(order, self._get_exchange_name()):
+        if await self._is_live_trading_interlocked(order, self._get_exchange_name(), pending):
             return
-        if self.pending_orders.get(client_id) is pending:
+        if await self._owns_sendable_reduction(client_id, pending):
             await self._submit_checked_order(order)
 
     async def _enforce_live_halt_at_venue(self, client: ExchangeClientBase) -> None:
@@ -3130,7 +3138,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return _LIVE_TRADING_UNAVAILABLE
 
     async def _is_live_trading_interlocked(
-        self, order: OrderRequestData, exchange_name: str
+        self, order: OrderRequestData, exchange_name: str, pending: PendingOrderState | None = None
     ) -> bool:
         """Gate a submit on the durable live-trading interlock.
 
@@ -3150,13 +3158,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             order: The incoming submit.
             exchange_name: This executor's venue.
+            pending: Original frame for a deferred retry. Adoption supersedes the retry.
 
         Returns:
-            True when the submit was blocked and disposed of.
+            True when the submit was blocked or the retry lost ownership.
         """
         if exchange_name == ExchangeEnum.PAPER:
             return False
         mode = await self._read_live_trading_mode()
+        if pending is not None and self.pending_orders.get(order.client_order_id) is not pending:
+            return True
         if mode == _LIVE_TRADING_ENABLED:
             return False
         reason = _INTERLOCK_REASON_BY_MODE.get(mode, _INTERLOCK_REASON_MODE_UNAVAILABLE)
