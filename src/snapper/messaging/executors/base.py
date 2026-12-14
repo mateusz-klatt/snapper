@@ -2728,7 +2728,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return False
         pending.live_halt_deferrals += 1
-        task = asyncio.create_task(self._retry_deferred_reduction(order))
+        task = asyncio.create_task(self._retry_deferred_reduction(order, pending))
         self._live_halt_retry_tasks.add(task)
         task.add_done_callback(self._live_halt_retry_tasks.discard)
         logger.warning(
@@ -2737,13 +2737,40 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         return True
 
-    async def _retry_deferred_reduction(self, order: OrderRequestData) -> None:
-        """Repeat every pre-submit check for a held reduction, then submit it."""
+    async def _deferred_command_sendable(self, client_id: str) -> bool:
+        """Only retry an unacknowledged command still awaiting its first submit."""
+        try:
+            async with asyncio.timeout(_LIVE_TRADING_MODE_READ_TIMEOUT_S):
+                command = (
+                    await self._require_repository().get_active_create_command_by_client_order_id(
+                        client_id, self._get_exchange_name()
+                    )
+                )
+            return command is not None and command["status"] in (
+                TradeCommandStatusEnum.CREATED.value,
+                TradeCommandStatusEnum.DISPATCHED.value,
+                TradeCommandStatusEnum.DIRECT_DISPATCHED.value,
+            )
+        except Exception as exc:
+            logger.warning("Cannot verify deferred reduction {}: {}", client_id, type(exc).__name__)
+            return False
+
+    async def _retry_deferred_reduction(
+        self, order: OrderRequestData, pending: PendingOrderState
+    ) -> None:
+        """Retry only our own held frame and preserve any replacement from adoption."""
         await asyncio.sleep(_LIVE_HALT_RETRY_DELAY_S)
-        if await self._reject_if_stale(order):
-            self._forget_pending_order(order.client_order_id)
+        client_id = order.client_order_id
+        sendable = await self._deferred_command_sendable(client_id)
+        if self.pending_orders.get(client_id) is not pending:
             return
-        if not await self._is_live_trading_interlocked(order, self._get_exchange_name()):
+        if not sendable or await self._reject_if_stale(order):
+            if self.pending_orders.get(client_id) is pending:
+                self._forget_pending_order(client_id)
+            return
+        if await self._is_live_trading_interlocked(order, self._get_exchange_name()):
+            return
+        if self.pending_orders.get(client_id) is pending:
             await self._submit_checked_order(order)
 
     async def _enforce_live_halt_at_venue(self, client: ExchangeClientBase) -> None:

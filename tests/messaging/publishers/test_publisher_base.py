@@ -67,6 +67,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers.base import _CANDLE_FLUSH_INTERVAL_S
+from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
 from snapper.messaging.publishers.base import _DARK_FEED_EXIT_CEILING_S
 from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
@@ -10318,7 +10319,9 @@ async def test_candle_repair_loop_logs_and_survives_errors(
     monkeypatch.setattr(
         "snapper.messaging.publishers.base.asyncio.sleep", AsyncMock(return_value=None)
     )
+    pub._candle_repair_backlog = True
     await pub._candle_repair_loop(ExchangeEnum.KRAKEN)
+    assert not pub._candle_repair_backlog
     pub._run_due_candle_repairs.assert_awaited_once()
 
 
@@ -12229,6 +12232,35 @@ def _publisher_with_due_candle_repair() -> tuple[DummyPublisher, _CandleRepairKe
     pub._set_pending_candle_repair(key, _PendingCandleRepair(required_sequence=1))
     pub._committed_candle_write_sequences.add(1)
     return pub, key
+
+
+@pytest.mark.asyncio
+async def test_shutdown_attempts_all_due_repair_batches_once() -> None:
+    """The drain walks the full ready snapshot even when one repair fails.
+
+    Given: More ready groups than one batch and one future lock retry.
+    When: The stopped publisher drains its candle repairs.
+    Then: Every ready group is attempted once and the future retry stays pending.
+    """
+    publisher, first = _publisher_with_due_candle_repair()
+    aggregator = cast(CandleAggregator, publisher._candle_aggregator)
+    keys = [first]
+    for index in range(_CANDLE_REPAIR_MAX_CONCURRENCY + 1):
+        symbol = f"SYMBOL-{index}"
+        key = _CandleRepairKey(symbol, first.timeframe, first.window_begin)
+        aggregator._closed_window[(symbol, key.timeframe)] = int(key.window_begin.timestamp())
+        publisher._set_pending_candle_repair(key, _PendingCandleRepair(required_sequence=1))
+        keys.append(key)
+    future = keys.pop()
+    publisher._pending_candle_repairs[future].retry_at = monotonic() + 60
+    repair = AsyncMock(side_effect=[False, *([True] * (len(keys) - 1))])
+    publisher._repair_candle_key = repair
+
+    await publisher._drain_candle_repairs_on_shutdown(ExchangeEnum.KRAKEN)
+
+    assert [call.args[0] for call in repair.await_args_list] == keys
+    assert list(publisher._pending_candle_repairs) == [first, future]
+    assert publisher._pending_candle_repairs[first].attempts == 1
 
 
 @pytest.mark.asyncio

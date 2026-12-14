@@ -20,6 +20,7 @@ from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
+from snapper.core.live_halt_risk import LIVE_HALT_UNFENCED_VENUE
 from snapper.data.models import Instrument
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
@@ -416,7 +417,7 @@ async def test_oneshot_exit_retries_until_its_reduction_is_proven(
         assert refusal.await_args.args[1].instrument_public_id == instrument_id
     assert refused.handled and refused.client_order_id is None
     row = await _row(repo)
-    if code == LIVE_HALT_LATCHED:
+    if code in (LIVE_HALT_LATCHED, LIVE_HALT_UNFENCED_VENUE):
         assert (row.outcome, row.incident_reason) == ("incident", code)
         return
     assert (row.phase, row.sell_signal_public_id) == ("buy_filled", None)

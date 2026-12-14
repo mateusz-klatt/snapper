@@ -5109,8 +5109,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         ccxt_symbol = ccxt_order.get("symbol")
         native_symbol = ccxt_to_native(ccxt_symbol) if ccxt_symbol else ""
+        info = ccxt_order.get("info")
         return ExchangeOrderSnapshot(
             id=ccxt_order["id"],
+            reduce_only=ccxt_order.get("reduceOnly") is True
+            or (isinstance(info, dict) and info.get("reduce_only") is True),
             client_order_id=ccxt_order.get("clientOrderId"),
             symbol=native_symbol,
             side=_CCXT_SIDE_MAP.get(ccxt_order.get("side", ""), OrderSideEnum.BUY),

@@ -1,8 +1,8 @@
 """Trading engine service module.
 
 This module provides the core trading execution logic through TradingEngineService.
-Each engine instance manages a single instrument, handling position entry/exit,
-stop-loss logic, fee calculation, and order publication to ZMQ.
+Each engine instance manages a single instrument, executing strategy entry and exit
+signals, calculating fees, and publishing orders to ZMQ.
 """
 
 import datetime as dt
@@ -14,7 +14,6 @@ from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
 from math import isfinite
-from math import ulp
 from typing import Final
 from typing import TypedDict
 from typing import Unpack
@@ -51,6 +50,8 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.partitioning import ShardOwnership
@@ -214,19 +215,6 @@ class _OrderIdentity:
 _LIVE_DECIMAL_CONTEXT = Context(prec=650)
 """Enough precision to add and subtract any two finite Float operands exactly."""
 
-_FLOAT_NOISE_MAX_ULPS = 8
-"""Largest float-summation error of a position, in units in the last place.
-
-Every fill adds at most half a unit.
-"""
-
-_FLOAT_NOISE_MAX = Decimal("5e-11")
-"""Absolute ceiling for float noise, half of the tenth decimal.
-
-Kraken keeps spot balances to at most ten decimals, so a larger difference can
-be a real remainder however big the position is.
-"""
-
 
 def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
     """Floor a base-asset quantity to whole lots with exact decimal arithmetic."""
@@ -304,13 +292,13 @@ class TradingEngineService:
     Manages the complete trading lifecycle for one symbol including:
     - Position tracking (entry price, quantity)
     - Risk-based position sizing
-    - Stop-loss execution
     - Order publishing to ZMQ execution topic
     - Mark-to-market equity calculation
 
     Each TraderCoordinator creates one TradingEngineService per active symbol.
     The engine consumes strategy signals and translates them into concrete
-    order requests.
+    order requests. Each strategy owns its exit decisions. The engine places no
+    protective stop.
 
     Attributes:
         instrument: Symbol being traded (e.g., "BTC-USD").
@@ -761,65 +749,6 @@ class TradingEngineService:
         logger.debug({"equity": equity, "peak": self.peak_equity})
         return equity
 
-    async def _maybe_stop(self, last_close: float, prev_close: float | None = None) -> bool:
-        """Check and execute stop-loss if triggered.
-
-        Monitors position against stop-loss threshold:
-        - Long: triggers when price drops below entry by stop_pct
-        - Short: triggers when price rises above entry by stop_pct
-        - Fast move detection from previous close in both directions
-
-        Args:
-            last_close: Current market price.
-            prev_close: Previous bar's close price for fast-move detection.
-
-        Returns:
-            True if stop-loss was triggered and position closed, False otherwise.
-        """
-        if abs(self.position_qty) < 1e-12:
-            return False
-        if self.order_in_flight:
-            return False
-        stop_ref = self.entry_price
-        if stop_ref is None:
-            pos = self.portfolio.positions.get(self.instrument)
-            stop_ref = pos.average_price if pos and pos.quantity != 0 else None
-        stop_pct = self.risk.stop_pct()
-        if self.position_qty > 0:
-            trigger_ref = stop_ref is not None and last_close <= stop_ref * (1 - stop_pct)
-            trigger_fast = prev_close is not None and last_close <= prev_close * (1 - stop_pct)
-            stop_side = TradeSideEnum.SELL
-        else:
-            trigger_ref = stop_ref is not None and last_close >= stop_ref * (1 + stop_pct)
-            trigger_fast = prev_close is not None and last_close >= prev_close * (1 + stop_pct)
-            stop_side = TradeSideEnum.BUY
-        if trigger_ref or trigger_fast:
-            return await self._dispatch_stop(stop_side, last_close)
-        return False
-
-    async def _dispatch_stop(self, side: TradeSide, price: float) -> bool:
-        """Send the stop in base units, respecting the futures submission gate."""
-        size: float | Decimal = abs(self.position_qty)
-        if self.exchange == ExchangeEnum.KRAKEN_FUTURES:
-            base_position = self._live_position_in_base(self.position_qty, Decimal(0), None)
-            if base_position is None or self._refuse_disabled_futures_submit(
-                abs(base_position), None
-            ):
-                return False
-            size = abs(base_position)
-        dispatch = await self._send_order(
-            side=side,
-            size=size,
-            price=price,
-            reason="engine-stop",
-            leverage=self.cfg.leverage,
-            reduce_only=venue_supports_reduce_only(self.exchange, leverage=self.cfg.leverage),
-        )
-        if dispatch is None:
-            return False
-        self._record_order_dispatch(dispatch)
-        return True
-
     async def _insert_strategy_trade_command(
         self,
         submission: TradeCommandSubmission,
@@ -962,7 +891,7 @@ class TradingEngineService:
         """Record the sizing decision and full strategy wallet context."""
         logger.error(
             "Live strategy order refused: strategy={} instrument={} qty={} order_base_qty={} cap={} wallet={} reason={}",
-            policy.strategy_name if policy else self._strategy_tag or "engine-stop",
+            policy.strategy_name if policy else self._strategy_tag or "unknown",
             self.instrument,
             qty,
             policy.order_base_qty if policy else None,
@@ -1087,6 +1016,7 @@ class TradingEngineService:
         *,
         requires_order_qty: bool = True,
         allow_over_cap_close: bool = False,
+        floor_contracts: bool = False,
     ) -> _LiveQuantity | None:
         """Snap or convert once and admit the exact quantity that will be serialized."""
         resolved, code, message = self._resolve_live_spec()
@@ -1095,6 +1025,8 @@ class TradingEngineService:
             self._log_live_refusal(policy, quantity, message)
             return None
         if resolved.is_contracts:
+            if floor_contracts:
+                quantity = _snap_live_quantity(quantity, resolved.lot * resolved.contract_size)
             return self._prepare_futures_contract_quantity(
                 quantity,
                 resolved,
@@ -1184,7 +1116,7 @@ class TradingEngineService:
         )
         try:
             return await workflow.refuse_oneshot_signal(self._repository, refusal)
-        except (ShardOwnershipError, RoundtripStoreError):
+        except ShardOwnershipError, RoundtripStoreError:
             return False
 
     async def _over_cap_close_is_exempt(
@@ -1316,11 +1248,14 @@ class TradingEngineService:
                     return None
             notional = await self._quote_oneshot_notional(side, quantity, policy, limit_price)
         except CapsViolationError as exc:
+            reason = exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation"
             await self.refuse_claimed_oneshot_signal(
                 policy,
                 provenance.signal_public_id,
-                exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation",
+                reason,
             )
+            if side == TradeSideEnum.SELL and reason in LIVE_HALT_RETRYABLE_CODES:
+                return None
             raise
         result = await self._admit_oneshot_order(side, quantity, price, options, notional)
         if result is None or not result.handled or result.client_order_id is None:
@@ -1598,6 +1533,7 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None = None,
         *,
         allow_over_cap_close: bool = False,
+        max_close_base_qty: Decimal | None = None,
     ) -> PreparedStrategyOrder | None:
         """Size a strategy order and check live admission before group creation.
 
@@ -1606,6 +1542,8 @@ class TradingEngineService:
             current_price: Reference price for risk sizing.
             policy: Persisted live strategy cap and identity, when applicable.
             allow_over_cap_close: Whether to defer the strategy cap to durable proof.
+            max_close_base_qty: Maximum base quantity for a live long close.
+                Paper accepts and ignores it.
 
         Returns:
             A prepared order if the target warrants an eligible submission.
@@ -1620,7 +1558,9 @@ class TradingEngineService:
             return None
         if self.exchange == ExchangeEnum.PAPER:
             return self._prepare_paper_order(float(desired_units), current_price)
-        return self._prepare_live_order(desired_units, current_price, policy, allow_over_cap_close)
+        return self._prepare_live_order(
+            desired_units, current_price, policy, allow_over_cap_close, max_close_base_qty
+        )
 
     def _prepare_paper_order(
         self, desired_units: float, current_price: float
@@ -1756,12 +1696,35 @@ class TradingEngineService:
         self._log_live_refusal(policy, Decimal("NaN"), "invalid live sizing inputs")
         return None
 
+    def _bound_live_close(
+        self,
+        closing: Decimal,
+        target: Decimal,
+        maximum: Decimal | None,
+        policy: LiveStrategyOrderPolicy | None,
+    ) -> Decimal | None:
+        """Apply a valid ceiling to a long flatten or report invalid use."""
+        if maximum is None:
+            return closing
+        if target != 0:
+            reason = "close-maximum-requires-flat-target"
+        elif self.position_qty < 0:
+            reason = "close-maximum-requires-long"
+        elif not maximum.is_finite() or maximum <= 0:
+            reason = "invalid-close-maximum"
+        else:
+            return min(closing, maximum)
+        self.last_sizing_refusal_reason = reason
+        self._log_live_refusal(policy, maximum, reason)
+        return None
+
     def _prepare_live_order(
         self,
         desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None,
         allow_over_cap_close: bool,
+        max_close_base_qty: Decimal | None,
     ) -> PreparedStrategyOrder | None:
         """Combine the closing and cash-limited opening quantities before lot snapping."""
         desired_decimal = self._resolve_live_target_decimal(desired_units, current_price, policy)
@@ -1775,10 +1738,15 @@ class TradingEngineService:
             equity = self.portfolio.cash + float(exact_position) * current_price
             peak = max(self.peak_equity, equity)
             delta = desired_decimal - exact_position
+            requested_close, opening = _split_live_delta(exact_position, delta)
+            closing = self._bound_live_close(
+                requested_close, desired_decimal, max_close_base_qty, policy
+            )
+            if closing is None:
+                return None
             if abs(delta) < Decimal("1e-12"):
                 self.last_sizing_refusal_reason = "target-reached"
                 return None
-            closing, opening = _split_live_delta(exact_position, delta)
             admitted_opening = self._admit_live_opening(
                 abs(desired_decimal), closing, opening, policy
             )
@@ -1795,6 +1763,7 @@ class TradingEngineService:
                 policy,
                 requires_order_qty=opening > 0,
                 allow_over_cap_close=allow_over_cap_close,
+                floor_contracts=max_close_base_qty is not None,
             )
         if size is None or self._refuse_disabled_futures_submit(size.base_amount, policy):
             return None
@@ -1839,8 +1808,7 @@ class TradingEngineService:
         nearest = (projected / lot).to_integral_value() * lot
         if policy is not None and policy.registry_name == "oneshot_roundtrip":
             return nearest if projection_matches(projected, nearest) else projected
-        noise = min(Decimal(ulp(float(nearest))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
-        return nearest if abs(projected - nearest) <= noise else projected
+        return nearest if within_close_noise(projected, nearest) else projected
 
     async def execute_desired_units(
         self,
@@ -1932,9 +1900,12 @@ async def prepare_configured_strategy_order(
     desired_units: float | Decimal,
     current_price: float,
     policy: LiveStrategyOrderPolicy | None,
+    max_close_base_qty: Decimal | None = None,
 ) -> PreparedStrategyOrder | None:
     """Reconsider a strategy cap refusal only under the current durable opt-in."""
-    prepared = engine.prepare_desired_units(desired_units, current_price, policy)
+    prepared = engine.prepare_desired_units(
+        desired_units, current_price, policy, max_close_base_qty=max_close_base_qty
+    )
     if (
         prepared is None
         and engine.last_sizing_refusal_reason == _OVER_STRATEGY_CAP
@@ -1942,6 +1913,10 @@ async def prepare_configured_strategy_order(
         and await read_reduction_cap_exemption(engine._repository)
     ):
         return engine.prepare_desired_units(
-            desired_units, current_price, policy, allow_over_cap_close=True
+            desired_units,
+            current_price,
+            policy,
+            allow_over_cap_close=True,
+            max_close_base_qty=max_close_base_qty,
         )
     return prepared

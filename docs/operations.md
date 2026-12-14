@@ -1614,12 +1614,15 @@ to `"false"` to restore the default. Missing, invalid and unreadable values
 keep the caps in force. Each setting change records the administrator and the
 previous and new values in a `live-cap-reduction-exemption-set` audit row.
 
-The opt-in uses the proof described under [Orders while the latch is
-set](#orders-while-the-latch-is-set) even when the latch is released. Each
+The opt-in applies only to proven sells. Buys, including reduce-only short
+covers, still face the caps. The proof described under [Orders while the latch is
+set](#orders-while-the-latch-is-set) applies even when the latch is released. Each
 exemption adds a `live-cap-exemption` control audit row with reason code
 `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
 reduce-only orders still require full coverage from a fresh venue snapshot
-at the send claim.
+at the send claim. For a fully covered limit sell, the exemption allows the
+reservation to use an aged mark with the usual buffer. New exposure still
+requires fresh marks for all pending orders. FX must always be fresh.
 
 ## Wallet-wide live halt
 
@@ -1655,10 +1658,12 @@ configured database.
 5. Every owner of an active live wallet and every user with `reset:live_halt`
     gets a safety-critical `live_halt_latched` alert on the next notification scan.
     The first alert reports that cancels are pending and position details are
-    unknown. Once the scanner can report protective cancels or open positions,
-    it sends at most one follow-up per recipient and episode, including across
-    restarts. Wallet owners see their wallets. Reset permission holders see all
-    available details.
+    unknown. The scanner sends at most one follow-up per recipient and
+    episode, including across restarts. It waits for final protective cancel
+    outcomes and a successful post-stop inventory of open venue orders for
+    every exposed wallet. After five minutes it reports available facts and
+    what remains unknown, even if the venue is unreachable. Wallet owners see
+    their wallets. Reset permission holders see all available details.
 
 Orders created up to 60 seconds after the latch are swept too. This covers
 orders that were in flight and clocks that differ. It can cancel a closing
@@ -1669,20 +1674,33 @@ stop-loss, take-profit and reduce-only orders are included in the sweep.
 The stop and status responses return `protection` with confirmed protective
 cancels and the available live position projection by wallet, instrument, side
 and quantity. A cancel request or refusal does not count as a cancellation.
-`null` for `open_positions` means the stop has no open position details to
-report. `protective_cancels_state` distinguishes pending and unknown evidence
+An empty `open_positions` list means the live projection is flat.
+`null` means the projection is unavailable. `protective_cancels_state`
+distinguishes pending and unknown evidence
 from known results. Refresh status for results recorded after the follow-up.
-Open positions may be without venue protection until you act.
+A venue-confirmed cancellation of the order counts even when an earlier
+cancel request failed. Open positions may be without venue protection until
+you act.
+
+**With an open position, use the stop first.** Keep live mode enabled while
+closing the position. Set `live_trading_mode=halted` only once the wallet is
+flat. It blocks every live submit, including sells. After a key rotation
+restart the executor. If the old key was revoked, cancels cannot work until
+the executor loads the new key.
 When the stop cancels one leg of a paired trade, the other leg is not flattened
 automatically, also not after a reset. The group moves to
 `manual_intervention`.
 
 ### Orders while the latch is set
 
-A live order passes only when durable evidence proves all of the following:
+Only Kraken spot checks the stop in the transaction that claims a send.
+Walutomat and Kraken Futures refuse live submits, including probes, even
+with the latch released. Cancels and paper trading remain available.
+
+A Kraken spot order passes a set latch only when durable evidence proves all of the following:
 
 - it trades the product that holds the position: an unlevered sell against
-    owned coins, or a `reduce_only` order against a margin or futures position
+    owned coins, or a `reduce_only` order against a margin position
 - its quantity, plus every other working or not yet settled order on the same
     side, fits inside the position
 - the position already contains every stored fill
@@ -1692,6 +1710,7 @@ Trading mode still applies, and so do the caps as described under
 
 | Reason code | Meaning | System reductions |
 | ----------- | ------- | ----------------- |
+| `live_halt_unfenced_venue` | The venue cannot check the latch while claiming the send | refused |
 | `live_halt_latched` | The order does not only reduce a position | refused |
 | `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late | retried |
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
@@ -1704,10 +1723,14 @@ creates the released row. A stop repairs a missing or damaged latch.
 1. Read `GET /api/live-halt/status`. It lists the episode, the working orders
     and their last cancel attempt. `pending` means the venue has not confirmed
     yet. `failed` and `unrequested` need another sweep.
-2. Set `live_trading_mode` to `halted`.
+2. Confirm the wallet is flat and set `live_trading_mode` to `halted`.
 3. Send `POST /api/live-halt/reset` with `reason` and the `episode_id` from
     status. The reset is refused with `live_halt_episode_mismatch` when another
-    stop has happened since.
+    stop has happened since. Unresolved orders, including unconfirmed
+    venue-only cancellations, cause `live_halt_unresolved_orders`. Review
+    the orders at the venue. An administrator with reset permission can
+    explicitly send `"override_unresolved": true`. The reset audit records
+    the flag and the outstanding order identities.
 
 The reset leaves the mode halted. Enabling live trading again is a separate
 action.

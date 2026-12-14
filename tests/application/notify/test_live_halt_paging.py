@@ -19,6 +19,7 @@ from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_halt_paging import resolve_live_halt_recipients
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reset_live_halt
 from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
@@ -216,7 +217,7 @@ async def test_protection_page_waits_for_details_and_survives_restart(
 @pytest.mark.parametrize(
     ("state", "confirmed"), [("known", False), ("pending", False), ("pending", True)]
 )
-async def test_position_only_follow_up_after_the_sweep_window(
+async def test_follow_up_only_when_final_or_after_five_minutes(
     halt_repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
     state: Literal["known", "pending"],
@@ -229,6 +230,9 @@ async def test_position_only_follow_up_after_the_sweep_window(
     Then: The first page goes out immediately and one follow-up includes available facts.
     """
     await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        started = (await read_live_halt(session)).latched_at
+    assert started is not None
     emit = AsyncMock()
     scanner = _scanner(halt_repo, monkeypatch, emit)
     cancels = (
@@ -242,13 +246,51 @@ async def test_position_only_follow_up_after_the_sweep_window(
     monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=[]))
     monkeypatch.setattr(live_halt_paging, "read_halt_protection", AsyncMock(return_value=details))
     await scanner.run_once()
-    assert emit.await_count == 2
-    await scanner.run_once(datetime.now(UTC) + timedelta(minutes=2))
+    assert emit.await_count == (4 if state == "known" else 2)
+    await scanner.run_once(started + timedelta(minutes=4, seconds=59))
+    assert emit.await_count == (4 if state == "known" else 2)
+    await scanner.run_once(started + timedelta(minutes=5))
+    await scanner.run_once(started + timedelta(minutes=6))
     assert emit.await_count == 4
     body = emit.await_args_list[-1].args[0]["body"]
     assert "BTC-USD short 2.5" in body
     if confirmed:
         assert "(venue-id) (other outcomes pending)" in body
+
+
+def test_wallet_page_distinguishes_flat_from_unknown() -> None:
+    """Keep known empty positions through recipient filtering and rendering.
+
+    Given: A protective cancel in a flat wallet, and a separate missing projection.
+    When: The follow-up is restricted to that wallet.
+    Then: Its body and payload distinguish an empty projection from an unknown one.
+    """
+    flat = live_halt_paging._scoped_protection(HaltProtection("known", (), ()), {"wallet"})
+    assert live_halt_paging._protection_payload(flat)["open_positions"] == []
+    assert "Open positions: none." in live_halt_paging._protection_body(flat)
+    unknown = live_halt_paging._scoped_protection(HaltProtection(), {"wallet"})
+    assert live_halt_paging._protection_payload(unknown)["open_positions"] is None
+    assert "Open positions: unknown." in live_halt_paging._protection_body(unknown)
+
+
+async def test_deadline_reports_even_missing_details(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A complete outage cannot suppress the five-minute warning.
+
+    Given: No venue or position details are available.
+    When: Five minutes elapse.
+    Then: The follow-up explicitly reports unknown outcomes.
+    """
+    await _latch(halt_repo)
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    monkeypatch.setattr(
+        live_halt_paging, "read_halt_protection", AsyncMock(return_value=HaltProtection())
+    )
+    await scanner.run_once(datetime.now(UTC) + timedelta(minutes=5))
+    assert emit.await_count == 4
+    assert "remain unknown" in emit.await_args_list[-1].args[0]["body"]
 
 
 async def test_failed_page_is_isolated_and_retried(

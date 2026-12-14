@@ -715,7 +715,8 @@ Two operating rules are not enforced across hosts:
 
 After a Kraken credential rotation, restart the executor. The old executor
 refuses new orders and cannot settle reservations with the old credential.
-It can still use the loaded credential to cancel orders it already placed.
+It can cancel orders with the loaded credential only while that key remains
+valid. If the old key was revoked, cancels cannot work until the restart.
 Each wallet refresh resends the credential alert while the mismatch persists.
 If Snapper cannot store an accepted order's Kraken ID, the running executor
 keeps that ID and retries the ledger write at each wallet refresh. It resends
@@ -759,8 +760,14 @@ live halt latch, and a proven EUR notional bound for each submit. It rejects
 orders whose instrument or price evidence cannot support the shared valuation.
 Kraken spot probes use the same wallet reservation and require a unique
 configured Kraken credential.
-Walutomat verifies both signed form operands before sending. Kraken
-spot verifies CCXT volume and limit-price formatting before AddOrder.
+Kraken spot verifies CCXT volume and limit-price formatting before AddOrder.
+Walutomat and Kraken Futures lack a transactional halt check at send time.
+Live submissions and probes return `live_halt_unfenced_venue` even with
+the latch released. Cancels and paper trading are unaffected.
+
+With open positions, use the [live halt](operations.md#wallet-wide-live-halt)
+first. Leave the mode enabled for proven reductions until the wallet is flat.
+Setting `live_trading_mode=halted` blocks every live submit, including sells.
 
 The one-shot round trip reads this same row. It claims a buy only while the
 mode is `enabled`. If the mode changes, or a halt is recorded for that

@@ -40,6 +40,8 @@ def _show_protection(protection: HaltProtection) -> None:
         )
     if protection.open_positions is None:
         typer.echo("Open positions: unknown")
+    elif not protection.open_positions:
+        typer.echo("Open positions: none")
     for position in protection.open_positions or ():
         typer.echo(
             f"Open position: {position.wallet_public_id} {position.instrument} "

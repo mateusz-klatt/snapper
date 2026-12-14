@@ -48,6 +48,9 @@ class LiveHaltResetRequest(StrictBody):
     """Record why the owner releases one reviewed stop."""
 
     reason: str = Field(min_length=1, max_length=256)
+    override_unresolved: bool = Field(
+        default=False, strict=True, description="Acknowledge and audit unresolved stop targets"
+    )
     episode_id: str = Field(
         min_length=1, max_length=64, description="Episode returned by the live halt status"
     )
@@ -130,6 +133,7 @@ async def reset_live_trading(
                 reason=body.reason,
                 actor=_actor(principal),
                 episode_id=body.episode_id,
+                override_unresolved=body.override_unresolved,
             ),
         )
     except LiveHaltRequestError as exc:

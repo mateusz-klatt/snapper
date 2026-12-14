@@ -1,5 +1,6 @@
 """Tests for validated ZMQ socket wrappers."""
 
+import asyncio
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -266,6 +267,35 @@ async def test_has_pending_reports_only_unread_messages() -> None:
         assert subscriber.has_pending() is False
         await publisher.send_multipart([b"third", b""])
         assert (await subscriber.recv_multipart())[0] == "third"
+    finally:
+        publisher.close(linger=0)
+        reader.close(linger=0)
+        context.term()
+
+
+@pytest.mark.asyncio
+async def test_has_pending_never_stalls_a_waiting_receive() -> None:
+    """Asking from another task does not swallow the reader's wake-up.
+
+    Given: A task that receives 200 messages over a real ZeroMQ pair,
+    When: Another task asks for pending messages right after each send, while
+        the receive is waiting,
+    Then: Every message still arrives.
+    """
+    context = zmq.asyncio.Context()
+    publisher = context.socket(zmq.PAIR)
+    reader = context.socket(zmq.PAIR)
+    try:
+        publisher.bind("inproc://has-pending-waiting")
+        reader.connect("inproc://has-pending-waiting")
+        subscriber = ValidatedSubscriber(reader)
+        for number in range(200):
+            waiting = asyncio.create_task(subscriber.recv_multipart())
+            await asyncio.sleep(0)
+            await publisher.send_multipart([str(number).encode(), b""])
+            subscriber.has_pending()
+            topic, _payload = await asyncio.wait_for(waiting, timeout=5.0)
+            assert topic == str(number)
     finally:
         publisher.close(linger=0)
         reader.close(linger=0)

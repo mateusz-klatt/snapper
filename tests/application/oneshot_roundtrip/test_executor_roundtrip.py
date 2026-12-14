@@ -14,6 +14,9 @@ from sqlalchemy import select
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.config.credentials import CredentialVersion
@@ -57,6 +60,7 @@ from tests.application.oneshot_roundtrip.test_config_fence import _add_catalog_s
 from tests.application.oneshot_roundtrip.test_engine import _commands
 from tests.application.oneshot_roundtrip.test_review_fixes import _ready
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.live_halt import stop
 
 
 def _publisher(callback: object) -> MessagePublisher:
@@ -255,8 +259,9 @@ async def _roundtrip(
     )
 
 
+@pytest.mark.parametrize("latched", [False, True])
 async def test_managed_roundtrip_with_executor_split_fills_and_healed_acceptance(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, latched: bool
 ) -> None:
     """Consume actual executor fills and persist trader checkpoints for both legs.
 
@@ -297,6 +302,8 @@ async def test_managed_roundtrip_with_executor_split_fills_and_healed_acceptance
     assert buy_client is not None
     await run.executor._retry_accept_event(buy_client)
     await run.reconciler._reconcile_cycle()
+    if latched:
+        await _stop_and_refuse_buy(repo)
     await strategy._poll_once()
     claimed = await journal(repo)
     assert claimed is not None and claimed.phase == "buy_filled"
@@ -466,3 +473,13 @@ async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
         executions = list(await session.scalars(select(Execution)))
     assert len(executions) == 2
     assert all(row.fee_asset == "USD" for row in executions)
+
+
+async def _stop_and_refuse_buy(repo: SQLAlchemyRepository) -> None:
+    """Stop while holding the bought lot and verify the mode cannot admit a second buy."""
+    assert await repo.get_active_setting_value("live_trading_mode") == ("enabled", False)
+    assert (await stop(repo)).state.latched
+    with pytest.raises(LiveSubmitRefusalError, match="live_halt_latched"):
+        await require_live_halt_admission(
+            repo, LiveHaltOrder(EXCHANGE, WALLET, "buy", 0.00006, native_instrument=INSTRUMENT)
+        )

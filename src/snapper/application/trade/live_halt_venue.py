@@ -17,17 +17,20 @@ from datetime import timedelta
 from typing import Final
 
 from loguru import logger
+from sqlalchemy import select
 
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt import read_live_halt
+from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.live_halt_store import SWEEP_GRACE
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import latch_cancel_commands
+from snapper.data.models import Control
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
@@ -103,6 +106,33 @@ class LiveHaltVenueGuard:
                     order, state, state.episode_id, state.latched_at + SWEEP_GRACE
                 )
 
+            await self._record_inventory(state.episode_id)
+
+    async def _record_inventory(self, episode_id: str) -> None:
+        """Mark the first completed inventory only after processing all its orders."""
+        async with self.repository.session() as session:
+            seen = await session.scalar(
+                select(Control.id)
+                .where(
+                    Control.client_public_id == episode_id,
+                    Control.message_type == "live-halt-inventory",
+                    Control.detail == self.wallet_public_id,
+                )
+                .limit(1)
+            )
+            if seen is None:
+                audit_live_halt(
+                    session,
+                    "live-halt-inventory",
+                    {
+                        "episode_id": episode_id,
+                        "wallet_public_id": self.wallet_public_id,
+                        "exchange": self.exchange,
+                    },
+                    HaltWrite(_GUARD, datetime.now(UTC), self.tracker),
+                )
+                await session.commit()
+
     async def _enforce_order(
         self, order: ExchangeOrderSnapshot, state: LiveHaltState, episode_id: str, cutoff: datetime
     ) -> None:
@@ -141,6 +171,21 @@ class LiveHaltVenueGuard:
         self, order: ExchangeOrderSnapshot, state: LiveHaltState, command: TradeCommandRow | None
     ) -> None:
         """Cancel an open order without a working command and audit the answer."""
+        document: JsonObject = {
+            "episode_id": state.episode_id,
+            "exchange": self.exchange,
+            "instrument": order.symbol,
+            "exchange_order_id": order.id,
+            "client_order_id": order.client_order_id,
+            "wallet_public_id": self.wallet_public_id,
+            "order_type": str(order.type),
+            "reduce_only": order.reduce_only or bool(command and command["reduce_only"]),
+            "venue_status": None,
+        }
+        try:
+            await self._record_target("live-halt-venue-target", document)
+        except Exception as exc:
+            logger.error("Live halt could not record pending cancel: {}", type(exc).__name__)
         error: str | None = None
         answer: str | None = None
         try:
@@ -154,23 +199,13 @@ class LiveHaltVenueGuard:
             order.id,
             error or answer,
         )
+        await self._record_target(
+            "live-halt-venue-cancel", {**document, "venue_status": answer, "error": error}
+        )
+
+    async def _record_target(self, message_type: str, document: JsonObject) -> None:
+        """Make venue-only targets visible to reset even while the cancel is on the wire."""
         write = HaltWrite(_GUARD, datetime.now(UTC), self.tracker)
         async with self.repository.session() as session:
-            audit_live_halt(
-                session,
-                "live-halt-venue-cancel",
-                {
-                    "episode_id": state.episode_id,
-                    "exchange": self.exchange,
-                    "instrument": order.symbol,
-                    "exchange_order_id": order.id,
-                    "client_order_id": order.client_order_id,
-                    "wallet_public_id": self.wallet_public_id,
-                    "order_type": str(order.type),
-                    "reduce_only": order.reduce_only or bool(command and command["reduce_only"]),
-                    "venue_status": answer,
-                    "error": error,
-                },
-                write,
-            )
+            audit_live_halt(session, message_type, document, write)
             await session.commit()

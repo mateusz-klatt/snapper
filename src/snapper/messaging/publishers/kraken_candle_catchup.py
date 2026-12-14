@@ -89,6 +89,7 @@ class CatchupCallbacks:
         None
     )
     correct_zero: Callable[[list[CandleUpsertRow]], Awaitable[list[CandleUpsertRow]]] | None = None
+    strategy_priority: Callable[[list[str], tuple[str, ...]], list[str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -216,7 +217,13 @@ class KrakenCandleCatchup:
     def _select_symbols(self, symbols: list[str]) -> list[tuple[str, bool]]:
         """Reserve fair work without increasing the fixed request budget."""
         allowed = set(symbols)
-        priority = list(dict.fromkeys(s for s in self._policy.priority_symbols if s in allowed))
+        priority = list(
+            dict.fromkeys(
+                s
+                for s in (*self._strategy_priority(symbols), *self._policy.priority_symbols)
+                if s in allowed
+            )
+        )
         fair = sorted(allowed.difference(priority))
         self._priority_size, self._fair_size = len(priority), len(fair)
         count = min(self._policy.symbols_per_pass, len(allowed))
@@ -233,6 +240,11 @@ class KrakenCandleCatchup:
         if self._initial:
             return priority_work + fair_work
         return fair_work[:1] + priority_work + fair_work[1:]
+
+    def _strategy_priority(self, symbols: list[str]) -> list[str]:
+        """Get the publisher's cached strategy subset for the permitted roster."""
+        callback = self._callbacks.strategy_priority
+        return [] if callback is None else callback(symbols, self._policy.priority_symbols)
 
     def _record_attempt(self, priority: bool) -> None:
         """Advance only the selected pool after a symbol actually starts work."""
@@ -283,10 +295,14 @@ class KrakenCandleCatchup:
         A full sweep takes over an hour, so the priority symbols cannot wait
         for it: a regular pass runs before the first sweep request and again
         whenever the regular pass interval has elapsed, which also retries a
-        failed priority attempt. All requests remain serial.
+        failed priority attempt. The sweep itself visits cached strategy
+        symbols first and the rest alphabetically. All requests remain serial.
         """
         next_pass = await self._sweep_pass()
-        for symbol in sorted(set(self._callbacks.symbols())):
+        symbols = sorted(set(self._callbacks.symbols()))
+        strategy = self._strategy_priority(symbols)
+        priority = set(strategy).union(self._policy.priority_symbols)
+        for symbol in dict.fromkeys([*strategy, *symbols]):
             if not self._callbacks.active():
                 return
             if monotonic() >= next_pass:
@@ -294,7 +310,7 @@ class KrakenCandleCatchup:
                 if not self._callbacks.active():
                     return
             end = _floor(self._callbacks.clock(), 60)
-            start = self._history_start(symbol, end)
+            start = self._history_start(end, priority=symbol in priority)
             try:
                 async with asyncio.timeout(self._policy.attempt_seconds):
                     await self._reconcile_symbol(symbol, start, end)
@@ -327,17 +343,17 @@ class KrakenCandleCatchup:
         await asyncio.sleep(self._policy.sweep_spacing_seconds)
         return next_pass
 
-    def _history_start(self, symbol: str, end: datetime) -> datetime:
+    def _history_start(self, end: datetime, *, priority: bool) -> datetime:
         """Reach back further for priority symbols, still within one native response.
 
         Args:
-            symbol: Canonical native symbol about to be reconciled.
             end: Exclusive UTC end of the requested closed-minute window.
+            priority: Whether the symbol is in the catchup priority pool.
 
         Returns:
             Inclusive start of the requested history window.
         """
-        if symbol in self._policy.priority_symbols:
+        if priority:
             return end - timedelta(minutes=self._policy.priority_history_minutes)
         return end - timedelta(minutes=self._policy.history_minutes)
 
@@ -355,7 +371,9 @@ class KrakenCandleCatchup:
                 self._record_attempt(priority)
                 try:
                     async with asyncio.timeout(self._policy.attempt_seconds):
-                        await self._reconcile_symbol(symbol, self._history_start(symbol, end), end)
+                        await self._reconcile_symbol(
+                            symbol, self._history_start(end, priority=priority), end
+                        )
                 except CatchupDeferredError as error:
                     logger.info(
                         "Kraken candle catchup deferred: symbol={} reason={}", symbol, error

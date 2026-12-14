@@ -1,8 +1,11 @@
 """Best-effort exposure details for a committed live halt episode."""
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from math import isfinite
 from typing import Final
 from typing import Literal
@@ -119,55 +122,70 @@ async def read_halt_protection(
     Returns:
         Confirmed protective cancels and available live position projections.
     """
-    try:
-        async with asyncio.timeout(_DETAILS_TIMEOUT_SECONDS):
-            state, cancelled = await _protective_cancels(session, episode_id, latched_at, active)
-    except Exception as exc:
-        logger.warning("Live halt cancel details unavailable: {}", type(exc).__name__)
-        state, cancelled = "unknown", None
-    return HaltProtection(state, cancelled, await _open_positions(session) if active else None)
+    venue = await _detail(session, partial(_venue_cancels, episode_id=episode_id))
+    commands = await _detail(
+        session, partial(_command_cancels, episode_id=episode_id, latched_at=latched_at)
+    )
+    positions = await _detail(session, _open_positions) if active else None
+    confirmed = {}
+    if venue is not None:
+        confirmed.update(venue.confirmed)
+    if commands is not None:
+        confirmed.update(commands.confirmed)
+    state: Literal["pending", "known", "unknown"] = "unknown"
+    if venue is not None and commands is not None and not (venue.unknown or commands.unknown):
+        if venue.pending or commands.pending or commands.wallets - venue.wallets:
+            state = "pending"
+        elif not active or positions is not None:
+            state = "known"
+    orders = tuple(confirmed.values())
+    return HaltProtection(state, orders if orders or state == "known" else None, positions)
 
 
-async def _open_positions(session: AsyncSession) -> tuple[HaltOpenPosition, ...] | None:
-    """Return the non-flat live projection, or unknown when there is no evidence."""
+async def _detail[T](
+    session: AsyncSession, read: Callable[[AsyncSession], Awaitable[T]]
+) -> T | None:
+    """Give each optional read its own transaction so cancellation cannot poison another."""
     try:
-        async with asyncio.timeout(_DETAILS_TIMEOUT_SECONDS):
-            rows = await session.execute(
-                select(Position, Symbol.native_symbol)
-                .outerjoin(
-                    Instrument,
-                    and_(
-                        Instrument.public_id == Position.instrument_public_id,
-                        where_open_version(Instrument),
-                    ),
-                )
-                .outerjoin(
-                    Symbol,
-                    and_(
-                        Symbol.public_id == Instrument.symbol_public_id, where_open_version(Symbol)
-                    ),
-                )
-                .where(
-                    Position.mode == "live", Position.quantity != 0, where_open_version(Position)
-                )
-                .order_by(Position.wallet_public_id, Position.instrument_public_id)
-            )
-            return (
-                tuple(
-                    HaltOpenPosition(
-                        row.wallet_public_id,
-                        symbol or row.instrument_public_id,
-                        "long" if row.quantity > 0 else "short",
-                        abs(row.quantity),
-                    )
-                    for row, symbol in rows
-                    if isfinite(row.quantity)
-                )
-                or None
-            )
+        async with AsyncSession(bind=session.bind) as isolated:
+            async with asyncio.timeout(_DETAILS_TIMEOUT_SECONDS):
+                return await read(isolated)
     except Exception as exc:
-        logger.warning("Live halt position details unavailable: {}", type(exc).__name__)
+        logger.warning("Live halt detail unavailable: {}", type(exc).__name__)
         return None
+
+
+async def _open_positions(session: AsyncSession) -> tuple[HaltOpenPosition, ...]:
+    """Return the current non-flat live projection."""
+    rows = await session.execute(
+        select(Position, Symbol.native_symbol)
+        .outerjoin(
+            Instrument,
+            and_(
+                Instrument.public_id == Position.instrument_public_id,
+                where_open_version(Instrument),
+            ),
+        )
+        .outerjoin(
+            Symbol,
+            and_(Symbol.public_id == Instrument.symbol_public_id, where_open_version(Symbol)),
+        )
+        .where(Position.mode == "live", Position.quantity != 0, where_open_version(Position))
+        .order_by(Position.wallet_public_id, Position.instrument_public_id)
+    )
+    positions = []
+    for row, symbol in rows:
+        if not isfinite(row.quantity):
+            raise ValueError("Nonfinite quantity in live position projection")
+        positions.append(
+            HaltOpenPosition(
+                row.wallet_public_id,
+                symbol or row.instrument_public_id,
+                "long" if row.quantity > 0 else "short",
+                abs(row.quantity),
+            )
+        )
+    return tuple(positions)
 
 
 def _protective(order: TradeCommand) -> bool:
@@ -175,19 +193,23 @@ def _protective(order: TradeCommand) -> bool:
     return order.reduce_only or order.order_type in _PROTECTIVE_TYPES
 
 
-def _confirmed(cancel: TradeCommand, target: TradeCommand) -> bool:
-    """Require both a reconciled cancel and a venue-backed cancelled target."""
-    return (
-        cancel.status == "cancelled"
-        and cancel.exchange_order_id is not None
-        and target.status == "cancelled"
-    )
+type _OrderKey = tuple[str | None, str, str | None]
 
 
-async def _protective_cancels(
-    session: AsyncSession, episode_id: str, latched_at: datetime, active: bool
-) -> tuple[Literal["pending", "known", "unknown"], tuple[HaltProtectiveCancel, ...] | None]:
-    """Read episode cancels, including targets that dropped out of the working set."""
+@dataclass(frozen=True, slots=True)
+class _CancelEvidence:
+    """Independent confirmations, missing outcomes and wallet inventory requirements."""
+
+    confirmed: dict[_OrderKey, HaltProtectiveCancel]
+    wallets: set[str]
+    pending: bool
+    unknown: bool
+
+
+async def _command_cancels(
+    session: AsyncSession, episode_id: str, latched_at: datetime
+) -> _CancelEvidence:
+    """Check target outcomes even when an earlier cancel attempt failed."""
     cancels = await latch_cancel_commands(session, episode_id)
     targets = await session.scalars(
         select(TradeCommand).where(
@@ -196,55 +218,59 @@ async def _protective_cancels(
         )
     )
     by_id = {target.public_id: target for target in targets}
-    confirmed, venue_pending, unknown = await _venue_cancels(session, episode_id)
-    pending = active and (
-        venue_pending
-        or any(_protective(order) for order in await working_live_orders(session, latched_at))
+    working = await working_live_orders(session, latched_at)
+    wallets = set(
+        await session.scalars(
+            select(Position.wallet_public_id)
+            .where(Position.mode == "live", Position.quantity != 0, Position.known_to > latched_at)
+            .distinct()
+        )
     )
+    wallets.update(
+        order.wallet_public_id for order in (*working, *by_id.values()) if order.wallet_public_id
+    )
+    confirmed: dict[_OrderKey, HaltProtectiveCancel] = {}
+    unknown = False
+    pending = any(_protective(order) for order in working)
     for cancel in cancels:
         target = by_id.get(cancel.supersedes_command_id or "")
         if target is None:
             unknown = True
-            continue
-        if not _protective(target):
-            continue
-        pending |= cancel.status not in TERMINAL_COMMAND_STATUSES
-        if _confirmed(cancel, target):
-            row = HaltProtectiveCancel(
-                target.wallet_public_id,
-                target.exchange,
-                target.instrument,
-                target.client_order_id,
-                cancel.exchange_order_id,
-                target.order_type,
-                target.reduce_only,
-            )
-            confirmed[_cancel_identity(row)] = row
-    if pending:
-        return "pending", tuple(confirmed.values()) or None
-    if unknown:
-        return "unknown", tuple(confirmed.values()) or None
-    return "known", tuple(confirmed.values())
+        elif _protective(target):
+            pending |= target.status not in TERMINAL_COMMAND_STATUSES
+            venue_id = target.exchange_order_id or cancel.exchange_order_id
+            if target.status == "cancelled" and venue_id:
+                row = HaltProtectiveCancel(
+                    target.wallet_public_id,
+                    target.exchange,
+                    target.instrument,
+                    target.client_order_id,
+                    venue_id,
+                    target.order_type,
+                    target.reduce_only,
+                )
+                confirmed[_cancel_identity(row)] = row
+    return _CancelEvidence(confirmed, wallets, pending, unknown)
 
 
-def _cancel_identity(order: HaltProtectiveCancel) -> tuple[str | None, str, str | None]:
+def _cancel_identity(order: HaltProtectiveCancel) -> _OrderKey:
     """Deduplicate a venue cancel that was also seen by command reconciliation."""
     return order.wallet_public_id, order.exchange, order.exchange_order_id
 
 
-async def _venue_cancels(
+async def _latest_venue_orders(
     session: AsyncSession, episode_id: str
-) -> tuple[dict[tuple[str | None, str, str | None], HaltProtectiveCancel], bool, bool]:
-    """Read confirmed protective cancels that the venue guard audited directly."""
+) -> tuple[dict[_OrderKey, _VenueCancelAudit], bool]:
+    """Read the latest answer per venue order using the indexed episode identity."""
     payloads = await session.scalars(
         select(Control.payload)
         .where(
-            Control.message_type == "live-halt-venue-cancel",
-            Control.payload.contains(f'"episode_id":"{episode_id}"', autoescape=True),
+            Control.client_public_id == episode_id,
+            Control.message_type.in_(("live-halt-venue-target", "live-halt-venue-cancel")),
         )
         .order_by(Control.id)
     )
-    latest: dict[tuple[str | None, str, str | None], _VenueCancelAudit] = {}
+    latest: dict[_OrderKey, _VenueCancelAudit] = {}
     unknown = False
     for payload in payloads:
         try:
@@ -252,13 +278,53 @@ async def _venue_cancels(
         except ValidationError:
             unknown = True
             continue
-        if facts.protective:
-            latest[_cancel_identity(facts.order())] = facts
-    confirmed = {
-        key: facts.order() for key, facts in latest.items() if facts.venue_status == "canceled"
-    }
-    pending = any(
-        facts.venue_status not in ("canceled", "filled", "closed", "expired")
-        for facts in latest.values()
+        latest[_cancel_identity(facts.order())] = facts
+    return latest, unknown
+
+
+def _unresolved(facts: _VenueCancelAudit) -> bool:
+    """Include ambiguous and failed cancels until there is terminal evidence."""
+    return facts.venue_status not in ("canceled", "filled", "closed", "expired")
+
+
+async def unresolved_halt_orders(
+    session: AsyncSession, episode_id: str, latched_at: datetime
+) -> list[str]:
+    """Collect all unresolved stop targets under the reset writer lock.
+
+    Args:
+        session: Reset transaction.
+        episode_id: Reviewed stop.
+        latched_at: Start of the stop.
+
+    Returns:
+        Command and venue identities, including orders without a Snapper command.
+    """
+    targets = [row.public_id for row in await working_live_orders(session, latched_at)]
+    latest, unknown = await _latest_venue_orders(session, episode_id)
+    targets.extend(
+        f"{row.wallet_public_id}:{row.exchange}:{row.exchange_order_id}"
+        for row in latest.values()
+        if _unresolved(row)
     )
-    return confirmed, pending, unknown
+    if unknown:
+        targets.append("unknown-venue-order")
+    return targets
+
+
+async def _venue_cancels(session: AsyncSession, episode_id: str) -> _CancelEvidence:
+    """Require a completed post-latch inventory for each exposed wallet."""
+    inventories = await session.scalars(
+        select(Control.detail).where(
+            Control.client_public_id == episode_id, Control.message_type == "live-halt-inventory"
+        )
+    )
+    wallets = {wallet for wallet in inventories if wallet}
+    latest, unknown = await _latest_venue_orders(session, episode_id)
+    confirmed = {
+        key: facts.order()
+        for key, facts in latest.items()
+        if facts.protective and facts.venue_status == "canceled"
+    }
+    pending = any(_unresolved(facts) and facts.protective for facts in latest.values())
+    return _CancelEvidence(confirmed, wallets, pending, unknown)

@@ -37,6 +37,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Literal
 from typing import Protocol
 from typing import Self
@@ -48,6 +49,7 @@ from pydantic import Field
 from pydantic import GetJsonSchemaHandler
 from pydantic import PrivateAttr
 from pydantic import ValidationInfo
+from pydantic import field_validator
 from pydantic import model_validator
 from pydantic.config import ExtraValues
 from pydantic.config import JsonDict
@@ -245,6 +247,8 @@ class SignalData(StrictDataSchema[Literal["signal"]]):
         side: Recommended direction ('buy' or 'sell').
         strength: Signal confidence in [0.0, 1.0] for paper/non-live frames,
             or non-negative target base quantity on live exchanges.
+        max_close_base_qty: Optional exact ceiling for a live flat target's
+            long close. Serialized as a decimal string. Paper accepts and ignores it.
         reason: Human-readable explanation for the signal.
         price: Suggested entry/exit price (optional).
         strategy_name: Name of the generating strategy (optional).
@@ -268,6 +272,9 @@ class SignalData(StrictDataSchema[Literal["signal"]]):
     exchange: OrderExchange
     side: TradeSide
     strength: float = Field(ge=0.0, allow_inf_nan=False)
+    max_close_base_qty: Decimal | None = Field(
+        default=None, gt=0, allow_inf_nan=False, exclude_if=lambda quantity: quantity is None
+    )
     reason: str
     price: float | None = None
     strategy_name: str | None = None
@@ -317,6 +324,19 @@ class SignalData(StrictDataSchema[Literal["signal"]]):
         if wire_strength is not None and options.get("context") is None:
             options["context"] = _WireStrengthContext(wire_strength)
         return super().model_validate_json(json_data, **options)
+
+    @field_validator("max_close_base_qty", mode="before", json_schema_input_type=str | None)
+    @classmethod
+    def _require_exact_close_maximum(cls, value: object, info: ValidationInfo) -> object:
+        """Require a decimal string on the wire to avoid rounding a JSON number."""
+        if info.mode != "json" or value is None:
+            return value
+        if not isinstance(value, str):
+            raise ValueError("max_close_base_qty must be a decimal string")
+        try:
+            return Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError("max_close_base_qty must be a decimal string") from exc
 
     @model_validator(mode="after")
     def _validate_signal_strength_bounds(self, info: ValidationInfo) -> Self:

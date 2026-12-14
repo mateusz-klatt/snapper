@@ -11,18 +11,70 @@ from uuid import uuid7
 
 from loguru import logger
 from sqlalchemy import desc
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import ProcessRun
+from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+
+async def list_running_strategy_inputs(repository: Repository) -> set[str]:
+    """Read the input subscriptions recorded when each current strategy run launched.
+
+    The launcher nests the effective constructor configuration under
+    ``parameters``. Strategy inputs carry feed venues and all market-data
+    legs independently of the exchange and instruments used for orders.
+
+    A run that ends without a status update, such as one killed with its
+    container, stays recorded as running. Only the newest run of each
+    process therefore counts: an older running row describes a launch
+    that a later one replaced, even when the process has since changed
+    role. Launches recorded at the same instant are ordered by their
+    time-ordered public ID, because a status update writes a new row ID.
+
+    Args:
+        repository: Database used by the process manager to persist runs.
+
+    Returns:
+        Input subscriptions of processes whose newest run is a running strategy.
+    """
+    recency = (
+        func.row_number()
+        .over(
+            partition_by=ProcessRun.process_name,
+            order_by=(ProcessRun.started_at.desc(), ProcessRun.public_id.desc()),
+        )
+        .label("recency")
+    )
+    ranked = (
+        select(ProcessRun.parameters, ProcessRun.role, ProcessRun.status, recency)
+        .where(*where_active_now(ProcessRun))
+        .subquery()
+    )
+    statement = select(ranked.c.parameters).where(
+        ranked.c.recency == 1,
+        ranked.c.role == ProcessRoleEnum.STRATEGY,
+        ranked.c.status == ProcessRunStatusEnum.RUNNING,
+    )
+    async with repository.session() as session:
+        runs = list(await session.scalars(statement))
+    topics: set[str] = set()
+    for run in runs:
+        parameters = (run or {}).get("parameters")
+        inputs = parameters.get("inputs") if isinstance(parameters, dict) else None
+        if isinstance(inputs, list):
+            topics.update(topic for topic in inputs if isinstance(topic, str))
+    return topics
 
 
 class ProcessRunRecorder:

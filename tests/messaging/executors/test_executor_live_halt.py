@@ -20,11 +20,13 @@ from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -33,6 +35,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from tests.helpers.live_halt import HALT_MARKET
@@ -190,6 +193,33 @@ async def test_refused_cancel_is_recorded_and_retried(
     assert (attempt.status, attempt.last_error) == ("failed", "EOrder:Cancel pending")
     retry = (await stop(halt_repo)).results[0]
     assert (retry.outcome, retry.attempt) == ("requested", 2)
+
+
+async def test_empty_cancel_reply_keeps_attempt_unresolved(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep an empty cancel response distinct from an authoritative refusal.
+
+    Given: A dispatched halt cancel for a resting order.
+    When: The client returns no snapshot and raises no exception.
+    Then: The cancel event signals rejection but neither durable order is terminalized.
+    """
+    target = halt_order("resting")
+    await add_rows(halt_repo, target)
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_cancel_event", publish)
+    venue.cancel_order = AsyncMock(return_value=None)
+    await executor._process_cancel(cancel)
+    publish.assert_awaited_once_with(cancel, OrderEventEnum.REJECTED)
+    assert (await _command(halt_repo, target.public_id)).status == "accepted"
+    attempt = await _command(halt_repo, cancel.command_public_id)
+    assert (attempt.status, attempt.last_error) == ("dispatched", None)
+    async with halt_repo.session() as session:
+        assert not (await live_halt_status(session)).failed
 
 
 async def test_cancel_answered_with_a_working_order_is_a_failed_attempt(
@@ -357,6 +387,29 @@ async def test_order_published_before_the_stop_is_refused_after_it(
     assert not executor._live_halt_retry_tasks
 
 
+@pytest.mark.parametrize("exchange", ["walutomat", "kraken_futures"])
+async def test_unfenced_executor_refuses_live_submit(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    exchange: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse an unfenced executor before it can call its client.
+
+    Given: A queued order and a released latch.
+    When: An executor without a fenced claim receives the order.
+    Then: The client sees no submit and no reduction retry is scheduled.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    monkeypatch.setattr(executor, "_get_exchange_name", lambda: exchange)
+    with pytest.raises(LiveSubmitRefusalError, match="live_halt_unfenced_venue"):
+        await executor._require_live_halt_clear(order, exchange)
+    await executor._process_order(order.model_copy(update={"exchange": exchange}))
+    venue.create_order.assert_not_awaited()
+    assert not executor._live_halt_retry_tasks
+
+
 async def _drain(executor: _HaltExecutor) -> None:
     """Run every held reduction until it is sent or refused."""
     while executor._live_halt_retry_tasks:
@@ -436,6 +489,113 @@ async def test_unproven_reduction_ends_after_its_last_retry(
     await _drain(executor)
     refuse.assert_awaited_once_with(order, LIVE_HALT_REDUCTION_UNPROVEN)
     venue.create_order.assert_not_awaited()
+
+
+async def test_deferred_stale_reduction_retains_adopted_order(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep both lookup directions when a stale retry finds an open order.
+
+    Given: A reduction held past its dispatch deadline.
+    When: The venue finds the client id on the stale check.
+    Then: The executor adopts the order for later fills without sending it again.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="dispatched"))
+    executor.pending_orders["order"] = PendingOrderState(request=order)
+    monkeypatch.setattr(executor, "_resolve_dispatch_ttl", lambda: 1.0)
+    venue.find_order_by_client_id = AsyncMock(return_value=_snapshot("order"))
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    await _drain(executor)
+    venue.find_order_by_client_id.assert_awaited_once_with("order", HALT_MARKET)
+    venue.create_order.assert_not_awaited()
+    assert executor.pending_orders["order"].exchange_order_id == "venue-order"
+    assert executor.client_by_exchange["venue-order"] == "order"
+
+
+@pytest.mark.parametrize("status", ["cancelled", "filled", "failed", "accepted"])
+async def test_deferred_reduction_rechecks_command_before_send(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """Leave commands that advanced while deferred to their current owner.
+
+    Given: The executor still holds the original dispatched frame.
+    When: Its durable command is terminal or accepted at retry time.
+    Then: The old frame is retired without another venue call or status change.
+    """
+    command = halt_order("order", status="dispatched", age=timedelta(0))
+    order = await _queued(halt_repo, command)
+    executor.pending_orders["order"] = PendingOrderState(request=order)
+    wake = asyncio.Event()
+    lookup = halt_repo.get_active_create_command_by_client_order_id
+
+    async def delayed(client_id: str, exchange: str) -> TradeCommandRow | None:
+        """Release the first durable read after the concurrent lifecycle write commits."""
+        await wake.wait()
+        return await lookup(client_id, exchange)
+
+    monkeypatch.setattr(halt_repo, "get_active_create_command_by_client_order_id", delayed)
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == command.public_id)
+            .values(status=status)
+        )
+        await session.commit()
+    wake.set()
+    await _drain(executor)
+    venue.create_order.assert_not_awaited()
+    assert "order" not in executor.pending_orders
+    assert (await _command(halt_repo, command.public_id)).status == status
+
+
+@pytest.mark.parametrize("change", ["replaced", "unreadable", "during_mode_read"])
+async def test_deferred_reduction_requires_current_pending_and_command(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Fail closed without removing someone else's tracking state.
+
+    Given: A reduction is scheduled for retry.
+    When: Its pending entry changes or the durable status cannot be read.
+    Then: No order is sent and any replacement entry survives.
+    """
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    executor.pending_orders["order"] = PendingOrderState(request=order)
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_order_status", publish)
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    replacement = PendingOrderState(request=order)
+
+    async def read_mode() -> str:
+        """Simulate adoption while the executor waits for the interlock."""
+        executor.pending_orders["order"] = replacement
+        return "enabled"
+
+    if change == "replaced":
+        executor.pending_orders["order"] = replacement
+    elif change == "during_mode_read":
+        monkeypatch.setattr(executor, "_read_live_trading_mode", read_mode)
+    else:
+        monkeypatch.setattr(
+            halt_repo,
+            "get_active_create_command_by_client_order_id",
+            AsyncMock(side_effect=OSError),
+        )
+    await _drain(executor)
+    venue.create_order.assert_not_awaited()
+    publish.assert_not_awaited()
+    assert executor.pending_orders.get("order") is (None if change == "unreadable" else replacement)
 
 
 @pytest.mark.parametrize("gate", ["_reject_if_stale", "_is_live_trading_interlocked"])

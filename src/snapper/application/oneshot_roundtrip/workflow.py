@@ -182,17 +182,19 @@ async def admit_oneshot(
 
 
 async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: SignalRefusal) -> bool:
-    """Record a terminal journal incident when a claimed signal cannot proceed.
+    """Record a terminal incident or release a retryable sell claim on refusal.
 
     Ensures no claimed BUY or SELL vanishes silently in routing, drawdown, or
-    target-already-reached sizing guards without closing the journal.
+    target-already-reached sizing guards without updating the journal. A sell
+    refused with a code in :data:`LIVE_HALT_RETRYABLE_CODES` before its
+    deadline returns to ``buy_filled`` so the next poll retries the exit.
 
     Args:
         repository: Repository that owns the journal.
-        refusal: Claimed signal identity and short incident reason.
+        refusal: Claimed signal identity and short refusal reason.
 
     Returns:
-        True when an unclaimed active leg was transitioned to an incident.
+        True when an unclaimed active leg was updated (incident or released sell).
 
     Raises:
         ShardOwnershipError: The engine shard is not owned by this coordinator.
@@ -215,7 +217,7 @@ async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: Signa
         locked_now = utc_now()
         side = "buy" if row.phase == PHASE_BUY_SENT else "sell"
         reason = "deadline" if _deadline_passed(row, locked_now, side) else refusal.reason
-        await _commit_incident(session, row, locked_now, reason)
+        await _refuse_admitted_leg(session, row, side, reason, locked_now)
         return True
 
 
@@ -1333,7 +1335,7 @@ async def _insert_admitted_command(
             session,
         )
     except LiveSubmitRefusalError as exc:
-        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason)
+        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
     if reason is not None:
@@ -1375,7 +1377,7 @@ async def _insert_admitted_command(
         async with session.begin_nested():
             await admission(session)
     except LiveSubmitRefusalError as exc:
-        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason)
+        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     session.add(TradeCommand(**command, public_id=identity.command_public_id))
     if side == "buy":
         row.buy_command_public_id = identity.command_public_id
@@ -1387,7 +1389,11 @@ async def _insert_admitted_command(
 
 
 async def _refuse_admitted_leg(
-    session: AsyncSession, row: OneshotRoundtripJournal, side: str, reason: str
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    side: str,
+    reason: str,
+    now: datetime,
 ) -> AdmissionResult:
     """End the round trip on a refusal, or release the exit claim for another poll.
 
@@ -1401,17 +1407,18 @@ async def _refuse_admitted_leg(
         row: Locked journal row.
         side: Command side.
         reason: Stable refusal code.
+        now: Current UTC timestamp for the journal write.
 
     Returns:
         The handled result after commit.
     """
     if side == "buy" or reason not in LIVE_HALT_RETRYABLE_CODES:
-        await _commit_incident(session, row, utc_now(), reason)
+        await _commit_incident(session, row, now, reason)
         return _HANDLED
     logger.warning("One-shot exit for {} waits for the next poll: {}", row.strategy_name, reason)
     row.phase = PHASE_BUY_FILLED
     row.sell_signal_public_id = None
-    row.updated_at = utc_now()
+    row.updated_at = now
     await _commit_session(session)
     return _HANDLED
 
