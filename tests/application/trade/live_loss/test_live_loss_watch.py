@@ -18,6 +18,10 @@ from snapper.application.trade import live_loss_watch as watch
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_loss_gate import exposure_block
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveLossAnchor
@@ -27,10 +31,16 @@ from snapper.data.repository import SQLAlchemyRepository
 from tests.application.trade.test_live_halt import _state
 from tests.application.trade.test_live_wallet_admission import OrderSideEnum
 from tests.application.trade.test_live_wallet_admission import WalletCase
+from tests.application.trade.test_live_wallet_admission import _book_partial_cover
+from tests.application.trade.test_live_wallet_admission import _buy_exemptions
 from tests.application.trade.test_live_wallet_admission import _cancel_stopped_wallet_order
+from tests.application.trade.test_live_wallet_admission import _margin
+from tests.application.trade.test_live_wallet_admission import _store_booked_short
 from tests.application.trade.test_live_wallet_admission import _store_cash_position
 from tests.application.trade.test_live_wallet_admission import _wallet_executor
+from tests.helpers.kraken_account import margin_position
 from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_loss import loss_anchor
 from tests.helpers.live_loss import loss_funding
 from tests.helpers.live_loss import loss_sample
@@ -226,8 +236,17 @@ async def test_scan_loop_recovers(
     await scanner.stop()
 
 
+_LOSS_BLOCKS = (
+    "anchor_missing",
+    "sample_stale",
+    "limit_reached",
+    "funding_unconfirmed",
+    "state_unavailable",
+)
+
+
 async def _block(case: WalletCase, state: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Introduce a loss refusal after an order has been reserved."""
+    """Introduce a loss refusal for any order that can increase exposure."""
     async with case.primary.session() as session:
         if state == "anchor_missing":
             await session.execute(delete(LiveLossAnchor))
@@ -244,10 +263,7 @@ async def _block(case: WalletCase, state: str, monkeypatch: pytest.MonkeyPatch) 
         await session.commit()
 
 
-@pytest.mark.parametrize(
-    "state",
-    ["anchor_missing", "sample_stale", "limit_reached", "funding_unconfirmed", "state_unavailable"],
-)
+@pytest.mark.parametrize("state", _LOSS_BLOCKS)
 async def test_exit_and_cancel_remain_available(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -271,10 +287,7 @@ async def test_exit_and_cancel_remain_available(
     case.venue.create_order.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    "state",
-    ["anchor_missing", "sample_stale", "limit_reached", "funding_unconfirmed", "state_unavailable"],
-)
+@pytest.mark.parametrize("state", _LOSS_BLOCKS)
 async def test_proven_exit_under_block(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -295,6 +308,75 @@ async def test_proven_exit_under_block(
         command_id, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
     )
     await _cancel_stopped_wallet_order(case, _wallet_executor(case), sell, venue_id, monkeypatch)
+
+
+@pytest.mark.parametrize("state", _LOSS_BLOCKS)
+@pytest.mark.parametrize("snapshot_short", ["1.2", "0.4"])
+async def test_proven_short_cover_under_block(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str, snapshot_short: str
+) -> None:
+    """Allow a proven EUR 120 cover and its cancellation through every loss block.
+
+    Given: The trader booked a 1.18 BTC short and a 0.02 BTC base fee with opt-in enabled.
+    When: A reduce-only buy exceeds the order cap and may also exceed the wallet cap.
+    Then: The gates audit each exemption, send once after a fresh proof and allow cancellation.
+    """
+    case = wallet_case
+    await case.observation("0", short=snapshot_short)
+    await _store_booked_short(case)
+    await seed_cap_reduction_exemption(case.primary, "true")
+    await _block(case, state, monkeypatch)
+    cover = _margin(case.request(1.2), 2)
+    command_id = await case.command(cover)
+    at_insert = [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
+    if snapshot_short == "0.4":
+        at_insert.append(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
+    assert await _buy_exemptions(case) == at_insert
+    case.venue.positions = {"sell": margin_position("sell", "1.2")}
+    venue_id = (await case.gate().submit(cover)).id
+    case.venue.create_order.assert_awaited_once()
+    sent = case.venue.sent()
+    assert (sent.side, sent.reduce_only, sent.amount) == (OrderSideEnum.BUY, True, 1.2)
+    assert await _buy_exemptions(case) == [*at_insert, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
+    await case.primary.update_trade_command_status(
+        command_id, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
+    )
+    await _cancel_stopped_wallet_order(case, _wallet_executor(case), cover, venue_id, monkeypatch)
+
+
+@pytest.mark.parametrize("condition", ["disabled", "revoked", "partial"])
+async def test_loss_block_does_not_grant_a_short_cover_exemption(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    """Recheck the reduction proof before applying the order cap at send time.
+
+    Given: A wallet at its loss limit and a booked short above the order cap.
+    When: Opt-in is absent, revoked before send, or a fill consumes part of the short.
+    Then: The blocked wallet cannot use the old proof to send the buy.
+    """
+    case = wallet_case
+    await case.observation("0", short="1.2")
+    await _store_booked_short(case)
+    await _block(case, "limit_reached", monkeypatch)
+    cover = _margin(case.request(1.2), 2)
+    if condition == "disabled":
+        with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+            await case.command(cover)
+        assert await _buy_exemptions(case) == []
+    else:
+        await seed_cap_reduction_exemption(case.primary, "true")
+        await case.command(cover)
+        if condition == "revoked":
+            await case.set_value(LIVE_CAP_REDUCTION_EXEMPTION, "false")
+            refusal = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+        else:
+            await _book_partial_cover(case)
+            refusal = LIVE_HALT_REDUCTION_UNPROVEN
+        with pytest.raises(LiveSubmitRefusalError, match=refusal):
+            await case.gate().submit(cover)
+        assert await _buy_exemptions(case) == [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
+    assert not await case.facts(cover.client_order_id)
+    case.venue.create_order.assert_not_awaited()
 
 
 @pytest.mark.parametrize("exposed", [False, True])

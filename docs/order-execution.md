@@ -220,7 +220,7 @@ shown according to the selected execution route.
 ## Live Kraken loss checks
 
 The wallet checks the account's loss both when reserving an order and when
-claiming its send. A buy reserved before a breach can still be refused before
+claiming its send. A spot buy reserved before a breach can still be refused before
 it reaches Kraken. The send claim and automatic stop share the live halt
 transaction lock. The executor reads the account outside the wallet fence.
 
@@ -232,9 +232,15 @@ transaction lock. The executor reads the account outside the wallet fence.
 | `live_loss_limit_reached` | Loss below the limit and no breach in the last 60 seconds |
 | `live_loss_state_unavailable` | Readable loss records |
 
-The loss checks exempt cancels and proven reductions. A possible reduction
-without sufficient evidence can return `live_halt_reduction_unproven`.
-All independent mode, venue, position and cap checks still apply. A latch
+The loss checks allow cancels and proven reductions, including a reduce-only
+buy that covers an existing short. The entire buy must fit the remaining
+short after fees and other commitments, both at reservation and at the send
+claim. An exit above a size cap also requires the separate
+[cap exemption](operations.md#live-caps-and-closing-orders), which defaults
+to off. A possible reduction without sufficient evidence can return
+`live_halt_reduction_unproven`.
+
+Independent mode, venue and position checks still apply. A latch
 also initiates cancellation of working orders, including protective orders.
 See [operator recovery](operations.md#automatic-live-loss-halt).
 
