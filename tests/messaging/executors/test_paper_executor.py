@@ -1,5 +1,6 @@
 """Tests for PaperOrderExecutor and PaperExchangeClient."""
 
+import json
 import math
 import time
 from collections.abc import AsyncIterator
@@ -12,15 +13,29 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.application.engine.service import TradingEngineService
+from snapper.application.trade.trade_service import TradeService
 from snapper.config.app import AppSettings
+from snapper.config.settings import get_bootstrap_settings
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderType
+from snapper.core.types import OrderTypeEnum
+from snapper.core.types import TradeSide
+from snapper.core.types import TradeSideEnum
+from snapper.data.models import VenueEvent
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
+from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.executors.base import _exchange_order_request_from_core
 from snapper.messaging.executors.paper import PaperOrderExecutor
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.schemas.data import OrderRequestData
 
 
 def _make_repo_mock() -> MagicMock:
@@ -114,6 +129,74 @@ async def fake_iter_trades(
         }
     ]:
         yield trade
+
+
+def _paper_request(symbol: str, side: TradeSide, order_type: OrderType) -> OrderRequestData:
+    """Build an order for a flat-price round trip."""
+    return OrderRequestData(
+        session_id="paper-session",
+        sequence_id=1,
+        public_id=f"request-{side}",
+        timestamp=datetime.now(UTC),
+        strategy_id="paper-test",
+        exchange=ExchangeEnum.PAPER,
+        instrument=symbol,
+        mode=ExecutionModeEnum.PAPER,
+        side=side,
+        order_type=order_type,
+        quantity=0.25,
+        price=4000.0,
+        client_order_id=f"paper-{side}",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quote", ["USD", "EUR"])
+@pytest.mark.parametrize("order_type", [OrderTypeEnum.MARKET, OrderTypeEnum.LIMIT])
+async def test_paper_round_trip_charges_both_cash_paths(
+    quote: str, order_type: OrderType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Book the same quote fees in the engine, trade projection and execution log.
+
+    Given: A buy and a sell worth 1,000 each at 80 basis points,
+    When: The executor processes both simulated fills,
+    Then: Cash falls by 8 on each side and the position closes exactly flat.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    symbol = f"ETH-{quote}"
+    engine = TradingEngineService(symbol, execution_socket=MagicMock())
+    trades = TradeService()
+    executor = PaperOrderExecutor()
+    events = MagicMock(spec=SQLAlchemyRepository)
+    publisher = AsyncMock()
+    executor.repository = events
+    executor.msg_publisher = publisher
+    executor.running = True
+    repo = _make_repo_mock()
+    async with PaperExchangeClient(repository=repo, fill_delay=0) as client:
+        client.set_tracker(SequenceTracker())
+        executor.exchange_client = client
+        for index, side in enumerate((TradeSideEnum.BUY, TradeSideEnum.SELL), start=1):
+            request = _paper_request(symbol, side, order_type)
+            order = await client.create_order(_exchange_order_request_from_core(request, ""))
+            executor.client_by_exchange[order.id] = request.client_order_id
+            executor.pending_orders[request.client_order_id] = PendingOrderState(
+                request=request, order_public_id=order.db_order_public_id
+            )
+            execution = await anext(client.subscribe_executions())
+            await executor._process_execution(execution)
+            assert execution.fee_usd_equiv == (8.0 if quote == "USD" else None)
+            assert repo.insert_execution.await_args.kwargs["fee"] == 8.0
+            assert repo.insert_execution.await_args.kwargs["fee_asset"] == quote
+            row = VenueEvent(id=index, **events.insert_venue_event.await_args.args[0])
+            assert json.loads(row.payload_json or "[]") == [{"asset": quote, "quantity": "8.0"}]
+            trades.apply_venue_event(SQLAlchemyRepository._venue_event_to_row(row))
+            assert engine.apply_fill(publisher.send.await_args.args[1])
+            expected_cash = 8992.0 if side == TradeSideEnum.BUY else 9984.0
+            assert engine.portfolio.cash == expected_cash
+            assert trades.get_equity(row.shard_key) == expected_cash
+        assert engine.position_qty == 0.0
+        assert trades.get_position(row.shard_key).position_qty == 0.0
 
 
 class TestPaperOrderClientCoverage:

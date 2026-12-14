@@ -140,6 +140,22 @@ concurrent workers do not race on the registry setting rows.
 | `SNAPPER_COORDINATOR_INSTANCE_COUNT` | `1` | Total number of instances in the cluster |
 | `SNAPPER_COORDINATOR_OUTBOX_MAX_SCAN_ROWS` | `1000` | Per-tick upper bound on outbox rows scanned by this shard; set to `unbounded`, `none`, or an empty value to disable the cap. Positive integers are accepted. |
 
+### Paper trading fees
+
+Set `PAPER_FEE_BPS` in `.env` and restart the trading services to change
+the fee on new paper fills. The default is 80 basis points (0.80%) per
+side. Set it to `0` for fee-free fills. The rate must be finite and
+non-negative. Changing it leaves earlier trades and live orders unchanged.
+
+The simulator charges the same rate on market and limit orders because
+it cannot tell whether a limit order rested on the book. Each fee is a
+percentage of the filled quantity times the fill price, paid in the
+pair's quote currency. For example, buying and selling the same amount
+of BTC for 1,000 EUR each way costs 8 EUR per fill at the default rate.
+Cash and net P&L both fall by 16 EUR. With fees enabled, orders need a
+pair such as `BTC-EUR` or `BTC/EUR` so the simulator knows which currency
+to charge. The engine allows for the fee when sizing a paper order.
+
 ### Trade Runtime Safety
 
 These bootstrap variables gate stale trade dispatch and live multi-leg

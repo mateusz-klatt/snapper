@@ -12,7 +12,10 @@ from unittest.mock import AsyncMock
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
+from snapper.config.bootstrap import BootstrapSettingsLoader
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
@@ -26,6 +29,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
@@ -278,15 +282,92 @@ def _fill_candle(close: float, *, age: int = 0) -> ActiveCandlePriceRow:
     }
 
 
+@pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+def test_invalid_paper_fee(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject negative and non-finite paper fee settings.
+
+    Given: An invalid rate in the environment,
+    When: Bootstrap settings load,
+    Then: Validation fails before any orders are accepted.
+    """
+    monkeypatch.setenv("PAPER_FEE_BPS", value)
+    with pytest.raises(ValidationError, match="PAPER_FEE_BPS"):
+        BootstrapSettingsLoader(_env_file=None)
+
+
 @pytest.mark.asyncio
-async def test_simulate_fill_market_order_uses_source_venue_close() -> None:
+@pytest.mark.parametrize("rate", ["0", "12.5"])
+async def test_paper_fee_override(rate: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Honor fractional basis points and the fee-free setting.
+
+    Given: A configured rate and a 1,000 EUR sell,
+    When: The simulator fills the limit order,
+    Then: The execution and snapshot agree and zero preserves the old fields.
+    """
+    monkeypatch.setenv("PAPER_FEE_BPS", rate)
+    settings = BootstrapSettingsLoader(_env_file=None)
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", settings.paper_fee_bps)
+    async with PaperExchangeClient(fill_delay=0) as client:
+        order = await client.create_order(
+            ExchangeOrderRequest(
+                symbol="ETH/EUR",
+                side=OrderSideEnum.SELL,
+                type=ExchangeOrderTypeEnum.LIMIT,
+                amount=0.5,
+                price=2000.0,
+                client_order_id="paper-fee-limit",
+            )
+        )
+        fill = await anext(client.subscribe_executions())
+        if rate == "0":
+            assert fill.fees is None
+            assert fill.fee_usd_equiv == 0.0
+            assert order.fee is None
+            assert order.fee_currency is None
+        else:
+            assert fill.fees == [ExecutionFeeBreakdown(asset="EUR", quantity=1.25)]
+            assert fill.fee_usd_equiv is None
+            assert order.fee == 1.25
+            assert order.fee_currency == "EUR"
+
+
+@pytest.mark.asyncio
+async def test_paper_fee_requires_quote(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse an order whose fee currency cannot be determined.
+
+    Given: A symbol without a quote currency and fees enabled,
+    When: A paper order is submitted,
+    Then: The simulator rejects it before scheduling a fill.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    async with PaperExchangeClient(fill_delay=0) as client:
+        with pytest.raises(ValueError, match="quote currency"):
+            await client.create_order(
+                ExchangeOrderRequest(
+                    symbol="BTC",
+                    side=OrderSideEnum.BUY,
+                    type=ExchangeOrderTypeEnum.MARKET,
+                    amount=1.0,
+                    price=100.0,
+                    client_order_id="no-quote",
+                )
+            )
+
+
+@pytest.mark.asyncio
+async def test_simulate_fill_market_order_uses_source_venue_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify a market order fills at the freshest source-venue 1m close.
 
     Given: a running client whose paper instrument maps to a live source,
     When: _simulate_fill() runs for a priceless MARKET order,
     Then: The trade execution carries the candle close as both average
-        and last price and the order closes fully filled.
+        and last price and charges the default fee on the resolved notional.
     """
+    monkeypatch.delenv("PAPER_FEE_BPS", raising=False)
+    settings = BootstrapSettingsLoader(_env_file=None)
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", settings.paper_fee_bps)
     repo = AsyncMock()
     repo.resolve_source_instrument_public_id = AsyncMock(
         return_value={"valuation_public_id": "source-id", "is_paper": True, "mapped": True}
@@ -302,6 +383,11 @@ async def test_simulate_fill_market_order_uses_source_venue_close() -> None:
     assert execution.exec_type == "trade"
     assert execution.average_price == 64000.0
     assert execution.last_price == 64000.0
+    assert execution.fees == [ExecutionFeeBreakdown(asset="USD", quantity=5.12)]
+    assert execution.fee_usd_equiv == 5.12
+    assert order.price == 64000.0
+    assert order.fee == 5.12
+    assert order.fee_currency == "USD"
     assert order.status == ExchangeOrderStatusEnum.CLOSED
     assert order.filled == 0.01
     assert repo.get_active_latest_1m_candle_price.await_args is not None
@@ -336,6 +422,7 @@ async def test_simulate_fill_market_order_cancels_without_reference_price(age: i
     await client._simulate_fill(order)
     execution = client._execution_queue.get_nowait()
     assert execution.exec_type == "canceled"
+    assert execution.fees is None
     assert execution.order_status == ExchangeOrderStatusEnum.CANCELED
     assert execution.cum_qty == 0.0
     assert order.status == ExchangeOrderStatusEnum.CANCELED
