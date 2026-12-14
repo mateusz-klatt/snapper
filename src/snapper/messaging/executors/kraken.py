@@ -30,6 +30,7 @@ from contextlib import AbstractAsyncContextManager
 from contextlib import nullcontext
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 
 from loguru import logger
 
@@ -54,6 +55,7 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
 
 _NEVER_SENT_ERROR = "dispatched command was never sent to the venue"
+_MATERIAL_PAGE_AFTER = timedelta(minutes=10)
 _ABSENCE_PUBLISH_TIMEOUT_S = 1.0
 """Limit how long the broker can hold up writers on the wallet fence."""
 
@@ -286,8 +288,10 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
         self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, kind="unreserved_command"))
 
-    async def _hold_unproven_unsent(self, order: OrderRequestData) -> bool:
-        """Cache only durable conflicts and retry all other proof failures next sweep."""
+    async def _hold_unproven_unsent(
+        self, order: OrderRequestData, *, page_if_unavailable: bool = False
+    ) -> bool:
+        """Retry unavailable proof even after the dispatch sweep starts paging operators."""
         client_id = order.client_order_id
         if client_id not in self._unsent_material_conflicts:
             try:
@@ -299,6 +303,10 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 self._unsent_material_conflicts.add(client_id)
             except TradeCommandMaterialUnavailableError as exc:
                 logger.warning("Cannot verify unsent Kraken order {} yet: {}", client_id, exc)
+                if page_if_unavailable:
+                    self._schedule_wallet_safety_page(
+                        WalletSafetyIssue(client_id, kind="material_unavailable")
+                    )
                 return True
             else:
                 return False
@@ -351,7 +359,8 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         order = self._reconstruct_dispatched_order(cmd, client_id, exchange_name)
         if order is None:
             return
-        if await self._hold_unproven_unsent(order):
+        age = datetime.now(UTC) - (cmd["dispatched_at"] or cmd["created_at"])
+        if await self._hold_unproven_unsent(order, page_if_unavailable=age >= _MATERIAL_PAGE_AFTER):
             return
         await self._publish_and_record_unsent_rejection(order, _NEVER_SENT_ERROR)
 

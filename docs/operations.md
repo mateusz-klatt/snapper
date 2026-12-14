@@ -892,12 +892,19 @@ failures, must also close the unsent reservation under the wallet fence. If
 another executor has claimed it or the ledger cannot prove it was unsent,
 the executor drops the frame and leaves the command for reconciliation.
 Rejection still requires proof of the command's identity, unchanged history
-and executor scope. The next sweep retries unavailable proof. A confirmed
-conflict returns capacity but leaves the command unresolved. The executor
-stops rechecking the conflict and retries the notice until manual retirement.
-The notification sidecar pages each operator once per command
-(`live_wallet_material_conflict.<wallet>.<client_order_id>`). A proven
-rejection carries the error `dispatched command was never sent to the venue`. A
+and executor scope. If proof fails, the reservation has already returned
+capacity and the command stays unresolved. The notification sidecar pages
+each operator once per command for each condition.
+
+- If proof is unavailable, the executor retries on every sweep. It starts
+  sending notices ten minutes after dispatch, using creation time if the
+  dispatch timestamp is missing. Check the command history while retries
+  continue (`live_wallet_material_unavailable.<wallet>.<client_order_id>`).
+- For a confirmed conflict, the executor stops rechecking and immediately
+  starts sending notices until manual retirement
+  (`live_wallet_material_conflict.<wallet>.<client_order_id>`).
+
+A proven rejection carries the error `dispatched command was never sent to the venue`. A
 frame that arrives later finds the reservation closed and is dropped before a
 venue lookup or a `submitted` event. A command still in `created` belongs to the
 outbox and keeps its reservation.
@@ -916,9 +923,11 @@ publishing ACCEPTED. Reconciliation retries a failed write. Both absence
 verification and settlement honor an earlier release's `order_accepted`
 event even if it is the only evidence of acceptance.
 
-If the current account differs from the one that claimed the order, verify
-the original account before releasing the reservation. This also applies
-to accepted orders still awaiting settlement during wallet refresh.
+If the current account differs from the one that claimed the order, check the
+reservation status and verify the original account before releasing any
+remaining reservation. An account-loss release closes the reservation but
+preserves the send claim, so a later mismatch alert can still arrive.
+Wallet refresh also checks accepted orders awaiting settlement.
 Operators receive one page per client ID
 (`live_wallet_claim_account_mismatch.<wallet>.<client_order_id>`).
 

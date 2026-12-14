@@ -71,6 +71,7 @@ type WalletSafetyKind = Literal[
     "unstored_order_id",
     "unreserved_command",
     "conflicting_material",
+    "material_unavailable",
     "claim_account_mismatch",
 ]
 

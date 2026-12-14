@@ -30,6 +30,7 @@ type LiveWalletSafetyKind = Literal[
     "unstored_order_id",
     "unreserved_command",
     "conflicting_material",
+    "material_unavailable",
     "claim_account_mismatch",
 ]
 
@@ -76,11 +77,21 @@ def _describe_wallet_safety_notice(
             "order_unknown",
             "Kraken send claim belongs to another account",
             (
-                f"Order {client_id} remains reserved. The current Kraken account differs"
-                " from the account that claimed the send. Verify the original account"
-                " and reconcile the order before releasing its reservation."
+                f"The current Kraken account differs from the one that claimed order {client_id}."
+                " Check the reservation status and reconcile the order against the original account."
             ),
             f"{LIVE_WALLET_PAGE_PREFIX}claim_account_mismatch.{wallet}.{client_id}",
+            payload,
+        )
+    if notice.issue_kind == "material_unavailable":
+        return (
+            "order_unknown",
+            "Kraken command verification delayed",
+            (
+                f"Unsent Kraken order {client_id} released its wallet capacity, but command"
+                " evidence is unavailable. Check the command history. Verification will retry."
+            ),
+            f"{LIVE_WALLET_PAGE_PREFIX}material_unavailable.{wallet}.{client_id}",
             payload,
         )
     if notice.issue_kind == "conflicting_material":

@@ -926,6 +926,40 @@ async def test_resolve_dispatch_refuses_other_account_stale_credential_and_unrea
     assert {alert.dedup_key for alert in alerts} == {key}
 
 
+async def test_account_mismatch_page_after_lost_account_release(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original account warning accurate after an operator release.
+
+    Given: A send claim with an unknown outcome on an unreachable account.
+    When: An operator releases the reservation and the dispatch sweep sees the claim.
+    Then: The alert explains the mismatch without claiming capacity is still reserved.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    rotated = await _rotate_credential(wallet_case)
+    client = KrakenAccount(iban=ACCOUNT_B).client(monkeypatch)
+    gate = KrakenWalletAdmission(wallet_case.primary, client, rotated)
+    async with wallet_case.primary.live_wallet_writer(rotated.wallet_public_id) as session:
+        await gate.release(session, cid, account_lost=True)
+        await session.commit()
+    assert await wallet_case.facts(cid) == {"started", "closed"}
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    executor._credential_version = rotated
+    executor.exchange_client = client
+    monkeypatch.setattr(client, "find_order_by_client_id", lookup)
+    recipients, _ = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
+    await executor._verify_unresolved_dispatched(set())
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    publish.assert_not_awaited()
+    async with wallet_case.primary.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    assert len(alerts) == len(recipients)
+    for alert in alerts:
+        assert "remains reserved" not in alert.body
+        assert "original account" in alert.body and cid in alert.body
+
+
 async def test_stale_replay_waits_for_claim_fence_and_drops(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1448,6 +1482,55 @@ async def test_transient_material_read_recovers_on_next_sweep(
     lookup.assert_not_awaited()
     events = await wallet_case.primary.get_order_lifecycle_events([cid])
     assert [entry["event_type"] for entry in events] == ["order_rejected"]
+
+
+@pytest.mark.parametrize(("created", "dispatched"), [(900, 300), (300, None)])
+async def test_unavailable_unsent_material_pages_after_ten_minutes_and_recovers(
+    wallet_case: WalletCase,
+    monkeypatch: pytest.MonkeyPatch,
+    created: int,
+    dispatched: int | None,
+) -> None:
+    """Page for missing command proof without suppressing later recovery.
+
+    Given: A proven unsent command whose durable material cannot be read.
+    When: Proof stays unavailable past ten minutes from dispatch and then recovers.
+    Then: Each operator gets one distinct alert and the next sweep can still reject.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, created, dispatched)
+    cid = request.client_order_id
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    recipients, send = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
+    monkeypatch.setattr("snapper.messaging.executors.kraken.datetime", _Clock)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            wallet_case.primary,
+            "require_consistent_trade_command_material",
+            AsyncMock(side_effect=OSError),
+        )
+        await executor._verify_unresolved_dispatched(set())
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+        assert await wallet_case.facts(cid) == {"closed"}
+        send.assert_not_awaited()
+        _Clock.offset = timedelta(minutes=5)
+        for _ in range(2):
+            await executor._verify_unresolved_dispatched(set())
+            await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    publish.assert_not_awaited()
+    assert send.await_count == 2
+    async with wallet_case.primary.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    key = f"live_wallet_material_unavailable.{executor.wallet_public_id}.{cid}"
+    assert len(alerts) == len(recipients)
+    assert {(alert.user_public_id, alert.dedup_key) for alert in alerts} == {
+        (user, key) for user in recipients
+    }
+    assert all(alert.is_safety_critical and "unavailable" in alert.body for alert in alerts)
+    await executor._verify_unresolved_dispatched(set())
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    lookup.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", ["missing", "transport"])
