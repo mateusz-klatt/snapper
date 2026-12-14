@@ -1624,6 +1624,80 @@ at the send claim. For a fully covered limit sell, the exemption allows the
 reservation to use an aged mark with the usual buffer. New exposure still
 requires fresh marks for all pending orders. FX must always be fresh.
 
+## Automatic live loss halt
+
+Treat this as a cumulative loss budget for a dedicated Kraken account.
+A 50 EUR loss on a 100 EUR anchor reaches the default limit. A recovery in
+market value can reduce the measured loss. Restarting, rotating a key on
+the same account or releasing the halt leaves the anchor in place.
+
+### Before first use
+
+1. Migrate through 0084 after 0083. Keep `live_trading_mode` halted. The
+    credentialed executor needs account identity, balance, trade balance and
+    ledger reads in addition to the wallet's existing order and position reads.
+2. Inspect `GET /api/live-loss/status` or `snapper live-loss status`. Check the
+    wallet and account IDs, holdings, marks, both EUR valuations and ledger
+    activity against independent account records. Resolve unexpected balances
+    or transfers before sealing. Verify margin currency, ledger lag, withdrawal
+    reversals and private request limits on the intended account before use.
+3. With no working orders, unresolved sends or pending confirmations, seal a
+    valid reading at most 60 seconds old covered by a complete ledger read.
+    The wallet snapshot must be fresh and agree on the account. A send or
+    newly detected funding since the reading requires new evidence.
+4. Save the returned anchor ID for review. A second seal is refused. Changing
+    the wallet or Kraken account requires a separate seal. A surviving
+    `enabled` setting alone cannot authorize an exposure increase.
+
+### What the stop measures
+
+The supervised executor samples about every 20 seconds, even while halted.
+It brackets `TradeBalance(asset=ZEUR)` with two balance reads, retrying a
+split reading once. It compares `eb + n` with balances at local EUR marks
+plus the same unrealized margin result `n`. Cash held for orders counts once.
+Realized fills, fees and rollover affect balances. The lower reading wins.
+A difference above 3 EUR invalidates the sample. Stale marks are allowed
+only below 0.50 EUR combined. An unmarked positive balance contributes zero
+locally and must still fit the 3 EUR comparison.
+
+A first loss at or above the limit blocks new exposure and schedules a
+retake after four seconds. A second breach within 60 seconds commits the
+[wallet-wide halt](#wallet-wide-live-halt) with that sample, even after an
+intervening recovery. The existing sweep and `live_halt_latched` alert follow.
+This is a sampled stop. Short dips can escape detection, and disagreement
+during a crash can lead to the slower outage path. Private reads yield to
+orders between calls. An in-flight private call can still delay an order.
+
+### Funding and outages
+
+The ledger reader normally runs every second sample, overlapping 30 minutes
+and deduplicating by ledger ID. A full page requires another page. Only a
+complete walk advances coverage. An unexplained inflow above 5 EUR requires
+matching ledger balances before a sample can count. A ledger position more
+than three minutes old also invalidates a reading.
+
+Deposits, withdrawals, transfers, rewards and unfamiliar types require review.
+Trades, fees, margin, rollover and settled entries do not. New funding alerts
+the owner and blocks increased exposure. Pending inflows are subtracted and
+outflows receive no credit. Confirm signed EUR values per ledger ID after
+checking settlement and cancellations. EUR entries have proposed values.
+Supply the valuation for other assets. A pre-anchor withdrawal cannot earn
+credit. Confirmation versions the anchor and preserves the original budget
+start. Funding still pending after 15 minutes with possible exposure triggers
+a stop and can trigger another after release.
+
+The trader checks durable samples every five seconds, independently of the
+executor. At two minutes without a valid sample, new exposure is blocked and
+one outage alert is due. At 15 minutes, the trader latches if inventory above
+dust, margin, a working order, a newer send claim or missing evidence means
+exposure is possible. A demonstrably flat account stays blocked without a
+new stop. Restore the executor and reconcile the account before recovery.
+
+Routine retention keeps 30 days of samples plus every breach and every sample
+cited by an anchor version or outage. All funding and anchor versions remain.
+Downgrade locks the loss tables before checking and refuses even a closed
+anchor. Do not remove history to force a downgrade.
+
 ## Wallet-wide live halt
 
 One durable latch stops live trading on every wallet and venue. Three sources
@@ -1732,5 +1806,10 @@ creates the released row. A stop repairs a missing or damaged latch.
     explicitly send `"override_unresolved": true`. The reset audit records
     the flag and the outstanding order identities.
 
-The reset leaves the mode halted. Enabling live trading again is a separate
-action.
+For every stop, reset requires each current anchored account to have a valid
+sample less than two minutes old with measurable loss below the limit.
+`override_unresolved` cannot bypass this check. Reset preserves the anchor
+and leaves the mode halted. Only a reviewed `re-anchor` with a reason,
+the current anchor ID and explicit confirmation grants a new loss budget.
+It requires the same halted, settled state as sealing. Review the
+[loss commands](cli.md#live-loss) before taking that action.

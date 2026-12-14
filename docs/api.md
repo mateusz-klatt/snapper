@@ -4920,6 +4920,27 @@ triage, manual venue resolution, attestation — is documented in
 | `GET /api/paired-execution/incidents` | Per-scope incidents: active halts ∪ exposed groups with per-leg signed exposure (`READ_POSITIONS`, wallet-scoped) |
 | `POST /api/paired-execution/groups/{group_public_id}/terminalize` | Attest a `manual_intervention` group resolved at the venue (`MANAGE_PAIRED_EXECUTION`, CSRF; 404 also covers out-of-scope wallets, 409 when not attestable) |
 
+## Live loss status and administration
+
+| Method and route | Required permission | Request or result |
+| --- | --- | --- |
+| `GET /api/live-loss/status` | `stop:live_trading` | Array of wallet statuses |
+| `POST /api/live-loss/seal` | `reset:live_halt` | `wallet_public_id` (UUID) and `reason` (1–256 characters) |
+| `POST /api/live-loss/confirm-funding` | `reset:live_halt` | Seal fields, current `anchor_id` (UUID) and nonempty `amounts_eur` mapping ledger IDs to signed decimal strings |
+| `POST /api/live-loss/re-anchor` | `reset:live_halt` | Seal fields, current `anchor_id` and `confirm_new_budget` set to `true` |
+
+Writes require an active human administrator and CSRF validation for cookie
+sessions. They return the updated wallet status and commit the control audit
+with the change. Invalid bodies return 422, stale approvals and operational
+refusals return 409, and unavailable storage returns 503.
+
+Status includes `wallet_public_id`, `account_id`, `anchor`, `limit_eur`,
+`loss_eur`, `breach`, `blindness`, `exposure_block` and `pending_funding`.
+Compare `newest_sample` and `last_valid_sample` for validity, age in seconds,
+`kraken_eur`, `own_eur`, `equity_eur`, exposure and holdings. An unknown
+loss is null. Each funding item includes `minimum_eur` and an optional
+`proposed_eur`. See the [operating procedure](operations.md#automatic-live-loss-halt).
+
 ## Live halt
 
 One durable latch stops live trading on every wallet and venue. The operator
@@ -4935,7 +4956,8 @@ workflow is documented in
 For unresolved orders, reset returns HTTP 409 with `live_halt_unresolved_orders`.
 After review, a caller with reset permission can include the optional boolean
 `override_unresolved` set to `true`. The audit records the flag and unresolved
-command or venue order identities. Episode and mode checks still apply.
+command or venue order identities. Episode, mode and loss checks still apply. A stale
+sample or a loss at the limit returns HTTP 409 even with this override.
 
 The protection report remains pending or unknown until all exposed wallets
 have a successful venue inventory after the stop and protective outcomes are

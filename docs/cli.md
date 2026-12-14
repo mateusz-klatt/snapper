@@ -2189,13 +2189,35 @@ snapper polygon-backfill-grouped [OPTIONS]
 | `--csv` / `--no-csv` | flag | `--csv` | Save data to CSV files |
 | `--adjusted` / `--unadjusted` | flag | `--adjusted` | Use adjusted prices |
 
+## Live loss
+
+`snapper live-loss status` prints JSON for each live Kraken wallet. Check the
+target database on stderr, both equity readings, account ID, pending entries
+and anchor before changing anything. Use the existing `snapper stop-live-trading
+--operator NAME --reason REASON` for an immediate manual stop.
+
+The following are independent examples. Replace the placeholders with reviewed
+IDs. The operator must be an active administrator. Each change writes an audit
+record. A confirmation returns a new anchor ID. Repeat `--amount` once per
+reviewed entry and use signed EUR values, including for non-EUR assets.
+
+```shell
+snapper live-loss seal --wallet WALLET_UUID --operator NAME --reason "Opening equity verified"
+snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason "Deposit settled" --anchor-id ANCHOR_UUID --amount LEDGER_ID=20.00
+snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget
+```
+
+Re-anchoring forgets the accumulated loss. Sealing and re-anchoring require
+halted mode, fresh evidence and a settled wallet. Neither action releases a
+stop. See [operations](operations.md#automatic-live-loss-halt).
+
 ## Data Archive
 
 ### `archive`
 
 Export data to CSV archive files.  Supports candle cache projection,
 append-only event tables (`ticks`, `trades`, `signals`, `executions`,
-`telemetry`, `control`), and SCD2 state tables (`orders`, `positions`,
+`telemetry`, `control`, `live_loss_samples`), and SCD2 state tables (`orders`, `positions`,
 `instruments`, `instrument_specs`, `settings`, `symbols`,
 `symbol_aliases`, `symbol_exchange_capabilities`, `users`,
 `user_login_events`, `market_snapshots`, `process_runs`,
@@ -2211,7 +2233,7 @@ snapper archive [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--table` | TEXT | `candles` | Table to archive. Accepts `candles`, `candles-audit`, any event table (`ticks`, `trades`, `signals`, `executions`, `telemetry`, `control`), or any state table (see the section intro for the full list). |
+| `--table` | TEXT | `candles` | Table to archive. Accepts `candles`, `candles-audit`, any event table (`ticks`, `trades`, `signals`, `executions`, `telemetry`, `control`, `live_loss_samples`), or any state table (see the section intro for the full list). |
 | `--exchange` | TEXT | None | Exchange filter (e.g. `polygon`, `kraken`) |
 | `--symbol` | TEXT | None | Native symbol filter (e.g. `BTC-USD`), resolved to stable archive_symbol |
 | `--timeframe` | TEXT | `1m` | Candle timeframe (`1m`, `5m`, `1h`, `1d`) — `candles` and `candles-audit` only |
@@ -2230,7 +2252,7 @@ snapper archive [OPTIONS]
 ```text
 Candles:  {output_dir}/{exchange}/cache/{timespan}/{archive_symbol}/{year}/{date}.csv
 Events:   {output_dir}/archive/{table}/{exchange}/{archive_symbol}/{year}/{date}.csv
-Flat:     {output_dir}/archive/{table}/{year}/{date}.csv  (telemetry, control)
+Flat:     {output_dir}/archive/{table}/{year}/{date}.csv  (telemetry, control, live_loss_samples)
 ```
 
 **Examples:**
@@ -2274,9 +2296,10 @@ snapper archive --table instruments --day 2024-03-15
   spot/margin signals, which the archiver does not consult. Executions
   still export to CSV — only the DB delete is refused. As a direct
   consequence, execution storage is currently **UNBOUNDED**: no
-  automatic retention prunes it (only telemetry has a configured
-  retention policy), and no manual purge path exists. Bounding execution
+  automatic retention prunes it and no manual purge path exists. Bounding execution
   storage is deferred pending an anchor-aware retention design.
+- Purging `live_loss_samples` preserves breaches and samples referenced by
+    any anchor or outage. Automatic retention keeps 30 days of samples.
 - Event archive CSV files include full temporal metadata (`public_id`,
   `timestamp`, `known_to`, `session_id`, `sequence_id`).
 - Merge/dedup for events uses `(public_id, timestamp, known_to)` as key.

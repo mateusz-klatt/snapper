@@ -588,11 +588,20 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
+| `live_wallet_loss_limit_eur` | `50` | Cumulative EUR loss since sealing that triggers the [automatic live halt](operations.md#automatic-live-loss-halt). Accepts finite decimal strings greater than zero and at most 50. |
 | `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). Accepts the strings `"true"` and `"false"`. |
 | `live_wallet_settlement_delay_seconds` | `60` | Seconds after Kraken's report of a finished order before an account snapshot can confirm it. Accepts 30 to 3600. |
 
+Migration 0084 and the dev seed install `live_wallet_loss_limit_eur` in
+the database. There is no environment override. A missing, invalid or
+unreadable value falls back to **50 EUR**, even if a lower limit was intended.
+An active human administrator with `configure:system` uses the audited
+`POST /api/settings/live_wallet_loss_limit_eur/set` endpoint with the usual
+`setting_update` envelope and a string value. Generic writes and removal
+are refused. A change affects the current budget and preserves its anchor.
+
 The executor interlock (`src/snapper/messaging/executors/base.py`) reads
-this setting fresh from the database on every non-paper submit — never
+`live_trading_mode` fresh from the database on every non-paper submit — never
 the ZMQ-refreshed cache, so a lost `system.settings` broadcast can never
 leave a stale kill switch — under a hard 2 s read timeout so a wedged
 database cannot starve the serialized per-wallet handler. Paper venues
@@ -759,7 +768,8 @@ The standalone `scripts/test_live_orders.py` probe requires
 live halt latch, and a proven EUR notional bound for each submit. It rejects
 orders whose instrument or price evidence cannot support the shared valuation.
 Kraken spot probes use the same wallet reservation and require a unique
-configured Kraken credential.
+configured Kraken credential. Exposure increases also need a sealed wallet
+and account, fresh equity below the limit, no recent breach and no pending funding.
 Kraken spot verifies CCXT volume and limit-price formatting before AddOrder.
 Walutomat and Kraken Futures lack a transactional halt check at send time.
 Live submissions and probes return `live_halt_unfenced_venue` even with
