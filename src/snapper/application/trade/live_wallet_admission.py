@@ -17,6 +17,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_notional import LiveMarkUnavailableError
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
@@ -251,17 +252,21 @@ async def _require_exposure(
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
-    upper_eur = await require_live_order_notional(reads, _live_terms(terms, catalog))
+    try:
+        upper_eur = await require_live_order_notional(reads, _live_terms(terms, catalog))
+    except LiveSubmitRefusalError as exc:
+        if not exc.detail:
+            raise
+        raise _refusal(exc.refusal_reason, f"{terms.instrument}: {exc.detail}") from exc
     if upper_eur is None:
         raise ValueError("Missing live order notional")
     counted = pending_quantities(evidence, reservations)
     if not uncovered_quantity(evidence, terms, [order for order, _ in counted]):
         return upper_eur
-    upper_eur = max(upper_eur, await _position_mark(reads, terms, catalog))
+    upper_eur = await _marked_order_bound(reads, terms, catalog, upper_eur)
     pending = [WalletPendingOrder(terms, upper_eur)]
     for order, reservation in counted:
-        bound = await current_live_notional_eur(reads, _live_terms(order, catalog))
-        bound = max(bound, await _position_mark(reads, order, catalog))
+        bound = await _marked_order_bound(reads, order, catalog)
         if reservation is not None:
             with localcontext(_VALUATION_CONTEXT):
                 share = reservation.upper_eur * order.quantity / reservation.terms.quantity
@@ -301,6 +306,21 @@ def _live_terms(terms: WalletOrderTerms, catalog: _Catalog) -> LiveOrderTerms:
         terms.price,
         terms.side,
     )
+
+
+async def _marked_order_bound(
+    repository: Repository,
+    terms: WalletOrderTerms,
+    catalog: _Catalog,
+    notional: Decimal | None = None,
+) -> Decimal:
+    """Name the affected order when either its price or its position mark is stale."""
+    try:
+        if notional is None:
+            notional = await current_live_notional_eur(repository, _live_terms(terms, catalog))
+        return max(notional, await _position_mark(repository, terms, catalog))
+    except LiveMarkUnavailableError as exc:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{terms.instrument}: {exc}") from exc
 
 
 async def _position_mark(

@@ -832,7 +832,7 @@ class TradingEngineService:
                 row, ownership=self._ownership, wallet_admission=admission
             )
         except LiveSubmitRefusalError as exc:
-            raise CapsViolationError(exc.refusal_reason) from exc
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
         return public_id
 
     def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:

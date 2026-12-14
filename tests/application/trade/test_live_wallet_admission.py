@@ -64,6 +64,7 @@ from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -2717,6 +2718,56 @@ async def test_usd_cash_counts_with_fresh_eur_fx(
         assert await wallet_case.command(wallet_case.request(0.2))
 
 
+async def test_order_cap_excess_has_no_mark_failure_detail(wallet_case: WalletCase) -> None:
+    """Keep pricing failures distinct from an actual per-order limit breach.
+
+    Given: A wallet with room but a 25 EUR per-order cap.
+    When: A buy would spend 30 EUR.
+    Then: The cap refusal carries no stale-price detail.
+    """
+    await wallet_case.observation("0")
+    with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) as refusal:
+        await wallet_case.command(wallet_case.request(0.3))
+    assert refusal.value.detail == ""
+
+
+@pytest.mark.parametrize("stage", ["candidate", "pending"])
+@pytest.mark.parametrize("market", [True, False])
+async def test_stale_order_mark_names_the_affected_pair(
+    wallet_case: WalletCase, stage: str, market: bool
+) -> None:
+    """Keep the stale pair visible whether valuing the order or its future position.
+
+    Given: A stale BTC mark and a fresh ETH mark.
+    When: The candidate or a pending reservation requires the BTC mark.
+    Then: The refusal names BTC and preserves the failing cap's reason.
+    """
+    await _add_pair(wallet_case, "ETH", "EUR", 100.0)
+    await wallet_case.observation("0")
+    btc = wallet_case.request(0.1)
+    if market:
+        btc = replace(btc, type=ExchangeOrderTypeEnum.MARKET, price=None)
+    candidate = btc
+    if stage == "pending":
+        await wallet_case.command(btc)
+        candidate = replace(wallet_case.request(0.1), symbol="ETH-EUR")
+    async with wallet_case.primary.session() as session:
+        await session.execute(
+            update(Candle)
+            .where(Candle.instrument_public_id == wallet_case.instrument_id)
+            .values(open_at=datetime.now(UTC) - timedelta(minutes=10))
+        )
+        await session.commit()
+    with pytest.raises(CapsViolationError) as refusal:
+        await wallet_case.command(candidate)
+    expected = LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+    if stage == "candidate" and market:
+        expected = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    assert refusal.value.cap_type == expected
+    assert _PAIR in refusal.value.detail
+    assert "stale" in refusal.value.detail
+
+
 async def test_stale_position_mark_refuses(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2974,6 +3025,23 @@ async def test_fully_closed_margin_position_needs_no_mark(wallet_case: WalletCas
     }
     await wallet_case.gate().refresh()
     assert await wallet_case.command(wallet_case.request(0.2))
+
+
+async def test_strategy_wallet_refusal_keeps_asset_detail(wallet_case: WalletCase) -> None:
+    """Preserve the unresolved asset on the engine's owned command path.
+
+    Given: An invalid ETH balance and a strategy requesting a BTC buy.
+    When: The engine reserves the strategy order under shard ownership.
+    Then: The refusal names ETH.
+    """
+    wallet_case.venue.balances = {"XETH": "-1"}
+    await wallet_case.gate().refresh()
+    ownership = ShardOwnership(instance_id=0, instance_count=1)
+    engine = TradingEngineService(_PAIR, MagicMock(), ownership=ownership)
+    row = wallet_case.command_row(wallet_case.request(0.1))
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE) as refusal:
+        await engine._insert_owned_wallet_command(wallet_case.primary, row)
+    assert "ETH" in refusal.value.detail
 
 
 async def test_strategy_wallet_refusal_retains_shard_ownership(

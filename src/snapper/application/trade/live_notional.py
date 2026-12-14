@@ -44,6 +44,10 @@ class LiveOrderTerms:
     side: str | None = None
 
 
+class LiveMarkUnavailableError(ValueError):
+    """A missing or stale price with a reason safe to show to the caller."""
+
+
 class LiveSubmitRefusalError(Exception):
     """Stable reason for a live submit with failed or insufficient admission proof."""
 
@@ -93,7 +97,8 @@ async def require_live_order_notional(
             terms.exchange,
             exc,
         )
-        raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
+        detail = str(exc) if isinstance(exc, LiveMarkUnavailableError) else ""
+        raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail) from exc
     if notional > cap:
         logger.warning("Live EUR notional {} exceeds configured cap {}", notional, cap)
         raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
@@ -228,7 +233,7 @@ async def _mark(repository: Repository, instrument_id: str) -> Decimal:
     candle = await repository.get_active_latest_1m_candle_price(instrument_id)
     now = datetime.now(UTC)
     if candle is None:
-        raise ValueError("Market order lacks a mark")
+        raise LiveMarkUnavailableError("Market order lacks a mark")
     return _fresh_close(candle["close"], candle["open_at"], now)
 
 
@@ -236,7 +241,7 @@ def _fresh_close(close: float | None, open_at: datetime, now: datetime) -> Decim
     """Require a positive close with a current, non-future market timestamp."""
     mark = candle_mark(close, open_at, now)
     if mark is None or mark_is_stale(mark[1], now):
-        raise ValueError("Candle evidence is absent, invalid or stale")
+        raise LiveMarkUnavailableError("Candle evidence is absent, invalid or stale")
     return Decimal(str(mark[0]))
 
 
@@ -253,5 +258,5 @@ def _usd_to_eur(amount: Decimal, rows: list[UsdFxCandleCandidateRow], now: datet
             continue
         converted.append(amount * close if pair == ("USD", "EUR") else amount / close)
     if not converted:
-        raise ValueError("No current USD/EUR FX evidence")
+        raise LiveMarkUnavailableError("No current USD/EUR FX evidence")
     return max(converted)

@@ -18,10 +18,23 @@ from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.server._plan_route_helpers import caps_violation_detail
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.execution_plan_routes import _resolve_average_price
+
+
+def test_plan_caps_violation_keeps_asset_detail() -> None:
+    """Expose the asset reason without changing the response shape for ordinary caps.
+
+    Given: A wallet mark refusal and a plain order count refusal.
+    When: The plan route builds each HTTP error.
+    Then: Only the wallet refusal carries the asset detail.
+    """
+    refusal = CapsViolationError("live_wallet_exposure_unverifiable", detail="BTC: stale mark")
+    assert caps_violation_detail(refusal)["detail"] == refusal.detail
+    assert "detail" not in caps_violation_detail(CapsViolationError("max_open_orders"))
 
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
