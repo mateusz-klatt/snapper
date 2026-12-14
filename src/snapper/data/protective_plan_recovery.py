@@ -1,4 +1,4 @@
-"""Reattach a committed protective close after a plan executor restart."""
+"""Activate a protective plan and link its committed close in one revision."""
 
 from collections.abc import Callable
 from collections.abc import Sequence
@@ -10,6 +10,7 @@ from sqlalchemy import select
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import TradeCommand
+from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert_existing
@@ -30,25 +31,25 @@ def plan_command_key(plan_id: str, index: int) -> str:
 
 
 async def recover_protective_children(
-    repository: SQLAlchemyRepository,
+    repository: Repository,
     plan_ids: Sequence[str],
     session_id: str,
     next_sequence: Callable[[], int],
 ) -> bool:
-    """Restore each missing child link and activation in one locked plan revision.
+    """Complete each protective dispatch in one locked plan revision.
 
     A bracket or trailing stop emits exactly one close. The unique command
-    key and the original plan linkage survive a crash before either plan
-    write. Never replay admission or mint another order for that command.
+    key and the original plan linkage survive a crash after the command
+    commit. A legacy armed row may already reference that same child.
 
     Args:
         repository: Plan executor database.
-        plan_ids: Protective plans missing their child link at startup.
+        plan_ids: Protective plans to reconcile at dispatch or startup.
         session_id: Recovery session for the successor rows.
         next_sequence: Allocate one sequence number per recovered plan.
 
     Returns:
-        Whether the caller needs to reload the repaired plans.
+        Whether this transaction wrote any plan revisions.
     """
     async with repository.session() as session:
         await begin_scd2_write(session)
@@ -76,12 +77,11 @@ async def recover_protective_children(
             if (
                 command.idempotency_key != plan_command_key(plan.public_id, 0)
                 or command.instrument != plan.params.get("native_instrument")
-                or plan.params.get("child_client_order_ids")
-                or plan.params.get("child_client_order_id")
+                or not _can_attach_child(plan, command.client_order_id)
             ):
                 continue
-            now = datetime.now(UTC)
-            values: dict[str, object] = dict(repository._plan_row_to_dict(plan))
+            now = max(datetime.now(UTC), plan.timestamp)
+            values: dict[str, object] = dict(SQLAlchemyRepository._plan_row_to_dict(plan))
             values.update(
                 status=ExecutionPlanStatusEnum.ACTIVE.value,
                 started_at=plan.started_at or command.created_at,
@@ -95,3 +95,16 @@ async def recover_protective_children(
             repaired = True
         await session.commit()
         return repaired
+
+
+def _can_attach_child(plan: ExecutionPlan, client_id: str) -> bool:
+    """Only complete a missing link or activate a matching legacy armed row."""
+    children = plan.params.get("child_client_order_ids")
+    legacy = plan.params.get("child_client_order_id")
+    if not children and not legacy:
+        return True
+    return (
+        plan.status == ExecutionPlanStatusEnum.ARMED
+        and children in (None, [], [client_id])
+        and legacy in (None, client_id)
+    )

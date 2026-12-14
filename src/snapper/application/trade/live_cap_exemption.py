@@ -1,9 +1,10 @@
-"""Let a live sell that is proven to only reduce a position pass the size caps.
+"""Allow proven sells and reduce-only short covers to exceed live size caps.
 
-A cap limits new risk. An order that shrinks a position adds none, so a cap
-must not hold the owner in a position that grew above it. The exemption covers
-the EUR cap per order, the strategy's ``max_order_base_qty`` and the wallet
-exposure cap. It applies with and without a live halt.
+The opt-in is off by default. It covers the EUR cap per order, the strategy's
+``max_order_base_qty`` and the wallet exposure cap, with or without a live halt.
+The entire order must fit the current position after booked fees and other
+same-side commitments. A spot buy cannot qualify. Admission and the send
+claim each require their own proof when a cap would refuse the order.
 
 The proof is the one the halt latch uses, see
 :mod:`snapper.application.trade.live_halt_admission`. It runs only after a cap
@@ -97,10 +98,8 @@ async def exempt_reduction(
         LiveSubmitRefusalError: The given refusal, unless the order is proven
             to only reduce the position.
     """
-    if (
-        order.side != "sell"
-        or not await reduction_cap_exemption_enabled(session)
-        or not await proves_reduction(session, order)
+    if not await reduction_cap_exemption_enabled(session) or not await proves_reduction(
+        session, order
     ):
         raise refusal
     logger.warning(

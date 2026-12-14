@@ -1614,11 +1614,20 @@ to `"false"` to restore the default. Missing, invalid and unreadable values
 keep the caps in force. Each setting change records the administrator and the
 previous and new values in a `live-cap-reduction-exemption-set` audit row.
 
-The opt-in applies only to proven sells. Buys, including reduce-only short
-covers, still face the caps. The proof described under [Orders while the latch is
-set](#orders-while-the-latch-is-set) applies even when the latch is released. Each
-exemption adds a `live-cap-exemption` control audit row with reason code
-`live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
+The opt-in covers proven sells and reduce-only buys that close an existing
+short. For example, a bracket or trailing stop can buy back a short that
+has grown beyond the default EUR 25 order or EUR 100 wallet cap. A spot
+buy that adds exposure never qualifies.
+
+To qualify at admission and again at the send claim, the entire order
+must fit the current position after booking base-asset fees and accounting
+for other orders on the same side. An oversized order keeps the cap on its
+full quantity. Missing or stale position evidence also leaves the cap in
+force. The [reduction proof](#orders-while-the-latch-is-set) applies even
+when the latch is released.
+
+Each exemption adds a `live-cap-exemption` control audit row with reason
+code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
 reduce-only orders still require full coverage from a fresh venue snapshot
 at the send claim. For a fully covered limit sell, the exemption allows the
 reservation to use an aged mark with the usual buffer. New exposure still

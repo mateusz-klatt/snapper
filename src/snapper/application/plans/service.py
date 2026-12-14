@@ -478,22 +478,31 @@ class PlanExecutorService(RegisterableProcess):
     async def _load_recoverable_plans(self) -> list[ExecutionPlanRow]:
         """Restore committed protective children before settlement and tick registration."""
         rows = await self.repository.get_active_execution_plans()
-        missing = [
+        candidates = [
             row["public_id"]
             for row in rows
             if self._is_protective_plan(row)
-            and row["status"] in (ExecutionPlanStatusEnum.ARMED, ExecutionPlanStatusEnum.ACTIVE)
-            and not self._extract_child_ids(row["params"])
+            and (
+                row["status"] == ExecutionPlanStatusEnum.ARMED
+                or (
+                    row["status"] == ExecutionPlanStatusEnum.ACTIVE
+                    and not self._extract_child_ids(row["params"])
+                )
+            )
         ]
-        if missing and isinstance(self.repository, SQLAlchemyRepository):
-            if await recover_protective_children(
-                self.repository,
-                missing,
-                self.tracker.session_id,
-                lambda: self.tracker.next_sequence("plan_transitions"),
-            ):
-                return await self.repository.get_active_execution_plans()
+        if candidates and isinstance(self.repository, SQLAlchemyRepository):
+            await self._complete_protective_dispatches(candidates)
+            return await self.repository.get_active_execution_plans()
         return rows
+
+    async def _complete_protective_dispatches(self, plan_ids: list[str]) -> None:
+        """Use the same locked activation for a new close and restart recovery."""
+        await recover_protective_children(
+            self.repository,
+            plan_ids,
+            self.tracker.session_id,
+            lambda: self.tracker.next_sequence("plan_transitions"),
+        )
 
     async def _recover_plans(self) -> None:
         """Load all actionable plans from DB and instantiate evaluators.
@@ -1466,6 +1475,20 @@ class PlanExecutorService(RegisterableProcess):
         plan_mut["params"] = params_mut
         self.plans[plan_public_id] = cast(ExecutionPlanRow, plan_mut)
 
+    async def _activate_protective_close(self, plan: ExecutionPlanRow, child_id: str) -> None:
+        """Remember the committed close before yielding to the atomic plan write.
+
+        If the write fails, the next breach retries only this revision. Startup
+        can independently reconstruct it from the outbox idempotency key.
+        """
+        plan_id = plan["public_id"]
+        self.plans[plan_id] = {
+            **plan,
+            "params": {**plan["params"], "child_client_order_ids": [child_id]},
+        }
+        await self._complete_protective_dispatches([plan_id])
+        await self._refresh_dispatch_state(plan_id)
+
     async def _dispatch_commands(
         self,
         plan_public_id: str,
@@ -1473,10 +1496,9 @@ class PlanExecutorService(RegisterableProcess):
     ) -> None:
         """Persist evaluator-emitted commands as TradeCommand rows.
 
-        Wraps the entire command list in a single logical batch — all
-        commands must succeed or none are persisted (individual insert
-        failures propagate to the caller). Protective plans remain armed
-        with exponential backoff on retryable live halt refusals.
+        Protective plans emit one close. Keep them armed with exponential
+        backoff on retryable live halt refusals and never replay a committed
+        close when only its activation needs retrying.
 
         Args:
             plan_public_id: Plan that emitted the commands.
@@ -1499,9 +1521,8 @@ class PlanExecutorService(RegisterableProcess):
                 await self._emit_trade_command(row, plan=plan)
                 self._client_order_id_index[client_order_id] = plan_public_id
                 child_ids.append(client_order_id)
-                if plan["status"] == ExecutionPlanStatusEnum.ARMED:
-                    await self._transition_plan(plan_public_id, ExecutionPlanStatusEnum.ACTIVE)
-                    plan = self.plans.get(plan_public_id) or plan
+                if is_protective:
+                    await self._activate_protective_close(plan, client_order_id)
                 await self._clear_halt_retry_state(plan_public_id, now)
                 await self._log_decision(
                     plan_public_id=plan_public_id,
@@ -1527,7 +1548,7 @@ class PlanExecutorService(RegisterableProcess):
                     f"Command insert failed: {exc}",
                 )
             return
-        if child_ids:
+        if child_ids and not is_protective:
             await self._record_emitted_children(plan, child_ids, datetime.now(UTC))
 
     async def _prepare_plan_for_dispatch(
@@ -1540,7 +1561,10 @@ class PlanExecutorService(RegisterableProcess):
         plan = self.plans.get(plan_public_id)
         if plan is None:
             return None
-        if await self._abort_dispatch_for_externally_settled_plan(plan_public_id):
+        if await self._refresh_dispatch_state(plan_public_id):
+            return None
+        if not activate and (children := self._extract_child_ids(plan["params"])):
+            await self._activate_protective_close(plan, children[0])
             return None
         if await self._fail_dispatch_for_missing_capabilities(plan_public_id, plan):
             return None
@@ -1551,26 +1575,29 @@ class PlanExecutorService(RegisterableProcess):
             return self.plans.get(plan_public_id)
         return plan
 
-    async def _abort_dispatch_for_externally_settled_plan(
+    async def _refresh_dispatch_state(
         self,
         plan_public_id: str,
     ) -> bool:
-        """Unregister and skip dispatch when durable DB state is already terminal.
-
-        Protects `bracket` and `trailing_stop` plans from firing duplicate child
-        orders on ticks if an operator settled the plan row via CLI while the
-        plan executor was still running.
+        """Retire settled plans and adopt durable protective links before any new close.
 
         Args:
             plan_public_id: Public id of the plan about to emit commands.
 
         Returns:
-            True when the durable plan is absent or terminal and was unregistered.
+            True when the plan is gone, settled or already has a protective child.
         """
         if not isinstance(self.repository, SQLAlchemyRepository):
             return False
         current = await self.repository.get_execution_plan(plan_public_id, as_of=None)
         if current is not None and current["status"] not in TERMINAL_EXECUTION_PLAN_STATUSES:
+            if self._is_protective_plan(current) and (
+                children := self._extract_child_ids(current["params"])
+            ):
+                self.plans[plan_public_id] = current
+                for child in children:
+                    self._client_order_id_index[child] = plan_public_id
+                return True
             return False
         logger.info(
             "PlanExecutorService: skipping dispatch for externally settled plan {} (status={})",
