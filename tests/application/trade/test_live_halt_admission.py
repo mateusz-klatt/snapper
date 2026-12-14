@@ -182,26 +182,27 @@ async def _book_fills(repository: SQLAlchemyRepository, shard: str) -> float:
     return quantity
 
 
-@pytest.mark.parametrize("asset", ["BTC", "USD"])
+@pytest.mark.parametrize(("asset", "leverage"), [("BTC", None), ("USD", None), ("BTC", 2)])
 async def test_booked_inventory_bounds_halt_and_cap_exemption(
-    halt_repo: SQLAlchemyRepository, asset: str
+    halt_repo: SQLAlchemyRepository, asset: str, leverage: int | None
 ) -> None:
     """Prove reductions against the actual booked inventory.
 
-    Given: A cash opening and another purchase charged in base or quote.
+    Given: A cash or margin opening and another purchase charged in base or quote.
     When: A latched wallet requests a close and a slightly larger sale.
     Then: Both halt gates and the cap exemption allow only the booked quantity.
     """
-    await seed_position(halt_repo, 1)
+    await seed_position(halt_repo, 1, leverage=leverage)
     fill = halt_event("purchase", size=1)
     fill.fee, fill.fee_asset = 0.02, asset
-    await add_rows(halt_repo, halt_order("purchase", side="buy", status="filled"), fill)
+    purchase = halt_order("purchase", side="buy", status="filled", leverage=leverage)
+    await add_rows(halt_repo, purchase, fill)
     quantity = await _book_fills(halt_repo, fill.shard_key)
     assert quantity == pytest.approx(1.98 if asset == "BTC" else 2.0)
     await seed_cap_reduction_exemption(halt_repo, "true")
     await stop(halt_repo)
-    close = replace(_SELL, quantity=quantity)
-    excess = replace(_SELL, quantity=quantity + 0.01)
+    close = replace(_SELL, quantity=quantity, leverage=leverage, reduce_only=leverage is not None)
+    excess = replace(close, quantity=quantity + 0.01)
     refusal = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
     assert await _refusal(halt_repo, close) is None
     await commit_exemption(halt_repo, close, refusal)

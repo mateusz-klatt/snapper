@@ -3113,6 +3113,38 @@ async def test_stale_mark_exemption_requires_venue_coverage(
         )
 
 
+async def test_covered_stale_limit_sell_requires_fresh_reduction_proof_at_claim(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Venue coverage alone cannot exempt a stale sell at send time.
+
+    Given: A covered limit sale reserved with the exemption enabled.
+    When: The local position shrinks before the send claim and the mark goes stale.
+    Then: The claim fails without an exemption audit or a venue submission.
+    """
+    await wallet_case.observation("0.248")
+    await _store_cash_position(wallet_case, 0.248)
+    await seed_cap_reduction_exemption(wallet_case.primary, "true")
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "30")
+    request = wallet_case.request(0.248, OrderSideEnum.SELL)
+    await wallet_case.command(request)
+    async with wallet_case.primary.session() as session:
+        await session.execute(update(Position).values(quantity=0.1))
+        await session.commit()
+    _mark(monkeypatch, wallet_case, 100, age=10)
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert not await wallet_case.facts(request.client_order_id)
+    async with wallet_case.primary.session() as session:
+        assert (
+            await session.scalar(
+                select(Control.id).where(Control.message_type == "live-cap-exemption")
+            )
+            is None
+        )
+
+
 async def test_exemption_never_waives_the_send_coverage_check(wallet_case: WalletCase) -> None:
     """Maintain the venue inventory requirement for any exempt cash sell.
 
