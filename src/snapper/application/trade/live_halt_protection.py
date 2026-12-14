@@ -139,7 +139,7 @@ async def read_halt_protection(
         elif not active or positions is not None:
             state = "known"
     orders = tuple(confirmed.values())
-    return HaltProtection(state, orders if orders or state == "known" else None, positions or None)
+    return HaltProtection(state, orders if orders or state == "known" else None, positions)
 
 
 async def _detail[T](
@@ -173,16 +173,19 @@ async def _open_positions(session: AsyncSession) -> tuple[HaltOpenPosition, ...]
         .where(Position.mode == "live", Position.quantity != 0, where_open_version(Position))
         .order_by(Position.wallet_public_id, Position.instrument_public_id)
     )
-    return tuple(
-        HaltOpenPosition(
-            row.wallet_public_id,
-            symbol or row.instrument_public_id,
-            "long" if row.quantity > 0 else "short",
-            abs(row.quantity),
+    positions = []
+    for row, symbol in rows:
+        if not isfinite(row.quantity):
+            raise ValueError("Nonfinite quantity in live position projection")
+        positions.append(
+            HaltOpenPosition(
+                row.wallet_public_id,
+                symbol or row.instrument_public_id,
+                "long" if row.quantity > 0 else "short",
+                abs(row.quantity),
+            )
         )
-        for row, symbol in rows
-        if isfinite(row.quantity)
-    )
+    return tuple(positions)
 
 
 def _protective(order: TradeCommand) -> bool:

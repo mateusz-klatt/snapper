@@ -31,6 +31,7 @@ from snapper.core.live_halt_risk import live_halt_cancel_key
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -249,6 +250,33 @@ async def test_venue_timeout_preserves_positions_and_caller(
         assert (await read_live_halt(session)).latched
 
 
+async def test_flat_live_projection_is_known_empty(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep the difference between flat and unreadable exposure.
+
+    Given: A wallet whose live position has closed.
+    When: The operator stops trading and reads the episode again.
+    Then: Both reports contain a known empty collection.
+    """
+    await seed_position(halt_repo, 0)
+    report = await stop(halt_repo)
+    assert report.protection.open_positions == ()
+    assert (await _status(halt_repo)).protection.open_positions == ()
+
+
+async def test_nonfinite_position_is_never_reported_flat(halt_repo: SQLAlchemyRepository) -> None:
+    """Avoid reporting a corrupt position as a confirmed flat account.
+
+    Given: A position whose quantity is not finite.
+    When: The stop reads the live projection.
+    Then: The exposure stays unknown.
+    """
+    await seed_position(halt_repo, 1)
+    async with halt_repo.session() as session:
+        await session.execute(update(Position).values(quantity=float("inf")))
+        await session.commit()
+    assert (await stop(halt_repo)).protection.open_positions is None
+
+
 async def test_position_timeout_does_not_claim_final_protection(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -262,7 +290,9 @@ async def test_position_timeout_does_not_claim_final_protection(
     monkeypatch.setattr(
         live_halt_protection, "_open_positions", AsyncMock(side_effect=TimeoutError)
     )
-    assert (await _status(halt_repo)).protection.protective_cancels_state == "unknown"
+    protection = (await _status(halt_repo)).protection
+    assert protection.protective_cancels_state == "unknown"
+    assert protection.open_positions is None
 
 
 async def _settle_order_and_cancel(

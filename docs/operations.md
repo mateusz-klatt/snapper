@@ -1674,8 +1674,9 @@ stop-loss, take-profit and reduce-only orders are included in the sweep.
 The stop and status responses return `protection` with confirmed protective
 cancels and the available live position projection by wallet, instrument, side
 and quantity. A cancel request or refusal does not count as a cancellation.
-`null` for `open_positions` means the stop has no open position details to
-report. `protective_cancels_state` distinguishes pending and unknown evidence
+An empty `open_positions` list means the live projection is flat.
+`null` means the projection is unavailable. `protective_cancels_state`
+distinguishes pending and unknown evidence
 from known results. Refresh status for results recorded after the follow-up.
 A venue-confirmed cancellation of the order counts even when an earlier
 cancel request failed. Open positions may be without venue protection until

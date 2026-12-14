@@ -258,6 +258,21 @@ async def test_follow_up_only_when_final_or_after_five_minutes(
         assert "(venue-id) (other outcomes pending)" in body
 
 
+def test_wallet_page_distinguishes_flat_from_unknown() -> None:
+    """Keep known empty positions through recipient filtering and rendering.
+
+    Given: A protective cancel in a flat wallet, and a separate missing projection.
+    When: The follow-up is restricted to that wallet.
+    Then: Its body and payload distinguish an empty projection from an unknown one.
+    """
+    flat = live_halt_paging._scoped_protection(HaltProtection("known", (), ()), {"wallet"})
+    assert live_halt_paging._protection_payload(flat)["open_positions"] == []
+    assert "Open positions: none." in live_halt_paging._protection_body(flat)
+    unknown = live_halt_paging._scoped_protection(HaltProtection(), {"wallet"})
+    assert live_halt_paging._protection_payload(unknown)["open_positions"] is None
+    assert "Open positions: unknown." in live_halt_paging._protection_body(unknown)
+
+
 async def test_deadline_reports_even_missing_details(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

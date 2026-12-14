@@ -121,6 +121,21 @@ def _patch_cli_dependencies(
     return repository, cleanup
 
 
+def test_cli_reports_flat_position_projection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Show an explicit flat result to the operator.
+
+    Given: The live projection read succeeded with no open positions.
+    When: The operator runs the stop command.
+    Then: The command distinguishes a flat account from a failed read.
+    """
+    report = LiveHaltSweepReport(_STATE, False, (), protection=HaltProtection("known", (), ()))
+    _patch_cli_dependencies(monkeypatch, AsyncMock(return_value=report))
+    result = CliRunner().invoke(app, _ARGS)
+    assert result.exit_code == 0
+    assert "Open positions: none" in result.output
+    assert "Open positions: unknown" not in result.output
+
+
 def test_cli_shows_confirmed_protection_and_positions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Print the protection and position details from the stop.
 

@@ -167,7 +167,8 @@ def _protection_body(protection: HaltProtection) -> str:
         f"{position.instrument} {position.side} {position.quantity:g}"
         for position in protection.open_positions or ()
     )
-    return f"Cancelled protective orders: {orders}. Open positions: {positions or 'unknown'}."
+    empty = "unknown" if protection.open_positions is None else "none"
+    return f"Cancelled protective orders: {orders}. Open positions: {positions or empty}."
 
 
 async def _wallet_recipients(
@@ -193,11 +194,13 @@ async def _wallet_recipients(
 def _scoped_protection(protection: HaltProtection, wallets: set[str]) -> HaltProtection:
     """Keep only details visible to an owner of these wallets."""
     orders = protection.cancelled_protective_orders
+    positions = protection.open_positions
     return HaltProtection(
         protection.protective_cancels_state,
         None if orders is None else tuple(row for row in orders if row.wallet_public_id in wallets),
-        tuple(row for row in protection.open_positions or () if row.wallet_public_id in wallets)
-        or None,
+        None
+        if positions is None
+        else tuple(row for row in positions if row.wallet_public_id in wallets),
     )
 
 
