@@ -149,26 +149,25 @@ non-negative. Changing it leaves earlier trades and live orders unchanged.
 
 The simulator charges the same rate on market and limit orders because
 it cannot tell whether a limit order rested on the book. The engine allows
-for fees when sizing paper orders. Each fee is a percentage of the trade
-value in the quote currency. For example, buying and selling the same amount
-of BTC for 1,000 EUR each way costs 8 EUR per fill at the default rate.
-Cash and net P&L both fall by 16 EUR.
+for fees when sizing paper orders. Each fill costs
+`filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
+currency. For example, buying and selling the same amount of BTC for
+1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
+net P&L both fall by 16 EUR.
 
-Snapper looks up the quote currency in the instrument catalog, including
-registered aliases. This works for tickers such as `AAPL` and contracts
-such as `MNQH7-CME`, where `CME` names the venue. If the lookup fails,
-Snapper uses the second half of a simple pair such as `EUR-PLN` or
-`BTC/USD` only when it recognizes the currency code. If the currency is
-still unknown, the order fills without a fee. The paper client logs one
-warning per symbol and retries the lookup on later fills.
+Derivative fees follow the same paper cash model as order sizing and
+portfolio accounting. Paper trading values both linear and inverse
+contracts at quantity times price, with a multiplier of one. It does
+not use the venue's contract notional or simulate margin or settlement.
 
-Trade value normally equals filled quantity times fill price. When the
-source has a supported Kraken futures specification, Snapper also applies
-the contract multiplier. For linear contracts it multiplies the contract
-count by the contract size and price. For inverse contracts, the contract
-size is already in quote currency, so it multiplies count by size alone.
-Both fees use quote currency. Paper trading does not simulate futures
-margin or settlement.
+Snapper looks up the quote currency by native symbol, then by registered
+alias. This works for tickers such as `AAPL` and contracts such as
+`MNQH7-CME`, where `CME` names the venue. A shared alias such as `EURPLN`
+can supply the quote when the matching venues agree. If the catalog is
+unavailable or has no quote, Snapper accepts a recognized currency in the
+second half of a simple pair such as `EUR-PLN` or `BTC/USD`. If quotes
+conflict or the currency remains unknown, the order fills without a fee.
+The paper client logs one warning per symbol and retries on later fills.
 
 ### Trade Runtime Safety
 

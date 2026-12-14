@@ -5,7 +5,6 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
-from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
@@ -18,10 +17,8 @@ from pydantic import ValidationError
 
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.config.settings import get_bootstrap_settings
-from snapper.core.contract_valuation import LinearContractValuation
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Instrument
-from snapper.data.models import InstrumentSpec
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolAlias
 from snapper.data.repository import Repository
@@ -40,6 +37,7 @@ from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
+from tests.helpers.paper_fees import seed_paper_contract
 
 
 async def _fake_resolve(symbols: list[str], exchange: str) -> list[str]:
@@ -2043,111 +2041,47 @@ async def test_paper_fees_use_registry_quotes(
 @pytest.mark.parametrize(
     "case",
     [
-        ("BTC-USD-PERP", "PF_XBTUSD", "linear", "perpetual", 16.0),
-        ("BTC-USD-PERP-INV", "PI_XBTUSD", "inverse", "perpetual", 0.032),
-        ("BTC-USD-270326", "FF_XBTUSD_270326", "linear", "future", 16.0),
-        ("BTC-USD-270326-INV", "FI_XBTUSD_270326", "inverse", "future", 0.032),
+        ("BTC-USD-PERP", "PF_XBTUSD", "linear", "perpetual"),
+        ("BTC-USD-PERP-INV", "PI_XBTUSD", "inverse", "perpetual"),
+        ("BTC-USD-270326", "FF_XBTUSD_270326", "linear", "future"),
+        ("BTC-USD-270326-INV", "FI_XBTUSD_270326", "inverse", "future"),
     ],
 )
 async def test_paper_contract_fees(
     future_catalog_repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
-    case: tuple[str, str, str, str, float],
+    case: tuple[str, str, str, str],
 ) -> None:
-    """Resolve source contract size for both paper mirrors and registered wire names.
+    """Charge paper cash value for both paper mirrors and registered wire names.
 
-    Given: A mapped futures instrument with a multiplier of two and explicit payoff,
+    Given: A mapped linear or inverse contract with explicit venue terms,
     When: Two contracts fill at 500 through each naming convention,
-    Then: Linear notional is 2,000 USD and inverse notional is 4 USD.
+    Then: Both pay 80 basis points on the same 1,000 USD as the paper portfolio.
     """
-    symbol, alias, model, kind, expected = case
+    symbol, alias, model, kind = case
     monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
-    now = datetime.now(UTC)
-    async with future_catalog_repo.session() as session:
-        session.add(
-            Symbol(
-                public_id="contract",
-                native_symbol=symbol,
-                base="BTC",
-                quote="USD",
-                asset_type="crypto",
-                created_at=now,
-                timestamp=now,
-                session_id="test",
-                sequence_id=1,
-            )
-        )
-        for exchange in ("paper", "kraken_futures"):
-            session.add(
-                Instrument(
-                    public_id=f"{exchange}-contract",
-                    symbol_public_id="contract",
-                    exchange=exchange,
-                    source_exchange="kraken_futures" if exchange == "paper" else None,
-                    timestamp=now,
-                    session_id="test",
-                    sequence_id=1,
-                )
-            )
-        session.add(
-            SymbolAlias(
-                symbol_public_id="contract",
-                exchange="kraken_futures",
-                channel="ws",
-                exchange_symbol=alias,
-                created_at=now,
-                timestamp=now,
-                session_id="test",
-                sequence_id=1,
-            )
-        )
-        session.add(
-            InstrumentSpec(
-                instrument_public_id="kraken_futures-contract",
-                contract_size=Decimal("2"),
-                quantity_unit="contract_count",
-                native_order_quantity_unit="contract_count",
-                instrument_kind=kind,
-                contract_payoff_model=model,
-                contract_value_currency="BTC" if model == "linear" else "USD",
-                settlement_currency="USD" if model == "linear" else "BTC",
-                timestamp=now,
-                session_id="test",
-                sequence_id=1,
-            )
-        )
-        await session.commit()
+    await seed_paper_contract(future_catalog_repo, symbol, alias, model, kind)
     for source in (None, ExchangeEnum.KRAKEN_FUTURES):
         async with PaperExchangeClient(
             repository=future_catalog_repo, fill_delay=0, source_exchange=source
         ) as client:
             for name in (symbol, alias):
                 fill = await _priced_fill(client, name)
-                assert fill.fees == [ExecutionFeeBreakdown(asset="USD", quantity=expected)]
-                assert fill.fee_usd_equiv == expected
+                assert fill.fees == [ExecutionFeeBreakdown(asset="USD", quantity=8.0)]
+                assert fill.fee_usd_equiv == 8.0
 
 
 @pytest.mark.asyncio
 async def test_paper_fee_valuation_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never let an unusable fee calculation suppress a priced fill.
 
-    Given: A contract calculation error or an overflowing trade value,
+    Given: An overflowing trade value,
     When: The simulator fills a priced order,
     Then: The client skips the unusable fee and publishes the trade.
     """
-    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 1e308)
     repo = MagicMock(spec=Repository)
     async with PaperExchangeClient(repository=repo, fill_delay=0) as client:
-        with patch(
-            "snapper.infrastructure.exchanges.paper_fees._fee_terms",
-            return_value=("USD", LinearContractValuation(Decimal(1))),
-        ), patch(
-            "snapper.infrastructure.exchanges.paper_fees.quote_notional",
-            side_effect=ValueError("valuation failed"),
-        ):
-            fill = await _priced_fill(client, "BTC-USD-PERP")
-            assert fill.fees is None
-        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 1e308)
         order = _market_order(price=1e20)
         client._orders[order.id] = order
         repo.session.side_effect = RuntimeError("offline")
@@ -2157,52 +2091,154 @@ async def test_paper_fee_valuation_failure(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_paper_fee_optional_source_spec(
+async def test_paper_fee_uses_one_catalog_session(
     future_catalog_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep the registered quote if the source spec is absent or unreadable.
+    """Skip source instrument and spec reads for mapped paper fills.
 
-    Given: A mapped paper instrument without a specification,
-    When: The source lookup succeeds, returns no row or fails,
-    Then: All fills use the known quote and simple quantity times price.
+    Given: A mapped paper instrument,
+    When: The simulator charges a priced order,
+    Then: The fee requires only the quote lookup session.
     """
     monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
     async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
-        fill = await _priced_fill(client, "BTC-USD")
-        assert fill.fee_usd_equiv == 8.0
         with patch.object(
-            future_catalog_repo,
-            "get_active_instrument_valuation_metadata",
-            side_effect=[None, RuntimeError("offline")],
-        ):
-            for _ in range(2):
-                fill = await _priced_fill(client, "BTC-USD")
-                assert fill.fee_usd_equiv == 8.0
+            future_catalog_repo, "session", wraps=future_catalog_repo.session
+        ) as read:
+            fill = await _priced_fill(client, "BTC-USD")
+        assert fill.fee_usd_equiv == 8.0
+        read.assert_called_once_with()
+
+
+async def _seed_shared_alias(repo: SQLAlchemyRepository, alias: str, second: str) -> None:
+    """Register two active venues with the same wire name."""
+    now = datetime.now(UTC)
+    async with repo.session() as session:
+        for index, symbol in enumerate(sorted({"EUR-PLN", second})):
+            base, quote = symbol.split("-")
+            session.add(
+                Symbol(
+                    public_id=symbol,
+                    native_symbol=symbol,
+                    base=base,
+                    quote=quote,
+                    asset_type="forex",
+                    created_at=now,
+                    timestamp=now,
+                    session_id="test",
+                    sequence_id=index,
+                )
+            )
+        for index, (venue, symbol) in enumerate((("kraken", "EUR-PLN"), ("walutomat", second))):
+            session.add(
+                Instrument(
+                    public_id=f"{venue}-{symbol}",
+                    symbol_public_id=symbol,
+                    exchange=venue,
+                    timestamp=now,
+                    session_id="test",
+                    sequence_id=index,
+                )
+            )
+            session.add(
+                SymbolAlias(
+                    symbol_public_id=symbol,
+                    exchange=venue,
+                    channel="rest",
+                    exchange_symbol=alias,
+                    created_at=now,
+                    timestamp=now,
+                    session_id="test",
+                    sequence_id=index,
+                )
+            )
+        await session.commit()
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_fee_lookup(
+@pytest.mark.parametrize("second", ["EUR-PLN", "USD-PLN"])
+async def test_paper_fee_shared_alias_recovers_after_outage(
+    future_catalog_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, second: str
+) -> None:
+    """Retry a shared alias even after a fee-free fill.
+
+    Given: Two venues that agree on the quote for EURPLN,
+    When: The catalog fails on one fill and recovers for the next,
+    Then: Only the first fill is fee-free and the second pays in PLN.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    await _seed_shared_alias(future_catalog_repo, "EURPLN", second)
+    async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
+        with patch("snapper.infrastructure.exchanges.implementations.paper.logger.warning") as warn:
+            with patch.object(future_catalog_repo, "session", side_effect=RuntimeError("offline")):
+                assert (await _priced_fill(client, "EURPLN")).fees is None
+            fill = await _priced_fill(client, "EURPLN")
+            assert fill.fees == [ExecutionFeeBreakdown(asset="PLN", quantity=8.0)]
+            assert fill.fee_usd_equiv is None
+            warn.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_paper_fee_conflicting_alias_skips_pair_fallback(
     future_catalog_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Honor catalog conflicts even for names that look like currency pairs.
+
+    Given: Two venues with conflicting quotes for the same wire name,
+    When: The client fills twice without a venue and once with a specific venue,
+    Then: Only the venue-specific order pays a fee and the conflict warns once.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    await _seed_shared_alias(future_catalog_repo, "EUR/PLN", "EUR-USD")
+    async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
+        with patch("snapper.infrastructure.exchanges.implementations.paper.logger.warning") as warn:
+            for _ in range(2):
+                assert (await _priced_fill(client, "EUR/PLN")).fees is None
+            warn.assert_called_once()
+    async with PaperExchangeClient(
+        repository=future_catalog_repo, fill_delay=0, source_exchange=ExchangeEnum.WALUTOMAT
+    ) as client:
+        assert (await _priced_fill(client, "EUR/PLN")).fee_usd_equiv == 8.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_cancel_during_fee_lookup(monkeypatch: pytest.MonkeyPatch, disconnect: bool) -> None:
     """A cancellation racing a fee lookup prevents both the charge and the fill.
 
     Given: An open priced order,
-    When: It is canceled during the catalog read,
+    When: It is canceled or the client disconnects during the catalog read,
     Then: No fill is published and the order carries no fee.
     """
     monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
-    async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
-        order = _market_order(price=500.0)
-        client._orders[order.id] = order
+    started = asyncio.Event()
+    resume = asyncio.Event()
 
-        async def cancel(instrument_public_id: str) -> None:
-            """Cancel the order while the simulator waits for the source."""
-            await client.cancel_order(order.id)
+    async def delayed_fee(*args: object) -> ExecutionFeeBreakdown:
+        """Hold the simulator at the fee lookup until cancellation."""
+        started.set()
+        await resume.wait()
+        return ExecutionFeeBreakdown(asset="USD", quantity=8.0)
 
-        with patch.object(
-            future_catalog_repo, "get_active_instrument_valuation_metadata", side_effect=cancel
-        ):
-            await client._simulate_fill(order)
+    async with PaperExchangeClient(fill_delay=0) as client:
+        with patch("snapper.infrastructure.exchanges.implementations.paper.paper_fee", delayed_fee):
+            order = await client.create_order(
+                ExchangeOrderRequest(
+                    symbol="BTC-USD",
+                    side=OrderSideEnum.BUY,
+                    type=ExchangeOrderTypeEnum.MARKET,
+                    amount=2.0,
+                    price=500.0,
+                    client_order_id="cancel-fee",
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+            if disconnect:
+                await client.disconnect()
+            else:
+                await client.cancel_order(order.id)
+                resume.set()
+                await asyncio.gather(*client._fill_simulator_tasks)
         assert order.status == ExchangeOrderStatusEnum.CANCELED
         assert order.fee is None
         assert client._execution_queue.empty()

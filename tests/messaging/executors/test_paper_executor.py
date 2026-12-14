@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -27,6 +28,7 @@ from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
@@ -36,6 +38,8 @@ from snapper.messaging.executors.base import _exchange_order_request_from_core
 from snapper.messaging.executors.paper import PaperOrderExecutor
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import OrderRequestData
+from tests.helpers.db import create_test_repo
+from tests.helpers.paper_fees import seed_paper_contract
 
 
 def _make_repo_mock() -> MagicMock:
@@ -59,7 +63,7 @@ def _make_repo_mock() -> MagicMock:
     )
     session = AsyncMock()
     execute_result = MagicMock()
-    execute_result.one_or_none.return_value = None
+    execute_result.scalars.return_value.all.return_value = []
     execute_result.scalar_one_or_none = MagicMock(return_value="symbol-public-id")
     session.execute = AsyncMock(return_value=execute_result)
     session_cm = AsyncMock()
@@ -198,6 +202,76 @@ async def test_paper_round_trip_charges_both_cash_paths(
             assert trades.get_equity(row.shard_key) == expected_cash
         assert engine.position_qty == 0.0
         assert trades.get_position(row.shard_key).position_qty == 0.0
+
+
+async def _reconcile_paper_order(
+    executor: PaperOrderExecutor, order: ExchangeOrderSnapshot, pending: PendingOrderState
+) -> None:
+    """Recover a missed fill once using the fee stored on the order."""
+    assert await executor._reconcile_fill_gap("paper", order.id, pending, order) == "emitted"
+    assert await executor._reconcile_fill_gap("paper", order.id, pending, order) == "no_gap"
+    assert order.fee_currency == "USD"
+    assert order.fee == pytest.approx(order.amount * 4000.0 * 0.008)
+    assert pending.last_published_fee == pending.last_recorded_fee == {"USD": order.fee}
+
+
+@pytest.mark.asyncio
+async def test_paper_fee_reconciles_long_to_short_once(
+    tmp_path: Path, db_template_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apply one fee to a missed sell that closes a long and opens a capped short.
+
+    Given: A paper long on a linear future with a tenfold venue multiplier,
+    When: The executor misses the reversal fill and reconciles the snapshot twice,
+    Then: The opening short stays within post-fee equity and both cash books agree.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    symbol = "BTC-USD-PERP"
+    engine = TradingEngineService(
+        symbol, execution_socket=MagicMock(), instrument_specs={symbol: {"lot_size": 0.0001}}
+    )
+    trades = TradeService()
+    executor = PaperOrderExecutor()
+    events = MagicMock(spec=SQLAlchemyRepository)
+    publisher = AsyncMock()
+    executor.repository = events
+    executor.msg_publisher = publisher
+    executor.running = True
+    repo = await create_test_repo(tmp_path, db_template_path)
+    try:
+        await seed_paper_contract(repo, symbol, "PF_XBTUSD", "linear", "perpetual")
+        async with PaperExchangeClient(repository=repo, fill_delay=0) as client:
+            executor.exchange_client = client
+            for index, target in enumerate((2.0, -10.0), start=1):
+                prepared = engine.prepare_desired_units(target, 4000.0)
+                assert prepared is not None and isinstance(prepared.quantity, float)
+                request = _paper_request(symbol, prepared.side, OrderTypeEnum.MARKET)
+                request.quantity = prepared.quantity
+                order = await client.create_order(_exchange_order_request_from_core(request, ""))
+                executor.client_by_exchange[order.id] = request.client_order_id
+                pending = PendingOrderState(request=request)
+                executor.pending_orders[request.client_order_id] = pending
+                execution = await anext(client.subscribe_executions())
+                if target > 0:
+                    await executor._process_execution(execution)
+                else:
+                    assert prepared.side == TradeSideEnum.SELL
+                    assert prepared.quantity > 2.0
+                    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 0.0)
+                    await _reconcile_paper_order(executor, order, pending)
+                assert publisher.send.await_count == events.insert_venue_event.await_count == index
+                row = VenueEvent(id=index, **events.insert_venue_event.await_args.args[0])
+                trades.apply_venue_event(SQLAlchemyRepository._venue_event_to_row(row))
+                assert engine.apply_fill(publisher.send.await_args.args[1])
+                assert trades.get_equity(row.shard_key) == pytest.approx(engine.portfolio.cash)
+        short_value = -engine.position_qty * 4000.0
+        post_close_cash = 10_000.0 - 2 * 8000.0 * 0.008
+        assert engine.portfolio.cash == pytest.approx(post_close_cash + short_value * 0.992)
+        assert short_value <= engine.portfolio.cash - short_value
+        opening_limit = post_close_cash * 0.999 / 1.008
+        assert opening_limit - 0.0001 * 4000.0 < short_value <= opening_limit
+    finally:
+        await repo.engine.dispose()
 
 
 class TestPaperOrderClientCoverage:
