@@ -59,6 +59,7 @@ def _make_repo_mock() -> MagicMock:
     )
     session = AsyncMock()
     execute_result = MagicMock()
+    execute_result.one_or_none.return_value = None
     execute_result.scalar_one_or_none = MagicMock(return_value="symbol-public-id")
     session.execute = AsyncMock(return_value=execute_result)
     session_cm = AsyncMock()

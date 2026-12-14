@@ -36,6 +36,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import cached_property
 from typing import Any
 
 from loguru import logger
@@ -64,41 +65,13 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.paper_fees import paper_fee
 
 _NOT_CONNECTED_MSG = "PaperExchangeClient not connected"
 _REPO_REQUIRED_MSG = "Repository required for paper market data"
 _CALL_CONNECT_MSG = "Not connected - call connect() first"
 _TIME_RANGE_REQUIRED_MSG = "Time range (start_time, end_time) required for paper market data replay"
 _SOURCE_EXCHANGE_REQUIRED_MSG = "source_exchange required for paper market data replay"
-
-
-def _paper_quote(symbol: str) -> str:
-    """Read the quote from a native pair or a slash-separated paper pair."""
-    _, _, quote = symbol.replace("/", "-").partition("-")
-    return quote.strip().upper()
-
-
-def _apply_paper_fee(
-    order: ExchangeOrderSnapshot, execution: ExecutionUpdate, fill_price: float
-) -> None:
-    """Charge the full fill once and expose the same fee for reconciliation.
-
-    The simulator fills every order after the same delay and has no evidence
-    of resting liquidity. Both market and limit orders use the same rate.
-    A corrective fill also needs the resolved price on the snapshot when
-    the original market order had no price.
-    """
-    rate = get_bootstrap_settings().paper_fee_rate
-    if rate == 0:
-        execution.fee_usd_equiv = 0.0
-        return
-    quote = _paper_quote(order.symbol)
-    fee = order.amount * fill_price * rate
-    execution.fees = [ExecutionFeeBreakdown(asset=quote, quantity=fee)]
-    execution.fee_usd_equiv = fee if quote == "USD" else None
-    order.price = fill_price
-    order.fee = fee
-    order.fee_currency = quote
 
 
 class _EmptyInstrumentsAsyncIterator(AsyncIterator[dict[str, Any]]):
@@ -250,7 +223,6 @@ class PaperExchangeClient(ExchangeClientBase):
                 Priced producers (the engine forwards the signal price
                 for paper venues; the manual route resolves a fresh
                 reference at create) fill at their own price.
-                Fee-bearing orders also require a pair with a quote currency.
         """
         if not self._running:
             raise RuntimeError(_NOT_CONNECTED_MSG)
@@ -265,8 +237,6 @@ class PaperExchangeClient(ExchangeClientBase):
                 f"a positive finite reference (got {request.price!r}); a "
                 "zero/NaN price would simulate a poisoned fill"
             )
-        if get_bootstrap_settings().paper_fee_rate and not _paper_quote(request.symbol):
-            raise ValueError("Paper fees require a trading pair with a quote currency")
         order_id = str(uuid.uuid4())
         timestamp = request.signaled_at.timestamp() if request.signaled_at else time.time()
         logger.info(
@@ -378,6 +348,34 @@ class PaperExchangeClient(ExchangeClientBase):
             and order.status is ExchangeOrderStatusEnum.OPEN
         )
 
+    @cached_property
+    def _warned_fee_symbols(self) -> set[str]:
+        """Track missing currency warnings across reconnects without caching failed lookups."""
+        return set()
+
+    def _apply_paper_fee(
+        self,
+        order: ExchangeOrderSnapshot,
+        execution: ExecutionUpdate,
+        fee: ExecutionFeeBreakdown | None,
+        rate: float,
+    ) -> None:
+        """Expose the same price and fee for corrective fills as for the original fill."""
+        if fee is None:
+            execution.fee_usd_equiv = 0.0
+            if rate and order.symbol not in self._warned_fee_symbols:
+                self._warned_fee_symbols.add(order.symbol)
+                logger.warning(
+                    "PAPER FEE: cannot determine fee currency or amount for {}, filling without a fee",
+                    order.symbol,
+                )
+            return
+        execution.fees = [fee]
+        execution.fee_usd_equiv = fee.quantity if fee.asset == "USD" else None
+        order.price = execution.last_price
+        order.fee = fee.quantity
+        order.fee_currency = fee.asset
+
     async def _simulate_fill(self, order: ExchangeOrderSnapshot) -> None:
         """Fill the order after ``fill_delay``, or cancel it when unpriceable.
 
@@ -429,6 +427,10 @@ class PaperExchangeClient(ExchangeClientBase):
                     f"market order unpriceable, refusing a 0.0 fill"
                 )
                 return
+            rate = get_bootstrap_settings().paper_fee_rate
+            fee = await paper_fee(self.repository, self.source_exchange, order, fill_price, rate)
+            if not self._order_still_fillable(order):
+                return
             execution = ExecutionUpdate(
                 order_id=order.id,
                 exec_type="trade",
@@ -443,7 +445,7 @@ class PaperExchangeClient(ExchangeClientBase):
                 average_price=fill_price,
                 last_price=fill_price,
             )
-            _apply_paper_fee(order, execution, fill_price)
+            self._apply_paper_fee(order, execution, fee, rate)
             order.status = ExchangeOrderStatusEnum.CLOSED
             order.filled = order.amount
             order.remaining = 0.0
