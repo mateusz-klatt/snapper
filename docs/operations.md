@@ -609,12 +609,13 @@ and enters this ambiguity path; it never directly fabricates REJECTED.
 The same applies to a submit that fails *after the request may have left
 the process* (request timeout, connection reset, gateway 5xx, or an
 unparseable success body) where the adapter can establish that timing.
-On the Kraken Spot
-ccxt path the same treatment covers a submit whose placement is simply
-*unproven*: a venue error ccxt could not classify — the bare
-`ccxt.ExchangeError` type — parks and verifies rather than rejecting,
-because "not proven safe to reject" is not the same as "rejected". The executor
-first verifies against venue truth — up to three lookups by client id
+On Kraken Spot, once the executor owns the committed send claim it must
+verify every failure whose outcome remains unproven. This includes
+`ccxt.AuthenticationError`, `ccxt.AccountSuspended`, `ccxt.RestrictedLocation`,
+`ccxt.NotSupported`, unexpected SDK errors and failures decoding the reply.
+A local refusal on a competing delivery cannot reject the claimed order.
+
+The executor checks the venue up to three times by client id
 (`cl_ord_id` on Kraken Spot via open+closed orders, `cliOrdId` on
 Futures via order status; 15s bound each). The spacing before each
 lookup depends on which kind of ambiguity produced it. A *lost
@@ -638,7 +639,7 @@ conflict or unavailable proof holds that inference; it does not manufacture a
 venue rejection. When verification or durable request/scope proof cannot establish
 a safe terminal outcome — including an unreachable venue, unsupported lookup,
 unavailable proof, or conflicting material — the executor parks the order, records a non-terminal
-`order_submit_unknown` venue event, and publish a single
+`order_submit_unknown` venue event, and publishes a single
 `orders.events.*.unknown` message:
 
 - the engine **holds its in-flight guard indefinitely** (the 60 s
@@ -648,18 +649,14 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   assume flat" for ambiguous submits; "do not assume the order is
   cancelled" for ambiguous cancels emitting `OrderEventData` on
   `orders.events.*.unknown`, each with a 5-minute dedup window);
-- failures that provably happened *before* any send (circuit breaker
-  open, credentials, symbol/order-type validation) and authoritative
-  venue answers (4xx, `success=false`, exhausted 429) still reject
-  immediately on every venue — only genuine ambiguity parks. On the
-  Kraken Spot ccxt path "authoritative" means ccxt *classified* the
-  error into a typed `ExchangeError` subclass (`InvalidOrder`,
-  `InsufficientFunds`, `BadSymbol`, `PermissionDenied`, `BadRequest`,
-  …); those still reject at once. An error ccxt left unclassified is
-  matched on runtime TYPE, never on the venue's error text — Kraken
-  documents no duplicate-`cl_ord_id` error and ccxt maps none, so the
-  wire text for the motivating case is unknown and a string match would
-  be a guess. A breaker-open refusal additionally lands a durable terminal
+- a local failure before the send or a definitive venue refusal can
+  still reject immediately. To reject a local failure before the Kraken Spot
+  send claim, the executor must close the unsent reservation under the wallet
+  fence. If that fails, reconciliation decides the outcome. The wallet recognizes
+  the CCXT exception families `BadRequest`, `InvalidOrder`, `InsufficientFunds`,
+  `PermissionDenied` and `RateLimitExceeded` as definitive. A bare
+  `ccxt.ExchangeError` still requires verification.
+  A breaker-open refusal additionally lands a durable terminal
   disposition before its REJECTED — a venue event recording the
   refusal plus the command row moved to FAILED — and publishes the
   rejection with reason `circuit_breaker_open`, so consumers can tell
@@ -909,10 +906,20 @@ For claimed Kraken Spot orders the executor counts absences only after the send
 deadline plus the configured settlement delay, and only without evidence of
 acceptance. After a negative lookup, the executor rechecks the claim under
 the wallet fence and discards the absence count if eligibility changed.
-A young dispatch or unavailable ledger cannot contribute an absence. An
-order found at the venue can still be adopted. If the current account
-differs from the one that claimed the order, verify the original account
-before releasing the reservation. Operators receive one page per client ID
+A young dispatch or unavailable ledger cannot contribute an absence.
+The executor allows one second for a rejection publish while holding
+the fence. A timeout leaves the order unresolved for verification.
+
+For a discovered Kraken order, the executor commits the acceptance event
+and the claimed order's venue ID under the same wallet fence before
+publishing ACCEPTED. Reconciliation retries a failed write. Both absence
+verification and settlement honor an earlier release's `order_accepted`
+event even if it is the only evidence of acceptance.
+
+If the current account differs from the one that claimed the order, verify
+the original account before releasing the reservation. This also applies
+to accepted orders still awaiting settlement during wallet refresh.
+Operators receive one page per client ID
 (`live_wallet_claim_account_mismatch.<wallet>.<client_order_id>`).
 
 A dispatched Kraken Spot create/submit command that has **no** row in

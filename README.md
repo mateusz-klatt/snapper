@@ -275,11 +275,12 @@ never fabricates a rejection: the executor verifies venue truth via
 order in the non-terminal UNKNOWN state — the engine holds its
 in-flight guard, the recon loop re-verifies the order each cycle until
 resolved, and the `order_unknown` notification rule alerts the
-operator. "Ambiguous" covers any failure whose placement outcome is
-unproven, not only a lost response: on Kraken Spot's ccxt path a venue
-error ccxt could not classify (the bare `ccxt.ExchangeError` type)
-takes the same verification route, while every classified subclass
-still rejects immediately.
+operator. On Kraken Spot, any failure after the wallet send claim
+requires verification unless the adapter can prove refusal. This
+includes unclassified venue errors, authentication failures with an
+uncertain outcome and responses that cannot be decoded. A discovered
+order's acceptance commits under the wallet fence before the executor
+publishes ACCEPTED.
 
 Replayed submits of an already-evidenced `client_order_id` (outbox
 re-publishes after a crash between publish and the dispatched commit)

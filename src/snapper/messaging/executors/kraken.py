@@ -54,6 +54,8 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
 
 _NEVER_SENT_ERROR = "dispatched command was never sent to the venue"
+_ABSENCE_PUBLISH_TIMEOUT_S = 1.0
+"""Limit how long the broker can hold up writers on the wallet fence."""
 
 
 @register_process(
@@ -212,6 +214,15 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         if admission is None:
             return nullcontext(False)
         return admission.guard_absence(order.client_order_id)
+
+    async def _publish_absence_rejection(self, order: OrderRequestData) -> bool:
+        """Treat a stalled broker as an unconfirmed publish and release the fence."""
+        try:
+            async with asyncio.timeout(_ABSENCE_PUBLISH_TIMEOUT_S):
+                return await super()._publish_absence_rejection(order)
+        except TimeoutError:
+            logger.warning("Timed out publishing Kraken rejection for {}", order.client_order_id)
+            return False
 
     async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
         """Hold Kraken ambiguous-submit absence rejection until the claim expires."""

@@ -39,9 +39,12 @@ from snapper.data.models import Order
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_current_revision
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _SNAPSHOT_MAX_AGE = timedelta(seconds=90)
@@ -54,6 +57,11 @@ class WalletAccountSharedError(ValueError):
 
 class WalletAccountChangedError(ValueError):
     """The wallet's key names another account than its unresolved orders."""
+
+    def __init__(self, client_ids: tuple[str, ...]) -> None:
+        """Identify every open claim on a different account."""
+        self.client_ids = client_ids
+        super().__init__("Unresolved orders belong to another Kraken account")
 
 
 class WalletCredentialChangedError(ValueError):
@@ -347,11 +355,13 @@ class LiveWalletStore:
         Args:
             account_id: Account identity reported by Kraken for the current key.
         """
-        if any(
-            item.send is not None and item.send.account_id != account_id
-            for item in (await self.reservations()).values()
-        ):
-            raise WalletAccountChangedError("Unresolved orders belong to another Kraken account")
+        mismatched = tuple(
+            client_id
+            for client_id, item in (await self.reservations()).items()
+            if item.send is not None and item.send.account_id != account_id
+        )
+        if mismatched:
+            raise WalletAccountChangedError(mismatched)
 
     async def require_sole_account(self, account_id: str) -> None:
         """Refuse when another live wallet trades on this Kraken account.
@@ -395,6 +405,44 @@ class LiveWalletStore:
             for item in (await self.reservations()).values()
         )
 
+    def _accepted_event(self, client_id: str) -> ColumnElement[bool]:
+        """Include event-only adoptions that predate fenced wallet acceptance."""
+        return and_(
+            VenueEvent.wallet_public_id == self.wallet_id,
+            VenueEvent.client_order_id == client_id,
+            VenueEvent.exchange == _VENUE,
+            VenueEvent.event_type == "order_accepted",
+            VenueEvent.exchange_order_id.is_not(None),
+        )
+
+    @classmethod
+    async def record_acceptance(
+        cls, repository: SQLAlchemyRepository, row: VenueEventInsertRow
+    ) -> None:
+        """Commit the order ID and its acceptance event under the send fence.
+
+        A retry after an uncertain commit must match the wallet and venue ID.
+        Legacy orders without claims retain the event as their durable evidence.
+
+        Args:
+            repository: Executor repository supplying the wallet writer.
+            row: Acceptance event prepared by the executor.
+        """
+        wallet_id = row["wallet_public_id"]
+        client_id = row["client_order_id"]
+        exchange_id = row["exchange_order_id"]
+        if not client_id or not exchange_id:
+            raise ValueError("Kraken acceptance requires client and venue order IDs")
+        async with repository.live_wallet_writer(wallet_id) as session:
+            store = await cls.open(session, wallet_id)
+            await store.record_venue_order(client_id, exchange_id)
+            recorded = exists().where(
+                store._accepted_event(client_id), VenueEvent.exchange_order_id == exchange_id
+            )
+            if not await session.scalar(select(recorded)):
+                await repository.insert_venue_event_in_transaction(session, row)
+            await session.commit()
+
     async def has_venue_order(self, client_id: str) -> bool:
         """Check whether the executor ever stored a venue order ID for this client ID.
 
@@ -404,12 +452,13 @@ class LiveWalletStore:
             client_id: Client order ID.
 
         Returns:
-            Whether a local order or command row carries a venue ID.
+            Whether an order, command or historical acceptance carries a venue ID.
         """
         return bool(
             await self.session.scalar(
                 select(
                     or_(
+                        exists().where(self._accepted_event(client_id)),
                         *(
                             exists().where(
                                 model.wallet_public_id == self.wallet_id,
@@ -417,7 +466,7 @@ class LiveWalletStore:
                                 model.exchange_order_id.is_not(None),
                             )
                             for model in (Order, TradeCommand)
-                        )
+                        ),
                     )
                 )
             )

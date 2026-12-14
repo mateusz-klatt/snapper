@@ -136,6 +136,7 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -803,6 +804,8 @@ class PendingOrderState:
         oneshot: Whether the order belongs to a one-shot journal. An unresolved
             Kraken lookup leaves this as None and uses exact fill deltas until
             the next lookup can classify the order.
+        wallet_claim_committed: This attempt owns the send even if the response is lost.
+        deferred_wallet_acceptance: Publication awaiting a durable Kraken acceptance.
         wallet_claim_refused: The adapter definitively refused this attempt after it
             claimed the send. A competing executor's claim cannot set this flag.
     """
@@ -830,7 +833,13 @@ class PendingOrderState:
     stream_terminal_pending: ExecutionUpdate | None = None
     stream_terminal_published: bool = False
     oneshot: bool | None = None
+    wallet_claim_committed: bool = False
     wallet_claim_refused: bool = False
+    deferred_wallet_acceptance: Literal["ordinary", "adopted"] | None = None
+
+    def mark_wallet_claim_committed(self) -> None:
+        """Distinguish a failed attempt after claim from a competing delivery."""
+        self.wallet_claim_committed = True
 
     def mark_wallet_claim_refused(self) -> None:
         """Preserve refusal ownership even when the adapter error is translated."""
@@ -2712,7 +2721,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             order: Order request data containing order details.
         """
-        exchange_name = self._get_exchange_name()
         if await self._refuse_before_live_submit(order):
             return
         pending = PendingOrderState(request=order)
@@ -2720,31 +2728,45 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self.pending_orders[order.client_order_id] = pending
             await self._publish_order_status(order, OrderEventEnum.SUBMITTED)
             exchange_order_id = await self._execute_live_order(order)
-        except TradeCommandMaterialUnavailableError as exc:
+        except AmbiguousOrderSubmitError as exc:
+            await self._handle_ambiguous_submit(order, exc)
+            return
+        except Exception as exc:
+            await self._handle_submit_failure(pending, exc)
+            return
+        await self._finalize_accepted_submit(order, exchange_order_id)
+
+    async def _handle_submit_failure(self, pending: PendingOrderState, error: Exception) -> None:
+        """Keep every unproven failure of our own committed send on the UNKNOWN path."""
+        order = pending.request
+        exchange_name = self._get_exchange_name()
+        if pending.wallet_claim_committed and not pending.wallet_claim_refused:
+            ambiguous = AmbiguousOrderSubmitError(
+                order.client_order_id,
+                order.instrument,
+                f"Kraken placement unconfirmed after send claim ({type(error).__name__})",
+            )
+            await self._handle_ambiguous_submit(order, ambiguous)
+            return
+        if isinstance(error, TradeCommandMaterialUnavailableError):
             self._forget_pending_order(order.client_order_id)
             logger.critical(
                 "[{}] CREATE refused because durable request material is unproven: {}. "
                 "No venue rejection or retry CREATE is inferred.",
                 exchange_name,
-                exc,
+                error,
             )
             return
-        except OneshotCredentialRotationError as exc:
+        if isinstance(error, OneshotCredentialRotationError):
             self._forget_pending_order(order.client_order_id)
             logger.critical(
                 "[{}] CREATE refused because the loaded credential no longer matches "
                 "the one-shot journal: {}. No venue order is sent.",
                 exchange_name,
-                exc,
+                error,
             )
             return
-        except AmbiguousOrderSubmitError as e:
-            await self._handle_ambiguous_submit(order, e)
-            return
-        except Exception as e:
-            await self._handle_submit_refusal(pending, e)
-            return
-        await self._finalize_accepted_submit(order, exchange_order_id)
+        await self._handle_submit_refusal(pending, error)
 
     async def _handle_submit_refusal(self, pending: PendingOrderState, error: Exception) -> None:
         """Require fenced unsent proof unless this attempt received a definitive refusal."""
@@ -3211,9 +3233,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         here may publish REJECTED or pop the pending entry. A failed
         durable ``order_accepted`` write is logged CRITICAL and marked
         on the pending entry (``accept_event_pending``) for the recon
-        loop to retry — live correctness (engine learns the order is
-        accepted, fills correlate via client_by_exchange) takes priority
-        over the durable row, which recon heals.
+        loop to retry. Live Kraken wallets defer publication until the
+        acceptance commits under the same fence as absence verification.
+        Fills still correlate immediately via client_by_exchange.
 
         Orphaned-execution flushing happens AFTER the durable-write
         attempt: a buffered fill can complete the order and pop its
@@ -3249,6 +3271,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             "side": order.side,
             "strategy_tag": order.strategy_tag,
         }
+        defer = False
         try:
             await self._record_venue_event(accept_event)
         except Exception:
@@ -3258,11 +3281,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"persist — order is LIVE; recon will retry the durable write"
             )
             self._unhealed_accept_events[order.client_order_id] = accept_event
+            defer = self._uses_kraken_wallet()
             pending = self.pending_orders.get(order.client_order_id)
             if pending is not None:
                 pending.accept_event_pending = True
+                if defer:
+                    pending.deferred_wallet_acceptance = "adopted" if adopted else "ordinary"
         if flush_orphans:
             self._try_process_orphaned(exchange_order_id, order.client_order_id)
+        if not defer:
+            await self._publish_accepted_submit(order, exchange_order_id, adopted=adopted)
+
+    async def _publish_accepted_submit(
+        self, order: OrderRequestData, exchange_order_id: str, *, adopted: bool
+    ) -> None:
+        """Publish the acceptance and retry a failed engine re-arm on reconciliation."""
+        exchange_name = self._get_exchange_name()
         published = await self._publish_order_status(
             order,
             OrderEventEnum.ACCEPTED,
@@ -3392,7 +3426,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 if not previous_absence or not eligible:
                     previous_absence = eligible
                     continue
-                published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+                published = await self._publish_absence_rejection(order)
             return await self._finish_ambiguous_rejection(order, error, published)
         return False
 
@@ -3400,6 +3434,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Allow a negative lookup directly on venues without wallet claims."""
         del order
         return nullcontext(True)
+
+    async def _publish_absence_rejection(self, order: OrderRequestData) -> bool:
+        """Publish after the last authoritative check, while the guard is held."""
+        return await self._publish_order_status(order, OrderEventEnum.REJECTED)
 
     async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
         """Return whether consecutive venue absences may reject an ambiguous submit now."""
@@ -4531,10 +4569,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             return await admission.submit(
                 request,
+                on_claim=pending.mark_wallet_claim_committed if pending else None,
                 on_definitive_refusal=pending.mark_wallet_claim_refused if pending else None,
             )
         except LiveWalletSubmitAlreadyStartedError as exc:
             raise TradeCommandMaterialUnavailableError(None, str(exc)) from exc
+
+    def _uses_kraken_wallet(self) -> bool:
+        """Leave wallet-specific acceptance fencing to the live Kraken executor."""
+        return False
 
     def _kraken_wallet_admission(
         self, client: ExchangeClientBase | None
@@ -4671,7 +4714,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if row is None:
             return
         try:
-            await self.repository.insert_venue_event(row)
+            if row["event_type"] == "order_accepted" and self._uses_kraken_wallet():
+                await LiveWalletStore.record_acceptance(self.repository, row)
+            else:
+                await self.repository.insert_venue_event(row)
         except Exception:
             logger.error(
                 f"[{row['exchange']}] FAIL-CLOSED: venue event {row['event_type']} write failed "
@@ -7326,7 +7372,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"required"
                 )
                 return
-            published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            published = await self._publish_absence_rejection(order)
         if not published:
             logger.warning(
                 f"[{exchange_name}] Recon: REJECTED publish failed for {cid} — keeping "
@@ -7364,8 +7410,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Heals the row whose write failed during acceptance
         finalization; the order is live (or by now terminal) and was
-        already published ACCEPTED, so only the durable side needs
-        repair. The retry state lives in ``_unhealed_accept_events`` on
+        normally already published ACCEPTED. A live Kraken wallet waits
+        to publish until its fenced write succeeds and deduplicates inside
+        that transaction. The retry state lives in ``_unhealed_accept_events`` on
         the executor — NOT on the pending entry — so a terminal fill or
         cancel popping the entry before the write sticks cannot lose
         the retry. Before re-inserting, a durable probe checks whether
@@ -7383,9 +7430,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if accept_event is None:
             return
         try:
-            already_durable = isinstance(
-                self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(client_order_id, "order_accepted")
+            already_durable = (
+                not self._uses_kraken_wallet()
+                and isinstance(self.repository, SQLAlchemyRepository)
+                and await self.repository.has_venue_event(client_order_id, "order_accepted")
+            )
             if not already_durable:
                 await self._record_venue_event(accept_event)
         except Exception:
@@ -7398,6 +7447,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = self.pending_orders.get(client_order_id)
         if pending is not None:
             pending.accept_event_pending = False
+            deferred = pending.deferred_wallet_acceptance
+            if deferred is not None and pending.exchange_order_id:
+                pending.deferred_wallet_acceptance = None
+                await self._publish_accepted_submit(
+                    pending.request, pending.exchange_order_id, adopted=deferred == "adopted"
+                )
         if already_durable:
             logger.info(
                 f"[{exchange_name}] Recon: order_accepted for {client_order_id} was "

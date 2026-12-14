@@ -95,6 +95,7 @@ from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import User
+from snapper.data.models import VenueEvent
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
@@ -461,6 +462,7 @@ async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Wal
                 Candle,
                 Order,
                 TradeCommand,
+                VenueEvent,
                 LiveWalletReservation,
                 LiveWalletReservationFact,
                 LiveWalletObservation,
@@ -505,6 +507,55 @@ async def test_two_principals_share_the_postgresql_wallet_fence(
     """
     async with _postgresql_case(monkeypatch) as case:
         await test_two_principals_share_one_database_fence(case)
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_postgresql_adoption_serializes_with_absence_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serialize a rival's acceptance against an active absence decision.
+
+    Given: Two independent PostgreSQL engines and an expired send.
+    When: A rival finalizes acceptance while the absence guard owns the fence.
+    Then: Acceptance waits for the guard, commits and blocks any later rejection.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await case.observation("0")
+        request = case.request(0.1)
+        await _dispatch(case, request, 300, 290)
+        case.venue.create_order.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            await case.gate().submit(request)
+        _Clock.offset = timedelta(minutes=3)
+        cid = request.client_order_id
+        command = await case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+        assert command is not None
+        order = order_request_from_command(command)
+        executor, _, publish = _sweep_executor(case, monkeypatch, ttl=30.0)
+        executor.repository = case.rival
+        waiting = text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+            "AND classid = CAST(hashtext('execution_fence') AS oid) "
+            "AND objid = CAST(hashtext(:wallet) AS oid) AND NOT granted)"
+        )
+        async with asyncio.TaskGroup() as tasks, case.gate().guard_absence(cid) as eligible:
+            assert eligible
+            adoption = tasks.create_task(
+                executor._finalize_accepted_submit(order, "OLATE", adopted=True)
+            )
+            blocked = False
+            async with asyncio.timeout(5), case.primary.session() as observer:
+                while not adoption.done():
+                    if await observer.scalar(waiting, {"wallet": case.credential.wallet_public_id}):
+                        blocked = True
+                        break
+                    await asyncio.sleep(0.02)
+            publish.assert_not_awaited()
+        assert blocked
+        publish.assert_awaited_once()
+        assert await case.venue_id(cid) == "OLATE"
+        async with case.gate().guard_absence(cid) as eligible:
+            assert not eligible
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)

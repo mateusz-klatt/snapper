@@ -35,6 +35,7 @@ from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletAccountChangedError
 from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -118,6 +119,7 @@ class KrakenWalletAdmission:
         request: ExchangeOrderRequest,
         *,
         probe: bool = False,
+        on_claim: Callable[[], None] | None = None,
         on_definitive_refusal: Callable[[], None] | None = None,
     ) -> ExchangeOrderSnapshot:
         """Claim and place one order, keeping its reservation on any unknown outcome.
@@ -129,6 +131,7 @@ class KrakenWalletAdmission:
         Args:
             request: Prepared venue order, including its wallet and client identities.
             probe: Reserve in the same transaction for the direct operator probe.
+            on_claim: Mark the owning executor attempt after the claim commits.
             on_definitive_refusal: Identify a refusal of this caller's own committed claim.
 
         Returns:
@@ -151,6 +154,8 @@ class KrakenWalletAdmission:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
         send = WalletSendRequest(request.client_order_id, terms)
         deadline = await self._claim(send, probe=probe)
+        if on_claim is not None:
+            on_claim()
         try:
             placed = await self.client.create_order(
                 replace(request, amount=float(quantity), venue_deadline=deadline)
@@ -294,6 +299,8 @@ class KrakenWalletAdmission:
             except Exception as exc:
                 logger.warning("Cannot confirm Kraken absence for {}: {}", client_id, exc)
                 eligible = False
+            if not eligible:
+                await stack.aclose()
             yield eligible
 
     @staticmethod
@@ -508,7 +515,10 @@ class KrakenWalletAdmission:
             await self.repository._acquire_execution_fence_lock(store.session, snapshot.account_id)
             await store.require_sole_account(snapshot.account_id)
             await store.require_resolved_account(snapshot.account_id)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, WalletAccountChangedError):
+                for client_id in exc.client_ids:
+                    self._signal(WalletSafetyIssue(client_id, kind="claim_account_mismatch"))
             store.record_snapshot(requested_at, None)
             await store.session.commit()
             raise
