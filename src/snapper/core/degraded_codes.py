@@ -31,6 +31,9 @@ DEGRADED_POSITION_UNGUARDED: Final[str] = "position_unguarded"
 DEGRADED_UNOWNED_POSITION: Final[str] = "unowned_position"
 """A position is larger than the strategy's recorded fills explain."""
 
+DEGRADED_MISSING_CLOSED_CANDLE: Final[str] = "missing_closed_candle"
+"""An expected closed candle did not reach a subscribed strategy in time."""
+
 UNPROTECTED_POSITION_CODES: Final[frozenset[str]] = frozenset(
     {
         DEGRADED_EXIT_UNSETTLED,

@@ -27,6 +27,7 @@ from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.strategy_order_cap import validate_strategy_order_cap
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
+from snapper.strategies.missing_candles import missing_candle_alert_enabled
 
 
 class BrokerParameters(StrictBody):
@@ -371,8 +372,9 @@ class StrategyProcessParameters(StrictBody):
     order_base_qty: OrderBaseQuantity | None = None
 
     @model_validator(mode="after")
-    def _require_live_order_cap(self) -> Self:
-        """Require the cap before a live strategy can be configured or launched."""
+    def _validate_strategy_params(self) -> Self:
+        """Validate live sizing and the missing-candle opt-in."""
         validate_strategy_order_cap(self.exchange, self.max_order_base_qty)
         resolve_configured_order_base_qty(self.order_base_qty, self.params, self.max_order_base_qty)
+        missing_candle_alert_enabled(self.params)
         return self
