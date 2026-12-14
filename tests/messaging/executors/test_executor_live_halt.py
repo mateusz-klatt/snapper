@@ -20,6 +20,7 @@ from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import TradeCommand
@@ -191,6 +192,33 @@ async def test_refused_cancel_is_recorded_and_retried(
     assert (attempt.status, attempt.last_error) == ("failed", "EOrder:Cancel pending")
     retry = (await stop(halt_repo)).results[0]
     assert (retry.outcome, retry.attempt) == ("requested", 2)
+
+
+async def test_empty_cancel_reply_keeps_attempt_unresolved(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep an empty cancel response distinct from an authoritative refusal.
+
+    Given: A dispatched halt cancel for a resting order.
+    When: The client returns no snapshot and raises no exception.
+    Then: The cancel event signals rejection but neither durable order is terminalized.
+    """
+    target = halt_order("resting")
+    await add_rows(halt_repo, target)
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_cancel_event", publish)
+    venue.cancel_order = AsyncMock(return_value=None)
+    await executor._process_cancel(cancel)
+    publish.assert_awaited_once_with(cancel, OrderEventEnum.REJECTED)
+    assert (await _command(halt_repo, target.public_id)).status == "accepted"
+    attempt = await _command(halt_repo, cancel.command_public_id)
+    assert (attempt.status, attempt.last_error) == ("dispatched", None)
+    async with halt_repo.session() as session:
+        assert not (await live_halt_status(session)).failed
 
 
 async def test_cancel_answered_with_a_working_order_is_a_failed_attempt(
