@@ -10,6 +10,8 @@ from typing import Final
 
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataTypeEnum
+from snapper.infrastructure.symbols.mapper import SymbolMapperService
+from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
 from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.topics.builders import parse_market_topic
@@ -17,8 +19,8 @@ from snapper.messaging.topics.builders import parse_market_topic
 MISSING_CANDLE_GRACE: Final = timedelta(minutes=20)
 """Allow five minutes beyond the publisher's 15-minute recovery limit."""
 
-_REPORTS_BEFORE_ADVANCING: Final = 3
-"""Number of published heartbeats needed by the system degradation rule."""
+_REPORTS_BEFORE_ADVANCING: Final = 4
+"""Allow one dropped heartbeat before the notification rule's three-beat gate."""
 
 _RECEIPT_WINDOWS: Final = 64
 """Number of aligned windows retained per topic, including any gaps."""
@@ -45,8 +47,17 @@ def missing_candle_alert_enabled(params: Mapping[str, object] | None) -> bool:
     return value
 
 
+def _is_tokenized_equity(instrument: str) -> bool:
+    """Identify Kraken equities by catalog class or a WebSocket-only xStock base."""
+    mapper = SymbolMapperService.get_instance()
+    if mapper.kraken_asset_classes.get(instrument) == "tokenized_asset":
+        return True
+    base = mapper.native_to_kraken_ws.get(instrument, "").partition("/")[0]
+    return len(base) > 1 and base.endswith("x")
+
+
 def _topic_width(topic: str) -> timedelta:
-    """Return the publisher's window width for a full Kraken candle topic."""
+    """Return the window width for an eligible synthesized Kraken candle topic."""
     parsed = parse_market_topic(topic)
     if (
         parsed is None
@@ -54,7 +65,10 @@ def _topic_width(topic: str) -> timedelta:
         or parsed.data_type != MarketDataTypeEnum.CANDLES
     ):
         return timedelta()
-    return timedelta(seconds=window_seconds(parsed.timeframe or ""))
+    timeframe = parsed.timeframe or ""
+    if timeframe not in SUPPORTED_SYNTHESIS_TIMEFRAMES or _is_tokenized_equity(parsed.instrument):
+        return timedelta()
+    return timedelta(seconds=window_seconds(timeframe))
 
 
 @dataclass(frozen=True)
@@ -110,14 +124,19 @@ class _TopicWindows:
             opened += self.width
         return None
 
+    def _has_receipts(self, first: datetime, last: datetime) -> bool:
+        """Check every aligned opening in an inclusive range."""
+        received_count = sum(first <= opened <= last for opened in self.received)
+        return received_count == (last - first) // self.width + 1
+
     def _can_settle(self, first_missed: datetime, due: datetime) -> bool:
-        """Require current delivery and either complete receipts or three reports."""
-        if due < first_missed or max(self.received, default=self.settled_through) < due:
+        """Require continuous delivery after the due window before clearing the gap."""
+        latest = max(self.received, default=self.settled_through)
+        if due < first_missed or latest < due:
             return False
-        if self.reports >= _REPORTS_BEFORE_ADVANCING:
-            return True
-        received_count = sum(first_missed <= opened <= due for opened in self.received)
-        return received_count == (due - first_missed) // self.width + 1
+        return self._has_receipts(due + self.width, latest) and (
+            self.reports >= _REPORTS_BEFORE_ADVANCING or self._has_receipts(first_missed, due)
+        )
 
     def evaluate(self, now: datetime) -> datetime | None:
         """Reconcile the current deadline and return the active gap's opening."""

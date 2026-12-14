@@ -29,6 +29,7 @@ from snapper.core.types import HealthStatusEnum
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.i18n.catalog import resolve_alert_strings
+from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
@@ -44,9 +45,10 @@ from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 
 HOUR = timedelta(hours=1)
 MINUTE = timedelta(minutes=1)
+STEP = 5 * MINUTE
 START = datetime(2026, 12, 12, 10, tzinfo=UTC)
 TOPIC = "market.kraken.BTC-USD.candles.1h"
-MINUTE_TOPIC = "market.kraken.BTC-USD.candles.1m"
+FIVE_MINUTE_TOPIC = "market.kraken.BTC-USD.candles.5m"
 HEARTBEAT_TOPIC = "system.heartbeats.strategy.candle_test"
 CODE = DEGRADED_MISSING_CLOSED_CANDLE
 
@@ -110,10 +112,10 @@ def _bar(opened: datetime, *, complete: bool = True) -> CandleData:
 
 
 def _report_gap(tracker: MissingCandleTracker, now: datetime) -> MissingCandle:
-    """Credit three beats for the active gaps."""
+    """Credit four beats for the active gaps."""
     missing = tracker.overdue(now)
     assert missing is not None
-    for _ in range(3):
+    for _ in range(4):
         tracker.mark_reported()
     return missing
 
@@ -170,28 +172,55 @@ def test_older_and_duplicate_bars_cannot_cover_next_window() -> None:
     assert tracker.overdue(close + HOUR + 20 * MINUTE) == MissingCandle(TOPIC, close + HOUR)
 
 
-def test_single_skipped_bar_clears_after_three_reports_when_delivery_is_current() -> None:
+def test_single_skipped_bar_clears_after_four_reports_when_delivery_is_current() -> None:
     """A skipped bar is reported even though subsequent delivery is current.
 
-    Given: A skipped minute followed by on-time bars.
+    Given: A skipped five-minute window followed by on-time bars.
     When: Several windows are due at the first evaluation.
-    Then: Report the skipped minute and clear it after three published beats.
+    Then: Report the skipped window and clear it after four published beats.
     """
-    tracker = MissingCandleTracker([MINUTE_TOPIC], START)
-    now = START + 25 * MINUTE
-    for index in range(1, 25):
-        opened = START + index * MINUTE
-        tracker.record(MINUTE_TOPIC, _bar(opened), opened + MINUTE)
+    tracker = MissingCandleTracker([FIVE_MINUTE_TOPIC], START)
+    now = START + 5 * STEP + 20 * MINUTE
+    for index in range(1, 9):
+        opened = START + index * STEP
+        tracker.record(FIVE_MINUTE_TOPIC, _bar(opened), opened + STEP)
 
-    missing = MissingCandle(MINUTE_TOPIC, START + MINUTE)
+    missing = MissingCandle(FIVE_MINUTE_TOPIC, START + STEP)
     assert tracker.overdue(now) == missing
-    for _ in range(2):
+    for _ in range(3):
         tracker.mark_reported()
         assert tracker.overdue(now) == tracker.overdue(now) == missing
     tracker.mark_reported()
     assert tracker.overdue(now) is None
     assert tracker.overdue(now) is None
-    assert tracker.overdue(START + 46 * MINUTE) == MissingCandle(MINUTE_TOPIC, START + 26 * MINUTE)
+    next_close = now + STEP
+    assert tracker.overdue(next_close + 20 * MINUTE) == MissingCandle(FIVE_MINUTE_TOPIC, next_close)
+
+
+@pytest.mark.parametrize("minutes", [5, 15])
+def test_resumed_stream_does_not_reopen_the_same_outage(minutes: int) -> None:
+    """All missed windows from an outage belong to one episode.
+
+    Given: A reported gap and a stream resuming before the last missing window is due.
+    When: On-time candles continue past 21 minutes after the first resumed close.
+    Then: The alert stays active through the outage and stays clear after recovery.
+    """
+    topic = f"market.kraken.BTC-USD.candles.{minutes}m"
+    width = minutes * MINUTE
+    tracker = MissingCandleTracker([topic], START)
+    missing = _report_gap(tracker, START + width + 20 * MINUTE)
+    resumed = START + 2 * HOUR
+    alerts: list[MissingCandle | None] = []
+    for offset in range(41):
+        now = resumed + offset * MINUTE
+        if offset % minutes == 0:
+            tracker.record(topic, _bar(now - width), now)
+        alerts.append(tracker.overdue(now))
+
+    assert alerts[21:] == [None] * 20
+    recovery = 20 - minutes
+    assert alerts[:recovery] == [missing] * recovery
+    assert alerts[recovery:] == [None] * (41 - recovery)
 
 
 def test_outage_and_partial_backfill_keep_the_same_missing_window() -> None:
@@ -201,33 +230,33 @@ def test_outage_and_partial_backfill_keep_the_same_missing_window() -> None:
     When: stale backfill arrives.
     Then: hold the first gap until flow resumes.
     """
-    tracker = MissingCandleTracker([MINUTE_TOPIC], START)
+    tracker = MissingCandleTracker([FIVE_MINUTE_TOPIC], START)
     resumed = START + 30 * HOUR
-    first_deadline = START + 21 * MINUTE
+    first_deadline = START + STEP + 20 * MINUTE
     missing = _report_gap(tracker, first_deadline)
     assert tracker.overdue(first_deadline - MINUTE) == missing
     assert tracker.overdue(resumed) == missing
     tracker.mark_reported()
-    tracker.record(MINUTE_TOPIC, _bar(START + MINUTE), resumed)
+    tracker.record(FIVE_MINUTE_TOPIC, _bar(START + STEP), resumed)
     assert tracker.overdue(resumed) == missing
-    tracker.record(MINUTE_TOPIC, _bar(resumed - MINUTE), resumed)
-    assert tracker.overdue(resumed) is None
+    tracker.record(FIVE_MINUTE_TOPIC, _bar(resumed - STEP), resumed)
+    assert tracker.overdue(resumed + 15 * MINUTE) is None
 
 
 def test_late_oldest_receipt_preserves_a_later_skipped_window() -> None:
     """A late receipt settles only the window that arrived.
 
-    Given: Two skipped minutes with later delivery resuming.
+    Given: Two skipped windows with later delivery resuming.
     When: Only the oldest missing bar arrives before the first evaluation.
     Then: Report the other missing bar, even though the newest due bar arrived.
     """
-    tracker = MissingCandleTracker([MINUTE_TOPIC], START)
-    now = START + 45 * MINUTE
-    for index in range(1, 45):
+    tracker = MissingCandleTracker([FIVE_MINUTE_TOPIC], START)
+    now = START + 12 * STEP
+    for index in range(1, 12):
         if index != 5:
-            tracker.record(MINUTE_TOPIC, _bar(START + index * MINUTE), now)
-    tracker.record(MINUTE_TOPIC, _bar(START), now)
-    assert tracker.overdue(now) == MissingCandle(MINUTE_TOPIC, START + 6 * MINUTE)
+            tracker.record(FIVE_MINUTE_TOPIC, _bar(START + index * STEP), now)
+    tracker.record(FIVE_MINUTE_TOPIC, _bar(START), now)
+    assert tracker.overdue(now) == MissingCandle(FIVE_MINUTE_TOPIC, START + 6 * STEP)
 
 
 def test_reports_survive_partial_recovery_of_an_active_gap() -> None:
@@ -235,7 +264,7 @@ def test_reports_survive_partial_recovery_of_an_active_gap() -> None:
 
     Given: A reported gap and a second missed window.
     When: The oldest bar arrives and later delivery resumes.
-    Then: Clear the episode without another three reports or another fresh bar.
+    Then: Clear the episode without another four reports or another fresh bar.
     """
     tracker = MissingCandleTracker([TOPIC], START)
     missing = _report_gap(tracker, START + HOUR + 20 * MINUTE)
@@ -268,13 +297,13 @@ def test_receipt_history_stays_bounded_across_sparse_evaluation() -> None:
     When: The tracker evaluates after the oldest receipts have fallen out of its history.
     Then: The receipt history stays bounded and the retained due windows are healthy.
     """
-    tracker = MissingCandleTracker([MINUTE_TOPIC], START)
+    tracker = MissingCandleTracker([FIVE_MINUTE_TOPIC], START)
     for index in range(100):
-        opened = START + index * MINUTE
-        tracker.record(MINUTE_TOPIC, _bar(opened), opened + MINUTE)
-    now = START + 100 * MINUTE
-    tracker.record(MINUTE_TOPIC, _bar(START + MINUTE), now)
-    assert len(tracker._topics[MINUTE_TOPIC].received) == 64
+        opened = START + index * STEP
+        tracker.record(FIVE_MINUTE_TOPIC, _bar(opened), opened + STEP)
+    now = START + 100 * STEP
+    tracker.record(FIVE_MINUTE_TOPIC, _bar(START + STEP), now)
+    assert len(tracker._topics[FIVE_MINUTE_TOPIC].received) == 64
     assert tracker.overdue(now) is None
 
 
@@ -283,7 +312,7 @@ def test_daily_gap_recovers_on_the_next_delivered_close() -> None:
 
     Given: A gap for a midnight UTC close with one published report.
     When: The following day's bar arrives at midnight.
-    Then: Clear as soon as the remaining two reports go out.
+    Then: Clear as soon as the remaining three reports go out.
     """
     daily = "market.kraken.ETH-USD.candles.1d"
     day = timedelta(days=1)
@@ -298,10 +327,10 @@ def test_daily_gap_recovers_on_the_next_delivered_close() -> None:
 
     resumed = daily_close + day
     tracker.record(daily, _bar(daily_close), resumed)
-    for seconds in (2, 4):
+    for seconds in (2, 4, 6):
         assert tracker.overdue(resumed + timedelta(seconds=seconds)) == missing
         tracker.mark_reported()
-    assert tracker.overdue(resumed + timedelta(seconds=6)) is None
+    assert tracker.overdue(resumed + timedelta(seconds=8)) is None
 
 
 class _Reference:
@@ -316,20 +345,24 @@ class _Reference:
 
     def evaluate(self, now: datetime) -> MissingCandle | None:
         """Walk the full schedule and retain the current gap until it can settle."""
-        due = [opened for opened in self.openings if opened + 21 * MINUTE <= now]
+        due = [opened for opened in self.openings if opened + STEP + 20 * MINUTE <= now]
         missing = [opened for opened in due if opened not in self.received | self.settled]
         if self.first_missed is None and missing:
             self.first_missed = missing[0]
-        elif due and (
-            not missing
-            or (self.reports >= 3 and any(opened >= due[-1] for opened in self.received))
-        ):
+        elif due and self._is_current(due[-1]) and (not missing or self.reports >= 4):
             self.first_missed = None
             self.reports = 0
         if self.first_missed is None:
             self.settled.update(due)
             return None
-        return MissingCandle(MINUTE_TOPIC, self.first_missed + MINUTE)
+        return MissingCandle(FIVE_MINUTE_TOPIC, self.first_missed + STEP)
+
+    def _is_current(self, due: datetime) -> bool:
+        """Require an uninterrupted run of receipts after the due window."""
+        latest = max(self.received, default=due - STEP)
+        return latest >= due and all(
+            opened in self.received for opened in self.openings if due < opened <= latest
+        )
 
 
 def test_seeded_arrival_orders_match_a_brute_force_schedule() -> None:
@@ -340,12 +373,12 @@ def test_seeded_arrival_orders_match_a_brute_force_schedule() -> None:
     Then: The tracker agrees with the brute-force schedule at every evaluation.
     """
     rng = Random(14721)
-    openings = [START + index * MINUTE for index in range(63)]
+    openings = [START + index * STEP for index in range(63)]
     for _ in range(12):
-        tracker = MissingCandleTracker([MINUTE_TOPIC], START)
+        tracker = MissingCandleTracker([FIVE_MINUTE_TOPIC], START)
         reference = _Reference(openings)
         arrivals = [
-            (opened + rng.randint(1, 25) * MINUTE, opened)
+            (opened + rng.randint(5, 25) * MINUTE, opened)
             for opened in openings[:39]
             if rng.random() < 0.8
         ]
@@ -359,13 +392,13 @@ def _compare_schedule(
     rng: Random,
 ) -> None:
     """Deliver batches between irregular evaluations with a deterministic clock."""
-    for minute in sorted(rng.sample(range(1, 63), 36)):
-        now = START + minute * MINUTE
+    for index in sorted(rng.sample(range(1, 63), 36)):
+        now = START + index * STEP
         batch = [opened for arrived, opened in arrivals if arrived <= now]
         arrivals = [(arrived, opened) for arrived, opened in arrivals if arrived > now]
         rng.shuffle(batch)
         for opened in batch:
-            tracker.record(MINUTE_TOPIC, _bar(opened), now)
+            tracker.record(FIVE_MINUTE_TOPIC, _bar(opened), now)
             reference.received.add(opened)
         expected = reference.evaluate(now)
         assert tracker.overdue(now) == tracker.overdue(now) == expected
@@ -414,6 +447,31 @@ async def test_disabled_has_no_tracker_or_heartbeat_code(
 
 
 @pytest.mark.parametrize(
+    "topic",
+    [
+        "market.kraken.BTC-USD.candles.1m",
+        "market.kraken.AAPL.candles.1h",
+        "market.kraken.AAPLX-USD.candles.1h",
+    ],
+)
+def test_subscription_without_reliable_closed_candles_is_excluded(
+    topic: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only higher-timeframe currency candles are expected on a continuous schedule.
+
+    Given: A native minute topic or a tokenized equity identified by the Kraken catalog or alias.
+    When: The tracker evaluates an elapsed weekend with no receipts.
+    Then: The subscription cannot create a missing-candle alert.
+    """
+    mapper = SymbolMapperService.get_instance()
+    monkeypatch.setitem(mapper.native_to_kraken_ws, "AAPL", "opaqueSPV/USD")
+    monkeypatch.setitem(mapper.native_to_kraken_ws, "AAPLX-USD", "AAPLx/USD")
+    tracker = MissingCandleTracker([topic], START)
+    assert not tracker
+    assert tracker.overdue(START + 48 * HOUR) is None
+
+
+@pytest.mark.parametrize(
     "topics",
     [
         [
@@ -428,7 +486,7 @@ async def test_disabled_has_no_tracker_or_heartbeat_code(
     ],
 )
 def test_ineligible_subscriptions_warn_once(
-    topics: list[str], monkeypatch: pytest.MonkeyPatch
+    topics: list[str], caplog: pytest.LogCaptureFixture
 ) -> None:
     """A configuration with zero eligible topics logs a warning.
 
@@ -436,15 +494,15 @@ def test_ineligible_subscriptions_warn_once(
     When: enabling the option.
     Then: emit one clear warning.
     """
-    warning = Mock()
-    monkeypatch.setattr(base.logger, "warning", warning)
     strategy = _strategy(topics, {"missing_candle_alert": True})
     strategy._start_missing_candle_alert()
     assert strategy._missing_candles is None
-    warning.assert_called_once_with(
-        "Strategy %s: missing_candle_alert enabled without an exact Kraken candle topic "
-        "with a supported timeframe",
-        "candle_test",
+    assert (
+        caplog.messages.count(
+            "Strategy candle_test: missing_candle_alert enabled without an exact Kraken candle topic "
+            "with a supported timeframe"
+        )
+        == 1
     )
 
 
@@ -470,7 +528,7 @@ def test_one_shot_cannot_start_missing_candle_tracking() -> None:
 
 
 async def test_live_start_arms_after_warmup_and_records_before_callback(
-    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch
+    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Framework receipt tracking precedes the strategy callback.
 
@@ -497,12 +555,10 @@ async def test_live_start_arms_after_warmup_and_records_before_callback(
         assert strategy._missing_candles.overdue(clock.current) is None
 
         clock.current = START + 2 * HOUR
-        warning = Mock()
-        monkeypatch.setattr(base.logger, "warning", warning)
         await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
-        warning.assert_called_once_with(
+        assert (
             f"Strategy candle_test: frame on {TOPIC} skipped after handler error: callback failed"
-        )
+        ) in caplog.messages
         clock.current += 20 * MINUTE
         assert strategy._missing_candles.overdue(clock.current) is None
 
@@ -516,36 +572,64 @@ async def test_live_start_arms_after_warmup_and_records_before_callback(
 
 
 @pytest.mark.parametrize(
-    "meta", [{DEGRADED_CODE_META_KEY: "existing"}, {DEGRADED_REASON_META_KEY: "existing reason"}]
+    ("lag_ms", "status"), [(0, HealthStatusEnum.WARNING), (10000, HealthStatusEnum.ERROR)]
 )
-def test_existing_degradation_wins_and_error_is_preserved(meta: JsonObject) -> None:
+def test_existing_strategy_degradation_takes_precedence(
+    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch, lag_ms: int, status: HealthStatus
+) -> None:
     """Heartbeat metadata retains the original degradation.
 
-    Given: an ERROR and existing diagnostics.
-    When: a candle is late.
-    Then: preserve both.
+    Given: An opted-in strategy with an existing degradation reason and code.
+    When: An overdue candle and the existing degradation coincide.
+    Then: Keep the strategy's metadata and preserve any lag ERROR.
     """
-    original = meta.copy()
-    missing = MissingCandle(TOPIC, START + HOUR)
-    assert _apply_missing_candle(HealthStatusEnum.ERROR, meta, missing) == HealthStatusEnum.ERROR
-    assert meta == original
+    strategy, _ = _publishing_strategy([TOPIC])
+    monkeypatch.setattr(type(strategy), "degraded_reason", "existing reason")
+    monkeypatch.setattr(type(strategy), "degraded_code", "existing")
+    clock.current += HOUR + 20 * MINUTE
+
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(lag_ms, HEARTBEAT_TOPIC)
+    assert heartbeat.status == status
+    assert heartbeat.meta[DEGRADED_CODE_META_KEY] == "existing"
+    assert heartbeat.meta[DEGRADED_REASON_META_KEY] == "existing reason"
 
 
-def test_missing_candle_metadata_is_added_to_an_error_heartbeat(clock: type[_Clock]) -> None:
-    """A missing candle supplies details for an otherwise uncoded ERROR.
+@pytest.mark.parametrize(
+    ("lag_ms", "status"), [(2000, HealthStatusEnum.WARNING), (10000, HealthStatusEnum.ERROR)]
+)
+def test_missing_candle_keeps_lag_heartbeat_uncoded(
+    clock: type[_Clock], lag_ms: int, status: HealthStatus
+) -> None:
+    """Data lag keeps its own uncoded alert episode.
 
     Given: A running strategy with an overdue candle and high data lag.
     When: The strategy builds its heartbeat envelope.
-    Then: The envelope keeps ERROR and carries the missed candle code and reason.
+    Then: Preserve the lag severity and leave the candle code and reason absent.
     """
     strategy = _strategy([TOPIC], {"missing_candle_alert": True})
     strategy._running = True
     strategy._start_missing_candle_alert()
     clock.current += HOUR + 20 * MINUTE
-    heartbeat = strategy._health_monitor.build_heartbeat_envelope(10000, HEARTBEAT_TOPIC)
-    assert heartbeat.status == HealthStatusEnum.ERROR
-    assert heartbeat.meta[DEGRADED_CODE_META_KEY] == CODE
-    assert heartbeat.meta[DEGRADED_REASON_META_KEY] == MissingCandle(TOPIC, START + HOUR).reason
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(lag_ms, HEARTBEAT_TOPIC)
+    assert heartbeat.status == status
+    assert DEGRADED_CODE_META_KEY not in heartbeat.meta
+    assert DEGRADED_REASON_META_KEY not in heartbeat.meta
+
+
+@pytest.mark.parametrize("key", [DEGRADED_CODE_META_KEY, DEGRADED_REASON_META_KEY])
+def test_missing_candle_preserves_empty_degradation_metadata(key: str) -> None:
+    """Existing keys reserve the heartbeat's degradation metadata.
+
+    Given: A healthy heartbeat with an explicitly empty degradation field.
+    When: The missing-candle alert tries to add its own degradation.
+    Then: Preserve the original value and severity.
+    """
+    meta: JsonObject = {key: ""}
+    missing = MissingCandle(TOPIC, START + HOUR)
+    assert (
+        _apply_missing_candle(HealthStatusEnum.HEALTHY, meta, missing) == HealthStatusEnum.HEALTHY
+    )
+    assert meta == {key: ""}
 
 
 @pytest.mark.parametrize("reason", [None, "", 42])
@@ -576,12 +660,14 @@ async def _next_heartbeat(strategy: BaseStrategy, sent: AsyncMock) -> HeartbeatD
     return message
 
 
-async def test_two_topics_clear_within_three_beats_of_joint_recovery(clock: type[_Clock]) -> None:
+async def test_two_topics_clear_after_four_successfully_published_beats(
+    clock: type[_Clock],
+) -> None:
     """A joint heartbeat reports every active gap and retains the earliest close in its reason.
 
     Given: Two hours due on different topics and a third topic with current delivery.
     When: The two degraded topics resume after one published gap heartbeat.
-    Then: Both clear together within three beats, with no additional bar required.
+    Then: Both clear together after four successful sends, with no additional bar required.
     """
     second = "market.kraken.ETH-USD.candles.1h"
     healthy = "market.kraken.SOL-USD.candles.1h"
@@ -602,7 +688,7 @@ async def test_two_topics_clear_within_three_beats_of_joint_recovery(clock: type
     with pytest.raises(RuntimeError, match="send failed"):
         await _next_heartbeat(strategy, sent)
     sent.side_effect = None
-    for _ in range(2):
+    for _ in range(3):
         clock.current += timedelta(seconds=2)
         message = await _next_heartbeat(strategy, sent)
         assert message.meta[DEGRADED_CODE_META_KEY] == CODE
@@ -610,14 +696,14 @@ async def test_two_topics_clear_within_three_beats_of_joint_recovery(clock: type
     assert (await _next_heartbeat(strategy, sent)).status == HealthStatusEnum.HEALTHY
 
 
-async def test_masked_gap_waits_for_its_own_three_published_heartbeats(
+async def test_masked_gap_waits_for_its_own_four_published_heartbeats(
     clock: type[_Clock], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Heartbeat credit follows the code sent on the wire.
 
     Given: Another degradation code masks an outstanding missing candle.
     When: Delivery resumes and the other code clears.
-    Then: Report the skipped bar for three beats and clear without another candle.
+    Then: Report the skipped bar for four beats and clear without another candle.
     """
     strategy, sent = _publishing_strategy([TOPIC])
     clock.current += 2 * HOUR
@@ -632,11 +718,11 @@ async def test_masked_gap_waits_for_its_own_three_published_heartbeats(
 
     with monkeypatch.context() as patch:
         patch.setattr(health, "_apply_missing_candle", apply_existing_code)
-        for _ in range(3):
+        for _ in range(4):
             clock.current += timedelta(seconds=2)
             message = await _next_heartbeat(strategy, sent)
             assert message.meta[DEGRADED_CODE_META_KEY] == "existing"
-    for _ in range(3):
+    for _ in range(4):
         clock.current += timedelta(seconds=2)
         message = await _next_heartbeat(strategy, sent)
         assert message.meta[DEGRADED_CODE_META_KEY] == CODE
@@ -651,14 +737,15 @@ async def _next_alerts(
     return await rule.evaluate(HEARTBEAT_TOPIC, message.to_json().encode(), repo, message.timestamp)
 
 
+@pytest.mark.parametrize("dropped_beats", [0, 1])
 async def test_real_rule_pages_once_and_closes_after_recovery(
-    clock: type[_Clock],
+    clock: type[_Clock], dropped_beats: int
 ) -> None:
     """The existing notification rule owns the full alert episode.
 
-    Given: a live gap.
-    When: three beats reach notify and flow returns.
-    Then: page once and close.
+    Given: A live gap with zero or one warning heartbeat lost in transit.
+    When: The feed recovers before the remaining warning heartbeats reach notify.
+    Then: The third delivered warning pages once and the healthy streak closes the episode.
     """
     strategy, sent = _publishing_strategy([TOPIC])
     repo = cast(
@@ -672,10 +759,16 @@ async def test_real_rule_pages_once_and_closes_after_recovery(
     rule = CriticalSystemErrorRule()
     episode = ("strategy", "candle_test", CODE)
 
-    clock.current += HOUR + 20 * MINUTE
-    for _ in range(2):
-        assert await _next_alerts(rule, repo, sent, strategy) == []
+    clock.current = START + 2 * HOUR
+    await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
+    assert await _next_alerts(rule, repo, sent, strategy) == []
+    if dropped_beats:
         clock.current += timedelta(seconds=2)
+        await _next_heartbeat(strategy, sent)
+
+    clock.current += timedelta(seconds=2)
+    assert await _next_alerts(rule, repo, sent, strategy) == []
+    clock.current += timedelta(seconds=2)
     rows = await _next_alerts(rule, repo, sent, strategy)
     assert len(rows) == 1
     row = rows[0]
@@ -690,9 +783,9 @@ async def test_real_rule_pages_once_and_closes_after_recovery(
     )
     assert CODE in localized_body and reason in localized_body
 
-    clock.current = START + 2 * HOUR
-    assert await _next_alerts(rule, repo, sent, strategy) == []
-    await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
+    if not dropped_beats:
+        clock.current += timedelta(seconds=2)
+        assert await _next_alerts(rule, repo, sent, strategy) == []
     for _ in range(2):
         clock.current += timedelta(seconds=2)
         assert await _next_alerts(rule, repo, sent, strategy) == []

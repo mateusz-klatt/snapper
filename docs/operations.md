@@ -1057,8 +1057,12 @@ existing `params` to monitor exact `market.kraken.<symbol>.candles.<timeframe>`
 subscriptions on its next start. For `strategy_heartbeat_consult_btc_1h`,
 add `"missing_candle_alert": true` alongside the existing keys in
 `params`. The paper strategy reads the live Kraken BTC-USD hourly topic.
-The option defaults to off. Prefixes, ticks, trades, replay topics,
-backtests, and one-shot strategies are outside this alert's scope.
+The option defaults to off. It covers the aggregator's `5m`, `15m`, `30m`,
+`1h`, `4h`, and `1d` topics. Tokenized equities, prefixes, ticks, trades,
+replay topics, backtests, and one-shot strategies are outside this alert's scope.
+With `candle_forward_fill` disabled (the default), a thinly traded pair can
+produce no candle for a window with no trades. Enable this alert only for
+pairs that are expected to produce a candle in every monitored window.
 
 The first expected candle is the first full UTC window after warmup and
 subscription. Daily candles close at midnight UTC. A candle becomes
@@ -1067,15 +1071,17 @@ overdue 20 minutes after close, five minutes beyond the publisher's
 overdue close with `missing_closed_candle`. The `critical_system_error`
 notification shows that topic, its UTC close, and how many other topics
 are affected. The alert follows the normal three-heartbeat gate, episode
-deduplication, and quiet hours.
-Existing strategy degradation metadata takes precedence.
+deduplication, and quiet hours. Data lag and existing strategy degradation
+metadata take precedence over the missing-candle code.
 
 Each topic retains receipts for its 64 most recent windows. An active gap
-keeps its first missed close until a candle at or after the latest due
-window has arrived and either all due candles in the gap have arrived or
-three heartbeats have carried the missing-candle code. Each of those
-heartbeats counts for all active topics. Recovery settles all due windows
-in the gap together.
+keeps its first missed close until delivery reaches at least the latest due
+window and every window between the latest due window and the newest
+receipt is accounted for. The gap then clears when either all due candles
+in the gap have arrived or four published heartbeats have carried the
+missing-candle code. Each of those heartbeats counts for all active topics.
+The fourth heartbeat allows for one lost frame at the notification rule's
+three-beat gate.
 This alert reports delivery health only and leaves trading and process
 operation unchanged.
 

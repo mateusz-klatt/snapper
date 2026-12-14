@@ -30,13 +30,14 @@ logger = logging.getLogger(__name__)
 def _apply_missing_candle(
     status: HealthStatus, meta: JsonObject, missing: MissingCandle | None
 ) -> HealthStatus:
-    """Raise heartbeat severity and preserve any existing degradation metadata."""
-    if missing is None:
+    """Flag overdue candles on a healthy heartbeat with no degradation metadata."""
+    if missing is None or status != HealthStatusEnum.HEALTHY:
         return status
-    if not (meta.get(DEGRADED_CODE_META_KEY) or meta.get(DEGRADED_REASON_META_KEY)):
-        meta[DEGRADED_CODE_META_KEY] = DEGRADED_MISSING_CLOSED_CANDLE
-        meta[DEGRADED_REASON_META_KEY] = missing.reason
-    return HealthStatusEnum.WARNING if status == HealthStatusEnum.HEALTHY else status
+    if DEGRADED_CODE_META_KEY in meta or DEGRADED_REASON_META_KEY in meta:
+        return status
+    meta[DEGRADED_CODE_META_KEY] = DEGRADED_MISSING_CLOSED_CANDLE
+    meta[DEGRADED_REASON_META_KEY] = missing.reason
+    return HealthStatusEnum.WARNING
 
 
 class StrategyHealthMonitor:
