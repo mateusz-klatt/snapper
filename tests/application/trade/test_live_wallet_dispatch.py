@@ -4,23 +4,27 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import delete
 from sqlalchemy import select
 
+from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
+from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
 from tests.application.trade.test_live_wallet_admission import _dispatch
 from tests.application.trade.test_live_wallet_admission import _sweep_executor
-from tests.application.trade.test_live_wallet_admission import wallet_case as wallet_case
-from tests.application.trade.test_live_wallet_admission import wallet_clock as wallet_clock
+
+wallet_case = wallet_tests.wallet_case
+wallet_clock = wallet_tests.wallet_clock
 
 
 async def test_absence_before_claim_cannot_reject_a_later_send(
@@ -229,7 +233,7 @@ async def test_stale_replay_requires_an_unclaimed_reservation(
             await wallet_case.gate().submit(request)
     else:
         monkeypatch.setattr(
-            LiveWalletStore, "has_claimable_reservation", AsyncMock(side_effect=OSError)
+            live_wallet_reconciliation, "LiveWalletStore", MagicMock(side_effect=OSError)
         )
     lookup.side_effect = None
     lookup.return_value = None
