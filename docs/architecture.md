@@ -1467,14 +1467,19 @@ supplies the missing minutes and uses the same running-strategy cache alongside
 the five configured priority symbols. Exact strategy subscriptions go ahead
 of up to five additional prefix matches, with room for fair work. Catchup
 requests stay serial and paced. During a sweep, newly known strategy symbols
-move ahead of the remaining roster. A reconnect queues a paced replay of the
-cached strategy symbols, then the sweep resumes its roster. An empty cache
-leaves the replay pending while the sweep keeps moving. Reconnects during a
-replay coalesce, and the sweep advances the roster before another replay.
-One follow-up full sweep revisits symbols already passed before a reconnect.
-The publisher refreshes the cache in the background every minute when needed.
-A failed read keeps the previous cache, retries after 10 seconds, and logs once
-per outage.
+move ahead of the remaining roster. A reconnect queues a paced replay whose
+requests cover the interrupted minute once it closes. Each pending replay
+can trigger one background cache refresh before the usual one-minute
+deadline. The sweep keeps moving while the minute is open, the refresh is in
+progress, or the cache is empty. A failed refresh keeps the previous cache.
+A deferred or transiently failed replay request gets one paced retry after
+the first attempts. A regular pass gives deferred or timed-out strategy
+requests one paced retry after the other selected symbols, within the same
+pass deadline. Reconnects during a replay coalesce, and the sweep advances
+the roster before another replay. One follow-up full sweep revisits symbols
+already passed before a reconnect. The publisher refreshes the cache in the
+background every minute when needed and retries failed reads after 10
+seconds, logging once per outage.
 
 Once a recovery commits, the stored row is published once on its ordinary
 candle topic if it closed less than one timeframe and less than 15 minutes ago.

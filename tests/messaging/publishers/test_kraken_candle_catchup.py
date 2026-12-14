@@ -320,6 +320,73 @@ async def test_attempt_timeout_does_not_retry_the_same_symbol_inline() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["deferred", "timeout", "transport", "shutdown"])
+async def test_regular_pass_retries_strategy_after_ordinary_slots(failure: str) -> None:
+    """Reserve regular work before giving a strategy failure one paced retry.
+
+    Given: One strategy pair and two other pairs, including a configured priority pair.
+    When: All primary requests fail and the worker may stop during retry pacing.
+    Then: The deferred or timed-out strategy pair gets one paced retry while active.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["BTC-USD", "EUR-USD", "ZZZ-USD"]
+    worker = fixture.worker(CatchupPolicy(attempt_seconds=0.005))
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: ["BTC-USD"]
+    )
+    visited: list[str] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if symbol != "BTC-USD" or failure in {"deferred", "shutdown"}:
+            raise CatchupDeferredError("live writer busy")
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        raise ConnectionError("venue unavailable")
+
+    async def pause(seconds: float) -> None:
+        assert seconds == worker._policy.sweep_spacing_seconds
+        visited.append("pause")
+        if failure == "shutdown":
+            fixture.running = False
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with patch("asyncio.sleep", side_effect=pause):
+        await worker.run_pass()
+    expected = ["BTC-USD", "EUR-USD", "ZZZ-USD"]
+    if failure != "transport":
+        expected.append("pause")
+    if failure in {"deferred", "timeout"}:
+        expected.append("BTC-USD")
+    assert visited == expected
+
+
+@pytest.mark.asyncio
+async def test_regular_pass_deadline_includes_strategy_retry_pacing() -> None:
+    """The pass deadline bounds the pause before a strategy retry.
+
+    Given: A strategy request that defers and a pacing delay beyond the pass deadline.
+    When: One regular pass runs.
+    Then: The pass expires during pacing after its first strategy attempt.
+    """
+    fixture = _Fixture()
+    worker = fixture.worker(CatchupPolicy(pass_seconds=0.01))
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: ["BTC-USD"]
+    )
+    fixture.client.get_closed_1m_candles.side_effect = CatchupDeferredError("live writer busy")
+
+    async def stall(_seconds: float) -> None:
+        await asyncio.Event().wait()
+
+    with patch("asyncio.sleep", side_effect=stall) as pause:
+        with pytest.raises(TimeoutError):
+            await worker.run_pass()
+        pause.assert_awaited_once_with(worker._policy.sweep_spacing_seconds)
+    fixture.client.get_closed_1m_candles.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_pass_deadline_propagates_without_exceeding_selected_budget() -> None:
     """The entire pass remains bounded when an individual request is slow.
 
@@ -646,6 +713,7 @@ async def test_startup_background_task_never_blocks_live_consumers() -> None:
     assert catchup._callbacks.insert_missing == publisher._insert_catchup_candle_rows
     assert catchup._callbacks.correct_zero == publisher._correct_catchup_candle_rows
     assert catchup._callbacks.strategy_priority == publisher._catchup_strategy_priority
+    assert catchup._callbacks.refresh_strategy == publisher._refresh_catchup_strategy_symbols
     publisher._suspend_candle_synthesis_across_break()
     publisher._exchange_client.reset_trade_candle_epoch.assert_called_once()
 
@@ -2666,6 +2734,10 @@ class _SweepClock:
         """Return the business instant used for the attempt's closed-minute horizon."""
         return NOW + timedelta(seconds=self.elapsed)
 
+    def fast_now(self) -> datetime:
+        """Close a business minute at every default paced step."""
+        return NOW + timedelta(seconds=self.elapsed * 20)
+
     async def pause(self, seconds: float) -> None:
         """Advance time without sleeping."""
         self.elapsed += seconds
@@ -2677,8 +2749,8 @@ async def test_break_refetches_ten_strategy_symbols_and_runs_a_followup_sweep() 
 
     Given: The sweep has already visited all ten strategy symbols and starts ordinary work.
     When: A reconnect requests a sweep while the first ordinary request is in flight.
-    Then: The last strategy refetch is request 13 after the break, including a regular
-        pass, and the next full sweep revisits the ordinary symbols too.
+    Then: All strategy refetches include the interrupted minute at 21:36, and
+        the next full sweep revisits the ordinary symbols too.
     """
     fixture = _Fixture()
     strategy = [f"STR{i:02}-USD" for i in range(10)]
@@ -2691,19 +2763,24 @@ async def test_break_refetches_ten_strategy_symbols_and_runs_a_followup_sweep() 
     )
     visited: list[str] = []
     times: list[float] = []
+    ends: list[datetime] = []
+    sweep_ends: list[int] = []
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         visited.append(symbol)
         times.append(clock.elapsed)
+        ends.append(end)
         if len(visited) == 14:
             worker.request()
         return []
 
     async def pause(seconds: float) -> None:
         await clock.pause(seconds)
-        if seconds == worker._policy.minimum_spacing_seconds and not worker._sweep_requested:
-            fixture.running = False
-            worker._requested.set()
+        if seconds == worker._policy.minimum_spacing_seconds:
+            sweep_ends.append(len(visited))
+            if not worker._sweep_requested:
+                fixture.running = False
+                worker._requested.set()
 
     fixture.client.get_closed_1m_candles.side_effect = acquire
     with (
@@ -2711,11 +2788,154 @@ async def test_break_refetches_ten_strategy_symbols_and_runs_a_followup_sweep() 
         patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
     ):
         await worker.run()
+    replay_ends = dict(zip(visited[14 : sweep_ends[0]], ends[14 : sweep_ends[0]], strict=True))
+    assert [replay_ends[symbol] for symbol in strategy] == [NOW.replace(minute=37, second=0)] * 10
     assert visited[:14] == [*strategy[:3], *strategy, ordinary[0]]
-    assert visited[14:27] == [*strategy[:8], ordinary[0], *strategy[3:5], *strategy[8:]]
-    assert times[26] - times[13] == 11 * 3
-    assert visited[27:29] == ordinary[1:]
+    assert visited[14:19] == [*ordinary[1:], ordinary[0], *strategy[3:5]]
+    assert visited[19:29] == strategy
+    assert times[19:29] == list(range(90, 120, 3))
     assert visited[29:] == [ordinary[1], *strategy[5:7], *strategy, *ordinary]
+
+
+@pytest.mark.asyncio
+async def test_replay_waits_for_pending_strategy_refresh_after_minute_close() -> None:
+    """The roster keeps moving while the reconnect refresh delivers a new strategy pair.
+
+    Given: A stale strategy cache and a refresh that is still in flight at minute close.
+    When: The next roster request allows the refresh to complete.
+    Then: The replay includes both strategy pairs and leaves the remaining roster work in order.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["A", "B", "C", "Y", "Z"]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    strategy = ["Y"]
+    release = asyncio.Event()
+    visited: list[str] = []
+
+    async def refresh() -> None:
+        await release.wait()
+        strategy.append("Z")
+
+    refresh_task = asyncio.create_task(refresh())
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        refresh_strategy=lambda: refresh_task,
+        clock=clock.fast_now,
+    )
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if symbol == "A":
+            worker.request()
+        if symbol == "B":
+            release.set()
+            await refresh_task
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    try:
+        with (
+            patch.object(worker, "run_pass", new=AsyncMock()),
+            patch("asyncio.sleep", side_effect=clock.pause),
+            patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+        ):
+            await worker.run_sweep()
+    finally:
+        release.set()
+        await refresh_task
+    assert visited == ["Y", "A", "B", "Y", "Z", "C"]
+
+
+@pytest.mark.asyncio
+async def test_break_while_waiting_at_end_of_roster_allows_followup_sweep() -> None:
+    """A later break hands a pending replay to the follow-up sweep.
+
+    Given: The sweep has exhausted the roster and is waiting for the interrupted minute to close.
+    When: Another break interrupts the following minute.
+    Then: The follow-up sweep advances its roster promptly and replays after the later minute closes.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["A", "Z"]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: ["Z"], clock=clock.now
+    )
+    visited: list[tuple[str, datetime]] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append((symbol, end))
+        if len(visited) == 2:
+            worker.request()
+        return []
+
+    async def pause(seconds: float) -> None:
+        await clock.pause(seconds)
+        if clock.elapsed == 30:
+            worker.request()
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run_sweep()
+        assert clock.elapsed == 30
+        assert [symbol for symbol, _ in visited] == ["Z", "A"]
+        await worker.run_sweep()
+    assert [symbol for symbol, _ in visited] == ["Z", "A", "Z", "A", "Z"]
+    assert visited[-1][1] == NOW.replace(minute=37, second=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "retried"),
+    [(CatchupDeferredError, True), (ConnectionError, True), (ValueError, False)],
+)
+async def test_strategy_replay_bounds_retries_with_default_priority_symbols(
+    failure: type[Exception], retried: bool
+) -> None:
+    """A strategy replay gives transient failures at most one extra paced attempt.
+
+    Given: The default priority symbols include a strategy input, alongside another strategy input.
+    When: A break interrupts the roster and the configured strategy input fails on each replay.
+    Then: Both strategy inputs are attempted, a retryable failure gets one extra
+        attempt, and the sweep visits the other configured symbols in roster order.
+    """
+    fixture = _Fixture()
+    worker = fixture.worker()
+    configured = worker._policy.priority_symbols
+    first, second = configured[0], "ZZZ-USD"
+    fixture.symbols = [*configured, "A", "B", second]
+    clock = _SweepClock()
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: [first, second],
+        clock=clock.fast_now,
+    )
+    visited: list[str] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if symbol == "A":
+            worker.request()
+        if symbol == first and len(visited) > 3:
+            raise failure("replay attempt failed")
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=clock.pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run_sweep()
+    retries = [first] if retried else []
+    assert visited == [first, second, "A", first, second, *retries, "B", *sorted(configured[1:])]
+    assert clock.elapsed == (len(visited) + 1) * 3
 
 
 @pytest.mark.asyncio
@@ -2733,7 +2953,9 @@ async def test_repeated_sweep_breaks_coalesce_without_stalling_the_roster(shutdo
     worker = fixture.worker()
     clock = _SweepClock()
     worker._callbacks = replace(
-        worker._callbacks, strategy_priority=lambda _symbols, _configured: strategy
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        clock=clock.fast_now,
     )
     visited: list[str] = []
 
@@ -2753,18 +2975,20 @@ async def test_repeated_sweep_breaks_coalesce_without_stalling_the_roster(shutdo
         patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
     ):
         await worker.run_sweep()
-    expected = ["Y", "Z", "A", "Y", "Z", "B", "Y", "Z", "C", "Y", "Z", "D"]
+    expected = ["Y", "Z", "A", "Y", "Z", "B", "Y", "Z", "C", "Y", "Z", "D", "Y", "Z"]
     assert visited == (expected[:4] if shutdown else expected)
     assert clock.elapsed == (len(visited) + 1) * 3
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reconnect", [False, True])
-async def test_sweep_promotes_strategy_symbols_learned_mid_sweep(reconnect: bool) -> None:
+@pytest.mark.parametrize(("reconnect", "learned"), [(False, True), (True, True), (True, False)])
+async def test_sweep_promotes_strategy_symbols_learned_mid_sweep(
+    reconnect: bool, learned: bool
+) -> None:
     """A sweep uses new cache results as soon as they become available.
 
     Given: An unresolved strategy lookup during a sweep, with or without a reconnect.
-    When: The cache learns one visited and one unvisited strategy symbol.
+    When: The cache may learn one visited and one unvisited strategy symbol.
     Then: The unvisited symbol moves up and a reconnect also refetches the visited one.
     """
     fixture = _Fixture()
@@ -2773,13 +2997,15 @@ async def test_sweep_promotes_strategy_symbols_learned_mid_sweep(reconnect: bool
     clock = _SweepClock()
     strategy: list[str] = []
     worker._callbacks = replace(
-        worker._callbacks, strategy_priority=lambda _symbols, _configured: strategy
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        clock=clock.fast_now,
     )
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         if symbol == "A" and reconnect and not strategy:
             worker.request()
-        if symbol == "B":
+        if symbol == "B" and learned:
             strategy.extend(("A", "Z"))
         return []
 
@@ -2791,6 +3017,9 @@ async def test_sweep_promotes_strategy_symbols_learned_mid_sweep(reconnect: bool
     ):
         await worker.run_sweep()
     calls = fixture.client.get_closed_1m_candles.await_args_list
+    if not learned:
+        assert [call.args[0] for call in calls] == fixture.symbols
+        return
     expected = ["A", "B", "A", "Z", "C"] if reconnect else ["A", "B", "Z", "C"]
     assert [call.args[0] for call in calls] == expected
     assert calls[-2].args[2] - calls[-2].args[1] == timedelta(minutes=719)
