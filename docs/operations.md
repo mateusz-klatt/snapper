@@ -611,9 +611,19 @@ the process* (request timeout, connection reset, gateway 5xx, or an
 unparseable success body) where the adapter can establish that timing.
 On Kraken Spot, once the executor owns the committed send claim it must
 verify every failure whose outcome remains unproven. This includes
-`ccxt.AuthenticationError`, `ccxt.AccountSuspended`, `ccxt.RestrictedLocation`,
-`ccxt.NotSupported`, unexpected SDK errors and failures decoding the reply.
+`ccxt.RestrictedLocation`, `ccxt.NotSupported`, unexpected SDK errors,
+deadline expiry and failures decoding the reply.
 A local refusal on a competing delivery cannot reject the claimed order.
+
+Kraken Spot rejects an AddOrder request with an invalid key, invalid
+session or locked user before placement. CCXT maps these replies to
+`AuthenticationError` or its `AccountSuspended` subclass. The executor
+rejects the claimed order immediately because those replies establish
+refusal and the same credentials can prevent a verification lookup.
+The native Kraken SDK also reports explicit refusals for invalid arguments,
+prices, order limits, insufficient funds or margin, permissions, credentials,
+market restrictions and rate limits. These refusals release the reservation
+without waiting for a venue lookup.
 
 The executor checks the venue up to three times by client id
 (`cl_ord_id` on Kraken Spot via open+closed orders, `cliOrdId` on
@@ -654,8 +664,8 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   send claim, the executor must close the unsent reservation under the wallet
   fence. If that fails, reconciliation decides the outcome. The wallet recognizes
   the CCXT exception families `BadRequest`, `InvalidOrder`, `InsufficientFunds`,
-  `PermissionDenied` and `RateLimitExceeded` as definitive. A bare
-  `ccxt.ExchangeError` still requires verification.
+  `AuthenticationError` (including `PermissionDenied`) and `RateLimitExceeded`
+  as definitive. A bare `ccxt.ExchangeError` still requires verification.
   A breaker-open refusal additionally lands a durable terminal
   disposition before its REJECTED — a venue event recording the
   refusal plus the command row moved to FAILED — and publishes the
@@ -916,10 +926,17 @@ the wallet fence and discards the absence count if eligibility changed.
 A young dispatch or unavailable ledger cannot contribute an absence.
 The executor allows one second for a rejection publish while holding
 the fence. A timeout leaves the order unresolved for verification.
+After a confirmed publish, the executor commits `order_rejected` in the
+same transaction that checked for acceptance. A waiting adopter therefore
+records a later event ID, preserving the publication order during replay.
 
 For a discovered Kraken order, the executor commits the acceptance event
 and the claimed order's venue ID under the same wallet fence before
-publishing ACCEPTED. Reconciliation retries a failed write. Both absence
+publishing ACCEPTED. If the write fails, the executor publishes UNKNOWN
+unless it already did so. This holds the engine guard through the usual
+60-second timeout. Reconciliation retries the write and any unconfirmed
+UNKNOWN. Once the write commits, it retries delivery of the deferred
+ACCEPTED until confirmed. Both absence
 verification and settlement honor an earlier release's `order_accepted`
 event even if it is the only evidence of acceptance.
 

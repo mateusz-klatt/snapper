@@ -112,10 +112,12 @@ from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedEr
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import _wallet_order_leverage
+from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import OrderCancelData
+from snapper.messaging.schemas.data import OrderRequestData
 from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
 from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
 from tests.helpers.kraken_account import ACCOUNT_A
@@ -509,51 +511,98 @@ async def test_two_principals_share_the_postgresql_wallet_fence(
         await test_two_principals_share_one_database_fence(case)
 
 
+async def _expired_order(wallet_case: WalletCase) -> OrderRequestData:
+    """Create a lost acknowledgement with an expired claim and no stored venue ID."""
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    _Clock.offset = timedelta(minutes=3)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    return order_request_from_command(command)
+
+
+async def _wait_for_adoption_lock(case: WalletCase, adoption: asyncio.Task[None]) -> None:
+    """Observe the adopter waiting for the verifier's PostgreSQL advisory lock."""
+    waiting = text(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+        "AND classid = CAST(hashtext('execution_fence') AS oid) "
+        "AND objid = CAST(hashtext(:wallet) AS oid) AND NOT granted)"
+    )
+    async with asyncio.timeout(5), case.primary.session() as observer:
+        while not adoption.done():
+            if await observer.scalar(waiting, {"wallet": case.credential.wallet_public_id}):
+                return
+            await asyncio.sleep(0.02)
+    pytest.fail("Adoption bypassed the wallet fence")
+
+
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+@pytest.mark.parametrize("path", ["ambiguous", "dispatched"])
 async def test_postgresql_adoption_serializes_with_absence_guard(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     """Serialize a rival's acceptance against an active absence decision.
 
     Given: Two independent PostgreSQL engines and an expired send.
-    When: A rival finalizes acceptance while the absence guard owns the fence.
-    Then: Acceptance waits for the guard, commits and blocks any later rejection.
+    When: A rival waits to adopt during REJECTED and runs first after the fence opens.
+    Then: The durable rejection precedes acceptance in the same order as publication.
     """
     async with _postgresql_case(monkeypatch) as case:
-        await case.observation("0")
-        request = case.request(0.1)
-        await _dispatch(case, request, 300, 290)
-        case.venue.create_order.side_effect = TimeoutError
-        with pytest.raises(TimeoutError):
-            await case.gate().submit(request)
-        _Clock.offset = timedelta(minutes=3)
-        cid = request.client_order_id
-        command = await case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
-        assert command is not None
-        order = order_request_from_command(command)
-        executor, _, publish = _sweep_executor(case, monkeypatch, ttl=30.0)
-        executor.repository = case.rival
-        waiting = text(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
-            "AND classid = CAST(hashtext('execution_fence') AS oid) "
-            "AND objid = CAST(hashtext(:wallet) AS oid) AND NOT granted)"
-        )
-        async with asyncio.TaskGroup() as tasks, case.gate().guard_absence(cid) as eligible:
-            assert eligible
+        order = await _expired_order(case)
+        cid = order.client_order_id
+        verifier, lookup, publish = _sweep_executor(case, monkeypatch, ttl=30.0)
+        lookup.side_effect = None
+        lookup.return_value = None
+        rival = _wallet_executor(case)
+        rival.repository = case.rival
+        accepted = AsyncMock(return_value=True)
+        monkeypatch.setattr(rival, "_publish_order_status", accepted)
+        monkeypatch.setattr("snapper.messaging.executors.kraken._ABSENCE_PUBLISH_TIMEOUT_S", 6.0)
+        writer = case.primary.live_wallet_writer
+        adoptions: list[asyncio.Task[None]] = []
+
+        @contextlib.asynccontextmanager
+        async def yield_to_adopter(wallet_id: str) -> AsyncIterator[AsyncSession]:
+            """Let the waiting writer finish before any unfenced follow-up work."""
+            async with writer(wallet_id) as session:
+                yield session
+            await asyncio.gather(*adoptions)
+
+        async def reject(frame: OrderRequestData, event: OrderEventEnum) -> bool:
+            """Queue a competing acceptance during the final negative decision."""
+            assert frame.client_order_id == cid and event == OrderEventEnum.REJECTED
             adoption = tasks.create_task(
-                executor._finalize_accepted_submit(order, "OLATE", adopted=True)
+                rival._finalize_accepted_submit(order, "OLATE", adopted=True)
             )
-            blocked = False
-            async with asyncio.timeout(5), case.primary.session() as observer:
-                while not adoption.done():
-                    if await observer.scalar(waiting, {"wallet": case.credential.wallet_public_id}):
-                        blocked = True
-                        break
-                    await asyncio.sleep(0.02)
-            publish.assert_not_awaited()
-        assert blocked
+            adoptions.append(adoption)
+            await _wait_for_adoption_lock(case, adoption)
+            accepted.assert_not_awaited()
+            return True
+
+        monkeypatch.setattr(case.primary, "live_wallet_writer", yield_to_adopter)
+        publish.side_effect = reject
+        async with asyncio.TaskGroup() as tasks:
+            if path == "ambiguous":
+                monkeypatch.setattr(verifier, "_ambiguous_verify_delays", lambda _: (0, 0))
+                pending = PendingOrderState(request=order, submit_ambiguous=True)
+                verifier.pending_orders[cid] = pending
+                assert await verifier._verify_ambiguous_submit(order, pending, None)
+            else:
+                await verifier._verify_unresolved_dispatched(set())
+                await verifier._verify_unresolved_dispatched(set())
+        assert lookup.await_count == 2
         publish.assert_awaited_once()
+        accepted.assert_awaited_once_with(order, OrderEventEnum.ACCEPTED, "OLATE", reason="adopted")
         assert await case.venue_id(cid) == "OLATE"
+        events = await case.primary.get_order_lifecycle_events([cid])
+        assert [row["event_type"] for row in events] == ["order_rejected", "order_accepted"]
+        assert events[0]["id"] < events[1]["id"]
         async with case.gate().guard_absence(cid) as eligible:
             assert not eligible
 

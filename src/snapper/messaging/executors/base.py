@@ -34,6 +34,7 @@ import httpx
 import zmq
 import zmq.asyncio
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
@@ -359,6 +360,8 @@ _DISPATCHED_VERIFY_PER_CYCLE_MAX = 3
 Same budget rationale as ``_AMBIGUOUS_VERIFY_PER_CYCLE_MAX``: each
 verification is one bounded venue lookup, and index rotation
 (``_dispatched_rotation_offset``) guarantees tail progress."""
+
+type AbsenceRecorder = Callable[[RecordVenueEventParams], Awaitable[None]]
 
 _DISPATCHED_VERIFY_MIN_AGE_S = 120.0
 """Minimum command age before the dispatched-verification sweep acts.
@@ -2744,8 +2747,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ambiguous = AmbiguousOrderSubmitError(
                 order.client_order_id,
                 order.instrument,
-                f"Kraken placement unconfirmed after send claim ({type(error).__name__})",
+                f"Kraken placement unconfirmed after send claim ({type(error).__name__}): {error}",
             )
+            ambiguous.__cause__ = error
             await self._handle_ambiguous_submit(order, ambiguous)
             return
         if isinstance(error, TradeCommandMaterialUnavailableError):
@@ -2795,7 +2799,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "instrument": order.instrument,
                 "client_order_id": order.client_order_id,
                 "side": order.side,
-                "error": str(error),
+                "error": str(error)[:512],
                 "strategy_tag": order.strategy_tag,
             }
         )
@@ -3280,13 +3284,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"{exchange_order_id} but the order_accepted venue event failed to "
                 f"persist — order is LIVE; recon will retry the durable write"
             )
-            self._unhealed_accept_events[order.client_order_id] = accept_event
             defer = self._uses_kraken_wallet()
             pending = self.pending_orders.get(order.client_order_id)
-            if pending is not None:
-                pending.accept_event_pending = True
-                if defer:
-                    pending.deferred_wallet_acceptance = "adopted" if adopted else "ordinary"
+            try:
+                if pending is not None:
+                    pending.accept_event_pending = True
+                    if defer:
+                        pending.deferred_wallet_acceptance = "adopted" if adopted else "ordinary"
+                        await self._publish_unknown_until_confirmed(order, pending, exchange_name)
+            finally:
+                self._unhealed_accept_events[order.client_order_id] = accept_event
         if flush_orphans:
             self._try_process_orphaned(exchange_order_id, order.client_order_id)
         if not defer:
@@ -3294,8 +3301,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     async def _publish_accepted_submit(
         self, order: OrderRequestData, exchange_order_id: str, *, adopted: bool
-    ) -> None:
-        """Publish the acceptance and retry a failed engine re-arm on reconciliation."""
+    ) -> bool:
+        """Report delivery of ACCEPTED and queue any failed adoption re-arm."""
         exchange_name = self._get_exchange_name()
         published = await self._publish_order_status(
             order,
@@ -3316,6 +3323,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Order {order.client_order_id} "
             f"accepted as {exchange_order_id}, waiting for execution"
         )
+        return published
 
     async def _verify_ambiguous_submit(
         self,
@@ -3422,18 +3430,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 continue
             if previous_absence and await self._refuse_inconsistent_command_material(order):
                 return False
-            async with self._absence_guard(order) as eligible:
-                if not previous_absence or not eligible:
-                    previous_absence = eligible
+            async with self._absence_guard(order) as record:
+                if not previous_absence or record is None:
+                    previous_absence = record is not None
                     continue
-                published = await self._publish_absence_rejection(order)
-            return await self._finish_ambiguous_rejection(order, error, published)
+                return await self._finish_ambiguous_rejection(order, error, record)
         return False
 
-    def _absence_guard(self, order: OrderRequestData) -> AbstractAsyncContextManager[bool]:
-        """Allow a negative lookup directly on venues without wallet claims."""
+    def _absence_guard(
+        self, order: OrderRequestData
+    ) -> AbstractAsyncContextManager[AbsenceRecorder | None]:
+        """Use the ordinary event writer on venues without wallet claims."""
         del order
-        return nullcontext(True)
+        return nullcontext(self._record_venue_event)
 
     async def _publish_absence_rejection(self, order: OrderRequestData) -> bool:
         """Publish after the last authoritative check, while the guard is held."""
@@ -3445,14 +3454,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return True
 
     async def _finish_ambiguous_rejection(
-        self, order: OrderRequestData, error: AmbiguousOrderSubmitError | None, published: bool
+        self,
+        order: OrderRequestData,
+        error: AmbiguousOrderSubmitError | None,
+        record: AbsenceRecorder,
     ) -> bool:
-        """Record an authoritative rejection after the publication fence is released.
+        """Publish and commit the authoritative rejection before releasing the guard.
 
         Args:
             order: Original request retained by the parked ambiguous entry.
             error: Original submit failure, or None during later reconciliation.
-            published: Whether the engine was notified of the verified rejection.
+            record: Event writer valid for this guarded decision.
 
         Returns:
             True after terminal publication, durable recording and pending removal;
@@ -3463,7 +3475,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Order {order.client_order_id} verified ABSENT "
             f"on venue (2 consecutive authoritative answers) — safe to reject"
         )
-        if not published:
+        if not await self._publish_absence_rejection(order):
             logger.warning(
                 f"[{exchange_name}] REJECTED publish for "
                 f"{order.client_order_id} failed - entry stays parked for "
@@ -3472,7 +3484,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"strand that guard forever)"
             )
             return False
-        await self._record_venue_event(
+        await record(
             {
                 "event_type": "order_rejected",
                 "exchange_name": exchange_name,
@@ -3694,7 +3706,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     "instrument": order.instrument,
                     "client_order_id": order.client_order_id,
                     "side": order.side,
-                    "error": str(error),
+                    "error": str(error)[:512],
                     "strategy_tag": order.strategy_tag,
                 }
             )
@@ -4694,7 +4706,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return False
         return True
 
-    async def _record_venue_event(self, params: RecordVenueEventParams) -> None:
+    async def _record_venue_event(
+        self, params: RecordVenueEventParams, *, rejection_session: AsyncSession | None = None
+    ) -> None:
         """Write a VenueEvent row to DB if repository supports it.
 
         Silent no-op if repository is not an SQLAlchemyRepository
@@ -4707,6 +4721,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             params: Event data including event_type, exchange_name, instrument,
                 and optional fill/error fields.
+            rejection_session: Commit a confirmed rejection in its wallet guard's transaction.
         """
         if not isinstance(self.repository, SQLAlchemyRepository):
             return
@@ -4714,7 +4729,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if row is None:
             return
         try:
-            if row["event_type"] == "order_accepted" and self._uses_kraken_wallet():
+            if rejection_session is not None:
+                await self.repository.insert_venue_event_in_transaction(rejection_session, row)
+                await rejection_session.commit()
+            elif row["event_type"] == "order_accepted" and self._uses_kraken_wallet():
                 await LiveWalletStore.record_acceptance(self.repository, row)
             else:
                 await self.repository.insert_venue_event(row)
@@ -7348,8 +7366,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
     ) -> None:
         """Advance absence evidence and optionally reject an unresolved command."""
-        async with self._absence_guard(order) as eligible:
-            if not eligible:
+        async with self._absence_guard(order) as record:
+            if record is None:
                 self._dispatched_absence_counts.pop(cid, None)
                 return
             count = self._dispatched_absence_counts.get(cid, 0) + 1
@@ -7372,8 +7390,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"required"
                 )
                 return
-            published = await self._publish_absence_rejection(order)
-        if not published:
+            await self._finish_dispatched_rejection(cmd, order, record)
+
+    async def _finish_dispatched_rejection(
+        self, cmd: TradeCommandRow, order: OrderRequestData, record: AbsenceRecorder
+    ) -> None:
+        """Retain the absence count until both publication and guarded persistence succeed."""
+        cid = cmd["client_order_id"]
+        exchange_name = self._get_exchange_name()
+        if not await self._publish_absence_rejection(order):
             logger.warning(
                 f"[{exchange_name}] Recon: REJECTED publish failed for {cid} — keeping "
                 f"absence state and retrying next cycle (a terminal event before a "
@@ -7381,7 +7406,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
         try:
-            await self._record_venue_event(
+            await record(
                 {
                     "event_type": "order_rejected",
                     "exchange_name": exchange_name,
@@ -7420,7 +7445,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         timeout-after-commit race used to produce known-benign
         duplicate accept rows): an existing row heals without writing.
         Failure of the probe or the write keeps the event queued for
-        the next cycle.
+        the next cycle. An ordinary deferred acceptance must also clear
+        the engine's UNKNOWN guard. Keep retrying its idempotent write
+        and publish until confirmed. Adoptions have a separate publish retry.
 
         Args:
             client_order_id: Key into ``_unhealed_accept_events``.
@@ -7442,17 +7469,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Recon: order_accepted venue event still failing "
                 f"for {client_order_id} — retrying next cycle"
             )
+            pending = self.pending_orders.get(client_order_id)
+            if pending is not None and pending.deferred_wallet_acceptance is not None:
+                await self._publish_unknown_until_confirmed(pending.request, pending, exchange_name)
             return
-        self._unhealed_accept_events.pop(client_order_id, None)
         pending = self.pending_orders.get(client_order_id)
         if pending is not None:
             pending.accept_event_pending = False
             deferred = pending.deferred_wallet_acceptance
             if deferred is not None and pending.exchange_order_id:
-                pending.deferred_wallet_acceptance = None
-                await self._publish_accepted_submit(
+                published = await self._publish_accepted_submit(
                     pending.request, pending.exchange_order_id, adopted=deferred == "adopted"
                 )
+                if not published and deferred == "ordinary":
+                    return
+                pending.deferred_wallet_acceptance = None
+        self._unhealed_accept_events.pop(client_order_id, None)
         if already_durable:
             logger.info(
                 f"[{exchange_name}] Recon: order_accepted for {client_order_id} was "

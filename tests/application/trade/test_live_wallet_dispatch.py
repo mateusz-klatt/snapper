@@ -11,6 +11,7 @@ from uuid import uuid7
 
 import ccxt
 import pytest
+from kraken import exceptions as sdk
 from loguru import logger
 from sqlalchemy import delete
 from sqlalchemy import select
@@ -48,6 +49,7 @@ from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
 from tests.application.trade.test_live_wallet_admission import _dispatch
+from tests.application.trade.test_live_wallet_admission import _expired_order
 from tests.application.trade.test_live_wallet_admission import _rotate_credential
 from tests.application.trade.test_live_wallet_admission import _sweep_executor
 from tests.helpers.kraken_account import ACCOUNT_B
@@ -87,9 +89,33 @@ async def test_local_rejection_requires_unsent_proof(
     assert await wallet_case.primary.get_order_lifecycle_events([cid]) == []
 
 
-@pytest.mark.parametrize("reason", ["venue", "wire"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OrderNotionalWireBoundError,
+        ccxt.InvalidOrder,
+        ccxt.AuthenticationError,
+        ccxt.AccountSuspended,
+        sdk.KrakenInsufficientFundsError,
+        sdk.KrakenOrderMinimumNotMetError,
+        sdk.KrakenInvalidOrderError,
+        sdk.KrakenInvalidArgumentsError,
+        sdk.KrakenInvalidPriceError,
+        sdk.KrakenPermissionDeniedError,
+        sdk.KrakenRateLimitExceededError,
+        sdk.KrakenInvalidAPIKeyError,
+        sdk.KrakenInvalidNonceError,
+        sdk.KrakenInvalidSignatureError,
+        sdk.KrakenInsufficientMarginError,
+        sdk.KrakenCostMinimumNotMetError,
+        sdk.KrakenTickSizeInvalidCheckError,
+        sdk.KrakenOrderLimitsExceededError,
+        sdk.KrakenMarketInOnlyCancelModeError,
+        sdk.KrakenApiLimitExceededError,
+    ],
+)
 async def test_definitive_refusal_of_own_claim_still_rejects(
-    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reason: str
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
 ) -> None:
     """Preserve definitive refusals from the executor that owns the claim.
 
@@ -103,32 +129,39 @@ async def test_definitive_refusal_of_own_claim_still_rejects(
     cid = request.client_order_id
     command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
     assert command is not None
-    executor, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
     executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
     monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
-    wallet_case.venue.create_order.side_effect = (
-        ccxt.InvalidOrder("rejected")
-        if reason == "venue"
-        else OrderNotionalWireBoundError("bounds")
-    )
+    monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0, 0))
+    detail = "rejected" * 100 if failure is sdk.KrakenInsufficientFundsError else "rejected"
+    refusal = failure(detail)
+    wallet_case.venue.create_order.side_effect = refusal
     await executor._process_order(order_request_from_command(command))
+    lookup.assert_not_awaited()
     assert await wallet_case.facts(cid) == {"started", "closed"}
     assert [call.args[1] for call in publish.await_args_list] == [
         OrderEventEnum.SUBMITTED,
         OrderEventEnum.REJECTED,
     ]
     events = await wallet_case.primary.get_order_lifecycle_events([cid])
-    expected = "order_rejected" if reason == "venue" else "order_interlock_blocked"
+    expected = (
+        "order_interlock_blocked" if failure is OrderNotionalWireBoundError else "order_rejected"
+    )
     assert [entry["event_type"] for entry in events] == [expected]
+    if expected == "order_rejected":
+        assert events[0]["error"] == str(refusal)[:512]
 
 
 @pytest.mark.parametrize(
     "failure",
     [
-        ccxt.AuthenticationError,
-        ccxt.AccountSuspended,
+        ccxt.BadResponse,
+        ccxt.NullResponse,
+        ccxt.ExchangeError,
         ccxt.RestrictedLocation,
         ccxt.NotSupported,
+        sdk.KrakenServiceUnavailableError,
+        sdk.KrakenDeadlineElapsedError,
         RuntimeError,
         ValueError,
     ],
@@ -152,7 +185,10 @@ async def test_unproven_failure_after_claim_parks_unknown(
     executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
     monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
     monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0, 0))
-    wallet_case.venue.create_order.side_effect = failure("unproven submit")
+    original = failure("unproven submit" * (50 if failure is RuntimeError else 1))
+    wallet_case.venue.create_order.side_effect = original
+    handle = AsyncMock(wraps=executor._handle_ambiguous_submit)
+    monkeypatch.setattr(executor, "_handle_ambiguous_submit", handle)
     await executor._process_order(order_request_from_command(command))
     assert await wallet_case.facts(cid) == {"started"}
     assert [call.args[1] for call in publish.await_args_list] == [
@@ -164,6 +200,12 @@ async def test_unproven_failure_after_claim_parks_unknown(
     assert executor.pending_orders[cid].unknown_published
     events = await wallet_case.primary.get_order_lifecycle_events([cid])
     assert [entry["event_type"] for entry in events] == ["order_submit_unknown"]
+    assert handle.await_args is not None
+    ambiguous = handle.await_args.args[1]
+    assert isinstance(ambiguous, AmbiguousOrderSubmitError)
+    assert ambiguous.__cause__ is original
+    assert str(original) in str(ambiguous)
+    assert events[0]["error"] == str(ambiguous)[:512]
     wallet_case.venue.create_order.assert_awaited_once()
 
 
@@ -234,27 +276,9 @@ async def test_fresh_refusal_cannot_reject_another_executors_claim(
     lookup.assert_not_awaited()
 
 
-async def _expired_order(wallet_case: WalletCase) -> OrderRequestData:
-    """Create a lost acknowledgement with an expired claim and no stored venue ID."""
-    await wallet_case.observation("0")
-    request = wallet_case.request(0.1)
-    await _dispatch(wallet_case, request, 300, 290)
-    wallet_case.venue.create_order.side_effect = TimeoutError
-    with pytest.raises(TimeoutError):
-        await wallet_case.gate().submit(request)
-    _Clock.offset = timedelta(minutes=3)
-    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
-        request.client_order_id, "kraken"
-    )
-    assert command is not None
-    return order_request_from_command(command)
-
-
-async def _adopt_live_order(executor: KrakenOrderExecutor, order: OrderRequestData) -> None:
-    """Run the actual positive lookup disposition for a parked ambiguous order."""
-    pending = PendingOrderState(request=order, submit_ambiguous=True)
-    executor.pending_orders[order.client_order_id] = pending
-    snapshot = ExchangeOrderSnapshot(
+def _live_snapshot(order: OrderRequestData) -> ExchangeOrderSnapshot:
+    """Return a live order discovered by client ID after the submit reply was lost."""
+    return ExchangeOrderSnapshot(
         id="OLATE",
         client_order_id=order.client_order_id,
         symbol=order.instrument,
@@ -267,7 +291,84 @@ async def _adopt_live_order(executor: KrakenOrderExecutor, order: OrderRequestDa
         price=100.0,
         timestamp=datetime.now(UTC),
     )
-    await executor._adopt_found_order(order, pending, snapshot)
+
+
+async def _adopt_live_order(executor: KrakenOrderExecutor, order: OrderRequestData) -> None:
+    """Run the actual positive lookup disposition for an already parked UNKNOWN."""
+    pending = PendingOrderState(request=order, submit_ambiguous=True, unknown_published=True)
+    executor.pending_orders[order.client_order_id] = pending
+    await executor._adopt_found_order(order, pending, _live_snapshot(order))
+
+
+async def test_deferred_ordinary_acceptance_retries_after_unknown(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Release an ordinary submission's UNKNOWN guard even if the first ACCEPTED send fails.
+
+    Given: A venue ID and a wallet writer outage during ordinary acceptance.
+    When: UNKNOWN lands but the first ACCEPTED publication fails after the write recovers.
+    Then: Reconciliation retries the ordinary acceptance without another durable event.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    executor, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    executor.pending_orders[cid] = PendingOrderState(request=order, exchange_order_id="OLATE")
+    with monkeypatch.context() as patch:
+        patch.setattr(LiveWalletStore, "record_acceptance", AsyncMock(side_effect=OSError))
+        await executor._finalize_accepted_submit(order, "OLATE")
+    publish.assert_awaited_once_with(order, OrderEventEnum.UNKNOWN)
+    publish.reset_mock()
+    publish.return_value = False
+    await executor._retry_pending_reconciliation_work()
+    assert await wallet_case.venue_id(cid) == "OLATE"
+    publish.reset_mock()
+    publish.return_value = True
+    await executor._retry_pending_reconciliation_work()
+    await executor._retry_pending_reconciliation_work()
+    publish.assert_awaited_once_with(order, OrderEventEnum.ACCEPTED, "OLATE", reason=None)
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    assert [entry["event_type"] for entry in events] == ["order_accepted"]
+
+
+@pytest.mark.parametrize("broker_outage", [False, True])
+async def test_inline_adoption_holds_unknown_until_acceptance_commits(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, broker_outage: bool
+) -> None:
+    """Keep the engine guard armed across an inline adoption write failure.
+
+    Given: The first inline lookup finds a live order before UNKNOWN was published.
+    When: The wallet write fails and the broker may also be unavailable at first.
+    Then: UNKNOWN is confirmed once before recovery publishes the durable adopted order.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    lookup.side_effect = None
+    lookup.return_value = _live_snapshot(order)
+    monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0,))
+    publish.return_value = not broker_outage
+    with monkeypatch.context() as patch:
+        patch.setattr(LiveWalletStore, "record_acceptance", AsyncMock(side_effect=OSError))
+        await executor._handle_ambiguous_submit(
+            order, AmbiguousOrderSubmitError(cid, order.instrument, "lost reply")
+        )
+        pending = executor.pending_orders[cid]
+        assert pending.deferred_wallet_acceptance == "adopted"
+        assert pending.unknown_published is not broker_outage
+        assert publish.await_count == (3 if broker_outage else 1)
+        assert all(call.args[1] == OrderEventEnum.UNKNOWN for call in publish.await_args_list)
+        publish.reset_mock()
+        publish.return_value = True
+        await executor._retry_pending_reconciliation_work()
+        await executor._retry_pending_reconciliation_work()
+        assert pending.unknown_published
+        assert publish.await_count == int(broker_outage)
+        assert await wallet_case.venue_id(cid) is None
+    publish.reset_mock()
+    await executor._retry_pending_reconciliation_work()
+    publish.assert_awaited_once_with(order, OrderEventEnum.ACCEPTED, "OLATE", reason="adopted")
+    assert await wallet_case.venue_id(cid) == "OLATE"
+    lookup.assert_awaited_once()
 
 
 @pytest.mark.parametrize("path", ["ambiguous", "dispatched"])

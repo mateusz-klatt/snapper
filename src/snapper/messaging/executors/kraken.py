@@ -26,11 +26,12 @@ client is created.
 """
 
 import asyncio
-from contextlib import AbstractAsyncContextManager
-from contextlib import nullcontext
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 
 from loguru import logger
 
@@ -51,6 +52,7 @@ from snapper.data.repository import get_repository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
+from snapper.messaging.executors.base import AbsenceRecorder
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
 
@@ -208,14 +210,23 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
         return closed
 
-    def _absence_guard(self, order: OrderRequestData) -> AbstractAsyncContextManager[bool]:
-        """Fence negative evidence against concurrent acceptance after the lookup."""
+    @asynccontextmanager
+    async def _absence_guard(
+        self, order: OrderRequestData
+    ) -> AsyncIterator[AbsenceRecorder | None]:
+        """Bind the rejection writer to the transaction that ruled out acceptance."""
         if not self._uses_kraken_wallet():
-            return super()._absence_guard(order)
+            yield self._record_venue_event
+            return
         admission = self._kraken_wallet_admission(self.exchange_client)
         if admission is None:
-            return nullcontext(False)
-        return admission.guard_absence(order.client_order_id)
+            yield None
+            return
+        async with admission.guard_absence(order.client_order_id) as session:
+            if session is None:
+                yield None
+            else:
+                yield partial(self._record_venue_event, rejection_session=session)
 
     async def _publish_absence_rejection(self, order: OrderRequestData) -> bool:
         """Treat a stalled broker as an unconfirmed publish and release the fence."""

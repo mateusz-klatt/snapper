@@ -16,6 +16,7 @@ from typing import Literal
 from uuid import UUID
 
 import ccxt
+from kraken import exceptions as sdk
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +49,56 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 
 _VENUE_READ_TIMEOUT_S = 15
 _REMEMBER_TIMEOUT_S = 5
+
+_DEFINITIVE_SUBMIT_REFUSALS = (
+    CircuitBreakerOpenError,
+    KrakenOrderNotSentError,
+    OrderLimitPriceUnconfirmedError,
+    OrderNotionalWireBoundError,
+    ccxt.AuthenticationError,
+    ccxt.BadRequest,
+    ccxt.InvalidOrder,
+    ccxt.InsufficientFunds,
+    ccxt.RateLimitExceeded,
+    sdk.KrakenAuthenticationFailedError,
+    sdk.KrakenInvalidAPIKeyError,
+    sdk.KrakenInvalidSignatureError,
+    sdk.KrakenInvalidNonceError,
+    sdk.KrakenPermissionDeniedError,
+    sdk.KrakenTemporaryLockoutError,
+    sdk.KrakenApiLimitExceededError,
+    sdk.KrakenRateLimitExceededError,
+    sdk.KrakenBadRequestError,
+    sdk.KrakenRequiredArgumentMissingError,
+    sdk.KrakenInvalidArgumentsError,
+    sdk.KrakenInvalidArgumentsIndexUnavailableError,
+    sdk.KrakenInvalidArgumentsStartTimeError,
+    sdk.KrakenInvalidArgumentsExpireTimeError,
+    sdk.KrakenInvalidArgumentBelowMinError,
+    sdk.KrakenUnknownAssetPairError,
+    sdk.KrakenInvalidOrderError,
+    sdk.KrakenInvalidPriceError,
+    sdk.KrakenTickSizeInvalidCheckError,
+    sdk.KrakenOrderMinimumNotMetError,
+    sdk.KrakenCostMinimumNotMetError,
+    sdk.KrakenOrderLimitsExceededError,
+    sdk.KrakenPositionLimitExceededError,
+    sdk.KrakenCannotOpenPositionError,
+    sdk.KrakenMarginAllowedExceededError,
+    sdk.KrakenMarginLevelToLowError,
+    sdk.KrakenMarginPositionSizeExceededError,
+    sdk.KrakenInsufficientMarginError,
+    sdk.KrakenInsufficientFundsError,
+    sdk.KrakenMarketInOnlyCancelModeError,
+    sdk.KrakenMarketInOnlyPostModeError,
+)
+"""Local no-send failures and typed Kraken Spot AddOrder refusals.
+
+CCXT maps invalid key and session to AuthenticationError, and user lockout
+to its AccountSuspended subclass. Both rule out placement and may also
+prevent authenticated verification. Transport failures, deadline expiry
+and unreadable responses provide no such proof.
+"""
 _PROBE_SETTLEMENT_WAIT_S = 90
 
 
@@ -161,17 +212,7 @@ class KrakenWalletAdmission:
             placed = await self.client.create_order(
                 replace(request, amount=float(quantity), venue_deadline=deadline)
             )
-        except (
-            ccxt.BadRequest,
-            ccxt.InvalidOrder,
-            ccxt.InsufficientFunds,
-            ccxt.PermissionDenied,
-            ccxt.RateLimitExceeded,
-            CircuitBreakerOpenError,
-            KrakenOrderNotSentError,
-            OrderLimitPriceUnconfirmedError,
-            OrderNotionalWireBoundError,
-        ):
+        except _DEFINITIVE_SUBMIT_REFUSALS:
             await self._close_rejected(request.client_order_id)
             if on_definitive_refusal is not None:
                 on_definitive_refusal()
@@ -272,18 +313,19 @@ class KrakenWalletAdmission:
         return state is WalletDispatchState.CLAIM_EXPIRED
 
     @asynccontextmanager
-    async def guard_absence(self, client_id: str) -> AsyncIterator[bool]:
-        """Revalidate a negative lookup and fence the decision through publication.
+    async def guard_absence(self, client_id: str) -> AsyncIterator[AsyncSession | None]:
+        """Fence the negative lookup through publication and the rejection commit.
 
         The client caches its immutable account. Resolve it before entering the
         writer so no venue read can stall acceptance. The caller must complete
-        material proof before entry and persist the event after releasing the fence.
+        material proof before entry and commit a confirmed rejection in this
+        session so a waiting adopter receives a later venue event ID.
 
         Args:
             client_id: Previously eligible claim whose lookup returned no order.
 
         Yields:
-            Whether the original claim still permits this absence to count.
+            The guarded writer, or None when this absence cannot count.
         """
         async with AsyncExitStack() as stack:
             try:
@@ -302,7 +344,9 @@ class KrakenWalletAdmission:
                 eligible = False
             if not eligible:
                 await stack.aclose()
-            yield eligible
+                yield None
+                return
+            yield session
 
     @staticmethod
     async def _expired_claim_account(

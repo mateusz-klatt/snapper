@@ -277,10 +277,11 @@ in-flight guard, the recon loop re-verifies the order each cycle until
 resolved, and the `order_unknown` notification rule alerts the
 operator. On Kraken Spot, any failure after the wallet send claim
 requires verification unless the adapter can prove refusal. This
-includes unclassified venue errors, authentication failures with an
-uncertain outcome and responses that cannot be decoded. A discovered
-order's acceptance commits under the wallet fence before the executor
-publishes ACCEPTED.
+includes unclassified venue errors and unreadable responses. Explicit
+Kraken refusals such as invalid credentials or insufficient funds
+reject immediately. If a discovered order's acceptance cannot commit
+under the wallet fence, UNKNOWN holds the engine guard until the
+executor can publish ACCEPTED.
 
 Replayed submits of an already-evidenced `client_order_id` (outbox
 re-publishes after a crash between publish and the dispatched commit)
