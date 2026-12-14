@@ -9,6 +9,8 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy import select
 
+from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
@@ -146,3 +148,28 @@ async def test_unsent_sweep_error_preserves_open_orders_failure(
         await executor._reconcile_with_exchange_unlocked()
     assert caught.value is outage
     sweep.assert_awaited_once()
+
+
+@pytest.mark.parametrize("ttl", [0.0, 30.0])
+async def test_late_frame_skips_reads_and_submitted(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, ttl: float
+) -> None:
+    """Drop a late frame before stale lookup, submission status or wallet REST reads."""
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await _dispatch(wallet_case, request, 300, 290)
+    assert await wallet_case.gate().close_unsent(request.client_order_id)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=ttl)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    wallet_case.venue.calls.clear()
+    await executor._process_order(order_request_from_command(command))
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+    with pytest.raises(LiveSubmitRefusalError):
+        await wallet_case.gate().submit(request)
+    assert wallet_case.venue.calls == []
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert await wallet_case.facts(request.client_order_id) == {"closed"}

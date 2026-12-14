@@ -887,11 +887,19 @@ cases WARN for operator attention instead. A live Kraken Spot command whose
 wallet reservation holds no send claim is the exception. The claim commits
 before anything is sent, so the order provably never left. Once the command is
 older than 120 s and twice the TTL, counted from its dispatch, the executor
-closes the reservation and rejects the command at any age, also with the TTL
-disabled, without a venue lookup. The `order_rejected` event then carries
+closes the reservation without a venue lookup, even when the open-order read
+fails or the TTL is disabled. Rejection still requires proof of the command's
+identity, unchanged history and executor scope. A conflict leaves the command
+unresolved while returning its capacity. A proven rejection carries the error
 `dispatched command was never sent to the venue`. A frame that arrives later
-finds the reservation closed and is refused before the send. A command still in
-`created` belongs to the outbox and keeps its reservation.
+finds the reservation closed and is dropped before a venue lookup or a
+`submitted` event. A command still in `created` belongs to the outbox and
+keeps its reservation.
+
+For claimed Kraken Spot orders the executor counts absences only after the send
+deadline plus the configured settlement delay, and only without evidence of
+acceptance. A young dispatch or unavailable ledger cannot contribute an
+absence. An order found at the venue can still be adopted.
 
 When live Kraken Spot buys are refused with `live_wallet_exposure_unverifiable`,
 look for `Live wallet refuses an order` in the log. It names the balance that

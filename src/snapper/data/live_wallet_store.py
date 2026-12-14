@@ -164,6 +164,21 @@ class LiveWalletStore:
             facts[fact.client_id][fact.fact] = fact
         return {key: _reservation(row, facts[key]) for key, row in reserved.items()}
 
+    async def has_open_reservation(self, client_id: str) -> bool:
+        """Check the reservation before requesting any venue evidence.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the reservation exists and has no closing fact.
+        """
+        key = (self.wallet_id, client_id)
+        return (
+            await self.session.get(LiveWalletReservation, key) is not None
+            and await self.session.get(LiveWalletReservationFact, (*key, "closed")) is None
+        )
+
     async def has_send_claim(self, client_id: str) -> bool:
         """Look up the permanent send claim, including already closed reservations.
 

@@ -46,6 +46,7 @@ from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
 from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.schemas.data import OrderRequestData
 
 _NEVER_SENT_ERROR = "dispatched command was never sent to the venue"
 
@@ -115,6 +116,16 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         while self.running:
             await refresh_venue_evidence(repository, client, revision, datetime.now(UTC))
             await asyncio.sleep(1)
+
+    async def _process_order(self, order: OrderRequestData) -> None:
+        """Drop a late wallet frame before stale verification or a SUBMITTED event."""
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is not None and not await admission.reservation_open(order.client_order_id):
+            logger.warning(
+                "Ignoring Kraken frame without open reservation {}", order.client_order_id
+            )
+            return
+        await super()._process_order(order)
 
     async def _verify_one_dispatched_command(
         self, cmd: TradeCommandRow, *, allow_reject: bool = True, venue_available: bool = True
