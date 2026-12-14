@@ -118,13 +118,22 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             await asyncio.sleep(1)
 
     async def _process_order(self, order: OrderRequestData) -> None:
-        """Drop a late wallet frame before stale verification or a SUBMITTED event."""
+        """Drop late frames before stale verification or a SUBMITTED event.
+
+        The duplicate check still repairs interrupted interlock and breaker
+        dispositions. A negative duplicate check cannot revive a spent claim.
+        """
         admission = self._kraken_wallet_admission(self.exchange_client)
-        if admission is not None and not await admission.reservation_open(order.client_order_id):
-            logger.warning(
-                "Ignoring Kraken frame without open reservation {}", order.client_order_id
-            )
-            return
+        if admission is not None:
+            try:
+                claimable = await admission.can_claim(order.client_order_id)
+            except Exception:
+                logger.exception("Cannot verify Kraken reservation {}", order.client_order_id)
+                return
+            if not claimable:
+                await self._is_duplicate_submit(order)
+                logger.warning("Ignoring unclaimable Kraken frame {}", order.client_order_id)
+                return
         await super()._process_order(order)
 
     async def _verify_one_dispatched_command(

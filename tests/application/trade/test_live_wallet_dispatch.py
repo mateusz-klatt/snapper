@@ -26,7 +26,12 @@ from tests.application.trade.test_live_wallet_admission import wallet_clock as w
 async def test_absence_before_claim_cannot_reject_a_later_send(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Require two fresh absences after the claimed deadline and configured delay."""
+    """Require two fresh absences after the claimed deadline and configured delay.
+
+    Given: An old command dispatched recently and a transport with no answer.
+    When: Lookups find nothing before the claim and during the settlement delay.
+    Then: Neither lookup counts and two subsequent absences are needed for rejection.
+    """
     await wallet_case.set_value("live_wallet_settlement_delay_seconds", "150")
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
@@ -59,7 +64,12 @@ async def test_absence_before_claim_cannot_reject_a_later_send(
 async def test_absence_without_wallet_proof_never_rejects(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
-    """Keep positive lookups possible without accumulating unsafe negative evidence."""
+    """Keep positive lookups possible without accumulating unsafe negative evidence.
+
+    Given: A prior absence and no proof authorizing another one.
+    When: A successful venue lookup finds nothing.
+    Then: The executor drops the old count without publishing a rejection.
+    """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
     await _dispatch(wallet_case, request, 300, 290)
@@ -87,7 +97,12 @@ async def test_absence_without_wallet_proof_never_rejects(
 async def test_unsent_conflicting_history_releases_only_capacity(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Release a fenced reservation without rejecting a historically altered command."""
+    """Release a fenced reservation without rejecting a historically altered command.
+
+    Given: A command whose post-only flag differs between durable revisions.
+    When: The Kraken executor proves its reservation was never claimed.
+    Then: Capacity returns without a broker rejection or terminal event.
+    """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
     await _dispatch(wallet_case, request, 300, 290)
@@ -114,7 +129,12 @@ async def test_unsent_conflicting_history_releases_only_capacity(
 async def test_open_orders_failure_still_retires_only_unsent_commands(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep the original outage visible and avoid negative venue evidence on that pass."""
+    """Keep the original outage visible and avoid negative venue evidence on that pass.
+
+    Given: One claimed and one unsent order.
+    When: The open-order read fails.
+    Then: Only the unsent order is rejected and the REST failure still propagates.
+    """
     await wallet_case.observation("0")
     sent, lost = wallet_case.request(0.1), wallet_case.request(0.1)
     await _dispatch(wallet_case, sent, 300, 290)
@@ -138,7 +158,12 @@ async def test_open_orders_failure_still_retires_only_unsent_commands(
 async def test_unsent_sweep_error_preserves_open_orders_failure(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Report the original REST error even if the wallet sweep also fails."""
+    """Report the original REST error even if the wallet sweep also fails.
+
+    Given: An open-order outage and a broken dispatch sweep.
+    When: Reconciliation attempts both reads.
+    Then: The caller receives the original outage.
+    """
     executor, _, _ = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
     outage = TimeoutError("open orders unavailable")
     sweep = AsyncMock(side_effect=RuntimeError("ledger failure"))
@@ -154,7 +179,12 @@ async def test_unsent_sweep_error_preserves_open_orders_failure(
 async def test_late_frame_skips_reads_and_submitted(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, ttl: float
 ) -> None:
-    """Drop a late frame before stale lookup, submission status or wallet REST reads."""
+    """Drop a late frame before stale lookup, submission status or wallet REST reads.
+
+    Given: A command whose reservation already closed without a send claim.
+    When: Its frame arrives at the executor or directly at the wallet gate.
+    Then: No status is published and neither path reaches Kraken.
+    """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
     await _dispatch(wallet_case, request, 300, 290)
@@ -173,3 +203,36 @@ async def test_late_frame_skips_reads_and_submitted(
     assert wallet_case.venue.calls == []
     wallet_case.venue.create_order.assert_not_awaited()
     assert await wallet_case.facts(request.client_order_id) == {"closed"}
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+async def test_stale_replay_requires_an_unclaimed_reservation(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, claimed: bool
+) -> None:
+    """Keep the stale-frame verifier from rejecting a send still in flight.
+
+    Given: A committed claim with no venue answer, or a temporarily unreadable ledger.
+    When: A redelivery reaches the executor after the dispatch TTL.
+    Then: The frame is held without a venue lookup or an invented order status.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    if claimed:
+        wallet_case.venue.create_order.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            await wallet_case.gate().submit(request)
+    else:
+        monkeypatch.setattr(
+            LiveWalletStore, "has_claimable_reservation", AsyncMock(side_effect=OSError)
+        )
+    lookup.side_effect = None
+    lookup.return_value = None
+    await executor._process_order(order_request_from_command(command))
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()

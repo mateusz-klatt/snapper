@@ -85,17 +85,18 @@ class KrakenWalletAdmission:
         """Return the canonical wallet identity that names the fence."""
         return str(UUID(self.credential.wallet_public_id))
 
-    async def reservation_open(self, client_id: str) -> bool:
+    async def can_claim(self, client_id: str) -> bool:
         """Screen late frames before staleness lookups or submission events.
 
         Args:
             client_id: Client order ID from the frame.
 
         Returns:
-            Whether the reservation is open. The fenced claim checks again.
+            Whether a claim is still possible. The fenced claim checks again.
         """
         async with self.repository.session() as session:
-            return await LiveWalletStore(session, self._wallet_id).has_open_reservation(client_id)
+            store = LiveWalletStore(session, self._wallet_id)
+            return await store.has_claimable_reservation(client_id)
 
     async def submit(
         self, request: ExchangeOrderRequest, *, probe: bool = False
@@ -336,7 +337,7 @@ class KrakenWalletAdmission:
                 store = await self._open_current(session)
                 if await store.has_send_claim(send.client_id):
                     raise LiveWalletSubmitAlreadyStartedError(send.client_id)
-                if not probe and not await store.has_open_reservation(send.client_id):
+                if not probe and not await store.has_claimable_reservation(send.client_id):
                     raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
                 snapshot = await self._observe(store)
                 try:

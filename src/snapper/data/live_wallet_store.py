@@ -164,20 +164,25 @@ class LiveWalletStore:
             facts[fact.client_id][fact.fact] = fact
         return {key: _reservation(row, facts[key]) for key, row in reserved.items()}
 
-    async def has_open_reservation(self, client_id: str) -> bool:
+    async def has_claimable_reservation(self, client_id: str) -> bool:
         """Check the reservation before requesting any venue evidence.
 
         Args:
             client_id: Client order ID in this wallet.
 
         Returns:
-            Whether the reservation exists and has no closing fact.
+            Whether the reservation exists with neither a send claim nor a closing fact.
         """
-        key = (self.wallet_id, client_id)
-        return (
-            await self.session.get(LiveWalletReservation, key) is not None
-            and await self.session.get(LiveWalletReservationFact, (*key, "closed")) is None
+        reserved = exists().where(
+            LiveWalletReservation.wallet_id == self.wallet_id,
+            LiveWalletReservation.client_id == client_id,
         )
+        used = exists().where(
+            LiveWalletReservationFact.wallet_id == self.wallet_id,
+            LiveWalletReservationFact.client_id == client_id,
+            LiveWalletReservationFact.fact.in_(("started", "closed")),
+        )
+        return bool(await self.session.scalar(select(and_(reserved, ~used))))
 
     async def has_send_claim(self, client_id: str) -> bool:
         """Look up the permanent send claim, including already closed reservations.
