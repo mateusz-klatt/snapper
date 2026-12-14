@@ -27,7 +27,9 @@ from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import HealthStatusEnum
@@ -58,6 +60,7 @@ from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import stop
 
@@ -65,12 +68,15 @@ _OWNER_USER_ID = "00000000-0000-7000-8000-000000000250"
 
 
 @pytest.fixture
-async def plan_halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+async def plan_halt_repo(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> AsyncIterator[SQLAlchemyRepository]:
     """Build an isolated SQLite repo seeded for live margin protective plans."""
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'plan_halt.db'}")
     await repo.create_all()
     try:
-        await seed_position(repo, 1.0, leverage=2)
+        short = getattr(request, "param", None) == "short"
+        await seed_position(repo, -1.0 if short else 1.0, leverage=2)
         now = datetime.now(UTC)
         stamp = {"timestamp": now, "session_id": str(uuid7()), "sequence_id": 1}
         fx_symbol_id = str(uuid7())
@@ -158,10 +164,10 @@ async def plan_halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
             )
             await session.flush()
             store = await LiveWalletStore.open(session, HALT_WALLET)
-            store.record_snapshot(
-                now,
-                WalletSnapshot(now, ACCOUNT_A, WalletEvidence({"BTC": Decimal("1")}, {})),
-            )
+            evidence = WalletEvidence({"BTC": Decimal("1")}, {})
+            if short:
+                evidence = WalletEvidence({}, {HALT_MARKET: WalletMarginSize(short=Decimal("1"))})
+            store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
             await session.commit()
         yield repo
     finally:
@@ -189,15 +195,16 @@ async def _insert_protective_plan(
     *,
     plan_type: str,
     quantity: float = 1.0,
+    side: str = "buy",
 ) -> str:
-    """Persist an armed bracket or trailing-stop plan for the seeded margin long."""
+    """Persist an armed bracket or trailing-stop plan for the seeded margin position."""
     now = datetime.now(UTC)
     params: JsonObject = {
         "native_instrument": HALT_MARKET,
         "leverage": 2,
     }
     if plan_type == "bracket":
-        params["sl_price"] = 95.0
+        params["sl_price"] = 95.0 if side == "buy" else 105.0
     else:
         params["entry_price"] = 100.0
         params["trailing_pct"] = 5.0
@@ -211,7 +218,7 @@ async def _insert_protective_plan(
         "shard_key": f"kraken.{HALT_MARKET}.live.{HALT_WALLET}",
         "wallet_public_id": HALT_WALLET,
         "total_quantity": quantity,
-        "side": "buy",
+        "side": side,
         "params": params,
         "status": ExecutionPlanStatusEnum.ARMED,
         "created_at": now,
@@ -252,6 +259,56 @@ def _build_service(repo: SQLAlchemyRepository) -> PlanExecutorService:
         mock_settings.return_value.plan_recovery_auto_settle_enabled = False
         service = PlanExecutorService(caps_enforcer=enforcer)
     return service
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_protective_stop_on_over_cap_short(
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str, enabled: bool
+) -> None:
+    """Send an over-cap stop through the real plan, caps and reservation writers.
+
+    Given: A leveraged short marked at EUR 110 with the EUR 25 order cap in force.
+    When: Two breach ticks reach an armed stop during a live halt.
+    Then: Opt-in activates exactly one buy to cover, otherwise the cap refuses it.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
+    await seed_cap_reduction_exemption(repo, str(enabled).lower())
+    async with repo.session() as session:
+        await session.execute(
+            update(Candle)
+            .where(Candle.instrument_public_id == HALT_INSTRUMENT)
+            .values(open=110.0, high=110.0, low=110.0, close=110.0)
+        )
+        await session.commit()
+    await stop(repo)
+    service = _build_service(repo)
+    await service._recover_plans()
+    for price in (110.0, 111.0):
+        await service._handle_tick(
+            f"market.kraken.{HALT_MARKET}.ticks", _tick(price, datetime.now(UTC))
+        )
+    stored = await repo.get_execution_plan(plan_id, as_of=None)
+    assert stored is not None
+    commands = await _plan_commands(repo, plan_id)
+    async with repo.session() as session:
+        reservations = list(await session.scalars(select(LiveWalletReservation)))
+    if not enabled:
+        assert stored["status"] == "failed"
+        assert LIVE_ORDER_NOTIONAL_CAP_EXCEEDED in (stored["last_error"] or "")
+        assert commands == []
+        assert reservations == []
+        return
+    assert stored["status"] == "active"
+    (child,) = commands
+    assert (child.side, child.quantity, child.leverage, child.reduce_only) == ("buy", 1.0, 2, True)
+    assert child.idempotency_key == f"{plan_id}:0"
+    assert stored["params"]["child_client_order_ids"] == [child.client_order_id]
+    (reservation,) = reservations
+    assert reservation.client_id == child.client_order_id
+    assert Decimal(reservation.upper_eur) > 100
 
 
 async def _committed_close(repo: SQLAlchemyRepository, plan_id: str) -> TradeCommand:

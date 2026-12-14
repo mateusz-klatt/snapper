@@ -114,18 +114,34 @@ async def test_only_a_proven_reduction_is_exempt(
     )
 
 
-async def test_proven_margin_buy_keeps_the_cap(halt_repo: SQLAlchemyRepository) -> None:
-    """Separate permission to reduce a short from permission to exceed a cap.
+@pytest.mark.parametrize(
+    ("quantity", "committed", "exempt"),
+    [(1.0, 0.0, True), (0.6, 0.4, True), (1.01, 0.0, False), (1.0, 0.1, False)],
+)
+async def test_short_cover_exemption_respects_unclaimed_quantity(
+    halt_repo: SQLAlchemyRepository, quantity: float, committed: float, exempt: bool
+) -> None:
+    """Apply the same position and sibling proof to a short cover at both gates.
 
     Given: A latched margin short and the reduction exemption enabled.
-    When: A reduce-only buy fits the short but exceeds the cap.
-    Then: The halt admits the reduction while the cap still refuses the buy.
+    When: A reduce-only buy exceeds the cap and another buy may claim part of the short.
+    Then: Both gates admit only the quantity still available, and only exemptions are audited.
     """
     await seed_position(halt_repo, -1, leverage=2)
     await seed_cap_reduction_exemption(halt_repo, "true")
     await stop(halt_repo)
-    cover = replace(_SELL, side="buy", leverage=2, reduce_only=True)
-    assert await require_live_halt_admission(halt_repo, cover)
+    if committed:
+        await add_rows(halt_repo, halt_order("sibling", side="buy", leverage=2, quantity=committed))
+    cover = replace(_SELL, side="buy", quantity=quantity, leverage=2, reduce_only=True)
+    if exempt:
+        assert await require_live_halt_admission(halt_repo, cover)
+        await commit_exemption(halt_repo, cover, _REFUSAL)
+        assert [(a["side"], a["quantity"]) for a in await _audits(halt_repo)] == [
+            ("buy", str(quantity))
+        ]
+        return
+    with pytest.raises(LiveSubmitRefusalError):
+        await require_live_halt_admission(halt_repo, cover)
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
         await commit_exemption(halt_repo, cover, _REFUSAL)
     assert await _audits(halt_repo) == []
@@ -234,6 +250,9 @@ async def test_order_cap_exemption_uses_the_callers_transaction(
         (1.0, 0.0, "false", None),
         (1.0, 0.0, None, None),
         (1.0, 0.0, "invalid", None),
+        (-1.0, 0.0, "true", "close-1"),
+        (-0.5, 0.0, "true", None),
+        (-1.0, 0.0, "false", None),
     ],
 )
 async def test_strategy_close_may_exceed_its_quantity_cap(
@@ -245,15 +264,17 @@ async def test_strategy_close_may_exceed_its_quantity_cap(
 ) -> None:
     """Size a full close above ``max_order_base_qty`` only with the durable proof.
 
-    Given: An engine that holds one unit under a cap of 0.4.
+    Given: An engine with a one-unit long or short under a cap of 0.4.
     When: It closes with and without a matching stored position, or adds to it.
     Then: Only the proven close is written, and the others report the cap.
     """
-    await seed_position(halt_repo, durable_position)
+    leverage = 2 if durable_position < 0 else None
+    await seed_position(halt_repo, durable_position, leverage=leverage)
     if setting is not None:
         await seed_cap_reduction_exemption(halt_repo, setting)
     engine = _cap_engine(halt_repo)
-    engine.position_qty = 1.0
+    engine.cfg.leverage = leverage
+    engine.position_qty = -1.0 if leverage else 1.0
     policy = LiveStrategyOrderPolicy(
         strategy_name="trend",
         wallet_public_id=HALT_WALLET,
@@ -262,15 +283,24 @@ async def test_strategy_close_may_exceed_its_quantity_cap(
         registry_name="trend",
         order_base_qty=Decimal("0.4"),
     )
-    with patch.object(engine, "_persist_strategy_order", AsyncMock(return_value="close-1")):
+    with patch.object(
+        engine, "_persist_strategy_order", AsyncMock(return_value="close-1")
+    ) as write:
         assert await engine.execute_desired_units(target, 100.0, policy=policy) == command
     audits = await _audits(halt_repo)
     if command is None:
+        write.assert_not_awaited()
         assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
         assert audits == []
         return
+    (call,) = write.await_args_list
+    intent = call.args[0]
+    assert intent.options["reduce_only"] is (leverage is not None)
+    assert intent.options["leverage"] == leverage
+    side = "buy" if leverage else "sell"
+    assert intent.side == side
     assert [(a["cap"], a["side"], a["quantity"]) for a in audits] == [
-        ("quantity exceeds live strategy cap", "sell", "1.0")
+        ("quantity exceeds live strategy cap", side, "1.0")
     ]
 
 

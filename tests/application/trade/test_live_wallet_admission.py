@@ -61,10 +61,13 @@ from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdm
 from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.application.trade.trade_service import FillProjection
+from snapper.application.trade.trade_service import TradeService
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -98,6 +101,7 @@ from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import User
+from snapper.data.models import VenueEvent
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
@@ -3067,7 +3071,7 @@ async def test_covered_limit_sell_rechecks_exemption(
 
 
 async def test_buy_never_gets_limit_sell_exemption(wallet_case: WalletCase) -> None:
-    """Keep the per-order cap on buys at both fences.
+    """Keep the per-order cap on a spot buy at both fences.
 
     Given: Opted-in inventory and a buy worth EUR 26.
     When: A EUR 25 cap applies at insertion and later at the send claim.
@@ -3086,6 +3090,194 @@ async def test_buy_never_gets_limit_sell_exemption(wallet_case: WalletCase) -> N
         await wallet_case.gate().submit(request)
     wallet_case.venue.create_order.assert_not_awaited()
     assert not await wallet_case.facts(request.client_order_id)
+
+
+async def _store_booked_short(case: WalletCase) -> None:
+    """Book a 1.18 BTC margin sale and a 0.02 BTC fee through the trader."""
+    opening = halt_order("opening", side="sell", quantity=1.18, status="filled", leverage=2)
+    fill = halt_event("opening", side="sell", size=1.18)
+    fill.fee, fill.fee_asset = 0.02, "BTC"
+    await _store_opening(case, opening, fill)
+    async with case.primary.session() as session:
+        assert await session.scalar(select(Position.quantity)) == pytest.approx(-1.2)
+
+
+async def _buy_exemptions(case: WalletCase) -> list[str]:
+    """Read the cap audited for each successful buy exemption in commit order."""
+    async with case.primary.session() as session:
+        rows = await session.scalars(
+            select(Control.payload)
+            .where(Control.message_type == "live-cap-exemption")
+            .order_by(Control.id)
+        )
+        audits = [json.loads(payload or "{}") for payload in rows]
+    assert all(audit["side"] == "buy" for audit in audits)
+    return [audit["cap"] for audit in audits]
+
+
+@pytest.mark.parametrize("at_claim", [False, True], ids=["insert", "claim"])
+async def test_booked_short_cover_exceeds_order_cap(
+    wallet_case: WalletCase, at_claim: bool
+) -> None:
+    """Use the booked short for the whole order at each wallet fence.
+
+    Given: The gross sale alone is smaller than the cover, but its base fee is booked.
+    When: The EUR 25 cap applies from insertion or first applies at the send claim.
+    Then: The entire EUR 120 cover is sent once and each applicable gate audits the proof.
+    """
+    await wallet_case.observation("0", short="1.2")
+    await _store_booked_short(wallet_case)
+    await seed_cap_reduction_exemption(wallet_case.primary, "true")
+    request = _margin(wallet_case.request(1.2), 2)
+    if at_claim:
+        await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await wallet_case.command(request)
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "25")
+    await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_awaited_once()
+    sent = wallet_case.venue.sent()
+    assert (sent.side, sent.reduce_only, sent.leverage, sent.amount) == (
+        OrderSideEnum.BUY,
+        True,
+        2,
+        1.2,
+    )
+    assert await wallet_case.facts(request.client_order_id) == {"started"}
+    assert await _buy_exemptions(wallet_case) == [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED] * (
+        1 if at_claim else 2
+    )
+
+
+@pytest.mark.parametrize("at_claim", [False, True], ids=["insert", "claim"])
+@pytest.mark.parametrize("reason", ["disabled", "oversized", "unproven", "opening", "spot"])
+async def test_over_cap_buy_requires_full_short_proof(
+    wallet_case: WalletCase, reason: str, at_claim: bool
+) -> None:
+    """Venue inventory cannot replace a durable proof for every unit of a buy.
+
+    Given: The venue reports a larger short than the local 1.2 BTC position.
+    When: An order lacks opt-in, size, booking or reduce-only evidence at either gate.
+    Then: The original cap refusal survives without an exemption audit or venue call.
+    """
+    await wallet_case.observation("0", short="1.3")
+    await _store_booked_short(wallet_case)
+    await seed_cap_reduction_exemption(
+        wallet_case.primary, "false" if reason == "disabled" else "true"
+    )
+    request = wallet_case.request(1.21 if reason == "oversized" else 1.2)
+    if reason != "spot":
+        request = replace(request, leverage=2, reduce_only=reason != "opening")
+    if at_claim:
+        await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+        await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
+        await wallet_case.command(request)
+        await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "25")
+    if reason == "unproven":
+        async with wallet_case.primary.session() as session:
+            await session.execute(update(Position).values(source_venue_event_id=None))
+            await session.commit()
+    if at_claim:
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+            await wallet_case.gate().submit(request)
+    else:
+        with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+            await wallet_case.command(request)
+    assert not await wallet_case.facts(request.client_order_id)
+    assert await _buy_exemptions(wallet_case) == []
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def _book_wallet_fill(
+    case: WalletCase, command: TradeCommand, fill: VenueEvent
+) -> FillProjection:
+    """Project all fills on this market using the trader's signed fee accounting."""
+    for row in (command, fill):
+        row.wallet_public_id = case.credential.wallet_public_id
+        row.instrument = _PAIR
+        row.shard_key = f"kraken.{_PAIR}.live"
+    await add_rows(case.primary, command, fill)
+    events = await case.primary.get_venue_events_after(fill.shard_key, 0)
+    return TradeService().project_fill_state_from_events(events)
+
+
+async def _book_partial_cover(case: WalletCase) -> None:
+    """Project a second buy that consumes 0.1 BTC of the reserved short."""
+    buy = halt_order("partial", side="buy", quantity=0.1, leverage=2, status="filled")
+    buy.reduce_only = True
+    projection = await _book_wallet_fill(case, buy, halt_event("partial", side="buy", size=0.1))
+    assert projection["position_qty"] == pytest.approx(-1.1)
+    async with case.primary.session() as session:
+        await session.execute(
+            update(Position).values(
+                quantity=projection["position_qty"],
+                source_venue_event_id=projection["last_venue_event_id"],
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize("change", ["disabled", "sibling", "partial", "venue"])
+async def test_short_cover_exemption_cannot_be_reused_at_claim(
+    wallet_case: WalletCase, change: str
+) -> None:
+    """Invalidate an earlier proof before the send.
+
+    Given: A full short cover already holds an exempt reservation.
+    When: The opt-in is revoked, a sibling claims inventory or the short shrinks.
+    Then: The original audit is retained but no new exemption or send is recorded.
+    """
+    await wallet_case.observation("0", short="1.2")
+    await _store_booked_short(wallet_case)
+    await seed_cap_reduction_exemption(wallet_case.primary, "true")
+    request = _margin(wallet_case.request(1.2), 2)
+    await wallet_case.command(request)
+    refusal = LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    if change == "disabled":
+        await wallet_case.set_value(LIVE_CAP_REDUCTION_EXEMPTION, "false")
+    elif change == "partial":
+        await _book_partial_cover(wallet_case)
+    elif change == "sibling":
+        sibling = halt_order("sibling", side="buy", quantity=0.1, leverage=2)
+        sibling.wallet_public_id = wallet_case.credential.wallet_public_id
+        sibling.instrument = _PAIR
+        sibling.reduce_only = True
+        await add_rows(wallet_case.primary, sibling)
+    else:
+        wallet_case.venue.positions = {"sell": margin_position("sell", "1.1")}
+        refusal = LIVE_WALLET_EXIT_NOT_COVERED
+    with pytest.raises(LiveSubmitRefusalError, match=refusal):
+        await wallet_case.gate().submit(request)
+    assert await _buy_exemptions(wallet_case) == [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
+    assert not await wallet_case.facts(request.client_order_id)
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_short_cover_exceeds_wallet_cap_only_with_opt_in(
+    wallet_case: WalletCase, enabled: bool
+) -> None:
+    """Allow a proven short cover over the wallet cap pending fresh venue evidence.
+
+    Given: The wallet snapshot predates most of a booked EUR 120 margin short.
+    When: The closing buy exceeds only the EUR 100 wallet cap at insertion.
+    Then: Only opt-in permits reservation and the send requires the full venue short.
+    """
+    await wallet_case.observation("0", short="0.4")
+    await _store_booked_short(wallet_case)
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await seed_cap_reduction_exemption(wallet_case.primary, str(enabled).lower())
+    request = _margin(wallet_case.request(1.2), 2)
+    if not enabled:
+        with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+            await wallet_case.command(request)
+        assert await _buy_exemptions(wallet_case) == []
+        wallet_case.venue.create_order.assert_not_awaited()
+        return
+    await wallet_case.command(request)
+    wallet_case.venue.positions = {"sell": margin_position("sell", "1.2")}
+    await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_awaited_once()
+    assert await _buy_exemptions(wallet_case) == [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED]
 
 
 async def test_stale_mark_exemption_requires_venue_coverage(
@@ -3228,19 +3420,21 @@ async def _store_cash_position(wallet_case: WalletCase, quantity: float) -> None
     """Store the filled buy, its fill and the position that resulted from them."""
     opening = halt_order("opening", side="buy", quantity=quantity, status="filled")
     fill = halt_event("opening", side="buy", size=quantity)
-    for row in (opening, fill):
-        row.wallet_public_id = wallet_case.credential.wallet_public_id
-        row.instrument = _PAIR
-    await add_rows(wallet_case.primary, opening, fill)
+    await _store_opening(wallet_case, opening, fill)
+
+
+async def _store_opening(wallet_case: WalletCase, opening: TradeCommand, fill: VenueEvent) -> None:
+    """Store the position and watermark from the opening fill."""
+    projection = await _book_wallet_fill(wallet_case, opening, fill)
     async with wallet_case.primary.session() as session:
         session.add(
             Position(
                 wallet_public_id=wallet_case.credential.wallet_public_id,
                 instrument_public_id=wallet_case.instrument_id,
                 mode="live",
-                quantity=quantity,
+                quantity=projection["position_qty"],
                 realized_pnl=0,
-                source_venue_event_id=fill.id,
+                source_venue_event_id=projection["last_venue_event_id"],
                 timestamp=datetime.now(UTC),
                 session_id=str(uuid7()),
                 sequence_id=1,

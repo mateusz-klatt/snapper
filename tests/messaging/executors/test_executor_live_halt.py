@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 from uuid import uuid7
 
 import pytest
@@ -757,6 +758,7 @@ async def test_reconciliation_cancels_an_unclaimed_venue_order(
     venue.cancel_order.assert_awaited_once_with("venue-probe", HALT_MARKET)
 
 
+@pytest.mark.parametrize("short", [False, True], ids=["long", "short"])
 @pytest.mark.parametrize(
     ("quantity", "setting"),
     [(1.0, "true"), (1.1, "true"), (1.0, "false"), (1.0, None)],
@@ -764,24 +766,29 @@ async def test_reconciliation_cancels_an_unclaimed_venue_order(
 async def test_final_cap_check_passes_only_a_proven_reduction(
     halt_repo: SQLAlchemyRepository,
     venue: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
+    short: bool,
     quantity: float,
     setting: str | None,
 ) -> None:
     """Apply the reduction exemption to the last check before the venue.
 
-    Given: A held unit and an EUR cap that no order can meet.
-    When: The executor rechecks a sell right before it is sent.
-    Then: A sell of the whole position passes, a larger one keeps the refusal.
+    Given: A cash long or margin short and a queued close with its own client id.
+    When: The executor rechecks the order right before the wallet claim.
+    Then: The exact opted-in close passes, and larger or non-opted-in orders stay capped.
     """
-    await seed_position(halt_repo, 1.0)
+    leverage = 2 if short else None
+    await seed_position(halt_repo, -1.0 if short else 1.0, leverage=leverage)
     if setting is not None:
         await seed_cap_reduction_exemption(halt_repo, setting)
     service = _HaltExecutor(halt_repo, venue)
-    monkeypatch.setattr(service, "_require_current_submit_caps", AsyncMock())
-    order = await _queued(halt_repo, halt_order("closing", quantity=quantity))
-    if setting == "true" and quantity == 1.0:
-        await service._require_final_live_notional(order, "kraken")
-        return
-    with pytest.raises(LiveSubmitRefusalError, match="live_order_notional_cap_exceeded"):
-        await service._require_final_live_notional(order, "kraken")
+    command = halt_order(
+        "closing", side="buy" if short else "sell", quantity=quantity, leverage=leverage
+    )
+    command.reduce_only = short
+    order = await _queued(halt_repo, command)
+    with patch.object(service, "_require_current_submit_caps", AsyncMock()):
+        if setting == "true" and quantity == 1.0:
+            await service._require_final_live_notional(order, "kraken")
+            return
+        with pytest.raises(LiveSubmitRefusalError, match="live_order_notional_cap_exceeded"):
+            await service._require_final_live_notional(order, "kraken")
