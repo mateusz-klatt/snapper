@@ -144,6 +144,7 @@ class OneShotRoundtrip(BaseStrategy):
     """Buy one lot-aligned quantity and sell that quantity once."""
 
     EXCLUDED_FROM_BACKTEST = True
+    SUPPORTS_MISSING_CANDLE_ALERT = False
 
     def __init__(self, config: StrategyConfig) -> None:
         """Validate the round trip and keep publication owned by the poll.
