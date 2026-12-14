@@ -23,14 +23,19 @@ from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.data.live_loss_store import LiveLossStore
+from snapper.data.live_loss_store import alertable_funding
+from snapper.data.live_loss_store import alertable_outages
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossOutage
 from snapper.data.models import LiveLossSample
+from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.trade.test_live_halt import _state
 from tests.application.trade.test_live_wallet_admission import OrderSideEnum
 from tests.application.trade.test_live_wallet_admission import WalletCase
+from tests.application.trade.test_live_wallet_admission import _add_wallet
 from tests.application.trade.test_live_wallet_admission import _book_partial_cover
 from tests.application.trade.test_live_wallet_admission import _buy_exemptions
 from tests.application.trade.test_live_wallet_admission import _cancel_stopped_wallet_order
@@ -38,8 +43,8 @@ from tests.application.trade.test_live_wallet_admission import _margin
 from tests.application.trade.test_live_wallet_admission import _store_booked_short
 from tests.application.trade.test_live_wallet_admission import _store_cash_position
 from tests.application.trade.test_live_wallet_admission import _wallet_executor
+from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import margin_position
-from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_loss import loss_anchor
 from tests.helpers.live_loss import loss_funding
@@ -57,7 +62,8 @@ async def test_restart_outage_boundaries(
     When the trader restarts,
     Then only exposed wallets stop at fifteen minutes.
     """
-    sample = loss_sample(HALT_WALLET)
+    wallet = (await _add_wallet(halt_repo, "watch")).wallet_public_id
+    sample = loss_sample(wallet)
     sample.exposure = exposed
     anchor = loss_anchor(sample)
     async with halt_repo.session() as session:
@@ -74,7 +80,7 @@ async def test_restart_outage_boundaries(
         finally:
             await restart.engine.dispose()
         async with halt_repo.session() as session:
-            store = LiveLossStore(session, HALT_WALLET)
+            store = LiveLossStore(session, wallet)
             steps = await store.outage_steps(sample.public_id)
             assert ("blind" in steps) == (seconds >= 120)
             assert ("latched" in steps) == (seconds >= 900 and exposed)
@@ -133,9 +139,12 @@ async def test_two_outages_one_stop_and_repair(
     When watched,
     Then repair once and record both outages.
     """
+    wallets = [
+        (await _add_wallet(halt_repo, label)).wallet_public_id for label in ("first", "second")
+    ]
     async with halt_repo.session() as session:
         await session.execute(delete(LiveHaltLatch))
-        for wallet in (HALT_WALLET, "00000000-0000-7000-8000-000000000222"):
+        for wallet in wallets:
             sample = loss_sample(wallet, age=930)
             sample.exposure = True
             session.add_all((sample, loss_anchor(sample)))
@@ -165,7 +174,7 @@ async def test_watch_read_failure_retries(
     Then the five second sweep survives and retries.
     """
     read = AsyncMock(side_effect=[RuntimeError(), []])
-    monkeypatch.setattr(watch, "open_anchors", read)
+    monkeypatch.setattr(watch, "current_anchors", read)
     await watch.watch_live_loss(halt_repo)
     await watch.watch_live_loss(halt_repo)
     assert read.await_count == 2
@@ -180,6 +189,7 @@ async def test_paging_survives_restart(
     When delivery fails or the scanner restarts,
     Then deduplicate by durable evidence.
     """
+    wallet = (await _add_wallet(halt_repo, "watch")).wallet_public_id
     emit = AsyncMock(side_effect=[RuntimeError(), None, None])
     recipients = AsyncMock(return_value={})
     known = AsyncMock(side_effect=[False, False, False, True, True, True])
@@ -188,8 +198,8 @@ async def test_paging_survives_restart(
     scanner = paging.LiveLossPagingScanner(repo=halt_repo, emit_alert_row=emit)
     await scanner.run_once()
     recipients.assert_not_awaited()
-    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=121)
-    funding = loss_funding(HALT_WALLET)
+    anchor = await seed_loss_anchor(halt_repo, wallet, age=121)
+    funding = loss_funding(wallet)
     async with halt_repo.session() as session:
         session.add(funding)
         await session.commit()
@@ -389,10 +399,11 @@ async def test_funding_deadline_with_fresh_equity(
     When the deposit reaches fifteen minutes,
     Then the watch latches only the exposed account.
     """
-    funding = loss_funding(HALT_WALLET, age=899)
-    sample = loss_sample(HALT_WALLET, "120")
+    wallet = (await _add_wallet(halt_repo, "watch")).wallet_public_id
+    funding = loss_funding(wallet, age=899)
+    sample = loss_sample(wallet, "120")
     sample.exposure = exposed
-    await seed_loss_anchor(halt_repo, HALT_WALLET, age=1000)
+    await seed_loss_anchor(halt_repo, wallet, age=1000)
     async with halt_repo.session() as session:
         session.add_all((sample, funding))
         await session.commit()
@@ -402,3 +413,103 @@ async def test_funding_deadline_with_fresh_equity(
         clock.now.return_value = funding.detected_at + timedelta(seconds=age)
         await watch.watch_live_loss(halt_repo)
         assert (await _state(halt_repo)).latched == (age == 900 and exposed)
+
+
+@pytest.mark.parametrize("retire", [True, False])
+@pytest.mark.parametrize("action", ["watch", "page"])
+async def test_inactive_budget_is_history(
+    wallet_case: WalletCase, retire: bool, action: str
+) -> None:
+    """Limit enforcement to the active wallet and account.
+
+    Given an abandoned anchor,
+    When the account moves or retires,
+    Then never stop or page.
+    """
+    case = wallet_case
+    wallet = case.credential.wallet_public_id
+    async with case.primary.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(
+                requested_at=datetime.now(UTC) - timedelta(minutes=16), exposure=True
+            )
+        )
+        session.add(loss_funding(wallet, age=950))
+        if retire:
+            await session.execute(update(WalletCredential).values(known_to=datetime.now(UTC)))
+        else:
+            other = loss_sample(wallet)
+            other.account_id = ACCOUNT_B
+            session.add(other)
+        await session.commit()
+    if action == "watch":
+        await watch.watch_live_loss(case.primary)
+        assert not (await _state(case.primary)).latched
+        async with case.primary.session() as session:
+            assert not await session.scalar(select(LiveLossOutage))
+    else:
+        async with case.primary.session() as session:
+            assert not await alertable_funding(session)
+
+
+@pytest.mark.parametrize("condition,expected", [("skew", True), ("open", True), ("other", False)])
+async def test_claim_scope_and_skew(
+    wallet_case: WalletCase, condition: str, expected: bool
+) -> None:
+    """Recognize possible sends near the sample boundary.
+
+    Given apparent flatness,
+    When claims cross the sample boundary,
+    Then only this account counts.
+    """
+    case = wallet_case
+    await case.observation("0")
+    order = case.request(0.1)
+    await case.place(order)
+    seen = datetime.now(UTC) - timedelta(minutes=16)
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossSample).values(requested_at=seen, exposure=False))
+        started = (
+            await session.scalars(
+                select(LiveWalletReservationFact).where(LiveWalletReservationFact.fact == "started")
+            )
+        ).one()
+        if condition == "other":
+            started.detail = {**(started.detail or {}), "account_id": ACCOUNT_B}
+        else:
+            started.recorded_at = seen - timedelta(seconds=5 if condition == "skew" else 60)
+        if condition == "skew":
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=started.wallet_id,
+                    client_id=started.client_id,
+                    fact="closed",
+                    recorded_at=seen,
+                )
+            )
+        await session.commit()
+    await watch.watch_live_loss(case.primary)
+    assert (await _state(case.primary)).latched is expected
+
+
+async def test_outage_waiting_to_page_after_move(wallet_case: WalletCase) -> None:
+    """Recheck the account before paging an old outage.
+
+    Given a blind wallet with an undelivered page,
+    When it moves to another account,
+    Then the old outage becomes historical evidence.
+    """
+    case = wallet_case
+    since = datetime.now(UTC) - timedelta(minutes=3)
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossSample).values(requested_at=since))
+        await session.commit()
+    await watch.watch_live_loss(case.primary)
+    async with case.primary.session() as session:
+        assert await alertable_outages(session, since)
+        other = loss_sample(case.credential.wallet_public_id)
+        other.account_id = ACCOUNT_B
+        session.add(other)
+        await session.commit()
+    async with case.primary.session() as session:
+        assert not await alertable_outages(session, since)

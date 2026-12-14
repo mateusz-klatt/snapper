@@ -4925,8 +4925,8 @@ triage, manual venue resolution, attestation — is documented in
 | Method and route | Required permission | Request or result |
 | --- | --- | --- |
 | `GET /api/live-loss/status` | `stop:live_trading` | Array of wallet statuses |
-| `POST /api/live-loss/seal` | `reset:live_halt` | `wallet_public_id` (UUID) and `reason` (1–256 characters) |
-| `POST /api/live-loss/confirm-funding` | `reset:live_halt` | Seal fields, current `anchor_id` (UUID) and nonempty `amounts_eur` mapping ledger IDs to signed decimal strings |
+| `POST /api/live-loss/seal` | `reset:live_halt` | `wallet_public_id` (UUID), `reason` (1–256 characters) and `confirm_no_pending_withdrawals` set to `true` |
+| `POST /api/live-loss/confirm-funding` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id` (UUID) and nonempty `amounts_eur` mapping ledger IDs to signed decimal strings |
 | `POST /api/live-loss/re-anchor` | `reset:live_halt` | Seal fields, current `anchor_id` and `confirm_new_budget` set to `true` |
 
 Writes require an active human administrator and CSRF validation for cookie
@@ -4938,8 +4938,12 @@ Status includes `wallet_public_id`, `account_id`, `anchor`, `limit_eur`,
 `loss_eur`, `breach`, `blindness`, `exposure_block` and `pending_funding`.
 Compare `newest_sample` and `last_valid_sample` for validity, age in seconds,
 `kraken_eur`, `own_eur`, `equity_eur`, exposure and holdings. An unknown
-loss is null. Each funding item includes `minimum_eur` and an optional
-`proposed_eur`. See the [operating procedure](operations.md#automatic-live-loss-halt).
+loss is null. An invalid valuation can still show a breach if both readings
+support it. Before starting a budget, check for pending withdrawals in Kraken
+and confirm their absence with the JSON boolean `true`. Each funding item
+includes `minimum_eur` and an optional `proposed_eur`. A positive deposit
+always requires a strictly positive EUR valuation, even without a mark.
+See the [operating procedure](operations.md#automatic-live-loss-halt).
 
 ## Live halt
 

@@ -222,7 +222,11 @@ shown according to the selected execution route.
 The wallet checks the account's loss both when reserving an order and when
 claiming its send. A spot buy reserved before a breach can still be refused before
 it reaches Kraken. The send claim and automatic stop share the live halt
-transaction lock. The executor reads the account outside the wallet fence.
+transaction lock. The executor reads the account outside the wallet fence
+and verifies the loaded credential under that lock before storing a sample.
+A disputed valuation that could breach the limit freezes exposure increases
+until a valid sample arrives. Only a loss supported by both disputed readings
+can count toward the two breaches needed to latch.
 
 | Refusal | Evidence required before adding exposure |
 | --- | --- |

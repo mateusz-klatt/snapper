@@ -31,7 +31,9 @@ from dataclasses import field
 from datetime import UTC
 from datetime import date
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
+from itertools import batched
 from itertools import chain
 from pathlib import Path
 from shutil import copymode
@@ -44,6 +46,11 @@ from sqlalchemy import Boolean
 from sqlalchemy import DateTime
 from sqlalchemy import Float
 from sqlalchemy import Integer
+from sqlalchemy import String
+from sqlalchemy import cast
+from sqlalchemy import delete
+from sqlalchemy import func
+from sqlalchemy import select
 from sqlalchemy.types import TypeDecorator
 
 from snapper.core.json_types import JsonValue
@@ -55,6 +62,8 @@ from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossOutage
 from snapper.data.models import LiveLossSample
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import Order
@@ -1067,8 +1076,7 @@ class EventArchiver:
 
         rows_purged = 0
         if purge and row_ids:
-            purge_ids = self._apply_purge_protection(spec, row_ids)
-            rows_purged = self._repo.delete_rows_by_id(spec.model, purge_ids)
+            rows_purged = self._purge_events(spec, row_ids)
 
         return ExportResult(
             files_written=files_written,
@@ -1076,20 +1084,47 @@ class EventArchiver:
             rows_purged=rows_purged,
         )
 
-    def _apply_purge_protection(self, spec: EventTableSpec, row_ids: list[int]) -> list[int]:
-        """Keep the loss samples that an anchor, a breach or an outage refers to.
+    def _purge_events(self, spec: EventTableSpec, row_ids: list[int]) -> int:
+        """Check loss references in the delete, even for an operator's manual purge.
 
-        Args:
-            spec: Event table specification.
-            row_ids: All exported row IDs.
-
-        Returns:
-            Row IDs safe to purge.
+        A new anchor can only cite a fresh sample. The watch can only cite
+        the latest valid one or an anchor. Keep the latest identified account
+        too, so pruning old evidence cannot reactivate a moved account.
         """
         if spec.model is not LiveLossSample:
-            return row_ids
-        kept = self._repo.get_retained_loss_sample_ids()
-        return [row_id for row_id in row_ids if row_id not in kept]
+            return self._repo.delete_rows_by_id(spec.model, row_ids)
+        sample = LiveLossSample
+        latest = (
+            select(func.max(sample.id))
+            .where(sample.valid)
+            .group_by(sample.wallet_id, sample.account_id)
+        )
+        identities = (
+            select(func.max(sample.id))
+            .where(sample.account_id.is_not(None))
+            .group_by(sample.wallet_id)
+        )
+        confirms = sample.evidence["confirms_breach"].as_string()
+        cited = select(confirms).where(confirms.is_not(None))
+        expired = (
+            delete(sample)
+            .where(
+                sample.timestamp < datetime.now(UTC) - timedelta(days=30),
+                sample.id.not_in(latest),
+                sample.id.not_in(identities),
+                sample.public_id.not_in(select(LiveLossAnchor.sample_id)),
+                sample.public_id.not_in(select(LiveLossOutage.sample_id)),
+                confirms.is_(None),
+                cast(sample.public_id, String).not_in(cited),
+            )
+            .returning(sample.id)
+        )
+        with self._repo.get_session() as session:
+            count = 0
+            for batch in batched(row_ids, 500, strict=False):
+                count += len(session.scalars(expired.where(sample.id.in_(batch))).all())
+            session.commit()
+        return count
 
     def _group_rows(
         self,

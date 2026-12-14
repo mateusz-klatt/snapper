@@ -99,7 +99,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             sampler = LiveLossSampler(
                 repository,
                 client,
-                revision.wallet_public_id,
+                revision,
                 lambda: self._margin_ledger_reads_paused(client),
             )
             tasks.append(

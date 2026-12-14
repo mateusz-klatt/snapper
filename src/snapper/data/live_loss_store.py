@@ -15,8 +15,8 @@ from typing import Final
 from uuid import uuid7
 
 from loguru import logger
-from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.json_types import JsonObject
@@ -29,6 +29,7 @@ from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import pending_incoming_eur
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossOutage
@@ -74,14 +75,16 @@ class LossPosition:
         sample: Newest valid sample of the account, if any.
         pending: Funding that waits for an admin, oldest first.
         limit: Loss limit in force.
-        last_breach: When the newest breaching sample of this budget began.
+        last_breach: Newest breaching sample of this budget.
+        disputed: Whether an unresolved valuation could breach the limit.
     """
 
     anchor: LiveLossAnchor
     sample: LiveLossSample | None
     pending: Sequence[LiveLossFunding]
     limit: Decimal
-    last_breach: datetime | None
+    last_breach: LiveLossSample | None
+    disputed: bool
 
     @property
     def loss(self) -> Decimal | None:
@@ -92,7 +95,12 @@ class LossPosition:
         """
         prices = sample_prices(self.sample)
         pending_in = pending_incoming_eur(marked_funding(row, prices) for row in self.pending)
-        if self.sample is None or self.sample.equity_eur is None or pending_in is None:
+        if (
+            self.disputed
+            or self.sample is None
+            or self.sample.equity_eur is None
+            or pending_in is None
+        ):
             return None
         return loss_eur(
             Decimal(self.anchor.equity_eur), Decimal(self.sample.equity_eur), pending_in
@@ -125,7 +133,7 @@ class LossPosition:
         Returns:
             Whether the breach window is open.
         """
-        return self.last_breach is not None and now - self.last_breach <= BREACH_WINDOW
+        return self.last_breach is not None and now - self.last_breach.requested_at <= BREACH_WINDOW
 
 
 def sample_prices(sample: LiveLossSample | None) -> dict[str, Decimal]:
@@ -247,6 +255,27 @@ async def open_anchors(session: AsyncSession) -> Sequence[LiveLossAnchor]:
     return rows.all()
 
 
+async def current_anchors(session: AsyncSession) -> list[LiveLossAnchor]:
+    """Select only active wallets on their latest identified Kraken account.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        Current anchors, retaining an active wallet when its sample evidence is missing.
+    """
+    anchors = await open_anchors(session)
+    active = set(await live_kraken_wallet_ids(session)) if anchors else set()
+    current = []
+    for anchor in anchors:
+        newest = await LiveLossStore(session, anchor.wallet_id).newest_sample()
+        if anchor.wallet_id in active and (
+            newest is None or newest.account_id == anchor.account_id
+        ):
+            current.append(anchor)
+    return current
+
+
 @dataclass(frozen=True, slots=True)
 class LiveLossStore:
     """Session-bound access to the loss evidence of one live wallet."""
@@ -282,20 +311,40 @@ class LiveLossStore:
         Returns:
             The newest evidence about the account.
         """
-        return LossPosition(
-            anchor,
-            await self.last_valid(anchor.account_id),
-            await self.pending(anchor.account_id),
-            await read_loss_limit(self.session),
-            await self.session.scalar(
-                select(func.max(LiveLossSample.requested_at)).where(
-                    LiveLossSample.wallet_id == self.wallet_id,
-                    LiveLossSample.account_id == anchor.account_id,
-                    LiveLossSample.valid,
-                    LiveLossSample.breach,
-                    LiveLossSample.requested_at > anchor.budget_started_at,
+        valid = await self.last_valid(anchor.account_id)
+        scope = (
+            LiveLossSample.wallet_id == self.wallet_id,
+            LiveLossSample.account_id == anchor.account_id,
+            LiveLossSample.anchor_id.in_(
+                select(LiveLossAnchor.anchor_id).where(
+                    LiveLossAnchor.wallet_id == self.wallet_id,
+                    LiveLossAnchor.account_id == anchor.account_id,
+                    LiveLossAnchor.sample_id == anchor.sample_id,
                 )
             ),
+        )
+        breach = await self.session.scalar(
+            select(LiveLossSample)
+            .where(*scope, LiveLossSample.breach)
+            .order_by(LiveLossSample.id.desc())
+            .limit(1)
+        )
+        disputed = await self.session.scalar(
+            select(LiveLossSample.id)
+            .where(
+                *scope,
+                LiveLossSample.id > (valid.id if valid else 0),
+                LiveLossSample.evidence["possible_breach"].as_boolean().is_(True),
+            )
+            .limit(1)
+        )
+        return LossPosition(
+            anchor,
+            valid,
+            await self.pending(anchor.account_id),
+            await read_loss_limit(self.session),
+            breach,
+            disputed is not None,
         )
 
     async def last_valid(self, account_id: str) -> LiveLossSample | None:
@@ -448,26 +497,30 @@ class LiveLossStore:
         )
         return set(rows)
 
-    async def claimed_since(self, since: datetime) -> bool:
-        """Check whether any order was claimed for sending after a moment.
+    async def claimed_since(self, account_id: str, since: datetime) -> bool:
+        """Check claims for this account, including an unknown identity as possible exposure.
 
         Args:
-            since: Exclusive lower bound.
+            account_id: Kraken account whose exposure is at risk.
+            since: Inclusive lower bound allowing for clock skew.
 
         Returns:
-            Whether a newer send claim exists.
+            Whether a new or still unresolved send exists.
         """
-        return (
-            await self.session.scalar(
-                select(LiveWalletReservationFact.client_id)
-                .where(
-                    LiveWalletReservationFact.wallet_id == self.wallet_id,
-                    LiveWalletReservationFact.fact == "started",
-                    LiveWalletReservationFact.recorded_at > since,
-                )
-                .limit(1)
+        details = await self.session.scalars(
+            select(LiveWalletReservationFact.detail).where(
+                LiveWalletReservationFact.wallet_id == self.wallet_id,
+                LiveWalletReservationFact.fact == "started",
+                LiveWalletReservationFact.recorded_at >= since,
             )
-        ) is not None
+        )
+        if any(not detail or detail.get("account_id") in (None, account_id) for detail in details):
+            return True
+        wallet = LiveWalletStore(self.session, self.wallet_id)
+        return any(
+            item.send is not None and item.send.account_id == account_id
+            for item in (await wallet.reservations()).values()
+        )
 
     async def may_have_orders_or_margin(self) -> bool:
         """Check the wallet's own records for working orders, sends and margin positions.
@@ -600,9 +653,18 @@ async def alertable_outages(session: AsyncSession, since: datetime) -> Sequence[
     Returns:
         One ``blind`` row per outage.
     """
+    anchors = await current_anchors(session)
+    identified = select(LiveLossSample.public_id).where(
+        tuple_(LiveLossSample.wallet_id, LiveLossSample.account_id).in_(
+            [(anchor.wallet_id, anchor.account_id) for anchor in anchors]
+        )
+    )
     rows = await session.scalars(
         select(LiveLossOutage).where(
-            LiveLossOutage.step == "blind", LiveLossOutage.recorded_at >= since
+            LiveLossOutage.step == "blind",
+            LiveLossOutage.recorded_at >= since,
+            LiveLossOutage.sample_id.in_(identified)
+            | LiveLossOutage.sample_id.in_([anchor.sample_id for anchor in anchors]),
         )
     )
     return rows.all()
@@ -617,9 +679,9 @@ async def alertable_funding(session: AsyncSession) -> Sequence[LiveLossFunding]:
     Returns:
         Pending entries, oldest first.
     """
-    rows = await session.scalars(
-        select(LiveLossFunding)
-        .where(LiveLossFunding.state == "pending", where_open_version(LiveLossFunding))
-        .order_by(LiveLossFunding.id)
-    )
-    return rows.all()
+    pending = [
+        entry
+        for anchor in await current_anchors(session)
+        for entry in await LiveLossStore(session, anchor.wallet_id).pending(anchor.account_id)
+    ]
+    return sorted(pending, key=lambda row: row.id)

@@ -1653,7 +1653,11 @@ the same account or releasing the halt leaves the anchor in place.
 3. With no working orders, unresolved sends or pending confirmations, seal a
     valid reading at most 60 seconds old covered by a complete ledger read.
     The wallet snapshot must be fresh and agree on the account. A send or
-    newly detected funding since the reading requires new evidence.
+    newly detected funding since the reading requires new evidence. Before
+    sealing or re-anchoring, independently check Kraken for pending withdrawals.
+    Balance already deducts them, and a later cancellation could mask a loss.
+    The ledger has no reliable clearance signal. Both actions require an explicit
+    confirmation and reject a visible pending withdrawal or a newer invalid sample.
 4. Save the returned anchor ID for review. A second seal is refused. Changing
     the wallet or Kraken account requires a separate seal. A surviving
     `enabled` setting alone cannot authorize an exposure increase.
@@ -1669,41 +1673,62 @@ A difference above 3 EUR invalidates the sample. Stale marks are allowed
 only below 0.50 EUR combined. An unmarked positive balance contributes zero
 locally and must still fit the 3 EUR comparison.
 
-A first loss at or above the limit blocks new exposure and schedules a
-retake after four seconds. A second breach within 60 seconds commits the
+If disagreement or stale marks invalidate a sample, it stays invalid for
+visibility, sealing and reset.
+For the stop alone, use the smaller loss supported by both readings. Subtract
+unconfirmed incoming funds from the higher equity, then subtract that result
+from the anchor. With a 100 EUR anchor and no funding, 40 and 50 EUR prove
+at least 50 EUR of loss. Readings of 40 and 90 EUR leave the loss uncertain.
+That uncertainty immediately blocks increases and reset until a valid reading
+arrives. It prompts a quick retake and cannot confirm a breach. Split reads,
+stale ledger evidence and unexplained inflows cannot prove a breach either.
+
+A first breach blocks new exposure and schedules a retake four seconds from
+the start of the sample. If a pass takes longer, the next starts immediately
+after commit. A second breach within 60 seconds commits the
 [wallet-wide halt](#wallet-wide-live-halt) with that sample, even after an
-intervening recovery. The existing sweep and `live_halt_latched` alert follow.
-This is a sampled stop. Short dips can escape detection, and disagreement
-during a crash can lead to the slower outage path. Private reads yield to
-orders between calls. An in-flight private call can still delay an order.
+intervening recovery. Sampling and confirmation use the executor's monotonic
+clock. Across restarts only a nonnegative UTC interval can confirm a breach.
+The existing sweep and `live_halt_latched` alert follow. Short dips can escape
+detection. Private reads yield to orders between calls. An in-flight private
+call can still delay an order. The executor checks its credential revision
+under the halt writer lock and discards results from a superseded key.
 
 ### Funding and outages
 
 The ledger reader normally runs every second sample, overlapping 30 minutes
 and deduplicating by ledger ID. A full page requires another page. Only a
-complete walk advances coverage. An unexplained inflow above 5 EUR requires
-matching ledger balances before a sample can count. A ledger position more
-than three minutes old also invalidates a reading.
+complete walk advances coverage. The overlap starts from the earlier of
+the last complete read and the last valid sample, even after a long outage.
+Gross increases above 5 EUR require matching ledger balances for the changed
+assets. A purchase must also reconcile its debit and the running balances
+back to the last valid sample, even when a deposit leaves cash unchanged.
+A ledger position more than three minutes old invalidates a reading.
 
 Deposits, withdrawals, transfers, rewards and unfamiliar types require review.
 Trades, fees, margin, rollover and settled entries do not. New funding alerts
 the owner and blocks increased exposure. Pending inflows are subtracted and
 outflows receive no credit. Confirm signed EUR values per ledger ID after
 checking settlement and cancellations. EUR entries have proposed values.
-Supply the valuation for other assets. A pre-anchor withdrawal cannot earn
-credit. Confirmation versions the anchor and preserves the original budget
-start. Funding still pending after 15 minutes with possible exposure triggers
-a stop and can trigger another after release.
+Supply the valuation for other assets. Deposits require a positive EUR value.
+A pre-anchor withdrawal cannot earn credit. Confirmation versions the anchor
+and preserves the original budget start. Funding still pending after 15 minutes
+with possible exposure triggers a stop and can trigger another after release.
 
 The trader checks durable samples every five seconds, independently of the
 executor. At two minutes without a valid sample, new exposure is blocked and
 one outage alert is due. At 15 minutes, the trader latches if inventory above
 dust, margin, a working order, a newer send claim or missing evidence means
-exposure is possible. A demonstrably flat account stays blocked without a
-new stop. Restore the executor and reconcile the account before recovery.
+exposure is possible. Claims for the current account count from five seconds
+before the sample. An unresolved send counts regardless of age. Watch and
+paging follow the active wallet and its latest identified account. A
+demonstrably flat account stays blocked without a new stop. Restore the
+executor and reconcile the account before recovery.
 
-Routine retention keeps 30 days of samples plus every breach and every sample
-cited by an anchor version or outage. All funding and anchor versions remain.
+Automatic and manual purges keep 30 days of samples, the latest identified
+account per wallet, the latest valid sample per account, both readings behind
+each loss latch, and every sample cited by an anchor version or outage. An
+isolated breach can age out. All funding and anchor versions remain.
 Downgrade locks the loss tables before checking and refuses even a closed
 anchor. Do not remove history to force a downgrade.
 

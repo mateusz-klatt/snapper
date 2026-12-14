@@ -20,11 +20,12 @@ from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LATCH_AFTER
 from snapper.core.live_loss_risk import outage_stage
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import LossPosition
-from snapper.data.live_loss_store import open_anchors
+from snapper.data.live_loss_store import current_anchors
 from snapper.data.models import LiveLossOutage
 from snapper.data.repository import Repository
 
@@ -66,10 +67,10 @@ async def watch_live_loss(repository: Repository) -> None:
 
 
 async def _findings(session: AsyncSession, now: datetime) -> list[_Finding]:
-    """Judge every open anchor."""
+    """Judge every current anchor."""
     latched: bool | None = None
     findings: list[_Finding] = []
-    for anchor in await open_anchors(session):
+    for anchor in await current_anchors(session):
         if latched is None:
             latched = await _is_latched(session)
         store = LiveLossStore(session, anchor.wallet_id)
@@ -116,7 +117,9 @@ async def _may_be_exposed(store: LiveLossStore, position: LossPosition) -> bool:
         return True
     try:
         async with store.session.begin_nested():
-            return await store.claimed_since(position.seen_at)
+            return await store.claimed_since(
+                position.anchor.account_id, position.seen_at - CLOCK_SKEW
+            )
     except Exception as exc:
         logger.error("Cannot rule out a live send since the last sample: {}", type(exc).__name__)
         return True

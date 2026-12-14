@@ -26,6 +26,7 @@ from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_loss_gate import exposure_block
 from snapper.core.json_types import JsonObject
+from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LIVE_LOSS_ANCHOR_MISSING
 from snapper.core.live_loss_risk import SEAL_MAX_AGE
 from snapper.core.live_loss_risk import AnchorKind
@@ -59,11 +60,13 @@ class LossAdminRequest:
         wallet_id: Live wallet public ID.
         reason: Why, at most 256 characters.
         actor: Authenticated human.
+        confirm_no_pending_withdrawals: Human verification of settlement before starting a budget.
     """
 
     wallet_id: str
     reason: str
     actor: LiveHaltActor
+    confirm_no_pending_withdrawals: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +341,8 @@ class _Work:
     async def start_budget(self, kind: AnchorKind) -> LiveLossStatus:
         """Anchor the equity of a fresh sample while the account is at rest."""
         await _require_halted(self.store.session)
+        if self.request.confirm_no_pending_withdrawals is not True:
+            raise _unusable("Check the account and confirm there are no pending withdrawals")
         if await self.store.pending(self.account_id):
             raise LiveHaltRequestError(
                 "live_loss_funding_unconfirmed", "Confirm the pending account funding first"
@@ -345,6 +350,14 @@ class _Work:
         sample = await self.store.sealable_sample(self.account_id, self.clock.now - SEAL_MAX_AGE)
         if sample is None or sample.equity_eur is None or sample.ledger_through is None:
             raise _unusable("No valid sample with a ledger read from the last minute. Try again")
+        newest = await self.store.newest_sample()
+        assert newest is not None
+        if (sample.evidence or {}).get("pending_withdrawal") or (newest.evidence or {}).get(
+            "pending_withdrawal"
+        ):
+            raise _unusable("Wait for the pending withdrawal to settle")
+        if not newest.valid:
+            raise _unusable("The newest account reading is invalid")
         if await self.store.has_funding_since(self.account_id, sample.requested_at):
             raise _unusable("Account funding was just detected. Try again after the next sample")
         await self._require_rest(sample)
@@ -358,7 +371,7 @@ class _Work:
                 "ledger_through": sample.ledger_through,
                 "holdings": evidence.get("holdings", {}),
             },
-            {"sample_id": sample.public_id},
+            {"sample_id": sample.public_id, "confirm_no_pending_withdrawals": True},
         )
 
     async def _require_rest(self, sample: LiveLossSample) -> None:
@@ -374,7 +387,7 @@ class _Work:
         if (
             snapshot.evidence.orders
             or unresolved
-            or await self.store.claimed_since(sample.requested_at)
+            or await self.store.claimed_since(self.account_id, sample.requested_at - CLOCK_SKEW)
         ):
             raise LiveHaltRequestError(
                 "live_loss_orders_unresolved", "Wait until no order works and every send is settled"
@@ -447,6 +460,10 @@ async def _require_halted(session: AsyncSession) -> None:
 def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal) -> None:
     """Refuse a confirmed amount that has the wrong sign or would grant loss budget."""
     outgoing = Decimal(row.amount) < 0
+    if Decimal(row.amount) > 0 and amount.is_zero():
+        raise LiveHaltRequestError(
+            "live_loss_amount_refused", "A deposit needs a positive EUR valuation"
+        )
     if not amount.is_finite() or amount < floor or (outgoing and amount > 0):
         raise LiveHaltRequestError(
             "live_loss_amount_refused",

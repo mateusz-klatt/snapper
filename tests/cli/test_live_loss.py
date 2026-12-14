@@ -99,7 +99,10 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         refusal = runner.invoke(app, ["live-loss", "seal", *args, actor])
         assert refusal.exit_code == 1 and "live_loss_human_only" in refusal.output
     args.append("admin")
-    result = runner.invoke(app, ["live-loss", "seal", *args])
+    review = "--confirm-no-pending-withdrawals"
+    refusal = runner.invoke(app, ["live-loss", "seal", *args])
+    assert refusal.exit_code == 1 and "pending withdrawals" in refusal.output
+    result = runner.invoke(app, ["live-loss", "seal", *args, review])
     assert result.exit_code == 0, result.output
     anchor = json.loads(result.stdout)[0]["anchor"]["anchor_id"]
     deposit = asyncio.run(_deposit(url, wallet))
@@ -114,7 +117,8 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert confirmed["loss_eur"] == "5"
     renew = ["live-loss", "re-anchor", *args, "--anchor-id", confirmed["anchor"]["anchor_id"]]
     assert runner.invoke(app, renew).exit_code == 1
-    renewed = runner.invoke(app, [*renew, "--confirm-new-budget"])
+    assert runner.invoke(app, [*renew, "--confirm-new-budget"]).exit_code == 1
+    renewed = runner.invoke(app, [*renew, "--confirm-new-budget", review])
     assert renewed.exit_code == 0 and json.loads(renewed.stdout)[0]["loss_eur"] == "0"
 
 

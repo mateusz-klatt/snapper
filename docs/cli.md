@@ -2202,14 +2202,17 @@ record. A confirmation returns a new anchor ID. Repeat `--amount` once per
 reviewed entry and use signed EUR values, including for non-EUR assets.
 
 ```shell
-snapper live-loss seal --wallet WALLET_UUID --operator NAME --reason "Opening equity verified"
+snapper live-loss seal --wallet WALLET_UUID --operator NAME --reason "Opening equity verified" --confirm-no-pending-withdrawals
 snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason "Deposit settled" --anchor-id ANCHOR_UUID --amount LEDGER_ID=20.00
-snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget
+snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget --confirm-no-pending-withdrawals
 ```
 
 Re-anchoring forgets the accumulated loss. Sealing and re-anchoring require
-halted mode, fresh evidence and a settled wallet. Neither action releases a
-stop. See [operations](operations.md#automatic-live-loss-halt).
+halted mode, fresh evidence and a settled wallet. Check Kraken for pending
+withdrawals before passing `--confirm-no-pending-withdrawals`. The current
+balance alone cannot prove settlement. A positive deposit needs a positive
+EUR valuation. Neither action releases a stop.
+See [operations](operations.md#automatic-live-loss-halt).
 
 ## Data Archive
 
@@ -2298,8 +2301,9 @@ snapper archive --table instruments --day 2024-03-15
   consequence, execution storage is currently **UNBOUNDED**: no
   automatic retention prunes it and no manual purge path exists. Bounding execution
   storage is deferred pending an anchor-aware retention design.
-- Purging `live_loss_samples` preserves breaches and samples referenced by
-    any anchor or outage. Automatic retention keeps 30 days of samples.
+- Purging `live_loss_samples` keeps 30 days, both samples behind each loss halt,
+    every anchor and outage reference, each wallet's latest identified sample
+    and each account's latest valid sample. An unreferenced breach can expire.
 - Event archive CSV files include full temporal metadata (`public_id`,
   `timestamp`, `known_to`, `session_id`, `sequence_id`).
 - Merge/dedup for events uses `(public_id, timestamp, known_to)` as key.

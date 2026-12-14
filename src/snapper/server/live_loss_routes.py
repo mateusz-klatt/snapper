@@ -46,11 +46,27 @@ _Repository = Annotated[Repository, Depends(get_repository_dependency)]
 _Amount = Annotated[str, Field(max_length=40, pattern=r"^-?\d+(\.\d+)?$")]
 
 
-class LiveLossSealRequest(StrictBody):
-    """Anchor the current equity of an account that has no anchor."""
+class _LossRequest(StrictBody):
+    """Common identity and audit fields for an administrator."""
 
     wallet_public_id: UUID = Field(strict=False)
     reason: str = Field(min_length=1, max_length=256)
+
+
+class LiveLossSealRequest(_LossRequest):
+    """Anchor the current equity after independent withdrawal review."""
+
+    confirm_no_pending_withdrawals: Literal[True] = Field(
+        description="Confirm in Kraken that no withdrawals are pending"
+    )
+
+    @field_validator("confirm_no_pending_withdrawals", mode="before")
+    @classmethod
+    def _settled(cls, value: object) -> Literal[True]:
+        """Require the JSON boolean after an independent settlement check."""
+        if value is not True:
+            raise ValueError("Confirm that there are no pending withdrawals with true")
+        return True
 
 
 class LiveLossReanchorRequest(LiveLossSealRequest):
@@ -70,7 +86,7 @@ class LiveLossReanchorRequest(LiveLossSealRequest):
         return True
 
 
-class LiveLossFundingRequest(LiveLossSealRequest):
+class LiveLossFundingRequest(_LossRequest):
     """Confirm the signed EUR value of pending ledger entries."""
 
     anchor_id: UUID = Field(strict=False, description="Anchor returned by the live loss status")
@@ -82,7 +98,7 @@ class LiveLossFundingRequest(LiveLossSealRequest):
 async def _run(
     repository: Repository,
     action: Callable[[AsyncSession, LossAdminRequest], Awaitable[LiveLossStatus]],
-    body: LiveLossSealRequest,
+    body: _LossRequest,
     principal: AuthPrincipal,
 ) -> LiveLossStatus:
     """Commit one admin action and translate its refusals."""
@@ -91,7 +107,12 @@ async def _run(
             403, detail="Only an active human administrator can change the loss budget"
         )
     actor = LiveHaltActor("owner", principal.user_public_id or principal.username, "rest")
-    request = LossAdminRequest(str(body.wallet_public_id), body.reason, actor)
+    request = LossAdminRequest(
+        str(body.wallet_public_id),
+        body.reason,
+        actor,
+        isinstance(body, LiveLossSealRequest) and body.confirm_no_pending_withdrawals,
+    )
     try:
         return await commit_live_halt_write(repository, lambda session: action(session, request))
     except LiveHaltRequestError as exc:

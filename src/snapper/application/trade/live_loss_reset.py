@@ -15,8 +15,7 @@ from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_loss_risk import LIVE_LOSS_SAMPLE_STALE
 from snapper.core.live_loss_risk import outage_stage
 from snapper.data.live_loss_store import LiveLossStore
-from snapper.data.live_loss_store import open_anchors
-from snapper.data.live_wallet_store import live_kraken_wallet_ids
+from snapper.data.live_loss_store import current_anchors
 
 
 async def live_loss_reset_refusal(session: AsyncSession) -> tuple[str, str] | None:
@@ -29,14 +28,8 @@ async def live_loss_reset_refusal(session: AsyncSession) -> tuple[str, str] | No
         A stable code and an explanation, or None when the reset may proceed.
     """
     now = datetime.now(UTC)
-    anchors = await open_anchors(session)
-    active = set(await live_kraken_wallet_ids(session)) if anchors else set()
-    for anchor in anchors:
+    for anchor in await current_anchors(session):
         store = LiveLossStore(session, anchor.wallet_id)
-        newest = await store.newest_sample()
-        moved = newest is not None and newest.account_id != anchor.account_id
-        if moved or anchor.wallet_id not in active:
-            continue
         position = await store.position(anchor)
         loss = position.loss
         if position.sample is None or loss is None or outage_stage(position.seen_at, now) != "none":

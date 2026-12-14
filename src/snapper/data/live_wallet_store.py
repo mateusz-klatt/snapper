@@ -94,7 +94,13 @@ class LiveWalletStore:
         return store
 
     async def _require_credential(self, credential: CredentialVersion) -> None:
-        """Lock the matching revision so rotation cannot commit before the guarded write."""
+        """Pin the matching revision until the guarded transaction ends.
+
+        A send checks its credential before taking the shared halt lock. A
+        sample takes the exclusive halt lock first. PostgreSQL FOR SHARE lets
+        both readers pin the same revision without a lock cycle, while an
+        update that retires the revision still has to wait.
+        """
         matching = await self.session.scalar(
             select(WalletCredential.public_id)
             .where(
@@ -102,7 +108,7 @@ class LiveWalletStore:
                 WalletCredential.public_id == credential.public_id,
                 WalletCredential.timestamp == credential.timestamp,
             )
-            .with_for_update()
+            .with_for_update(read=True)
         )
         if matching is None:
             raise WalletCredentialChangedError(

@@ -191,20 +191,25 @@ def _entry(asset: str, at: str, balance: str) -> LedgerBalance:
     return LedgerBalance(asset, Decimal(at), Decimal(balance))
 
 
-def test_market_moves_and_trades_are_no_inflow() -> None:
-    """Ignore value that came from prices or from swapping assets.
+def test_market_moves_and_ledger_backed_trades_are_no_inflow() -> None:
+    """Distinguish price changes from large transfers.
 
-    Given: 100 EUR in the previous sample.
-    When: 50 EUR became BTC, or all of it did, or only the mark changed.
-    Then: None of them is an unexplained inflow.
+    Given large trades,
+    When balances change,
+    Then require both legs but ignore pure price moves.
     """
     marks = {"BTC": _BTC}
     before = _balances(EUR="100")
-    assert not has_unexplained_inflow(before, _balances(EUR="49.9", BTC="0.001"), marks, None)
-    assert not has_unexplained_inflow(before, _balances(BTC="0.002"), marks, None)
     held = _balances(BTC="0.002")
     assert not has_unexplained_inflow(held, held, {"BTC": AssetMark(Decimal(90000))}, None)
-    assert not has_unexplained_inflow(held, _balances(EUR="104"), marks, None)
+    for previous, current in (
+        (before, _balances(EUR="49.9", BTC="0.001")),
+        (before, held),
+        (held, _balances(EUR="104")),
+    ):
+        assert has_unexplained_inflow(previous, current, marks, None)
+        ledger = [_entry(asset, "1", str(current.get(asset, 0))) for asset in ("EUR", "BTC")]
+        assert not has_unexplained_inflow(previous, current, marks, ledger)
 
 
 @pytest.mark.parametrize("added,unexplained", [("5", False), ("5.01", True)])
@@ -355,3 +360,23 @@ def test_halt_reason_names_the_numbers_and_fits() -> None:
     long = halt_reason(*numbers, many)
     assert len(long) == 256
     assert long.endswith("...")
+
+
+def test_negative_cash_repaid_to_omitted_zero() -> None:
+    """Treat absent EUR as zero.
+
+    Given a cash debit,
+    When repayment removes the balance,
+    Then match the ledger zero.
+    """
+    assert not has_unexplained_inflow(_balances(EUR="-10"), {}, {}, [_entry("EUR", "1", "0")])
+
+
+def test_backward_clock_is_not_a_confirming_sample() -> None:
+    """Reject negative elapsed time across restarts.
+
+    Given no shared timer,
+    When a sample predates a breach,
+    Then start a new window.
+    """
+    assert breach_verdict(Decimal(50), Decimal(50), _NOW, _NOW + timedelta(seconds=1)) == "breach"

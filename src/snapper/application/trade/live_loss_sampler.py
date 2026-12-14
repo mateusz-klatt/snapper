@@ -39,6 +39,7 @@ from snapper.application.trade.live_loss_account import PatientReader
 from snapper.application.trade.live_loss_account import SplitReadingError
 from snapper.application.trade.live_loss_account import read_account
 from snapper.application.trade.live_loss_account import read_marks
+from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import BREACH_RETAKE_DELAY
 from snapper.core.live_loss_risk import BREACH_RETAKE_SPAN
@@ -62,6 +63,7 @@ from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import marked_funding
 from snapper.data.live_loss_store import sample_prices
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
@@ -70,7 +72,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 LOSS_HALT_ACTOR: Final[LiveHaltActor] = LiveHaltActor("system", "live loss halt", "system")
 
-type SampleOutcome = Literal["valid", "invalid", "breach", "latched"]
+type SampleOutcome = Literal["valid", "invalid", "breach", "latched", "uncertain"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +86,7 @@ class Observation:
         marks: EUR prices of the current and previously held assets.
         ledger: Ledger pass made after the balances, if any.
         fault: Why the account could not be read, if it could not.
+        started: Monotonic time within the executor session.
     """
 
     requested_at: datetime
@@ -92,6 +95,7 @@ class Observation:
     marks: dict[str, AssetMark] = field(default_factory=dict)
     ledger: LedgerPass | None = None
     fault: str | None = None
+    started: float = field(default_factory=lambda: asyncio.get_running_loop().time())
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,22 +115,27 @@ class LiveLossSampler:
     Attributes:
         repository: Repository for the configured database.
         client: The executor's Kraken client.
-        wallet_id: Wallet that trades on the account.
+        credential: Exact wallet credential loaded by the executor.
         busy: Whether an order or another private call needs the connection.
     """
 
     repository: Repository
     client: KrakenAccountReader
-    wallet_id: str
+    credential: CredentialVersion
     busy: Callable[[], bool]
     _walker: LedgerWalker | None = field(default=None, init=False)
     _tracker: SequenceTracker = field(default_factory=SequenceTracker, init=False)
     _ledger_account: str | None = field(default=None, init=False)
-    _breached_at: datetime | None = field(default=None, init=False)
+    _retake_started: float | None = field(default=None, init=False)
 
-    def __post_init__(self) -> None:
-        """Use the canonical wallet identity for stored evidence."""
-        self.wallet_id = str(UUID(self.wallet_id))
+    @property
+    def wallet_id(self) -> str:
+        """Return the canonical identity of the credential's wallet.
+
+        Returns:
+            Wallet public ID.
+        """
+        return str(UUID(self.credential.wallet_public_id))
 
     async def run(self, running: Callable[[], bool]) -> None:
         """Sample until the executor stops. A failed pass is retried at the next one.
@@ -134,28 +143,32 @@ class LiveLossSampler:
         Args:
             running: Whether the executor still runs.
         """
+        loop = asyncio.get_running_loop()
         while running():
-            started = datetime.now(UTC)
+            started = loop.time()
             outcome: SampleOutcome = "invalid"
             try:
                 outcome = await self.sample()
             except Exception as exc:
                 logger.error("Live loss sample failed, will retry: {}", type(exc).__name__)
-            elapsed = datetime.now(UTC) - started
+            elapsed = loop.time() - started
             delay = self._next_delay(outcome, started)
-            await asyncio.sleep(max(timedelta(seconds=1), delay - elapsed).total_seconds())
+            await asyncio.sleep(max(0.0, delay.total_seconds() - elapsed))
 
-    def _next_delay(self, outcome: SampleOutcome, started: datetime) -> timedelta:
+    def _next_delay(self, outcome: SampleOutcome, started: float) -> timedelta:
         """Retake a breaching sample at once, and an unreadable retake for a short while."""
-        if outcome == "breach":
-            self._breached_at = started
+        if outcome == "uncertain" and self._retake_started is not None:
+            return SAMPLE_INTERVAL
+        if outcome in ("breach", "uncertain"):
+            self._retake_started = started
             return BREACH_RETAKE_DELAY
         retaking = (
-            self._breached_at is not None and started - self._breached_at <= BREACH_RETAKE_SPAN
+            self._retake_started is not None
+            and started - self._retake_started <= BREACH_RETAKE_SPAN.total_seconds()
         )
         if outcome == "invalid" and retaking:
             return BREACH_RETAKE_DELAY
-        self._breached_at = None
+        self._retake_started = None
         return SAMPLE_INTERVAL
 
     async def sample(self) -> SampleOutcome:
@@ -167,7 +180,10 @@ class LiveLossSampler:
         observation = await self._observe()
         async with self.repository.session() as session:
             outcome = await store_observation(
-                LiveLossStore(session, self.wallet_id), observation, self._tracker
+                LiveLossStore(session, self.wallet_id),
+                observation,
+                self._tracker,
+                credential=self.credential,
             )
             await session.commit()
         return outcome
@@ -195,7 +211,7 @@ class LiveLossSampler:
                 seen = replace(seen, reading=reading, marks=marks)
                 if history.needs_ledger(seen):
                     seen = replace(
-                        seen, ledger=await self._walker.advance(reader, history.ledger_through)
+                        seen, ledger=await self._walker.advance(reader, history.walk_from)
                     )
         except SplitReadingError:
             return replace(seen, fault="account_moved")
@@ -209,11 +225,14 @@ class LiveLossSampler:
         async with self.repository.session() as session:
             store = LiveLossStore(session, self.wallet_id)
             anchor = await store.anchor(account_id)
+            previous = await store.last_valid(account_id)
+            through = await store.ledger_through(account_id) or datetime.now(UTC)
             return _History(
-                sample_balances(await store.last_valid(account_id)),
+                sample_balances(previous),
                 {item.asset for item in await store.pending(account_id)},
                 anchor is not None,
-                await store.ledger_through(account_id) or datetime.now(UTC),
+                through,
+                through if previous is None else min(through, previous.requested_at),
             )
 
 
@@ -225,6 +244,7 @@ class _History:
     pending_assets: set[str]
     anchored: bool
     ledger_through: datetime
+    walk_from: datetime
 
     def needs_ledger(self, seen: Observation) -> bool:
         """Read the ledger when due, for a sudden inflow, and for every sample before a seal."""
@@ -255,7 +275,11 @@ def sample_balances(sample: LiveLossSample | None) -> dict[str, Decimal]:
 
 
 async def store_observation(
-    store: LiveLossStore, seen: Observation, tracker: SequenceTracker
+    store: LiveLossStore,
+    seen: Observation,
+    tracker: SequenceTracker,
+    *,
+    credential: CredentialVersion,
 ) -> SampleOutcome:
     """Store one sample with its funding entries and latch when it confirms a breach.
 
@@ -265,11 +289,17 @@ async def store_observation(
         store: Loss evidence of the wallet in a fresh session.
         seen: What the pass read.
         tracker: Provenance of the sampling task.
+        credential: Loaded client revision for executor observations.
 
     Returns:
         What the sample showed.
     """
     await reserve_live_halt_write(store.session)
+    try:
+        await LiveWalletStore.open(store.session, store.wallet_id, credential=credential)
+    except ValueError:
+        logger.warning("Discarding live loss sample after wallet or credential change")
+        return "invalid"
     clock = StoreClock(datetime.now(UTC), tracker)
     if seen.account_id is None:
         store.session.add(_sample_row(store, seen, _Judgement(seen.fault), clock))
@@ -299,7 +329,7 @@ def _judge(
     holdings = account_holdings(seen.reading.balances, seen.marks)
     equity = read_equity(seen.reading.kraken_eur, seen.reading.unrealized_eur, holdings)
     entries = seen.ledger.balances() if seen.ledger is not None and seen.ledger.complete else None
-    reason = seen.fault or equity.invalid
+    reason = seen.fault
     if reason is None and (through is None or seen.requested_at - through > LEDGER_MAX_AGE):
         reason = "ledger_stale"
     if (
@@ -310,7 +340,12 @@ def _judge(
         )
     ):
         reason = "unexplained_inflow"
-    return _Judgement(reason, equity, holdings, seen.reading.margin_open or holds_assets(holdings))
+    return _Judgement(
+        reason or equity.invalid,
+        equity,
+        holdings,
+        seen.reading.margin_open or holds_assets(holdings),
+    )
 
 
 async def _store_funding(
@@ -364,22 +399,58 @@ async def _measure_loss(
     row.anchor_id = anchor.anchor_id
     prices = sample_prices(row)
     pending_in = pending_incoming_eur(marked_funding(item, prices) for item in position.pending)
-    if row.valid and pending_in is None:
+    if pending_in is None:
         row.valid, row.invalid_reason = False, "funding_unvalued"
-    if not row.valid or row.equity_eur is None or pending_in is None:
         return "invalid"
     sealed = Decimal(anchor.equity_eur)
-    loss = loss_eur(sealed, Decimal(row.equity_eur), pending_in)
+    loss = _supported_loss(row, sealed, pending_in, position.limit)
+    if loss is None:
+        return "uncertain" if (row.evidence or {}).get("possible_breach") else "invalid"
     row.loss_eur = str(loss)
-    verdict = breach_verdict(loss, position.limit, row.requested_at, position.last_breach)
+    last = position.last_breach
+    verdict = breach_verdict(loss, position.limit, row.requested_at, _prior_time(row, last))
     row.breach = verdict != "clear"
     if verdict != "latch":
         return "breach" if row.breach else "valid"
     if not await _is_latched(store):
+        assert last is not None and row.evidence is not None
+        row.evidence["confirms_breach"] = last.public_id
         holdings = account_holdings(seen.reading.balances if seen.reading else {}, seen.marks)
         reason = halt_reason(loss, position.limit, sealed, holdings)
         await latch_live_halt(store.session, reason, LOSS_HALT_ACTOR)
     return "latched"
+
+
+def _supported_loss(
+    row: LiveLossSample, sealed: Decimal, pending: Decimal, limit: Decimal
+) -> Decimal | None:
+    """Keep normal valuation for valid samples. Disputed valuations can only prove loss.
+
+    Subtracting the higher valuation gives the minimum loss supported by
+    both readings. A straddle freezes exposure, without confirming a breach
+    or advancing the last valid sample. Other faults provide no evidence.
+    """
+    if row.valid:
+        return loss_eur(sealed, Decimal(str(row.equity_eur)), pending)
+    if row.invalid_reason not in ("stale_mark", "readings_disagree"):
+        return None
+    assert row.evidence is not None and row.own_eur is not None and row.kraken_eur is not None
+    own, kraken = Decimal(row.own_eur), Decimal(row.kraken_eur)
+    if loss_eur(sealed, min(own, kraken), pending) >= limit:
+        row.evidence["possible_breach"] = True
+    lower_bound = loss_eur(sealed, max(own, kraken), pending)
+    return lower_bound if lower_bound >= limit else None
+
+
+def _prior_time(row: LiveLossSample, last: LiveLossSample | None) -> datetime | None:
+    """Project elapsed loop time onto this sample, using UTC only across restarts."""
+    if last is None:
+        return None
+    if row.session_id != last.session_id:
+        return last.requested_at
+    assert row.evidence is not None and last.evidence is not None
+    elapsed = float(str(row.evidence["started"])) - float(str(last.evidence["started"]))
+    return row.requested_at - timedelta(seconds=elapsed)
 
 
 async def _is_latched(store: LiveLossStore) -> bool:
@@ -425,6 +496,11 @@ def _evidence(seen: Observation, judged: _Judgement) -> JsonObject | None:
         for item in judged.holdings
     }
     return {
+        "started": seen.started,
+        "pending_withdrawal": any(
+            entry.ledger_type == "withdrawal" and entry.subtype.casefold() == "pending"
+            for entry in (() if seen.ledger is None else seen.ledger.entries)
+        ),
         "holdings": holdings,
         "other_prices_eur": {
             asset: str(mark.price_eur)

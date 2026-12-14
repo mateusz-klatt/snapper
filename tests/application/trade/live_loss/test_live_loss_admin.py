@@ -18,6 +18,7 @@ from httpx import AsyncClient
 from sqlalchemy import delete
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,15 +38,18 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.data.live_loss_store import LiveLossStore
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Control
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
+from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server import live_loss_routes
 from snapper.server.dependencies import get_repository_dependency
+from tests.application.trade.live_loss.test_live_loss_sampler import _entry
 from tests.application.trade.live_loss.test_live_loss_sampler import _record
 from tests.application.trade.live_loss.test_live_loss_sampler import _seen
 from tests.application.trade.test_live_halt import _OWNER
@@ -68,7 +72,12 @@ from tests.helpers.live_loss import loss_sample
 
 def _request(case: WalletCase) -> LossAdminRequest:
     """Identify the wallet and the owner who reviewed it."""
-    return LossAdminRequest(case.credential.wallet_public_id, "Reviewed balances", OWNER_ACTOR)
+    return LossAdminRequest(
+        case.credential.wallet_public_id,
+        "Reviewed balances",
+        OWNER_ACTOR,
+        confirm_no_pending_withdrawals=True,
+    )
 
 
 async def _unseal(case: WalletCase) -> LossAdminRequest:
@@ -115,10 +124,11 @@ async def test_seal_confirm_reanchor_history(wallet_case: WalletCase) -> None:
     async with _client(case.primary, _OWNER) as client:
         before = (await client.get("status")).json()[0]
         assert before["anchor"] is None and before["exposure_block"] == "live_loss_anchor_missing"
-        sealed = await client.post("seal", json=body)
+        reviewed = {**body, "confirm_no_pending_withdrawals": True}
+        sealed = await client.post("seal", json=reviewed)
         assert sealed.status_code == 200, sealed.text
         identity = sealed.json()["anchor"]["anchor_id"]
-        assert (await client.post("seal", json=body)).status_code == 409
+        assert (await client.post("seal", json=reviewed)).status_code == 409
         funding = loss_funding(request.wallet_id)
         async with case.primary.session() as session:
             session.add_all((funding, loss_sample(request.wallet_id, "108")))
@@ -136,7 +146,7 @@ async def test_seal_confirm_reanchor_history(wallet_case: WalletCase) -> None:
         after = result.json()
         assert after["loss_eur"] == "12" and after["anchor"]["equity_eur"] == "120"
         assert not after["pending_funding"]
-        renew = {**body, "anchor_id": after["anchor"]["anchor_id"]}
+        renew = {**reviewed, "anchor_id": after["anchor"]["anchor_id"]}
         assert (await client.post("re-anchor", json=renew)).status_code == 422
         assert (
             await client.post("re-anchor", json={**renew, "confirm_new_budget": False})
@@ -322,9 +332,16 @@ async def test_only_humans_write(
         if principal is None or principal.role != UserRole.ADMIN:
             assert (await client.get("status")).status_code == (401 if principal is None else 403)
         for path, fields in (
-            ("seal", {}),
+            ("seal", {"confirm_no_pending_withdrawals": True}),
             ("confirm-funding", {"amounts_eur": {"d": "1"}, "anchor_id": str(uuid7())}),
-            ("re-anchor", {"anchor_id": str(uuid7()), "confirm_new_budget": True}),
+            (
+                "re-anchor",
+                {
+                    "anchor_id": str(uuid7()),
+                    "confirm_new_budget": True,
+                    "confirm_no_pending_withdrawals": True,
+                },
+            ),
         ):
             response = await client.post(
                 path, json={"wallet_public_id": HALT_WALLET, "reason": "audit", **fields}
@@ -341,7 +358,11 @@ async def test_browser_and_unavailable_database(
     When CSRF evidence or the store is absent,
     Then fail without disclosing SQL.
     """
-    body = {"wallet_public_id": HALT_WALLET, "reason": "audit"}
+    body = {
+        "wallet_public_id": HALT_WALLET,
+        "reason": "audit",
+        "confirm_no_pending_withdrawals": True,
+    }
     async with _client(halt_repo, _OWNER, browser=True) as client:
         client.cookies.set("access_token", "cookie")
         for path in ("seal", "re-anchor", "confirm-funding"):
@@ -446,7 +467,10 @@ async def test_pg_concurrent_seals_and_reset(monkeypatch: pytest.MonkeyPatch) ->
         episode = (await _latch(case.primary)).state.episode_id
         async with case.primary.session() as session:
             await store_observation(
-                LiveLossStore(session, request.wallet_id), _seen("49"), SequenceTracker()
+                LiveLossStore(session, request.wallet_id),
+                _seen("49"),
+                SequenceTracker(),
+                credential=case.credential,
             )
             reset = asyncio.create_task(_reset(case.rival, episode))
             await asyncio.sleep(0.1)
@@ -471,16 +495,19 @@ async def test_pg_send_claim_waits_for_latching_sample(monkeypatch: pytest.Monke
         await case.observation("0")
         order = case.request(0.1)
         await case.command(order)
-        assert await _record(case.primary, _seen("50"), wallet) == "breach"
+        assert await _record(case.primary, _seen("50"), case.credential) == "breach"
         async with case.primary.session() as session:
             assert (
                 await store_observation(
-                    LiveLossStore(session, wallet), _seen("49"), SequenceTracker()
+                    LiveLossStore(session, wallet),
+                    _seen("49"),
+                    SequenceTracker(),
+                    credential=case.credential,
                 )
                 == "latched"
             )
             send = asyncio.create_task(case.gate(case.rival).submit(order))
-            another = asyncio.create_task(_record(case.rival, _seen("48"), wallet))
+            another = asyncio.create_task(_record(case.rival, _seen("48"), case.credential))
             await asyncio.sleep(0.1)
             assert not send.done() and not another.done()
             await session.commit()
@@ -491,3 +518,108 @@ async def test_pg_send_claim_waits_for_latching_sample(monkeypatch: pytest.Monke
         assert not await case.facts(order.client_order_id)
         async with case.primary.session() as session:
             assert len((await session.scalars(select(Control))).all()) == 1
+
+
+async def test_seal_needs_withdrawal_review(wallet_case: WalletCase) -> None:
+    """Require a human settlement check before sealing.
+
+    Given a debit invisible to the ledger,
+    When sealing without independent review,
+    Then refuse.
+    """
+    case = wallet_case
+    request = await _unseal(case)
+    await case.observation("0")
+    await _record(case.primary, _seen("75"), case.credential)
+    body = {"wallet_public_id": request.wallet_id, "reason": "review"}
+    async with _client(case.primary, _OWNER) as client:
+        assert (await client.post("seal", json=body)).status_code == 422
+        assert (
+            await client.post("seal", json={**body, "confirm_no_pending_withdrawals": 1})
+        ).status_code == 422
+    assert (await _status(case)).anchor is None
+
+
+async def test_visible_pending_withdrawal_blocks_seal(wallet_case: WalletCase) -> None:
+    """Respect visible evidence despite a human confirmation.
+
+    Given a baseline withdrawal,
+    When a later sample still shows pending,
+    Then refuse to seal.
+    """
+    case = wallet_case
+    request = await _unseal(case)
+    await case.observation("0")
+    pending = replace(_entry("payment", "withdrawal", "-25", "75"), subtype="pending")
+    for _ in range(2):
+        await _record(case.primary, _seen("75", pending), case.credential)
+    with pytest.raises(LiveHaltRequestError, match="withdrawal"):
+        await commit_live_halt_write(case.primary, partial(seal_anchor, request=request))
+    assert (await _status(case)).anchor is None
+
+
+async def test_unpriced_deposit_cannot_be_confirmed_for_zero(wallet_case: WalletCase) -> None:
+    """Prevent a zero valuation from granting more budget.
+
+    Given a positive deposit without marks,
+    When confirmed at zero,
+    Then preserve the pending entry.
+    """
+    case = wallet_case
+    request = _request(case)
+    incoming = loss_funding(request.wallet_id, "1", asset="UNKNOWN")
+    async with case.primary.session() as session:
+        session.add(incoming)
+        await session.commit()
+    status = await _status(case)
+    assert status.anchor
+    with pytest.raises(LiveHaltRequestError):
+        await commit_live_halt_write(
+            case.primary,
+            partial(
+                confirm_funding,
+                request=request,
+                amounts={incoming.ledger_id: Decimal(0)},
+                anchor_id=status.anchor.anchor_id,
+            ),
+        )
+    assert (await _status(case)).anchor == status.anchor
+
+
+async def test_seal_cannot_fall_back_past_invalid_sample(wallet_case: WalletCase) -> None:
+    """Refuse an earlier good sample when current evidence is uncertain.
+
+    Given an earlier sealable sample,
+    When the latest balances show unexplained funding,
+    Then even independent withdrawal review cannot make the old sample usable.
+    """
+    case = wallet_case
+    request = await _unseal(case)
+    await case.observation("0")
+    assert await _record(case.primary, _seen("150"), case.credential) == "invalid"
+    with pytest.raises(LiveHaltRequestError, match="newest"):
+        await commit_live_halt_write(case.primary, partial(seal_anchor, request=request))
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_credential_pin_allows_readers_but_excludes_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent a credential lock cycle between an order and a sample.
+
+    Given an order holding its credential until it reads the halt,
+    When a second transaction needs the same credential under the halt writer,
+    Then the reader succeeds immediately while a rotation still cannot update the key.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        revision = case.credential
+        query = select(WalletCredential.public_id).where(
+            WalletCredential.public_id == revision.public_id
+        )
+        async with case.primary.session() as order, case.rival.session() as other:
+            await LiveWalletStore.open(order, revision.wallet_public_id, credential=revision)
+            shared = query.with_for_update(read=True, nowait=True)
+            assert await other.scalar(shared) == revision.public_id
+            with pytest.raises(DBAPIError) as blocked:
+                await other.scalar(query.with_for_update(nowait=True))
+            assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"

@@ -26,6 +26,7 @@ from decimal import Context
 from decimal import Decimal
 from decimal import InvalidOperation
 from decimal import localcontext
+from itertools import groupby
 from typing import Final
 from typing import Literal
 
@@ -167,6 +168,8 @@ class LedgerBalance:
     asset: str
     ledger_time: Decimal
     balance: Decimal
+    change: Decimal = Decimal(0)
+    trade_id: str | None = None
 
 
 def account_holdings(
@@ -253,12 +256,10 @@ def has_unexplained_inflow(
 ) -> bool:
     """Detect value that entered the account without a ledger entry to show for it.
 
-    Only changed quantities count, at current marks, so a price move is never an
-    inflow and an ordinary trade nets to about its fee. A deposit can therefore
-    not hide behind a simultaneous price drop. The inflow is explained when the
-    newest ledger entry of every asset that grew reports exactly the balance
-    that was sampled: Kraken's ledger has then caught up with the balances, and
-    any deposit in it is already counted as funding.
+    Compare gross increases at current prices. A fall in cash cannot offset
+    acquired assets until a complete ledger explains both legs of the trade.
+    This also covers a deposit spent before the next sample. A price move
+    alone changes no quantity.
 
     Args:
         previous: Units by asset in the last valid sample.
@@ -276,21 +277,94 @@ def has_unexplained_inflow(
         asset: current.get(asset, Decimal(0)) - previous.get(asset, Decimal(0))
         for asset in {*previous, *current}
     }
-    grown = [asset for asset, change in moved.items() if change > 0]
+    grown = {asset for asset, change in moved.items() if change > 0}
     with localcontext(_UP):
-        inflow = sum(change * prices.get(asset, Decimal(0)) for asset, change in moved.items())
-    if inflow <= INFLOW_TOLERANCE_EUR and all(asset in prices for asset in grown):
+        inflow = sum(moved[asset] * prices.get(asset, Decimal(0)) for asset in grown)
+    if inflow <= INFLOW_TOLERANCE_EUR and grown <= prices.keys():
         return False
     if ledger is None:
         return True
-    newest = _newest_balances(ledger)
+    entries = tuple(ledger)
+    newest = _newest_balances(entries)
+    if not _purchases_reconciled(entries, grown, previous, current, newest):
+        return True
     return not all(
-        any(
-            abs(balance - current[asset]) * prices.get(asset, Decimal(0)) <= _MATCH_TOLERANCE_EUR
-            and (asset in prices or balance == current[asset])
-            for balance in newest.get(asset, ())
+        _matches_balance(current.get(asset, Decimal(0)), prices.get(asset), newest.get(asset, ()))
+        for asset, change in moved.items()
+        if change
+    )
+
+
+def _purchases_reconciled(
+    entries: tuple[LedgerBalance, ...],
+    grown: set[str],
+    previous: Mapping[str, Decimal],
+    current: Mapping[str, Decimal],
+    newest: Mapping[str, tuple[Decimal, ...]],
+) -> bool:
+    """Require the debit of a visible buy even if a deposit exactly offset it.
+
+    A matching closing balance alone cannot establish that the ledger has
+    published the deposit. Trace payments back to the last sampled quantity.
+    Older overlapping entries need not belong to this sample.
+    """
+    buys = {
+        row.trade_id
+        for row in entries
+        if row.trade_id is not None
+        and row.change > 0
+        and row.asset in grown
+        and row.asset != SETTLEMENT_CURRENCY
+        and row.balance in newest[row.asset]
+    }
+    debits = [row for row in entries if row.trade_id in buys and row.change < 0]
+    if buys != {row.trade_id for row in debits}:
+        return False
+    return all(
+        _payment_explained(
+            entries,
+            debit,
+            previous.get(debit.asset, Decimal(0)),
+            current.get(debit.asset, Decimal(0)),
         )
-        for asset in grown
+        for debit in debits
+    )
+
+
+def _payment_explained(
+    entries: tuple[LedgerBalance, ...], debit: LedgerBalance, previous: Decimal, current: Decimal
+) -> bool:
+    """Trace the debit back to the prior balance, including entries tied on time.
+
+    An unrelated earlier credit can have the right amount but the wrong
+    running balance. Stop at a gap instead of counting that credit twice.
+    """
+    payments = (row for row in entries if row.asset == debit.asset)
+    ordered = sorted(payments, key=lambda row: row.ledger_time, reverse=True)
+    paid = False
+    for _, group in groupby(ordered, key=lambda row: row.ledger_time):
+        tied = list(group)
+        while tied:
+            matched = next((row for row in tied if row.balance == current), None)
+            if matched is None:
+                return False
+            tied.remove(matched)
+            current -= matched.change
+            paid |= matched is debit
+            if paid and current == previous:
+                return True
+    return False
+
+
+def _matches_balance(actual: Decimal, price: Decimal | None, balances: tuple[Decimal, ...]) -> bool:
+    """Accept an exact quantity or at most one cent of priced rounding."""
+    return any(
+        (
+            balance == actual
+            if price is None
+            else abs(balance - actual) * price <= _MATCH_TOLERANCE_EUR
+        )
+        for balance in balances
     )
 
 
@@ -352,7 +426,7 @@ def breach_verdict(
     """
     if loss < limit:
         return "clear"
-    if last_breach is not None and requested_at - last_breach <= BREACH_WINDOW:
+    if last_breach is not None and timedelta(0) <= requested_at - last_breach <= BREACH_WINDOW:
         return "latch"
     return "breach"
 

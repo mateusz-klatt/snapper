@@ -1965,21 +1965,33 @@ def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> Non
     """
     repo = DatabaseRepository(f"sqlite:///{tmp_path / 'loss.db'}")
     Base.metadata.create_all(repo.engine)
-    sealed, breach, blind, ordinary, recent = [
-        loss_sample(HALT_WALLET, age=days * 86400) for days in (32, 32, 32, 32, 1)
+    sealed, breach, confirmed, blind, ordinary, recent = [
+        loss_sample(HALT_WALLET, age=days * 86400) for days in (32, 32, 32, 32, 32, 1)
     ]
     anchor = loss_anchor(sealed)
     anchor.known_to = recent.timestamp
     breach.breach = True
+    confirmed.breach = True
+    confirmed.evidence = {**(confirmed.evidence or {}), "confirms_breach": breach.public_id}
     outage = LiveLossOutage(
         wallet_id=HALT_WALLET, sample_id=blind.public_id, step="blind", recorded_at=recent.timestamp
     )
-    expected = {row.public_id for row in (sealed, breach, blind, recent)}
+    expected = {row.public_id for row in (sealed, breach, confirmed, blind, recent)}
     day = sealed.timestamp.date()
     try:
         with repo.get_session() as session:
             session.add_all(
-                (sealed, breach, blind, ordinary, recent, anchor, outage, loss_funding(HALT_WALLET))
+                (
+                    sealed,
+                    breach,
+                    confirmed,
+                    blind,
+                    ordinary,
+                    recent,
+                    anchor,
+                    outage,
+                    loss_funding(HALT_WALLET),
+                )
             )
             session.commit()
         result = EventArchiver(repo, tmp_path).export(
@@ -1990,5 +2002,49 @@ def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> Non
             assert set(session.scalars(select(LiveLossSample.public_id))) == expected
             assert session.scalar(select(LiveLossAnchor)) is not None
             assert session.scalar(select(LiveLossFunding)) is not None
+    finally:
+        repo.engine.dispose()
+
+
+@pytest.mark.parametrize("scenario", ["orphan_breach", "last_valid", "recent", "race"])
+def test_loss_purge_protection_at_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Check references at deletion even during a manual purge.
+
+    Given exported samples,
+    When the retain set changes,
+    Then delete only expired uncited rows.
+    """
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'loss.db'}")
+    Base.metadata.create_all(repo.engine)
+    target = loss_sample(HALT_WALLET, age=(3 if scenario == "recent" else 32) * 86400)
+    target.breach = scenario == "orphan_breach"
+    latest = loss_sample(HALT_WALLET)
+    latest.valid = scenario != "last_valid"
+    day = target.timestamp.date()
+    anchor = loss_anchor(target)
+    try:
+        with repo.get_session() as session:
+            session.add_all((target, latest))
+            session.commit()
+        if scenario == "race":
+            assert repo.get_retained_loss_sample_ids() == set()
+            original = _write_event_csv
+
+            def seal_during_export(
+                path: Path, columns: tuple[str, ...], rows: list[tuple[str, ...]]
+            ) -> None:
+                """Commit a reference after the archive has read the exported IDs."""
+                original(path, columns, rows)
+                with repo.get_session() as session:
+                    session.add(anchor)
+                    session.commit()
+
+            monkeypatch.setattr("snapper.data.archiver._write_event_csv", seal_during_export)
+        result = EventArchiver(repo, tmp_path).export(
+            table="live_loss_samples", day_start=day, day_end=day, purge=True
+        )
+        assert result.rows_purged == int(scenario == "orphan_breach")
     finally:
         repo.engine.dispose()

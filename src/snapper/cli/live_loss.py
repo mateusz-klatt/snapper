@@ -31,6 +31,8 @@ from snapper.application.trade.live_loss_admin import seal_anchor
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.roles import UserRole
+from snapper.cli.operator_support import RefusingParser
+from snapper.cli.operator_support import UsageError
 from snapper.cli.operator_support import database_identity
 from snapper.cli.operator_support import parse_public_id
 from snapper.cli.operator_support import refuse
@@ -45,6 +47,12 @@ live_loss_app = typer.Typer(help="Automatic loss halt of the live Kraken wallet"
 _Wallet = Annotated[str, typer.Option(help="Live wallet public id")]
 _Reason = Annotated[str, typer.Option(help="Reason recorded in the anchor and the audit")]
 _Operator = Annotated[str, typer.Option(help="Public id or username of an admin")]
+_Settled = Annotated[
+    bool,
+    typer.Option(
+        "--confirm-no-pending-withdrawals", help="Verified no pending withdrawals in Kraken"
+    ),
+]
 _Anchor = Annotated[str, typer.Option(help="Anchor id shown by the status")]
 
 type _Action = Callable[[AsyncSession, LossAdminRequest], Awaitable[LiveLossStatus]]
@@ -71,7 +79,9 @@ def _run(read: Callable[[Repository], Awaitable[list[LiveLossStatus]]]) -> None:
     typer.echo(json.dumps([asdict(status) for status in statuses], indent=2, default=str))
 
 
-def _change(action: _Action, wallet: str, reason: str, operator: str) -> None:
+def _change(
+    action: _Action, wallet: str, reason: str, operator: str, *, settled: bool = False
+) -> None:
     """Authorize the operator and commit one action in the same transaction."""
     wallet_id = parse_public_id(wallet.strip())
     if wallet_id is None:
@@ -86,7 +96,7 @@ def _change(action: _Action, wallet: str, reason: str, operator: str) -> None:
                 "live_loss_human_only", "The operator must be an active administrator"
             )
         actor = LiveHaltActor("operator", user.public_id, "cli")
-        return await action(session, LossAdminRequest(wallet_id, reason, actor))
+        return await action(session, LossAdminRequest(wallet_id, reason, actor, settled))
 
     async def commit(repository: Repository) -> list[LiveLossStatus]:
         """Commit the action and return its status as a list."""
@@ -132,15 +142,16 @@ def status() -> None:
 
 
 @live_loss_app.command("seal")
-def seal(wallet: _Wallet, reason: _Reason, operator: _Operator) -> None:
+def seal(wallet: _Wallet, reason: _Reason, operator: _Operator, settled: _Settled = False) -> None:
     """Seal the first anchor of the wallet's Kraken account.
 
     Args:
         wallet: Live wallet public id.
         reason: Reason recorded in the anchor and the audit.
         operator: Public id or username of an admin.
+        settled: No pending withdrawals, as verified by the operator.
     """
-    _change(seal_anchor, wallet, reason, operator)
+    _change(seal_anchor, wallet, reason, operator, settled=settled)
 
 
 @live_loss_app.command("confirm-funding")
@@ -166,25 +177,36 @@ def confirm(
     _change(action, wallet, reason, operator)
 
 
-@live_loss_app.command("re-anchor")
-def replace_anchor(
-    wallet: _Wallet,
-    reason: _Reason,
-    operator: _Operator,
-    anchor_id: _Anchor,
-    confirm_new_budget: Annotated[
-        bool, typer.Option("--confirm-new-budget", help="Forget the accumulated loss")
-    ] = False,
-) -> None:
-    """Replace the anchor and grant a new loss budget.
+@live_loss_app.command(
+    "re-anchor",
+    context_settings={
+        "allow_extra_args": True,
+        "ignore_unknown_options": True,
+        "allow_interspersed_args": False,
+        "help_option_names": [],
+    },
+)
+def replace_anchor(ctx: typer.Context) -> None:
+    """Replace the reviewed anchor after checking for pending withdrawals.
 
     Args:
-        wallet: Live wallet public id.
-        reason: Reason recorded in the anchor and the audit.
-        operator: Public id or username of an admin.
-        anchor_id: Anchor id shown by the status.
-        confirm_new_budget: Explicit confirmation of the new budget.
+        ctx: Operator, wallet, reviewed anchor, reason and both confirmations.
     """
-    if not confirm_new_budget:
-        refuse("refused: a re-anchor grants a new loss budget and needs --confirm-new-budget")
-    _change(partial(re_anchor, anchor_id=anchor_id.strip()), wallet, reason, operator)
+    parser = RefusingParser(prog="snapper live-loss re-anchor", allow_abbrev=False)
+    parser.add_argument("--wallet", required=True, help="Live wallet public id")
+    parser.add_argument("--reason", required=True, help="Reason for granting a new budget")
+    parser.add_argument("--operator", required=True, help="Public id or username of an admin")
+    parser.add_argument("--anchor-id", required=True, help="Anchor id shown by the status")
+    parser.add_argument("--confirm-new-budget", action="store_true", required=True)
+    parser.add_argument("--confirm-no-pending-withdrawals", action="store_true", required=True)
+    try:
+        args = parser.parse_args(ctx.args)
+    except UsageError as error:
+        refuse(f"refused: {error}")
+    _change(
+        partial(re_anchor, anchor_id=args.anchor_id.strip()),
+        args.wallet,
+        args.reason,
+        args.operator,
+        settled=args.confirm_no_pending_withdrawals,
+    )

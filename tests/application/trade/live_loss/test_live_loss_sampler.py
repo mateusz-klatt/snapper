@@ -8,6 +8,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import delete
@@ -25,6 +26,7 @@ from snapper.application.trade.live_loss_sampler import LiveLossSampler
 from snapper.application.trade.live_loss_sampler import Observation
 from snapper.application.trade.live_loss_sampler import store_observation
 from snapper.application.trade.trade_service import TradeService
+from snapper.config.credentials import CredentialVersion
 from snapper.core.live_loss_risk import LEDGER_OVERLAP
 from snapper.core.live_loss_risk import AssetMark
 from snapper.data.live_loss_store import LiveLossStore
@@ -33,6 +35,8 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
+from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
@@ -41,6 +45,8 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.application.trade.test_live_halt import _state
 from tests.application.trade.test_live_wallet_admission import WalletCase
+from tests.application.trade.test_live_wallet_admission import _add_wallet
+from tests.application.trade.test_live_wallet_admission import _rotate_credential
 from tests.application.trade.test_trade_service import _make_venue_event
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
@@ -49,6 +55,31 @@ from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_loss import seed_loss_anchor
 
 D = Decimal
+_REVISION = CredentialVersion(
+    str(uuid7()), HALT_WALLET, "kraken", "api_key_secret", datetime.now(UTC)
+)
+
+
+@pytest.fixture(name="halt_repo")
+async def _credentialed_repo(halt_repo: SQLAlchemyRepository) -> SQLAlchemyRepository:
+    """Bind the existing halt fixture to a real open credential for the sampling transaction."""
+    clock = {"session_id": str(uuid7()), "sequence_id": 1, "timestamp": _REVISION.timestamp}
+    async with halt_repo.session() as session:
+        session.add_all(
+            (
+                Wallet(public_id=HALT_WALLET, label="loss", is_paper=False, **clock),
+                WalletCredential(
+                    public_id=_REVISION.public_id,
+                    wallet_public_id=HALT_WALLET,
+                    exchange="kraken",
+                    credential_type="api_key_secret",
+                    encrypted_payload="fixture",
+                    **clock
+                ),
+            )
+        )
+        await session.commit()
+    return halt_repo
 
 
 def _entry(
@@ -76,10 +107,17 @@ def _seen(eur: str, *entries: KrakenLedgerEntry, age: int = 0) -> Observation:
     )
 
 
-async def _record(repo: SQLAlchemyRepository, seen: Observation, wallet: str = HALT_WALLET) -> str:
+async def _record(
+    repo: SQLAlchemyRepository, seen: Observation, credential: CredentialVersion = _REVISION
+) -> str:
     """Commit through the same transaction as the executor."""
     async with repo.session() as session:
-        outcome = await store_observation(LiveLossStore(session, wallet), seen, SequenceTracker())
+        outcome = await store_observation(
+            LiveLossStore(session, credential.wallet_public_id),
+            seen,
+            SequenceTracker(),
+            credential=credential,
+        )
         await session.commit()
         return outcome
 
@@ -181,13 +219,17 @@ async def test_decision_rolls_back_with_sample_and_never_relatches(
     await seed_loss_anchor(halt_repo, HALT_WALLET, age=100)
     assert await _record(halt_repo, _seen("50", age=4)) == "breach"
     seen = replace(
-        _seen("49"),
+        _seen(
+            "49", _entry("btc", "trade", "0.49", "0.49", "BTC"), _entry("cash", "trade", "-50", "0")
+        ),
         reading=AccountReading({"BTC": D("0.49")}, D(49), D(0), False),
         marks={"BTC": AssetMark(D(100))},
     )
     async with halt_repo.session() as session:
         assert (
-            await store_observation(LiveLossStore(session, HALT_WALLET), seen, SequenceTracker())
+            await store_observation(
+                LiveLossStore(session, HALT_WALLET), seen, SequenceTracker(), credential=_REVISION
+            )
             == "latched"
         )
         await session.rollback()
@@ -278,7 +320,7 @@ async def test_balance_bracket_retries_and_yields(
     monkeypatch.setattr(client, "read_account_balances", balances)
     monkeypatch.setattr(client, "read_eur_trade_balance", trade)
     monkeypatch.setattr(client, "read_venue_ledger_page", page)
-    worker = LiveLossSampler(halt_repo, client, HALT_WALLET, lambda: False)
+    worker = LiveLossSampler(halt_repo, client, await _add_wallet(halt_repo, "test"), lambda: False)
     assert await worker.sample() == "valid"
     sample = await _last(halt_repo)
     assert sample.equity_eur == "88" and sample.exposure and trade.await_count == 2
@@ -315,13 +357,14 @@ async def test_marks_and_held_funds(
     case.venue.balances = {"ZEUR": "90", "XXBT": "0.1"}
     trade = AsyncMock(return_value=KrakenTradeBalance("102", "0", "0", "0", "0", "0", None))
     monkeypatch.setattr(case.client, "read_eur_trade_balance", trade)
-    page = AsyncMock(side_effect=TimeoutError)
-    monkeypatch.setattr(case.client, "read_venue_ledger_page", page)
-    worker = LiveLossSampler(
-        case.primary, case.client, case.credential.wallet_public_id, lambda: False
+    bought = KrakenLedgerPage(
+        (_entry("asset", "trade", "0.1", "0.1", "BTC"), _entry("cash", "trade", "-10", "90")), 2
     )
+    page = AsyncMock(side_effect=[bought, TimeoutError])
+    monkeypatch.setattr(case.client, "read_venue_ledger_page", page)
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
     assert await worker.sample() == "valid"
-    page.assert_not_awaited()
+    page.assert_awaited_once()
     row = await _last(case.primary)
     assert row.exposure and D(str(row.equity_eur)) == 100
     assert D(str(row.kraken_eur)) == 102
@@ -331,7 +374,7 @@ async def test_marks_and_held_funds(
     case.venue.balances = {"ZEUR": "130"}
     trade.return_value = replace(trade.return_value, eb="130")
     assert await worker.sample() == "invalid"
-    page.assert_awaited_once()
+    assert page.await_count == 2
     assert (await _last(case.primary)).invalid_reason == "unexplained_inflow"
 
 
@@ -409,15 +452,22 @@ async def test_sampling_schedule(
     Then a short retry precedes normal cadence.
     """
     worker = LiveLossSampler(
-        halt_repo, KrakenAccount().client(monkeypatch), HALT_WALLET, lambda: False
+        halt_repo,
+        KrakenAccount().client(monkeypatch),
+        await _add_wallet(halt_repo, "schedule"),
+        lambda: False,
     )
     monkeypatch.setattr(
-        worker, "sample", AsyncMock(side_effect=["breach", TimeoutError, "latched", "valid"])
+        worker,
+        "sample",
+        AsyncMock(
+            side_effect=["breach", TimeoutError, "latched", "valid", "uncertain", "uncertain"]
+        ),
     )
     sleep = AsyncMock()
     monkeypatch.setattr(asyncio, "sleep", sleep)
-    await worker.run(MagicMock(side_effect=[True] * 4 + [False]))
-    assert [round(call.args[0]) for call in sleep.await_args_list] == [4, 4, 20, 20]
+    await worker.run(MagicMock(side_effect=[True] * 6 + [False]))
+    assert [round(call.args[0]) for call in sleep.await_args_list] == [4, 4, 20, 20, 4, 20]
 
 
 @pytest.mark.parametrize("balances", [{"ZEUR": "1", "EUR": "1"}, {"ZEUR": "NaN"}])
@@ -462,14 +512,24 @@ async def test_currency_deposit_keeps_highest_value(
     When its price rises,
     Then its gain cannot restore budget on reset.
     """
-    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=100)
-    seen = _seen("50", _entry("coin", amount="1", asset="BTC", balance="1"))
+    credential = await _add_wallet(halt_repo, "sampler")
+    wallet = credential.wallet_public_id
+    anchor = await seed_loss_anchor(halt_repo, wallet, age=100)
+    seen = _seen(
+        "50",
+        _entry("cash", "fee", "-50", "50"),
+        _entry("coin", amount="1", asset="BTC", balance="1"),
+    )
     for price in (10, 30):
         reading = AccountReading({"EUR": D(50), "BTC": D(1)}, D(50 + price), D(0), False)
-        await _record(halt_repo, replace(seen, reading=reading, marks={"BTC": AssetMark(D(price))}))
+        await _record(
+            halt_repo,
+            replace(seen, reading=reading, marks={"BTC": AssetMark(D(price))}),
+            credential,
+        )
         assert (await _last(halt_repo)).loss_eur == "50"
         async with halt_repo.session() as session:
-            assert (await LiveLossStore(session, HALT_WALLET).position(anchor)).loss == 50
+            assert (await LiveLossStore(session, wallet).position(anchor)).loss == 50
 
     stopped = await _state(halt_repo)
     assert stopped.latched
@@ -479,17 +539,21 @@ async def test_currency_deposit_keeps_highest_value(
         "read_eur_trade_balance",
         AsyncMock(return_value=KrakenTradeBalance("80", "0", "0", "0", "0", "0", None)),
     )
+    sold = KrakenLedgerPage(
+        (_entry("sold", "trade", "-1", "0", "BTC"), _entry("sale", "trade", "30", "80")), 2
+    )
+    monkeypatch.setattr(client, "read_venue_ledger_page", AsyncMock(return_value=sold))
     prices = AsyncMock(return_value={"BTC": AssetMark(D(30))})
     monkeypatch.setattr(sampler, "read_marks", prices)
     fence = MagicMock(side_effect=AssertionError("sampler entered wallet fence"))
     monkeypatch.setattr(halt_repo, "live_wallet_writer", fence)
-    worker = LiveLossSampler(halt_repo, client, HALT_WALLET, lambda: False)
+    worker = LiveLossSampler(halt_repo, client, credential, lambda: False)
     for _ in range(2):
         assert await worker.sample() == "latched"
-        prices.assert_awaited_with(halt_repo, HALT_WALLET, {"EUR", "BTC"})
+        prices.assert_awaited_with(halt_repo, wallet, {"EUR", "BTC"})
         assert (await _last(halt_repo)).loss_eur == "50"
         async with halt_repo.session() as session:
-            assert (await LiveLossStore(session, HALT_WALLET).position(anchor)).loss == 50
+            assert (await LiveLossStore(session, wallet).position(anchor)).loss == 50
     assert (await _state(halt_repo)).episode_id == stopped.episode_id
     fence.assert_not_called()
 
@@ -513,7 +577,7 @@ async def test_partial_walk_cannot_cross_accounts(
         "read_eur_trade_balance",
         AsyncMock(return_value=KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)),
     )
-    worker = LiveLossSampler(halt_repo, client, HALT_WALLET, lambda: False)
+    worker = LiveLossSampler(halt_repo, client, await _add_wallet(halt_repo, "test"), lambda: False)
     assert await worker.sample() == "invalid"
     monkeypatch.setattr(client, "read_wallet_account_id", AsyncMock(return_value=ACCOUNT_B))
     assert await worker.sample() == "valid"
@@ -530,7 +594,6 @@ async def test_exposure_evidence(wallet_case: WalletCase, kind: str) -> None:
     Then the outage watch cannot assume flat.
     """
     case = wallet_case
-    wallet = case.credential.wallet_public_id
     await case.observation("0", long="0.1" if kind == "margin" else "0")
     if kind == "send":
         await case.place(case.request(0.1))
@@ -545,7 +608,7 @@ async def test_exposure_evidence(wallet_case: WalletCase, kind: str) -> None:
                 )
             )
             await session.commit()
-    assert await _record(case.primary, _seen("100"), wallet) == "valid"
+    assert await _record(case.primary, _seen("100"), case.credential) == "valid"
     assert (await _last(case.primary)).exposure == (kind != "flat")
 
 
@@ -558,7 +621,9 @@ async def test_failed_page_still_blocks_detected_funding(
     When the second page fails,
     Then funding immediately blocks admission and the ledger position stays put.
     """
-    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    credential = await _add_wallet(halt_repo, "sampler")
+    wallet = credential.wallet_public_id
+    anchor = await seed_loss_anchor(halt_repo, wallet, age=90)
     client = KrakenAccount(balances={"ZEUR": "100"}).client(monkeypatch)
     full = KrakenLedgerPage((_entry("incoming"), *(_entry(str(i), "trade") for i in range(49))), 0)
     pages = AsyncMock(side_effect=[full, TimeoutError, KrakenLedgerPage((), 0)])
@@ -568,10 +633,10 @@ async def test_failed_page_still_blocks_detected_funding(
         "read_eur_trade_balance",
         AsyncMock(return_value=KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)),
     )
-    worker = LiveLossSampler(halt_repo, client, HALT_WALLET, lambda: False)
+    worker = LiveLossSampler(halt_repo, client, credential, lambda: False)
     await worker.sample()
     async with halt_repo.session() as session:
-        store = LiveLossStore(session, HALT_WALLET)
+        store = LiveLossStore(session, wallet)
         assert [row.ledger_id for row in await store.pending(ACCOUNT_A)] == ["incoming"]
         assert await store.ledger_through(ACCOUNT_A) == anchor.ledger_through
     await worker.sample()
@@ -601,3 +666,244 @@ async def test_stalled_ledger_retains_funding_within_read_budget(
     async with asyncio.timeout(2):
         result = await LedgerWalker(client).advance(reader, datetime.now(UTC))
     assert not result.complete and result.entries == full.entries
+
+
+@pytest.mark.parametrize(
+    "kraken,own,stale", [("50", "40", False), ("40", "50", False), ("49", "50", True)]
+)
+async def test_disputed_loss_uses_both_readings(
+    halt_repo: SQLAlchemyRepository, kraken: str, own: str, stale: bool
+) -> None:
+    """Count the minimum corroborated loss on invalid samples.
+
+    Given two low readings,
+    When only valuation is disputed,
+    Then stop without restoring visibility.
+    """
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=100)
+    seen = replace(
+        _seen("0", _entry("trade", "trade", "1", "1", "BTC"), _entry("cash", "trade", "-100", "0")),
+        reading=AccountReading({"BTC": D(1)}, D(kraken), D(0), False),
+        marks={"BTC": AssetMark(D(own), stale)},
+    )
+    assert await _record(halt_repo, seen) == "breach"
+    assert not (await _state(halt_repo)).latched
+    row = await _last(halt_repo)
+    assert row.breach and not row.valid and row.loss_eur == "50"
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert position.sample and position.sample.public_id == anchor.sample_id
+        assert exposure_block(position, datetime.now(UTC)) == "live_loss_limit_reached"
+    assert await _record(halt_repo, seen) == "latched"
+    confirmed = await _last(halt_repo)
+    assert confirmed.evidence and confirmed.evidence["confirms_breach"] == row.public_id
+    assert (await _state(halt_repo)).latched
+
+
+@pytest.mark.parametrize("kraken,own", [(45, 95), (95, 45)])
+async def test_disputed_straddle_freezes_without_confirming_noise(
+    halt_repo: SQLAlchemyRepository, kraken: int, own: int
+) -> None:
+    """Keep conflicting threshold crossings out of the breach count.
+
+    Given one suspect low reading,
+    When repeated,
+    Then block increases without a latch.
+    """
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    seen = replace(_seen("0"), reading=AccountReading({"EUR": D(own)}, D(kraken), D(0), False))
+    for _ in range(2):
+        assert await _record(halt_repo, seen) == "uncertain"
+        assert not (await _last(halt_repo)).breach
+    assert not (await _state(halt_repo)).latched
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert exposure_block(position, datetime.now(UTC)) is not None
+    assert await _record(halt_repo, _seen("50")) == "breach"
+
+
+async def test_disputed_loss_deducts_pending_cash(halt_repo: SQLAlchemyRepository) -> None:
+    """Apply pending funding before comparing the two readings.
+
+    Given a disputed crash with a deposit,
+    When both corrected readings breach,
+    Then stop.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=80)
+    seen = replace(
+        _seen("70", _entry("deposit")), reading=AccountReading({"EUR": D(70)}, D(60), D(0), False)
+    )
+    assert await _record(halt_repo, seen) == "breach"
+    assert (await _last(halt_repo)).loss_eur == "50"
+
+
+async def test_deposit_spent_on_buy_needs_ledger(halt_repo: SQLAlchemyRepository) -> None:
+    """Reconcile both sides of a buy before accepting the new balances.
+
+    Given a deposit spent before the next price,
+    When the ledger lags,
+    Then reject the apparent trade.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    buy = _entry("asset", "trade", "1", "1", "BTC")
+    seen = replace(
+        _seen("70", buy),
+        reading=AccountReading({"EUR": D(70), "BTC": D(1)}, D(100), D(0), False),
+        marks={"BTC": AssetMark(D(30))},
+    )
+    assert await _record(halt_repo, seen) == "invalid"
+    assert (await _last(halt_repo)).invalid_reason == "unexplained_inflow"
+    covered = _seen(
+        "70",
+        _entry("deposit", amount="50", balance="150"),
+        buy,
+        _entry("cash", "trade", "-80", "70"),
+    )
+    assert await _record(halt_repo, replace(seen, ledger=covered.ledger)) == "breach"
+
+
+async def test_recover_after_ledger_overlap(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restart the walk from the last valid balances.
+
+    Given a long outage,
+    When an old deposit reappears in a full walk,
+    Then recover visibility.
+    """
+    case = wallet_case
+    old = datetime.now(UTC) - timedelta(minutes=40)
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossSample).values(requested_at=old, ledger_through=old))
+        await session.commit()
+    assert await _record(case.primary, _seen("120"), case.credential) == "invalid"
+    at = old + timedelta(minutes=1)
+    deposit = replace(_entry("old"), ledger_time=str(at.timestamp()))
+
+    async def page(start: int, end: int, offset: int) -> KrakenLedgerPage:
+        """Return the deposit only inside the requested window."""
+        return KrakenLedgerPage((deposit,) if start <= at.timestamp() <= end else (), 1)
+
+    case.venue.balances = {"ZEUR": "120"}
+    monkeypatch.setattr(case.client, "read_venue_ledger_page", page)
+    monkeypatch.setattr(
+        case.client,
+        "read_eur_trade_balance",
+        AsyncMock(return_value=KrakenTradeBalance("120", "0", "0", "0", "0", "0", None)),
+    )
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
+    assert await worker.sample() == "valid"
+    assert (await _last(case.primary)).loss_eur == "0"
+
+
+async def test_rotated_worker_discards_inflight_breach(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the loaded credential under the writer lock.
+
+    Given a rotated credential,
+    When old reads arrive,
+    Then discard both funding and halt evidence.
+    """
+    case = wallet_case
+    wallet = case.credential.wallet_public_id
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
+    assert await _record(case.primary, _seen("49"), case.credential) == "breach"
+    prior = await _last(case.primary)
+    await _rotate_credential(case)
+    monkeypatch.setattr(worker, "_observe", AsyncMock(return_value=_seen("48", _entry("late"))))
+    await worker.sample()
+    assert not (await _state(case.primary)).latched
+    assert (await _last(case.primary)).public_id == prior.public_id
+    async with case.primary.session() as session:
+        assert not await LiveLossStore(session, wallet).pending(ACCOUNT_A)
+
+
+@pytest.mark.parametrize("wall,elapsed,expected", [(90, 4, "latched"), (-90, 61, "breach")])
+async def test_monotonic_confirmation(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, wall: int, elapsed: int, expected: str
+) -> None:
+    """Time the confirmation window on the worker's clock.
+
+    Given a wall clock jump,
+    When one worker confirms,
+    Then only monotonic elapsed time counts.
+    """
+    case = wallet_case
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
+    first = replace(_seen("49"), started=100)
+    second = replace(
+        first, requested_at=first.requested_at + timedelta(seconds=wall), started=100 + elapsed
+    )
+    monkeypatch.setattr(worker, "_observe", AsyncMock(side_effect=[first, second]))
+    assert await worker.sample() == "breach"
+    assert await worker.sample() == expected
+
+
+@pytest.mark.parametrize("elapsed,wall,expected", [(1, -90, 3), (5, 5, 0)])
+async def test_monotonic_retake_deadline(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, elapsed: int, wall: int, expected: int
+) -> None:
+    """Deduct time already spent on private reads.
+
+    Given a slow pass or a clock step,
+    When a breach commits,
+    Then add no delay past the target.
+    """
+    case = wallet_case
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
+    monkeypatch.setattr(worker, "sample", AsyncMock(return_value="breach"))
+    now = datetime.now(UTC)
+    clock = MagicMock()
+    clock.now.side_effect = [now, now + timedelta(seconds=wall)]
+    monkeypatch.setattr(sampler, "datetime", clock)
+    timer = MagicMock(sleep=AsyncMock())
+    timer.get_running_loop.return_value.time.side_effect = [100, 100 + elapsed]
+    monkeypatch.setattr(sampler, "asyncio", timer)
+    await worker.run(MagicMock(side_effect=[True, False]))
+    timer.sleep.assert_awaited_once_with(expected)
+
+
+@pytest.mark.parametrize("cash", [False, True])
+async def test_buy_spends_exact_deposit(halt_repo: SQLAlchemyRepository, cash: bool) -> None:
+    """Do not infer a settled trade from matching closing balances.
+
+    Given a purchase funded entirely from a new deposit,
+    When the venue publishes the fill before the funding,
+    Then both a missing debit and an unmatched debit keep the reading invalid.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    asset = _entry("asset", "trade", "1", "1", "BTC")
+    deposit = _entry("deposit", amount="50", balance="150")
+    debit = replace(_entry("debit", "trade", "-50", "100"), ledger_time=deposit.ledger_time)
+    seen = replace(
+        _seen("100", asset, *([debit] if cash else [])),
+        reading=AccountReading({"EUR": D(100), "BTC": D(1)}, D(120), D(0), False),
+        marks={"BTC": AssetMark(D(20))},
+    )
+    assert await _record(halt_repo, seen) == "invalid"
+    assert (await _last(halt_repo)).invalid_reason == "unexplained_inflow"
+    complete = _seen("100", asset, deposit, debit)
+    assert await _record(halt_repo, replace(seen, ledger=complete.ledger)) == "valid"
+    assert (await _last(halt_repo)).loss_eur == "30"
+
+
+async def test_old_credit_cannot_pay_for_a_new_buy(halt_repo: SQLAlchemyRepository) -> None:
+    """Check the running cash balances as well as the net trade amount.
+
+    Given an older realized gain that is already in the starting balance,
+    When a new debit hides a deposit for the same amount,
+    Then the older gain cannot explain that purchase.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    earlier = datetime.now(UTC) - timedelta(minutes=5)
+    old = replace(_entry("old", "settled", "50", "100"), ledger_time=str(earlier.timestamp()))
+    credit = _entry("credit", "trade", "1", "1", "BTC")
+    debit = _entry("debit", "trade", "-50", "100")
+    seen = replace(
+        _seen("100", credit, debit, old),
+        reading=AccountReading({"EUR": D(100), "BTC": D(1)}, D(120), D(0), False),
+        marks={"BTC": AssetMark(D(20))},
+    )
+    assert await _record(halt_repo, seen) == "invalid"
+    assert (await _last(halt_repo)).invalid_reason == "unexplained_inflow"

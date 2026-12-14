@@ -155,7 +155,13 @@ class LedgerPass:
             One balance per entry.
         """
         return [
-            LedgerBalance(entry.asset, Decimal(entry.ledger_time), Decimal(entry.balance))
+            LedgerBalance(
+                entry.asset,
+                Decimal(entry.ledger_time),
+                Decimal(entry.balance),
+                Decimal(entry.amount) - Decimal(entry.fee),
+                entry.refid if entry.ledger_type == "trade" else None,
+            )
             for entry in self.entries
         ]
 
