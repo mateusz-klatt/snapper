@@ -76,7 +76,9 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import OrderEventEnum
 from snapper.data import live_wallet_store
+from snapper.data.live_wallet_fills import UnsentWalletOrder
 from snapper.data.live_wallet_fills import stalled_wallet_fills
+from snapper.data.live_wallet_fills import unsent_wallet_orders
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertEvent
@@ -1318,6 +1320,61 @@ async def test_postgresql_claim_and_never_sent_close_exclude_each_other(
         await test_claim_and_never_sent_close_exclude_each_other(case, monkeypatch, first)
 
 
+async def test_unsent_scan_matches_wallet_and_kraken_submit(wallet_case: WalletCase) -> None:
+    """Distinguish two wallets sharing a client ID from unrelated commands."""
+    request = wallet_case.request(0.1)
+    client_id = request.client_order_id
+    first, second = wallet_case.credential.wallet_public_id, str(uuid7())
+    async with wallet_case.primary.session() as session:
+        for wallet_id, instrument in ((first, _PAIR), (second, "ETH-EUR")):
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=wallet_id,
+                    client_id=client_id,
+                    intent={"instrument": instrument},
+                    upper_eur="10",
+                )
+            )
+        for wallet_id, exchange, kind in (
+            (first, "kraken", "create"),
+            (second, "kraken", "submit"),
+            (str(uuid7()), "kraken", "create"),
+            (first, "kraken_futures", "create"),
+            (second, "kraken", "replace"),
+            (second, "kraken", "cancel"),
+        ):
+            row = wallet_case.command_row(request, exchange=exchange)
+            row["wallet_public_id"] = wallet_id
+            row["command_type"] = kind
+            session.add(TradeCommand(**row))
+        await session.commit()
+        orders = await unsent_wallet_orders(session, datetime.now(UTC))
+    assert len(orders) == 2
+    assert set(orders) == {
+        UnsentWalletOrder(first, client_id, _PAIR),
+        UnsentWalletOrder(second, client_id, "ETH-EUR"),
+    }
+    repository = MagicMock(
+        session=wallet_case.primary.session,
+        list_users_with_permission=AsyncMock(return_value=["admin"]),
+    )
+    pages = await build_stalled_fill_alert_rows(repository, datetime.now(UTC) + timedelta(hours=1))
+    assert len({page["dedup_key"] for page in pages}) == 2
+
+
+async def test_empty_unsent_scan_skips_command_query(wallet_case: WalletCase) -> None:
+    """Avoid reading commands on the normal empty scan."""
+    statements = MagicMock()
+    engine = wallet_case.primary.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", statements)
+    try:
+        async with wallet_case.primary.session() as session:
+            assert await unsent_wallet_orders(session, datetime.now(UTC)) == []
+    finally:
+        event.remove(engine, "before_cursor_execute", statements)
+    statements.assert_called_once()
+
+
 async def test_reservation_that_is_never_sent_is_paged(wallet_case: WalletCase) -> None:
     """Tell administrators about an order that keeps capacity without being sent.
 
@@ -1347,7 +1404,7 @@ async def test_reservation_that_is_never_sent_is_paged(wallet_case: WalletCase) 
         list_users_with_permission=AsyncMock(return_value=["one", "two"]),
     )
     rows = await build_stalled_fill_alert_rows(repository, now)
-    key = f"live_wallet_unsent.{queued.client_order_id}"
+    key = f"live_wallet_unsent.{wallet_case.credential.wallet_public_id}.{queued.client_order_id}"
     assert [(row["user_public_id"], row["dedup_key"]) for row in rows] == [
         ("one", key),
         ("two", key),

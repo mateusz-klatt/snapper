@@ -148,7 +148,7 @@ def _unsent_page(order: UnsentWalletOrder, user_id: str) -> AlertEventInsertRow:
             "live_wallet_public_id": order.wallet_id,
             "body_suppressed": False,
         },
-        dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}unsent.{order.client_id}",
+        dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}unsent.{order.wallet_id}.{order.client_id}",
         thread_key=f"snapper.order.{order.client_id}",
         source_topic=None,
     )

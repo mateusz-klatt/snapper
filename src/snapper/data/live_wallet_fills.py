@@ -6,10 +6,12 @@ from datetime import datetime
 from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import select
+from sqlalchemy import tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from snapper.core.live_wallet_risk import wallet_decimal
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import TradeCommand
@@ -56,20 +58,23 @@ async def unsent_wallet_orders(
             )
         )
     )
-    unsent = {row.client_id: row for row in rows}
-    old = await session.scalars(
-        select(TradeCommand.client_order_id)
+    unsent = {(row.wallet_id, row.client_id): row for row in rows}
+    if not unsent:
+        return []
+    old = await session.execute(
+        select(TradeCommand.wallet_public_id, TradeCommand.client_order_id)
         .where(
-            TradeCommand.client_order_id.in_(unsent),
-            TradeCommand.command_type != "cancel",
+            tuple_(TradeCommand.wallet_public_id, TradeCommand.client_order_id).in_(unsent),
+            TradeCommand.exchange == ExchangeEnum.KRAKEN,
+            TradeCommand.command_type.in_(("create", "submit")),
             TradeCommand.created_at <= created_before,
             where_current_revision(TradeCommand.known_to),
         )
         .order_by(TradeCommand.created_at)
     )
     return [
-        UnsentWalletOrder(unsent[key].wallet_id, key, str(unsent[key].intent["instrument"]))
-        for key in old
+        UnsentWalletOrder(wallet, client, str(unsent[wallet, client].intent["instrument"]))
+        for wallet, client in old
     ]
 
 
