@@ -1368,6 +1368,39 @@ async def test_unsent_scan_matches_wallet_and_kraken_submit(wallet_case: WalletC
     assert len({page["dedup_key"] for page in pages}) == 2
 
 
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_postgresql_unsent_scan_matches_wallet_and_kraken_submit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the ``unsent_wallet_orders`` tuple IN predicate on PostgreSQL.
+
+    Given: An opt-in PostgreSQL witness database where ``trade_commands.wallet_public_id``
+        is native UUID and ``live_wallet_reservations.wallet_id`` is VARCHAR(36).
+    When: ``unsent_wallet_orders`` queries reservations across wallets and exchanges.
+    Then: PostgreSQL executes the tuple IN predicate without type errors and returns
+        both matching wallet orders.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        async with case.primary.session() as session:
+            cmd_type = await session.scalar(
+                text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'trade_commands' AND column_name = 'wallet_public_id'"
+                )
+            )
+            res_type = await session.scalar(
+                text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'live_wallet_reservations' AND column_name = 'wallet_id'"
+                )
+            )
+        assert cmd_type == "uuid"
+        assert res_type == "character varying"
+        await test_unsent_scan_matches_wallet_and_kraken_submit(case)
+
+
 async def test_empty_unsent_scan_skips_command_query(wallet_case: WalletCase) -> None:
     """Avoid reading commands on the normal empty scan.
 
