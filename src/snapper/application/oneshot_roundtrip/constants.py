@@ -26,7 +26,8 @@ TERMINAL_VENUE_STATUSES = frozenset(
 LIVE_TRADING_MODE_KEY = "live_trading_mode"
 BUY_REASON = "oneshot-buy"
 FLAT_REASON = "oneshot-flat"
-BUY_FEE_RATE = Decimal("0.004")
+BUY_FEE_RATE = Decimal("0.008")
+"""Kraken spot taker fee at the entry tier, charged in the quote currency."""
 BUY_CASH_BUFFER_RATE = Decimal("0.01")
 
 
