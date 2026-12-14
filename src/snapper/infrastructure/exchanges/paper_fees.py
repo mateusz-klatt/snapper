@@ -12,11 +12,11 @@ from snapper.core.contract_valuation import ContractValuation
 from snapper.core.contract_valuation import quote_notional
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataExchange
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolAlias
 from snapper.data.repository import Repository
+from snapper.data.repository import where_current_revision
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
@@ -86,10 +86,10 @@ async def _catalog_identity(
     query = (
         select(Symbol.quote, Instrument.public_id)
         .select_from(Symbol)
-        .where(Symbol.known_to == KNOWN_TO_MAX)
+        .where(where_current_revision(Symbol.known_to))
     )
     active = (Instrument.symbol_public_id == Symbol.public_id) & (
-        Instrument.known_to == KNOWN_TO_MAX
+        where_current_revision(Instrument.known_to)
     )
     native = query.outerjoin(
         Instrument, active & (Instrument.exchange == (source or ExchangeEnum.PAPER))
@@ -100,7 +100,10 @@ async def _catalog_identity(
             aliases = (
                 query.join(SymbolAlias, SymbolAlias.symbol_public_id == Symbol.public_id)
                 .outerjoin(Instrument, active & (Instrument.exchange == SymbolAlias.exchange))
-                .where(SymbolAlias.exchange_symbol == symbol, SymbolAlias.known_to == KNOWN_TO_MAX)
+                .where(
+                    SymbolAlias.exchange_symbol == symbol,
+                    where_current_revision(SymbolAlias.known_to),
+                )
                 .distinct()
             )
             if source is not None:
