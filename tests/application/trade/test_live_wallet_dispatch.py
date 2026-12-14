@@ -35,6 +35,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
@@ -690,7 +691,7 @@ async def test_ambiguous_submit_still_adopts_found_kraken_order_before_expiry(
 
 def _wire_safety_sidecar(
     wallet_case: WalletCase,
-    executor: wallet_tests.KrakenOrderExecutor,
+    executor: KrakenOrderExecutor,
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[list[str], AsyncMock]:
     """Connect executor safety pages directly to a real NotifySidecar in memory."""
@@ -758,6 +759,7 @@ async def test_unreserved_kraken_command_logs_critical_and_pages(
     publish.assert_not_awaited()
     assert request.client_order_id not in executor._dispatched_absence_counts
     assert page_send.await_count == 2
+    assert page_send.await_args is not None
     topic, notice = page_send.await_args.args
     assert topic == LIVE_WALLET_SAFETY_TOPIC
     assert notice.client_order_id == request.client_order_id
