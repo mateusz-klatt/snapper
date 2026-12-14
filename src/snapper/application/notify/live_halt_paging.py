@@ -198,9 +198,11 @@ def _scoped_protection(protection: HaltProtection, wallets: set[str]) -> HaltPro
     return HaltProtection(
         protection.protective_cancels_state,
         None if orders is None else tuple(row for row in orders if row.wallet_public_id in wallets),
-        None
-        if positions is None
-        else tuple(row for row in positions if row.wallet_public_id in wallets),
+        (
+            None
+            if positions is None
+            else tuple(row for row in positions if row.wallet_public_id in wallets)
+        ),
     )
 
 
