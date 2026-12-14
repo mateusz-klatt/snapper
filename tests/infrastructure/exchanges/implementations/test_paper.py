@@ -2242,3 +2242,23 @@ async def test_cancel_during_fee_lookup(monkeypatch: pytest.MonkeyPatch, disconn
         assert order.status == ExchangeOrderStatusEnum.CANCELED
         assert order.fee is None
         assert client._execution_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_fee_free_market_fill_keeps_resolved_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fee-free priceless market fill still records its fill price for corrective fills.
+
+    Given: A priceless market order and a zero paper fee rate,
+    When: The simulator fills it at a resolved source price,
+    Then: The snapshot carries that price and no fee, so a missed stream
+        frame can still be reconciled at the original price.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 0.0)
+    async with PaperExchangeClient(fill_delay=0) as client:
+        order = _market_order(price=None)
+        client._orders[order.id] = order
+        with patch.object(client, "_resolve_market_fill_price", AsyncMock(return_value=432.5)):
+            await client._simulate_fill(order)
+        assert order.status == ExchangeOrderStatusEnum.CLOSED
+        assert order.price == 432.5
+        assert order.fee is None

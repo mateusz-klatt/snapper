@@ -361,6 +361,7 @@ class PaperExchangeClient(ExchangeClientBase):
         rate: float,
     ) -> None:
         """Expose the same price and fee for corrective fills as for the original fill."""
+        order.price = execution.last_price
         if fee is None:
             execution.fee_usd_equiv = 0.0
             if rate and order.symbol not in self._warned_fee_symbols:
@@ -372,7 +373,6 @@ class PaperExchangeClient(ExchangeClientBase):
             return
         execution.fees = [fee]
         execution.fee_usd_equiv = fee.quantity if fee.asset == "USD" else None
-        order.price = execution.last_price
         order.fee = fee.quantity
         order.fee_currency = fee.asset
 
