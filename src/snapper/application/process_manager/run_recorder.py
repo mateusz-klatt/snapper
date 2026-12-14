@@ -11,6 +11,7 @@ from uuid import uuid7
 
 from loguru import logger
 from sqlalchemy import desc
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
 
@@ -34,16 +35,36 @@ async def list_running_strategy_inputs(repository: Repository) -> set[str]:
     ``parameters``. Strategy inputs carry feed venues and all market-data
     legs independently of the exchange and instruments used for orders.
 
+    A run that ends without a status update, such as one killed with its
+    container, stays recorded as running. Only the newest run of each
+    process therefore counts: an older running row describes a launch
+    that a later one replaced, even when the process has since changed
+    role. Launches recorded at the same instant are ordered by their
+    time-ordered public ID, because a status update writes a new row ID.
+
     Args:
         repository: Database used by the process manager to persist runs.
 
     Returns:
-        Input subscriptions of strategy runs whose current status is running.
+        Input subscriptions of processes whose newest run is a running strategy.
     """
-    statement = select(ProcessRun.parameters).where(
-        *where_active_now(ProcessRun),
-        ProcessRun.role == ProcessRoleEnum.STRATEGY,
-        ProcessRun.status == ProcessRunStatusEnum.RUNNING,
+    recency = (
+        func.row_number()
+        .over(
+            partition_by=ProcessRun.process_name,
+            order_by=(ProcessRun.started_at.desc(), ProcessRun.public_id.desc()),
+        )
+        .label("recency")
+    )
+    ranked = (
+        select(ProcessRun.parameters, ProcessRun.role, ProcessRun.status, recency)
+        .where(*where_active_now(ProcessRun))
+        .subquery()
+    )
+    statement = select(ranked.c.parameters).where(
+        ranked.c.recency == 1,
+        ranked.c.role == ProcessRoleEnum.STRATEGY,
+        ranked.c.status == ProcessRunStatusEnum.RUNNING,
     )
     async with repository.session() as session:
         runs = list(await session.scalars(statement))
