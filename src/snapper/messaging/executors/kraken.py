@@ -26,6 +26,8 @@ client is created.
 """
 
 import asyncio
+from contextlib import AbstractAsyncContextManager
+from contextlib import nullcontext
 from datetime import UTC
 from datetime import datetime
 
@@ -36,6 +38,8 @@ from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.config.credentials import CredentialVersion
+from snapper.core.command_material import TradeCommandMaterialChangedError
+from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
@@ -164,22 +168,23 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         age_s = (datetime.now(UTC) - order.signaled_at).total_seconds()
         if age_s <= ttl:
             return False
-        if not await self._close_stale_unsent(order.client_order_id):
+        if not await self._close_unsent_before_rejection(order.client_order_id):
             return True
-        if await self._refuse_inconsistent_command_material(order):
-            self._note_material_conflict(order.client_order_id)
+        if await self._hold_unproven_unsent(order):
             return True
         await self._publish_and_record_unsent_rejection(
             order, f"stale command: age {age_s:.1f}s exceeds dispatch TTL {ttl:.1f}s"
         )
         return True
 
-    async def _close_stale_unsent(self, client_id: str) -> bool:
-        """Close an unclaimed reservation for a stale frame, or drop it fail-closed."""
+    async def _close_unsent_before_rejection(self, client_id: str) -> bool:
+        """Close an unclaimed reservation under the send fence or leave it to the sweep."""
+        if not self._uses_kraken_wallet():
+            return True
         admission = self._kraken_wallet_admission(self.exchange_client)
         if admission is None:
             logger.warning(
-                "Dropping stale Kraken frame {} without a bound wallet credential",
+                "Dropping Kraken frame {} without a bound wallet credential",
                 client_id,
             )
             return False
@@ -187,17 +192,26 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             closed = await admission.close_unsent(client_id)
         except Exception as exc:
             logger.warning(
-                "Dropping stale Kraken frame {} because wallet close failed: {}",
+                "Dropping Kraken frame {} because wallet close failed: {}",
                 client_id,
                 exc,
             )
             return False
         if not closed:
             logger.warning(
-                "Dropping stale Kraken frame {} without closing an unsent reservation",
+                "Dropping Kraken frame {} without closing an unsent reservation",
                 client_id,
             )
         return closed
+
+    def _absence_guard(self, order: OrderRequestData) -> AbstractAsyncContextManager[bool]:
+        """Fence negative evidence against concurrent acceptance after the lookup."""
+        if not self._uses_kraken_wallet():
+            return super()._absence_guard(order)
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is None:
+            return nullcontext(False)
+        return admission.guard_absence(order.client_order_id)
 
     async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
         """Hold Kraken ambiguous-submit absence rejection until the claim expires."""
@@ -231,7 +245,8 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             venue_available: Whether the open-order read succeeded this cycle.
         """
         client_id = cmd["client_order_id"]
-        if client_id in self._material_conflict_paged:
+        if client_id in self._unsent_material_conflicts:
+            self._page_material_conflict(client_id)
             return
         state = await self._close_never_sent_command(cmd)
         count_absence = state is WalletDispatchState.CLAIM_EXPIRED
@@ -260,13 +275,28 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
         self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, kind="unreserved_command"))
 
-    def _note_material_conflict(self, client_id: str) -> None:
-        """Page once and stop rechecking an unsent command whose material conflicts."""
-        if client_id not in self._material_conflict_paged:
-            self._material_conflict_paged.add(client_id)
-            self._schedule_wallet_safety_page(
-                WalletSafetyIssue(client_id, kind="conflicting_material")
-            )
+    async def _hold_unproven_unsent(self, order: OrderRequestData) -> bool:
+        """Cache only durable conflicts and retry all other proof failures next sweep."""
+        client_id = order.client_order_id
+        if client_id not in self._unsent_material_conflicts:
+            try:
+                await self._require_consistent_command_material(order)
+            except TradeCommandMaterialChangedError as exc:
+                logger.critical(
+                    "Unsent Kraken order {} has conflicting material: {}", client_id, exc
+                )
+                self._unsent_material_conflicts.add(client_id)
+            except TradeCommandMaterialUnavailableError as exc:
+                logger.warning("Cannot verify unsent Kraken order {} yet: {}", client_id, exc)
+                return True
+            else:
+                return False
+        self._page_material_conflict(client_id)
+        return True
+
+    def _page_material_conflict(self, client_id: str) -> None:
+        """Retry the notice independently and let the sidecar deduplicate durable pages."""
+        self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, kind="conflicting_material"))
 
     async def _close_never_sent_command(self, cmd: TradeCommandRow) -> WalletDispatchState:
         """Close the wallet reservation of a command that was never sent.
@@ -310,8 +340,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         order = self._reconstruct_dispatched_order(cmd, client_id, exchange_name)
         if order is None:
             return
-        if await self._refuse_inconsistent_command_material(order):
-            self._note_material_conflict(client_id)
+        if await self._hold_unproven_unsent(order):
             return
         await self._publish_and_record_unsent_rejection(order, _NEVER_SENT_ERROR)
 

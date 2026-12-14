@@ -16,6 +16,8 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -801,6 +803,8 @@ class PendingOrderState:
         oneshot: Whether the order belongs to a one-shot journal. An unresolved
             Kraken lookup leaves this as None and uses exact fill deltas until
             the next lookup can classify the order.
+        wallet_claim_refused: The adapter definitively refused this attempt after it
+            claimed the send. A competing executor's claim cannot set this flag.
     """
 
     request: OrderRequestData
@@ -826,6 +830,11 @@ class PendingOrderState:
     stream_terminal_pending: ExecutionUpdate | None = None
     stream_terminal_published: bool = False
     oneshot: bool | None = None
+    wallet_claim_refused: bool = False
+
+    def mark_wallet_claim_refused(self) -> None:
+        """Preserve refusal ownership even when the adapter error is translated."""
+        self.wallet_claim_refused = True
 
 
 def _ledger_boundary_mark(
@@ -991,7 +1000,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
         self._pending_kraken_order_ids: dict[str, str] = {}
         self._unreserved_commands_reported: set[str] = set()
-        self._material_conflict_paged: set[str] = set()
+        self._unsent_material_conflicts: set[str] = set()
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -2544,6 +2553,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         if order.origin != "replay":
             return False
+        if not await self._close_unsent_before_rejection(order.client_order_id):
+            return True
         exchange_name = self._get_exchange_name()
         window = f"window=[{order.replay_window_start} .. {order.replay_window_end}]"
         logger.warning(
@@ -2573,6 +2584,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         return True
 
+    async def _close_unsent_before_rejection(self, client_id: str) -> bool:
+        """Allow local rejection directly on venues without wallet send claims."""
+        del client_id
+        return True
+
     async def _refuse_before_live_submit(self, order: OrderRequestData) -> bool:
         """Hold or reject a command before any venue submit.
 
@@ -2590,6 +2606,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if await self._reject_if_stale(order):
             return True
         if not is_tradeable(order.instrument, exchange_name):
+            if not await self._close_unsent_before_rejection(order.client_order_id):
+                return True
             logger.warning(
                 f"[{exchange_name}] Rejecting order {order.client_order_id}: "
                 f"instrument {order.instrument} not tradeable"
@@ -2697,13 +2715,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         if await self._refuse_before_live_submit(order):
             return
+        pending = PendingOrderState(request=order)
         try:
-            self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
+            self.pending_orders[order.client_order_id] = pending
             await self._publish_order_status(order, OrderEventEnum.SUBMITTED)
             exchange_order_id = await self._execute_live_order(order)
-        except (LiveSubmitRefusalError, OrderNotionalWireBoundError) as exc:
-            await self._handle_interlock_blocked_submit(order, exc.refusal_reason)
-            return
         except TradeCommandMaterialUnavailableError as exc:
             self._forget_pending_order(order.client_order_id)
             logger.critical(
@@ -2725,28 +2741,42 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except AmbiguousOrderSubmitError as e:
             await self._handle_ambiguous_submit(order, e)
             return
-        except CircuitBreakerOpenError:
-            await self._handle_breaker_open_submit(order)
-            return
         except Exception as e:
-            logger.error(f"[{exchange_name}] Error processing order {order.client_order_id}: {e}")
-            self._forget_pending_order(order.client_order_id)
-            published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
-            if not published and isinstance(e, OrderLimitPriceUnconfirmedError):
-                return
-            await self._record_venue_event(
-                {
-                    "event_type": "order_rejected",
-                    "exchange_name": exchange_name,
-                    "instrument": order.instrument,
-                    "client_order_id": order.client_order_id,
-                    "side": order.side,
-                    "error": str(e),
-                    "strategy_tag": order.strategy_tag,
-                }
-            )
+            await self._handle_submit_refusal(pending, e)
             return
         await self._finalize_accepted_submit(order, exchange_order_id)
+
+    async def _handle_submit_refusal(self, pending: PendingOrderState, error: Exception) -> None:
+        """Require fenced unsent proof unless this attempt received a definitive refusal."""
+        order = pending.request
+        if not pending.wallet_claim_refused and not await self._close_unsent_before_rejection(
+            order.client_order_id
+        ):
+            self._forget_pending_order(order.client_order_id)
+            return
+        if isinstance(error, (LiveSubmitRefusalError, OrderNotionalWireBoundError)):
+            await self._handle_interlock_blocked_submit(order, error.refusal_reason)
+            return
+        if isinstance(error, CircuitBreakerOpenError):
+            await self._handle_breaker_open_submit(order)
+            return
+        exchange_name = self._get_exchange_name()
+        logger.error(f"[{exchange_name}] Error processing order {order.client_order_id}: {error}")
+        self._forget_pending_order(order.client_order_id)
+        published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+        if not published and isinstance(error, OrderLimitPriceUnconfirmedError):
+            return
+        await self._record_venue_event(
+            {
+                "event_type": "order_rejected",
+                "exchange_name": exchange_name,
+                "instrument": order.instrument,
+                "client_order_id": order.client_order_id,
+                "side": order.side,
+                "error": str(error),
+                "strategy_tag": order.strategy_tag,
+            }
+        )
 
     async def _handle_breaker_open_submit(self, order: OrderRequestData) -> None:
         """Give a breaker-open submit its distinct, redispatch-safe disposition.
@@ -2990,6 +3020,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         mode = await self._read_live_trading_mode()
         if mode == _LIVE_TRADING_ENABLED:
             return False
+        if not await self._close_unsent_before_rejection(order.client_order_id):
+            return True
         reason = _INTERLOCK_REASON_BY_MODE.get(mode, _INTERLOCK_REASON_MODE_UNAVAILABLE)
         logger.warning(
             f"[{exchange_name}] Order {order.client_order_id} blocked by live-trading "
@@ -3322,10 +3354,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         if self.exchange_client is None:
             return False
-        count_absence = await self._can_count_ambiguous_absence(order)
-        not_found_streak = 0
+        previous_absence = False
         for delay_s in self._ambiguous_verify_delays(error):
             await asyncio.sleep(delay_s)
+            count_absence = await self._can_count_ambiguous_absence(order)
             try:
                 async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
                     snapshot = await self.exchange_client.find_order_by_client_id(
@@ -3342,7 +3374,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"[{exchange_name}] ambiguous-submit verification attempt failed "
                     f"for {order.client_order_id}: {e}"
                 )
-                not_found_streak = 0
+                previous_absence = False
                 continue
             if snapshot is not None:
                 logger.warning(
@@ -3352,38 +3384,48 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 await self._adopt_found_order(order, pending, snapshot)
                 return True
             if not count_absence:
+                previous_absence = False
                 continue
-            not_found_streak += 1
-            if not_found_streak >= 2:
-                return await self._reject_verified_absent_order(order, error)
+            if previous_absence and await self._refuse_inconsistent_command_material(order):
+                return False
+            async with self._absence_guard(order) as eligible:
+                if not previous_absence or not eligible:
+                    previous_absence = eligible
+                    continue
+                published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            return await self._finish_ambiguous_rejection(order, error, published)
         return False
+
+    def _absence_guard(self, order: OrderRequestData) -> AbstractAsyncContextManager[bool]:
+        """Allow a negative lookup directly on venues without wallet claims."""
+        del order
+        return nullcontext(True)
 
     async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
         """Return whether consecutive venue absences may reject an ambiguous submit now."""
         del order
         return True
 
-    async def _reject_verified_absent_order(
-        self, order: OrderRequestData, error: AmbiguousOrderSubmitError | None
+    async def _finish_ambiguous_rejection(
+        self, order: OrderRequestData, error: AmbiguousOrderSubmitError | None, published: bool
     ) -> bool:
-        """Require durable material before terminalizing two authoritative absences.
+        """Record an authoritative rejection after the publication fence is released.
 
         Args:
             order: Original request retained by the parked ambiguous entry.
             error: Original submit failure, or None during later reconciliation.
+            published: Whether the engine was notified of the verified rejection.
 
         Returns:
             True after terminal publication, durable recording and pending removal;
-            False when material is unavailable or the terminal publish fails.
+            False when the terminal publish fails.
         """
-        if await self._refuse_inconsistent_command_material(order):
-            return False
         exchange_name = self._get_exchange_name()
         logger.warning(
             f"[{exchange_name}] Order {order.client_order_id} verified ABSENT "
             f"on venue (2 consecutive authoritative answers) — safe to reject"
         )
-        if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+        if not published:
             logger.warning(
                 f"[{exchange_name}] REJECTED publish for "
                 f"{order.client_order_id} failed - entry stays parked for "
@@ -4485,8 +4527,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         admission = self._kraken_wallet_admission(client)
         if admission is None:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        pending = self.pending_orders.get(request.client_order_id)
         try:
-            return await admission.submit(request)
+            return await admission.submit(
+                request,
+                on_definitive_refusal=pending.mark_wallet_claim_refused if pending else None,
+            )
         except LiveWalletSubmitAlreadyStartedError as exc:
             raise TradeCommandMaterialUnavailableError(None, str(exc)) from exc
 
@@ -7171,6 +7217,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._adopt_dispatched_snapshot(cmd, order, snapshot, cid, exchange_name)
             return
         if not count_absence or await self._refuse_inconsistent_command_material(order):
+            self._dispatched_absence_counts.pop(cid, None)
             return
         await self._handle_absent_dispatched_command(
             cmd, order, cid, allow_reject=allow_reject, exchange_name=exchange_name
@@ -7255,38 +7302,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
     ) -> None:
         """Advance absence evidence and optionally reject an unresolved command."""
-        count = self._dispatched_absence_counts.get(cid, 0) + 1
-        self._dispatched_absence_counts[cid] = count
-        if count < 2:
-            return
-        if not allow_reject:
-            logger.warning(
-                f"[{exchange_name}] Recon: command {cmd['public_id']} verified absent "
-                f"x{count} but the dispatch TTL is disabled — a frame may still be in "
-                f"flight at any age, NOT auto-rejecting; operator attention required"
-            )
-            return
-        age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
-        if age_s >= _ABSENCE_REJECT_MAX_AGE_S:
-            logger.warning(
-                f"[{exchange_name}] Recon: command {cmd['public_id']} verified absent "
-                f"x{count} but is {age_s:.0f}s old — venue closed-order lookback makes "
-                f"absence non-authoritative; NOT auto-rejecting, operator attention "
-                f"required"
-            )
-            return
-        await self._reject_absent_dispatched_command(cmd, order, cid, exchange_name, count)
-
-    async def _reject_absent_dispatched_command(
-        self,
-        cmd: TradeCommandRow,
-        order: OrderRequestData,
-        cid: str,
-        exchange_name: OrderExchange,
-        count: int,
-    ) -> None:
-        """Publish and persist a verified-absent dispatched command rejection."""
-        if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+        async with self._absence_guard(order) as eligible:
+            if not eligible:
+                self._dispatched_absence_counts.pop(cid, None)
+                return
+            count = self._dispatched_absence_counts.get(cid, 0) + 1
+            self._dispatched_absence_counts[cid] = count
+            if count < 2:
+                return
+            if not allow_reject:
+                logger.warning(
+                    f"[{exchange_name}] Recon: command {cmd['public_id']} verified absent "
+                    f"x{count} but the dispatch TTL is disabled — a frame may still be in "
+                    f"flight at any age, NOT auto-rejecting; operator attention required"
+                )
+                return
+            age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
+            if age_s >= _ABSENCE_REJECT_MAX_AGE_S:
+                logger.warning(
+                    f"[{exchange_name}] Recon: command {cmd['public_id']} verified absent "
+                    f"x{count} but is {age_s:.0f}s old — venue closed-order lookback makes "
+                    f"absence non-authoritative; NOT auto-rejecting, operator attention "
+                    f"required"
+                )
+                return
+            published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+        if not published:
             logger.warning(
                 f"[{exchange_name}] Recon: REJECTED publish failed for {cid} — keeping "
                 f"absence state and retrying next cycle (a terminal event before a "

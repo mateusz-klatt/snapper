@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
 
+import ccxt
 import pytest
 from loguru import logger
 from sqlalchemy import delete
@@ -23,20 +24,25 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
+from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import AlertEvent
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.schemas.data import OrderRequestData
 from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
@@ -48,6 +54,322 @@ from tests.helpers.kraken_account import KrakenAccount
 
 wallet_case = wallet_tests.wallet_case
 wallet_clock = wallet_tests.wallet_clock
+
+
+@pytest.mark.parametrize("reason", ["replay", "instrument"])
+async def test_local_rejection_requires_unsent_proof(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Keep local validation paths from rejecting an already claimed order.
+
+    Given: A claim that overtook an executor's initial duplicate check.
+    When: The executor detects replay origin or an untradeable instrument.
+    Then: The frame is consumed without recording or publishing a rejection.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 5, 1)
+    cid = request.client_order_id
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    await wallet_case.gate(wallet_case.rival).submit(request)
+    if reason == "replay":
+        assert await executor._reject_if_replay_origin(
+            order.model_copy(update={"origin": "replay"})
+        )
+    else:
+        monkeypatch.setattr("snapper.messaging.executors.base.is_tradeable", lambda *_: False)
+        assert await executor._refuse_before_live_submit(order)
+    publish.assert_not_awaited()
+    assert await wallet_case.primary.get_order_lifecycle_events([cid]) == []
+
+
+@pytest.mark.parametrize("reason", ["venue", "wire"])
+async def test_definitive_refusal_of_own_claim_still_rejects(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Preserve definitive refusals from the executor that owns the claim.
+
+    Given: A fresh command that passes all pre-claim checks.
+    When: The venue rejects it or the adapter refuses its claimed wire terms.
+    Then: The reservation closes and the originating executor releases intent.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 5, 1)
+    cid = request.client_order_id
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+    assert command is not None
+    executor, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    wallet_case.venue.create_order.side_effect = (
+        ccxt.InvalidOrder("rejected")
+        if reason == "venue"
+        else OrderNotionalWireBoundError("bounds")
+    )
+    await executor._process_order(order_request_from_command(command))
+    assert await wallet_case.facts(cid) == {"started", "closed"}
+    assert [call.args[1] for call in publish.await_args_list] == [
+        OrderEventEnum.SUBMITTED,
+        OrderEventEnum.REJECTED,
+    ]
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    expected = "order_rejected" if reason == "venue" else "order_interlock_blocked"
+    assert [entry["event_type"] for entry in events] == [expected]
+
+
+@pytest.mark.parametrize("refusal", ["interlock", "caps", "validation"])
+async def test_fresh_refusal_cannot_reject_another_executors_claim(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    """Make a competing claim after the fresh frame passed the duplicate screen.
+
+    Given: Two executors with independent repositories for the same wallet.
+    When: One claims the send while the other is checking the interlock or risk.
+    Then: The losing frame cannot fail the command or publish a rejection.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 5, 1)
+    cid = request.client_order_id
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+    assert command is not None
+    sender = wallet_tests._wallet_executor(wallet_case)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    executor.repository = wallet_case.rival
+    ready = asyncio.Event()
+    claimed = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_send(prepared: ExchangeOrderRequest) -> None:
+        """Stop after the fence commits and before returning a venue answer."""
+        del prepared
+        claimed.set()
+        await release.wait()
+        raise TimeoutError
+
+    async def read_mode(key: str) -> str:
+        """Start the competing send only after the duplicate check has passed."""
+        del key
+        ready.set()
+        await claimed.wait()
+        if refusal == "interlock":
+            raise OSError("interlock read failed")
+        return "enabled"
+
+    executor._settings_service = MagicMock(get_setting_fresh=read_mode)
+    failure = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+    monkeypatch.setattr(
+        executor,
+        "_require_final_live_notional",
+        AsyncMock(side_effect=ValueError if refusal == "validation" else failure),
+    )
+    wallet_case.venue.create_order.side_effect = hold_send
+    frame = asyncio.create_task(executor._process_order(order_request_from_command(command)))
+    await ready.wait()
+    send = asyncio.create_task(sender._place_wallet_checked_order(wallet_case.client, request))
+    try:
+        await frame
+    finally:
+        release.set()
+        with pytest.raises(TimeoutError):
+            await send
+    assert await wallet_case.facts(cid) == {"started"}
+    assert (
+        await wallet_case.primary.get_current_trade_command_status(command["public_id"])
+        == "dispatched"
+    )
+    assert await wallet_case.primary.get_order_lifecycle_events([cid]) == []
+    assert OrderEventEnum.REJECTED not in [call.args[1] for call in publish.await_args_list]
+    assert cid not in executor.pending_orders
+    lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", ["ambiguous", "dispatched"])
+@pytest.mark.parametrize("during", ["lookup", "material"])
+async def test_acceptance_during_absence_verification_prevents_rejection(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, path: str, during: str
+) -> None:
+    """Give late acceptance priority over the second negative answer.
+
+    Given: An expired claim with a lost response and one authoritative absence.
+    When: A rival records acceptance during the deciding lookup or material proof.
+    Then: Neither verifier rejects, and no absence survives the change in evidence.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    _Clock.offset = timedelta(minutes=3)
+    cid = request.client_order_id
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    rival = wallet_case.gate(wallet_case.rival)
+    check = executor._require_consistent_command_material
+
+    async def negative(client_id: str, instrument: str) -> None:
+        """Return a stale negative while a second writer has a venue ID."""
+        del instrument
+        if during == "lookup" and lookup.await_count == 2:
+            await rival._remember_order(client_id, "OLATE")
+
+    async def verify_material(frame: OrderRequestData) -> None:
+        """Commit acceptance at the last asynchronous proof before disposition."""
+        await check(frame)
+        if during == "material" and lookup.await_count == 2:
+            await rival._remember_order(cid, "OLATE")
+
+    lookup.side_effect = negative
+    monkeypatch.setattr(executor, "_require_consistent_command_material", verify_material)
+    if path == "ambiguous":
+        monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0, 0))
+        pending = PendingOrderState(request=order, submit_ambiguous=True)
+        executor.pending_orders[cid] = pending
+        assert not await executor._verify_ambiguous_submit(order, pending, None)
+        assert executor.pending_orders[cid] is pending
+    else:
+        await executor._verify_unresolved_dispatched(set())
+        assert executor._dispatched_absence_counts[cid] == 1
+        await executor._verify_unresolved_dispatched(set())
+    assert await wallet_case.venue_id(cid) == "OLATE"
+    assert cid not in executor._dispatched_absence_counts
+    publish.assert_not_awaited()
+    assert await wallet_case.primary.get_order_lifecycle_events([cid]) == []
+
+
+@pytest.mark.parametrize("change", ["unbound", "rotated", "ledger"])
+async def test_dispatched_absence_loses_authority_during_lookup(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Discard a prior negative if the final fenced read cannot prove eligibility.
+
+    Given: One prior absence for an expired send.
+    When: The lookup loses its credential binding or the ledger fails.
+    Then: The sweep neither rejects nor carries forward an authoritative count.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    _Clock.offset = timedelta(minutes=3)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    cid = request.client_order_id
+    executor._dispatched_absence_counts[cid] = 1
+
+    async def negative(client_id: str, instrument: str) -> None:
+        """Invalidate the prior eligibility classification before returning."""
+        del client_id, instrument
+        if change == "unbound":
+            executor._credential_version = None
+        elif change == "rotated":
+            await _rotate_credential(wallet_case)
+        else:
+            monkeypatch.setattr(LiveWalletStore, "has_acceptance", AsyncMock(side_effect=OSError))
+
+    lookup.side_effect = negative
+    await executor._verify_unresolved_dispatched(set())
+    lookup.assert_awaited_once()
+    assert cid not in executor._dispatched_absence_counts
+    publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", ["ambiguous", "dispatched"])
+async def test_absence_rejection_holds_fence_through_publication(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Check the lifetime of the transaction that ruled out recorded acceptance.
+
+    Given: An expired claim with two negative venue answers.
+    When: The executor announces the rejection.
+    Then: The acceptance check's transaction is open at publish and released afterwards.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    _Clock.offset = timedelta(minutes=3)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    cid = request.client_order_id
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+    assert command is not None
+    checks: list[AsyncSession] = []
+    original = LiveWalletStore.has_acceptance
+
+    async def track_check(store: LiveWalletStore, client_id: str) -> bool:
+        """Track the real transaction of each acceptance check."""
+        checks.append(store.session)
+        return await original(store, client_id)
+
+    async def publish_rejection(order: OrderRequestData, event: OrderEventEnum) -> bool:
+        """Require that the last acceptance check still holds its lock."""
+        assert order.client_order_id == cid and event == OrderEventEnum.REJECTED
+        assert checks[-1].in_transaction()
+        return True
+
+    monkeypatch.setattr(LiveWalletStore, "has_acceptance", track_check)
+    lookup.side_effect = None
+    lookup.return_value = None
+    publish.side_effect = publish_rejection
+    if path == "ambiguous":
+        monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0, 0))
+        order = order_request_from_command(command)
+        pending = PendingOrderState(request=order, submit_ambiguous=True)
+        assert await executor._verify_ambiguous_submit(order, pending, None)
+    else:
+        await executor._verify_unresolved_dispatched(set())
+        await executor._verify_unresolved_dispatched(set())
+    publish.assert_awaited_once()
+    assert not checks[-1].in_transaction()
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+
+
+async def test_ambiguous_absence_streak_resets_when_eligibility_changes(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require consecutive negatives with uninterrupted claim eligibility.
+
+    Given: An expired claim and three negative lookups.
+    When: The settlement delay protects the claim during the second response.
+    Then: The third lookup cannot combine with the first to reject the order.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    _Clock.offset = timedelta(minutes=2)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+
+    async def negative(client_id: str, instrument: str) -> None:
+        """Extend the delay temporarily during the second lookup."""
+        del client_id, instrument
+        delay = "150" if lookup.await_count == 2 else "60"
+        await wallet_case.set_value("live_wallet_settlement_delay_seconds", delay)
+
+    lookup.side_effect = negative
+    monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0, 0, 0))
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    assert not await executor._verify_ambiguous_submit(order, pending, None)
+    assert lookup.await_count == 3
+    publish.assert_not_awaited()
 
 
 async def test_absence_before_claim_cannot_reject_a_later_send(
@@ -316,13 +638,24 @@ async def test_resolve_dispatch_refuses_other_account_stale_credential_and_unrea
     executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
     executor._credential_version = rotated
     executor.exchange_client = client_b
+    recipients, page_send = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
     monkeypatch.setattr(client_b, "find_order_by_client_id", lookup)
     lookup.side_effect = None
     lookup.return_value = None
     for _ in range(2):
         await executor._verify_unresolved_dispatched(set())
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
     assert claimed.client_order_id not in executor._dispatched_absence_counts
     publish.assert_not_awaited()
+    assert page_send.await_args is not None
+    assert page_send.await_args.args[1].issue_kind == "claim_account_mismatch"
+    async with wallet_case.primary.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    assert len(alerts) == len(recipients)
+    assert {alert.user_public_id for alert in alerts} == set(recipients)
+    assert all(alert.is_safety_critical and "account" in alert.body for alert in alerts)
+    key = f"live_wallet_claim_account_mismatch.{rotated.wallet_public_id}.{claimed.client_order_id}"
+    assert {alert.dedup_key for alert in alerts} == {key}
 
 
 async def test_stale_replay_waits_for_claim_fence_and_drops(
@@ -771,6 +1104,81 @@ async def test_unreserved_kraken_command_logs_critical_and_pages(
     assert all("no wallet reservation" in alert.body for alert in alerts)
 
 
+@pytest.mark.parametrize("stale", [False, True])
+async def test_transient_material_read_recovers_on_next_sweep(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, stale: bool
+) -> None:
+    """Keep transient command proof failures retryable.
+
+    Given: A proven unsent command with temporarily unreadable material.
+    When: A stale frame or sweep closes the reservation before proof recovers.
+    Then: The next sweep releases intent without a false material conflict alert.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    cid = request.client_order_id
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
+    assert command is not None
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    _, page_send = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            wallet_case.primary,
+            "require_consistent_trade_command_material",
+            AsyncMock(side_effect=OSError),
+        )
+        if stale:
+            assert await executor._reject_if_stale(order_request_from_command(command))
+        else:
+            await executor._verify_unresolved_dispatched(set())
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    assert await wallet_case.facts(cid) == {"closed"}
+    publish.assert_not_awaited()
+    await executor._verify_unresolved_dispatched(set())
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    page_send.assert_not_awaited()
+    lookup.assert_not_awaited()
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "transport"])
+async def test_material_conflict_page_recovers_without_rechecking(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Retry page delivery independently of the durable conflict barrier.
+
+    Given: An unsent command with a proven conflict and no working publisher.
+    When: Publication recovers and the same command is swept twice more.
+    Then: Each operator receives one durable alert without another material check.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    proof = AsyncMock(side_effect=TradeCommandMaterialChangedError(str(uuid7()), ("post_only",)))
+    monkeypatch.setattr(executor, "_require_consistent_command_material", proof)
+    broken = AsyncMock(side_effect=OSError("broker unavailable"))
+    if failure == "transport":
+        executor.msg_publisher = MagicMock(tracker=SequenceTracker(), send=broken)
+    await executor._verify_unresolved_dispatched(set())
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    assert broken.await_count == int(failure == "transport")
+    recipients, _ = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
+    for _ in range(2):
+        await executor._verify_unresolved_dispatched(set())
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    proof.assert_awaited_once()
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+    async with wallet_case.primary.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    assert len(alerts) == len(recipients)
+    assert {alert.user_public_id for alert in alerts} == set(recipients)
+    assert all("conflicting" in alert.body for alert in alerts)
+
+
 async def test_conflicting_material_command_pages_once_and_stops_rechecking(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -807,8 +1215,8 @@ async def test_conflicting_material_command_pages_once_and_stops_rechecking(
 
     executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
     recipients, page_send = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
-    material_check = AsyncMock(wraps=executor._refuse_inconsistent_command_material)
-    monkeypatch.setattr(executor, "_refuse_inconsistent_command_material", material_check)
+    material_check = AsyncMock(wraps=executor._require_consistent_command_material)
+    monkeypatch.setattr(executor, "_require_consistent_command_material", material_check)
 
     await executor._verify_unresolved_dispatched(set())
     await asyncio.gather(*executor._portfolio_drift_notification_tasks)
@@ -819,10 +1227,11 @@ async def test_conflicting_material_command_pages_once_and_stops_rechecking(
     lookup.assert_not_awaited()
     publish.assert_not_awaited()
     material_check.assert_awaited_once()
-    assert page_send.await_count == 1
+    assert page_send.await_count == 2
     assert await executor._reject_if_stale(order) is True
     await asyncio.gather(*executor._portfolio_drift_notification_tasks)
-    assert page_send.await_count == 1
+    assert page_send.await_count == 3
+    material_check.assert_awaited_once()
 
     async with wallet_case.primary.session() as session:
         alerts = list(await session.scalars(select(AlertEvent)))

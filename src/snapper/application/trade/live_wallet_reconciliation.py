@@ -1,7 +1,10 @@
 """Observe a Kraken account, settle wallet reservations and place claimed orders."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from collections.abc import Callable
+from contextlib import AsyncExitStack
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -67,6 +70,7 @@ type WalletSafetyKind = Literal[
     "unstored_order_id",
     "unreserved_command",
     "conflicting_material",
+    "claim_account_mismatch",
 ]
 
 
@@ -110,7 +114,11 @@ class KrakenWalletAdmission:
             return await store.has_claimable_reservation(client_id)
 
     async def submit(
-        self, request: ExchangeOrderRequest, *, probe: bool = False
+        self,
+        request: ExchangeOrderRequest,
+        *,
+        probe: bool = False,
+        on_definitive_refusal: Callable[[], None] | None = None,
     ) -> ExchangeOrderSnapshot:
         """Claim and place one order, keeping its reservation on any unknown outcome.
 
@@ -121,6 +129,7 @@ class KrakenWalletAdmission:
         Args:
             request: Prepared venue order, including its wallet and client identities.
             probe: Reserve in the same transaction for the direct operator probe.
+            on_definitive_refusal: Identify a refusal of this caller's own committed claim.
 
         Returns:
             The authenticated venue answer for the claimed order.
@@ -158,6 +167,8 @@ class KrakenWalletAdmission:
             OrderNotionalWireBoundError,
         ):
             await self._close_rejected(request.client_order_id)
+            if on_definitive_refusal is not None:
+                on_definitive_refusal()
             raise
         if placed.id:
             await self._remember_order(request.client_order_id, placed.id)
@@ -228,7 +239,7 @@ class KrakenWalletAdmission:
             state, account_id = await self._expired_claim_account(store, client_id)
         if account_id is None:
             return state
-        return await self._verify_claim_account(account_id)
+        return await self._verify_claim_account(client_id, account_id)
 
     async def claim_allows_absence(self, client_id: str) -> bool:
         """Report whether a claimed order may count venue absence now.
@@ -251,7 +262,39 @@ class KrakenWalletAdmission:
             _, account_id = await self._expired_claim_account(store, client_id)
         if account_id is None:
             return False
-        return await self._verify_claim_account(account_id) is WalletDispatchState.CLAIM_EXPIRED
+        state = await self._verify_claim_account(client_id, account_id)
+        return state is WalletDispatchState.CLAIM_EXPIRED
+
+    @asynccontextmanager
+    async def guard_absence(self, client_id: str) -> AsyncIterator[bool]:
+        """Revalidate a negative lookup and fence the decision through publication.
+
+        The client caches its immutable account. Resolve it before entering the
+        writer so no venue read can stall acceptance. The caller must complete
+        material proof before entry and persist the event after releasing the fence.
+
+        Args:
+            client_id: Previously eligible claim whose lookup returned no order.
+
+        Yields:
+            Whether the original claim still permits this absence to count.
+        """
+        async with AsyncExitStack() as stack:
+            try:
+                async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+                    account_id = await self.client.read_wallet_account_id()
+                session = await stack.enter_async_context(
+                    self.repository.live_wallet_writer(self._wallet_id)
+                )
+                store = await self._open_current(session)
+                _, expected = await self._expired_claim_account(store, client_id)
+                eligible = expected is not None and self._same_claim_account(
+                    client_id, expected, account_id
+                )
+            except Exception as exc:
+                logger.warning("Cannot confirm Kraken absence for {}: {}", client_id, exc)
+                eligible = False
+            yield eligible
 
     @staticmethod
     async def _expired_claim_account(
@@ -266,7 +309,9 @@ class KrakenWalletAdmission:
             return WalletDispatchState.CLAIM_PROTECTED, None
         return WalletDispatchState.CLAIM_EXPIRED, send.account_id
 
-    async def _verify_claim_account(self, expected_account_id: str) -> WalletDispatchState:
+    async def _verify_claim_account(
+        self, client_id: str, expected_account_id: str
+    ) -> WalletDispatchState:
         """Confirm that the current client reads the same Kraken account as the claim."""
         try:
             async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
@@ -274,14 +319,17 @@ class KrakenWalletAdmission:
         except Exception as exc:
             logger.warning("Cannot verify Kraken account for expired send claim: {}", exc)
             return WalletDispatchState.UNAVAILABLE
-        if account_id != expected_account_id:
-            logger.warning(
-                "Claimed Kraken order belongs to account {}, not current account {}",
-                expected_account_id,
-                account_id,
-            )
-            return WalletDispatchState.CLAIM_PROTECTED
-        return WalletDispatchState.CLAIM_EXPIRED
+        if self._same_claim_account(client_id, expected_account_id, account_id):
+            return WalletDispatchState.CLAIM_EXPIRED
+        return WalletDispatchState.CLAIM_PROTECTED
+
+    def _same_claim_account(self, client_id: str, expected: str, actual: str) -> bool:
+        """Protect the reservation and alert operators if the account changed."""
+        if expected == actual:
+            return True
+        logger.warning("Claimed Kraken order {} belongs to a different account", client_id)
+        self._signal(WalletSafetyIssue(client_id, kind="claim_account_mismatch"))
+        return False
 
     async def reconcile_probe(self, client_id: str) -> bool:
         """Try to settle a probe order and report whether it still uses capacity.

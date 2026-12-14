@@ -3206,6 +3206,7 @@ async def test_corrupt_persisted_evidence_refuses(
     "corrupt_evidence",
     [
         {"inventory": {"USD": None}, "margin": {}, "orders": []},
+        {"inventory": {"USD": "abc"}, "margin": {}, "orders": []},
         {},
     ],
 )

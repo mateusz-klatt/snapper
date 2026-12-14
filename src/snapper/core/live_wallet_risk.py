@@ -30,6 +30,7 @@ from datetime import timedelta
 from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
+from decimal import InvalidOperation
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
@@ -81,7 +82,10 @@ def wallet_decimal(value: object) -> Decimal:
     """
     if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
         raise ValueError("Missing or invalid wallet quantity")
-    result = Decimal(str(value))
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid wallet quantity") from exc
     if not result.is_finite() or result < 0:
         raise ValueError("Negative or nonfinite wallet quantity")
     return result
