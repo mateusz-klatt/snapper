@@ -2783,6 +2783,61 @@ async def test_stale_order_mark_names_the_affected_pair(
     assert "stale" in refusal.value.detail
 
 
+async def test_marked_order_bound_preserves_missing_cash_mark_detail(
+    wallet_case: WalletCase,
+) -> None:
+    """Surface the missing EUR/USD mark pair detail from _cash_mark_id via _marked_order_bound.
+
+    Given: Order terms whose base asset name lacks an EUR or USD mark pair in the catalog.
+    When: ``_marked_order_bound`` values the order's future position mark.
+    Then: It raises LiveSubmitRefusalError naming the order pair and missing mark asset.
+    """
+    terms = WalletOrderTerms("XBT-EUR", "buy", "limit", Decimal("0.1"), Decimal("100"), None)
+    catalog = {"XBT-EUR": (wallet_case.instrument_id, "BTC", "EUR")}
+    with pytest.raises(LiveSubmitRefusalError) as refusal:
+        await live_wallet_admission._marked_order_bound(
+            wallet_case.primary, terms, catalog, Decimal("10")
+        )
+    assert refusal.value.refusal_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+    assert "XBT-EUR" in refusal.value.detail
+    assert "XBT has no EUR or USD pair on Kraken" in refusal.value.detail
+
+
+@pytest.mark.parametrize("reason", ["stale", "uncatalogued"])
+async def test_margin_position_mark_refusal_names_the_affected_pair(
+    wallet_case: WalletCase, reason: str
+) -> None:
+    """Preserve the affected margin pair detail when valuing gross margin positions fails.
+
+    Given: An open margin position whose mark candle is stale or whose pair is absent
+        from the EUR/USD catalog.
+    When: A new BTC buy requests live wallet admission.
+    Then: Admission refuses with LIVE_WALLET_EXPOSURE_UNVERIFIABLE naming the margin pair.
+    """
+    if reason == "stale":
+        await _add_pair(wallet_case, "ETH", "EUR", 100.0)
+        pair = "ETH-EUR"
+        async with wallet_case.primary.session() as session:
+            await session.execute(
+                update(Candle)
+                .where(Candle.instrument_public_id != wallet_case.instrument_id)
+                .values(open_at=datetime.now(UTC) - timedelta(minutes=10))
+            )
+            await session.commit()
+    else:
+        pair = "UNPRICED-EUR"
+    wallet_case.venue.positions = {"open": margin_position("buy", "0.2") | {"pair": pair}}
+    await wallet_case.gate().refresh()
+    with pytest.raises(CapsViolationError) as refusal:
+        await wallet_case.command(wallet_case.request(0.1))
+    assert refusal.value.cap_type == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+    assert pair in refusal.value.detail
+    if reason == "stale":
+        assert "stale" in refusal.value.detail
+    else:
+        assert "no EUR or USD pair" in refusal.value.detail
+
+
 async def test_stale_position_mark_refuses(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

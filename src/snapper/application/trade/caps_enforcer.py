@@ -474,7 +474,7 @@ class TradingCapsEnforcer:
             try:
                 require_live_submit_caps(caps)
             except LiveSubmitRefusalError as exc:
-                raise CapsViolationError(exc.refusal_reason) from exc
+                raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
         submission = await self._require_live_notional(submission)
         valuation = await self._resolve_valuation(submission)
         if caps is not None:
@@ -521,7 +521,7 @@ class TradingCapsEnforcer:
                 terms = replace(terms, quantity=quantity)
             await require_live_order_notional(self._repository, terms)
         except LiveSubmitRefusalError as exc:
-            raise CapsViolationError(exc.refusal_reason) from exc
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
         return submission
 
     async def _resolve_valuation(self, submission: TradeCommandSubmission) -> _Valuation:

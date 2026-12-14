@@ -346,7 +346,7 @@ def _cash_mark_id(asset: str, catalog: _Catalog) -> str:
     marks = {(base, quote): instrument_id for instrument_id, base, quote in catalog.values()}
     mark_id = marks.get((asset, SETTLEMENT_CURRENCY)) or marks.get((asset, _CASH_QUOTE))
     if mark_id is None:
-        raise ValueError(f"{asset} has no EUR or USD pair on Kraken")
+        raise LiveMarkUnavailableError(f"{asset} has no EUR or USD pair on Kraken")
     return mark_id
 
 
@@ -360,6 +360,19 @@ async def _cash_value(
         return await marked_kraken_notional(repository, _cash_mark_id(asset, catalog), quantity)
     except ValueError as exc:
         raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{asset}: {exc}") from exc
+
+
+async def _margin_value(
+    repository: Repository, native: str, quantity: Decimal, catalog: _Catalog
+) -> Decimal:
+    """Value one gross margin position, and refuse by pair when its mark is unavailable."""
+    try:
+        instrument = catalog.get(native)
+        if instrument is None:
+            raise LiveMarkUnavailableError(f"{native} has no EUR or USD pair on Kraken")
+        return await marked_kraken_notional(repository, instrument[0], quantity)
+    except LiveMarkUnavailableError as exc:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{native}: {exc}") from exc
 
 
 async def _gross_positions(
@@ -376,5 +389,5 @@ async def _gross_positions(
         for native, position in evidence.margin.items():
             quantity = position.long + position.short
             if quantity:
-                gross += await marked_kraken_notional(repository, catalog[native][0], quantity)
+                gross += await _margin_value(repository, native, quantity, catalog)
         return gross
