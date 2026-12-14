@@ -294,10 +294,9 @@ class WalletEvidence:
     def agrees(self, other: WalletEvidence, terms: WalletOrderTerms) -> bool:
         """Check that two snapshots show the same position in the order's product.
 
-        Agreement is exact equality of the quantity the order moves: the spot
-        balance of the traded asset for a cash order, or both the long and the
-        short size of the pair for a margin order. Nothing else is compared, so
-        a deposit, a fee or a trade in another asset cannot prevent agreement.
+        Agreement requires equal balances for every non-EUR leg of a cash
+        order, or equal long and short sizes for a margin pair. Nothing
+        else is compared, so a change in another asset cannot prevent agreement.
 
         A snapshot that misses the fill differs from one that shows it, so one
         stale snapshot on either side keeps the floor. The quantities are not
@@ -317,10 +316,13 @@ class WalletEvidence:
             Whether both snapshots hold the same quantity.
         """
         if terms.leverage is None:
-            if terms.asset in self.unresolved or terms.asset in other.unresolved:
-                return False
-            holding = (terms.asset, "spot")
-            return self.held(holding) == other.held(holding)
+            return all(
+                asset not in self.unresolved
+                and asset not in other.unresolved
+                and self.held((asset, "spot")) == other.held((asset, "spot"))
+                for asset in terms.instrument.split("-")
+                if asset != SETTLEMENT_CURRENCY
+            )
         return all(
             self.held((terms.instrument, side)) == other.held((terms.instrument, side))
             for side in ("long", "short")
@@ -329,11 +331,16 @@ class WalletEvidence:
     def document(self) -> JsonObject:
         """Serialize quantities without a binary floating-point conversion.
 
+        A null inventory value makes readers that predate unresolved assets
+        reject the snapshot instead of treating a missing balance as zero.
+
         Returns:
             Account and open order quantities as exact decimal strings.
         """
+        inventory: JsonObject = {key: str(value) for key, value in self.inventory.items()}
+        inventory.update(dict.fromkeys(self.unresolved))
         return {
-            "inventory": {key: str(value) for key, value in self.inventory.items()},
+            "inventory": inventory,
             "unresolved": dict(self.unresolved),
             "margin": {
                 key: {"long": str(value.long), "short": str(value.short)}
@@ -366,11 +373,17 @@ class WalletEvidence:
         margin = {
             key: _decimal_values(sizes) for key, sizes in _mapping(document["margin"]).items()
         }
+        reasons = _mapping(document.get("unresolved", {}))
+        unresolved = {key: str(value) for key, value in reasons.items()}
+        inventory = _mapping(document["inventory"]).copy()
+        for asset in unresolved:
+            if inventory.pop(asset, None) is not None:
+                raise ValueError(f"Unresolved wallet asset {asset} also has a balance")
         return cls(
-            _decimal_values(document["inventory"]),
+            _decimal_values(inventory),
             {key: WalletMarginSize(sizes["long"], sizes["short"]) for key, sizes in margin.items()},
             tuple(_venue_order(_mapping(order)) for order in orders),
-            {key: str(reason) for key, reason in _mapping(document.get("unresolved", {})).items()},
+            unresolved,
         )
 
 

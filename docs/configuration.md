@@ -665,16 +665,18 @@ A reservation moves in these steps:
     executed quantity. An order that executed nothing closes here.
 3. The executed quantity keeps counting on top of the positions until two
     consecutive snapshots, both requested after that delay, agree. They agree
-    when they show the same quantity of what the order trades: the asset
-    balance for a cash order, or the long and short sizes of the pair for a
-    margin order. Deposits of other assets, fees and later closes do not
-    prevent agreement. A failed or partial read starts the count again.
+    when every non-EUR balance of a cash pair is known and unchanged, or
+    when both long and short sizes of a margin pair are unchanged. A BTC-USD
+    sale requires agreement on both BTC and USD. Changes in unrelated assets
+    do not prevent agreement. A failed or partial read starts the count again.
 4. One pair of snapshots closes at most one filled order, the one Kraken
     reported first, and neither snapshot serves another pair. Several filled
     orders therefore close one after the other.
 
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
-pair still have to be complete and agree.
+pair still have to be complete and agree. An unresolved asset has a JSON
+`null` balance in stored inventory. Older readers reject that snapshot
+because they require a number for every balance.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with

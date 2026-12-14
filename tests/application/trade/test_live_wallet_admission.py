@@ -2609,6 +2609,29 @@ async def test_covered_btc_usd_exit_can_leave_the_wallet_above_cap(
         await wallet_case.command(wallet_case.request(0.01))
 
 
+async def test_filled_btc_usd_sale_needs_two_agreeing_usd_balances(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the fill counted while the sale proceeds are unresolved or changing."""
+    await _add_pair(wallet_case, "BTC", "USD", 125.0)
+    _fx(monkeypatch, wallet_case, 0.8)
+    await wallet_case.observation("1")
+    sale = replace(wallet_case.request(0.1, OrderSideEnum.SELL), symbol="BTC-USD", price=150.0)
+    txid = await wallet_case.place(sale)
+    wallet_case.venue.finish(txid, "0.1")
+    wallet_case.venue.balances = {"XXBT": "0.9", "ZUSD": "-1"}
+    for seconds in (1, 61, 1):
+        await wallet_case.refresh_after(seconds)
+    expected = {"started", "terminal", "settled"}
+    assert await wallet_case.facts(sale.client_order_id) == expected
+    for proceeds in ("0", "15"):
+        wallet_case.venue.balances["ZUSD"] = proceeds
+        await wallet_case.refresh_after(1)
+        assert await wallet_case.facts(sale.client_order_id) == expected
+    await wallet_case.refresh_after(1)
+    assert "closed" in await wallet_case.facts(sale.client_order_id)
+
+
 @pytest.mark.parametrize("stale", [False, True])
 async def test_usd_cash_counts_with_fresh_eur_fx(
     wallet_case: WalletCase, stale: bool, monkeypatch: pytest.MonkeyPatch
@@ -3212,6 +3235,28 @@ async def test_ambiguous_asset_is_neither_sold_nor_settled(
     assert wallet_case.venue.sent().client_order_id == sale.client_order_id
 
 
+def test_unresolved_snapshot_refuses_legacy_inventory_decode() -> None:
+    """Master parses every inventory value with wallet_decimal before using a snapshot."""
+    evidence = WalletEvidence({"BTC": Decimal(1)}, {}, unresolved={"USD": "ambiguous"})
+    document = evidence.document()
+    inventory = document["inventory"]
+    assert isinstance(inventory, dict)
+    with pytest.raises(ValueError, match="invalid wallet quantity"):
+        _ = {key: wallet_decimal(value) for key, value in inventory.items()}
+    assert WalletEvidence.from_document(document) == evidence
+    del document["unresolved"]
+    with pytest.raises(ValueError, match="invalid wallet quantity"):
+        WalletEvidence.from_document(document)
+
+
+def test_unresolved_snapshot_cannot_also_offer_the_balance() -> None:
+    """Refuse conflicting inventory before an exit can consume it."""
+    document = WalletEvidence({}, {}, unresolved={"USD": "ambiguous"}).document()
+    document["inventory"] = {"USD": "10"}
+    with pytest.raises(ValueError, match="USD"):
+        WalletEvidence.from_document(document)
+
+
 def test_snapshot_written_before_the_upgrade_is_still_read() -> None:
     """Accept a stored snapshot that cannot name unresolved balances.
 
@@ -3220,7 +3265,12 @@ def test_snapshot_written_before_the_upgrade_is_still_read() -> None:
     Then: The first has no unresolved balance and the second keeps its own.
     """
     evidence = WalletEvidence({"BTC": Decimal(1)}, {}, unresolved={"ETH": "two balances"})
-    document = evidence.document()
+    document: JsonObject = {
+        "inventory": {"BTC": "1"},
+        "margin": {},
+        "orders": [],
+        "unresolved": {"ETH": "two balances"},
+    }
     assert WalletEvidence.from_document(document) == evidence
     del document["unresolved"]
     assert WalletEvidence.from_document(document).unresolved == {}
