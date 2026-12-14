@@ -475,6 +475,7 @@ async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Wal
                 Symbol,
                 Candle,
                 LiveHaltLatch,
+                Control,
                 Order,
                 TradeCommand,
                 LiveWalletReservation,

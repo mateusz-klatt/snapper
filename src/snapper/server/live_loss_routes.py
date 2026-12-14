@@ -16,6 +16,7 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 from pydantic import Field
+from pydantic import field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,23 +49,31 @@ _Amount = Annotated[str, Field(max_length=40, pattern=r"^-?\d+(\.\d+)?$")]
 class LiveLossSealRequest(StrictBody):
     """Anchor the current equity of an account that has no anchor."""
 
-    wallet_public_id: UUID
+    wallet_public_id: UUID = Field(strict=False)
     reason: str = Field(min_length=1, max_length=256)
 
 
 class LiveLossReanchorRequest(LiveLossSealRequest):
     """Replace the reviewed anchor and grant a new loss budget."""
 
-    anchor_id: UUID = Field(description="Anchor returned by the live loss status")
+    anchor_id: UUID = Field(strict=False, description="Anchor returned by the live loss status")
     confirm_new_budget: Literal[True] = Field(
         description="Must be true. The accumulated loss is forgotten"
     )
+
+    @field_validator("confirm_new_budget", mode="before")
+    @classmethod
+    def _explicit_confirmation(cls, value: object) -> Literal[True]:
+        """Accept only the JSON boolean. Literal equality also accepts the number one."""
+        if value is not True:
+            raise ValueError("Confirm the new budget with true")
+        return True
 
 
 class LiveLossFundingRequest(LiveLossSealRequest):
     """Confirm the signed EUR value of pending ledger entries."""
 
-    anchor_id: UUID = Field(description="Anchor returned by the live loss status")
+    anchor_id: UUID = Field(strict=False, description="Anchor returned by the live loss status")
     amounts_eur: dict[str, _Amount] = Field(
         min_length=1, description="Signed EUR amount by ledger ID. Outgoing funds are negative"
     )
@@ -77,6 +86,10 @@ async def _run(
     principal: AuthPrincipal,
 ) -> LiveLossStatus:
     """Commit one admin action and translate its refusals."""
+    if not principal.is_active or principal.delegate_public_id is not None:
+        raise HTTPException(
+            403, detail="Only an active human administrator can change the loss budget"
+        )
     actor = LiveHaltActor("owner", principal.user_public_id or principal.username, "rest")
     request = LossAdminRequest(str(body.wallet_public_id), body.reason, actor)
     try:
