@@ -19,6 +19,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from snapper.application.portfolio.fill_booking import booked_signed_quantity
+from snapper.application.portfolio.fill_booking import native_base_asset
+from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
@@ -296,18 +299,29 @@ async def position_product(
     """
     fills = (
         await session.execute(
-            select(VenueEvent.client_order_id, VenueEvent.side, VenueEvent.fill_size)
+            select(
+                VenueEvent.client_order_id,
+                VenueEvent.side,
+                VenueEvent.fill_size,
+                VenueEvent.fee,
+                VenueEvent.fee_asset,
+            )
             .where(*_live_fills(wallet_public_id, market))
             .order_by(VenueEvent.id.desc())
         )
     ).all()
     remaining = position
     cycle: set[str | None] = set()
-    for client_order_id, side, size in fills:
+    base = native_base_asset(market[1])
+    unit = resolve_position_quantity_unit(market[0])
+    for client_order_id, side, size, fee, asset in fills:
         if abs(remaining) <= _QUANTITY_TOLERANCE:
             break
-        signed = Decimal(str(size or 0)) * (1 if side == "buy" else -1)
-        remaining -= signed
+        direction = (side or "").lower()
+        if direction not in ("buy", "sell"):
+            return None
+        signed = booked_signed_quantity(direction, size or 0.0, fee or 0.0, asset, base, unit)
+        remaining -= Decimal(str(signed))
         cycle.add(client_order_id)
     if abs(remaining) > _QUANTITY_TOLERANCE or None in cycle:
         return None
@@ -415,7 +429,10 @@ async def _unsettled_quantity(session: AsyncSession, command: TradeCommand) -> D
 
     The venue's final cumulative fill is exact when its terminal event
     carries one. Without it the whole quantity may have filled. A refused
-    order counts only when the venue may have seen it.
+    order counts only when the venue may have seen it. Both the terminal
+    total and the recorded executions are gross. Their difference is the
+    outstanding execution size. Only the position fold books fees, so a
+    base fee cannot explain a missing execution or claim inventory twice.
     """
     events = (
         await session.scalars(
@@ -429,7 +446,7 @@ async def _unsettled_quantity(session: AsyncSession, command: TradeCommand) -> D
     ).all()
     if command.status in _REFUSED_COMMAND_STATUSES and not events:
         return Decimal(0)
-    recorded = sum(
+    recorded_gross = sum(
         (Decimal(str(e.fill_size or 0)) for e in events if e.event_type == _FILL_EVENT), Decimal(0)
     )
     reported = [
@@ -438,8 +455,10 @@ async def _unsettled_quantity(session: AsyncSession, command: TradeCommand) -> D
         if e.event_type == _TERMINAL_EVENT and e.cum_fill_size is not None
     ]
     expected = max(reported) if reported else Decimal(str(command.quantity))
-    missing = expected - recorded
-    return missing if missing > 0 and not within_close_noise(recorded, expected) else Decimal(0)
+    missing = expected - recorded_gross
+    return (
+        missing if missing > 0 and not within_close_noise(recorded_gross, expected) else Decimal(0)
+    )
 
 
 async def working_live_orders(

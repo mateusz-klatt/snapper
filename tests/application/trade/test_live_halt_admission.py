@@ -13,18 +13,21 @@ from sqlalchemy import delete
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade.live_cap_exemption import commit_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_halt_risk import PositionProduct
 from snapper.core.live_halt_risk import ReductionEvidence
 from snapper.core.live_halt_risk import reduction_verdict
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.data.live_halt_store import LiveHaltEvidenceError
 from snapper.data.live_halt_store import live_position_quantity
 from snapper.data.models import LiveHaltLatch
@@ -36,6 +39,7 @@ from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import stop
 
@@ -167,6 +171,90 @@ async def _project(repository: SQLAlchemyRepository, quantity: float, event_id: 
             update(Position).values(quantity=quantity, source_venue_event_id=event_id)
         )
         await session.commit()
+
+
+async def _book_fills(repository: SQLAlchemyRepository, shard: str) -> float:
+    """Project the durable fills through the same accounting fold as the trader."""
+    events = await repository.get_venue_events_after(shard, 0)
+    projection = TradeService().project_fill_state_from_events(events)
+    quantity = projection["position_qty"]
+    await _project(repository, quantity, projection["last_venue_event_id"])
+    return quantity
+
+
+@pytest.mark.parametrize("asset", ["BTC", "USD"])
+async def test_booked_inventory_bounds_halt_and_cap_exemption(
+    halt_repo: SQLAlchemyRepository, asset: str
+) -> None:
+    """Prove reductions against the actual booked inventory.
+
+    Given: A cash opening and another purchase charged in base or quote.
+    When: A latched wallet requests a close and a slightly larger sale.
+    Then: Both halt gates and the cap exemption allow only the booked quantity.
+    """
+    await seed_position(halt_repo, 1)
+    fill = halt_event("purchase", size=1)
+    fill.fee, fill.fee_asset = 0.02, asset
+    await add_rows(halt_repo, halt_order("purchase", side="buy", status="filled"), fill)
+    quantity = await _book_fills(halt_repo, fill.shard_key)
+    assert quantity == pytest.approx(1.98 if asset == "BTC" else 2.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await stop(halt_repo)
+    close = replace(_SELL, quantity=quantity)
+    excess = replace(_SELL, quantity=quantity + 0.01)
+    refusal = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+    assert await _refusal(halt_repo, close) is None
+    await commit_exemption(halt_repo, close, refusal)
+    assert await _refusal(halt_repo, excess) == LIVE_HALT_LATCHED
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await commit_exemption(halt_repo, excess, refusal)
+
+
+async def test_unknown_fill_side_cannot_prove_inventory(halt_repo: SQLAlchemyRepository) -> None:
+    """Prevent malformed fill evidence from being interpreted as a sale.
+
+    Given: A long and a second fill whose side is unknown.
+    When: The trader skips the malformed fill and a full close is requested.
+    Then: The unexplained fill prevents attribution of the position.
+    """
+    await seed_position(halt_repo, 1)
+    fill = halt_event("unknown", side="unknown", size=0.1)
+    await add_rows(halt_repo, halt_order("unknown", status="filled"), fill)
+    assert await _book_fills(halt_repo, fill.shard_key) == 1
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def test_base_fee_cannot_settle_a_missing_venue_fill(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Distinguish the gross execution total from the net inventory debit.
+
+    Given: A cancelled sale reports 0.51 but only 0.50 plus a 0.02 BTC fee is booked.
+    When: The final 0.01 execution arrives and is subsequently projected.
+    Then: The entire remaining position is sellable only after that projection.
+    """
+    await seed_position(halt_repo, 2)
+    first = halt_event("partial", side="sell", size=0.5)
+    first.fee, first.fee_asset = 0.02, "BTC"
+    await add_rows(
+        halt_repo,
+        halt_order("partial", status="cancelled"),
+        first,
+        halt_event("partial", side="sell", event_type="order_terminal", total=0.51),
+    )
+    quantity = await _book_fills(halt_repo, first.shard_key)
+    assert quantity == pytest.approx(1.48)
+    await stop(halt_repo)
+    assert (
+        await _refusal(halt_repo, replace(_SELL, quantity=quantity)) == LIVE_HALT_REDUCTION_UNPROVEN
+    )
+    close = replace(_SELL, quantity=1.47)
+    assert await _refusal(halt_repo, close) is None
+    await add_rows(halt_repo, halt_event("partial", side="sell", size=0.01))
+    assert await _refusal(halt_repo, close) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _book_fills(halt_repo, first.shard_key) == pytest.approx(1.47)
+    assert await _refusal(halt_repo, close) is None
 
 
 async def test_filled_sibling_counts_until_its_fill_reaches_the_position(
