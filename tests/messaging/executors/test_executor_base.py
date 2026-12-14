@@ -69,7 +69,12 @@ from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
+from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
+from snapper.infrastructure.exchanges.implementations import kraken_futures as futures_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken_futures import (
+    KrakenFuturesExchangeClient,
+)
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_pool import get_egress_pool
@@ -92,6 +97,7 @@ from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.topics.builders import order_commands_prefix
+from tests.helpers.candle_repair import seed_instrument
 from tests.helpers.live_admission import sell_limit_mark
 
 TEST_DB_URL = "sqlite:///:memory:"
@@ -629,6 +635,74 @@ async def test_only_engine_sells_on_kraken_ask_for_quote_fees(
     assert sent.prefer_quote_fee is quote_fee
     assert sent.preserve_limit_price is False
     assert ex.pending_orders[order.client_order_id].oneshot is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leverage", [None, 3])
+async def test_kraken_engine_sell_wire_flags(leverage: int | None) -> None:
+    """Check the venue parameters after both spot submission paths.
+
+    Given: A leveraged or cash engine sell,
+    When: The executor submits via CCXT or Kraken's native fallback,
+    Then: Only the cash sell carries fciq and leverage reaches both routes.
+    """
+    order = make_order(
+        exchange="kraken", side="sell", strategy_id="engine-sell", mode="live", leverage=leverage
+    )
+    executor = MergedDummyExecutor()
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    executor.exchange_client = client
+    executor._require_consistent_command_material = AsyncMock()
+    _enable_live_trading(executor)
+    with (
+        patch.object(kraken_module, "native_to_ccxt", return_value="BTC/USD") as symbol,
+        patch.object(client, "_submit_ccxt_order", return_value={"id": "ccxt"}) as ccxt_call,
+        patch.object(client, "_native_submit_symbol", return_value="XBTUSD"),
+        patch.object(client, "_get_trade_client"),
+        patch.object(client, "_submit_native_order", return_value={"txid": ["native"]}) as native,
+        patch.object(client, "_log_order_to_db", return_value=None),
+    ):
+        assert await executor._execute_live_order(order) == "ccxt"
+        symbol.side_effect = ValueError("Unknown native symbol")
+        assert await executor._execute_live_order(order) == "native"
+    assert ccxt_call.await_args is not None
+    assert native.await_args is not None
+    ccxt_params = ccxt_call.await_args.args[3]
+    native_params = native.await_args.args[2]
+    expected = "fciq" if leverage is None else None
+    assert ccxt_params.get("oflags") == native_params.get("oflags") == expected
+    assert ccxt_params.get("leverage") == leverage
+    assert native_params.get("leverage") == (str(leverage) if leverage else None)
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_engine_sell_wire_flags() -> None:
+    """Keep the Kraken spot fee preference out of Futures.
+
+    Given: An engine sell routed to Kraken Futures,
+    When: The derivative admission block is stubbed to inspect the SDK submission,
+    Then: Both the request preference and the spot wire flag are absent.
+    """
+    order = make_order(
+        exchange="kraken_futures", side="sell", strategy_id="engine-sell", mode="live"
+    )
+    executor = KrakenFuturesOrderExecutor()
+    client = KrakenFuturesExchangeClient(api_key="key", api_secret="secret")
+    executor.exchange_client = client
+    executor._require_consistent_command_material = AsyncMock()
+    _enable_live_trading(executor)
+    response = {"sendStatus": {"order_id": "futures", "status": "placed"}}
+    with (
+        patch.object(base_module, "product_execution_refusal", return_value=None),
+        patch.object(futures_module, "native_to_kraken_futures_ws", return_value="PF_XBTUSD"),
+        patch.object(client, "_dispatch_futures_create", return_value=response) as submit,
+        patch.object(client, "_log_order_to_db", return_value=None),
+    ):
+        assert await executor._execute_live_order(order) == "futures"
+    assert submit.await_args is not None
+    request, params = submit.await_args.args
+    assert request.prefer_quote_fee is False
+    assert "oflags" not in params
 
 
 @pytest.mark.asyncio
@@ -10486,6 +10560,231 @@ async def test_kraken_redelivery_keeps_recorded_fee_after_lookup_recovers() -> N
     assert (later.trade_id, later.fee, later.fee_asset) == ("P2", 0.4, "EUR")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["restart", "adopt"])
+@pytest.mark.parametrize(("fee", "expected"), [(0.44, (0.44, "USD")), (-1e-12, (0.0, ""))])
+async def test_kraken_unpublished_fee_survives_recovery(
+    route: str, fee: float, expected: tuple[float, str]
+) -> None:
+    """Keep the first durable fee across a change in journal availability.
+
+    Given: A published prefix and duplicate unpublished rows with different fees,
+    When: Adoption or a failed restart replay precedes a stream redelivery,
+    Then: Only the first unpublished fee is retried and no row is rewritten.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_fill_venue_events_for_order.return_value = [
+        _fill_row(0.1, 0.1, "prefix"),
+        _fill_row(0.4, 0.3, "ws-fee", fee=fee),
+        _fill_row(0.4, 0.3, "ws-fee", fee=9.0),
+    ]
+    repo.get_executions_for_order.return_value = [{"size": 0.1}]
+    executor.repository = repo
+    executor._recovered_oneshot = AsyncMock(return_value=False)
+    if route == "restart":
+        client = MagicMock(spec=KrakenExchangeClient)
+        client.get_order.side_effect = RuntimeError("offline")
+        executor.exchange_client = client
+        published.return_value = False
+        db_order = _make_db_order(instrument=order.instrument, side=order.side)
+        assert await executor._recover_single_order(db_order, {}, "kraken")
+        pending = executor.pending_orders[order.client_order_id]
+        replay = cast(ExecutionData, published.await_args_list[0].args[1])
+        assert (replay.trade_id, replay.fee, replay.fee_asset) == ("ws-fee", *expected)
+        published.assert_awaited_once()
+        published.return_value = True
+    else:
+        pending.order_public_id = "pub-c1"
+        assert await executor._seed_adoption_watermarks(pending, order.client_order_id)
+    assert pending.unpublished_fees == {"ws-fee": expected}
+    await executor._process_execution(replace(_kraken_fee_stream(order), last_qty=0.3))
+    retry = cast(ExecutionData, published.await_args_list[-1].args[1])
+    assert (retry.trade_id, retry.fee, retry.fee_asset) == ("ws-fee", *expected)
+    assert pending.unpublished_fees == {}
+    assert pending.last_seen_cum_qty == 0.4
+    recorded.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("filled", "cum_qty"), [(0.4, 0.4), (1.0, 0.4), (0.4, None)])
+async def test_kraken_unpublished_stream_precedes_gap(filled: float, cum_qty: float | None) -> None:
+    """Replay the actual fill before computing any remaining correction.
+
+    Given: A USD-equivalent stream fill whose publish failed,
+    When: A quote-denominated snapshot arrives before redelivery,
+    Then: Even a second failure cannot replace the original identity or fee.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    pending.oneshot = True
+    published.side_effect = [False, False, True, True]
+    stream = replace(
+        _kraken_fee_stream(order), fee_usd_equiv=0.44, last_price=99.0, cum_qty=cum_qty
+    )
+    await executor._process_execution(stream)
+    pending.oneshot = False
+    snapshot = replace(_kraken_fee_snapshot(order), filled=filled, fee=filled)
+    assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "deferred"
+    recorded.assert_awaited_once()
+    assert pending.last_recorded_fee == {"USD": 0.44}
+    assert pending.last_published_fee == {}
+    assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "emitted"
+    fills = [cast(ExecutionData, entry.args[1]) for entry in published.await_args_list]
+    assert [(f.trade_id, f.last_price, f.fee, f.fee_asset) for f in fills[:3]] == [
+        ("ws-fee", 99.0, 0.44, "USD")
+    ] * 3
+    assert pending.last_seen_cum_qty == filled
+    assert pending.last_published_fee == pending.last_recorded_fee
+    if filled == 1.0:
+        assert len(fills) == 4
+        assert (fills[-1].trade_id, fills[-1].last_size) == ("recon-ex-1-c1.0", 0.6)
+        assert recorded.await_count == 2
+    else:
+        assert len(fills) == 3
+        recorded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_kraken_unpublished_corrective_keeps_quote_fee_in_executions(tmp_path: Path) -> None:
+    """Retry a cumulative frame using its durable delta even if the snapshot changes.
+
+    Given: A published partial and an unpublished cumulative corrective in EUR,
+    When: The same corrective ID returns with a different currency and amount,
+    Then: Both watermarks and the SQL executions agree with the first write.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'fees.db'}")
+    client = KrakenExchangeClient(repository=repository)
+    client.set_tracker(executor._tracker)
+    executor.exchange_client = client
+    executor.wallet_public_id = _INTENT_WALLET
+    instrument_id = "00000000-0000-7000-8000-000000000590"
+    now = datetime.now(UTC)
+    try:
+        await repository.create_all()
+        await seed_instrument(repository, instrument_id, order.instrument, None)
+        _, public_id = await repository.insert_order(
+            instrument_public_id=instrument_id,
+            wallet_public_id=_INTENT_WALLET,
+            client_order_id=order.client_order_id,
+            exchange_order_id="ex-1",
+            created_at=now,
+            side="sell",
+            order_type="limit",
+            price=100.0,
+            size=1.0,
+            status="open",
+            session_id="s1",
+            sequence_id=1,
+            timestamp=now,
+        )
+        pending.order_public_id = public_id
+        published.side_effect = [True, False, True]
+        await executor._process_execution(_kraken_fee_stream(order))
+        corrective = executor._build_corrective_fill(
+            "ex-1", pending, _kraken_fee_snapshot(order), 0.6, 100.0, None
+        )
+        await executor._process_execution(corrective)
+        await executor._process_execution(replace(corrective, cum_fee=1.2, cum_fee_currency="USD"))
+        rows = await repository.get_executions_for_order(public_id, datetime.now(UTC))
+    finally:
+        await repository.engine.dispose()
+    assert [(r["fee"], r["fee_asset"]) for r in rows] == [(0.4, "EUR"), (0.6, "EUR")]
+    assert recorded.await_count == 2
+    retry = cast(ExecutionData, published.await_args_list[-1].args[1])
+    assert (retry.fee, retry.fee_asset) == (0.6, "EUR")
+    assert pending.last_published_fee == pending.last_recorded_fee == {"EUR": 1.0}
+    assert pending.unpublished_fees == {}
+
+
+@pytest.mark.asyncio
+async def test_kraken_unpublished_restart_tail_stops_at_failed_row() -> None:
+    """Keep the outstanding tail ordered through restart and reconciliation.
+
+    Given: Two unpublished Kraken executions with different prices and fees,
+    When: Restart cannot publish the first and recon later retries,
+    Then: Each fill commits its own delta under its original ID in sequence.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, _, published, recorded = _kraken_fee_executor(order)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_fill_venue_events_for_order.return_value = [
+        _fill_row(0.4, 0.4, "first", price=98.0, fee=0.44),
+        _fill_row(1.0, 0.6, "last", price=99.0, fee=-0.02),
+    ]
+    repo.get_executions_for_order.return_value = []
+    executor.repository = repo
+    executor._recovered_oneshot = AsyncMock(return_value=False)
+    client = MagicMock(spec=KrakenExchangeClient)
+    client.get_order.side_effect = RuntimeError("offline")
+    executor.exchange_client = client
+    published.side_effect = [False, True, True]
+    db_order = _make_db_order(instrument=order.instrument, side=order.side)
+    assert await executor._recover_single_order(db_order, {}, "kraken")
+    published.assert_awaited_once()
+    pending = executor.pending_orders[order.client_order_id]
+    result = await executor._reconcile_fill_gap(
+        "kraken", "ex-1", pending, _kraken_fee_snapshot(order)
+    )
+    assert result == "emitted"
+    fills = [cast(ExecutionData, entry.args[1]) for entry in published.await_args_list[1:]]
+    assert [(f.trade_id, f.last_size, f.last_price, f.fee, f.fee_asset) for f in fills] == [
+        ("first", 0.4, 98.0, 0.44, "USD"),
+        ("last", 0.6, 99.0, -0.02, "USD"),
+    ]
+    assert pending.unpublished_fees == {}
+    recorded.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_kraken_unpublished_fill_during_gap_lookup() -> None:
+    """Close the race between fetching the snapshot price and locking the order.
+
+    Given: A gap whose price lookup yields to a stream fill that fails publication,
+    When: The stale corrective reaches the order lock,
+    Then: The corrective waits until the original stream fill can be replayed.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    published.side_effect = [False, True, True]
+    stream = _kraken_fee_stream(order)
+    snapshot = _kraken_fee_snapshot(order)
+    corrective = executor._build_corrective_fill("ex-1", pending, snapshot, 1.0, 100.0, None)
+    await executor._process_execution(stream)
+    await executor._process_execution(corrective)
+    recorded.assert_awaited_once()
+    published.assert_awaited_once()
+    assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "emitted"
+    fills = [cast(ExecutionData, entry.args[1]) for entry in published.await_args_list[1:]]
+    assert [(f.trade_id, f.last_size, f.fee) for f in fills] == [
+        ("ws-fee", 0.4, 0.4),
+        ("recon-ex-1-c1.0", 0.6, 0.6),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_kraken_unpublished_fee_retires_when_stream_absorbs_gap() -> None:
+    """A later stream cumulative must retire all the retries it covers.
+
+    Given: A failed first publish and a successful cumulative successor,
+    When: Reconciliation finds a further gap,
+    Then: The absorbed execution cannot block the remaining corrective.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, _ = _kraken_fee_executor(order)
+    published.side_effect = [False, True, True]
+    stream = replace(_kraken_fee_stream(order), fees=None, fee_usd_equiv=None)
+    await executor._process_execution(stream)
+    await executor._process_execution(replace(stream, exec_id="next", cum_qty=0.8))
+    assert pending.unpublished_fees == {}
+    snapshot = _kraken_fee_snapshot(order)
+    assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "emitted"
+    assert pending.last_seen_cum_qty == 1.0
+
+
 async def _restart_kraken_fee_executor(
     executor: MergedDummyExecutor,
     order: OrderRequestData,
@@ -10513,9 +10812,7 @@ async def _restart_kraken_fee_executor(
     seeds = await restarted._read_recovery_watermarks(
         order.client_order_id, db_order["public_id"], "kraken"
     )
-    pending, _ = restarted._register_recovered_pending(
-        db_order, order.client_order_id, "ex-1", None, seeds, "kraken"
-    )
+    pending, _ = restarted._register_recovered_pending(db_order, "ex-1", None, seeds, "kraken")
     return restarted, pending
 
 

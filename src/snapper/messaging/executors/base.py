@@ -828,6 +828,8 @@ class PendingOrderState:
         unpublished_fees: Recorded Kraken fees by execution ID. A journal
             lookup can recover between the durable write and a publish retry,
             but both deliveries must agree with the recorded amount and asset.
+        unpublished_fills: The corresponding Kraken frames or recovered rows in
+            durable order, so reconciliation can retry them before pricing a gap.
     """
 
     request: OrderRequestData
@@ -854,6 +856,7 @@ class PendingOrderState:
     stream_terminal_published: bool = False
     oneshot: bool | None = None
     unpublished_fees: dict[str, tuple[float, str]] = field(default_factory=dict)
+    unpublished_fills: dict[str, ExecutionUpdate | VenueEventRow] = field(default_factory=dict)
 
 
 def _ledger_boundary_mark(
@@ -1476,17 +1479,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         pending, fill_rows = self._register_recovered_pending(
             db_order,
-            client_order_id,
             exchange_order_id,
             snapshot,
             seeds,
             exchange_name,
         )
-        last_seen = self._absorb_idless_recovery_fills(
-            client_order_id, pending, fill_rows, exchange_name
-        )
         await self._republish_recovery_fill_rows(
-            fill_rows, last_seen, exchange_order_id, db_order, exchange_name
+            fill_rows, pending.last_seen_cum_qty, exchange_order_id, pending, exchange_name
         )
         return await self._finish_recovered_order(
             client_order_id,
@@ -1499,13 +1498,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     def _register_recovered_pending(
         self,
         db_order: OrderRow,
-        client_order_id: str,
         exchange_order_id: str,
         snapshot: ExchangeOrderSnapshot | None,
         seeds: _RecoveryWatermarks | None,
         exchange_name: OrderExchange,
     ) -> tuple[PendingOrderState, list[VenueEventRow]]:
         """Create and register the pending state for one recovery row."""
+        client_order_id = db_order["client_order_id"]
         fill_rows: list[VenueEventRow]
         if seeds is None:
             venue_filled = float(snapshot.filled or 0.0) if snapshot is not None else 0.0
@@ -1529,6 +1528,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             last_published_fee=published_fee_seed,
             recovered=True,
         )
+        self._absorb_idless_recovery_fills(client_order_id, pending, fill_rows, exchange_name)
+        self._seed_unpublished_fills(pending, fill_rows, exchange_name)
         self.pending_orders[client_order_id] = pending
         self.client_by_exchange[exchange_order_id] = client_order_id
         return pending, fill_rows
@@ -1539,7 +1540,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending: PendingOrderState,
         fill_rows: list[VenueEventRow],
         exchange_name: OrderExchange,
-    ) -> float:
+    ) -> None:
         """Count id-less recovered fills as shown before id-bearing republish."""
         last_seen = pending.last_seen_cum_qty
         idless_cum_max = 0.0
@@ -1548,8 +1549,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if row_cum is not None and not row["exec_id"] and row_cum > last_seen + 1e-12:
                 idless_cum_max = max(idless_cum_max, row_cum)
         if idless_cum_max > last_seen + 1e-12:
-            last_seen = idless_cum_max
-            pending.last_seen_cum_qty = max(pending.last_seen_cum_qty, idless_cum_max)
+            pending.last_seen_cum_qty = idless_cum_max
             logger.warning(
                 f"[{exchange_name}] Recovery: {client_order_id} has id-less "
                 f"recorded fills up to cum={idless_cum_max} that cannot be "
@@ -1560,17 +1560,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"cannot re-absorb them; a coordinator that missed their "
                 f"publish heals at its next restart via checkpoint replay"
             )
-        return last_seen
 
     async def _republish_recovery_fill_rows(
         self,
         fill_rows: list[VenueEventRow],
         last_seen: float,
         exchange_order_id: str,
-        db_order: OrderRow,
+        pending: PendingOrderState,
         exchange_name: OrderExchange,
     ) -> None:
-        """Republish id-bearing recovered rows beyond the shown cumulative."""
+        """Stop at a failed publish so the next row cannot absorb its quantity."""
         for row in fill_rows:
             row_cum = row["cum_fill_size"]
             if row_cum is None:
@@ -1578,7 +1577,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if row_cum <= last_seen + 1e-12:
                 self._register_seen_exec_id(row["exec_id"])
             else:
-                await self._republish_recorded_fill(row, exchange_order_id, db_order, exchange_name)
+                await self._republish_recorded_fill(
+                    row, exchange_order_id, pending.request, exchange_name
+                )
+                if row["exec_id"] in pending.unpublished_fills:
+                    return
 
     async def _finish_recovered_order(
         self,
@@ -1858,39 +1861,65 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             operator_public_id=db_order.get("operator_public_id"),
         )
 
+    @staticmethod
+    def _recorded_fee(row: VenueEventRow) -> tuple[float, str]:
+        """Use the same negligible-fee cutoff for replay and redelivery."""
+        fee = row["fee"]
+        if fee is not None and abs(fee) > 1e-12:
+            return fee, row["fee_asset"] or ""
+        return 0.0, ""
+
+    def _seed_unpublished_fills(
+        self,
+        pending: PendingOrderState,
+        rows: list[VenueEventRow],
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Keep the first durable row per Kraken execution beyond the published prefix."""
+        if exchange_name != ExchangeEnum.KRAKEN:
+            return
+        seen: set[str] = set()
+        for row in rows:
+            exec_id = row["exec_id"]
+            if not exec_id or exec_id in seen:
+                continue
+            seen.add(exec_id)
+            cum = row["cum_fill_size"]
+            if cum is not None and cum > pending.last_seen_cum_qty + 1e-12:
+                pending.unpublished_fees[exec_id] = self._recorded_fee(row)
+                pending.unpublished_fills[exec_id] = row
+
     async def _republish_recorded_fill(
         self,
         row: VenueEventRow,
         exchange_order_id: str,
-        db_order: OrderRow,
+        request: OrderRequestData,
         exchange_name: OrderExchange,
     ) -> None:
-        """Republish one recorded-but-unpublished fill row at recovery.
+        """Republish one recorded-but-unpublished fill row.
 
         The frame carries the row's ORIGINAL exec id, cumulative, size,
         price, and fee, and routes through :meth:`_process_execution` —
         the engine and checkpoint replay dedupe by exec id, the
-        executions insert dedupes via its partial unique index, and the
-        durable write produces a zero-gap row under the same id (replay-
-        deduped). A consumer that already saw the fill ignores it; one
+        executions insert dedupes via its partial unique index, and a
+        zero durable delta skips the venue-event write.
+        A consumer that already saw the fill ignores it; one
         that missed it applies it exactly once.
 
         Args:
             row: The recorded fill_observed venue event.
             exchange_order_id: Venue order id of the recovering order.
-            db_order: DB order row for instrument/side context.
+            request: Tracked order for instrument and side.
             exchange_name: Exchange identifier (logging).
         """
-        fees = None
-        fee = row["fee"]
-        if fee is not None and abs(fee) > 1e-12:
-            fees = [ExecutionFeeBreakdown(asset=row["fee_asset"] or "", quantity=fee)]
+        fee, asset = self._recorded_fee(row)
+        fees = [ExecutionFeeBreakdown(asset=asset, quantity=fee)] if fee else None
         update = ExecutionUpdate(
             order_id=exchange_order_id,
             exec_type="trade",
             exec_id=row["exec_id"],
-            symbol=db_order["instrument"],
-            side=OrderSideEnum(db_order["side"]),
+            symbol=request.instrument,
+            side=OrderSideEnum(request.side),
             order_type=ExchangeOrderTypeEnum.MARKET,
             order_status=ExchangeOrderStatusEnum.OPEN,
             timestamp=row["venue_timestamp"] or row["timestamp"],
@@ -6988,26 +7017,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending.last_recorded_cum_qty = durable_max
         pending.last_recorded_fee = self._sum_row_fees(fill_rows)
         pending.last_published_fee = exec_fees
-        return True
-        try:
-            fill_rows = await self.repository.get_fill_venue_events_for_order(cid)
-        except Exception as e:
-            logger.warning(
-                f"[{self._get_exchange_name()}] Recon: durable watermark seed failed "
-                f"for {cid}: {e} — deferring adoption to the next cycle (FAIL-CLOSED: "
-                f"a zero watermark could double-book already-published fills)"
-            )
-            return False
-        durable_max = 0.0
-        for row in fill_rows:
-            row_cum = row["cum_fill_size"]
-            if row_cum is not None and row_cum > durable_max:
-                durable_max = row_cum
-        if durable_max > 0.0:
-            pending.last_seen_cum_qty = durable_max
-            pending.last_recorded_cum_qty = durable_max
-        pending.last_recorded_fee = self._sum_row_fees(fill_rows)
-        pending.last_published_fee = dict(pending.last_recorded_fee)
+        self._seed_unpublished_fills(pending, fill_rows, exchange_name)
         return True
 
     async def _retry_rejected_restore(self, public_id: str) -> None:
@@ -7622,6 +7632,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Return whether the corrective advanced the committed fill watermark."""
         return exchange_order.filled <= pending.last_seen_cum_qty + 1e-12
 
+    async def _replay_before_correction(
+        self, pending: PendingOrderState, exchange_oid: str
+    ) -> bool:
+        """Retry the recorded prefix in order, stopping if a publish still fails."""
+        while pending.unpublished_fills:
+            exec_id, entry = next(iter(pending.unpublished_fills.items()))
+            if isinstance(entry, dict):
+                await self._republish_recorded_fill(
+                    entry, exchange_oid, pending.request, self._get_exchange_name()
+                )
+            else:
+                await self._process_execution(entry)
+            if exec_id in pending.unpublished_fees:
+                return False
+        return True
+
     async def _reconcile_fill_gap(
         self,
         exchange_name: str,
@@ -7686,6 +7712,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if exchange_order.filled <= pending.last_seen_cum_qty:
             self._gap_fee_deferrals.pop(exchange_oid, None)
             return "no_gap"
+        if pending.unpublished_fills:
+            if not await self._replay_before_correction(pending, exchange_oid):
+                return "deferred"
+            if self._corrective_committed(pending, exchange_order):
+                self._gap_fee_deferrals.pop(exchange_oid, None)
+                return "emitted"
         gap = exchange_order.filled - pending.last_seen_cum_qty
         snapshot_has_fee = self._snapshot_has_fee(exchange_order)
         resolution = await self._resolve_fill_summary(
@@ -8582,6 +8614,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
         return first.quantity, first.asset
 
+    def _execution_fee(
+        self,
+        execution: ExecutionUpdate,
+        pending: PendingOrderState | None,
+        exchange_name: OrderExchange,
+    ) -> tuple[float, str]:
+        """Prefer the recorded delta even when a retry carries a revised cumulative fee."""
+        if (
+            pending is not None
+            and execution.exec_id
+            and execution.exec_id in pending.unpublished_fees
+        ):
+            return pending.unpublished_fees[execution.exec_id]
+        cum_fee = getattr(execution, "cum_fee", None)
+        if cum_fee is not None:
+            asset = getattr(execution, "cum_fee_currency", None) or ""
+            anchor = pending.last_published_fee.get(asset, 0.0) if pending is not None else 0.0
+            return cum_fee - anchor, asset
+        quote_asset = None
+        if (
+            exchange_name == ExchangeEnum.KRAKEN
+            and pending is not None
+            and pending.oneshot is False
+        ):
+            quote_asset = pending.request.instrument.partition("-")[2]
+        return self._resolve_fee(execution, quote_asset=quote_asset)
+
     def _build_execution_data(
         self,
         execution: ExecutionUpdate,
@@ -8611,25 +8670,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         topic = order_event_topic(exchange_name, original_order.instrument, OrderEventEnum.EXECUTED)
         client_id = original_order.client_order_id
         pending = self.pending_orders.get(client_id)
-        cum_fee = getattr(execution, "cum_fee", None)
-        if cum_fee is not None:
-            fee_asset = getattr(execution, "cum_fee_currency", None) or ""
-            anchor = pending.last_published_fee.get(fee_asset, 0.0) if pending is not None else 0.0
-            fee_amount = cum_fee - anchor
-        elif (
-            pending is not None
-            and execution.exec_id
-            and execution.exec_id in pending.unpublished_fees
-        ):
-            fee_amount, fee_asset = pending.unpublished_fees[execution.exec_id]
-        else:
-            books_quote_fee = (
-                exchange_name == ExchangeEnum.KRAKEN
-                and pending is not None
-                and pending.oneshot is False
-            )
-            quote_asset = original_order.instrument.partition("-")[2] if books_quote_fee else None
-            fee_amount, fee_asset = self._resolve_fee(execution, quote_asset=quote_asset)
+        fee_amount, fee_asset = self._execution_fee(execution, pending, exchange_name)
         prev_cum = pending.last_seen_cum_qty if pending else 0.0
         cum_qty, delta_size, delta_price, avg_price = self._resolve_fill_quantities(
             execution,
@@ -8836,6 +8877,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         the same order arrives first, that fill's cum-anchored delta (see
         :meth:`_resolve_fill_quantities`) absorbs the unpublished gap —
         either way the published deltas sum to the committed cumulative.
+        A new recon frame must wait for Kraken retries instead. The live
+        task can fail a publish while recon is fetching a price or waiting
+        for this lock, so the gap check alone cannot guarantee ordering.
 
         The durable venue-event row's ``fill_size`` anchoring depends on
         what the frame carries. Replay (``TradeService.apply_venue_event``)
@@ -8869,6 +8913,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if self._is_duplicate_fill(execution, client_order_id):
             return
         durable_holder = self.pending_orders.get(client_order_id)
+        if (
+            durable_holder is not None
+            and durable_holder.unpublished_fills
+            and execution.exec_id
+            and execution.exec_id.startswith("recon-")
+            and execution.exec_id not in durable_holder.unpublished_fills
+        ):
+            return
         if durable_holder is not None and durable_holder.oneshot is None:
             durable_holder.oneshot = await self._recovered_oneshot(client_order_id, exchange_name)
         topic, fill = self._build_execution_data(
@@ -8888,7 +8940,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._record_correlated_fill_event(
             execution, fill, accounting, exchange_order_id, original_order, exchange_name
         )
-        self._advance_durable_fill_watermark(durable_holder, fill, accounting)
+        self._advance_durable_fill_watermark(durable_holder, fill, accounting, execution)
         if not await self._publish_execution(topic, fill):
             return
         self._advance_committed_fill_watermark(client_order_id, fill, accounting)
@@ -8978,6 +9030,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> _FillAccounting:
         """Resolve durable quantity and fee deltas for one correlated fill."""
         is_fill_frame = execution.last_qty is not None or execution.cum_qty is not None
+        if durable_holder is not None and fill.trade_id in durable_holder.unpublished_fees:
+            return _FillAccounting(
+                is_fill_frame=is_fill_frame,
+                durable_size=0.0,
+                durable_fee=0.0,
+                frame_cum_fee=None,
+                frame_cum_fee_asset="",
+            )
         if durable_holder is not None and execution.cum_qty is not None:
             durable_size = max(
                 0.0,
@@ -9064,30 +9124,38 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         durable_holder: PendingOrderState | None,
         fill: ExecutionData,
         accounting: _FillAccounting,
+        execution: ExecutionUpdate,
     ) -> None:
-        """Advance durable fill and fee watermarks after the venue-event write."""
+        """Only a new durable fill can advance the recorded commission."""
         if durable_holder is None or not accounting.is_fill_frame:
             return
         durable_holder.last_recorded_cum_qty = max(durable_holder.last_recorded_cum_qty, fill.size)
-        if (
-            fill.exchange == ExchangeEnum.KRAKEN
-            and fill.trade_id
-            and accounting.frame_cum_fee is None
-            and accounting.durable_size > 0
-        ):
+        if accounting.durable_size <= 0:
+            return
+        if fill.exchange == ExchangeEnum.KRAKEN and fill.trade_id:
             durable_holder.unpublished_fees[fill.trade_id] = (
                 accounting.durable_fee,
                 fill.fee_asset,
             )
+            durable_holder.unpublished_fills[fill.trade_id] = execution
         if accounting.frame_cum_fee is not None:
             durable_holder.last_recorded_fee[accounting.frame_cum_fee_asset] = (
                 accounting.frame_cum_fee
             )
-        elif accounting.durable_fee and accounting.durable_size > 0:
+        elif accounting.durable_fee:
             fee_key = fill.fee_asset or ""
             durable_holder.last_recorded_fee[fee_key] = (
                 durable_holder.last_recorded_fee.get(fee_key, 0.0) + accounting.durable_fee
             )
+
+    @staticmethod
+    def _retire_published_fills(pending: PendingOrderState, fill: ExecutionData) -> None:
+        """A committed cumulative can absorb earlier unpublished stream quantities."""
+        for exec_id, entry in list(pending.unpublished_fills.items()):
+            cum = entry["cum_fill_size"] if isinstance(entry, dict) else entry.cum_qty
+            if exec_id == fill.trade_id or (cum is not None and cum <= fill.size):
+                del pending.unpublished_fills[exec_id]
+                del pending.unpublished_fees[exec_id]
 
     def _advance_committed_fill_watermark(
         self,
@@ -9100,8 +9168,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if committed is None or not accounting.is_fill_frame:
             return
         committed.last_seen_cum_qty = max(committed.last_seen_cum_qty, fill.size)
-        if fill.trade_id:
-            committed.unpublished_fees.pop(fill.trade_id, None)
+        self._retire_published_fills(committed, fill)
         if accounting.frame_cum_fee is not None:
             committed.last_published_fee[accounting.frame_cum_fee_asset] = accounting.frame_cum_fee
         elif fill.fee:

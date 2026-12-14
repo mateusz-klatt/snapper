@@ -220,13 +220,25 @@ shown according to the selected execution route.
 ## Fee currency on Kraken spot sells
 
 Kraken charges a spot sell in the sold asset by default, so selling a whole
-position leaves nothing to pay the fee with. Sells placed by the trading
-engine therefore ask for a quote-currency fee (`fciq`). Kraken treats this as
-a preference, not a guarantee. Manual and plan orders keep the venue default.
+position leaves nothing to pay the fee with. The trading engine therefore
+requests a quote-currency fee (`fciq`) on unleveraged spot sells. Kraken can
+override this preference. Manual and plan orders keep the venue default.
 
-A fee charged in the quote currency is booked in that currency, for manual and
-plan orders too. A fee in the traded coin, or one split over several assets, is
-booked as its USD equivalent.
+For ordinary spot orders, including manual and plan orders, Snapper books a
+streamed quote fee in the quote currency. It uses the USD equivalent when
+Kraken charges the traded coin or splits the fee across assets. After a
+publish failure, restart or adoption, reconciliation retries recorded fills
+with their original execution IDs and fees before correcting any remaining
+quantity.
+
+**Known limitation for missing trades.** The Kraken spot order snapshot
+reports a cumulative commission. The native adapter infers its currency
+from the order flags. Reconciliation has no trade or ledger entries for the
+missing quantity, and earlier executions only establish their own fees.
+If Kraken overrides `fciq` or splits a fee, a correction can therefore book
+the full EUR commission on top of a USD equivalent already booked for a
+BTC-EUR sell. Check the order's trade and ledger entries on Kraken before
+relying on the fee total in this case.
 
 ## Durable request consistency
 
