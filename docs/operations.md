@@ -906,6 +906,45 @@ look for `Live wallet refuses an order` in the log. It names the balance that
 cannot be valued. Convert or move that balance at Kraken, and the next wallet
 refresh admits buys again. Exits are not affected.
 
+### Live Kraken wallet exposure rollback
+
+Snapshots written by this release record an unresolved spot balance as a JSON
+`null` value in `live_wallet_observations.evidence` (under `inventory`, with the
+reason under `unresolved`) so older readers cannot misread it as zero. Releases
+predating this format decode the newest observation inside `_settle()` outside
+`_observe()`'s error handler: while the newest `live_wallet_observations` row
+for a wallet carries a JSON `null` balance, an older executor fails every
+refresh without appending a new row and refuses every wallet command, covered
+exits included.
+
+Before rolling back to an earlier release:
+
+1. **Preferred — wait for a clean snapshot first.** Resolve or move any
+    unresolved balance named in `Live wallet refuses an order`, let the running
+    executor complete a refresh, and confirm the newest
+    `live_wallet_observations` row for each live Kraken wallet has an empty
+    `unresolved` map (no JSON `null` values in `inventory`) before deploying the
+    older release.
+2. **Emergency — append a failed observation row.** If you must roll back while
+    the newest row still contains a JSON `null` balance, stop the Kraken
+    executor (or set `live_trading_mode=halted`) and append one failed-attempt
+    observation row per affected wallet:
+
+    ```sql
+    INSERT INTO live_wallet_observations (wallet_id, observed_at, account_id, evidence, spent)
+    VALUES ('<wallet_public_id>', CURRENT_TIMESTAMP, NULL, NULL, false);
+    ```
+
+    The older executor reads `last_snapshot() is None`, breaks any prior
+    snapshot pair fail-closed, and records a fresh observation on its first
+    refresh. Confirm that a new complete observation row lands before resuming
+    live trading.
+
+This release's own `_observe()` / `_settle()` tolerates an undecodable prior
+observation row by treating the prior snapshot as absent (fail-closed) and
+recording the new observation so forward upgrades and future formats cannot
+wedge the wallet.
+
 Consecutive executor venue
 reconciliation failures are exposed on executor heartbeats; after
 three failures, the coordinator halts known real shard keys for that

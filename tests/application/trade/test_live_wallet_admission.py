@@ -3114,6 +3114,61 @@ async def test_corrupt_persisted_evidence_refuses(
         await wallet_case.command(wallet_case.request(0.01))
 
 
+@pytest.mark.parametrize(
+    "corrupt_evidence",
+    [
+        {"inventory": {"USD": None}, "margin": {}, "orders": []},
+        {},
+    ],
+)
+async def test_observe_recovers_fail_closed_from_undecodable_prior_snapshot(
+    wallet_case: WalletCase, corrupt_evidence: JsonObject
+) -> None:
+    """Append a fresh observation fail-closed instead of wedging on an undecodable row.
+
+    Given: A settled fill and a newest observation row whose evidence cannot be decoded.
+    When: Admission is attempted before refresh, then two fresh wallet refreshes run.
+    Then: Admission fails closed before refresh, the first refresh appends a clean
+        observation without closing the settled fill (treating prior as unavailable),
+        covered exits work again immediately, and the second agreeing refresh closes
+        the fill.
+    """
+    await wallet_case.observation("0")
+    txid = await wallet_case.place(wallet_case.request(0.2))
+    filled_id = wallet_case.venue.sent().client_order_id
+    wallet_case.venue.finish(txid, "0.2")
+    wallet_case.venue.balances["XXBT"] = "0.2"
+    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(70)
+    assert await wallet_case.facts(filled_id) == {"started", "terminal", "settled"}
+
+    async with wallet_case.primary.session() as session:
+        session.add(
+            LiveWalletObservation(
+                wallet_id=wallet_case.credential.wallet_public_id,
+                observed_at=datetime.now(UTC) + _Clock.offset,
+                account_id=ACCOUNT_A,
+                evidence=corrupt_evidence,
+                spent=False,
+            )
+        )
+        await session.commit()
+
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await wallet_case.command(wallet_case.request(0.2, OrderSideEnum.SELL))
+
+    await wallet_case.refresh_after(30)
+    assert "closed" not in await wallet_case.facts(filled_id)
+
+    exit_order = wallet_case.request(0.2, OrderSideEnum.SELL)
+    await wallet_case.command(exit_order)
+    await wallet_case.gate().submit(exit_order)
+    assert wallet_case.venue.sent().client_order_id == exit_order.client_order_id
+
+    await wallet_case.refresh_after(30)
+    assert "closed" in await wallet_case.facts(filled_id)
+
+
 def test_corrupt_persisted_terms_refuse() -> None:
     """Reject reserved terms that no writer could have stored.
 

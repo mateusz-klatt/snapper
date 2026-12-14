@@ -451,20 +451,32 @@ class KrakenWalletAdmission:
         return WalletSnapshot(requested_at, account_id, evidence)
 
     @staticmethod
+    async def _previous_unspent_snapshot(store: LiveWalletStore) -> WalletSnapshot | None:
+        """Read the previous observation, breaking the pair fail-closed if undecodable or spent."""
+        try:
+            previous = await store.last_snapshot()
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Ignoring undecodable prior wallet snapshot for {}: {}", store.wallet_id, exc
+            )
+            return None
+        return None if previous is None or previous.spent else previous
+
+    @staticmethod
     async def _settle(store: LiveWalletStore, snapshot: WalletSnapshot) -> bool:
         """Advance every reservation that this snapshot, or its command, resolves.
 
         At most one filled reservation closes, the one Kraken reported first
         among those whose positions agree. The others need further pairs. An
-        order without a fill needs no pair and is not limited.
+        order without a fill needs no pair and is not limited. An undecodable
+        prior observation breaks the snapshot pair fail-closed so the fresh
+        observation still records and the wallet does not wedge.
 
         Returns:
             Whether the snapshot closed a filled reservation and is spent.
         """
         delay = await store.settlement_delay()
-        previous = await store.last_snapshot()
-        if previous is not None and previous.spent:
-            previous = None
+        previous = await KrakenWalletAdmission._previous_unspent_snapshot(store)
         spent = False
         for client_id, reservation in _oldest_report_first(await store.reservations()):
             if reservation.send is None:

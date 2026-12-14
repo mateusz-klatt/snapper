@@ -676,7 +676,10 @@ A reservation moves in these steps:
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
 pair still have to be complete and agree. An unresolved asset has a JSON
 `null` balance in stored inventory. Older readers reject that snapshot
-because they require a number for every balance.
+because they require a number for every balance. Before rolling back to an
+earlier release that predates `unresolved` balances, follow the
+[live Kraken wallet exposure rollback runbook](operations.md#live-kraken-wallet-exposure-rollback)
+so the older executor does not wedge on that row.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with
