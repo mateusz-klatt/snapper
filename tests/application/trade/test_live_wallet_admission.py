@@ -1322,7 +1322,12 @@ async def test_postgresql_claim_and_never_sent_close_exclude_each_other(
 
 
 async def test_unsent_scan_matches_wallet_and_kraken_submit(wallet_case: WalletCase) -> None:
-    """Distinguish two wallets sharing a client ID from unrelated commands."""
+    """Distinguish two wallets sharing a client ID from unrelated commands.
+
+    Given: Two reservations and orders on other wallets and exchanges with the same ID.
+    When: The sidecar selects old unsent Kraken create and submit commands.
+    Then: Each matching wallet gets its own page, without repeats for replace or cancel.
+    """
     request = wallet_case.request(0.1)
     client_id = request.client_order_id
     first, second = wallet_case.credential.wallet_public_id, str(uuid7())
@@ -1364,7 +1369,12 @@ async def test_unsent_scan_matches_wallet_and_kraken_submit(wallet_case: WalletC
 
 
 async def test_empty_unsent_scan_skips_command_query(wallet_case: WalletCase) -> None:
-    """Avoid reading commands on the normal empty scan."""
+    """Avoid reading commands on the normal empty scan.
+
+    Given: A wallet without reservations.
+    When: The sidecar queries unsent orders.
+    Then: One query establishes that there is nothing to report.
+    """
     statements = MagicMock()
     engine = wallet_case.primary.engine.sync_engine
     event.listen(engine, "before_cursor_execute", statements)
@@ -2670,7 +2680,12 @@ async def test_covered_btc_usd_exit_can_leave_the_wallet_above_cap(
 async def test_filled_btc_usd_sale_needs_two_agreeing_usd_balances(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep the fill counted while the sale proceeds are unresolved or changing."""
+    """Keep the fill counted while the sale proceeds are unresolved or changing.
+
+    Given: A filled BTC-USD sale and an unusable USD balance.
+    When: The USD balance recovers, changes and eventually stays constant.
+    Then: Only two consecutive snapshots agreeing on both balances close the fill.
+    """
     await _add_pair(wallet_case, "BTC", "USD", 125.0)
     _fx(monkeypatch, wallet_case, 0.8)
     await wallet_case.observation("1")
@@ -3257,7 +3272,12 @@ async def test_native_wallet_rejects_unusable_balances(
 async def test_malformed_spot_key_is_isolated(
     wallet_case: WalletCase, asset: str, amount: str
 ) -> None:
-    """Keep unrelated inventory usable without treating malformed cash as exempt."""
+    """Keep unrelated inventory usable without treating malformed cash as exempt.
+
+    Given: BTC and held EUR alongside a malformed currency key.
+    When: The wallet reads spot totals.
+    Then: BTC remains usable and a nonzero malformed row stays unresolved.
+    """
     wallet_case.venue.balances = {"XXBT": "0.2", "EUR.HOLD": "10", asset: amount}
     totals = await wallet_case.client.read_wallet_spot_totals()
     assert totals.held == {"BTC": Decimal("0.2")}
@@ -3268,7 +3288,12 @@ async def test_malformed_spot_key_is_isolated(
 async def test_spot_currency_decoder_failure_is_isolated(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Contain a ccxt normalization exception to the affected nonzero balance."""
+    """Contain a ccxt normalization exception to the affected nonzero balance.
+
+    Given: Two nonzero balances and a decoder that raises on the first one.
+    When: The wallet reads the snapshot.
+    Then: The first row is unresolved and the second still supplies BTC inventory.
+    """
     wallet_case.venue.balances = {"BROKEN": "1", "XXBT": "0.2"}
     decoder = MagicMock(side_effect=[TypeError("cannot normalize"), "BTC"])
     monkeypatch.setattr(wallet_case.client, "_oneshot_currency_code", decoder)
@@ -3386,7 +3411,12 @@ async def test_ambiguous_asset_is_neither_sold_nor_settled(
 
 
 def test_unresolved_snapshot_refuses_legacy_inventory_decode() -> None:
-    """Master parses every inventory value with wallet_decimal before using a snapshot."""
+    """Prevent legacy inventory readers from treating unresolved USD as zero.
+
+    Given: A persisted snapshot with a known BTC balance and ambiguous USD.
+    When: A reader parses each inventory value with wallet_decimal as master does.
+    Then: It refuses the snapshot, while a reader with the reasons can reconstruct it.
+    """
     evidence = WalletEvidence({"BTC": Decimal(1)}, {}, unresolved={"USD": "ambiguous"})
     document = evidence.document()
     inventory = document["inventory"]
@@ -3400,7 +3430,12 @@ def test_unresolved_snapshot_refuses_legacy_inventory_decode() -> None:
 
 
 def test_unresolved_snapshot_cannot_also_offer_the_balance() -> None:
-    """Refuse conflicting inventory before an exit can consume it."""
+    """Refuse conflicting inventory before an exit can consume it.
+
+    Given: A snapshot with an unresolved USD balance.
+    When: Its inventory also claims to hold a usable dollar amount.
+    Then: The decoder refuses the conflicting evidence.
+    """
     document = WalletEvidence({}, {}, unresolved={"USD": "ambiguous"}).document()
     document["inventory"] = {"USD": "10"}
     with pytest.raises(ValueError, match="USD"):

@@ -7138,7 +7138,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
 
     async def _verify_dispatched_at_venue(
-        self, cmd: TradeCommandRow, *, allow_reject: bool, count_absence: bool, venue_available: bool
+        self,
+        cmd: TradeCommandRow,
+        *,
+        allow_reject: bool,
+        count_absence: bool,
+        venue_available: bool,
     ) -> None:
         """Adopt positive evidence even when a missing order cannot count as absent."""
         if not venue_available or self.exchange_client is None:
