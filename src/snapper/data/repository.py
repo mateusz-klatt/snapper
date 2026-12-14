@@ -232,6 +232,7 @@ from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.market_snapshot_freshness import MAX_REFRESH_TARGETS
+from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
@@ -1682,6 +1683,7 @@ _ORDER_LIFECYCLE_EVENT_TYPES: tuple[str, ...] = (
     "order_accepted",
     "order_rejected",
     "order_terminal",
+    "order_terminal_quantity",
     "fill_observed",
     "order_submit_unknown",
     "order_breaker_open",
@@ -32387,6 +32389,11 @@ class SQLAlchemyRepository(Repository):
         it reached the database is resolved by calling this method again,
         which then finds the row and returns ``False``.
 
+        A later observation may raise the cumulative fill. Append only
+        that evidence as ``order_terminal_quantity`` under the same lock.
+        Recovery can then see the higher target without changing the
+        original terminal time or replaying a second state transition.
+
         Args:
             row: Complete ``order_terminal`` event with a client order id.
 
@@ -32406,14 +32413,25 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as s:
             await self._begin_order_terminal_transaction(s, client_order_id)
             existing = await s.execute(
-                select(VenueEvent.id)
+                select(VenueEvent)
                 .where(
                     VenueEvent.client_order_id == client_order_id,
-                    VenueEvent.event_type == "order_terminal",
+                    VenueEvent.event_type.in_(("order_terminal", "order_terminal_quantity")),
                 )
+                .order_by(VenueEvent.cum_fill_size.desc().nulls_last())
                 .limit(1)
             )
-            if existing.first() is not None:
+            previous = existing.scalar_one_or_none()
+            if previous is not None:
+                amount = row.get("cum_fill_size")
+                if (
+                    is_positive_finite(amount)
+                    and amount > (previous.cum_fill_size or 0.0)
+                    and row.get("exchange_order_id") == previous.exchange_order_id
+                    and row.get("shard_key") == previous.shard_key
+                    and row.get("wallet_public_id") == previous.wallet_public_id
+                ):
+                    s.add(VenueEvent(**{**row, "event_type": "order_terminal_quantity"}))
                 await s.commit()
                 return False
             s.add(VenueEvent(**row))

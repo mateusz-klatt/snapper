@@ -1481,10 +1481,14 @@ Executor:
     (`order_interlock_blocked`) observations. An order's `order_terminal`
     is recorded once: the venue stream, a venue-confirmed requested cancel
     and the reconciliation retry all write it through one serialised
-    repository insert, so several executors never add a second row. A
-    confirmed cancel never turns into `REJECTED`; when its terminal cannot
-    be recorded at once, it waits in a bounded retry map that the next
-    reconciliation cycle drains.
+    repository insert. If a later report raises the cumulative fill for
+    the same venue order, shard and wallet, the writer appends an
+    `order_terminal_quantity` observation. This preserves the original
+    terminal time and lets recovery see the higher quantity. Replaying
+    the observation advances the watermark without booking a fill or
+    closing a newer order. A confirmed cancel never turns into `REJECTED`.
+    If the write fails, the next reconciliation cycle retries it from a
+    bounded queue.
 5.  Publishes `ExecutionData`, `OrderData`, or lightweight `OrderEventData`
 
 For a tracked, venue-confirmed requested cancel, the executor keeps the
@@ -1512,14 +1516,22 @@ For live orders outside the one-shot journal, `cancelled` and `expired`
 events can include `cumulative_filled_quantity` in venue units. Deploy
 readers before live executors because readers validate the payload strictly.
 The executor uses the highest quantity reported by REST or the stream.
-The engine admits new orders once each outstanding order has settled.
-An already booked cumulative adds no delay. For a missing fill, the engine
-keeps that order's guard for up to 420 seconds. The executor keeps the row
-active for late stream fills and reconciliation, then projects the terminal
-status without repeating a successful notification. If the gap persists,
-the executor closes tracking on the first reconciliation after the deadline.
-Both processes log an error on timeout. Check the position against venue
-fill history before relying on its accuracy.
+The 60-second submission timeout leaves the dispatch shard and full wallet
+available to identify the owner of a resting order. A later terminal blocks
+that engine from sizing new orders until it books the reported quantity.
+An already booked cumulative adds no delay. Booking the missing fill or
+reaching the 420-second timeout releases the hold and removes both routes.
+
+The executor keeps the row active for late stream fills and reconciliation.
+It closes tracking on the first reconciliation after the deadline if the
+gap persists. Each process starts a fresh 420-second window when it
+recovers a gap. The trader uses the highest recorded terminal quantity
+for that order. Duplicate reports within a window do not extend it.
+
+An untracked cancel or an id-less fill discarded as a duplicate can leave
+the engine waiting the full 420 seconds. Both processes log an error on
+timeout. Check the position against venue fill history before relying on
+its accuracy.
 
 Before the venue order-placement call, each submit passes the pre-placement
 safety checks. The duplicate-submit guard drops outbox replays of an

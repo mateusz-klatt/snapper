@@ -302,7 +302,8 @@ class TradeService:
         Shared by :meth:`apply_venue_event` (live/delta replay onto the stored
         shard) and :meth:`project_fill_state_from_events` (replay onto a
         throwaway shard), so both honour the monotonic-id guard and identical
-        per-type handling.
+        per-type handling. Terminal quantity updates only advance the watermark.
+        They are evidence for engine recovery and carry no new execution.
         """
         event_type = event["event_type"]
         event_id = event["id"]
@@ -320,7 +321,7 @@ class TradeService:
             self._apply_order_terminal(shard, event)
         elif event_type == "order_submit_unknown":
             self._apply_order_submit_unknown(event)
-        else:
+        elif event_type != "order_terminal_quantity":
             logger.warning(f"TradeService: unknown venue event type: {event_type}")
 
         shard.last_venue_event_id = event_id

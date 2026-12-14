@@ -2709,7 +2709,8 @@ class TraderCoordinator(RegisterableProcess):
         scope_shards.setdefault(scope_key, set()).add((shard_key, wallet_public_id))
 
     def _register_engine_pending_lookup(self, engine: TradingEngineService) -> None:
-        """Wire and seed the pending-client-order lookup for one engine."""
+        """Index pending orders and retire dispatch routes when terminal holds end."""
+        engine.terminal_fill_release_listener = self._forget_terminal_order_route
         engine.pending_coid_listener = lambda old, new: self._on_engine_pending_coid_change(
             engine, old, new
         )
@@ -3442,16 +3443,16 @@ class TraderCoordinator(RegisterableProcess):
                 client_order_id in ambiguous_cids,
             )
             if events := lifecycle_by_cid.get(client_order_id):
-                self._restore_terminal_fill_hold(db_order, events, now)
+                self._restore_terminal_fill_hold(db_order, events)
 
-    def _restore_terminal_fill_hold(
-        self, order: OrderRow, events: list[VenueEventRow], now: datetime
-    ) -> None:
+    def _restore_terminal_fill_hold(self, order: OrderRow, events: list[VenueEventRow]) -> None:
         """Restore the order's booked quantity, then any hold its terminal still needs.
 
         The quantity is restored for a working order too. Its later cancel
         reports the fills from before the restart, and they must not look
-        unbooked.
+        unbooked. A restarted executor rebuilds its monotonic deadline from
+        scratch. Give an outstanding gap the same full window on recovery,
+        independent of when the original terminal was recorded.
         """
         client_id = order["client_order_id"]
         engine = self._find_engine_by_pending_client_order_id(client_id)
@@ -3468,23 +3469,21 @@ class TraderCoordinator(RegisterableProcess):
             engine.booked_by_order.get(client_id, Decimal(0)),
             self._recovered_order_booked_quantity(engine, scoped),
         )
-        terminal = next(
+        quantity = max(
             (
-                event
+                amount
                 for event in scoped
-                if event["event_type"] == "order_terminal"
-                and is_positive_finite(event["cum_fill_size"])
+                if event["event_type"] in ("order_terminal", "order_terminal_quantity")
+                and is_positive_finite(amount := event["cum_fill_size"])
             ),
-            None,
+            default=None,
         )
-        if terminal is None:
+        if quantity is None:
             return
         self._retire_rearmable_cid(client_id)
-        if engine.hold_terminal_fill(client_id, terminal["cum_fill_size"]):
-            elapsed = max(0.0, (now - terminal["received_at"]).total_seconds())
-            engine.pending_intents[client_id].since = time.monotonic() - elapsed
-        else:
+        if not engine.hold_terminal_fill(client_id, quantity):
             engine.clear_pending_intent(client_id)
+            self._forget_terminal_order_route(client_id)
 
     @staticmethod
     def _recovered_order_booked_quantity(
@@ -4566,8 +4565,10 @@ class TraderCoordinator(RegisterableProcess):
         else:
             await self._handle_order_event(topic, msg)
 
-    def _find_engine_for_fill(self, fill: ExecutionData) -> TradingEngineService | None:
-        """Find engine matching an execution fill by client_order_id or instrument.
+    def _find_engine_for_fill(
+        self, fill: ExecutionData | OrderEventData
+    ) -> TradingEngineService | None:
+        """Find the engine that owns a fill or a terminal reporting fills.
 
         Searches engines in three passes:
         1. Exact match on pending_client_order_id (current in-flight order),
@@ -4578,10 +4579,11 @@ class TraderCoordinator(RegisterableProcess):
            text alone must never pick an engine when the fill carries a
            wallet. A wallet-less fill resolves only when exactly one engine
            serves the shard; twins are indistinguishable and drop.
-        3. Wallet-scoped / legacy instrument-scope fallback.
+        3. Only executions may use the wallet or instrument fallback. A
+           terminal requires evidence of ownership of this exact order.
 
         Args:
-            fill: Execution fill to match.
+            fill: Execution or terminal to match.
 
         Returns:
             Matching engine or None if no engine found.
@@ -4634,10 +4636,12 @@ class TraderCoordinator(RegisterableProcess):
             return exact_match
         if mapped_shard is not None:
             return self._find_engine_by_mapped_shard(fill, mapped_shard)
+        if isinstance(fill, OrderEventData):
+            return None
         return self._find_engine_by_fill_scope(fill)
 
     def _find_engine_by_mapped_shard(
-        self, fill: ExecutionData, mapped_shard: str
+        self, fill: ExecutionData | OrderEventData, mapped_shard: str
     ) -> TradingEngineService | None:
         """Resolve a dispatched-shard mapping to exactly one wallet-verified engine.
 
@@ -4715,7 +4719,7 @@ class TraderCoordinator(RegisterableProcess):
         self._recovery_certification_failed = True
         return None
 
-    def _quarantine_unowned_fill(self, fill: ExecutionData) -> None:
+    def _quarantine_unowned_fill(self, fill: ExecutionData | OrderEventData) -> None:
         """Refuse new exposure and projections for an unconsumed instrument fill.
 
         Missing process topology is not contradictory ownership evidence. Keep
@@ -4890,11 +4894,6 @@ class TraderCoordinator(RegisterableProcess):
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
-        intents = getattr(engine, "pending_intents", {})
-        terminal_wait = (
-            fill.client_order_id in intents
-            and intents[fill.client_order_id].terminal_quantity is not None
-        )
         applied = engine.apply_fill(
             engine_fill, contract_size=venue_event.get("linear_contract_size")
         )
@@ -4906,8 +4905,6 @@ class TraderCoordinator(RegisterableProcess):
                 f"(pos={engine.position_qty:.6f}, status={fill.status})"
             )
             await self._sync_fill_to_trade_service(fill, engine, venue_event)
-            if terminal_wait and fill.client_order_id not in intents:
-                self._forget_terminal_order_route(fill.client_order_id)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
@@ -5217,24 +5214,27 @@ class TraderCoordinator(RegisterableProcess):
 
     def _settle_terminal_engine_intent(self, event: OrderEventData) -> bool:
         """Release the matching guard or retain its route until the fill is booked."""
-        self._retire_rearmable_cid(event.client_order_id)
-        for engine in self.engines.values():
-            if (
-                event.exchange != ExchangeEnum.PAPER
-                and engine.hold_terminal_fill(
-                    event.client_order_id, event.cumulative_filled_quantity
-                )
-                is True
-            ):
-                return True
-            if engine.clear_pending_intent(event.client_order_id):
-                logger.info(
-                    "ZMQTrader: Cleared in-flight for {} order {} on {}",
-                    event.event,
-                    event.client_order_id,
-                    event.exchange,
-                )
-                break
+        client_id = event.client_order_id
+        self._retire_rearmable_cid(client_id)
+        engine = (
+            self._find_engine_for_fill(event)
+            if event.cumulative_filled_quantity
+            else self._find_engine_by_pending_client_order_id(client_id)
+        )
+        if engine is None:
+            return False
+        if (
+            event.exchange != ExchangeEnum.PAPER
+            and engine.hold_terminal_fill(client_id, event.cumulative_filled_quantity) is True
+        ):
+            return True
+        if engine.clear_pending_intent(client_id):
+            logger.info(
+                "ZMQTrader: Cleared in-flight for {} order {} on {}",
+                event.event,
+                client_id,
+                event.exchange,
+            )
         return False
 
     async def _sync_fill_to_trade_service(

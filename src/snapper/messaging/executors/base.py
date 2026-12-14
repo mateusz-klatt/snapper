@@ -4160,7 +4160,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Every writer of an order's terminal evidence uses this method, so
         several executors, a stream terminal and a retry never add a second
-        row. Repository errors propagate; each caller decides how to retry.
+        terminal. A higher cumulative can still add a quantity observation.
+        Repository errors propagate to the caller for retry.
 
         Args:
             params: The ``order_terminal`` event to record.
@@ -4180,10 +4181,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _retry_unrecorded_order_terminals(self) -> None:
         """Retry the confirmed terminals that could not be recorded inline.
 
-        Never takes ``fill_lock``. Each entry is first probed with
-        ``has_venue_event``, and dropped when a terminal already exists,
-        because another executor may have recorded it. Only otherwise is
-        missing metadata resolved from the durable command; on a SQL
+        Never takes ``fill_lock``. An existing terminal suffices only for
+        entries without a quantity. Retry quantified observations through
+        the serialized writer so a higher cumulative survives a restart.
+        Missing metadata is resolved from the durable command. On a SQL
         repository, incomplete or empty required identifiers skip the insert,
         drop the entry, and emit the WARN drop metric. Otherwise the
         record-once insert runs and drops the entry once it returns, keeping
@@ -4197,8 +4198,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if params is None:
                 continue
             try:
-                if isinstance(self.repository, SQLAlchemyRepository) and (
-                    await self.repository.has_venue_event(client_order_id, "order_terminal")
+                if (
+                    params.get("cum_fill_size") is None
+                    and isinstance(self.repository, SQLAlchemyRepository)
+                    and await self.repository.has_venue_event(client_order_id, "order_terminal")
                 ):
                     self._clear_recorded_order_terminal(client_order_id)
                     continue

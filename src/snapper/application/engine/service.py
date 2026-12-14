@@ -344,6 +344,7 @@ class TradingEngineService:
     instrument_specs: dict[str, InstrumentSpec]
     order_in_flight: bool
     last_sizing_refusal_reason: str | None = None
+    terminal_fill_release_listener: Callable[[str], None] | None = None
     seen_exec_ids: OrderedDict[str, None]
 
     def __init__(
@@ -682,6 +683,8 @@ class TradingEngineService:
     def hold_terminal_fill(self, client_order_id: str, reported_quantity: float | None) -> bool:
         """Hold this order's guard and route while its venue-reported fill is unbooked.
 
+        The caller verifies ownership before handing us a terminal. A resting
+        order can outlive its submission guard, so recreate it for a gap.
         The seven-minute window gives the executor's minute reconciliation
         loop room to exhaust its five fee-source deferrals and publish a
         correction. Duplicate terminals preserve the first deadline.
@@ -694,13 +697,15 @@ class TradingEngineService:
             Whether the matching order still needs to book a terminal fill.
         """
         intent = self.pending_intents.get(client_order_id)
-        if intent is None:
-            return False
-        quantity = max(intent.terminal_quantity or 0.0, reported_quantity or 0.0)
+        previous = intent.terminal_quantity if intent is not None else None
+        quantity = max(previous or 0.0, reported_quantity or 0.0)
         booked = self.booked_by_order.get(client_order_id, Decimal(0))
         if covers_fill_quantity(float(booked), quantity):
             return False
-        if intent.terminal_quantity is None:
+        if intent is None:
+            self.track_pending_intent(client_order_id)
+            intent = self.pending_intents[client_order_id]
+        if previous is None:
             intent.since = time.monotonic()
             logger.warning(
                 "Holding signal admission for terminal order {} on {} until its fill is booked "
@@ -726,10 +731,13 @@ class TradingEngineService:
         Returns:
             True if intent was cleared, False if ID did not match.
         """
-        if self.pending_intents.pop(client_order_id, None) is None:
+        intent = self.pending_intents.pop(client_order_id, None)
+        if intent is None:
             return False
         self.order_in_flight = bool(self.pending_intents)
         self._notify_pending_change(client_order_id, None)
+        if intent.terminal_quantity is not None and self.terminal_fill_release_listener is not None:
+            self.terminal_fill_release_listener(client_order_id)
         return True
 
     def rearm_pending_intent(self, client_order_id: str) -> bool:

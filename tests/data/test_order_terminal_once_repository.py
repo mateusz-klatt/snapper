@@ -110,6 +110,39 @@ async def test_second_call_finds_the_recorded_terminal(repository: SQLAlchemyRep
 
 
 @pytest.mark.asyncio
+async def test_terminal_quantity_increases_without_repeating_terminal(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Retain the highest cumulative across REST, stream and retry.
+
+    Given: REST recorded a terminal without fill information,
+    When: The stream reports successively higher quantities and retries,
+    Then: Recovery sees each increase once and the original terminal remains unique.
+    """
+    assert await repository.insert_order_terminal_once(_event())
+    for key in ("exchange_order_id", "shard_key", "wallet_public_id"):
+        foreign = _event(sequence_id=2)
+        foreign["cum_fill_size"] = 1.0
+        if key == "exchange_order_id":
+            foreign["exchange_order_id"] = "other"
+        elif key == "shard_key":
+            foreign["shard_key"] = "other"
+        else:
+            foreign["wallet_public_id"] = _SESSION
+        assert not await repository.insert_order_terminal_once(foreign)
+    for sequence, amount in enumerate((0.25, 0.5, 0.5, 0.3, None), start=3):
+        observation = _event(sequence_id=sequence)
+        observation["cum_fill_size"] = amount
+        assert not await repository.insert_order_terminal_once(observation)
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [(row["event_type"], row["cum_fill_size"]) for row in events] == [
+        ("order_terminal", None),
+        ("order_terminal_quantity", 0.25),
+        ("order_terminal_quantity", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_independent_engines_race_on_one_file(
     repository: SQLAlchemyRepository, tmp_path: Path
 ) -> None:

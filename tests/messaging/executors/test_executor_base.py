@@ -15979,6 +15979,26 @@ async def test_stream_expiry_quantity_only_holds_live_non_journaled_orders(
 
 
 @pytest.mark.asyncio
+async def test_retry_preserves_quantity_when_terminal_already_exists() -> None:
+    """Retry a failed quantity write even if another source recorded the terminal.
+
+    Given: A live stream reports a partial fill and its durable write fails,
+    When: A weaker terminal already exists at retry time,
+    Then: The writer still receives the cumulative for comparison.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    repo.insert_order_terminal_once.side_effect = [OSError("offline"), False]
+    repo.has_venue_event.return_value = True
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.5
+    await ex._process_execution(stream)
+    await ex._retry_unrecorded_order_terminals()
+    assert repo.insert_order_terminal_once.await_count == 2
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    assert not ex._unrecorded_order_terminals
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rest_first", [False, True])
 async def test_weaker_cancel_retries_with_known_terminal_quantity(rest_first: bool) -> None:
     """Verify a racing cancel uses the strongest available cumulative.
