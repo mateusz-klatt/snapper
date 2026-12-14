@@ -7,6 +7,8 @@ from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from enum import Enum
+from enum import auto
 from uuid import UUID
 
 import ccxt
@@ -42,6 +44,16 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 _VENUE_READ_TIMEOUT_S = 15
 _REMEMBER_TIMEOUT_S = 5
 _PROBE_SETTLEMENT_WAIT_S = 90
+
+
+class WalletDispatchState(Enum):
+    """Authority of the wallet ledger for a dispatched command."""
+
+    TOO_YOUNG = auto()
+    UNSENT = auto()
+    CLAIM_PROTECTED = auto()
+    CLAIM_EXPIRED = auto()
+    UNAVAILABLE = auto()
 
 
 class WalletReleaseRefusedError(Exception):
@@ -161,11 +173,29 @@ class KrakenWalletAdmission:
         Returns:
             Whether the order provably never left and never can.
         """
+        return await self.resolve_dispatch(client_id) is WalletDispatchState.UNSENT
+
+    async def resolve_dispatch(self, client_id: str) -> WalletDispatchState:
+        """Close a proven unsent order or classify its permanent claim under one fence.
+
+        Args:
+            client_id: Client order ID past the delivery window.
+
+        Returns:
+            Only an expired, unacknowledged claim permits counting venue absence.
+        """
         async with self.repository.live_wallet_writer(self._wallet_id) as session:
             store = await LiveWalletStore.open(session, self._wallet_id)
-            unsent = await store.close_unsent(client_id)
-            await session.commit()
-        return unsent
+            if await store.close_unsent(client_id):
+                await session.commit()
+                return WalletDispatchState.UNSENT
+            deadline = await store.send_deadline(client_id)
+            if deadline is None:
+                return WalletDispatchState.UNAVAILABLE
+            earliest = deadline + await store.settlement_delay()
+            if datetime.now(UTC) < earliest or await store.has_acceptance(client_id):
+                return WalletDispatchState.CLAIM_PROTECTED
+            return WalletDispatchState.CLAIM_EXPIRED
 
     async def reconcile_probe(self, client_id: str) -> bool:
         """Try to settle a probe order and report whether it still uses capacity.

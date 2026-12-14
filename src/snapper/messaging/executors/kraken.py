@@ -33,6 +33,7 @@ from loguru import logger
 
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
+from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
 from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
@@ -128,35 +129,44 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             cmd: The unresolved dispatched command row.
             allow_reject: Whether venue absence alone may reject the command.
         """
-        if await self._close_never_sent_command(cmd):
+        state = await self._close_never_sent_command(cmd)
+        count_absence = state is WalletDispatchState.CLAIM_EXPIRED
+        if not count_absence:
+            self._dispatched_absence_counts.pop(cmd["client_order_id"], None)
+        if state is WalletDispatchState.UNSENT:
             await self._reject_never_sent_command(cmd)
             return
-        await super()._verify_one_dispatched_command(cmd, allow_reject=allow_reject)
+        await self._verify_dispatched_at_venue(
+            cmd, allow_reject=allow_reject, count_absence=count_absence
+        )
 
-    async def _close_never_sent_command(self, cmd: TradeCommandRow) -> bool:
+    async def _close_never_sent_command(self, cmd: TradeCommandRow) -> WalletDispatchState:
         """Close the wallet reservation of a command that was never sent.
 
         The age counts from the dispatch, so a command that waited in the outbox
-        keeps its normal delivery. Without proof the venue lookup decides.
+        keeps its normal delivery. A venue lookup can always find a real order,
+        but absence is evidence only after the send deadline and settlement delay.
 
         Args:
             cmd: The unresolved dispatched command row.
 
         Returns:
-            True when the order never left and its frame can no longer be sent.
+            The dispatch and claim evidence available before any venue lookup.
         """
-        admission = self._kraken_wallet_admission(self.exchange_client)
         min_age_s = max(_DISPATCHED_VERIFY_MIN_AGE_S, self._resolve_dispatch_ttl() * 2)
         age = datetime.now(UTC) - (cmd["dispatched_at"] or cmd["created_at"])
-        if admission is None or age.total_seconds() < min_age_s:
-            return False
+        if age.total_seconds() < min_age_s:
+            return WalletDispatchState.TOO_YOUNG
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is None:
+            return WalletDispatchState.UNAVAILABLE
         try:
-            return await admission.close_unsent(cmd["client_order_id"])
+            return await admission.resolve_dispatch(cmd["client_order_id"])
         except Exception as exc:
             logger.warning(
                 "Cannot close unsent live wallet order {}: {}", cmd["client_order_id"], exc
             )
-            return False
+            return WalletDispatchState.UNAVAILABLE
 
     async def _reject_never_sent_command(self, cmd: TradeCommandRow) -> None:
         """Release the engine's intent and the order status as any rejection does.
@@ -170,7 +180,9 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         exchange_name = self._get_exchange_name()
         client_id = cmd["client_order_id"]
         order = self._reconstruct_dispatched_order(cmd, client_id, exchange_name)
-        if order is None or not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+        if order is None or await self._refuse_inconsistent_command_material(order):
+            return
+        if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
             logger.warning("Rejection of unsent order {} is not published yet", client_id)
             return
         try:

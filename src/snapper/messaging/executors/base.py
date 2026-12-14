@@ -7119,6 +7119,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 would place an untracked order. The caller derives the
                 sweep cutoff from the TTL for the same reason.
         """
+        await self._verify_dispatched_at_venue(cmd, allow_reject=allow_reject, count_absence=True)
+
+    async def _verify_dispatched_at_venue(
+        self, cmd: TradeCommandRow, *, allow_reject: bool, count_absence: bool
+    ) -> None:
+        """Adopt positive evidence even when a missing order cannot count as absent."""
         if self.exchange_client is None:
             return
         exchange_name = self._get_exchange_name()
@@ -7132,7 +7138,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if snapshot is not None:
             await self._adopt_dispatched_snapshot(cmd, order, snapshot, cid, exchange_name)
             return
-        if await self._refuse_inconsistent_command_material(order):
+        if not count_absence or await self._refuse_inconsistent_command_material(order):
             return
         await self._handle_absent_dispatched_command(
             cmd, order, cid, allow_reject=allow_reject, exchange_name=exchange_name

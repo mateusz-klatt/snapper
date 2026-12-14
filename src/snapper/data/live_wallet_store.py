@@ -180,6 +180,36 @@ class LiveWalletStore:
             is not None
         )
 
+    async def send_deadline(self, client_id: str) -> datetime | None:
+        """Read the permanent send deadline, even after a reservation closes.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            The claimed venue deadline, or None without a send claim.
+        """
+        started = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "started")
+        )
+        if started is None:
+            return None
+        return datetime.fromisoformat(str((started.detail or {})["deadline"]))
+
+    async def has_acceptance(self, client_id: str) -> bool:
+        """Check both wallet evidence and executor records for venue acceptance.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the venue ever named this order.
+        """
+        accepted = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "accepted")
+        )
+        return accepted is not None or await self.has_venue_order(client_id)
+
     async def close_unsent(self, client_id: str) -> bool:
         """Close a reservation whose order provably never left.
 
