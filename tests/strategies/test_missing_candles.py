@@ -428,7 +428,7 @@ async def test_disabled_has_no_tracker_or_heartbeat_code(
     ],
 )
 def test_ineligible_subscriptions_warn_once(
-    topics: list[str], caplog: pytest.LogCaptureFixture
+    topics: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A configuration with zero eligible topics logs a warning.
 
@@ -436,15 +436,15 @@ def test_ineligible_subscriptions_warn_once(
     When: enabling the option.
     Then: emit one clear warning.
     """
+    warning = Mock()
+    monkeypatch.setattr(base.logger, "warning", warning)
     strategy = _strategy(topics, {"missing_candle_alert": True})
     strategy._start_missing_candle_alert()
     assert strategy._missing_candles is None
-    assert (
-        caplog.messages.count(
-            "Strategy candle_test: missing_candle_alert enabled without an exact Kraken candle topic "
-            "with a supported timeframe"
-        )
-        == 1
+    warning.assert_called_once_with(
+        "Strategy %s: missing_candle_alert enabled without an exact Kraken candle topic "
+        "with a supported timeframe",
+        "candle_test",
     )
 
 
@@ -470,13 +470,13 @@ def test_one_shot_cannot_start_missing_candle_tracking() -> None:
 
 
 async def test_live_start_arms_after_warmup_and_records_before_callback(
-    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Framework receipt tracking precedes the strategy callback.
 
     Given: paper trading on Kraken.
     When: the callback fails.
-    Then: its bar still counts.
+    Then: log the callback failure and count its bar.
     """
     strategy = _strategy([TOPIC], {"missing_candle_alert": True})
 
@@ -497,8 +497,12 @@ async def test_live_start_arms_after_warmup_and_records_before_callback(
         assert strategy._missing_candles.overdue(clock.current) is None
 
         clock.current = START + 2 * HOUR
+        warning = Mock()
+        monkeypatch.setattr(base.logger, "warning", warning)
         await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
-        assert "callback failed" in caplog.text
+        warning.assert_called_once_with(
+            f"Strategy candle_test: frame on {TOPIC} skipped after handler error: callback failed"
+        )
         clock.current += 20 * MINUTE
         assert strategy._missing_candles.overdue(clock.current) is None
 
