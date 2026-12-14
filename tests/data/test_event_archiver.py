@@ -30,12 +30,20 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
 from snapper.data.models import Order
 from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import Symbol
 from snapper.data.models import Tick
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import ExecutionPhysicalMutationError
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_loss import loss_anchor
+from tests.helpers.live_loss import loss_funding
+from tests.helpers.live_loss import loss_sample
 
 
 def test_format_value_none() -> None:
@@ -1946,3 +1954,41 @@ def test_cli_archive_execution_purge_rejected() -> None:
     )
     assert result.exit_code == 1
     assert "not supported for executions" in result.output
+
+
+def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> None:
+    """Every cited row and all funding history survive.
+
+    Given old samples,
+    When the archive purges them,
+    Then every cited row and all funding history survive.
+    """
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'loss.db'}")
+    Base.metadata.create_all(repo.engine)
+    sealed, breach, blind, ordinary, recent = [
+        loss_sample(HALT_WALLET, age=days * 86400) for days in (32, 32, 32, 32, 1)
+    ]
+    anchor = loss_anchor(sealed)
+    anchor.known_to = recent.timestamp
+    breach.breach = True
+    outage = LiveLossOutage(
+        wallet_id=HALT_WALLET, sample_id=blind.public_id, step="blind", recorded_at=recent.timestamp
+    )
+    expected = {row.public_id for row in (sealed, breach, blind, recent)}
+    day = sealed.timestamp.date()
+    try:
+        with repo.get_session() as session:
+            session.add_all(
+                (sealed, breach, blind, ordinary, recent, anchor, outage, loss_funding(HALT_WALLET))
+            )
+            session.commit()
+        result = EventArchiver(repo, tmp_path).export(
+            table="live_loss_samples", day_start=day, day_end=day, purge=True
+        )
+        assert result.rows_purged == 1
+        with repo.get_session() as session:
+            assert set(session.scalars(select(LiveLossSample.public_id))) == expected
+            assert session.scalar(select(LiveLossAnchor)) is not None
+            assert session.scalar(select(LiveLossFunding)) is not None
+    finally:
+        repo.engine.dispose()
