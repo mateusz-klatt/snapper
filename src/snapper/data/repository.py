@@ -32424,19 +32424,40 @@ class SQLAlchemyRepository(Repository):
             previous = existing.scalar_one_or_none()
             if previous is not None:
                 amount = row.get("cum_fill_size")
-                if (
-                    is_positive_finite(amount)
-                    and amount > (previous.cum_fill_size or 0.0)
-                    and row.get("exchange_order_id") == previous.exchange_order_id
-                    and row.get("shard_key") == previous.shard_key
-                    and row.get("wallet_public_id") == previous.wallet_public_id
-                ):
-                    s.add(VenueEvent(**{**row, "event_type": "order_terminal_quantity"}))
+                if is_positive_finite(amount) and amount > (previous.cum_fill_size or 0.0):
+                    self._append_terminal_quantity(s, previous, row)
                 await s.commit()
                 return False
             s.add(VenueEvent(**row))
             await s.commit()
             return True
+
+    @staticmethod
+    def _append_terminal_quantity(
+        session: AsyncSession, previous: VenueEvent, row: VenueEventInsertRow
+    ) -> None:
+        """Keep the known venue ID for recovery when a requested cancel omits it."""
+        venue_id = row.get("exchange_order_id")
+        if row.get("shard_key") != previous.shard_key:
+            conflict = "shard_key"
+        elif row.get("wallet_public_id") != previous.wallet_public_id:
+            conflict = "wallet_public_id"
+        elif venue_id and previous.exchange_order_id and venue_id != previous.exchange_order_id:
+            conflict = "exchange_order_id"
+        else:
+            observation = row.copy()
+            observation["event_type"] = "order_terminal_quantity"
+            observation["exchange_order_id"] = venue_id or previous.exchange_order_id
+            session.add(VenueEvent(**observation))
+            return
+        logger.warning(
+            "Refusing higher terminal quantity {} for client order {} due to a {} mismatch "
+            "(previous quantity {})",
+            row["cum_fill_size"],
+            previous.client_order_id,
+            conflict,
+            previous.cum_fill_size,
+        )
 
     async def _begin_order_terminal_transaction(
         self, s: AsyncSession, client_order_id: str

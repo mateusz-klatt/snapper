@@ -120,17 +120,7 @@ async def test_terminal_quantity_increases_without_repeating_terminal(
     Then: Recovery sees each increase once and the original terminal remains unique.
     """
     assert await repository.insert_order_terminal_once(_event())
-    for key in ("exchange_order_id", "shard_key", "wallet_public_id"):
-        foreign = _event(sequence_id=2)
-        foreign["cum_fill_size"] = 1.0
-        if key == "exchange_order_id":
-            foreign["exchange_order_id"] = "other"
-        elif key == "shard_key":
-            foreign["shard_key"] = "other"
-        else:
-            foreign["wallet_public_id"] = _SESSION
-        assert not await repository.insert_order_terminal_once(foreign)
-    for sequence, amount in enumerate((0.25, 0.5, 0.5, 0.3, None), start=3):
+    for sequence, amount in enumerate((0.25, 0.5, 0.5, 0.3, None), start=2):
         observation = _event(sequence_id=sequence)
         observation["cum_fill_size"] = amount
         assert not await repository.insert_order_terminal_once(observation)
@@ -140,6 +130,71 @@ async def test_terminal_quantity_increases_without_repeating_terminal(
         ("order_terminal_quantity", 0.25),
         ("order_terminal_quantity", 0.5),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_id", "later_id"), [("", "ex-1"), ("ex-1", ""), (None, "ex-1"), ("ex-1", None)]
+)
+async def test_terminal_quantity_preserves_known_exchange_order_id(
+    repository: SQLAlchemyRepository, first_id: str | None, later_id: str | None
+) -> None:
+    """Keep the higher quantity visible to recovery in either arrival order.
+
+    Given: Only the stream knows the venue order ID,
+    When: REST and the stream report increasing fills for one client order,
+    Then: The higher quantity carries the known ID and raises no warning.
+    """
+    first = _event()
+    first["exchange_order_id"] = first_id
+    first["cum_fill_size"] = 0.25
+    later = _event(sequence_id=2)
+    later["exchange_order_id"] = later_id
+    later["cum_fill_size"] = 0.5
+    assert await repository.insert_order_terminal_once(first)
+    with patch("snapper.data.repository.logger.warning") as warning:
+        assert not await repository.insert_order_terminal_once(later)
+    warning.assert_not_called()
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [
+        (row["event_type"], row["exchange_order_id"], row["cum_fill_size"]) for row in events
+    ] == [
+        ("order_terminal", first_id, 0.25),
+        ("order_terminal_quantity", "ex-1", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key", "wallet_public_id"])
+async def test_terminal_quantity_warns_only_for_higher_conflicting_reports(
+    repository: SQLAlchemyRepository, conflict: str
+) -> None:
+    """Refuse conflicting venue or ownership evidence.
+
+    Given: A terminal with a known venue ID and cumulative fill,
+    When: A conflicting source reports a lower and then a higher fill,
+    Then: Neither is stored and only the refused increase emits a warning.
+    """
+    first = _event()
+    first["cum_fill_size"] = 0.25
+    assert await repository.insert_order_terminal_once(first)
+    foreign = _event(sequence_id=2)
+    foreign["exchange_order_id"] = "other" if conflict == "exchange_order_id" else ""
+    if conflict == "shard_key":
+        foreign["shard_key"] = "other"
+    if conflict == "wallet_public_id":
+        foreign["wallet_public_id"] = _SESSION
+    with patch("snapper.data.repository.logger.warning") as warning:
+        foreign["cum_fill_size"] = 0.1
+        assert not await repository.insert_order_terminal_once(foreign)
+        warning.assert_not_called()
+        foreign["cum_fill_size"] = 0.5
+        assert not await repository.insert_order_terminal_once(foreign)
+    warning.assert_called_once()
+    assert "cid-1" in warning.call_args.args
+    assert conflict in warning.call_args.args
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [row["cum_fill_size"] for row in events] == [0.25]
 
 
 @pytest.mark.asyncio
