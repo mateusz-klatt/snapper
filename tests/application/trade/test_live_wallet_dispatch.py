@@ -13,6 +13,8 @@ from sqlalchemy import select
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
 from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
@@ -21,7 +23,10 @@ from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
 from tests.application.trade.test_live_wallet_admission import _dispatch
+from tests.application.trade.test_live_wallet_admission import _rotate_credential
 from tests.application.trade.test_live_wallet_admission import _sweep_executor
+from tests.helpers.kraken_account import ACCOUNT_B
+from tests.helpers.kraken_account import KrakenAccount
 
 wallet_case = wallet_tests.wallet_case
 wallet_clock = wallet_tests.wallet_clock
@@ -239,4 +244,64 @@ async def test_stale_replay_requires_an_unclaimed_reservation(
     lookup.return_value = None
     await executor._process_order(order_request_from_command(command))
     lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+
+
+async def test_resolve_dispatch_refuses_other_account_stale_credential_and_unreadable_account(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never classify an expired send claim as absent across accounts or stale keys.
+
+    Given: An expired send claim placed on account A with no venue answer.
+    When: A stale credential, an executor bound to account B, or a client whose account
+        cannot be read classifies the dispatch and runs the sweep.
+    Then: None returns CLAIM_EXPIRED, account B never rejects the order, and a stale
+        credential cannot close an unsent reservation either.
+    """
+    await wallet_case.observation("0")
+    claimed = wallet_case.request(0.2)
+    unsent = wallet_case.request(0.1)
+    await _dispatch(wallet_case, claimed, 300, 290)
+    await wallet_case.command(unsent)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(claimed)
+    deadline = wallet_case.venue.sent().venue_deadline
+    assert deadline is not None
+    _Clock.offset = deadline + timedelta(seconds=120) - datetime.now(UTC)
+    rotated = await _rotate_credential(wallet_case)
+
+    stale_gate = wallet_case.gate()
+    assert (
+        await stale_gate.resolve_dispatch(claimed.client_order_id)
+        is WalletDispatchState.UNAVAILABLE
+    )
+    assert await stale_gate.close_unsent(unsent.client_order_id) is False
+
+    account_b = KrakenAccount(iban=ACCOUNT_B)
+    client_b = account_b.client(monkeypatch)
+    gate_b = KrakenWalletAdmission(wallet_case.primary, client_b, rotated)
+    assert (
+        await gate_b.resolve_dispatch(claimed.client_order_id)
+        is WalletDispatchState.CLAIM_PROTECTED
+    )
+
+    unreadable_venue = KrakenAccount(failing={"GetApiKeyInfo"})
+    unreadable_gate = KrakenWalletAdmission(
+        wallet_case.primary, unreadable_venue.client(monkeypatch), rotated
+    )
+    assert (
+        await unreadable_gate.resolve_dispatch(claimed.client_order_id)
+        is WalletDispatchState.UNAVAILABLE
+    )
+
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    executor._credential_version = rotated
+    executor.exchange_client = client_b
+    monkeypatch.setattr(client_b, "find_order_by_client_id", lookup)
+    lookup.side_effect = None
+    lookup.return_value = None
+    for _ in range(2):
+        await executor._verify_unresolved_dispatched(set())
+    assert claimed.client_order_id not in executor._dispatched_absence_counts
     publish.assert_not_awaited()

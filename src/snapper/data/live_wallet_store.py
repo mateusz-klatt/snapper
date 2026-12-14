@@ -200,21 +200,21 @@ class LiveWalletStore:
             is not None
         )
 
-    async def send_deadline(self, client_id: str) -> datetime | None:
-        """Read the permanent send deadline, even after a reservation closes.
+    async def send_claim(self, client_id: str) -> WalletSend | None:
+        """Read the permanent send claim, even after a reservation closes.
 
         Args:
             client_id: Client order ID in this wallet.
 
         Returns:
-            The claimed venue deadline, or None without a send claim.
+            The claimed send details, or None without a send claim.
         """
         started = await self.session.get(
             LiveWalletReservationFact, (self.wallet_id, client_id, "started")
         )
         if started is None:
             return None
-        return datetime.fromisoformat(str((started.detail or {})["deadline"]))
+        return _wallet_send(started)
 
     async def has_acceptance(self, client_id: str) -> bool:
         """Check both wallet evidence and executor records for venue acceptance.
@@ -489,20 +489,24 @@ def _kraken_credential(wallet_id: str) -> tuple[ColumnElement[bool], ...]:
     )
 
 
+def _wallet_send(started: LiveWalletReservationFact) -> WalletSend:
+    """Decode one persisted send claim."""
+    detail = started.detail or {}
+    return WalletSend(
+        str(detail["account_id"]),
+        wallet_decimal(detail["quantity"]),
+        datetime.fromisoformat(str(detail["deadline"])),
+    )
+
+
 def _reservation(
     row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
 ) -> WalletReservation:
     """Rebuild the state of one reservation from its facts."""
     started, terminal = facts.get("started"), facts.get("terminal")
     unusable = facts.get("unusable_report")
-    send = report = None
-    if started is not None:
-        detail = started.detail or {}
-        send = WalletSend(
-            str(detail["account_id"]),
-            wallet_decimal(detail["quantity"]),
-            datetime.fromisoformat(str(detail["deadline"])),
-        )
+    send = None if started is None else _wallet_send(started)
+    report = None
     if terminal is not None:
         filled = wallet_decimal((terminal.detail or {})["filled"])
         report = WalletTerminal(terminal.recorded_at, filled)

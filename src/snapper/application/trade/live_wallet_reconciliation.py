@@ -186,7 +186,15 @@ class KrakenWalletAdmission:
         Returns:
             Whether the order provably never left and never can.
         """
-        return await self.resolve_dispatch(client_id) is WalletDispatchState.UNSENT
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            try:
+                store = await self._open_current(session)
+            except WalletCredentialChangedError:
+                return False
+            if not await store.close_unsent(client_id):
+                return False
+            await session.commit()
+            return True
 
     async def resolve_dispatch(self, client_id: str) -> WalletDispatchState:
         """Close a proven unsent order or classify its permanent claim under one fence.
@@ -195,20 +203,51 @@ class KrakenWalletAdmission:
             client_id: Client order ID past the delivery window.
 
         Returns:
-            Only an expired, unacknowledged claim permits counting venue absence.
+            Only an expired, unacknowledged claim on the current account permits
+            counting venue absence.
         """
         async with self.repository.live_wallet_writer(self._wallet_id) as session:
-            store = await LiveWalletStore.open(session, self._wallet_id)
+            try:
+                store = await self._open_current(session)
+            except WalletCredentialChangedError:
+                return WalletDispatchState.UNAVAILABLE
             if await store.close_unsent(client_id):
                 await session.commit()
                 return WalletDispatchState.UNSENT
-            deadline = await store.send_deadline(client_id)
-            if deadline is None:
-                return WalletDispatchState.UNAVAILABLE
-            earliest = deadline + await store.settlement_delay()
-            if datetime.now(UTC) < earliest or await store.has_acceptance(client_id):
-                return WalletDispatchState.CLAIM_PROTECTED
-            return WalletDispatchState.CLAIM_EXPIRED
+            state, account_id = await self._expired_claim_account(store, client_id)
+        if account_id is None:
+            return state
+        return await self._verify_claim_account(account_id)
+
+    @staticmethod
+    async def _expired_claim_account(
+        store: LiveWalletStore, client_id: str
+    ) -> tuple[WalletDispatchState, str | None]:
+        """Classify a send claim inside the wallet fence before reading the account."""
+        send = await store.send_claim(client_id)
+        if send is None:
+            return WalletDispatchState.UNAVAILABLE, None
+        earliest = send.deadline + await store.settlement_delay()
+        if datetime.now(UTC) < earliest or await store.has_acceptance(client_id):
+            return WalletDispatchState.CLAIM_PROTECTED, None
+        return WalletDispatchState.CLAIM_EXPIRED, send.account_id
+
+    async def _verify_claim_account(self, expected_account_id: str) -> WalletDispatchState:
+        """Confirm that the current client reads the same Kraken account as the claim."""
+        try:
+            async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+                account_id = await self.client.read_wallet_account_id()
+        except Exception as exc:
+            logger.warning("Cannot verify Kraken account for expired send claim: {}", exc)
+            return WalletDispatchState.UNAVAILABLE
+        if account_id != expected_account_id:
+            logger.warning(
+                "Claimed Kraken order belongs to account {}, not current account {}",
+                expected_account_id,
+                account_id,
+            )
+            return WalletDispatchState.CLAIM_PROTECTED
+        return WalletDispatchState.CLAIM_EXPIRED
 
     async def reconcile_probe(self, client_id: str) -> bool:
         """Try to settle a probe order and report whether it still uses capacity.
