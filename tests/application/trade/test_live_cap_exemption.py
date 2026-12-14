@@ -114,6 +114,23 @@ async def test_only_a_proven_reduction_is_exempt(
     )
 
 
+async def test_proven_margin_buy_keeps_the_cap(halt_repo: SQLAlchemyRepository) -> None:
+    """Separate permission to reduce a short from permission to exceed a cap.
+
+    Given: A latched margin short and the reduction exemption enabled.
+    When: A reduce-only buy fits the short but exceeds the cap.
+    Then: The halt admits the reduction while the cap still refuses the buy.
+    """
+    await seed_position(halt_repo, -1, leverage=2)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await stop(halt_repo)
+    cover = replace(_SELL, side="buy", leverage=2, reduce_only=True)
+    assert await require_live_halt_admission(halt_repo, cover)
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await commit_exemption(halt_repo, cover, _REFUSAL)
+    assert await _audits(halt_repo) == []
+
+
 async def test_exemption_that_cannot_be_stored_keeps_the_cap() -> None:
     """Keep the refusal when the proof or its audit row cannot be handled.
 

@@ -1614,12 +1614,15 @@ to `"false"` to restore the default. Missing, invalid and unreadable values
 keep the caps in force. Each setting change records the administrator and the
 previous and new values in a `live-cap-reduction-exemption-set` audit row.
 
-The opt-in uses the proof described under [Orders while the latch is
-set](#orders-while-the-latch-is-set) even when the latch is released. Each
+The opt-in applies only to proven sells. Buys, including reduce-only short
+covers, still face the caps. The proof described under [Orders while the latch is
+set](#orders-while-the-latch-is-set) applies even when the latch is released. Each
 exemption adds a `live-cap-exemption` control audit row with reason code
 `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
 reduce-only orders still require full coverage from a fresh venue snapshot
-at the send claim.
+at the send claim. For a fully covered limit sell, the exemption allows the
+reservation to use an aged mark with the usual buffer. New exposure still
+requires fresh marks for all pending orders. FX must always be fresh.
 
 ## Wallet-wide live halt
 

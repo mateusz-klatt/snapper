@@ -203,6 +203,35 @@ async def test_live_market_refuses_unusable_mark(
         await require_live_order_notional(risk_repository, replace(_LIMIT, order_type="market"))
 
 
+async def test_covered_limit_valuation_keeps_buffer_and_fresh_fx(
+    risk_repository: AsyncMock,
+) -> None:
+    """Keep the age exception local to the sell limit's instrument mark.
+
+    Given: A stale EUR 24.80 mark above the limit, then stale FX and an invalid mark.
+    When: Valuing a fully covered sale after an exemption.
+    Then: The reservation retains the buffer, while markets, stale FX and bad marks fail.
+    """
+    terms = replace(_LIMIT, side="sell", price=Decimal(24000))
+    age = timedelta(minutes=10)
+    risk_repository.get_active_latest_1m_candle_price.return_value = _mark(24800, age)
+    assert await current_live_notional_eur(
+        risk_repository, terms, covered_limit_exit=True
+    ) == Decimal("25.048")
+    market = replace(terms, order_type="market", price=None)
+    with pytest.raises(ValueError, match="stale"):
+        await current_live_notional_eur(risk_repository, market, covered_limit_exit=True)
+    risk_repository.get_active_instrument_valuation_metadata.return_value["quote"] = "USD"
+    risk_repository.get_active_usd_fx_candle_candidates.return_value = [
+        _fx("USD", "EUR", 1, age=age)
+    ]
+    with pytest.raises(ValueError, match="FX"):
+        await current_live_notional_eur(risk_repository, terms, covered_limit_exit=True)
+    risk_repository.get_active_latest_1m_candle_price.return_value = _mark(0, age)
+    with pytest.raises(ValueError, match="invalid"):
+        await current_live_notional_eur(risk_repository, terms, covered_limit_exit=True)
+
+
 async def test_live_usd_converts_both_orientations_conservatively(
     risk_repository: AsyncMock,
 ) -> None:

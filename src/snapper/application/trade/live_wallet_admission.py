@@ -254,9 +254,10 @@ async def _require_exposure(
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
-    upper_eur = await _order_bound(reads, store, request, catalog)
     counted = pending_quantities(evidence, reservations)
-    if not uncovered_quantity(evidence, terms, [order for order, _ in counted]):
+    covered = not uncovered_quantity(evidence, terms, [order for order, _ in counted])
+    upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
+    if covered:
         return upper_eur
     upper_eur = max(upper_eur, await _position_mark(reads, terms, catalog))
     pending = [WalletPendingOrder(terms, upper_eur)]
@@ -282,15 +283,24 @@ async def _require_exposure(
 
 
 async def _order_bound(
-    reads: Repository, store: LiveWalletStore, request: WalletSendRequest, catalog: _Catalog
+    reads: Repository,
+    store: LiveWalletStore,
+    request: WalletSendRequest,
+    catalog: _Catalog,
+    *,
+    covered: bool,
 ) -> Decimal:
-    """Value the order using the fenced session even when the cap is waived."""
+    """Keep a reservation value even for an exempt, fully covered limit sale.
+
+    Only that sale may retain an aged mark. Any later order that could add
+    exposure must reprice all pending quantities with fresh marks.
+    """
     terms = _live_terms(request.terms, catalog)
     try:
         upper = await require_live_order_notional(reads, terms)
     except LiveSubmitRefusalError as refusal:
         await exempt_reduction(store.session, _halt_order(store, request), refusal)
-        return await current_live_notional_eur(reads, terms)
+        return await current_live_notional_eur(reads, terms, covered_limit_exit=covered)
     if upper is None:
         raise ValueError("Missing live order notional")
     return upper
