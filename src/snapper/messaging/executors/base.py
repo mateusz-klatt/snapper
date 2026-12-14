@@ -2768,7 +2768,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if self.pending_orders.get(client_id) is pending:
                 self._forget_pending_order(client_id)
             return
-        if not await self._is_live_trading_interlocked(order, self._get_exchange_name()):
+        if await self._is_live_trading_interlocked(order, self._get_exchange_name()):
+            return
+        if self.pending_orders.get(client_id) is pending:
             await self._submit_checked_order(order)
 
     async def _enforce_live_halt_at_venue(self, client: ExchangeClientBase) -> None:
