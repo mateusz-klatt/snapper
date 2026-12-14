@@ -142,14 +142,17 @@ concurrent workers do not race on the registry setting rows.
 
 ### Paper trading fees
 
-Set `PAPER_FEE_BPS` in `.env` and restart the trading services to change
-the fee on new paper fills. The default is 80 basis points (0.80%) per
-side. Set it to `0` for fee-free fills. The rate must be finite and
-non-negative. Changing it leaves earlier trades and live orders unchanged.
+The trader reads `PAPER_FEE_BPS` to size paper orders, and the paper
+executor reads it to charge fees on fills. After changing it in `.env`,
+restart both services together. If you restart only one, the fee used
+for sizing can differ from the fee charged on fills.
+
+The default is 80 basis points (0.80%) per side. Set it to `0` for
+fee-free fills. The rate must be finite and non-negative. Changing it
+leaves earlier trades and live orders unchanged.
 
 The simulator charges the same rate on market and limit orders because
-it cannot tell whether a limit order rested on the book. The engine allows
-for fees when sizing paper orders. Each fill costs
+it cannot tell whether a limit order rested on the book. Each fill costs
 `filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
 currency. For example, buying and selling the same amount of BTC for
 1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
@@ -168,6 +171,8 @@ unavailable or has no quote, Snapper accepts a recognized currency in the
 second half of a simple pair such as `EUR-PLN` or `BTC/USD`. If quotes
 conflict or the currency remains unknown, the order fills without a fee.
 The paper client logs one warning per symbol and retries on later fills.
+It also warns on the first failed lookup of each catalog outage. Further
+failures log at debug level until a lookup succeeds.
 
 ### Trade Runtime Safety
 

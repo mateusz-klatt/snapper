@@ -1,6 +1,7 @@
 """Resolve paper fees from the current catalog without requiring a pair-shaped symbol."""
 
 import math
+from collections.abc import Iterable
 
 from loguru import logger
 from sqlalchemy import select
@@ -67,6 +68,11 @@ def _pair_quote(symbol: str) -> str | None:
     return quote if base.strip() and quote in _PAIR_QUOTES else None
 
 
+def _usable_quotes(quotes: Iterable[str | None]) -> set[str]:
+    """Discard missing and blank quotes before deciding whether to try another source."""
+    return {quote.strip().upper() for quote in quotes if quote and quote.strip()}
+
+
 async def _catalog_quotes(
     repo: Repository, symbol: str, source: MarketDataExchange | None
 ) -> set[str]:
@@ -74,18 +80,37 @@ async def _catalog_quotes(
     query = select(Symbol.quote).where(where_current_revision(Symbol.known_to))
     async with repo.session() as session:
         native = await session.execute(query.where(Symbol.native_symbol == symbol))
-        quotes = native.scalars().all()
-        if not quotes:
-            aliases = query.join(
-                SymbolAlias, SymbolAlias.symbol_public_id == Symbol.public_id
-            ).where(
-                SymbolAlias.exchange_symbol == symbol,
-                where_current_revision(SymbolAlias.known_to),
-            )
-            if source is not None:
-                aliases = aliases.where(SymbolAlias.exchange == source)
-            quotes = (await session.execute(aliases)).scalars().all()
-    return {quote.strip().upper() for quote in quotes if quote and quote.strip()}
+        quotes = _usable_quotes(native.scalars())
+        if quotes:
+            return quotes
+        aliases = query.join(SymbolAlias, SymbolAlias.symbol_public_id == Symbol.public_id).where(
+            SymbolAlias.exchange_symbol == symbol,
+            where_current_revision(SymbolAlias.known_to),
+        )
+        if source is not None:
+            aliases = aliases.where(SymbolAlias.exchange == source)
+        return _usable_quotes((await session.execute(aliases)).scalars())
+
+
+class _FeeCatalog:
+    """Share one outage warning across paper symbols in this process."""
+
+    _failed = False
+
+    @classmethod
+    async def lookup(
+        cls, repo: Repository, symbol: str, source: MarketDataExchange | None
+    ) -> set[str]:
+        """Retry every fill and reset the warning after any successful lookup."""
+        try:
+            quotes = await _catalog_quotes(repo, symbol, source)
+        except Exception as exc:
+            log = logger.debug if cls._failed else logger.warning
+            cls._failed = True
+            log("Paper quote lookup failed for {}: {}", symbol, exc)
+            return set()
+        cls._failed = False
+        return quotes
 
 
 async def paper_fee(
@@ -111,10 +136,7 @@ async def paper_fee(
         return None
     quotes: set[str] = set()
     if repo is not None:
-        try:
-            quotes = await _catalog_quotes(repo, order.symbol, source)
-        except Exception as exc:
-            logger.debug("Paper quote lookup failed for {}: {}", order.symbol, exc)
+        quotes = await _FeeCatalog.lookup(repo, order.symbol, source)
     if len(quotes) > 1:
         return None
     currency = next(iter(quotes), None) or _pair_quote(order.symbol)

@@ -2156,6 +2156,74 @@ async def _seed_shared_alias(repo: SQLAlchemyRepository, alias: str, second: str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("native_quote", "expected"), [(None, "PLN"), ("", "PLN"), ("  ", "PLN"), ("CHF", "CHF")]
+)
+async def test_paper_fee_prefers_usable_native_quote_then_alias(
+    future_catalog_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    native_quote: str | None,
+    expected: str,
+) -> None:
+    """Resolve the fee from catalog quotes before parsing the pair.
+
+    Given: A native EUR-USD row and an alias quoted in PLN,
+    When: A priced order fills,
+    Then: A usable native quote wins and a missing or blank quote yields to the alias.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    await _seed_shared_alias(future_catalog_repo, "EUR-USD", "EUR-PLN")
+    now = datetime.now(UTC)
+    async with future_catalog_repo.session() as session:
+        session.add(
+            Symbol(
+                public_id="native",
+                native_symbol="EUR-USD",
+                base="EUR",
+                quote=native_quote,
+                asset_type="index",
+                created_at=now,
+                timestamp=now,
+                session_id="test",
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+    async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
+        fill = await _priced_fill(client, "EUR-USD")
+        assert fill.fees == [ExecutionFeeBreakdown(asset=expected, quantity=8.0)]
+
+
+@pytest.mark.asyncio
+async def test_paper_fee_warns_once_per_catalog_outage(
+    future_catalog_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report each catalog outage even when pair fallback keeps charging fees.
+
+    Given: A working catalog and pairs with recognized quotes,
+    When: Two lookups fail, one succeeds and another fails,
+    Then: Only the first failure of each outage warns and the repeat logs at debug.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
+        await _priced_fill(client, "BTC-USD")
+        with patch("snapper.infrastructure.exchanges.paper_fees.logger") as log:
+            with patch.object(future_catalog_repo, "session", side_effect=RuntimeError("offline")):
+                await _priced_fill(client, "BTC-USD")
+                await _priced_fill(client, "EUR-PLN")
+            log.warning.assert_called_once()
+            assert log.warning.call_args.args[1] == "BTC-USD"
+            log.debug.assert_called_once()
+            assert log.debug.call_args.args[1] == "EUR-PLN"
+            await _priced_fill(client, "BTC-USD")
+            with patch.object(future_catalog_repo, "session", side_effect=RuntimeError("offline")):
+                await _priced_fill(client, "GBP-CHF")
+            assert log.warning.call_count == 2
+            assert log.warning.call_args.args[1] == "GBP-CHF"
+            log.debug.assert_called_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("second", ["EUR-PLN", "USD-PLN"])
 async def test_paper_fee_shared_alias_recovers_after_outage(
     future_catalog_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, second: str
@@ -2169,13 +2237,13 @@ async def test_paper_fee_shared_alias_recovers_after_outage(
     monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
     await _seed_shared_alias(future_catalog_repo, "EURPLN", second)
     async with PaperExchangeClient(repository=future_catalog_repo, fill_delay=0) as client:
-        with patch("snapper.infrastructure.exchanges.implementations.paper.logger.warning") as warn:
+        with patch("snapper.infrastructure.exchanges.implementations.paper.logger") as log:
             with patch.object(future_catalog_repo, "session", side_effect=RuntimeError("offline")):
                 assert (await _priced_fill(client, "EURPLN")).fees is None
             fill = await _priced_fill(client, "EURPLN")
             assert fill.fees == [ExecutionFeeBreakdown(asset="PLN", quantity=8.0)]
             assert fill.fee_usd_equiv is None
-            warn.assert_called_once()
+            log.warning.assert_called_once()
 
 
 @pytest.mark.asyncio
