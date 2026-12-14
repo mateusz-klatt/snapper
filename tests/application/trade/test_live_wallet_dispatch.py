@@ -1,20 +1,25 @@
 """Wallet evidence and durable command proof in the Kraken dispatch sweep."""
 
+import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import delete
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
+from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
@@ -305,3 +310,268 @@ async def test_resolve_dispatch_refuses_other_account_stale_credential_and_unrea
         await executor._verify_unresolved_dispatched(set())
     assert claimed.client_order_id not in executor._dispatched_absence_counts
     publish.assert_not_awaited()
+
+
+async def test_stale_replay_waits_for_claim_fence_and_drops(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serialize a stale replay against an in-progress claim on the wallet fence.
+
+    Given: One executor holding the wallet fence while committing a send claim.
+    When: Another executor receives a stale replay of the same order during the claim.
+    Then: The stale replay blocks on the fence, sees the committed claim, drops without
+        a venue lookup or rejection, and the original send succeeds.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+
+    rival_executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    rival_executor.repository = wallet_case.rival
+    lookup.side_effect = None
+    lookup.return_value = None
+
+    started_recorded = asyncio.Event()
+    holding = asyncio.Event()
+    release = asyncio.Event()
+    record_fact, commit = LiveWalletStore.record_fact, AsyncSession.commit
+
+    def noted(
+        store: LiveWalletStore,
+        client_id: str,
+        fact: str,
+        detail: JsonObject | None = None,
+        *,
+        recorded_at: datetime | None = None,
+    ) -> None:
+        """Pause the claim transaction right after staging the started fact."""
+        record_fact(store, client_id, fact, detail, recorded_at=recorded_at)
+        if fact == "started":
+            started_recorded.set()
+
+    async def held_commit(session: AsyncSession) -> None:
+        """Keep the claim fence until the stale replay has queued behind it."""
+        if started_recorded.is_set() and not holding.is_set():
+            await session.flush()
+            holding.set()
+            await release.wait()
+        await commit(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LiveWalletStore, "record_fact", noted)
+        patch.setattr(AsyncSession, "commit", held_commit)
+        claimer = asyncio.create_task(wallet_case.gate().submit(request))
+        stale_replay: asyncio.Task[None] | None = None
+        try:
+            await holding.wait()
+            stale_replay = asyncio.create_task(rival_executor._process_order(order))
+            await asyncio.sleep(0.2)
+            assert not stale_replay.done()
+            publish.assert_not_awaited()
+            lookup.assert_not_awaited()
+        finally:
+            release.set()
+            pending_tasks = [claimer] if stale_replay is None else [claimer, stale_replay]
+            await asyncio.gather(*pending_tasks)
+
+    wallet_case.venue.create_order.assert_awaited_once()
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+    assert await wallet_case.facts(request.client_order_id) == {"started"}
+
+
+async def test_stale_reject_closes_reservation_and_blocks_later_replay(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close the reservation before rejecting a stale frame so replays can never send.
+
+    Given: An unclaimed Kraken order whose frame arrives past the dispatch TTL while
+        venue lookups fail.
+    When: The executor processes the stale frame and later receives a fresh replay.
+    Then: The stale frame closes the reservation and rejects without a venue lookup,
+        and the later replay cannot claim or place the order.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    stale_order = order_request_from_command(command)
+
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    await executor._process_order(stale_order)
+
+    lookup.assert_not_awaited()
+    assert await wallet_case.facts(request.client_order_id) == {"closed"}
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    events = await wallet_case.primary.get_order_lifecycle_events([request.client_order_id])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+
+    fresh_replay = stale_order.model_copy(update={"signaled_at": datetime.now(UTC)})
+    publish.reset_mock()
+    await executor._process_order(fresh_replay)
+    publish.assert_not_awaited()
+    wallet_case.venue.create_order.assert_not_awaited()
+    with pytest.raises(LiveSubmitRefusalError):
+        await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["missing", "mismatched"])
+async def test_unbound_kraken_executor_drops_without_falling_through(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Stop frames when Kraken wallet admission is unavailable instead of calling super.
+
+    Given: A Kraken executor with a real client and SQL repository whose credential
+        revision is missing or belongs to another wallet.
+    When: It receives a stale replay of a claimed order, a fresh order, and a replay
+        carrying durable interlock-blocked evidence.
+    Then: The first two drop without venue lookup or interlock failure, while the third
+        still replays its interrupted disposition through the duplicate guard.
+    """
+    await wallet_case.observation("0")
+    claimed = wallet_case.request(0.1)
+    fresh = wallet_case.request(0.1)
+    interlocked = wallet_case.request(0.1)
+    await _dispatch(wallet_case, claimed, 300, 290)
+    await _dispatch(wallet_case, fresh, 5, 1)
+    await _dispatch(wallet_case, interlocked, 5, 1)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(claimed)
+    wallet_case.venue.create_order.reset_mock()
+
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    lookup.side_effect = None
+    lookup.return_value = None
+    if reason == "missing":
+        executor._credential_version = None
+    else:
+        executor._credential_version = replace(
+            wallet_case.credential, wallet_public_id=str(uuid7())
+        )
+
+    claimed_cmd = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        claimed.client_order_id, "kraken"
+    )
+    fresh_cmd = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        fresh.client_order_id, "kraken"
+    )
+    interlocked_cmd = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        interlocked.client_order_id, "kraken"
+    )
+    assert claimed_cmd is not None and fresh_cmd is not None and interlocked_cmd is not None
+
+    await executor._process_order(order_request_from_command(claimed_cmd))
+    await executor._process_order(order_request_from_command(fresh_cmd))
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert await wallet_case.primary.get_order_lifecycle_events([claimed.client_order_id]) == []
+    assert await wallet_case.primary.get_order_lifecycle_events([fresh.client_order_id]) == []
+    assert (
+        await wallet_case.primary.get_current_trade_command_status(fresh_cmd["public_id"])
+        == "dispatched"
+    )
+
+    await executor._record_venue_event(
+        {
+            "event_type": "order_interlock_blocked",
+            "exchange_name": "kraken",
+            "instrument": interlocked.symbol,
+            "client_order_id": interlocked.client_order_id,
+            "side": interlocked.side.value,
+            "error": "live_trading_halted",
+            "strategy_tag": None,
+        }
+    )
+    await executor._process_order(order_request_from_command(interlocked_cmd))
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+
+
+async def test_mock_client_kraken_executor_delegates_process_and_stale_to_super(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep unit-test executors without a real Kraken client on the base class paths.
+
+    Given: A KrakenOrderExecutor wired with a mock exchange client instead of
+        KrakenExchangeClient.
+    When: It processes a stale order frame.
+    Then: Both ``_process_order`` and ``_reject_if_stale`` delegate to the base executor.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, _, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    mock_client = MagicMock(find_order_by_client_id=AsyncMock(return_value=None))
+    executor.exchange_client = mock_client
+    await executor._process_order(order)
+    mock_client.find_order_by_client_id.assert_awaited_once()
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+
+
+@pytest.mark.parametrize("case", ["ttl_disabled", "fresh", "unbound", "close_error", "conflict"])
+async def test_reject_if_stale_edge_cases_for_kraken(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Exercise non-stale, fail-closed and material-conflict branches in Kraken _reject_if_stale.
+
+    Given: A Kraken wallet executor and a reserved command.
+    When: ``_reject_if_stale`` runs with disabled TTL, fresh age, missing credential,
+        failing close, or conflicting command history.
+    Then: Non-stale frames proceed, failed/unbound closes drop silently, and conflicting
+        material releases capacity without publishing a rejection.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, lookup, publish = _sweep_executor(
+        wallet_case, monkeypatch, ttl=0.0 if case == "ttl_disabled" else 30.0
+    )
+    if case == "fresh":
+        order = order.model_copy(update={"signaled_at": datetime.now(UTC)})
+    elif case == "unbound":
+        executor._credential_version = None
+    elif case == "close_error":
+        monkeypatch.setattr(LiveWalletStore, "close_unsent", AsyncMock(side_effect=OSError("db")))
+    elif case == "conflict":
+        async with wallet_case.primary.session() as session:
+            current = (await session.scalars(select(TradeCommand))).one()
+            history = wallet_case.command_row(request)
+            history["timestamp"] = current.timestamp - timedelta(seconds=1)
+            history["post_only"] = True
+            history["user_public_id"] = current.user_public_id
+            history["created_at"] = current.created_at
+            history["correlation_id"] = current.correlation_id
+            session.add(
+                TradeCommand(**history, public_id=current.public_id, known_to=current.timestamp)
+            )
+            await session.commit()
+
+    consumed = await executor._reject_if_stale(order)
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+    if case in {"ttl_disabled", "fresh"}:
+        assert consumed is False
+    else:
+        assert consumed is True
+    expected_facts = {"closed"} if case == "conflict" else set()
+    assert await wallet_case.facts(request.client_order_id) == expected_facts

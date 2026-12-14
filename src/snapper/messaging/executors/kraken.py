@@ -117,14 +117,27 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             await refresh_venue_evidence(repository, client, revision, datetime.now(UTC))
             await asyncio.sleep(1)
 
+    def _uses_kraken_wallet(self) -> bool:
+        """Report whether this executor governs a live Kraken wallet ledger."""
+        return isinstance(self.exchange_client, KrakenExchangeClient) and isinstance(
+            self.repository, SQLAlchemyRepository
+        )
+
     async def _process_order(self, order: OrderRequestData) -> None:
-        """Drop late frames before stale verification or a SUBMITTED event.
+        """Drop late or unbound frames before stale verification or a SUBMITTED event.
 
         The duplicate check still repairs interrupted interlock and breaker
         dispositions. A negative duplicate check cannot revive a spent claim.
         """
-        admission = self._kraken_wallet_admission(self.exchange_client)
-        if admission is not None:
+        if self._uses_kraken_wallet():
+            admission = self._kraken_wallet_admission(self.exchange_client)
+            if admission is None:
+                await self._is_duplicate_submit(order)
+                logger.warning(
+                    "Ignoring Kraken frame {} without a bound wallet credential",
+                    order.client_order_id,
+                )
+                return
             try:
                 claimable = await admission.can_claim(order.client_order_id)
             except Exception:
@@ -135,6 +148,54 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 logger.warning("Ignoring unclaimable Kraken frame {}", order.client_order_id)
                 return
         await super()._process_order(order)
+
+    async def _reject_if_stale(self, order: OrderRequestData) -> bool:
+        """Reject a stale Kraken frame only after closing its unsent reservation under the fence.
+
+        A frame whose reservation cannot be closed as unsent is dropped without a
+        venue lookup and left to the fenced reconciliation sweep.
+        """
+        if not self._uses_kraken_wallet():
+            return await super()._reject_if_stale(order)
+        ttl = self._resolve_dispatch_ttl()
+        if ttl <= 0 or order.signaled_at is None:
+            return False
+        age_s = (datetime.now(UTC) - order.signaled_at).total_seconds()
+        if age_s <= ttl:
+            return False
+        if not await self._close_stale_unsent(order.client_order_id):
+            return True
+        if await self._refuse_inconsistent_command_material(order):
+            return True
+        await self._publish_and_record_unsent_rejection(
+            order, f"stale command: age {age_s:.1f}s exceeds dispatch TTL {ttl:.1f}s"
+        )
+        return True
+
+    async def _close_stale_unsent(self, client_id: str) -> bool:
+        """Close an unclaimed reservation for a stale frame, or drop it fail-closed."""
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is None:
+            logger.warning(
+                "Dropping stale Kraken frame {} without a bound wallet credential",
+                client_id,
+            )
+            return False
+        try:
+            closed = await admission.close_unsent(client_id)
+        except Exception as exc:
+            logger.warning(
+                "Dropping stale Kraken frame {} because wallet close failed: {}",
+                client_id,
+                exc,
+            )
+            return False
+        if not closed:
+            logger.warning(
+                "Dropping stale Kraken frame {} without closing an unsent reservation",
+                client_id,
+            )
+        return closed
 
     async def _verify_one_dispatched_command(
         self, cmd: TradeCommandRow, *, allow_reject: bool = True, venue_available: bool = True
@@ -206,6 +267,14 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         order = self._reconstruct_dispatched_order(cmd, client_id, exchange_name)
         if order is None or await self._refuse_inconsistent_command_material(order):
             return
+        await self._publish_and_record_unsent_rejection(order, _NEVER_SENT_ERROR)
+
+    async def _publish_and_record_unsent_rejection(
+        self, order: OrderRequestData, error: str
+    ) -> None:
+        """Publish REJECTED and record ``order_rejected`` for a proven unsent order."""
+        exchange_name = self._get_exchange_name()
+        client_id = order.client_order_id
         if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
             logger.warning("Rejection of unsent order {} is not published yet", client_id)
             return
@@ -214,17 +283,17 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 {
                     "event_type": "order_rejected",
                     "exchange_name": exchange_name,
-                    "instrument": cmd["instrument"],
+                    "instrument": order.instrument,
                     "client_order_id": client_id,
-                    "side": cmd["side"],
-                    "error": _NEVER_SENT_ERROR,
+                    "side": order.side,
+                    "error": error,
                     "strategy_tag": order.strategy_tag,
                 }
             )
         except Exception as exc:
             logger.warning("Rejection of unsent order {} is not recorded yet: {}", client_id, exc)
             return
-        logger.warning("Rejected order {}: {}", client_id, _NEVER_SENT_ERROR)
+        logger.warning("Rejected order {}: {}", client_id, error)
 
     def _create_exchange_client(self) -> KrakenExchangeClient:
         """Create authenticated Kraken client.
