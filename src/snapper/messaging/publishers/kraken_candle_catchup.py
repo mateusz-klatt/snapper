@@ -296,6 +296,9 @@ class KrakenCandleCatchup:
         """
         next_pass = await self._sweep_pass()
         symbols = sorted(set(self._callbacks.symbols()))
+        if not symbols:
+            self._strategy_replay_minute = None
+            return
         remaining = dict.fromkeys(symbols)
         replay: deque[tuple[str, bool]] = deque()
         roster_step_due = True
@@ -304,9 +307,12 @@ class KrakenCandleCatchup:
             or replay
             or (not roster_step_due and self._strategy_replay_minute is not None)
         ) and self._callbacks.active():
+            minute = self._strategy_replay_minute
             if monotonic() >= next_pass:
                 next_pass = await self._sweep_pass()
-                if not self._callbacks.active():
+                if not self._callbacks.active() or (
+                    not (remaining or replay) and self._strategy_replay_minute != minute
+                ):
                     return
             strategy = self._strategy_priority(symbols)
             replay_due = self._strategy_replay_due()
@@ -326,12 +332,11 @@ class KrakenCandleCatchup:
                 await self._sweep_symbol(symbol, priority=symbol in strategy)
                 roster_step_due = False
             elif replay_due:
+                self._strategy_replay_minute = None
                 return
             else:
-                minute = self._strategy_replay_minute
                 await asyncio.sleep(self._policy.sweep_spacing_seconds)
-                if self._strategy_replay_minute != minute:
-                    return
+                roster_step_due = self._strategy_replay_minute != minute
 
     def _strategy_replay_due(self) -> bool:
         """Check that the interrupted minute is closed and the refresh has finished."""

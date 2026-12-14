@@ -1471,7 +1471,9 @@ move ahead of the remaining roster. A reconnect queues a paced replay whose
 requests cover the interrupted minute once it closes. Each pending replay
 can trigger one background cache refresh before the usual one-minute
 deadline. The sweep keeps moving while the minute is open, the refresh is in
-progress, or the cache is empty. A failed refresh keeps the previous cache.
+progress, or the cache is empty. An empty roster or a due replay with no
+eligible strategy symbols clears the pending replay, so the next break can
+refresh again. A failed refresh keeps the previous cache.
 A deferred or transiently failed replay request gets one paced retry after
 the first attempts. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same

@@ -2849,16 +2849,63 @@ async def test_replay_waits_for_pending_strategy_refresh_after_minute_close() ->
 
 
 @pytest.mark.asyncio
-async def test_break_while_waiting_at_end_of_roster_allows_followup_sweep() -> None:
+@pytest.mark.parametrize("empty_roster", [False, True])
+async def test_later_break_refreshes_after_empty_strategy_sweep(empty_roster: bool) -> None:
+    """A replay with no eligible symbols leaves the next break free to refresh.
+
+    Given: A break with an empty strategy cache and a roster that may also be empty.
+    When: The sweep ends, a strategy starts, and a second break arrives.
+    Then: The second break refreshes the cache and replays the newly learned symbol.
+    """
+    fixture = _Fixture()
+    fixture.symbols = [] if empty_roster else ["A"]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    subscribed: list[str] = []
+    cached: list[str] = []
+    refresh = MagicMock(side_effect=lambda: cached.extend(subscribed))
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: cached,
+        refresh_strategy=refresh,
+        clock=clock.fast_now,
+    )
+    fixture.client.get_closed_1m_candles.return_value = []
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=clock.pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        worker.request()
+        await worker.run_sweep()
+        refresh.assert_called_once_with()
+        fixture.client.get_closed_1m_candles.reset_mock()
+        fixture.symbols = ["A", "Z"]
+        subscribed.append("Z")
+        worker.request()
+        await worker.run_sweep()
+    assert refresh.call_count == 2
+    assert [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list] == [
+        "Z",
+        "Z",
+        "A",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_pass", [False, True])
+async def test_break_while_waiting_at_end_of_roster_allows_followup_sweep(
+    during_pass: bool,
+) -> None:
     """A later break hands a pending replay to the follow-up sweep.
 
     Given: The sweep has exhausted the roster and is waiting for the interrupted minute to close.
-    When: Another break interrupts the following minute.
+    When: Another break interrupts the following minute during pacing or a regular pass.
     Then: The follow-up sweep advances its roster promptly and replays after the later minute closes.
     """
     fixture = _Fixture()
     fixture.symbols = ["A", "Z"]
-    worker = fixture.worker()
+    worker = fixture.worker(CatchupPolicy(interval_seconds=30))
     clock = _SweepClock()
     worker._callbacks = replace(
         worker._callbacks, strategy_priority=lambda _symbols, _configured: ["Z"], clock=clock.now
@@ -2873,17 +2920,21 @@ async def test_break_while_waiting_at_end_of_roster_allows_followup_sweep() -> N
 
     async def pause(seconds: float) -> None:
         await clock.pause(seconds)
-        if clock.elapsed == 30:
+        if not during_pass and clock.elapsed == 30:
+            worker.request()
+
+    async def run_pass() -> None:
+        if during_pass and clock.elapsed == 30:
             worker.request()
 
     fixture.client.get_closed_1m_candles.side_effect = acquire
     with (
-        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch.object(worker, "run_pass", side_effect=run_pass),
         patch("asyncio.sleep", side_effect=pause),
         patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
     ):
         await worker.run_sweep()
-        assert clock.elapsed == 30
+        assert clock.elapsed == (33 if during_pass else 30)
         assert [symbol for symbol, _ in visited] == ["Z", "A"]
         await worker.run_sweep()
     assert [symbol for symbol, _ in visited] == ["Z", "A", "Z", "A", "Z"]
