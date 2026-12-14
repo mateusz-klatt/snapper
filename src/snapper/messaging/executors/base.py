@@ -6480,7 +6480,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._retry_pending_reconciliation_work()
 
         pending_at_snapshot = set(self.pending_orders)
-        exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+        try:
+            exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+        except Exception:
+            if isinstance(client, KrakenExchangeClient):
+                try:
+                    await self._verify_unresolved_dispatched(set(), venue_available=False)
+                except Exception:
+                    logger.exception("Cannot reconcile unsent Kraken orders during venue outage")
+            raise
         exchange_by_id = {o.id: o for o in exchange_orders}
 
         await self._resolve_ambiguous_reconciliation_batch(exchange_name)
@@ -7033,7 +7041,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"the venue shows its order OPEN — durable status restored to ACCEPTED"
         )
 
-    async def _verify_unresolved_dispatched(self, adopted: set[str]) -> None:
+    async def _verify_unresolved_dispatched(
+        self, adopted: set[str], *, venue_available: bool = True
+    ) -> None:
         """Venue-verify stale dispatched commands with no resolving evidence.
 
         The durable plane's work queue: active dispatched/
@@ -7049,6 +7059,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             adopted: Cids adopted earlier this cycle (skip — their
                 evidence row may not be visible to the query snapshot).
+            venue_available: False to process only wallet proof after an open-order outage.
         """
         if not isinstance(self.repository, SQLAlchemyRepository) or self.exchange_client is None:
             return
@@ -7084,7 +7095,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         rotated = candidates[start:] + candidates[:start]
         self._dispatched_rotation_offset = start + min(budget, len(rotated))
         for cmd in rotated[:budget]:
-            await self._verify_one_dispatched_command(cmd, allow_reject=allow_reject)
+            await self._verify_one_dispatched_command(
+                cmd, allow_reject=allow_reject, venue_available=venue_available
+            )
         if len(rotated) > budget:
             logger.info(
                 f"[{exchange_name}] Recon: {len(rotated) - budget} unresolved dispatched "
@@ -7092,7 +7105,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
 
     async def _verify_one_dispatched_command(
-        self, cmd: TradeCommandRow, *, allow_reject: bool = True
+        self, cmd: TradeCommandRow, *, allow_reject: bool = True, venue_available: bool = True
     ) -> None:
         """Resolve one evidence-less dispatched command against venue truth.
 
@@ -7118,14 +7131,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 a late frame arriving after the engine released intent
                 would place an untracked order. The caller derives the
                 sweep cutoff from the TTL for the same reason.
+            venue_available: Whether this pass may use venue evidence.
         """
-        await self._verify_dispatched_at_venue(cmd, allow_reject=allow_reject, count_absence=True)
+        await self._verify_dispatched_at_venue(
+            cmd, allow_reject=allow_reject, count_absence=True, venue_available=venue_available
+        )
 
     async def _verify_dispatched_at_venue(
-        self, cmd: TradeCommandRow, *, allow_reject: bool, count_absence: bool
+        self, cmd: TradeCommandRow, *, allow_reject: bool, count_absence: bool, venue_available: bool
     ) -> None:
         """Adopt positive evidence even when a missing order cannot count as absent."""
-        if self.exchange_client is None:
+        if not venue_available or self.exchange_client is None:
             return
         exchange_name = self._get_exchange_name()
         cid = cmd["client_order_id"]

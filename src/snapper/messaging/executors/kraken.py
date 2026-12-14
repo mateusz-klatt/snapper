@@ -117,7 +117,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             await asyncio.sleep(1)
 
     async def _verify_one_dispatched_command(
-        self, cmd: TradeCommandRow, *, allow_reject: bool = True
+        self, cmd: TradeCommandRow, *, allow_reject: bool = True, venue_available: bool = True
     ) -> None:
         """End a command that was never sent, or verify it against venue truth.
 
@@ -128,6 +128,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         Args:
             cmd: The unresolved dispatched command row.
             allow_reject: Whether venue absence alone may reject the command.
+            venue_available: Whether the open-order read succeeded this cycle.
         """
         state = await self._close_never_sent_command(cmd)
         count_absence = state is WalletDispatchState.CLAIM_EXPIRED
@@ -137,7 +138,10 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             await self._reject_never_sent_command(cmd)
             return
         await self._verify_dispatched_at_venue(
-            cmd, allow_reject=allow_reject, count_absence=count_absence
+            cmd,
+            allow_reject=allow_reject,
+            count_absence=count_absence,
+            venue_available=venue_available,
         )
 
     async def _close_never_sent_command(self, cmd: TradeCommandRow) -> WalletDispatchState:

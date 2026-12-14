@@ -107,3 +107,42 @@ async def test_unsent_conflicting_history_releases_only_capacity(
     lookup.assert_not_awaited()
     publish.assert_not_awaited()
     assert await wallet_case.primary.get_order_lifecycle_events([request.client_order_id]) == []
+
+
+async def test_open_orders_failure_still_retires_only_unsent_commands(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original outage visible and avoid negative venue evidence on that pass."""
+    await wallet_case.observation("0")
+    sent, lost = wallet_case.request(0.1), wallet_case.request(0.1)
+    await _dispatch(wallet_case, sent, 300, 290)
+    await _dispatch(wallet_case, lost, 300, 290)
+    await wallet_case.gate().submit(sent)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    outage = TimeoutError("open orders unavailable")
+    monkeypatch.setattr(wallet_case.client, "get_orders", AsyncMock(side_effect=outage))
+    with pytest.raises(TimeoutError) as caught:
+        await executor._reconcile_with_exchange_unlocked()
+    assert caught.value is outage
+    lookup.assert_not_awaited()
+    assert await wallet_case.facts(lost.client_order_id) == {"closed"}
+    assert await wallet_case.facts(sent.client_order_id) == {"started"}
+    publish.assert_awaited_once()
+    assert publish.await_args is not None
+    assert publish.await_args.args[0].client_order_id == lost.client_order_id
+    assert publish.await_args.args[1] == OrderEventEnum.REJECTED
+
+
+async def test_unsent_sweep_error_preserves_open_orders_failure(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report the original REST error even if the wallet sweep also fails."""
+    executor, _, _ = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    outage = TimeoutError("open orders unavailable")
+    sweep = AsyncMock(side_effect=RuntimeError("ledger failure"))
+    monkeypatch.setattr(wallet_case.client, "get_orders", AsyncMock(side_effect=outage))
+    monkeypatch.setattr(executor, "_verify_unresolved_dispatched", sweep)
+    with pytest.raises(TimeoutError) as caught:
+        await executor._reconcile_with_exchange_unlocked()
+    assert caught.value is outage
+    sweep.assert_awaited_once()
