@@ -2816,6 +2816,15 @@ class KrakenExchangeClient(ExchangeClientBase):
                 return self._wallet_order_report(txid, row)
         return None
 
+    def _wallet_currency_code(self, raw_asset: str) -> str | None:
+        """Reject empty components and extra suffixes before ccxt can truncate them."""
+        if not re.fullmatch(r"[^.\s]+(?:\.[^.\s]+)?", raw_asset):
+            return None
+        try:
+            return self._oneshot_currency_code(raw_asset)
+        except Exception:
+            return None
+
     async def read_wallet_spot_totals(self) -> WalletSpotTotals:
         """Read exact authenticated native balance totals.
 
@@ -2832,15 +2841,18 @@ class KrakenExchangeClient(ExchangeClientBase):
         held: dict[str, Decimal] = {}
         unresolved: dict[str, str] = {}
         for raw_asset, raw_amount in result.items():
-            asset = self._oneshot_currency_code(raw_asset) if raw_asset else "unnamed asset"
+            asset = self._wallet_currency_code(raw_asset)
             if asset in SETTLEMENT_CASH:
                 continue
             try:
                 amount = wallet_decimal(raw_amount)
             except (ValueError, ArithmeticError) as exc:
-                unresolved[asset] = str(exc)
+                unresolved[asset or raw_asset.strip() or "unnamed asset"] = str(exc)
                 continue
             if not amount:
+                continue
+            if not asset:
+                unresolved[raw_asset.strip() or "unnamed asset"] = "Invalid Kraken currency code"
                 continue
             if asset in held:
                 unresolved[asset] = "Kraken reports it under two names"

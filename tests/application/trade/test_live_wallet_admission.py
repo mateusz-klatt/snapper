@@ -3127,6 +3127,31 @@ async def test_native_wallet_rejects_unusable_balances(
         await wallet_case.command(wallet_case.request(0.1))
 
 
+@pytest.mark.parametrize("asset", ["EUR.", "XBT.", "EUR.HOLD.X", "", "  ", ".HOLD", " EUR"])
+@pytest.mark.parametrize("amount", ["1", "0.000"])
+async def test_malformed_spot_key_is_isolated(
+    wallet_case: WalletCase, asset: str, amount: str
+) -> None:
+    """Keep unrelated inventory usable without treating malformed cash as exempt."""
+    wallet_case.venue.balances = {"XXBT": "0.2", "EUR.HOLD": "10", asset: amount}
+    totals = await wallet_case.client.read_wallet_spot_totals()
+    assert totals.held == {"BTC": Decimal("0.2")}
+    name = asset.strip() or "unnamed asset"
+    assert totals.unresolved == ({name: "Invalid Kraken currency code"} if Decimal(amount) else {})
+
+
+async def test_spot_currency_decoder_failure_is_isolated(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contain a ccxt normalization exception to the affected nonzero balance."""
+    wallet_case.venue.balances = {"BROKEN": "1", "XXBT": "0.2"}
+    decoder = MagicMock(side_effect=[TypeError("cannot normalize"), "BTC"])
+    monkeypatch.setattr(wallet_case.client, "_oneshot_currency_code", decoder)
+    totals = await wallet_case.client.read_wallet_spot_totals()
+    assert totals.held == {"BTC": Decimal("0.2")}
+    assert totals.unresolved == {"BROKEN": "Invalid Kraken currency code"}
+
+
 @pytest.mark.parametrize("balances", [{"EUR.HOLD": "20"}, {"XBT": "0.000"}, {"KFEE": "0"}])
 async def test_cash_and_empty_balances_leave_buys_open(
     wallet_case: WalletCase, balances: dict[str, str]
