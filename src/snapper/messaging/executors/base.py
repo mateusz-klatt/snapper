@@ -719,6 +719,7 @@ def _closes_in_quote_fees(order: OrderRequestData, exchange_name: OrderExchange)
     return (
         exchange_name == ExchangeEnum.KRAKEN
         and order.side == TradeSideEnum.SELL
+        and order.leverage is None
         and order.strategy_id in ENGINE_ORDER_IDS
     )
 
@@ -824,6 +825,9 @@ class PendingOrderState:
         oneshot: Whether the order belongs to a one-shot journal. An unresolved
             Kraken lookup leaves this as None and uses exact fill deltas until
             the next lookup can classify the order.
+        unpublished_fees: Recorded Kraken fees by execution ID. A journal
+            lookup can recover between the durable write and a publish retry,
+            but both deliveries must agree with the recorded amount and asset.
     """
 
     request: OrderRequestData
@@ -849,6 +853,7 @@ class PendingOrderState:
     stream_terminal_pending: ExecutionUpdate | None = None
     stream_terminal_published: bool = False
     oneshot: bool | None = None
+    unpublished_fees: dict[str, tuple[float, str]] = field(default_factory=dict)
 
 
 def _ledger_boundary_mark(
@@ -8541,9 +8546,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> tuple[float, str]:
         """Resolve scalar fee amount and asset from execution data.
 
-        Priority: a single fee in ``quote_asset`` when one is given, then
+        Priority: a single finite fee in ``quote_asset`` when one is given, then
         fee_usd_equiv (USD, incl. negative rebates), then non-zero entries
-        from fees breakdown (native currency).
+        from fees breakdown (native currency). Only exact zeros can be
+        ignored when deciding whether the quote fee covers the whole charge.
 
         Args:
             execution: Execution update with optional fee fields.
@@ -8553,12 +8559,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             Tuple of (fee_amount, fee_asset). Zero fee returns (0.0, "").
         """
-        nonzero = [entry for entry in execution.fees or [] if abs(entry.quantity) > 1e-12]
-        first = next(iter(nonzero), None)
-        if first is not None and len(nonzero) == 1 and quote_asset and first.asset == quote_asset:
-            return first.quantity, quote_asset
+        if quote_asset:
+            match [entry for entry in execution.fees or [] if entry.quantity != 0]:
+                case [fee] if fee.asset == quote_asset and math.isfinite(fee.quantity):
+                    return fee.quantity, quote_asset
         if execution.fee_usd_equiv is not None and abs(execution.fee_usd_equiv) > 1e-12:
             return execution.fee_usd_equiv, "USD"
+        nonzero = [entry for entry in execution.fees or [] if abs(entry.quantity) > 1e-12]
+        first = next(iter(nonzero), None)
         if first is None:
             return 0.0, ""
         if len(nonzero) > 1:
@@ -8602,6 +8610,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             fee_asset = getattr(execution, "cum_fee_currency", None) or ""
             anchor = pending.last_published_fee.get(fee_asset, 0.0) if pending is not None else 0.0
             fee_amount = cum_fee - anchor
+        elif (
+            pending is not None
+            and execution.exec_id
+            and execution.exec_id in pending.unpublished_fees
+        ):
+            fee_amount, fee_asset = pending.unpublished_fees[execution.exec_id]
         else:
             books_quote_fee = (
                 exchange_name == ExchangeEnum.KRAKEN
@@ -9049,6 +9063,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if durable_holder is None or not accounting.is_fill_frame:
             return
         durable_holder.last_recorded_cum_qty = max(durable_holder.last_recorded_cum_qty, fill.size)
+        if (
+            fill.exchange == ExchangeEnum.KRAKEN
+            and fill.trade_id
+            and accounting.frame_cum_fee is None
+            and accounting.durable_size > 0
+        ):
+            durable_holder.unpublished_fees[fill.trade_id] = (
+                accounting.durable_fee,
+                fill.fee_asset,
+            )
         if accounting.frame_cum_fee is not None:
             durable_holder.last_recorded_fee[accounting.frame_cum_fee_asset] = (
                 accounting.frame_cum_fee
@@ -9070,6 +9094,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if committed is None or not accounting.is_fill_frame:
             return
         committed.last_seen_cum_qty = max(committed.last_seen_cum_qty, fill.size)
+        if fill.trade_id:
+            committed.unpublished_fees.pop(fill.trade_id, None)
         if accounting.frame_cum_fee is not None:
             committed.last_published_fee[accounting.frame_cum_fee_asset] = accounting.frame_cum_fee
         elif fill.fee:

@@ -7,6 +7,7 @@ import time as time_module
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -368,6 +369,7 @@ class _IntentMaterial(TypedDict, total=False):
     quantity: float
     price: float | None
     stop_price: float | None
+    leverage: int
     origin: str
 
 
@@ -595,6 +597,7 @@ async def test_execute_live_order_tracks_pending(monkeypatch: pytest.MonkeyPatch
     [
         ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "market"}, True),
         ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "limit"}, True),
+        ("kraken", {"side": "sell", "strategy_id": "engine-sell", "leverage": 3}, False),
         ("kraken", {"side": "buy", "strategy_id": "engine-buy", "order_type": "market"}, False),
         ("kraken", {"side": "sell", "strategy_id": "manual", "order_type": "market"}, False),
         ("kraken", {"side": "sell", "strategy_id": "take_profit", "order_type": "limit"}, False),
@@ -608,7 +611,7 @@ async def test_only_engine_sells_on_kraken_ask_for_quote_fees(
 
     Given: An order by the engine, the owner or a plan on one venue,
     When: It is submitted,
-    Then: Only an engine sell on Kraken prefers quote fees, and it is not
+    Then: Only an engine spot sell on Kraken prefers quote fees, and it is not
         mistaken for a one-shot order.
     """
     ex: Any = MergedDummyExecutor()
@@ -7486,6 +7489,11 @@ def test_resolve_fee_zero_usd_equiv_falls_through() -> None:
         None,
         [ExecutionFeeBreakdown(asset="", quantity=0.4)],
         [ExecutionFeeBreakdown(asset="BTC", quantity=0.01)],
+        [ExecutionFeeBreakdown(asset="EUR", quantity=float("1e309"))],
+        [
+            ExecutionFeeBreakdown(asset="EUR", quantity=0.4),
+            ExecutionFeeBreakdown(asset="BTC", quantity=1e-12),
+        ],
         [
             ExecutionFeeBreakdown(asset="EUR", quantity=0.4),
             ExecutionFeeBreakdown(asset="BTC", quantity=0.01),
@@ -7497,7 +7505,7 @@ def test_fee_outside_the_quote_asset_keeps_the_usd_equivalent(
 ) -> None:
     """Only a lone quote fee replaces the USD equivalent.
 
-    Given: A missing, unnamed, base-asset or split fee with a USD equivalent,
+    Given: A missing, unnamed, base-asset, non-finite or split fee with a USD equivalent,
     When: A quote fee is preferred,
     Then: The signed USD equivalent is booked, because it covers the whole fee.
     """
@@ -7505,6 +7513,24 @@ def test_fee_outside_the_quote_asset_keeps_the_usd_equivalent(
     assert base_module.ExchangeExecutorService._resolve_fee(execution, quote_asset="EUR") == (
         -0.44,
         "USD",
+    )
+
+
+def test_single_tiny_quote_fee_ignores_only_exact_zeros() -> None:
+    """Keep the exact quote charge even at the fallback threshold.
+
+    Given: A tiny EUR fee alongside a zero BTC entry,
+    When: The executor checks for split fees,
+    Then: The sole nonzero charge is booked in EUR.
+    """
+    execution = _kraken_fee_stream(make_order(instrument="BTC-EUR"))
+    execution.fees = [
+        ExecutionFeeBreakdown(asset="BTC", quantity=0.0),
+        ExecutionFeeBreakdown(asset="EUR", quantity=1e-12),
+    ]
+    assert base_module.ExchangeExecutorService._resolve_fee(execution, quote_asset="EUR") == (
+        1e-12,
+        "EUR",
     )
 
 
@@ -10402,6 +10428,46 @@ def _kraken_fee_executor(
     executor._publish_execution = published
     executor._record_venue_event = recorded
     return executor, pending, published, recorded
+
+
+@pytest.mark.asyncio
+async def test_kraken_redelivery_keeps_recorded_fee_after_lookup_recovers() -> None:
+    """A recovered classification must not change the fee matching a durable fill.
+
+    Given: The journal lookup fails and P1 is recorded in USD,
+    When: Publication fails and the next lookup identifies an ordinary order,
+    Then: Redelivered P1 publishes the original USD fee and only P2 uses EUR.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    pending.recovered = True
+    pending.oneshot = None
+    executor.repository = MagicMock(spec=SQLAlchemyRepository)
+    published.side_effect = [False, True, True]
+    first = replace(_kraken_fee_stream(order), exec_id="P1", fee_usd_equiv=0.44)
+    with patch.object(
+        base_module, "is_oneshot_client", side_effect=[RuntimeError(), False]
+    ) as lookup:
+        await executor._process_execution(first)
+        assert pending.oneshot is None
+        recorded.assert_awaited_once()
+        row = cast(RecordVenueEventParams, recorded.await_args_list[0].args[0])
+        assert (row["exec_id"], row["fee"], row["fee_asset"]) == ("P1", 0.44, "USD")
+        published.assert_awaited_once()
+        assert pending.last_seen_cum_qty == 0.0
+        await executor._process_execution(replace(first))
+        assert lookup.await_count == 2
+        assert pending.oneshot is False
+
+    recorded.assert_awaited_once()
+    assert published.await_count == 2
+    retry = cast(ExecutionData, published.await_args_list[1].args[1])
+    assert (retry.trade_id, retry.fee, retry.fee_asset) == ("P1", row["fee"], row["fee_asset"])
+    assert pending.last_published_fee == pending.last_recorded_fee == {"USD": 0.44}
+    second = replace(_kraken_fee_stream(order), exec_id="P2", cum_qty=0.8)
+    await executor._process_execution(second)
+    later = cast(ExecutionData, published.await_args_list[2].args[1])
+    assert (later.trade_id, later.fee, later.fee_asset) == ("P2", 0.4, "EUR")
 
 
 async def _restart_kraken_fee_executor(
