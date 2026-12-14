@@ -1,5 +1,6 @@
 """Tests for protective plan retries on retryable live halt refusals."""
 
+from asyncio import CancelledError
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
@@ -37,6 +38,7 @@ from snapper.data.models import Instrument
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import TradeCommand
@@ -247,6 +249,94 @@ def _build_service(repo: SQLAlchemyRepository) -> PlanExecutorService:
         mock_settings.return_value.plan_recovery_auto_settle_enabled = False
         service = PlanExecutorService(caps_enforcer=enforcer)
     return service
+
+
+@pytest.mark.parametrize("mismatch", ["key", "instrument", "wallet"])
+async def test_restart_ignores_unrelated_protective_command(
+    plan_halt_repo: SQLAlchemyRepository, mismatch: str
+) -> None:
+    """Keep an armed plan separate from another command with an incomplete match.
+
+    Given: A command references the plan but differs in its key, market or wallet.
+    When: A fresh executor restores protective plans.
+    Then: The unproven child is neither registered nor used to activate the plan.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    other = halt_order("unrelated", leverage=2)
+    other.strategy_id = "bracket"
+    other.plan_public_id = plan_id
+    other.reduce_only = True
+    other.idempotency_key = f"{plan_id}:1" if mismatch == "key" else f"{plan_id}:0"
+    if mismatch == "instrument":
+        other.instrument = "ETH-USD"
+    if mismatch == "wallet":
+        other.wallet_public_id = str(uuid7())
+    await add_rows(plan_halt_repo, other)
+    restarted = _build_service(plan_halt_repo)
+    await restarted._recover_plans()
+    assert restarted.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+    assert "unrelated" not in restarted._client_order_id_index
+    assert "child_client_order_ids" not in restarted.plans[plan_id]["params"]
+
+
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+@pytest.mark.parametrize(
+    ("interrupted", "before"),
+    [
+        ("_transition_plan", ExecutionPlanStatusEnum.ARMED),
+        ("_record_emitted_children", ExecutionPlanStatusEnum.ACTIVE),
+    ],
+)
+async def test_restart_recovers_committed_protective_child(
+    plan_halt_repo: SQLAlchemyRepository,
+    plan_type: str,
+    interrupted: str,
+    before: ExecutionPlanStatusEnum,
+) -> None:
+    """Reconnect the committed child without issuing another close.
+
+    Given: The outbox command committed before activation or before child linkage.
+    When: A fresh executor recovers and receives another breach tick.
+    Then: The original client id owns one reservation and one command, and the plan is active.
+    """
+    repo = plan_halt_repo
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type)
+    await stop(repo)
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    with (
+        patch.object(service, interrupted, side_effect=CancelledError),
+        pytest.raises(CancelledError),
+    ):
+        await service._handle_tick(topic, _tick(94, datetime.now(UTC)))
+    stored = await repo.get_execution_plan(plan_id, as_of=None)
+    assert stored is not None and stored["status"] == before
+    assert "child_client_order_ids" not in stored["params"]
+    (original,) = await _plan_commands(repo, plan_id)
+    assert original.idempotency_key == f"{plan_id}:0"
+    restarted = _build_service(repo)
+    with patch.object(
+        restarted, "_emit_trade_command", wraps=restarted._emit_trade_command
+    ) as emit:
+        await restarted._recover_plans()
+        await restarted._handle_tick(topic, _tick(93, datetime.now(UTC)))
+        emit.assert_not_awaited()
+    recovered = await repo.get_execution_plan(plan_id, as_of=None)
+    assert recovered is not None and recovered["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert recovered["params"]["child_client_order_ids"] == [original.client_order_id]
+    assert restarted._client_order_id_index[original.client_order_id] == plan_id
+    assert [
+        (row.public_id, row.client_order_id) for row in await _plan_commands(repo, plan_id)
+    ] == [(original.public_id, original.client_order_id)]
+    async with repo.session() as session:
+        assert list(await session.scalars(select(LiveWalletReservation.client_id))) == [
+            original.client_order_id
+        ]
+    again = _build_service(repo)
+    await again._recover_plans()
+    assert again._client_order_id_index[original.client_order_id] == plan_id
+    assert await repo.get_execution_plan(plan_id, as_of=None) == recovered
 
 
 @pytest.mark.asyncio

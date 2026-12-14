@@ -66,6 +66,8 @@ from snapper.core.types import OrderEventEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.protective_plan_recovery import plan_command_key
+from snapper.data.protective_plan_recovery import recover_protective_children
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import ExecutionPlanDecisionInsertRow
@@ -473,6 +475,26 @@ class PlanExecutorService(RegisterableProcess):
                 outbox=public_id,
             )
 
+    async def _load_recoverable_plans(self) -> list[ExecutionPlanRow]:
+        """Restore committed protective children before settlement and tick registration."""
+        rows = await self.repository.get_active_execution_plans()
+        missing = [
+            row["public_id"]
+            for row in rows
+            if self._is_protective_plan(row)
+            and row["status"] in (ExecutionPlanStatusEnum.ARMED, ExecutionPlanStatusEnum.ACTIVE)
+            and not self._extract_child_ids(row["params"])
+        ]
+        if missing and isinstance(self.repository, SQLAlchemyRepository):
+            if await recover_protective_children(
+                self.repository,
+                missing,
+                self.tracker.session_id,
+                lambda: self.tracker.next_sequence("plan_transitions"),
+            ):
+                return await self.repository.get_active_execution_plans()
+        return rows
+
     async def _recover_plans(self) -> None:
         """Load all actionable plans from DB and instantiate evaluators.
 
@@ -490,7 +512,7 @@ class PlanExecutorService(RegisterableProcess):
         N+1 that previously dominated startup latency for operators
         with 100+ active plans.
         """
-        rows = await self.repository.get_active_execution_plans()
+        rows = await self._load_recoverable_plans()
         unsettled_rows: list[ExecutionPlanRow] = []
         for row in rows:
             plan_type = row["plan_type"]
@@ -1285,7 +1307,7 @@ class PlanExecutorService(RegisterableProcess):
             user_public_id=None,
             plan_public_id=plan["public_id"],
             exchange_order_id=None,
-            idempotency_key=f"{plan['public_id']}:{idx}",
+            idempotency_key=plan_command_key(plan["public_id"], idx),
             supersedes_command_id=None,
             source_surface="strategy",
         )
@@ -1506,7 +1528,7 @@ class PlanExecutorService(RegisterableProcess):
                 )
             return
         if child_ids:
-            await self._record_emitted_children(plan, child_ids, now)
+            await self._record_emitted_children(plan, child_ids, datetime.now(UTC))
 
     async def _prepare_plan_for_dispatch(
         self,

@@ -1289,6 +1289,11 @@ the stop is breached. Attach a trailing stop to an open
 
 ### Interaction with brackets
 
+On restart, the plan executor checks for a committed closing command before
+evaluating another tick. If a bracket or trailing stop lost its child link
+during a crash, recovery restores the original client order ID and activates
+the plan in one database revision. Recovery does not enqueue a second close.
+
 A position cycle may carry both a `bracket` and a `trailing_stop`
 plan at the same time (the two partial unique indexes are disjoint
 per `plan_type`). Whichever fires first closes the cycle; the other
