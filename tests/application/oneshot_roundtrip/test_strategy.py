@@ -507,7 +507,7 @@ async def test_live_tick_ask_propagates_and_blocks_underfunded_claim(
     async with repo.session() as session:
         account = await session.scalar(select(VenueAccountState))
         assert account is not None
-        account.balances_json = '[{"currency":"EUR","total":4.867392,"free":4.867392,"free_decimal":"4.867392","used":0}]'
+        account.balances_json = '[{"currency":"EUR","total":4.886784,"free":4.886784,"free_decimal":"4.886784","used":0}]'
         await session.commit()
     strategy = _strategy(monkeypatch)
     _bind(monkeypatch, repo)
