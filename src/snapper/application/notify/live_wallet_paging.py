@@ -25,13 +25,69 @@ LIVE_WALLET_SAFETY_TOPIC = "bus.live_wallet_safety"
 LIVE_WALLET_PAGE_PREFIX = "live_wallet_"
 
 
+type LiveWalletSafetyKind = Literal[
+    "credential_changed",
+    "unstored_order_id",
+    "unreserved_command",
+    "conflicting_material",
+]
+
+
 class LiveWalletSafetyPage(StrictDataSchema[Literal["live_wallet_safety"]]):
-    """Internal notice of a stale credential or an unstored Kraken order ID."""
+    """Internal notice of a wallet safety condition requiring operator attention."""
 
     type: Literal["live_wallet_safety"] = "live_wallet_safety"
     wallet_public_id: str
     revision: str
     client_order_id: str | None = None
+    issue_kind: LiveWalletSafetyKind | None = None
+
+
+def _describe_wallet_safety_notice(
+    notice: LiveWalletSafetyPage,
+) -> tuple[AlertType, str, str, str, JsonObject]:
+    """Select alert type, copy, dedup key and payload for one live wallet safety page."""
+    wallet = notice.wallet_public_id
+    client_id = notice.client_order_id
+    payload: JsonObject = {"live_wallet_public_id": wallet, "body_suppressed": False}
+    if client_id is None:
+        return (
+            "critical_system_error",
+            "Kraken wallet credential changed",
+            f"Restart the Kraken executor for wallet {wallet} before it can trade or settle.",
+            f"{LIVE_WALLET_PAGE_PREFIX}credential.{wallet}.{notice.revision}",
+            payload,
+        )
+    payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
+    if notice.issue_kind == "unreserved_command":
+        return (
+            "order_unknown",
+            "Unreserved Kraken command requires review",
+            (
+                f"Dispatched Kraken order {client_id} has no wallet reservation and cannot be"
+                " auto-rejected. Verify Kraken state and reconcile it manually."
+            ),
+            f"{LIVE_WALLET_PAGE_PREFIX}unreserved.{wallet}.{client_id}",
+            payload,
+        )
+    if notice.issue_kind == "conflicting_material":
+        return (
+            "order_unknown",
+            "Kraken command material conflict requires review",
+            (
+                f"Unsent Kraken order {client_id} released its wallet capacity, but conflicting"
+                " durable command material blocked automatic rejection."
+            ),
+            f"{LIVE_WALLET_PAGE_PREFIX}material_conflict.{wallet}.{client_id}",
+            payload,
+        )
+    return (
+        "order_unknown",
+        "Kraken order ID could not be stored",
+        f"Kraken accepted order {client_id}, but Snapper could not store its Kraken order ID.",
+        f"{LIVE_WALLET_PAGE_PREFIX}order_id.{client_id}",
+        payload,
+    )
 
 
 async def build_wallet_safety_alert_rows(
@@ -46,22 +102,7 @@ async def build_wallet_safety_alert_rows(
     Returns:
         One candidate alert per operator with system-status permission.
     """
-    wallet = notice.wallet_public_id
-    client_id = notice.client_order_id
-    payload: JsonObject = {"live_wallet_public_id": wallet, "body_suppressed": False}
-    if client_id is None:
-        title = "Kraken wallet credential changed"
-        body = f"Restart the Kraken executor for wallet {wallet} before it can trade or settle."
-        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}credential.{wallet}.{notice.revision}"
-        alert_type: AlertType = "critical_system_error"
-    else:
-        title = "Kraken order ID could not be stored"
-        body = (
-            f"Kraken accepted order {client_id}, but Snapper could not store its Kraken order ID."
-        )
-        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}order_id.{client_id}"
-        alert_type = "order_unknown"
-        payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
+    alert_type, title, body, dedup_key, payload = _describe_wallet_safety_notice(notice)
     return [
         AlertEventInsertRow(
             user_public_id=user_id,

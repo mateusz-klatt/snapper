@@ -891,17 +891,40 @@ before anything is sent, so the order provably never left. Once the command is
 older than 120 s and twice the TTL, counted from its dispatch, the executor
 closes the reservation without a venue lookup, even when the open-order read
 fails or the TTL is disabled. Rejection still requires proof of the command's
-identity, unchanged history and executor scope. A conflict leaves the command
-unresolved while returning its capacity. A proven rejection carries the error
-`dispatched command was never sent to the venue`. A frame that arrives later
-finds the reservation closed and is dropped before a venue lookup or a
-`submitted` event. A command still in `created` belongs to the outbox and
-keeps its reservation.
+identity, unchanged history and executor scope. A conflict leaves the command unresolved while returning its capacity, pages
+operators once (`live_wallet_material_conflict.<wallet>.<client_order_id>`),
+and skips repeated rechecks until the command is retired manually. A proven
+rejection carries the error `dispatched command was never sent to the venue`. A
+frame that arrives later finds the reservation closed and is dropped before a
+venue lookup or a `submitted` event. A command still in `created` belongs to the
+outbox and keeps its reservation.
 
 For claimed Kraken Spot orders the executor counts absences only after the send
 deadline plus the configured settlement delay, and only without evidence of
 acceptance. A young dispatch or unavailable ledger cannot contribute an
 absence. An order found at the venue can still be adopted.
+
+A dispatched Kraken Spot create/submit command that has **no** row in
+`live_wallet_reservations` (for example, a legacy row left over from before live
+wallet reservations were enabled) cannot auto-reject on venue absence. The
+executor logs a `CRITICAL` message once, sends a safety-critical
+`order_unknown` page (`live_wallet_unreserved.<wallet>.<client_order_id>`), and
+continues checking Kraken for positive adoption. Manual cleanup for an
+unreserved or conflicting-material command:
+
+1. Check Kraken directly (open orders and closed orders by `cl_ord_id` equal to
+    the command's `client_order_id`) to confirm whether Kraken ever accepted or
+    filled the order.
+2. If Kraken lists the order, let the executor adopt it on the next cycle (or
+    reconcile its fills and status directly on Kraken).
+3. If Kraken confirms the order does not exist, inspect the `trade_commands`
+    revision history and `venue_events`, stop the wallet's executor (or set
+    `live_trading_mode=halted`), and retire the stuck `trade_commands` row by
+    appending a terminal SCD2 successor revision (`status='failed'`,
+    `terminal_at` set, and an operator-verified `last_error` via
+    `SQLAlchemyRepository.update_trade_command_status` — never edit historical
+    SCD2 rows in place and never inject synthetic acceptance or fill rows into
+    `venue_events`), then restart the executor.
 
 When live Kraken Spot buys are refused with `live_wallet_exposure_unverifiable`,
 look for `Live wallet refuses an order` in the log. It names the balance that

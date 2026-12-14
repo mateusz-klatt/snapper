@@ -9,6 +9,7 @@ from datetime import UTC
 from datetime import datetime
 from enum import Enum
 from enum import auto
+from typing import Literal
 from uuid import UUID
 
 import ccxt
@@ -53,6 +54,7 @@ class WalletDispatchState(Enum):
     UNSENT = auto()
     CLAIM_PROTECTED = auto()
     CLAIM_EXPIRED = auto()
+    UNRESERVED = auto()
     UNAVAILABLE = auto()
 
 
@@ -60,11 +62,20 @@ class WalletReleaseRefusedError(Exception):
     """An operator release cannot proceed on the current evidence."""
 
 
+type WalletSafetyKind = Literal[
+    "credential_changed",
+    "unstored_order_id",
+    "unreserved_command",
+    "conflicting_material",
+]
+
+
 @dataclass(frozen=True)
 class WalletSafetyIssue:
-    """A credential mismatch or an order whose venue ID could not be stored."""
+    """One live wallet condition that requires operator attention."""
 
     client_id: str | None = None
+    kind: WalletSafetyKind | None = None
 
 
 @dataclass(frozen=True)
@@ -249,7 +260,7 @@ class KrakenWalletAdmission:
         """Classify a send claim inside the wallet fence before reading the account."""
         send = await store.send_claim(client_id)
         if send is None:
-            return WalletDispatchState.UNAVAILABLE, None
+            return WalletDispatchState.UNRESERVED, None
         earliest = send.deadline + await store.settlement_delay()
         if datetime.now(UTC) < earliest or await store.has_acceptance(client_id):
             return WalletDispatchState.CLAIM_PROTECTED, None

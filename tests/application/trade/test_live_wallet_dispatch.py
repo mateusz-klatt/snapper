@@ -10,10 +10,14 @@ from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
+from loguru import logger
 from sqlalchemy import delete
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
+from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
+from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
@@ -22,6 +26,7 @@ from snapper.application.trade.live_wallet_reconciliation import WalletDispatchS
 from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import AlertEvent
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -30,6 +35,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
@@ -680,6 +686,148 @@ async def test_ambiguous_submit_still_adopts_found_kraken_order_before_expiry(
 
     assert await executor._verify_ambiguous_submit(order, pending, None) is True
     adopt.assert_awaited_once_with(order, pending, snapshot)
+
+
+def _wire_safety_sidecar(
+    wallet_case: WalletCase,
+    executor: wallet_tests.KrakenOrderExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], AsyncMock]:
+    """Connect executor safety pages directly to a real NotifySidecar in memory."""
+    recipients = [str(uuid7()), str(uuid7())]
+    monkeypatch.setattr(
+        wallet_case.primary,
+        "list_users_with_permission",
+        AsyncMock(return_value=recipients),
+    )
+    tracker = SequenceTracker()
+    sidecar = NotifySidecar(
+        MagicMock(),
+        wallet_case.primary,
+        None,
+        "",
+        tracker,
+        MagicMock(send=AsyncMock(), tracker=tracker),
+    )
+
+    async def forward(topic: str, notice: LiveWalletSafetyPage, *, flags: int) -> None:
+        """Deliver each published safety notice to the sidecar."""
+        del flags
+        await sidecar._dispatch(topic, notice.publish_to(topic), datetime.now(UTC))
+
+    send = AsyncMock(side_effect=forward)
+    executor.msg_publisher = MagicMock(tracker=SequenceTracker(), send=send)
+    return recipients, send
+
+
+async def test_unreserved_kraken_command_logs_critical_and_pages(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Escalate an unreserved dispatched Kraken command at CRITICAL level and page operators.
+
+    Given: An old dispatched Kraken command with no live_wallet_reservations row.
+    When: Two reconciliation cycles run while venue lookup returns None.
+    Then: The first cycle logs CRITICAL once, operators receive one safety-critical
+        alert per recipient, and venue lookups still run without counting absence.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    async with wallet_case.primary.session() as session:
+        await session.execute(delete(LiveWalletReservation))
+        await session.commit()
+
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    lookup.side_effect = None
+    lookup.return_value = None
+    recipients, page_send = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
+
+    critical_lines: list[str] = []
+    sink = logger.add(critical_lines.append, format="{message}", level="CRITICAL")
+    try:
+        await executor._verify_unresolved_dispatched(set())
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+        await executor._verify_unresolved_dispatched(set())
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    finally:
+        logger.remove(sink)
+
+    assert len(critical_lines) == 1
+    assert request.client_order_id in critical_lines[0]
+    assert lookup.await_count == 2
+    publish.assert_not_awaited()
+    assert request.client_order_id not in executor._dispatched_absence_counts
+    assert page_send.await_count == 2
+    topic, notice = page_send.await_args.args
+    assert topic == LIVE_WALLET_SAFETY_TOPIC
+    assert notice.client_order_id == request.client_order_id
+    async with wallet_case.primary.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    assert len(alerts) == len(recipients)
+    assert {alert.user_public_id for alert in alerts} == set(recipients)
+    assert all(alert.is_safety_critical for alert in alerts)
+    assert all("no wallet reservation" in alert.body for alert in alerts)
+
+
+async def test_conflicting_material_command_pages_once_and_stops_rechecking(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Page once for a conflicting-material command instead of rechecking every cycle.
+
+    Given: An unsent Kraken command whose durable history has conflicting post_only
+        revisions.
+    When: Two dispatch-sweep cycles run, and ``_reject_if_stale`` also sees a stale
+        copy of the same command.
+    Then: Capacity closes on the first cycle, operators receive one safety-critical
+        page, and later cycles skip re-evaluating the conflicting command.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    async with wallet_case.primary.session() as session:
+        current = (await session.scalars(select(TradeCommand))).one()
+        history = wallet_case.command_row(request)
+        history["timestamp"] = current.timestamp - timedelta(seconds=1)
+        history["post_only"] = True
+        history["user_public_id"] = current.user_public_id
+        history["created_at"] = current.created_at
+        history["correlation_id"] = current.correlation_id
+        session.add(
+            TradeCommand(**history, public_id=current.public_id, known_to=current.timestamp)
+        )
+        await session.commit()
+
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    recipients, page_send = _wire_safety_sidecar(wallet_case, executor, monkeypatch)
+    material_check = AsyncMock(wraps=executor._refuse_inconsistent_command_material)
+    monkeypatch.setattr(executor, "_refuse_inconsistent_command_material", material_check)
+
+    await executor._verify_unresolved_dispatched(set())
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    await executor._verify_unresolved_dispatched(set())
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+
+    assert await wallet_case.facts(request.client_order_id) == {"closed"}
+    lookup.assert_not_awaited()
+    publish.assert_not_awaited()
+    material_check.assert_awaited_once()
+    assert page_send.await_count == 1
+    assert await executor._reject_if_stale(order) is True
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    assert page_send.await_count == 1
+
+    async with wallet_case.primary.session() as session:
+        alerts = list(await session.scalars(select(AlertEvent)))
+    assert len(alerts) == len(recipients)
+    assert {alert.user_public_id for alert in alerts} == set(recipients)
+    assert all(alert.is_safety_critical for alert in alerts)
+    assert all("conflicting" in alert.body.lower() for alert in alerts)
 
 
 @pytest.mark.parametrize("case", ["ttl_disabled", "fresh", "unbound", "close_error", "conflict"])

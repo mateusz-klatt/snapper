@@ -34,6 +34,7 @@ from loguru import logger
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
@@ -166,6 +167,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         if not await self._close_stale_unsent(order.client_order_id):
             return True
         if await self._refuse_inconsistent_command_material(order):
+            self._note_material_conflict(order.client_order_id)
             return True
         await self._publish_and_record_unsent_rejection(
             order, f"stale command: age {age_s:.1f}s exceeds dispatch TTL {ttl:.1f}s"
@@ -228,19 +230,43 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             allow_reject: Whether venue absence alone may reject the command.
             venue_available: Whether the open-order read succeeded this cycle.
         """
+        client_id = cmd["client_order_id"]
+        if client_id in self._material_conflict_paged:
+            return
         state = await self._close_never_sent_command(cmd)
         count_absence = state is WalletDispatchState.CLAIM_EXPIRED
         if not count_absence:
-            self._dispatched_absence_counts.pop(cmd["client_order_id"], None)
+            self._dispatched_absence_counts.pop(client_id, None)
         if state is WalletDispatchState.UNSENT:
             await self._reject_never_sent_command(cmd)
             return
+        if state is WalletDispatchState.UNRESERVED:
+            self._report_unreserved_command(client_id)
         await self._verify_dispatched_at_venue(
             cmd,
             allow_reject=allow_reject,
             count_absence=count_absence,
             venue_available=venue_available,
         )
+
+    def _report_unreserved_command(self, client_id: str) -> None:
+        """Log CRITICAL once and page operators for an unreserved Kraken command."""
+        if client_id not in self._unreserved_commands_reported:
+            self._unreserved_commands_reported.add(client_id)
+            logger.critical(
+                "Dispatched Kraken command {} has no wallet reservation; venue absence"
+                " cannot auto-reject it. Verify Kraken state and reconcile it manually.",
+                client_id,
+            )
+        self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, kind="unreserved_command"))
+
+    def _note_material_conflict(self, client_id: str) -> None:
+        """Page once and stop rechecking an unsent command whose material conflicts."""
+        if client_id not in self._material_conflict_paged:
+            self._material_conflict_paged.add(client_id)
+            self._schedule_wallet_safety_page(
+                WalletSafetyIssue(client_id, kind="conflicting_material")
+            )
 
     async def _close_never_sent_command(self, cmd: TradeCommandRow) -> WalletDispatchState:
         """Close the wallet reservation of a command that was never sent.
@@ -282,7 +308,10 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         exchange_name = self._get_exchange_name()
         client_id = cmd["client_order_id"]
         order = self._reconstruct_dispatched_order(cmd, client_id, exchange_name)
-        if order is None or await self._refuse_inconsistent_command_material(order):
+        if order is None:
+            return
+        if await self._refuse_inconsistent_command_material(order):
+            self._note_material_conflict(client_id)
             return
         await self._publish_and_record_unsent_rejection(order, _NEVER_SENT_ERROR)
 
