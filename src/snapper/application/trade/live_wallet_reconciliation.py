@@ -219,6 +219,29 @@ class KrakenWalletAdmission:
             return state
         return await self._verify_claim_account(account_id)
 
+    async def claim_allows_absence(self, client_id: str) -> bool:
+        """Report whether a claimed order may count venue absence now.
+
+        Never closes a reservation; used before counting absence for a parked
+        ambiguous submit.
+
+        Args:
+            client_id: Client order ID of the claimed ambiguous submit.
+
+        Returns:
+            True only when the claim is expired, unacknowledged, and belongs to
+            this client's current Kraken account.
+        """
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            try:
+                store = await self._open_current(session)
+            except WalletCredentialChangedError:
+                return False
+            _, account_id = await self._expired_claim_account(store, client_id)
+        if account_id is None:
+            return False
+        return await self._verify_claim_account(account_id) is WalletDispatchState.CLAIM_EXPIRED
+
     @staticmethod
     async def _expired_claim_account(
         store: LiveWalletStore, client_id: str

@@ -3320,6 +3320,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         if self.exchange_client is None:
             return False
+        count_absence = await self._can_count_ambiguous_absence(order)
         not_found_streak = 0
         for delay_s in self._ambiguous_verify_delays(error):
             await asyncio.sleep(delay_s)
@@ -3348,10 +3349,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 await self._adopt_found_order(order, pending, snapshot)
                 return True
+            if not count_absence:
+                continue
             not_found_streak += 1
             if not_found_streak >= 2:
                 return await self._reject_verified_absent_order(order, error)
         return False
+
+    async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
+        """Return whether consecutive venue absences may reject an ambiguous submit now."""
+        del order
+        return True
 
     async def _reject_verified_absent_order(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError | None

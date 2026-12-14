@@ -24,6 +24,12 @@ from snapper.core.types import OrderEventEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.messaging.executors.base import PendingOrderState
 from tests.application.trade import test_live_wallet_admission as wallet_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
@@ -521,6 +527,159 @@ async def test_mock_client_kraken_executor_delegates_process_and_stale_to_super(
     await executor._process_order(order)
     mock_client.find_order_by_client_id.assert_awaited_once()
     assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+
+
+async def test_ambiguous_submit_holds_kraken_absence_until_claim_expires(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep ambiguous-submit verification from rejecting a claimed Kraken order early.
+
+    Given: A claimed Kraken order whose submit failed ambiguously and whose venue
+        lookups return None.
+    When: ``_verify_ambiguous_submit`` runs immediately, while still within deadline
+        plus settlement delay, and then again after the claim expires.
+    Then: Absence is ignored before expiry (allowing positive adoption meanwhile) and
+        only rejects once the claim reaches CLAIM_EXPIRED.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 10, 5)
+    wallet_case.venue.create_order.side_effect = AmbiguousOrderSubmitError(
+        request.client_order_id, request.symbol, "response lost"
+    )
+    with pytest.raises(AmbiguousOrderSubmitError):
+        await wallet_case.gate().submit(request)
+    deadline = wallet_case.venue.sent().venue_deadline
+    assert deadline is not None
+
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    monkeypatch.setattr("snapper.messaging.executors.base.asyncio.sleep", AsyncMock())
+    lookup.side_effect = None
+    lookup.return_value = None
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    executor.pending_orders[order.client_order_id] = pending
+
+    error = AmbiguousOrderSubmitError(
+        request.client_order_id, request.symbol, "venue error", venue_answered=True
+    )
+    assert await executor._verify_ambiguous_submit(order, pending, error) is False
+    publish.assert_not_awaited()
+    assert order.client_order_id in executor.pending_orders
+
+    _Clock.offset = deadline + timedelta(seconds=61) - datetime.now(UTC)
+    assert await executor._verify_ambiguous_submit(order, pending, None) is True
+    assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.parametrize("case", ["unbound", "rotated", "other_account", "ledger_error", "mock"])
+async def test_ambiguous_submit_absence_gate_cases(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Verify every fail-closed and non-wallet branch of Kraken's ambiguous absence gate.
+
+    Given: An expired claimed Kraken order.
+    When: ``_verify_ambiguous_submit`` runs with a missing credential, rotated
+        credential, wrong Kraken account, unreadable ledger, or mock client.
+    Then: Only the non-wallet mock client rejects on absence; every Kraken wallet
+        failure holds fail-closed without publishing a rejection.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 300, 290)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    deadline = wallet_case.venue.sent().venue_deadline
+    assert deadline is not None
+    _Clock.offset = deadline + timedelta(seconds=65) - datetime.now(UTC)
+
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    monkeypatch.setattr("snapper.messaging.executors.base.asyncio.sleep", AsyncMock())
+    lookup.side_effect = None
+    lookup.return_value = None
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    executor.pending_orders[order.client_order_id] = pending
+
+    if case == "unbound":
+        executor._credential_version = None
+    elif case == "rotated":
+        await _rotate_credential(wallet_case)
+    elif case == "other_account":
+        rotated = await _rotate_credential(wallet_case)
+        client_b = KrakenAccount(iban=ACCOUNT_B).client(monkeypatch)
+        monkeypatch.setattr(client_b, "find_order_by_client_id", lookup)
+        executor._credential_version = rotated
+        executor.exchange_client = client_b
+    elif case == "ledger_error":
+        monkeypatch.setattr(LiveWalletStore, "send_claim", AsyncMock(side_effect=OSError("db")))
+    else:
+        executor.exchange_client = MagicMock(find_order_by_client_id=lookup)
+
+    resolved = await executor._verify_ambiguous_submit(order, pending, None)
+    if case == "mock":
+        assert resolved is True
+        assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    else:
+        assert resolved is False
+        publish.assert_not_awaited()
+
+
+async def test_ambiguous_submit_still_adopts_found_kraken_order_before_expiry(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep immediate positive adoption working while absence rejection is held.
+
+    Given: A freshly claimed Kraken order whose submit returned an ambiguous error
+        even though Kraken accepted the order.
+    When: ``_verify_ambiguous_submit`` finds the order on Kraken before expiry.
+    Then: It adopts the order immediately without waiting for the claim deadline.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await _dispatch(wallet_case, request, 10, 5)
+    wallet_case.venue.create_order.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await wallet_case.gate().submit(request)
+    command = await wallet_case.primary.get_active_create_command_by_client_order_id(
+        request.client_order_id, "kraken"
+    )
+    assert command is not None
+    order = order_request_from_command(command)
+    executor, lookup, _ = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    monkeypatch.setattr("snapper.messaging.executors.base.asyncio.sleep", AsyncMock())
+    adopt = AsyncMock()
+    monkeypatch.setattr(executor, "_adopt_found_order", adopt)
+    snapshot = ExchangeOrderSnapshot(
+        id="OFOUND",
+        client_order_id=request.client_order_id,
+        symbol=request.symbol,
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        status=ExchangeOrderStatusEnum.OPEN,
+        amount=0.1,
+        filled=0.0,
+        remaining=0.1,
+        price=100.0,
+        timestamp=datetime.now(UTC),
+    )
+    lookup.side_effect = None
+    lookup.return_value = snapshot
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    executor.pending_orders[order.client_order_id] = pending
+
+    assert await executor._verify_ambiguous_submit(order, pending, None) is True
+    adopt.assert_awaited_once_with(order, pending, snapshot)
 
 
 @pytest.mark.parametrize("case", ["ttl_disabled", "fresh", "unbound", "close_error", "conflict"])

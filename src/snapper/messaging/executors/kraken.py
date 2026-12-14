@@ -197,6 +197,23 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
         return closed
 
+    async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
+        """Hold Kraken ambiguous-submit absence rejection until the claim expires."""
+        if not self._uses_kraken_wallet():
+            return True
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is None:
+            return False
+        try:
+            return await admission.claim_allows_absence(order.client_order_id)
+        except Exception as exc:
+            logger.warning(
+                "Cannot verify Kraken claim expiry for ambiguous order {}: {}",
+                order.client_order_id,
+                exc,
+            )
+            return False
+
     async def _verify_one_dispatched_command(
         self, cmd: TradeCommandRow, *, allow_reject: bool = True, venue_available: bool = True
     ) -> None:

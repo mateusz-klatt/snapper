@@ -631,7 +631,9 @@ is identical on both schedules. A found
 order finalizes as accepted (an already-terminal one additionally
 projects its fills through the disappeared-order reconciler); two
 consecutive authoritative not-found answers permit rejection only when the
-durable original command material and executor scope are also proven. A material
+durable original command material and executor scope are also proven (and,
+for claimed Kraken Spot orders, only after the send deadline plus configured
+settlement delay without acceptance). A material
 conflict or unavailable proof holds that inference; it does not manufacture a
 venue rejection. When verification or durable request/scope proof cannot establish
 a safe terminal outcome — including an unreachable venue, unsupported lookup,
