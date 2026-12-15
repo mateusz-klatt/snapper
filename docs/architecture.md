@@ -1405,10 +1405,20 @@ keys, those rows keep the sequential close+insert path because an
 earlier row in that group can create the version a later row must close.
 Lookup batches are chunked to stay below SQLite parameter limits.
 
-Native minute catchup validates the entire response before committing independent
-chunks of at most 100 rows, newest minutes first, so an attempt deadline or a
-deferral leaves the oldest minutes for a later pass. A read-only preflight checks all stored versions of
-each candidate minute before acquiring the publisher's local identity gate. The
+Native minute catchup validates the entire response and checks for missing
+minutes and correctable zeros once each across the window. It reuses the two
+results only for that attempt. If an interrupted strategy hour needs a write,
+the attempt commits just that hour's available source minutes and notifies the
+repair worker. This leaves the shared identity gate free for the hourly repair.
+A closed hour takes priority while it can still be announced and has a gap
+or a correctable zero. If it needs no changes, a second break in the open
+hour can take priority immediately. Other passes commit remaining candidates
+newest first in independent chunks of at most 100 minutes.
+
+Both preflight checks run outside the publisher's local identity gate.
+For one PostgreSQL series, these lookups match the instrument and timeframe
+and bind the exact opening times as one array. Explicit time bounds still
+allow partition pruning. Mixed series retain exact key triples. The
 gate orders candle identity choices inside the publisher; the database writer
 fence orders concurrent candle writes. A replay with no absent minute, no
 correctable zero and no pending publication identity takes neither the local gate
@@ -1434,8 +1444,13 @@ commit, stays an error. If an earlier chunk committed before
 a later failure or deferral, repair still reads the complete committed minute grid;
 partial input never proves a complete higher-timeframe candle.
 
-After the insertion, the same chunk can correct a false zero: a current flat
-synthesized minute with zero volume and zero trades whose native row reports
+In a priority hour, catchup corrects false zeros before filling gaps.
+The independent repair worker can announce the hour as soon as the last gap
+closes, so deferring a correction must leave the gap open. For other history,
+catchup still inserts missing minutes first.
+
+A false zero is a current flat synthesized minute with zero volume and zero
+trades whose native row reports
 trades and was acquired after the zero version became known, and whose history
 contains no version with a source other than `synthesized`, a nonzero volume, a
 nonzero trade count or an unknown trade count. The correction runs in its own
