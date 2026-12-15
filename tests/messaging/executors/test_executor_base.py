@@ -12122,7 +12122,14 @@ async def test_cancel_terminal_records_booked_cumulative() -> None:
     cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once()
     assert order.client_order_id not in executor.pending_orders
     assert base_module.ExchangeExecutorService._order_terminal_params(
-        "kraken", "BTC-EUR", "ex-1", "c1", "canceled", None
+        base_module._OrderTerminalSpec(
+            exchange_name="kraken",
+            instrument="BTC-EUR",
+            exchange_order_id="ex-1",
+            client_order_id="c1",
+            status="canceled",
+            booked_cum=None,
+        )
     ) == {
         "event_type": "order_terminal",
         "exchange_name": "kraken",
@@ -12329,7 +12336,7 @@ async def test_delta_only_fill_behind_blocked_corrective_is_kept_not_recorded() 
     ]
     snapshot = _venue_snapshot(order, 0.4)
     assert await executor._reconcile_fill_gap("kraken_futures", "ex-1", pending, snapshot) == (
-        "no_gap"
+        "deferred"
     )
     await executor._retry_pending_reconciliation_work()
     assert ledger == []

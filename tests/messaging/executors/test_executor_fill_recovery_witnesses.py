@@ -1,8 +1,9 @@
-"""Focused witness tests for executor fill-lock holder replacement."""
+"""Focused witness tests for executor fill recovery and unresolved-frame retention."""
 
 import asyncio
 from datetime import UTC
 from datetime import datetime
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -15,6 +16,8 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import VenueEventInsertRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
@@ -25,6 +28,7 @@ from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import ExecutionData
+from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 
 
@@ -92,6 +96,8 @@ async def test_fill_waiting_on_replaced_holder_recorrelates_to_new_holder() -> N
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
     executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)
     executor.exchange_client._log_execution_to_db = AsyncMock(return_value=1)
+    executor.exchange_client.get_order_fill_summary = AsyncMock(return_value=None)
+    executor.exchange_client.supports_fill_summary = False
     ledger: list[ExecutionData] = []
 
     async def publish(_topic: str, fill: ExecutionData) -> bool:
@@ -139,3 +145,756 @@ async def test_fill_waiting_on_replaced_holder_recorrelates_to_new_holder() -> N
     assert [fill.trade_id for fill in ledger] == ["F1"]
     assert replacement.last_seen_cum_qty == pytest.approx(0.4)
     assert old_holder.last_seen_cum_qty == pytest.approx(0.0)
+
+
+def _setup_durable_witness_executor(
+    *,
+    publish_ok: list[bool] | None = None,
+    insert_failures: int = 0,
+) -> tuple[
+    _WitnessExecutor,
+    OrderRequestData,
+    PendingOrderState,
+    list[VenueEventInsertRow],
+    list[ExecutionData],
+]:
+    """Create a Kraken executor wired to mock SQL venue-event inserts and a publish ledger.
+
+    Args:
+        publish_ok: Optional sequence of publish outcomes (defaults to always True).
+        insert_failures: Number of initial ``insert_venue_event`` calls that raise.
+
+    Returns:
+        Tuple of (executor, order, pending, inserted_rows, published_ledger).
+    """
+    order = _build_witness_order()
+    with patch.object(
+        base_module, "get_settings", return_value=MagicMock(db_url="sqlite:///:memory:")
+    ):
+        executor = _WitnessExecutor()
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    inserted_rows: list[VenueEventInsertRow] = []
+    remaining_failures = insert_failures
+
+    async def insert_venue_event(row: VenueEventInsertRow) -> int:
+        """Fail the first ``insert_failures`` calls, then record each venue-event row."""
+        nonlocal remaining_failures
+        if remaining_failures > 0:
+            remaining_failures -= 1
+            raise RuntimeError("transient venue_events insert failure")
+        inserted_rows.append(row)
+        return len(inserted_rows)
+
+    repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
+    repo.insert_execution = AsyncMock(return_value=1)
+    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_executions_for_order = AsyncMock(return_value=[])
+    executor.repository = repo
+    executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
+    executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)
+    executor.exchange_client._log_execution_to_db = AsyncMock(return_value=1)
+    executor.exchange_client.get_order_fill_summary = AsyncMock(return_value=None)
+    executor.exchange_client.supports_fill_summary = False
+    ledger: list[ExecutionData] = []
+    outcomes = list(publish_ok) if publish_ok is not None else []
+
+    async def publish(_topic: str, fill: ExecutionData) -> bool:
+        """Publish according to ``outcomes`` (defaulting to True) and record successes."""
+        if outcomes and not outcomes.pop(0):
+            return False
+        ledger.append(fill)
+        return True
+
+    executor._publish_execution = AsyncMock(side_effect=publish)
+    pending = PendingOrderState(
+        request=order, exchange_order_id="ex-1", order_public_id="pub-c1", oneshot=False
+    )
+    executor.pending_orders[order.client_order_id] = pending
+    executor.client_by_exchange["ex-1"] = order.client_order_id
+    return executor, order, pending, inserted_rows, ledger
+
+
+def _witness_fill(
+    exec_id: str | None,
+    last_qty: float,
+    cum_qty: float | None,
+    fee: float = 0.12,
+    order_id: str = "ex-1",
+) -> ExecutionUpdate:
+    """Build a Kraken trade ExecutionUpdate for witness tests."""
+    return ExecutionUpdate(
+        order_id=order_id,
+        exec_type="trade",
+        exec_id=exec_id,
+        symbol="BTC-EUR",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.OPEN,
+        timestamp=datetime.now(UTC),
+        last_qty=last_qty,
+        cum_qty=cum_qty,
+        last_price=100.0,
+        fees=[ExecutionFeeBreakdown(asset="EUR", quantity=fee)],
+    )
+
+
+def _witness_snapshot(
+    order: OrderRequestData,
+    filled: float,
+    status: ExchangeOrderStatusEnum = ExchangeOrderStatusEnum.OPEN,
+) -> ExchangeOrderSnapshot:
+    """Build a venue order snapshot for witness tests."""
+    return ExchangeOrderSnapshot(
+        id="ex-1",
+        client_order_id=order.client_order_id,
+        symbol=order.instrument,
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        status=status,
+        price=100.0,
+        amount=float(order.quantity),
+        filled=filled,
+        remaining=max(0.0, float(order.quantity) - filled),
+        timestamp=datetime.now(UTC).timestamp(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_unresolved_fill_survives_first_insert_failure_and_replays_exact_id_and_fee() -> None:
+    """Keep a retained unresolved fill on durable insert failure so exact ID and fee survive.
+
+    Given: A tracked Kraken order with retained frame T-orig (0.4, fee 0.12 EUR) and a first
+        insert_venue_event call that raises,
+    When: Reconciliation retries once while DB writes fail, then retries once DB heals,
+    Then: First cycle defers with no recon corrective and keeps T-orig retained; second cycle
+        writes and publishes exact exec_id T-orig with fee 0.12 EUR and empties retained frames.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor(insert_failures=1)
+    frame = _witness_fill("T-orig", 0.4, 0.4, fee=0.12)
+    executor._unresolved_fill_frames["ex-1"] = [frame]
+    snapshot = _witness_snapshot(order, 0.4)
+
+    first = await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, snapshot)
+
+    assert first == "deferred"
+    assert executor._unresolved_fill_frames == {"ex-1": [frame]}
+    assert inserted == []
+    assert ledger == []
+
+    second = await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, snapshot)
+
+    assert second == "emitted"
+    assert executor._unresolved_fill_frames == {}
+    assert [row["exec_id"] for row in inserted] == ["T-orig"]
+    assert inserted[0]["fee"] == pytest.approx(0.12)
+    assert inserted[0]["fee_asset"] == "EUR"
+    assert [fill.trade_id for fill in ledger] == ["T-orig"]
+    assert ledger[0].fee == pytest.approx(0.12)
+    assert ledger[0].fee_asset == "EUR"
+    assert pending.last_seen_cum_qty == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_unresolved_fill_insert_failure_stops_later_frame_from_overtaking() -> None:
+    """Stop replaying later retained frames when an earlier frame fails its durable insert.
+
+    Given: Two retained cumulative frames T1 (0.4, fee 0.10) and T2 (1.0, fee 0.15) where the
+        first durable insert raises,
+    When: _retry_unresolved_fill_frames_for_order runs once failing and once succeeding,
+    Then: Both frames remain retained in order after the failure, then both persist and publish
+        in order with their own IDs and fees once inserts succeed.
+    """
+    executor, _, pending, inserted, ledger = _setup_durable_witness_executor(insert_failures=1)
+    f1 = _witness_fill("T1", 0.4, 0.4, fee=0.10)
+    f2 = _witness_fill("T2", 0.6, 1.0, fee=0.15)
+    executor._unresolved_fill_frames["ex-1"] = [f1, f2]
+
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+
+    assert executor._unresolved_fill_frames == {"ex-1": [f1, f2]}
+    assert inserted == []
+    assert ledger == []
+
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+
+    assert executor._unresolved_fill_frames == {}
+    assert [row["exec_id"] for row in inserted] == ["T1", "T2"]
+    assert [row["fill_size"] for row in inserted] == [pytest.approx(0.4), pytest.approx(0.6)]
+    assert [row["fee"] for row in inserted] == [pytest.approx(0.10), pytest.approx(0.15)]
+    assert [fill.trade_id for fill in ledger] == ["T1", "T2"]
+    assert pending.last_seen_cum_qty == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_idless_cumulative_unresolved_fill_stays_retained_until_publish_succeeds() -> None:
+    """Keep an id-less cumulative unresolved fill retained across a transient publish failure.
+
+    Given: An id-less cumulative frame (0.4, fee 0.04 EUR) retained in _unresolved_fill_frames
+        whose first publish attempt returns False and second returns True,
+    When: _retry_unresolved_fill_frames_for_order runs twice,
+    Then: The durable row is written once, the frame stays retained after the failed publish,
+        and the second attempt publishes 0.4 with fee 0.04 EUR without duplicating the DB row.
+    """
+    executor, _, pending, inserted, ledger = _setup_durable_witness_executor(
+        publish_ok=[False, True]
+    )
+    frame = _witness_fill(None, 0.4, 0.4, fee=0.04)
+    executor._unresolved_fill_frames["ex-1"] = [frame]
+
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+
+    assert len(inserted) == 1
+    assert ledger == []
+    assert executor._unresolved_fill_frames == {"ex-1": [frame]}
+
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+
+    assert len(inserted) == 1
+    assert len(ledger) == 1
+    assert ledger[0].last_size == pytest.approx(0.4)
+    assert ledger[0].fee == pytest.approx(0.04)
+    assert pending.last_seen_cum_qty == pytest.approx(0.4)
+    assert executor._unresolved_fill_frames == {}
+
+
+@pytest.mark.asyncio
+async def test_live_idless_fill_sets_has_idless_recorded_fills_on_watermark_advance() -> None:
+    """Mark has_idless_recorded_fills when a live id-less fill advances the durable watermark.
+
+    Given: A tracked Kraken order with has_idless_recorded_fills initially False,
+    When: A live id-less fill (0.4) is booked and the order later becomes recovery-blocked and
+        receives a delta-only fill,
+    Then: has_idless_recorded_fills is True after the live fill, so the blocked delta-only fill
+        is retained as unresolved rather than recorded with an additive cumulative.
+    """
+    executor, _, pending, inserted, _ = _setup_durable_witness_executor()
+    assert pending.has_idless_recorded_fills is False
+
+    await executor._process_execution(_witness_fill(None, 0.4, 0.4, fee=0.04))
+
+    assert pending.has_idless_recorded_fills is True
+    assert len(inserted) == 1
+
+    pending.recovery_blocked = "executions unreadable"
+    delta_only = _witness_fill("F2", 0.3, None, fee=0.03)
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(delta_only)
+
+    assert len(inserted) == 1
+    assert executor._unresolved_fill_frames == {"ex-1": [delta_only]}
+
+
+@pytest.mark.asyncio
+async def test_unresolved_fill_defers_corrective_and_holds_cancel_and_disappeared_terminals() -> (
+    None
+):
+    """Hold correctives, REST cancels, stream cancels, and disappeared terminals on unresolved frames.
+
+    Given: An unblocked tracked order carrying a retained delta-only frame in _unresolved_fill_frames,
+    When: Fill-gap recon, REST cancel finalization, stream cancel, and disappeared-order recon run,
+    Then: No synthetic corrective or order_terminal is recorded, no cancel event publishes, and
+        tracking correlation stays intact so the retained frame is never orphaned.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    retained = _witness_fill("D1", 0.4, None, fee=0.04)
+    executor._unresolved_fill_frames["ex-1"] = [retained]
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    publish_cancel = AsyncMock()
+    publish_stream_terminal = AsyncMock(return_value=True)
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = publish_cancel
+    executor._publish_stream_terminal_event = publish_stream_terminal
+    open_snapshot = _witness_snapshot(order, 0.4, ExchangeOrderStatusEnum.OPEN)
+
+    gap_result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, open_snapshot
+    )
+    assert gap_result == "deferred"
+    assert inserted == []
+    assert ledger == []
+
+    cancel = OrderCancelData(
+        public_id="cancel-1",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=2,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN, 0.0) is False
+    assert pending.cancel_event_held is True
+    assert order.client_order_id in executor.pending_orders
+    assert executor.client_by_exchange.get("ex-1") == order.client_order_id
+
+    stream_cancel = ExecutionUpdate(
+        order_id="ex-1",
+        exec_type="canceled",
+        symbol=order.instrument,
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CANCELED,
+        timestamp=datetime.now(UTC),
+    )
+    assert (
+        await executor._handle_cancellation(
+            stream_cancel, "ex-1", order.client_order_id, ExchangeEnum.KRAKEN
+        )
+        is True
+    )
+    assert pending.stream_terminal_pending is stream_cancel
+    assert order.client_order_id in executor.pending_orders
+
+    canceled_snapshot = _witness_snapshot(order, 0.0, ExchangeOrderStatusEnum.CANCELED)
+    cast(AsyncMock, executor.exchange_client).get_order = AsyncMock(return_value=canceled_snapshot)
+    emit_terminal = AsyncMock()
+    executor._emit_disappeared_terminal = emit_terminal
+
+    await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+
+    emit_terminal.assert_not_awaited()
+    record_terminal.assert_not_awaited()
+    publish_cancel.assert_not_awaited()
+    publish_stream_terminal.assert_not_awaited()
+    assert order.client_order_id in executor.pending_orders
+    assert executor.client_by_exchange.get("ex-1") == order.client_order_id
+    assert executor._unresolved_fill_frames == {"ex-1": [retained]}
+
+
+@pytest.mark.asyncio
+async def test_retain_unresolved_fill_uses_explicit_exchange_order_id_fallback() -> None:
+    """Bucket retained frames under the correlated exchange_order_id when execution.order_id is empty.
+
+    Given: A blocked order and a former tracked order both correlated to exchange_order_id ex-1,
+    When: _record_blocked_fill and _settle_fill_after_tracking_ended retain frames with order_id='',
+    Then: Both frames are stored under key 'ex-1' with order_id='ex-1' so replay correlates them.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "the venue_events read failed"
+    pending.recorded_plane_unread = True
+    empty_oid_fill = _witness_fill("F1", 0.4, 0.4, fee=0.04, order_id="")
+
+    with patch.object(base_module.logger, "critical"):
+        await executor._record_blocked_fill(
+            empty_oid_fill, pending, "ex-1", order, ExchangeEnum.KRAKEN
+        )
+
+    assert "" not in executor._unresolved_fill_frames
+    assert list(executor._unresolved_fill_frames) == ["ex-1"]
+    assert executor._unresolved_fill_frames["ex-1"][0].order_id == "ex-1"
+
+    pending.recovery_blocked = None
+    pending.recorded_plane_unread = False
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+    assert executor._unresolved_fill_frames == {}
+
+    second_empty_oid = _witness_fill("F2", 0.3, 0.7, fee=0.03, order_id="")
+    with patch.object(base_module.logger, "critical"):
+        executor._settle_fill_after_tracking_ended(second_empty_oid, pending, ExchangeEnum.KRAKEN)
+
+    assert "" not in executor._unresolved_fill_frames
+    assert list(executor._unresolved_fill_frames) == ["ex-1"]
+    assert executor._unresolved_fill_frames["ex-1"][0].order_id == "ex-1"
+
+
+@pytest.mark.asyncio
+async def test_blocked_idless_live_fills_are_not_recorded_or_silently_dropped_on_unblock() -> None:
+    """Retain id-less live fills while blocked so redelivery cannot inflate and unblock publishes them.
+
+    Given: A recovery-blocked order receiving (a) redelivered id-less delta-only fills and
+        (b) an id-less cumulative fill (0.4, fee 0.04 EUR),
+    When: The fills arrive while blocked and _retry_blocked_recovery later unblocks in-process,
+    Then: Neither fill writes a record_only venue_event while blocked, redelivery does not inflate
+        cumulatives, and the cumulative id-less fill publishes 0.4 with fee 0.04 EUR on unblock.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "executions unreadable"
+    delta_idless = _witness_fill(None, 0.3, None, fee=0.03)
+
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(delta_idless)
+        await executor._process_execution(delta_idless)
+
+    assert inserted == []
+    assert executor._unresolved_fill_frames == {"ex-1": [delta_idless]}
+
+    executor2, order2, pending2, inserted2, ledger2 = _setup_durable_witness_executor()
+    pending2.recovery_blocked = "executions unreadable"
+    cum_idless = _witness_fill(None, 0.4, 0.4, fee=0.04)
+
+    with patch.object(base_module.logger, "critical"):
+        await executor2._process_execution(cum_idless)
+
+    assert inserted2 == []
+    assert executor2._unresolved_fill_frames == {"ex-1": [cum_idless]}
+
+    snapshot = _witness_snapshot(order2, 0.4)
+    gap_result = await executor2._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending2, snapshot
+    )
+
+    assert gap_result == "no_gap"
+    assert pending2.recovery_blocked is None
+    assert executor2._unresolved_fill_frames == {}
+    assert len(inserted2) == 1
+    assert len(ledger2) == 1
+    assert ledger2[0].last_size == pytest.approx(0.4)
+    assert ledger2[0].fee == pytest.approx(0.04)
+    assert pending2.last_seen_cum_qty == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_finish_recovered_order_holds_terminal_when_unpublished_or_unresolved_fills_remain() -> (
+    None
+):
+    """Hold startup recovery terminals when unpublished or unresolved fills remain on a lagging snapshot.
+
+    Given: Two recovered orders facing lagging terminal snapshots (filled=0.0): one with a queued
+        unpublished fill whose publish still fails, and one with a retained delta-only unresolved frame,
+    When: _finish_recovered_order runs with classification='terminal',
+    Then: Both return True (held), neither emits a disappeared terminal, and both stay tracked.
+    """
+    executor1, order1, pending1, _, _ = _setup_durable_witness_executor(publish_ok=[False])
+    f1 = _witness_fill("F1", 0.4, 0.4, fee=0.04)
+    pending1.unpublished_fills["F1"] = f1
+    pending1.unpublished_fees["F1"] = (0.04, "EUR")
+    emit1 = AsyncMock()
+    executor1._emit_disappeared_terminal = emit1
+    lagging_closed = _witness_snapshot(order1, 0.0, ExchangeOrderStatusEnum.CLOSED)
+
+    held1 = await executor1._finish_recovered_order(
+        order1.client_order_id, "ex-1", lagging_closed, "terminal", ExchangeEnum.KRAKEN
+    )
+
+    assert held1 is True
+    emit1.assert_not_awaited()
+    assert order1.client_order_id in executor1.pending_orders
+
+    executor2, order2, _, _, _ = _setup_durable_witness_executor()
+    executor2._unresolved_fill_frames["ex-1"] = [_witness_fill("D1", 0.4, None, fee=0.04)]
+    emit2 = AsyncMock()
+    executor2._emit_disappeared_terminal = emit2
+    lagging_canceled = _witness_snapshot(order2, 0.0, ExchangeOrderStatusEnum.CANCELED)
+
+    held2 = await executor2._finish_recovered_order(
+        order2.client_order_id, "ex-1", lagging_canceled, "terminal", ExchangeEnum.KRAKEN
+    )
+
+    assert held2 is True
+    emit2.assert_not_awaited()
+    assert order2.client_order_id in executor2.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_unblock_defers_when_replayed_unresolved_frame_publish_fails() -> None:
+    """Defer fill-gap reconciliation when an unblocked retained frame records durably but fails publish.
+
+    Given: A blocked order with retained cumulative frame F1 (0.4, fee 0.04 EUR) where durable
+        insert succeeds on unblock but ZMQ publish returns False,
+    When: _reconcile_fill_gap unblocks the order against a snapshot filled=0.4,
+    Then: _reconcile_fill_gap returns 'deferred', moves F1 into unpublished_fills, empties
+        _unresolved_fill_frames, and emits no synthetic recon corrective.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor(publish_ok=[False])
+    pending.recovery_blocked = "the venue_events read failed"
+    pending.recorded_plane_unread = True
+    f1 = _witness_fill("F1", 0.4, 0.4, fee=0.04)
+    executor._unresolved_fill_frames["ex-1"] = [f1]
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.4)
+    )
+
+    assert result == "deferred"
+    assert pending.recovery_blocked is None
+    assert executor._unresolved_fill_frames == {}
+    assert list(pending.unpublished_fills) == ["F1"]
+    assert [row["exec_id"] for row in inserted] == ["F1"]
+    assert ledger == []
+
+
+@pytest.mark.asyncio
+async def test_failed_unblock_replay_does_not_let_live_fill_absorb_retained_fees() -> None:
+    """Drain retained frames ahead of a live fill after a failed unblock replay (Claude B2a).
+
+    Given: A blocked order retaining F1 (0.2, fee 0.2) and F2 (0.3, fee 0.3), whose venue_events
+        heal with F0 (0.2, fee 0.2) while the first unblock publish of F0 returns False,
+    When: Publish heals and a live F3 (0.3, cum 1.0, fee 0.3) arrives before reconciliation,
+    Then: F0, F1, F2, and F3 all book in exact order with total qty 1.0 and total fee 1.0 EUR.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor(publish_ok=[False])
+    pending.recovery_blocked = "the venue_events read failed"
+    pending.recorded_plane_unread = True
+    f1 = _witness_fill("F1", 0.2, 0.4, fee=0.2)
+    f2 = _witness_fill("F2", 0.3, 0.7, fee=0.3)
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(f1)
+        await executor._process_execution(f2)
+    assert len(executor._unresolved_fill_frames["ex-1"]) == 2
+
+    repo = cast(AsyncMock, executor.repository)
+    repo.get_fill_venue_events_for_order.return_value = [
+        {
+            "id": 1,
+            "event_type": "fill_observed",
+            "exec_id": "F0",
+            "fill_size": 0.2,
+            "cum_fill_size": 0.2,
+            "fill_price": 100.0,
+            "fee": 0.2,
+            "fee_asset": "EUR",
+            "side": "buy",
+            "status": "open",
+            "payload_json": None,
+            "venue_timestamp": datetime.now(UTC),
+            "timestamp": datetime.now(UTC),
+            "liquidity_role": "taker",
+        }
+    ]
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.7)
+    )
+    assert result == "deferred"
+    assert pending.recovery_blocked is None
+
+    await executor._process_execution(_witness_fill("F3", 0.3, 1.0, fee=0.3))
+    await executor._retry_pending_reconciliation_work()
+
+    assert [fill.trade_id for fill in ledger] == ["F0", "F1", "F2", "F3"]
+    assert sum(fill.last_size for fill in ledger) == pytest.approx(1.0)
+    assert sum(fill.fee for fill in ledger) == pytest.approx(1.0)
+    assert executor._unresolved_fill_frames == {}
+
+
+@pytest.mark.asyncio
+async def test_live_fill_waiting_on_unblock_lock_cannot_overtake_retained_frames() -> None:
+    """Drain retained frames under the fill lock during unblock so waiting F3 keeps all fees (B2b).
+
+    Given: A blocked order retaining F1 (0.2, fee 0.2) and F2 (0.3, fee 0.3),
+    When: A live F3 (0.3, cum 1.0, fee 0.3) starts waiting on pending.fill_lock during the locked
+        re-check of _retry_blocked_recovery,
+    Then: F1 and F2 drain before the lock releases, then F3 books with total fee 0.8 EUR.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "the venue_events read failed"
+    pending.recorded_plane_unread = True
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(_witness_fill("F1", 0.2, 0.4, fee=0.2))
+        await executor._process_execution(_witness_fill("F2", 0.3, 0.7, fee=0.3))
+
+    reads: list[bool] = []
+    live_tasks: list[asyncio.Task[None]] = []
+
+    async def heal(
+        _order_public_id: str, _as_of: datetime, *, clock_free: bool = False
+    ) -> list[dict[str, object]]:
+        """Spawn live F3 during the locked proof re-check."""
+        _ = clock_free
+        reads.append(pending.fill_lock.locked())
+        if len(reads) == 2:
+            live_tasks.append(
+                asyncio.create_task(
+                    executor._process_execution(_witness_fill("F3", 0.3, 1.0, fee=0.3))
+                )
+            )
+            await asyncio.sleep(0)
+        return []
+
+    repo = cast(AsyncMock, executor.repository)
+    repo.get_executions_for_order.side_effect = heal
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 1.0)
+    )
+    assert result == "emitted"
+    await live_tasks[0]
+
+    assert reads == [False, True]
+    assert [fill.trade_id for fill in ledger] == ["F1", "F2", "F3"]
+    assert sum(fill.last_size for fill in ledger) == pytest.approx(1.0)
+    assert sum(fill.fee for fill in ledger) == pytest.approx(0.8)
+    assert executor._unresolved_fill_frames == {}
+
+
+@pytest.mark.asyncio
+async def test_live_fill_behind_blocking_unresolved_frame_retains_and_ignores_synthetic_frames() -> (
+    None
+):
+    """Retain live fills behind blocking unresolved frames while ignoring recon and status-only frames.
+
+    Given: An unblocked tracked order holding a retained delta-only frame D1 in _unresolved_fill_frames,
+    When: A live fill F2, a recon corrective, and a status-only filled frame arrive,
+    Then: F2 is retained behind D1 without overtaking it, while recon and status-only frames are
+        neither booked nor stored as unresolved fills.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    d1 = _witness_fill("D1", 0.4, None, fee=0.04)
+    executor._unresolved_fill_frames["ex-1"] = [d1]
+    f2 = _witness_fill("F2", 0.3, 0.7, fee=0.03)
+    recon = _witness_fill("recon-ex-1-c0.7", 0.7, 0.7, fee=0.0)
+    status_only = ExecutionUpdate(
+        order_id="ex-1",
+        exec_type="filled",
+        symbol=order.instrument,
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CLOSED,
+        timestamp=datetime.now(UTC),
+    )
+
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(f2)
+        await executor._process_execution(recon)
+        await executor._process_execution(status_only)
+
+    assert inserted == []
+    assert ledger == []
+    assert order.client_order_id in executor.pending_orders
+    assert executor._unresolved_fill_frames == {"ex-1": [d1, f2]}
+    assert pending.last_seen_cum_qty == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_unresolved_batch_completion_settles_duplicate_and_retains_unbooked_excess() -> None:
+    """Retire duplicates and keep unbooked excess when an earlier retained frame completes the order.
+
+    Given: A tracked order of quantity 0.4 holding [F1 (0.4), F2_dup (0.4), F3_excess (0.6)],
+    When: _retry_unresolved_fill_frames_for_order drains the batch,
+    Then: F1 completes and pops the order, F2_dup is retired without orphan-buffering, and
+        F3_excess stays in _unresolved_fill_frames rather than entering the TTL orphan buffer.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    order.quantity = 0.4
+    f1 = _witness_fill("F1", 0.4, 0.4, fee=0.04)
+    f2_dup = _witness_fill("F2", 0.4, 0.4, fee=0.04)
+    f3_excess = _witness_fill("F3", 0.2, 0.6, fee=0.02)
+    executor._unresolved_fill_frames["ex-1"] = [f1, f2_dup, f3_excess]
+
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+    assert order.client_order_id not in executor.pending_orders
+    assert executor._unresolved_fill_frames == {"ex-1": [f3_excess]}
+    assert executor.orphaned_executions == {}
+    assert pending.last_seen_cum_qty == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_live_fill_settles_after_retained_frame_completes_order_under_lock() -> None:
+    """Settle an incoming live fill when draining retained frames completes the order under lock.
+
+    Given: A tracked order of quantity 0.4 holding retained completing frame F1 (0.4),
+    When: Live duplicate F1_dup (cum 0.4) arrives via _process_execution,
+    Then: F1 books and completes the order, and F1_dup settles cleanly without double-booking.
+    """
+    executor, order, _, _, ledger = _setup_durable_witness_executor()
+    order.quantity = 0.4
+    executor._unresolved_fill_frames["ex-1"] = [_witness_fill("F1", 0.4, 0.4, fee=0.04)]
+
+    await executor._process_execution(_witness_fill("F1-dup", 0.4, 0.4, fee=0.04))
+
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+    assert order.client_order_id not in executor.pending_orders
+    assert executor._unresolved_fill_frames == {}
+
+
+@pytest.mark.asyncio
+async def test_retry_unresolved_frames_noops_when_empty_or_holder_changed_under_lock() -> None:
+    """Skip retry cleanly when no frames exist or the holder changes while waiting on fill_lock.
+
+    Given: An empty retry target and a tracked order whose holder is popped while retry waits
+        for pending.fill_lock,
+    When: _retry_unresolved_fill_frames_for_order runs for both,
+    Then: Neither books anything and the retained frame stays untouched for the popped holder.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    await executor._retry_unresolved_fill_frames_for_order("unknown-oid")
+
+    frame = _witness_fill("F1", 0.4, 0.4, fee=0.04)
+    executor._unresolved_fill_frames["ex-1"] = [frame]
+    pending.recovery_blocked = "executions unreadable"
+    await executor._retry_unresolved_fill_frames_for_order("ex-1")
+    assert ledger == []
+    assert executor._unresolved_fill_frames == {"ex-1": [frame]}
+    pending.recovery_blocked = None
+
+    await pending.fill_lock.acquire()
+    task = asyncio.create_task(executor._retry_unresolved_fill_frames_for_order("ex-1"))
+    await asyncio.sleep(0)
+    executor.pending_orders.pop(order.client_order_id)
+    pending.fill_lock.release()
+    await task
+
+    assert ledger == []
+    assert executor._unresolved_fill_frames == {"ex-1": [frame]}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_fill_gap_defers_when_unblocked_retained_frame_moves_to_unpublished() -> (
+    None
+):
+    """Defer fill-gap reconciliation when draining an unblocked retained frame fails publish.
+
+    Given: An unblocked tracked order holding retained cumulative frame F1 (0.4, fee 0.04) where
+        durable insert succeeds and ZMQ publish returns False,
+    When: _reconcile_fill_gap runs against a venue snapshot filled=0.4,
+    Then: F1 moves to unpublished_fills and _reconcile_fill_gap returns 'deferred'.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor(publish_ok=[False])
+    executor._unresolved_fill_frames["ex-1"] = [_witness_fill("F1", 0.4, 0.4, fee=0.04)]
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.4)
+    )
+
+    assert result == "deferred"
+    assert executor._unresolved_fill_frames == {}
+    assert list(pending.unpublished_fills) == ["F1"]
+    assert [row["exec_id"] for row in inserted] == ["F1"]
+    assert ledger == []
+
+
+@pytest.mark.asyncio
+async def test_held_cancel_records_cum_fill_size_after_recon_corrective_books_gap() -> None:
+    """Stamp booked cum_fill_size on order_terminal after recon corrective clears a held cancel.
+
+    Given: A confirmed REST cancel reporting 0.4 filled when nothing is booked yet,
+    When: _finalize_successful_cancel holds the cancel, reconciliation emits the corrective for 0.4,
+        and _finalize_successful_cancel retries,
+    Then: order_terminal records cum_fill_size=0.4 and CANCELLED may publish cleanly.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    cancel = OrderCancelData(
+        public_id="cancel-2",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=3,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN, 0.4) is False
+    assert pending.cancel_event_held is True
+    record_terminal.assert_not_awaited()
+
+    canceled_snapshot = _witness_snapshot(order, 0.4, ExchangeOrderStatusEnum.CANCELED)
+    gap_result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, canceled_snapshot
+    )
+    assert gap_result == "emitted"
+    assert len(ledger) == 1
+    assert len(inserted) == 1
+
+    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN, 0.4) is True
+    assert record_terminal.await_args is not None
+    params = record_terminal.await_args.args[1]
+    assert params["cum_fill_size"] == pytest.approx(0.4)
+    assert pending.cancel_event_held is False
+    assert order.client_order_id not in executor.pending_orders
