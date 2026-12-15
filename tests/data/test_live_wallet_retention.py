@@ -8,11 +8,14 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data import live_wallet_retention
@@ -92,6 +95,102 @@ def _remaining(repo: DatabaseRepository) -> list[int]:
         return list(
             session.scalars(select(LiveWalletObservation.id).order_by(LiveWalletObservation.id))
         )
+
+
+def test_wallet_cleanup_keeps_newest_attempts_per_wallet(
+    wallet_retention_repo: DatabaseRepository,
+) -> None:
+    """Keep the last two attempts in the same ID order as the wallet reader.
+
+    Given: Expired attempts share a timestamp across wallets, one with only a failed read.
+    When: Cleanup runs twice.
+    Then: Each wallet keeps its own latest attempts, including the sole failure.
+    """
+    repo = wallet_retention_repo
+    with repo.get_session() as session, session.begin():
+        session.add_all(
+            (
+                _observation(1, "quiet", None),
+                _observation(2, "first", "A"),
+                _observation(3, "second", "B"),
+                _observation(4, "first", None),
+                _observation(5, "second", "B"),
+                _observation(6, "first", "A", spent=True),
+                _observation(7, "second", None),
+            )
+        )
+    assert purge_wallet_observations(repo, _CUTOFF) == 2
+    assert purge_wallet_observations(repo, _CUTOFF) == 0
+    assert _remaining(repo) == [1, 4, 5, 6, 7]
+
+
+async def test_wallet_cleanup_preserves_loss_sampler_exposure(
+    wallet_retention_repo: DatabaseRepository,
+) -> None:
+    """Pin the wallet evidence used by the loss sampler's exposure check.
+
+    The sampler stores its equity anchor and sample history separately. Its wallet
+    input is the fresh snapshot, including margin, or a failure to obtain one.
+
+    Given: One wallet reports open margin and another fails after a flat read.
+    When: The cutoff is advanced past even the fresh observations.
+    Then: Margin remains visible and the failed read cannot fall back to flat evidence.
+    """
+    repo = wallet_retention_repo
+    now = datetime.now(UTC)
+    evidence = WalletEvidence({}, {"BTC-EUR": WalletMarginSize(long=Decimal("1"))})
+    latest = _observation(3, "margin", "A", now)
+    latest.evidence = evidence.document()
+    with repo.get_session() as session, session.begin():
+        session.add_all(
+            (
+                _observation(1, "margin", "A"),
+                _observation(2, "margin", "A"),
+                latest,
+                _observation(4, "failed", "B"),
+                _observation(5, "failed", "B", now),
+                _observation(6, "failed", None, now),
+            )
+        )
+    assert purge_wallet_observations(repo, now + timedelta(seconds=1)) == 2
+    reader = SQLAlchemyRepository(repo.db_url.replace("sqlite://", "sqlite+aiosqlite://", 1))
+    try:
+        async with reader.session() as session:
+            snapshot = await LiveWalletStore(session, "margin").fresh_snapshot()
+            assert snapshot == WalletSnapshot(now, "A", evidence)
+            with pytest.raises(ValueError, match="missing or failed"):
+                await LiveWalletStore(session, "failed").fresh_snapshot()
+    finally:
+        await reader.engine.dispose()
+
+
+def test_wallet_cleanup_rechecks_reconciliation_evidence(
+    wallet_retention_repo: DatabaseRepository,
+) -> None:
+    """Recheck the former account's ownership evidence at deletion time.
+
+    Given: Two old observations of A are eligible after the wallet moves to B.
+    When: A reservation becomes visible between batch selection and deletion.
+    Then: Only the duplicate is deleted and reconciliation can still find A.
+    """
+    repo = wallet_retention_repo
+    with repo.get_session() as session, session.begin():
+        session.add_all(
+            (
+                _observation(1, "wallet", "A"),
+                _observation(2, "wallet", "A"),
+                _observation(3, "wallet", "B"),
+                _observation(4, "wallet", "B"),
+            )
+        )
+
+    @event.listens_for(repo.session_factory, "after_commit", once=True)
+    def reserve_after_selection(_session: Session) -> None:
+        """Commit a reservation from another session after the read transaction."""
+        _reserve(repo, "wallet", "A")
+
+    assert purge_wallet_observations(repo, _CUTOFF) == 1
+    assert _remaining(repo) == [2, 3, 4]
 
 
 def test_wallet_cleanup_preserves_anchors_across_wallets(

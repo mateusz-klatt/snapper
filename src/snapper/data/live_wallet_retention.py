@@ -19,7 +19,7 @@ _BATCH_SIZE = 500
 _MAX_BATCHES_PER_TICK = 30
 
 
-def _expired_ids(cutoff: datetime, batch_ids: Sequence[int] | None = None) -> Select[tuple[int]]:
+def _expired_ids(cutoff: datetime, batch_ids: Sequence[int] | None = None) -> Select[int]:
     """Find expired rows or recheck a selected batch by ID before deletion."""
     candidate = aliased(LiveWalletObservation)
     newer = aliased(LiveWalletObservation)
