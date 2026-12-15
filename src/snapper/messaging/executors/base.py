@@ -9570,6 +9570,29 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 pending, exchange_order_id, exchange_name
             )
 
+    async def _retire_settled_delta_head(
+        self,
+        frame: ExecutionUpdate,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Retire a delta-only FIFO head only once its exact exec_id is proven published.
+
+        If the same exec_id sits in ``pending.unpublished_fills``, publish the
+        queued durable prefix first so ordering behind that entry stays intact
+        until it commits. Truly unproven delta-only heads remain fail-closed.
+        """
+        exec_id = frame.exec_id
+        if not exec_id:
+            return False
+        if exec_id in pending.unpublished_fills:
+            await self._publish_queued_fills(pending, exchange_order_id, exchange_name)
+        if self._has_published_exec_id(exec_id, pending):
+            self._remove_unresolved_fill(exchange_order_id, frame)
+            return True
+        return False
+
     async def _drain_unresolved_fill_frames_locked(
         self,
         pending: PendingOrderState,
@@ -9580,7 +9603,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Frames remain retained until their durable write and booking settle, so a
         transient database failure never drops the original execution ID or fee
-        and never lets a later frame overtake the failed one. If an earlier frame
+        and never lets a later frame overtake the failed one. A delta-only head
+        retires only when its exact exec_id is proven published; truly unproven
+        delta-only heads stop FIFO draining fail-closed. If an earlier frame
         in the batch completed the order, any remaining covered frame is retired
         and any unbooked excess stays retained rather than being orphan-buffered.
 
@@ -9593,7 +9618,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         client_order_id = pending.request.client_order_id
         for frame in tuple(frames):
             if frame.cum_qty is None:
-                return False
+                if not await self._retire_settled_delta_head(
+                    frame, pending, exchange_order_id, exchange_name
+                ):
+                    return False
+                continue
             if self.pending_orders.get(client_order_id) is pending:
                 try:
                     await self._book_fill_under_lock(

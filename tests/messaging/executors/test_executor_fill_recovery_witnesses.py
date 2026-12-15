@@ -898,3 +898,148 @@ async def test_held_cancel_records_cum_fill_size_after_recon_corrective_books_ga
     assert params["cum_fill_size"] == pytest.approx(0.4)
     assert pending.cancel_event_held is False
     assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_delta_only_fifo_head_with_published_exec_id_retires_and_drains_next_frame() -> None:
+    """Retire a delta-only FIFO head whose exec_id is proven published and drain trailing frames.
+
+    Given: A tracked order with exec_id F1 already in published_exec_ids (last_seen=0.4) and
+        [D1(exec_id=F1, cum_qty=None), F2(exec_id=F2, cum_qty=0.7, fee=0.05)] retained,
+    When: _drain_unresolved_fill_frames_locked runs under pending.fill_lock,
+    Then: D1 retires without rebooking, F2 books 0.3 with fee 0.05 EUR, and the bucket empties.
+    """
+    executor, _, pending, inserted, ledger = _setup_durable_witness_executor()
+    pending.published_exec_ids.add("F1")
+    pending.last_seen_cum_qty = 0.4
+    pending.last_recorded_cum_qty = 0.4
+    d1 = _witness_fill("F1", 0.4, None, fee=0.10)
+    f2 = _witness_fill("F2", 0.3, 0.7, fee=0.05)
+    executor._unresolved_fill_frames["ex-1"] = [d1, f2]
+
+    async with pending.fill_lock:
+        drained = await executor._drain_unresolved_fill_frames_locked(
+            pending, "ex-1", ExchangeEnum.KRAKEN
+        )
+
+    assert drained is True
+    assert executor._unresolved_fill_frames == {}
+    assert [row["exec_id"] for row in inserted] == ["F2"]
+    assert [fill.trade_id for fill in ledger] == ["F2"]
+    assert ledger[0].last_size == pytest.approx(0.3)
+    assert ledger[0].fee == pytest.approx(0.05)
+    assert pending.last_seen_cum_qty == pytest.approx(0.7)
+
+
+@pytest.mark.asyncio
+async def test_unblock_retires_retained_delta_duplicate_after_durable_queue_commits() -> None:
+    """Retire a retained delta-only duplicate after unblock publishes the same exec_id from DB.
+
+    Given: A blocked order (venue_events unreadable) retaining delta-only D1 (exec_id=F1, 0.4)
+        and cumulative F2 (exec_id=F2, cum 0.7, fee 0.05),
+    When: venue_events heals containing durable row F1 (0.4, fee 0.10) and _reconcile_fill_gap runs,
+    Then: F1 publishes once from the durable queue, D1 retires without rebooking, and F2 books 0.3
+        with fee 0.05 EUR (total qty 0.7, total fee 0.15 EUR, unresolved bucket empty).
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "the venue_events read failed"
+    pending.recorded_plane_unread = True
+    d1 = _witness_fill("F1", 0.4, None, fee=0.10)
+    f2 = _witness_fill("F2", 0.3, 0.7, fee=0.05)
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(d1)
+        await executor._process_execution(f2)
+    assert executor._unresolved_fill_frames == {"ex-1": [d1, f2]}
+
+    repo = cast(AsyncMock, executor.repository)
+    repo.get_fill_venue_events_for_order.return_value = [
+        {
+            "id": 1,
+            "event_type": "fill_observed",
+            "exec_id": "F1",
+            "fill_size": 0.4,
+            "cum_fill_size": 0.4,
+            "fill_price": 100.0,
+            "fee": 0.10,
+            "fee_asset": "EUR",
+            "side": "buy",
+            "status": "open",
+            "payload_json": None,
+            "venue_timestamp": datetime.now(UTC),
+            "timestamp": datetime.now(UTC),
+            "liquidity_role": "taker",
+        }
+    ]
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.7)
+    )
+
+    assert result == "no_gap"
+    assert pending.recovery_blocked is None
+    assert executor._unresolved_fill_frames == {}
+    assert [fill.trade_id for fill in ledger] == ["F1", "F2"]
+    assert sum(fill.last_size for fill in ledger) == pytest.approx(0.7)
+    assert sum(fill.fee for fill in ledger) == pytest.approx(0.15)
+
+
+@pytest.mark.asyncio
+async def test_delta_head_waits_for_unpublished_queue_and_keeps_unproven_heads_fail_closed() -> (
+    None
+):
+    """Keep ordering behind an unpublished queue entry and hold truly unproven delta-only heads.
+
+    Given: An order with [D1(exec_id=F1, cum=None), F2(cum=0.7)] where F1 sits in unpublished_fills
+        and fails its first publish before succeeding, plus separate unproven id-less and unseen-id
+        delta-only heads,
+    When: _drain_unresolved_fill_frames_locked runs across failed and healed publishes and on
+        unproven heads,
+    Then: D1 and F2 stay held while F1 remains unpublished, drain in order once F1 publishes, and
+        id-less or unseen-id delta-only heads remain fail-closed.
+    """
+    executor, _, pending, _, ledger = _setup_durable_witness_executor(
+        publish_ok=[False, True, True]
+    )
+    f1_queued = _witness_fill("F1", 0.4, 0.4, fee=0.10)
+    pending.recorded_exec_ids.add("F1")
+    pending.last_recorded_cum_qty = 0.4
+    pending.unpublished_fills["F1"] = f1_queued
+    pending.unpublished_fees["F1"] = (0.10, "EUR")
+    d1 = _witness_fill("F1", 0.4, None, fee=0.10)
+    f2 = _witness_fill("F2", 0.3, 0.7, fee=0.05)
+    executor._unresolved_fill_frames["ex-1"] = [d1, f2]
+
+    async with pending.fill_lock:
+        first = await executor._drain_unresolved_fill_frames_locked(
+            pending, "ex-1", ExchangeEnum.KRAKEN
+        )
+
+    assert first is False
+    assert executor._unresolved_fill_frames == {"ex-1": [d1, f2]}
+    assert list(pending.unpublished_fills) == ["F1"]
+    assert ledger == []
+
+    async with pending.fill_lock:
+        second = await executor._drain_unresolved_fill_frames_locked(
+            pending, "ex-1", ExchangeEnum.KRAKEN
+        )
+
+    assert second is True
+    assert executor._unresolved_fill_frames == {}
+    assert pending.unpublished_fills == {}
+    assert [fill.trade_id for fill in ledger] == ["F1", "F2"]
+    assert sum(fill.fee for fill in ledger) == pytest.approx(0.15)
+
+    for unproven in (
+        _witness_fill(None, 0.2, None, fee=0.02),
+        _witness_fill("F-unseen", 0.2, None, fee=0.02),
+    ):
+        executor._unresolved_fill_frames["ex-1"] = [unproven]
+        async with pending.fill_lock:
+            assert (
+                await executor._drain_unresolved_fill_frames_locked(
+                    pending, "ex-1", ExchangeEnum.KRAKEN
+                )
+                is False
+            )
+        assert executor._unresolved_fill_frames == {"ex-1": [unproven]}
