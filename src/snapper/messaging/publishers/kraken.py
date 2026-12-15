@@ -1301,8 +1301,11 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 self._next_candle_repair_at = min(self._next_candle_repair_at, retry_at)
         return self._strategy_symbols
 
-    def _request_strategy_symbol_refresh(self) -> float:
-        """Start at most one lookup per cache lifetime and join it on publisher stop.
+    def _request_strategy_symbol_refresh(self, *, force: bool = False) -> float:
+        """Schedule one lookup at a time and join it on publisher stop.
+
+        Args:
+            force: Allow a reconnect to refresh before the cache deadline.
 
         Returns:
             Next lookup deadline, or infinity if a lookup is in progress.
@@ -1311,7 +1314,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         task = self._strategy_symbol_refresh_task
         if task is not None and not task.done():
             return math.inf
-        if now < self._strategy_symbol_refresh_at:
+        if not force and now < self._strategy_symbol_refresh_at:
             return self._strategy_symbol_refresh_at
         self._strategy_symbol_refresh_at = now + _STRATEGY_SYMBOL_REFRESH_S
         task = asyncio.create_task(self._refresh_strategy_symbols())
@@ -1319,6 +1322,13 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._recovery_tasks.add(task)
         task.add_done_callback(self._recovery_tasks.discard)
         return math.inf
+
+    def _refresh_catchup_strategy_symbols(self) -> asyncio.Task[None] | None:
+        """Start or reuse the bounded background refresh for a reconnect."""
+        if not self.running:
+            return None
+        self._request_strategy_symbol_refresh(force=True)
+        return self._strategy_symbol_refresh_task
 
     async def _refresh_strategy_symbols(self) -> None:
         """Replace the cached native symbols and prefixes after a successful read."""
@@ -1479,6 +1489,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                     insert_missing=self._insert_catchup_candle_rows,
                     correct_zero=self._correct_catchup_candle_rows,
                     strategy_priority=self._catchup_strategy_priority,
+                    refresh_strategy=self._refresh_catchup_strategy_symbols,
                 ),
             )
             return [asyncio.create_task(self._candle_catchup.run())]
