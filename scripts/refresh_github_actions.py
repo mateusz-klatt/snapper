@@ -3,7 +3,12 @@
 Walks ``<root>/.github/workflows/*.yml`` for the parent repo plus the
 ``frontend``, ``ios``, ``integrations/snapper-mcp``, and
 ``integrations/snapper-delegate`` submodules, and bumps each
-``uses: <owner>/<repo>@<ref>`` reference to the latest release.
+``uses: <owner>/<repo>@<ref>`` reference to the newest release that is at
+least ``MIN_RELEASE_AGE_DAYS`` old (see ``scripts.release_age``), the same
+cooldown Dependabot applies to GitHub Actions. When the newest release is too
+young, the newest eligible one is taken instead, so an action is never frozen
+because its latest release is recent. A pin is never moved to an older version
+than it already names.
 
 Three pinning styles are recognised and preserved:
 
@@ -24,9 +29,12 @@ import json
 import re
 import subprocess
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import Final
 
+from scripts.release_age import parse_timestamp
+from scripts.release_age import release_cutoff
 from snapper.core.json_types import JsonValue
 from snapper.infrastructure.security.path_validation import canonical_directory
 from snapper.infrastructure.security.path_validation import resolve_path_within_root
@@ -51,6 +59,8 @@ SHA_RE: Final = re.compile(r"^[0-9a-f]{40}$")
 TAG_REF_RE: Final = re.compile(r"^v\d+(\.\d+)*$")
 MAJOR_TAG_RE: Final = re.compile(r"^v\d+$")
 EXTRACT_MAJOR_RE: Final = re.compile(r"^v(\d+)")
+VERSION_KEY_RE: Final = re.compile(r"^v?(\d+(?:\.\d+)*)$")
+RELEASES_PAGE_SIZE: Final = 30
 
 
 def _gh_api(path: str) -> JsonValue:
@@ -105,27 +115,115 @@ def ensure_gh_authenticated() -> None:
         ) from exc
 
 
+def version_key(tag: str) -> tuple[int, ...] | None:
+    """Return a version-shaped tag as a tuple of release numbers.
+
+    Args:
+        tag: A tag such as ``v6.0.2`` or ``6.0.2``.
+
+    Returns:
+        The release numbers, or ``None`` when the tag is not version-shaped.
+    """
+    match = VERSION_KEY_RE.match(tag)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _is_older(candidate: str, current: str) -> bool:
+    """Report whether a candidate tag names an older version than the current one.
+
+    Args:
+        candidate: The tag a refresh would move to.
+        current: The tag or version comment the pin names today.
+
+    Returns:
+        ``True`` only when both are version-shaped and the candidate is lower.
+    """
+    candidate_key = version_key(candidate)
+    current_key = version_key(current)
+    if candidate_key is None or current_key is None:
+        return False
+    width = max(len(candidate_key), len(current_key))
+    padded_candidate = candidate_key + (0,) * (width - len(candidate_key))
+    padded_current = current_key + (0,) * (width - len(current_key))
+    return padded_candidate < padded_current
+
+
+def _is_final_release(release: dict[str, JsonValue]) -> bool:
+    """Report whether a release payload is published, final and not a draft.
+
+    Args:
+        release: One element of the GitHub releases list.
+
+    Returns:
+        ``True`` for a non-draft, non-prerelease release.
+    """
+    return release.get("draft") is False and release.get("prerelease") is False
+
+
+def mature_release_tag(release: JsonValue, cutoff: datetime) -> str | None:
+    """Return a release's tag when it is final and published before the cutoff.
+
+    Args:
+        release: One element of the GitHub releases list.
+        cutoff: Latest publication time an eligible release may have.
+
+    Returns:
+        The release's ``tag_name``, or ``None`` when it is not eligible.
+    """
+    if not isinstance(release, dict) or not _is_final_release(release):
+        return None
+    tag = release.get("tag_name")
+    published = release.get("published_at")
+    if not isinstance(tag, str) or not tag or not isinstance(published, str):
+        return None
+    stamp = parse_timestamp(published)
+    if stamp is None or stamp > cutoff:
+        return None
+    return tag
+
+
+def newest_mature_tag(releases: list[JsonValue], cutoff: datetime) -> str | None:
+    """Pick the newest eligible release tag.
+
+    The highest version-shaped tag wins, so a later backport release of an
+    older major line never displaces the current one. When no eligible tag is
+    version-shaped, the most recently created eligible release wins, matching
+    GitHub's own ordering of the releases list.
+
+    Args:
+        releases: The GitHub releases list, newest first.
+        cutoff: Latest publication time an eligible release may have.
+
+    Returns:
+        The chosen tag, or ``None`` when no release is eligible.
+    """
+    tags = [tag for tag in (mature_release_tag(release, cutoff) for release in releases) if tag]
+    versioned = [(key, tag) for tag in tags if (key := version_key(tag)) is not None]
+    if versioned:
+        return max(versioned)[1]
+    return tags[0] if tags else None
+
+
 def latest_release_tag(owner: str, repo: str) -> str | None:
-    """Return the tag name of the latest release, or None when unavailable.
+    """Return the tag of the newest release that is old enough to adopt.
 
     Args:
         owner: GitHub repository owner.
         repo: GitHub repository name.
 
     Returns:
-        Release ``tag_name`` string, or None if the repo has no releases or
-        the API call failed.
+        Release ``tag_name`` string, or None if the repo has no eligible
+        release or the API call failed.
     """
     try:
-        data = _gh_api(f"repos/{owner}/{repo}/releases/latest")
+        data = _gh_api(f"repos/{owner}/{repo}/releases?per_page={RELEASES_PAGE_SIZE}")
     except subprocess.CalledProcessError:
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, list):
         return None
-    tag = data.get("tag_name")
-    if not isinstance(tag, str) or not tag:
-        return None
-    return tag
+    return newest_mature_tag(data, release_cutoff())
 
 
 def resolve_tag_to_sha(owner: str, repo: str, tag: str) -> str | None:
@@ -195,17 +293,18 @@ def compute_new_tag_ref(current_ref: str, latest_tag: str) -> str | None:
         latest_tag: Latest release tag for the action repo.
 
     Returns:
-        Replacement ref string, or None when no change is needed.
+        Replacement ref string, or None when no change is needed. A ref is
+        never replaced by an older version.
     """
     if MAJOR_TAG_RE.match(current_ref):
         major_match = EXTRACT_MAJOR_RE.match(latest_tag)
         if major_match is None:
             return None
         new_major = f"v{major_match.group(1)}"
-        if new_major == current_ref:
+        if new_major == current_ref or _is_older(new_major, current_ref):
             return None
         return new_major
-    if current_ref == latest_tag:
+    if current_ref == latest_tag or _is_older(latest_tag, current_ref):
         return None
     return latest_tag
 
@@ -234,6 +333,44 @@ def update_trailer_for_sha(trailer: str, latest_tag: str) -> str:
     )
     rest = tag_and_rest[token_end:]
     return f"{leading_whitespace}# {latest_tag}{rest}"
+
+
+def pinned_version(trailer: str) -> str | None:
+    """Return the version a SHA pin's trailing comment records.
+
+    Args:
+        trailer: Trailing portion of the matched line, such as ``" # v6.0.2"``.
+
+    Returns:
+        The first token after ``#``, or ``None`` when there is no comment.
+    """
+    stripped = trailer.strip()
+    if not stripped.startswith("#"):
+        return None
+    tokens = stripped[1:].split()
+    return tokens[0] if tokens else None
+
+
+def sha_replacement(match: re.Match[str], latest_tag: str) -> tuple[str, str] | None:
+    """Return the new SHA and trailer for a SHA-pinned ``uses:`` line.
+
+    Args:
+        match: The ``USES_RE`` match of the line.
+        latest_tag: The release tag the refresh would move to.
+
+    Returns:
+        ``(new_sha, new_trailer)``, or ``None`` when the pin stays. It stays
+        when the tag is older than the version its comment records, when the
+        tag cannot be resolved, or when the SHA would not change.
+    """
+    trailer = match.group("trailer")
+    recorded = pinned_version(trailer)
+    if recorded is not None and _is_older(latest_tag, recorded):
+        return None
+    new_sha = resolve_tag_to_sha(match.group("owner"), match.group("repo"), latest_tag)
+    if new_sha is None or new_sha == match.group("ref"):
+        return None
+    return new_sha, update_trailer_for_sha(trailer, latest_tag)
 
 
 def process_line(line: str) -> tuple[str, bool]:
@@ -265,17 +402,13 @@ def process_line(line: str) -> tuple[str, bool]:
         return line, False
 
     if is_sha:
-        new_sha = resolve_tag_to_sha(owner, repo, latest_tag)
-        if new_sha is None or new_sha == current_ref:
-            return line, False
-        new_ref = new_sha
-        new_trailer = update_trailer_for_sha(trailer, latest_tag)
+        replacement = sha_replacement(match, latest_tag)
     else:
         candidate = compute_new_tag_ref(current_ref, latest_tag)
-        if candidate is None:
-            return line, False
-        new_ref = candidate
-        new_trailer = trailer
+        replacement = (candidate, trailer) if candidate is not None else None
+    if replacement is None:
+        return line, False
+    new_ref, new_trailer = replacement
 
     new_line = f"{match.group('lead')}{owner}/{repo}@{new_ref}{new_trailer}"
     if line.endswith("\n"):

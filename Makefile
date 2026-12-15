@@ -7,7 +7,7 @@ help:
 	$(info system-deps Install system dependencies [Linux/macOS])
 	$(info setup       Create virtual environment and install dependencies)
 	$(info pre-refresh Sync pre-commit hooks with pyproject versions)
-	$(info py-refresh      Refresh Python dependencies [upgrade to latest])
+	$(info py-refresh      Refresh Python dependencies [newest releases at least 2 days old])
 	$(info mcp-refresh     Refresh snapper-mcp dependencies [upgrade to latest])
 	$(info actions-refresh Bump GitHub Actions versions across all workflow files)
 	$(info refresh         Refresh pre-commit, Python, UI, snapper-mcp deps + Actions)
@@ -267,14 +267,12 @@ mcp-pat:
 	$(PYRUN) snapper dev-mint-pat
 
 py-refresh:
-	$(info Upgrading local Poetry tool...)
-	$(PYRUN) pip install --upgrade poetry
+	$(info Upgrading local Poetry tool to the newest release at least 2 days old...)
+	$(PYRUN) pip install --upgrade --uploaded-prior-to P2D poetry
 	$(info Clearing Poetry cache...)
 	-$(PYRUN) poetry cache clear --all -n .
-	$(info Bumping Python dependency constraints to latest available versions...)
-	$(VENV_PY) scripts/refresh_python_deps.py
-	$(info Refreshing Python lock file within the current constraints...)
-	$(PYRUN) poetry update
+	$(info Bumping Python constraints and the lock to releases at least 2 days old...)
+	$(PYRUN) scripts.refresh_python_deps
 	$(PYRUN) poetry install --with dev --with cloud
 	$(info Python dependencies refreshed!)
 

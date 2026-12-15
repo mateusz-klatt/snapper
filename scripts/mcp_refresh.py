@@ -5,6 +5,13 @@ latest versions while keeping selected protected dependencies at their existing
 version ranges, then removes node_modules while PRESERVING
 ``package-lock.json`` and reinstalls against that lock.
 
+The upgrade passes npm-check-updates ``--cooldown`` with ``MIN_RELEASE_AGE_DAYS``
+(see ``scripts.release_age``), the same window Dependabot and the frontend's
+pnpm use. A plain number means days to npm-check-updates. When the latest
+version is still inside the window, npm-check-updates falls back to the greatest
+version that is old enough, so a dependency is never frozen just because its
+latest release is recent.
+
 Mirrors scripts/ui_refresh.py but uses npm (snapper-mcp's package manager of
 record) and npm-check-updates for the latest-version bump, since snapper-mcp
 ships its own ``package-lock.json`` and is published as a standalone npm
@@ -30,6 +37,7 @@ and bump both together once a stable typescript-eslint widens that peer range.
 
 from pathlib import Path
 
+from scripts.release_age import MIN_RELEASE_AGE_DAYS
 from scripts.ui_refresh import collect_dependency_specs
 from scripts.ui_refresh import guard_against_downgrades
 from scripts.ui_refresh import read_package_json
@@ -44,10 +52,11 @@ PROTECTED_DEPENDENCIES: tuple[str, ...] = ("eslint", "@eslint/js", "typescript")
 def upgrade_dependencies_npm(mcp_dir: Path) -> None:
     """Upgrade direct snapper-mcp dependencies to latest versions, never regressing.
 
-    Runs ``npx --yes npm-check-updates -u`` excluding protected dependency
-    names, so the bumped package.json keeps the protected entries at their
-    current major range while every other dependency is rewritten to the
-    latest available version. npm-check-updates resolves its default ``latest``
+    Runs ``npx --yes npm-check-updates -u --cooldown <days>`` excluding
+    protected dependency names, so the bumped package.json keeps the protected
+    entries at their current major range while every other dependency is
+    rewritten to the newest version at least ``MIN_RELEASE_AGE_DAYS`` old.
+    npm-check-updates resolves its default ``latest``
     target against the mutable ``latest`` dist-tag, so a stale metadata cache or
     a dist-tag pointing at an older release can rewrite a dependency below the
     committed version. The same downgrade guard used by the UI refresh restores
@@ -65,13 +74,17 @@ def upgrade_dependencies_npm(mcp_dir: Path) -> None:
 
     specs_before = collect_dependency_specs(read_package_json(package_json))
 
-    print("Upgrading snapper-mcp direct dependencies to latest...")
+    print(
+        f"Upgrading snapper-mcp direct dependencies to the newest releases at least {MIN_RELEASE_AGE_DAYS} days old..."
+    )
     run_cmd(
         [
             "npx",
             "--yes",
             "npm-check-updates",
             "-u",
+            "--cooldown",
+            str(MIN_RELEASE_AGE_DAYS),
             "--reject",
             ",".join(PROTECTED_DEPENDENCIES),
         ],

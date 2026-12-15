@@ -65,6 +65,27 @@ and pre-commit hooks. The Python refresh also reinstalls the current project
 so its installed dependency metadata matches the updated manifest and lock file.
 `make update` additionally refreshes Docker build-tool pins.
 
+Every refresh step adopts only releases at least two days old. Dependabot uses
+the same window (`cooldown.default-days: 2`), and so does the frontend's pnpm
+(`minimumReleaseAge: 2880` minutes). `scripts/release_age.py` holds the shared
+value, and each tool applies it as follows:
+
+- Poetry resolves with `POETRY_SOLVER_MIN_RELEASE_AGE=2`.
+- The Poetry tool is upgraded with `pip install --uploaded-prior-to P2D`.
+- npm-check-updates runs with `--cooldown 2`.
+- A GitHub Action moves only to a release published at least two days ago.
+
+When the newest release is still too young, the newest eligible release is
+taken instead, so a dependency is never frozen. A package whose locked version
+is itself younger than two days, for example one taken in by an owner waiver
+or a security update, stays exactly where it is. A pin is never moved
+backwards.
+
+A second refresh in a row changes nothing. Run `make py-refresh` twice: after
+the second run, `git status --porcelain` shows no change beyond the first
+run's. To take a younger release on purpose, bump that one package by hand and
+record the waiver in the pull request.
+
 On native Windows, Make runs Python commands in UTF-8 mode. Frontend formatting
 preserves each file's existing line endings (`endOfLine: auto`), allowing Windows,
 Linux, and macOS checkouts to use their local Git line-ending settings.

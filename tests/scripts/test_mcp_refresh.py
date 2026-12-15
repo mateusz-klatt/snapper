@@ -14,6 +14,7 @@ from scripts.mcp_refresh import install_dependencies_npm
 from scripts.mcp_refresh import main
 from scripts.mcp_refresh import refresh_mcp
 from scripts.mcp_refresh import upgrade_dependencies_npm
+from scripts.release_age import MIN_RELEASE_AGE_DAYS
 
 
 class TestUpgradeDependenciesNpm:
@@ -42,7 +43,8 @@ class TestUpgradeDependenciesNpm:
 
         Given: A directory with package.json,
         When: upgrade_dependencies_npm is called,
-        Then: ``npx --yes npm-check-updates -u --reject <protected>`` runs in cwd.
+        Then: ``npx --yes npm-check-updates -u --cooldown <days> --reject <protected>``
+            runs in cwd.
         """
         package_json = tmp_path / "package.json"
         package_json.write_text("{}")
@@ -58,6 +60,8 @@ class TestUpgradeDependenciesNpm:
                     "--yes",
                     "npm-check-updates",
                     "-u",
+                    "--cooldown",
+                    str(MIN_RELEASE_AGE_DAYS),
                     "--reject",
                     ",".join(PROTECTED_DEPENDENCIES),
                 ],
@@ -96,6 +100,8 @@ class TestUpgradeDependenciesNpm:
                 "--yes",
                 "npm-check-updates",
                 "-u",
+                "--cooldown",
+                str(MIN_RELEASE_AGE_DAYS),
                 "--reject",
                 ",".join(PROTECTED_DEPENDENCIES),
             ],
@@ -208,6 +214,8 @@ class TestRefreshMcp:
                         "--yes",
                         "npm-check-updates",
                         "-u",
+                        "--cooldown",
+                        str(MIN_RELEASE_AGE_DAYS),
                         "--reject",
                         ",".join(PROTECTED_DEPENDENCIES),
                     ],
