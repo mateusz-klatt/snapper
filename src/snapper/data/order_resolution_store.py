@@ -1,0 +1,648 @@
+"""Durable order-resolution guards and the consumer's persisted fill dedupe.
+
+A guard row exists for every live strategy order from the moment its command
+commits. The wallet and instrument stay guarded while any of their guards has
+no ``released`` fact. A guard is released in exactly two ways:
+
+- ``prove_and_release``: in one transaction serialised on the order, the
+  executor's durable venue evidence shows the order terminal, and the quantity
+  the consumer booked (the sum of ``order_booked_fills``) equals the venue's
+  cumulative fill. A ``hold`` fact, or a rejection contradicted by an accepted
+  fact or a terminal report, keeps the guard.
+- ``release_by_owner``: an owner reset, recorded with who, when and why.
+
+Nothing else releases a guard: no timer, no restart, and no ``cancelled``
+event on its own.
+"""
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from sqlalchemy import ColumnElement
+from sqlalchemy import and_
+from sqlalchemy import exists
+from sqlalchemy import func
+from sqlalchemy import select
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.core.json_types import JsonObject
+from snapper.data.models import OrderBookedFill
+from snapper.data.models import OrderResolutionFact
+from snapper.data.models import OrderResolutionGuard
+from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import where_current_revision
+from snapper.data.repository_types import OrderResolutionGuardInsertRow
+
+RELEASED: Final = "released"
+HOLD: Final = "hold"
+PROOF: Final = "proof"
+OWNER_RESET: Final = "owner_reset"
+REJECTION_CONTRADICTED: Final = "rejection_contradicted"
+"""Hold kind for a rejection that an accepted fact or a terminal report contradicts."""
+
+_REJECTION_TYPES: Final = frozenset(
+    {"order_rejected", "order_breaker_open", "order_interlock_blocked"}
+)
+_CONTRADICTING_TYPES: Final = frozenset({"order_accepted", "order_terminal", "fill_observed"})
+_NEVER_DISPATCHED_STATUSES: Final = frozenset({"expired", "cancelled"})
+_QUANTITY_TOLERANCE: Final = 1e-9
+_CONTRADICTION_TERMS: Final = (
+    "engine",
+    "rejected order also has an accepted fact, a terminal report or a fill",
+)
+_ACCEPTED_TERMS: Final = ("engine", "ACCEPTED published after the order's rejection")
+
+
+@dataclass(frozen=True, slots=True)
+class GuardKey:
+    """Identity of one guarded order."""
+
+    wallet_public_id: str
+    exchange: str
+    client_order_id: str
+    generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OpenGuard:
+    """One unreleased guard with the quantity booked against it so far."""
+
+    key: GuardKey
+    instrument: str
+    side: str
+    quantity: float
+    opened_at: datetime
+    hold_kind: str | None
+    booked: float
+
+
+@dataclass(frozen=True, slots=True)
+class VenueEvidence:
+    """The executor's durable evidence for one order, reduced to what proof needs."""
+
+    event_types: frozenset[str]
+    venue_cum: float
+    filled_terminal: bool
+    never_dispatched: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ResolutionProof:
+    """Outcome of one proof attempt.
+
+    ``outcome`` is ``released``, ``already_released``, ``unknown_guard``,
+    ``held``, ``rejection_contradicted``, ``not_terminal`` or
+    ``booked_mismatch``.
+    """
+
+    outcome: str
+    venue_cum: float = 0.0
+    booked: float = 0.0
+
+    @property
+    def released(self) -> bool:
+        """Return whether this attempt or an earlier one released the guard."""
+        return self.outcome in {RELEASED, "already_released"}
+
+
+def quantities_match(booked: float, venue_cum: float) -> bool:
+    """Compare booked and venue quantities within float noise only.
+
+    Args:
+        booked: Sum of the consumer's booked fills.
+        venue_cum: Venue cumulative fill.
+
+    Returns:
+        True when the two agree to nine significant digits.
+    """
+    return abs(booked - venue_cum) <= _QUANTITY_TOLERANCE * max(1.0, abs(venue_cum))
+
+
+def assess_evidence(evidence: VenueEvidence) -> str | None:
+    """Classify venue evidence as terminal, or name why it is not.
+
+    A rejection counts as terminal only while nothing contradicts it. An
+    accepted fact, a terminal report or a fill after a rejection means the
+    order may have existed while the engine believed it refused, so the
+    order stays unresolved until an audited owner reset.
+
+    Args:
+        evidence: Durable venue evidence for the order.
+
+    Returns:
+        None when the order is terminal, otherwise ``rejection_contradicted``
+        or ``not_terminal``.
+    """
+    types = evidence.event_types
+    if types & _REJECTION_TYPES:
+        return REJECTION_CONTRADICTED if types & _CONTRADICTING_TYPES else None
+    if evidence.filled_terminal or "order_terminal" in types or evidence.never_dispatched:
+        return None
+    return "not_terminal"
+
+
+def _guard_filter(key: GuardKey) -> ColumnElement[bool]:
+    """Match one guard row by its identity."""
+    return and_(
+        OrderResolutionGuard.wallet_public_id == key.wallet_public_id,
+        OrderResolutionGuard.exchange == key.exchange,
+        OrderResolutionGuard.client_order_id == key.client_order_id,
+        OrderResolutionGuard.generation == key.generation,
+    )
+
+
+def _fact_exists(fact: str) -> ColumnElement[bool]:
+    """Correlate a fact of one kind with the guard row of the enclosing query."""
+    return exists().where(
+        OrderResolutionFact.wallet_public_id == OrderResolutionGuard.wallet_public_id,
+        OrderResolutionFact.exchange == OrderResolutionGuard.exchange,
+        OrderResolutionFact.client_order_id == OrderResolutionGuard.client_order_id,
+        OrderResolutionFact.generation == OrderResolutionGuard.generation,
+        OrderResolutionFact.fact == fact,
+    )
+
+
+async def begin_guard_transaction(
+    session: AsyncSession, dialect: str, client_order_id: str
+) -> None:
+    """Open a transaction serialised on one order, as its first statement.
+
+    PostgreSQL forces ``READ COMMITTED`` so the proof reads what other
+    writers committed before the lock was granted, then takes an advisory
+    lock keyed by the order. SQLite reserves the database for writing. Any
+    other dialect fails closed.
+
+    Args:
+        session: Fresh session whose transaction this opens.
+        dialect: Repository dialect name.
+        client_order_id: Order the transaction serialises on.
+
+    Raises:
+        NotImplementedError: For a dialect other than PostgreSQL or SQLite.
+    """
+    if dialect == "postgresql":
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended('order_resolution:' || :cid, 0))"),
+            {"cid": client_order_id},
+        )
+        return
+    if dialect == "sqlite":
+        await session.execute(text("BEGIN IMMEDIATE"))
+        return
+    raise NotImplementedError(f"order resolution transaction not implemented for {dialect}")
+
+
+async def booked_quantity(session: AsyncSession, key: GuardKey) -> float:
+    """Sum the quantity the consumer booked for one order.
+
+    Args:
+        session: Open session.
+        key: Order identity.
+
+    Returns:
+        The booked quantity, 0.0 when nothing is booked.
+    """
+    total = await session.scalar(
+        select(func.coalesce(func.sum(OrderBookedFill.quantity), 0.0)).where(
+            OrderBookedFill.wallet_public_id == key.wallet_public_id,
+            OrderBookedFill.exchange == key.exchange,
+            OrderBookedFill.client_order_id == key.client_order_id,
+        )
+    )
+    return float(total or 0.0)
+
+
+async def read_venue_evidence(session: AsyncSession, key: GuardKey) -> VenueEvidence:
+    """Read the executor's durable venue evidence for one live order.
+
+    The cumulative fill is the larger of the highest reported cumulative and
+    the sum of fill deltas, so a missing cumulative never lowers it.
+
+    Args:
+        session: Open session.
+        key: Order identity.
+
+    Returns:
+        The reduced evidence.
+    """
+    rows = (
+        await session.execute(
+            select(
+                VenueEvent.event_type,
+                VenueEvent.status,
+                VenueEvent.fill_size,
+                VenueEvent.cum_fill_size,
+            ).where(
+                VenueEvent.client_order_id == key.client_order_id,
+                VenueEvent.exchange == key.exchange,
+                VenueEvent.mode == "live",
+            )
+        )
+    ).all()
+    types = frozenset(str(row.event_type) for row in rows)
+    fills = [row for row in rows if row.event_type == "fill_observed"]
+    highest = max((float(row.cum_fill_size or 0.0) for row in rows), default=0.0)
+    summed = sum(float(row.fill_size or 0.0) for row in fills)
+    filled = any(str(row.status or "").lower() == "filled" for row in fills)
+    never_dispatched = not rows and await _command_never_dispatched(session, key)
+    return VenueEvidence(types, max(highest, summed), filled, never_dispatched)
+
+
+async def _command_never_dispatched(session: AsyncSession, key: GuardKey) -> bool:
+    """Return whether the order's command ended before it was ever dispatched."""
+    row = (
+        await session.execute(
+            select(TradeCommand.status, TradeCommand.dispatched_at).where(
+                TradeCommand.client_order_id == key.client_order_id,
+                TradeCommand.exchange == key.exchange,
+                where_current_revision(TradeCommand.known_to),
+            )
+        )
+    ).first()
+    if row is None:
+        return False
+    return str(row.status) in _NEVER_DISPATCHED_STATUSES and row.dispatched_at is None
+
+
+async def _guard_facts(session: AsyncSession, key: GuardKey) -> dict[str, str]:
+    """Return each recorded fact of one guard with its kind."""
+    rows = await session.execute(
+        select(OrderResolutionFact.fact, OrderResolutionFact.kind).where(
+            OrderResolutionFact.wallet_public_id == key.wallet_public_id,
+            OrderResolutionFact.exchange == key.exchange,
+            OrderResolutionFact.client_order_id == key.client_order_id,
+            OrderResolutionFact.generation == key.generation,
+        )
+    )
+    return {str(row.fact): str(row.kind) for row in rows}
+
+
+def _fact(
+    key: GuardKey,
+    fact: str,
+    now: datetime,
+    terms: tuple[str, str, str],
+    detail: JsonObject | None = None,
+) -> OrderResolutionFact:
+    """Build one fact row from its kind, actor and reason."""
+    kind, actor, reason = terms
+    return OrderResolutionFact(
+        wallet_public_id=key.wallet_public_id,
+        exchange=key.exchange,
+        client_order_id=key.client_order_id,
+        generation=key.generation,
+        fact=fact,
+        recorded_at=now,
+        kind=kind,
+        actor=actor[:128],
+        reason=reason[:512],
+        detail=detail,
+    )
+
+
+async def list_open_guards(
+    session: AsyncSession,
+    *,
+    wallet_public_id: str | None = None,
+    exchange: str | None = None,
+    instrument: str | None = None,
+) -> list[OpenGuard]:
+    """List every unreleased guard, optionally narrowed to one scope.
+
+    Args:
+        session: Open session.
+        wallet_public_id: Only this wallet, when given.
+        exchange: Only this exchange, when given.
+        instrument: Only this instrument, when given.
+
+    Returns:
+        Open guards, oldest first.
+    """
+    filters: list[ColumnElement[bool]] = [~_fact_exists(RELEASED)]
+    if wallet_public_id is not None:
+        filters.append(OrderResolutionGuard.wallet_public_id == wallet_public_id)
+    if exchange is not None:
+        filters.append(OrderResolutionGuard.exchange == exchange)
+    if instrument is not None:
+        filters.append(OrderResolutionGuard.instrument == instrument)
+    guards = (
+        await session.scalars(
+            select(OrderResolutionGuard).where(*filters).order_by(OrderResolutionGuard.opened_at)
+        )
+    ).all()
+    result: list[OpenGuard] = []
+    for guard in guards:
+        key = GuardKey(
+            guard.wallet_public_id, guard.exchange, guard.client_order_id, guard.generation
+        )
+        facts = await _guard_facts(session, key)
+        result.append(
+            OpenGuard(
+                key,
+                guard.instrument,
+                guard.side,
+                guard.quantity,
+                guard.opened_at,
+                facts.get(HOLD),
+                await booked_quantity(session, key),
+            )
+        )
+    return result
+
+
+async def _latest_guard(
+    session: AsyncSession, wallet_public_id: str, exchange: str, client_order_id: str
+) -> OrderResolutionGuard | None:
+    """Return the newest guard generation of one order, if it ever had a guard."""
+    return await session.scalar(
+        select(OrderResolutionGuard)
+        .where(
+            OrderResolutionGuard.wallet_public_id == wallet_public_id,
+            OrderResolutionGuard.exchange == exchange,
+            OrderResolutionGuard.client_order_id == client_order_id,
+        )
+        .order_by(OrderResolutionGuard.generation.desc())
+        .limit(1)
+    )
+
+
+def _key(guard: OrderResolutionGuard) -> GuardKey:
+    """Return the identity of a guard row."""
+    return GuardKey(guard.wallet_public_id, guard.exchange, guard.client_order_id, guard.generation)
+
+
+async def unresolved_reason(
+    session: AsyncSession, wallet_public_id: str, exchange: str, client_order_id: str
+) -> str | None:
+    """Say why an order is unresolved, inside the caller's transaction.
+
+    For callers that must not settle anything while the order is unresolved,
+    such as the live wallet reservation settlement.
+
+    Args:
+        session: Caller's session.
+        wallet_public_id: Wallet of the order.
+        exchange: Exchange of the order.
+        client_order_id: Order to check.
+
+    Returns:
+        The hold kind (for example ``rejection_contradicted``), ``open`` for
+        an open guard without a hold, or None when the order has no open guard.
+    """
+    guard = await _latest_guard(session, wallet_public_id, exchange, client_order_id)
+    if guard is None:
+        return None
+    facts = await _guard_facts(session, _key(guard))
+    if RELEASED in facts:
+        return None
+    return facts.get(HOLD, "open")
+
+
+async def record_contradiction(
+    session: AsyncSession, key: GuardKey, terms: tuple[str, str], now: datetime
+) -> GuardKey | None:
+    """Store that a rejected order was contradicted, inside the caller's transaction.
+
+    The order's open guard gets a ``rejection_contradicted`` hold. When its
+    guard was already released, a new generation opens with that hold, so
+    the order counts as unresolved again until an audited owner reset.
+
+    Args:
+        session: Caller's session, serialised on the order.
+        key: Wallet, exchange and order; the generation is ignored.
+        terms: The component that saw the contradiction, and what it saw.
+        now: Time of the contradiction.
+
+    Returns:
+        The held guard's key, or None when the order never had a guard.
+    """
+    guard = await _latest_guard(session, key.wallet_public_id, key.exchange, key.client_order_id)
+    if guard is None:
+        return None
+    held = _key(guard)
+    facts = await _guard_facts(session, held)
+    if RELEASED in facts:
+        held = GuardKey(
+            held.wallet_public_id, held.exchange, held.client_order_id, held.generation + 1
+        )
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=held.wallet_public_id,
+                exchange=held.exchange,
+                client_order_id=held.client_order_id,
+                generation=held.generation,
+                instrument=guard.instrument,
+                side=guard.side,
+                quantity=guard.quantity,
+                opened_at=now,
+            )
+        )
+        await session.flush()
+        facts = {}
+    if HOLD not in facts:
+        session.add(_fact(held, HOLD, now, (REJECTION_CONTRADICTED, *terms)))
+    await session.flush()
+    return held
+
+
+async def release_by_owner(
+    session: AsyncSession, guards: Iterable[OpenGuard], terms: tuple[str, str], now: datetime
+) -> list[str]:
+    """Record an owner reset for each guard inside the caller's transaction.
+
+    Args:
+        session: Session whose transaction also holds the caller's audit row.
+        guards: Open guards to release.
+        terms: The operator who answers for the reset, and why.
+        now: Time of the reset.
+
+    Returns:
+        The released client order ids.
+    """
+    actor, reason = terms
+    released: list[str] = []
+    for guard in guards:
+        session.add(_fact(guard.key, RELEASED, now, (OWNER_RESET, actor, reason)))
+        released.append(guard.key.client_order_id)
+    await session.flush()
+    return released
+
+
+class OrderResolutionStore:
+    """Session-owning access to guards and booked fills for the coordinator."""
+
+    def __init__(self, repository: SQLAlchemyRepository) -> None:
+        """Bind the store to the coordinator's repository.
+
+        Args:
+            repository: Repository whose sessions the store opens.
+        """
+        self._repository = repository
+
+    async def open_guard(self, row: OrderResolutionGuardInsertRow) -> bool:
+        """Insert a guard unless the order already has one.
+
+        Used where the guard cannot share the command's transaction: the
+        one-shot journal and the restart rebuild of live orders.
+
+        Args:
+            row: Guard to open.
+
+        Returns:
+            True when this call inserted the guard.
+        """
+        key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+        async with self._repository.session() as session:
+            await begin_guard_transaction(
+                session, self._repository.dialect_name, key.client_order_id
+            )
+            if await _latest_guard(
+                session, key.wallet_public_id, key.exchange, key.client_order_id
+            ):
+                await session.commit()
+                return False
+            session.add(OrderResolutionGuard(**row))
+            await session.commit()
+            return True
+
+    async def list_open(self) -> list[OpenGuard]:
+        """List every unreleased guard.
+
+        Returns:
+            Open guards, oldest first.
+        """
+        async with self._repository.session() as session:
+            return await list_open_guards(session)
+
+    async def booked_exec_keys(self, key: GuardKey) -> set[str]:
+        """Return the execution keys the consumer booked for one order.
+
+        Args:
+            key: Order identity.
+
+        Returns:
+            Booked execution keys.
+        """
+        async with self._repository.session() as session:
+            keys = await session.scalars(
+                select(OrderBookedFill.exec_key).where(
+                    OrderBookedFill.wallet_public_id == key.wallet_public_id,
+                    OrderBookedFill.exchange == key.exchange,
+                    OrderBookedFill.client_order_id == key.client_order_id,
+                )
+            )
+            return set(keys)
+
+    async def hold(self, key: GuardKey, terms: tuple[str, str, str], now: datetime) -> bool:
+        """Record that proof must not release this guard; only an owner reset can.
+
+        Args:
+            key: Guarded order.
+            terms: Hold kind, the component that holds it, and why.
+            now: Time of the hold.
+
+        Returns:
+            True when this call recorded the hold, False when the guard is
+            missing, released, or already held.
+        """
+        async with self._repository.session() as session:
+            await begin_guard_transaction(
+                session, self._repository.dialect_name, key.client_order_id
+            )
+            if (
+                await session.scalar(
+                    select(OrderResolutionGuard.client_order_id).where(_guard_filter(key))
+                )
+                is None
+            ):
+                await session.commit()
+                return False
+            if (await _guard_facts(session, key)).keys() & {HOLD, RELEASED}:
+                await session.commit()
+                return False
+            session.add(_fact(key, HOLD, now, terms))
+            await session.commit()
+            return True
+
+    async def prove_and_release(self, key: GuardKey, now: datetime) -> ResolutionProof:
+        """Release the guard only on proof, read in one transaction serialised on the order.
+
+        Args:
+            key: Guarded order.
+            now: Time of the attempt.
+
+        Returns:
+            The outcome, with the quantities compared.
+        """
+        async with self._repository.session() as session:
+            await begin_guard_transaction(
+                session, self._repository.dialect_name, key.client_order_id
+            )
+            proof = await self._prove(session, key)
+            if proof.outcome == RELEASED:
+                terms = (
+                    PROOF,
+                    "engine",
+                    "terminal at the venue and booked equals venue cumulative",
+                )
+                detail: JsonObject = {"venue_cum": proof.venue_cum, "booked": proof.booked}
+                session.add(_fact(key, RELEASED, now, terms, detail))
+            elif proof.outcome == REJECTION_CONTRADICTED:
+                await record_contradiction(session, key, _CONTRADICTION_TERMS, now)
+            await session.commit()
+            return proof
+
+    async def contradict_if_rejected(self, key: GuardKey, now: datetime) -> GuardKey | None:
+        """Hold an order again when an acceptance arrives after its rejection.
+
+        A re-published ACCEPTED after a REJECTED means the rejection may have
+        been false. The order counts as unresolved from this transaction on,
+        whether or not its guard was already released.
+
+        Args:
+            key: Wallet, exchange and order; the generation is ignored.
+            now: Time of the acceptance.
+
+        Returns:
+            The held guard's key, or None when the order has no recorded
+            rejection or never had a guard.
+        """
+        async with self._repository.session() as session:
+            await begin_guard_transaction(
+                session, self._repository.dialect_name, key.client_order_id
+            )
+            evidence = await read_venue_evidence(session, key)
+            held = None
+            if evidence.event_types & _REJECTION_TYPES:
+                held = await record_contradiction(session, key, _ACCEPTED_TERMS, now)
+            await session.commit()
+            return held
+
+    async def _prove(self, session: AsyncSession, key: GuardKey) -> ResolutionProof:
+        """Decide the proof outcome inside the caller's serialised transaction."""
+        if (
+            await session.scalar(
+                select(OrderResolutionGuard.client_order_id).where(_guard_filter(key))
+            )
+            is None
+        ):
+            return ResolutionProof("unknown_guard")
+        facts = await _guard_facts(session, key)
+        if RELEASED in facts:
+            return ResolutionProof("already_released")
+        evidence = await read_venue_evidence(session, key)
+        booked = await booked_quantity(session, key)
+        if HOLD in facts:
+            return ResolutionProof("held", evidence.venue_cum, booked)
+        refusal = assess_evidence(evidence)
+        if refusal is not None:
+            return ResolutionProof(refusal, evidence.venue_cum, booked)
+        if not quantities_match(booked, evidence.venue_cum):
+            return ResolutionProof("booked_mismatch", evidence.venue_cum, booked)
+        return ResolutionProof(RELEASED, evidence.venue_cum, booked)

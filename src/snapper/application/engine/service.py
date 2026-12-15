@@ -8,6 +8,7 @@ signals, calculating fees, and publishing orders to ZMQ.
 import datetime as dt
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Context
@@ -21,6 +22,7 @@ from uuid import uuid7
 
 import zmq
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.oneshot_roundtrip import workflow
@@ -45,6 +47,9 @@ from snapper.application.trade.execution_modifiers import venue_supports_reduce_
 from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.order_resolution import REFUSAL_CODE as RESOLUTION_REFUSAL_CODE
+from snapper.application.trade.order_resolution import GuardScope
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import get_bootstrap_settings
@@ -65,6 +70,7 @@ from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.interface.websocket.schemas import ExecutionMode
 from snapper.interface.websocket.schemas import TradeSide
@@ -290,6 +296,26 @@ class InstrumentSpecMissingError(RuntimeError):
     """
 
 
+class _CommandInsertOptions(TypedDict, total=False):
+    """Optional keyword arguments of ``insert_trade_command`` used by strategy emits."""
+
+    wallet_admission: Callable[[AsyncSession], Awaitable[None]]
+    resolution_guard: OrderResolutionGuardInsertRow
+
+
+def _command_insert_options(
+    admission: Callable[[AsyncSession], Awaitable[None]] | None,
+    guard_row: OrderResolutionGuardInsertRow | None,
+) -> _CommandInsertOptions:
+    """Pass only the optional insert arguments that apply to this command."""
+    options: _CommandInsertOptions = {}
+    if admission is not None:
+        options["wallet_admission"] = admission
+    if guard_row is not None:
+        options["resolution_guard"] = guard_row
+    return options
+
+
 class TradingEngineService:
     """Trading engine for executing trades on a single instrument.
 
@@ -403,6 +429,7 @@ class TradingEngineService:
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
         self._in_flight_since: float | None = None
         self._pending_unknown = False
+        self._order_resolution: OrderResolutionGuard | None = None
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
         self._repository = repository
         self._outbox = outbox
@@ -823,18 +850,98 @@ class TradingEngineService:
     async def _insert_owned_wallet_command(
         self, repository: SQLAlchemyRepository, row: TradeCommandInsertRow
     ) -> str:
-        """Insert a strategy command with its coordinator ownership and wallet admission."""
+        """Insert a strategy command with its ownership, wallet admission and resolution guard.
+
+        A live order's guard row commits in the command's transaction and is
+        mirrored once the insert returns, so no live command exists unguarded.
+        """
         admission = wallet_command_admission(repository, row)
-        if admission is None:
-            _, public_id = await repository.insert_trade_command(row, ownership=self._ownership)
-            return public_id
+        guard_row = self._resolution_guard_row(row)
         try:
             _, public_id = await repository.insert_trade_command(
-                row, ownership=self._ownership, wallet_admission=admission
+                row,
+                ownership=self._ownership,
+                **_command_insert_options(admission, guard_row),
             )
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
+        guard = self.order_resolution
+        if guard is not None and guard_row is not None:
+            guard.track(guard_row)
         return public_id
+
+    @property
+    def resolution_scope(self) -> GuardScope:
+        """Return the wallet, exchange and instrument this engine's guards cover.
+
+        Returns:
+            The (wallet, exchange, instrument) scope of the engine's guards.
+        """
+        return (self.wallet_public_id or "", str(self.exchange), self.instrument)
+
+    @property
+    def order_resolution(self) -> OrderResolutionGuard | None:
+        """Return the coordinator's resolution guard for a live engine, else None.
+
+        Returns:
+            The guard, or None for paper engines and engines built without one.
+        """
+        guard = getattr(self, "_order_resolution", None)
+        return guard if self.mode == ExecutionModeEnum.LIVE else None
+
+    @order_resolution.setter
+    def order_resolution(self, guard: OrderResolutionGuard | None) -> None:
+        """Attach the coordinator's resolution guard.
+
+        Args:
+            guard: The coordinator's guard, or None to detach it.
+        """
+        self._order_resolution = guard
+
+    def _resolution_guard_row(
+        self, row: TradeCommandInsertRow
+    ) -> OrderResolutionGuardInsertRow | None:
+        """Build the guard row that commits with a live command, when a guard is attached."""
+        if self.order_resolution is None:
+            return None
+        return {
+            "wallet_public_id": row["wallet_public_id"],
+            "exchange": str(row["exchange"]),
+            "client_order_id": row["client_order_id"],
+            "instrument": row["instrument"],
+            "side": str(row["side"]),
+            "quantity": float(row["quantity"]),
+            "opened_at": row["created_at"],
+        }
+
+    def _refuse_unresolved_exposure(
+        self, prepared: PreparedStrategyOrder, policy: LiveStrategyOrderPolicy | None
+    ) -> bool:
+        """Refuse a prepared live order that is not proven to only reduce the position.
+
+        Takes precedence over every in-memory release: the working-order
+        timer, ``cancelled`` and rejection clear only the in-flight gate.
+        """
+        guard = self.order_resolution
+        if guard is None:
+            return False
+        quantity = (
+            prepared.quantity.exact
+            if isinstance(prepared.quantity, _LiveQuantity)
+            else Decimal(str(prepared.quantity))
+        )
+        detail = guard.exposure_refusal(
+            self.resolution_scope,
+            prepared.side,
+            float(quantity),
+            prepared.position_qty,
+            reduce_only=prepared.reduce_only,
+        )
+        if detail is None:
+            return False
+        self.last_sizing_refusal_reason = RESOLUTION_REFUSAL_CODE
+        self._log_live_refusal(policy, quantity, detail)
+        return True
 
     def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:
         """Return whether the engine uses linear Kraken Futures contract sizing."""
@@ -1216,9 +1323,33 @@ class TradingEngineService:
             return None
         if result.command_public_id is None:
             return None
+        await self._open_oneshot_guard(result.client_order_id, side, quantity)
         if self._outbox is not None:
             self._outbox.notify()
         return _OrderDispatch(result.client_order_id, result.command_public_id)
+
+    async def _open_oneshot_guard(
+        self, client_order_id: str, side: TradeSide, quantity: float
+    ) -> None:
+        """Guard a journaled one-shot order before the outbox may dispatch it.
+
+        The journal commits the command in its own transaction, so the guard
+        follows in a second one; a failed write keeps the guard in memory.
+        """
+        guard = self.order_resolution
+        if guard is None:
+            return
+        await guard.open_durable(
+            {
+                "wallet_public_id": self.wallet_public_id,
+                "exchange": str(self.exchange),
+                "client_order_id": client_order_id,
+                "instrument": self.instrument,
+                "side": str(side),
+                "quantity": quantity,
+                "opened_at": dt.datetime.now(dt.UTC),
+            }
+        )
 
     async def _quote_oneshot_notional(
         self,
@@ -1514,7 +1645,12 @@ class TradingEngineService:
             return None
         if self.exchange == ExchangeEnum.PAPER:
             return self._prepare_paper_order(float(desired_units), current_price)
-        return self._prepare_live_order(desired_units, current_price, policy, max_close_base_qty)
+        prepared = self._prepare_live_order(
+            desired_units, current_price, policy, max_close_base_qty
+        )
+        if prepared is not None and self._refuse_unresolved_exposure(prepared, policy):
+            return None
+        return prepared
 
     def _prepare_paper_order(
         self, desired_units: float, current_price: float

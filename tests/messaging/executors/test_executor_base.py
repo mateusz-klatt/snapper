@@ -542,6 +542,43 @@ async def test_process_order_rejects_non_tradeable(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("published", [True, False])
+async def test_non_tradeable_rejection_records_durable_evidence(
+    monkeypatch: pytest.MonkeyPatch, published: bool
+) -> None:
+    """A not-tradeable rejection leaves durable evidence once it is published.
+
+    Given: A live order on an instrument that is not tradeable,
+    When: The REJECTED status is published or fails to publish,
+    Then: An order_rejected venue event is recorded only after a successful
+        publish, so the order-resolution guard can prove the order terminal.
+    """
+    ex: Any = MergedDummyExecutor()
+    ex.publisher = SimpleNamespace(send_multipart=AsyncMock())
+    ex.running = True
+    ex._publish_order_status = AsyncMock(return_value=published)
+    ex._record_venue_event = AsyncMock()
+    ex._execute_live_order = AsyncMock()
+    monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: False)
+    _given_durable_intent(ex, _durable_command("c1", material={"instrument": "NONTRADEABLE-USD"}))
+    order = make_order(
+        instrument="NONTRADEABLE-USD",
+        wallet_public_id=_INTENT_WALLET,
+        exchange="kraken",
+        mode="live",
+    )
+    await ex._process_order(order)
+    ex._execute_live_order.assert_not_awaited()
+    if published:
+        ex._record_venue_event.assert_awaited_once()
+        event = ex._record_venue_event.call_args[0][0]
+        assert (event["event_type"], event["client_order_id"]) == ("order_rejected", "c1")
+        assert event["error"] == "instrument NONTRADEABLE-USD not tradeable"
+    else:
+        ex._record_venue_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_process_order_rejects_on_execute_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test order rejection when execution fails.
 

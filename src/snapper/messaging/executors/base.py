@@ -2593,7 +2593,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"instrument {order.instrument} not tradeable"
             )
             self._forget_pending_order(order.client_order_id)
-            await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            if await self._publish_order_status(order, OrderEventEnum.REJECTED):
+                await self._record_venue_event(
+                    {
+                        "event_type": "order_rejected",
+                        "exchange_name": exchange_name,
+                        "instrument": order.instrument,
+                        "client_order_id": order.client_order_id,
+                        "side": order.side,
+                        "error": f"instrument {order.instrument} not tradeable",
+                        "strategy_tag": order.strategy_tag,
+                    }
+                )
             return True
         return await self._is_live_trading_interlocked(order, exchange_name)
 

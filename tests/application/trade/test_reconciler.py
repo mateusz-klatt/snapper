@@ -18,6 +18,7 @@ from snapper.application.trade import reconciler as reconciler_module
 from snapper.application.trade.cancel_target import CancelHydrationStamp
 from snapper.application.trade.cancel_target import hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.reconciler import fold_lifecycle_advance
@@ -1445,6 +1446,53 @@ class TestStaleAwaitingTargetMonitoring:
         await recon._reconcile_cycle()
         warns_after_reopen = [m for m in loguru_warnings if m.startswith("WARNING|")]
         assert len(warns_after_reopen) == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("age_minutes", "stale", "status"),
+        [
+            (3, False, HealthStatusEnum.WARNING),
+            (16, False, HealthStatusEnum.ERROR),
+            (16, True, HealthStatusEnum.ERROR),
+            (1, True, HealthStatusEnum.WARNING),
+        ],
+    )
+    async def test_unresolved_order_guard_raises_heartbeat_level(
+        self, age_minutes: int, stale: bool, status: HealthStatusEnum
+    ) -> None:
+        """An unresolved order guard warns after two minutes and errors after fifteen.
+
+        Given: An unresolved guard of the given age, with or without a stale held cancel,
+        When: A reconciliation cycle publishes its heartbeat,
+        Then: The heartbeat carries the higher level and the guard's metadata.
+        """
+        cmds = [_awaiting_target_cmd("cancel-old", age_seconds=1200.0)] if stale else []
+        publisher, sent = _make_heartbeat_publisher()
+        guard = OrderResolutionGuard(MagicMock())
+        guard.track(
+            {
+                "wallet_public_id": "w",
+                "exchange": "kraken",
+                "client_order_id": "cid-guarded",
+                "instrument": "BTC-USD",
+                "side": "buy",
+                "quantity": 1.0,
+                "opened_at": datetime.now(UTC) - timedelta(minutes=age_minutes),
+            }
+        )
+        recon = ReconciliationLoop(
+            "kraken",
+            _make_repo(cmds=cmds),
+            TradeService(),
+            stale_threshold_s=900.0,
+            msg_publisher=publisher,
+            order_resolution=guard,
+        )
+        await recon._reconcile_cycle()
+        frame = sent[-1][1]
+        assert frame.status == status
+        assert frame.meta["unresolved_client_order_ids"] == ["cid-guarded"]
+        assert frame.lag_ms >= age_minutes * 60_000
 
     @pytest.mark.asyncio
     async def test_reconciler_heartbeat_feeds_critical_system_error_rule_without_flood(

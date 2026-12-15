@@ -47,6 +47,8 @@ from snapper.application.trade.cancel_target import CancelHydrationStamp
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.command_request import parse_shard_key
+from snapper.application.trade.order_resolution import GuardHealth
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
@@ -350,6 +352,7 @@ class _ReconciliationOptions(TypedDict, total=False):
     stale_threshold_s: float
     msg_publisher: _HeartbeatPublisher | None
     max_hydrate_per_cycle: int
+    order_resolution: OrderResolutionGuard | None
 
 
 class ReconciliationLoop:
@@ -413,6 +416,7 @@ class ReconciliationLoop:
         self._last_seen_shards: set[str] = set()
         self._awaiting_target_stale_threshold_s = float(stale_threshold_s)
         self._msg_publisher = options.get("msg_publisher")
+        self._order_resolution = options.get("order_resolution")
         self._max_hydrate_per_cycle = max_hydrate_per_cycle
         self._stale_held_alerted: set[str] = set()
         self._hydration_error_logged: set[str] = set()
@@ -864,6 +868,7 @@ class ReconciliationLoop:
             if stale_held
             else 0
         )
+        guards = self._order_resolution_health(now)
         stale_ids: list[JsonValue] = [
             cmd["public_id"] for cmd in stale_held[:_MAX_HEARTBEAT_STALE_IDS]
         ]
@@ -874,6 +879,10 @@ class ReconciliationLoop:
             "threshold_seconds": self._awaiting_target_stale_threshold_s,
             "stale_command_ids": stale_ids,
         }
+        if guards.status != HealthStatusEnum.HEALTHY:
+            status = guards.status
+            lag_ms = max(lag_ms, int(guards.oldest_seconds * 1000))
+        meta.update(guards.meta)
         try:
             tracker = publisher.tracker
             frame = HeartbeatData(
@@ -892,6 +901,13 @@ class ReconciliationLoop:
             logger.exception(
                 f"ReconciliationLoop[{self._exchange}] held-cancel heartbeat publish failed"
             )
+
+    def _order_resolution_health(self, now: datetime) -> GuardHealth:
+        """Report unresolved order guards: WARNING after two minutes, ERROR after fifteen."""
+        guard = self._order_resolution
+        if guard is None:
+            return GuardHealth(HealthStatusEnum.HEALTHY, 0.0)
+        return guard.health(self._exchange, now)
 
     def _log_cycle_result(self, advanced: int, stale_count: int) -> None:
         """Emit reconciliation cycle summary logs."""

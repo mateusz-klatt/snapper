@@ -918,6 +918,73 @@ duplicate adopted frames. A failed adopted ACCEPTED publish parks on
 the executor and the 60s reconciliation loop retries it until it
 lands.
 
+### Order-resolution guard
+
+The in-flight guard above is in memory and has release valves: the 60s
+working-order timer, `cancelled`, `expired`, and rejections. The
+order-resolution guard is durable and has none of them. Every live strategy
+command commits a row in `order_resolution_guards` in the same transaction as
+the command. A journaled one-shot order opens its guard before the outbox is
+notified. While a wallet and instrument have an unresolved order, the engine
+refuses every new order there that could increase exposure. It logs
+`order-resolution-pending` as the sizing refusal. An order passes only when
+it is flagged reduce-only, or when it opposes the booked position and fits
+inside it after the unbooked quantity of other unresolved orders on the same
+side. Exits therefore keep working. Paper engines are not guarded.
+
+An order is resolved, and its guard released, only on proof. Proof runs in
+one transaction under the order's lock: a PostgreSQL advisory lock, or
+`BEGIN IMMEDIATE` on SQLite. It needs one of three kinds of evidence. The
+first is a terminal venue fact: a `filled` fill, an `order_terminal` event or
+an uncontradicted rejection. The second is a command that expired or was
+cancelled before it was ever dispatched. The third is that the booked
+quantity equals the venue's cumulative fill. The coordinator offers each
+guard to proof after every fill, rejection, cancel and expiry, and sweeps all
+open guards every 15 seconds. A `cancelled` report alone never releases a
+guard whose fills are not all booked. No timer releases a guard either.
+
+Fill dedupe is durable as well. Every booked fill is written to
+`order_booked_fills` in the checkpoint transaction that books it. The table
+has a unique key on wallet, exchange, client order id and execution id. A fill
+already booked before a restart is dropped before it reaches the engine. If a
+checkpoint still meets a duplicate, the database refuses the whole
+checkpoint. The coordinator then logs a CRITICAL `checkpoint for ... refused`
+line, stops checkpointing that shard and marks its projection as no longer
+certified until a restart recovers it from the database.
+
+A rejection contradicted by an acceptance, a terminal report or a fill is
+stored as a `rejection_contradicted` hold. This also covers an ACCEPTED that
+was re-published after the rejection had released the guard: the guard
+reopens as a new generation with the hold, before the engine is re-armed. A
+held guard is never released by proof.
+
+On start-up the coordinator rebuilds the guards from the database. It opens
+guards for recovered active live orders that lack one, and books the fills
+that the recovered checkpoint already contains. A restart never clears a
+guard.
+
+Alerts: an unresolved order logs a WARNING after 2 minutes and an ERROR after
+15 minutes, once per level. The reconciler heartbeat
+(`system.heartbeats.reconciler.{exchange}`) turns WARNING or ERROR at the same
+ages. Its meta carries `unresolved_order_count`,
+`oldest_unresolved_order_seconds` and up to ten
+`unresolved_client_order_ids`.
+
+Runbook for a guard that stays unresolved:
+
+1. Read the client order id from the alert or the heartbeat meta.
+2. Check the order at the venue: is it open, and what quantity did it fill?
+3. If it is open, cancel it at the venue and wait for the next sweep.
+4. If the venue's fill does not match the booked position, repair the
+   position first.
+5. Once the position is right, release the guard with
+   [`snapper order-resolution-reset`](cli.md#order-resolution-reset). Run it
+   with `--dry-run` first.
+
+Orders that were partially filled and still open when this guard was
+deployed, and commands refused before they were sent (unavailable command
+material, a rotated credential), have no proof and need this reset.
+
 ### Private fill-stream supervision
 
 The private execution (fills) WebSocket in each executor is supervised,

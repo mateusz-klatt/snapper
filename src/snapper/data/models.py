@@ -4129,6 +4129,92 @@ class LiveWalletObservation(Base):
     """Whether this snapshot closed a filled reservation and cannot confirm another."""
 
 
+class OrderResolutionGuard(Base):
+    """Immutable guard for one live order that may still change its wallet's position.
+
+    The engine refuses new exposure on the guard's wallet and instrument while
+    any guard there has no ``released`` fact. Facts are append-only, so the
+    release and its audit can never be rewritten.
+    """
+
+    __tablename__ = "order_resolution_guards"
+    __table_args__ = (
+        Index("ix_order_resolution_guards_scope", "wallet_public_id", "exchange", "instrument"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True, default=0)
+    """Zero when the command commits; a contradiction after a release opens the next one."""
+    instrument: Mapped[str] = mapped_column(String(64))
+    side: Mapped[str] = mapped_column(String(4))
+    quantity: Mapped[float] = mapped_column(Float)
+    opened_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class OrderResolutionFact(Base):
+    """One append-only fact about a guard: ``hold`` or ``released``.
+
+    The primary key admits one fact of each kind per guard, so a release is
+    recorded once. A ``released`` fact names its kind (``proof`` or
+    ``owner_reset``), who released it and why.
+    """
+
+    __tablename__ = "order_resolution_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["wallet_public_id", "exchange", "client_order_id", "generation"],
+            [
+                "order_resolution_guards.wallet_public_id",
+                "order_resolution_guards.exchange",
+                "order_resolution_guards.client_order_id",
+                "order_resolution_guards.generation",
+            ],
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fact: Mapped[str] = mapped_column(String(16), primary_key=True)
+    recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+    kind: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(128))
+    reason: Mapped[str] = mapped_column(String(512))
+    detail: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
+
+
+class OrderBookedFill(Base):
+    """One execution the consumer booked into a position, written with its checkpoint.
+
+    The unique key makes a second booking of the same execution of the same
+    order fail inside the booking transaction, so the projection and this
+    record can never disagree.
+    """
+
+    __tablename__ = "order_booked_fills"
+    __table_args__ = (
+        UniqueConstraint(
+            "wallet_public_id",
+            "exchange",
+            "client_order_id",
+            "exec_key",
+            name="uq_order_booked_fills_order_exec",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(String(36))
+    exchange: Mapped[str] = mapped_column(String(32))
+    client_order_id: Mapped[str] = mapped_column(String(64))
+    exec_key: Mapped[str] = mapped_column(String(192))
+    quantity: Mapped[float] = mapped_column(Float)
+    shard_key: Mapped[str] = mapped_column(String(256))
+    booked_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
 class WalletCredential(TemporalMixin, Base):
     """Per-exchange encrypted credential for a wallet.
 

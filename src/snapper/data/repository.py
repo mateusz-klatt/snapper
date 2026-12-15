@@ -317,6 +317,8 @@ from snapper.data.models import OAuthGrant
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Operator
 from snapper.data.models import Order
+from snapper.data.models import OrderBookedFill
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
@@ -412,6 +414,7 @@ from snapper.data.repository_types import ApnsAdmissionRefusal
 from snapper.data.repository_types import ApnsAdmissionRequest
 from snapper.data.repository_types import ApnsAdmissionResult
 from snapper.data.repository_types import AtomicResolveResult
+from snapper.data.repository_types import BookedFillInsertRow
 from snapper.data.repository_types import CancelClaimResult
 from snapper.data.repository_types import CandleArchiveKey
 from snapper.data.repository_types import CandleArchiveRow
@@ -494,6 +497,7 @@ from snapper.data.repository_types import NotificationDeviceRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
 from snapper.data.repository_types import OperatorRow
 from snapper.data.repository_types import OrderInsertRow
+from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionGroupFieldUpdate
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
@@ -8867,6 +8871,7 @@ class Repository(ABC):
         *,
         ownership: ShardOwnership | None = None,
         wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        resolution_guard: OrderResolutionGuardInsertRow | None = None,
     ) -> tuple[int, str]:
         """Insert a new trade command row.
 
@@ -8881,6 +8886,8 @@ class Repository(ABC):
                 filtering (outbox + coordinator) to route commands
                 to the owning coordinator.
             wallet_admission: Optional live reservation staged under the wallet fence.
+            resolution_guard: Optional order-resolution guard committed with the
+                command, so a live order never exists without its guard.
 
         Returns:
             Tuple of (id, public_id) for the new command.
@@ -27822,6 +27829,7 @@ class SQLAlchemyRepository(Repository):
         *,
         ownership: ShardOwnership | None = None,
         wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        resolution_guard: OrderResolutionGuardInsertRow | None = None,
     ) -> tuple[int, str]:
         """Insert a new trade command row and return (id, public_id).
 
@@ -27831,6 +27839,8 @@ class SQLAlchemyRepository(Repository):
         When ``ownership``
         is non-None, the row's ``shard_key`` MUST be owned by it or
         class:`ShardOwnershipError` is raised before the DB write.
+        A ``resolution_guard`` row commits in the same transaction as the
+        command, or neither commits.
         """
         if ownership is not None and not ownership.owns(row["shard_key"]):
             raise ShardOwnershipError(
@@ -27846,6 +27856,8 @@ class SQLAlchemyRepository(Repository):
                 await wallet_admission(s)
             cmd = TradeCommand(**row)
             s.add(cmd)
+            if resolution_guard is not None:
+                s.add(OrderResolutionGuard(**resolution_guard))
             await s.commit()
             await s.refresh(cmd)
             return (cmd.id, cmd.public_id)
@@ -32546,12 +32558,19 @@ class SQLAlchemyRepository(Repository):
         rows.sort(key=lambda r: r["id"])
         return rows
 
-    async def upsert_checkpoint(self, row: CheckpointUpsertRow) -> int:
+    async def upsert_checkpoint(
+        self, row: CheckpointUpsertRow, *, booked_fills: Sequence[BookedFillInsertRow] = ()
+    ) -> int:
         """SCD2 upsert for trade projection checkpoint.
 
         Returns the new row id. Legacy-default: missing
         ``wallet_public_id`` collapses to empty string for
         NOT-NULL-compliant inserts on legacy fixtures.
+
+        ``booked_fills`` are the executions this checkpoint books. They commit
+        in the same transaction, and their unique key makes a second booking
+        of one execution raise ``IntegrityError`` so the checkpoint is not
+        written either.
         """
         async with self.session() as s:
             await begin_scd2_write(s)
@@ -32564,6 +32583,7 @@ class SQLAlchemyRepository(Repository):
                 new_values,
                 row["bus_time"],
             )
+            s.add_all(OrderBookedFill(**fill) for fill in booked_fills)
             await s.commit()
             await s.refresh(obj)
             return int(obj.id)

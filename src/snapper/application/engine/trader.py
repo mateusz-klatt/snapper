@@ -18,6 +18,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -75,6 +76,11 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
+from snapper.application.trade.order_resolution import (
+    SWEEP_SECONDS as ORDER_RESOLUTION_SWEEP_SECONDS,
+)
+from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.application.trade.order_resolution import fill_exec_key
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
@@ -108,13 +114,17 @@ from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_legacy_wallet_short
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import AccrualLedgerInsertRow
 from snapper.data.repository_types import AccrualLedgerRow
+from snapper.data.repository_types import BookedFillInsertRow
 from snapper.data.repository_types import CheckpointUpsertRow
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import InstrumentSpecRow
+from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
 from snapper.data.repository_types import PairedExecutionGroupRow
@@ -341,6 +351,64 @@ class ActiveOrderRecoveryContext:
     mode: str
 
 
+def _guard_row_for_order(order: OrderRow) -> OrderResolutionGuardInsertRow | None:
+    """Build a guard row for a recovered live order, or None for paper and wallet-less rows."""
+    wallet_public_id = order.get("wallet_public_id")
+    if order["mode"] != ExecutionModeEnum.LIVE or not wallet_public_id:
+        return None
+    return {
+        "wallet_public_id": wallet_public_id,
+        "exchange": order["exchange"],
+        "client_order_id": order["client_order_id"],
+        "instrument": order["instrument"],
+        "side": order["side"],
+        "quantity": order["size"],
+        "opened_at": order["created_at"],
+    }
+
+
+def _booked_fill_from_event(event: VenueEventRow, shard_key: str) -> BookedFillInsertRow | None:
+    """Build the dedupe row a recovered fill would have been booked under."""
+    size = event["fill_size"]
+    client_order_id = event["client_order_id"]
+    if size is None or not client_order_id:
+        return None
+    return {
+        "wallet_public_id": event.get("wallet_public_id") or "",
+        "exchange": event["exchange"],
+        "client_order_id": client_order_id,
+        "exec_key": fill_exec_key(
+            client_order_id,
+            event["exec_id"] or event["trade_id"],
+            size,
+            event["fill_price"] or 0.0,
+        ),
+        "quantity": size,
+        "shard_key": shard_key,
+        "booked_at": datetime.now(UTC),
+    }
+
+
+def _same_execution(row: BookedFillInsertRow, other: BookedFillInsertRow) -> bool:
+    """Return whether two dedupe rows name the same execution of the same order."""
+    return (
+        row["wallet_public_id"] == other["wallet_public_id"]
+        and row["exchange"] == other["exchange"]
+        and row["client_order_id"] == other["client_order_id"]
+        and row["exec_key"] == other["exec_key"]
+    )
+
+
+async def _sweep_order_resolution(guard: OrderResolutionGuard) -> None:
+    """Offer every open guard to proof and alert on its age, forever."""
+    while True:
+        await asyncio.sleep(ORDER_RESOLUTION_SWEEP_SECONDS)
+        try:
+            await guard.sweep()
+        except Exception:
+            logger.exception("ZMQTrader: order resolution sweep failed; retrying next cycle")
+
+
 class _EngineRegistry(dict[str, "TradingEngineService"]):
     """``self.engines`` subclass that auto-indexes engines on insert.
 
@@ -462,6 +530,9 @@ class TraderCoordinator(RegisterableProcess):
         self._venue_recovery_claims: dict[str, tuple[str, float, float]] = {}
         self._ownership: ShardOwnership | None = None
         self._caps_enforcer: TradingCapsEnforcer | None = None
+        self.order_resolution: OrderResolutionGuard | None = None
+        self._unbooked_fills: dict[str, list[BookedFillInsertRow]] = {}
+        self._active_live_orders: list[OrderRow] = []
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -557,6 +628,7 @@ class TraderCoordinator(RegisterableProcess):
         self._setup_trading_components()
         self._setup_signal_subscriber()
         self._setup_trade_services()
+        self.order_resolution = self._build_order_resolution()
         await self._recover_engine_state_with_retry()
         await self._recover_paired_execution_leg_fills()
         await self._recover_paired_execution_guard_state()
@@ -777,6 +849,7 @@ class TraderCoordinator(RegisterableProcess):
         await self._recover_active_orders(now)
         await self._reconcile_position_cycles()
         await self._rebuild_position_projections()
+        await self._rebuild_order_resolution()
         logger.info(
             f"ZMQTrader: Engine recovery complete: "
             f"{len(self.engines)} engines, "
@@ -846,6 +919,10 @@ class TraderCoordinator(RegisterableProcess):
         self._failed_recovery_identities.clear()
         self._checkpoint_recovered_shard_keys.clear()
         self._checkpoint_recovered_shard_wallets.clear()
+        self._unbooked_fills.clear()
+        self._active_live_orders = []
+        if self.order_resolution is not None:
+            self.order_resolution.reset()
         self._recovery_certification_failed = False
 
     async def _recover_paired_execution_leg_fills(self) -> None:
@@ -2654,6 +2731,9 @@ class TraderCoordinator(RegisterableProcess):
             )
         self._register_engine_pending_lookup(engine)
         self._register_projection_identity(engine)
+        guard = getattr(self, "order_resolution", None)
+        if guard is not None:
+            engine.order_resolution = guard
 
     def _register_engine_scope_lookups(
         self,
@@ -3419,6 +3499,7 @@ class TraderCoordinator(RegisterableProcess):
         true tagged shard.
         """
         active_orders = await self._load_active_orders_for_recovery(now)
+        self._active_live_orders = active_orders
         if not active_orders:
             return
         durable_by_cid, ambiguous_cids = await self._load_active_order_lineage(active_orders)
@@ -4788,6 +4869,174 @@ class TraderCoordinator(RegisterableProcess):
             return None
         return matches[0]
 
+    def _build_order_resolution(self) -> OrderResolutionGuard | None:
+        """Build the durable order-resolution guard when a SQL repository is wired.
+
+        Returns:
+            The guard, or None for repositories without the guard tables.
+        """
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return None
+        return OrderResolutionGuard(OrderResolutionStore(self.repository))
+
+    async def _rebuild_order_resolution(self) -> None:
+        """Rebuild the guards from durable state after recovery; a restart clears none.
+
+        Every recovered live order gets a guard unless it has one. Fills the
+        recovered projection already booked for a guarded order are recorded
+        with a fresh checkpoint, so proof compares them with the venue.
+        """
+        guard = self.order_resolution
+        if guard is None:
+            return
+        rows = [row for row in map(_guard_row_for_order, self._active_live_orders) if row]
+        await guard.rebuild(rows)
+        for client_order_id in guard.unresolved_orders():
+            await self._adopt_recovered_bookings(guard, client_order_id)
+        logger.info(
+            "ZMQTrader: order resolution rebuilt with {} unresolved order(s)",
+            len(guard.unresolved_orders()),
+        )
+
+    async def _adopt_recovered_bookings(
+        self, guard: OrderResolutionGuard, client_order_id: str
+    ) -> None:
+        """Record the recovered projection's fills of one guarded order as booked."""
+        key = guard.key_of(client_order_id)
+        scope = guard.scope_of(client_order_id)
+        engine = self._engines_by_scope.get((scope[1], scope[2], scope[0])) if scope else None
+        if key is None or engine is None:
+            return
+        if engine._shard_key not in self.trade_service.known_shard_keys():
+            return
+        snapshot = self.trade_service.snapshot_for_checkpoint(engine._shard_key)
+        seen = set(json.loads(str(snapshot["seen_exec_ids"])))
+        events = await self.repository.get_fill_venue_events_for_order_identity(
+            client_order_id=client_order_id,
+            wallet_public_id=key.wallet_public_id,
+            mode=ExecutionModeEnum.LIVE,
+            exchange=key.exchange,
+            exchange_order_id=None,
+        )
+        booked = await guard.booked_exec_keys(key)
+        rows = [
+            row
+            for row in (_booked_fill_from_event(event, engine._shard_key) for event in events)
+            if row is not None and row["exec_key"] not in booked and row["exec_key"] in seen
+        ]
+        if rows:
+            self._unbooked_fills.setdefault(engine._shard_key, []).extend(rows)
+            await self._commit_checkpoint(engine._shard_key)
+        await guard.resolve(client_order_id)
+
+    def _booked_fill_row(
+        self, engine: TradingEngineService, fill: ExecutionData
+    ) -> BookedFillInsertRow | None:
+        """Build the durable dedupe row for a live fill, keyed like the engine's dedupe."""
+        if self.order_resolution is None or engine.mode != ExecutionModeEnum.LIVE:
+            return None
+        return {
+            "wallet_public_id": engine.wallet_public_id or "",
+            "exchange": str(engine.exchange),
+            "client_order_id": fill.client_order_id,
+            "exec_key": fill_exec_key(
+                fill.client_order_id, fill.trade_id, fill.last_size, fill.last_price
+            ),
+            "quantity": fill.last_size,
+            "shard_key": engine._shard_key,
+            "booked_at": datetime.now(UTC),
+        }
+
+    async def _fill_durably_booked(self, row: BookedFillInsertRow | None) -> bool:
+        """Return whether a fill was already booked, in memory or durably.
+
+        Raises:
+            Exception: A failed dedupe read refuses the fill and quarantines
+                the projection rather than risk a second booking.
+        """
+        guard = self.order_resolution
+        if row is None or guard is None:
+            return False
+        pending = self._unbooked_fills.get(row["shard_key"], [])
+        if any(_same_execution(row, other) for other in pending):
+            return True
+        try:
+            key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+            return row["exec_key"] in await guard.booked_exec_keys(key)
+        except Exception:
+            self._recovery_certification_failed = True
+            raise
+
+    def _refuse_duplicate_booking(
+        self, shard_key: str, booked: Sequence[BookedFillInsertRow]
+    ) -> None:
+        """Fail closed when the unique key rejects a second booking of a fill.
+
+        The checkpoint is not written, the fills stay pending so no later
+        checkpoint can persist the duplicate, and the projection is no longer
+        certified.
+        """
+        self._recovery_certification_failed = True
+        logger.critical(
+            "TraderCoordinator: checkpoint for {} refused: fill(s) {} already booked; the "
+            "projection holds a duplicate and is no longer certified",
+            shard_key,
+            sorted(row["exec_key"] for row in booked),
+        )
+
+    def _note_fills_booked(self, shard_key: str, booked: Sequence[BookedFillInsertRow]) -> None:
+        """Drop the committed fills from the pending list and count them as booked."""
+        if not booked:
+            return
+        remaining = [row for row in self._unbooked_fills.get(shard_key, []) if row not in booked]
+        if remaining:
+            self._unbooked_fills[shard_key] = remaining
+        else:
+            self._unbooked_fills.pop(shard_key, None)
+        guard = self.order_resolution
+        if guard is not None:
+            for row in booked:
+                guard.note_booked(row["client_order_id"], row["quantity"])
+
+    async def _resolve_order_guard(self, client_order_id: str) -> None:
+        """Offer an order's guard to proof; a failure leaves it for the sweep."""
+        guard = self.order_resolution
+        if guard is None:
+            return
+        try:
+            await guard.resolve(client_order_id)
+        except Exception:
+            logger.exception(
+                "ZMQTrader: order resolution proof failed for {}; the sweep retries",
+                client_order_id,
+            )
+
+    async def _hold_contradicted_acceptance(self, order_status: OrderData) -> None:
+        """Hold a rejected order's guard before an ACCEPTED for it can re-arm the engine.
+
+        Raises:
+            Exception: A failed write refuses the acceptance frame rather than
+                re-arm an order outside its guard.
+        """
+        guard = self.order_resolution
+        if guard is None or not order_status.wallet_public_id:
+            return
+        key = GuardKey(
+            order_status.wallet_public_id, str(order_status.exchange), order_status.client_order_id
+        )
+        await guard.contradict_if_rejected(key)
+
+    def _create_order_resolution_task(self) -> asyncio.Task[None] | None:
+        """Start the guard sweep when a guard is wired.
+
+        Returns:
+            The sweep task, or None without a guard.
+        """
+        guard = self.order_resolution
+        if guard is None:
+            return None
+        return asyncio.create_task(_sweep_order_resolution(guard))
+
     async def _handle_execution_fill(self, topic: str, fill: ExecutionData) -> None:
         """Handle execution fill event from ZMQ.
 
@@ -4815,11 +5064,20 @@ class TraderCoordinator(RegisterableProcess):
         if fill.status == FillStatusEnum.FILLED:
             self._retire_rearmable_cid(fill.client_order_id)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
+        booked_fill = self._booked_fill_row(engine, engine_fill)
+        if await self._fill_durably_booked(booked_fill):
+            logger.info(
+                f"ZMQTrader: Durably booked fill ignored - {fill.client_order_id} "
+                f"trade_id={engine_fill.trade_id} {fill.instrument} on {parsed.exchange}"
+            )
+            return
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
         applied = engine.apply_fill(
             engine_fill, contract_size=venue_event.get("linear_contract_size")
         )
+        if applied and booked_fill is not None:
+            self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
         if applied:
             logger.info(
                 f"ZMQTrader: Fill applied - {fill.client_order_id} "
@@ -4828,6 +5086,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"(pos={engine.position_qty:.6f}, status={fill.status})"
             )
             await self._sync_fill_to_trade_service(fill, engine, venue_event)
+            await self._resolve_order_guard(fill.client_order_id)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
@@ -5059,6 +5318,7 @@ class TraderCoordinator(RegisterableProcess):
         elif parsed.suffix == "unknown":
             self._mark_unknown_order_intent(parsed, order_status)
         elif parsed.suffix == "accepted":
+            await self._hold_contradicted_acceptance(order_status)
             self._clear_unknown_order_intent(parsed, order_status)
             if order_status.reason == ORDER_STATUS_REASON_ADOPTED:
                 suppress_shadow_write = not self._rearm_adopted_order_intent(parsed, order_status)
@@ -5071,6 +5331,7 @@ class TraderCoordinator(RegisterableProcess):
                 PairedExecutionLegStatusEnum.REJECTED.value,
                 order_status.exchange_order_id,
             )
+            await self._resolve_order_guard(order_status.client_order_id)
 
     async def _handle_order_event(self, topic: str, order_event: OrderEventData) -> None:
         """Handle lightweight order event from ZMQ (cancel/replace confirmations).
@@ -5139,6 +5400,7 @@ class TraderCoordinator(RegisterableProcess):
                 leg_status,
                 order_event.exchange_order_id,
             )
+            await self._resolve_order_guard(order_event.client_order_id)
 
     async def _sync_fill_to_trade_service(
         self, fill: ExecutionData, engine: TradingEngineService, venue_event: VenueEventRow
@@ -6057,20 +6319,27 @@ class TraderCoordinator(RegisterableProcess):
         watermark = self._consumed_venue_event_watermarks.get(shard_key, 0)
         wallet_public_id = self._resolve_checkpoint_wallet(shard_key)
         operator_public_id = self._checkpoint_operator_public_id(shard_key)
+        row = self._build_checkpoint_upsert_row(
+            shard_key,
+            snap,
+            now=now,
+            watermark=watermark,
+            wallet_public_id=wallet_public_id,
+            operator_public_id=operator_public_id,
+        )
+        booked = tuple(self._unbooked_fills.get(shard_key, ()))
         try:
-            await repository.upsert_checkpoint(
-                self._build_checkpoint_upsert_row(
-                    shard_key,
-                    snap,
-                    now=now,
-                    watermark=watermark,
-                    wallet_public_id=wallet_public_id,
-                    operator_public_id=operator_public_id,
-                )
-            )
+            if booked:
+                await repository.upsert_checkpoint(row, booked_fills=booked)
+            else:
+                await repository.upsert_checkpoint(row)
+        except IntegrityError:
+            self._refuse_duplicate_booking(shard_key, booked)
+            return None
         except Exception:
             logger.exception(f"TraderCoordinator: Failed to persist checkpoint for {shard_key}")
             return None
+        self._note_fills_booked(shard_key, booked)
         return now
 
     async def _resolve_projection_mark(
@@ -6611,6 +6880,7 @@ class TraderCoordinator(RegisterableProcess):
                 ownership=self._ownership,
                 stale_threshold_s=stale_threshold_s,
                 msg_publisher=publisher,
+                order_resolution=self.order_resolution,
             )
             task = asyncio.create_task(recon.run())
             yield task
@@ -7031,6 +7301,9 @@ class TraderCoordinator(RegisterableProcess):
             scanner = self._create_guard_scanner_task()
             if scanner is not None:
                 workers.append(scanner)
+            sweep = self._create_order_resolution_task()
+            if sweep is not None:
+                workers.append(sweep)
             workers.extend(self._create_reconciliation_tasks())
             await supervise_workers(workers)
         except BaseException as primary:
