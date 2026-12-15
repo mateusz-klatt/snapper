@@ -75,11 +75,18 @@ After merging a submodule PR, update the parent gitlink to the commit on
 the submodule's `origin/master`. For generated API types, include the updated
 gitlinks in the matching backend PR. Verify the resulting tree before merging.
 
-Run `make sync-gitlinks` from a clean development checkout. It processes all
-initialized modules and can push to configured mirrors when their trees match
-the reviewed commit. It attaches a clean detached checkout to `master`, repairs
-its upstream, and fast-forwards if needed. It checks the parent's index
-independently, so a module already at the target can still have a stale pin.
+Run `make sync-gitlinks` from a clean development checkout. It fetches
+`origin/master` only and never pushes. It attaches a clean detached
+checkout to `master`, repairs its upstream, and fast-forwards if needed.
+The separate index check detects a stale pin even when the submodule already
+has the target commit. Unrelated untracked files stay in place.
+
+Only the owner should run `python scripts/sync_submodule_gitlinks.py --align-mirrors`.
+This optional mode also fetches and pushes configured mirrors, which can
+open SSH connections. A lagging mirror advances by fast-forward. An
+equivalent squash with divergent history requires an identical tree and
+a lease pinned to the fetched mirror SHA. A newer mirror or different
+unmerged content blocks the push.
 
 Review `git diff --cached --submodule=short` before committing. A nonzero
 exit means at least one module needs attention. Successfully staged pins

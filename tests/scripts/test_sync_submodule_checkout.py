@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import sync_submodule_gitlinks as sync
 from scripts.sync_submodule_gitlinks import SyncError
 from scripts.sync_submodule_gitlinks import sync_submodule
 
@@ -199,7 +200,7 @@ def test_local_file_changes_are_preserved(parent: Path, state: str) -> None:
     module = parent / "module"
     local = module / "tracked"
     if state == "untracked":
-        local = module / "untracked"
+        local = module / "incoming"
     if state == "ignored-collision":
         local = module / "incoming"
         excludes = parent.parent / "excludes"
@@ -334,3 +335,60 @@ def test_deleted_origin_master_blocks_stale_tracking_ref(parent: Path) -> None:
     _git(parent.parent / "origin.git", "update-ref", "-d", "refs/heads/master")
     assert _git(module, "rev-parse", "origin/master") != _git(module, "rev-parse", "HEAD")
     _assert_refused(parent)
+
+
+def test_unrelated_scratch_file_survives_fast_forward(parent: Path) -> None:
+    """Untracked scratch files must neither block a safe update nor be added.
+
+    Given: a submodule with local notes outside the incoming tree.
+    When: master advances to the new origin commit.
+    Then: the notes remain private and the parent stages only the reviewed pin.
+    """
+    module = parent / "module"
+    notes = module / "notes"
+    notes.write_text("local", encoding="utf-8")
+    assert sync_submodule(parent, "module")
+    assert notes.read_text(encoding="utf-8") == "local"
+    assert _git(module, "status", "--porcelain") == "?? notes"
+    assert _git(parent, "rev-parse", ":module") == _git(module, "rev-parse", "origin/master")
+
+
+def test_default_sync_never_contacts_an_extra_remote(
+    parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ordinary command must work with a disconnected mirror.
+
+    Given: an extra local remote that does not exist.
+    When: the default command runs and then mirror alignment is requested explicitly.
+    Then: the local sync succeeds independently and the unavailable mirror is reported.
+    """
+    monkeypatch.setattr(sync, "_default_root", lambda: parent)
+    module = parent / "module"
+    _git(module, "remote", "add", "missing", (parent.parent / "missing.git").as_uri())
+    assert sync.main([]) == 0
+    _assert_canonical(parent)
+    assert sync.main(["--align-mirrors"]) == 1
+    _assert_canonical(parent)
+
+
+def test_owner_can_fast_forward_a_lagging_local_mirror(
+    parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lagging ancestor needs a normal push regardless of tree differences.
+
+    Given: an isolated file-only mirror of the old default commit.
+    When: the operator explicitly requests mirror alignment.
+    Then: the local and mirror master both reach the fetched origin commit.
+    """
+    monkeypatch.setattr(sync, "_default_root", lambda: parent)
+    module = parent / "module"
+    mirror = parent.parent / "mirror.git"
+    _git(module, "init", "--bare", "--initial-branch=master", str(mirror))
+    _git(module, "remote", "add", "mirror", mirror.as_uri())
+    _git(module, "push", "mirror", "master")
+    previous = _git(module, "rev-parse", "HEAD")
+    assert sync.main([]) == 0
+    assert _git(mirror, "rev-parse", "master") == previous
+    assert sync.main(["--align-mirrors"]) == 0
+    _assert_canonical(parent)
+    assert _git(mirror, "rev-parse", "master") == _git(module, "rev-parse", "HEAD")

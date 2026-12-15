@@ -5,11 +5,13 @@ already have the reviewed commit while the index still pins an older one.
 Only advance a safe local master and leave any feature branch, unique
 commit or conflicting staged pin for its owner to resolve.
 
-The parent commit remains a separate review step. Existing mirror remotes
-are aligned only when their master trees match the reviewed tree.
+The parent commit remains a separate review step. Only the owner can
+request mirror synchronization explicitly through --align-mirrors.
 """
 
+import argparse
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
@@ -101,33 +103,39 @@ def mirror_remotes(root: Path) -> list[str]:
     return sorted(name for name in output.splitlines() if name and name != _CANONICAL_REMOTE)
 
 
+def _align_one_mirror(root: Path, remote: str, target: str) -> None:
+    """Fast-forward a mirror or use a pinned lease for an equivalent squash only."""
+    ref = f"refs/remotes/{remote}/{_BRANCH}"
+    _checked(
+        root,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        remote,
+        f"{_LOCAL_REF}:{ref}",
+    )
+    head = _commit(root, ref)
+    if head == target:
+        return
+    options: list[str] = []
+    if not _is_ancestor(root, head, target):
+        if _is_ancestor(root, target, head) or not trees_match(root, head, target):
+            raise SyncError("mirror has newer or divergent content")
+        options.append(f"--force-with-lease={_LOCAL_REF}:{head}")
+    _checked(root, "push", "--quiet", *options, "--", remote, f"{target}:{_LOCAL_REF}")
+
+
 def _align_mirrors(root: Path, path: str, target: str) -> None:
-    """Align matching mirror trees and report every unresolved mirror."""
+    """Report each configured mirror that could not be aligned at the owner's request."""
     failed: list[str] = []
     for remote in mirror_remotes(root):
-        status, _ = _git(root, "fetch", "--quiet", remote)
-        if status != 0:
-            print(f"  {path}: cannot reach {remote}")
+        try:
+            _align_one_mirror(root, remote, target)
+        except SyncError as exc:
+            print(f"  {path}: {remote}: {exc}")
             failed.append(remote)
-            continue
-        status, head = _git(root, "rev-parse", f"{remote}/{_BRANCH}")
-        if status or not head:
-            print(f"  {path}: cannot resolve {remote}/{_BRANCH}")
-            failed.append(remote)
-            continue
-        if head == target:
-            continue
-        if not trees_match(root, f"{remote}/{_BRANCH}", target):
-            print(f"  {path}: refusing to overwrite divergent {remote}/{_BRANCH}")
-            failed.append(remote)
-            continue
-        push_status, _ = _git(
-            root, "push", "--quiet", "--force-with-lease", remote, f"{target}:{_BRANCH}"
-        )
-        if push_status:
-            failed.append(remote)
-        verb = "aligned" if push_status == 0 else "FAILED to align"
-        print(f"  {path}: {verb} {remote}/{_BRANCH} (identical tree)")
     if failed:
         raise SyncError(f"unresolved mirrors: {', '.join(failed)}")
 
@@ -149,10 +157,8 @@ def _is_ancestor(root: Path, left: str, right: str) -> bool:
 
 
 def _require_clean(root: Path) -> None:
-    """Include nested changes and untracked files even when user defaults hide them."""
-    if _checked(
-        root, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"
-    ):
+    """Check tracked changes, letting Git preserve unrelated untracked files."""
+    if _checked(root, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"):
         raise SyncError("submodule has local changes")
 
 
@@ -262,7 +268,6 @@ def sync_submodule(root: Path, path: str) -> bool:
     target = _commit(sub_root, _REMOTE_REF)
     _require_safe_pin(sub_root, pins, target)
     _checkout_target(sub_root, target)
-    _align_mirrors(sub_root, path, target)
     _verify_checkout(sub_root, target)
     if _parent_pins(root, path) != pins:
         raise SyncError("parent gitlink moved during sync")
@@ -277,12 +282,22 @@ def sync_submodule(root: Path, path: str) -> bool:
     return True
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Sync every declared module and report an incomplete sweep to the caller.
 
+    Args:
+        argv: Optional command line arguments for an isolated invocation.
+
     Returns:
-        Zero if all modules and mirrors are aligned, otherwise one.
+        Zero if all requested operations succeeded, otherwise one.
     """
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--align-mirrors",
+        action="store_true",
+        help="Owner only. Fetch and push configured mirrors, which may use SSH.",
+    )
+    options = parser.parse_args(argv)
     root = _default_root()
     gitmodules = root / _GITMODULES
     if not gitmodules.is_file():
@@ -295,6 +310,11 @@ def main() -> int:
         try:
             if sync_submodule(root, path):
                 changed += 1
+            if options.align_mirrors:
+                sub_root = root / path
+                target = _parent_pins(root, path)[1]
+                _verify_checkout(sub_root, target)
+                _align_mirrors(sub_root, path, target)
         except (SyncError, OSError) as exc:
             unresolved += 1
             print(f"  {path}: unresolved ({exc})")

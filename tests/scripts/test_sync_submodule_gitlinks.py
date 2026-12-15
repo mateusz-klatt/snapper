@@ -91,7 +91,7 @@ class TestMain:
     def test_missing_gitmodules_is_an_error(self, tmp_path: Path) -> None:
         """Without a .gitmodules there is nothing to sync and it is reported."""
         with patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path):
-            assert main() == 1
+            assert main([]) == 1
 
     def test_reports_when_everything_is_canonical(self, tmp_path: Path) -> None:
         """A fully-synced tree completes without restaging anything."""
@@ -100,7 +100,7 @@ class TestMain:
             patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
             patch("scripts.sync_submodule_gitlinks.sync_submodule", return_value=False),
         ):
-            assert main() == 0
+            assert main([]) == 0
 
     def test_reports_restaged_gitlinks(self, tmp_path: Path) -> None:
         """Changed gitlinks are counted so the caller knows to commit."""
@@ -109,23 +109,25 @@ class TestMain:
             patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
             patch("scripts.sync_submodule_gitlinks.sync_submodule", return_value=True),
         ):
-            assert main() == 0
+            assert main([]) == 0
 
 
 class TestAlignMirrors:
     """Cover the force-align decision — the destructive path, so pinned hardest."""
 
     def test_identical_tree_is_force_aligned(self) -> None:
-        """A mirror whose content matches is fast-forwarded onto the canonical commit."""
+        """A divergent squash with the same tree is leased to the fetched head."""
         git = MagicMock(side_effect=[(0, ""), (0, "stale"), (0, ""), (0, "")])
         with (
             patch("scripts.sync_submodule_gitlinks.mirror_remotes", return_value=["holzera"]),
+            patch.object(sync, "_is_ancestor", return_value=False),
             patch("scripts.sync_submodule_gitlinks.trees_match", return_value=True),
             patch("scripts.sync_submodule_gitlinks._git", git),
         ):
             _align_mirrors(Path("."), "frontend", "canonical")
         pushed = [c for c in git.call_args_list if "push" in c.args]
         assert len(pushed) == 1
+        assert "--force-with-lease=refs/heads/master:stale" in pushed[0].args
 
     def test_divergent_content_is_never_force_pushed(self) -> None:
         """A mirror holding content absent from origin is REFUSED, not overwritten.
@@ -136,6 +138,7 @@ class TestAlignMirrors:
         git = MagicMock(side_effect=[(0, ""), (0, "stale")])
         with (
             patch("scripts.sync_submodule_gitlinks.mirror_remotes", return_value=["holzera"]),
+            patch.object(sync, "_is_ancestor", return_value=False),
             patch("scripts.sync_submodule_gitlinks.trees_match", return_value=False),
             patch("scripts.sync_submodule_gitlinks._git", git),
             pytest.raises(SyncError, match="unresolved mirrors"),
@@ -169,6 +172,7 @@ class TestAlignMirrors:
         git = MagicMock(side_effect=[(0, ""), (0, "stale"), (1, "")])
         with (
             patch("scripts.sync_submodule_gitlinks.mirror_remotes", return_value=["holzera"]),
+            patch.object(sync, "_is_ancestor", return_value=False),
             patch("scripts.sync_submodule_gitlinks.trees_match", return_value=True),
             patch("scripts.sync_submodule_gitlinks._git", git),
             pytest.raises(SyncError, match="unresolved mirrors"),
@@ -391,7 +395,12 @@ class TestCheckoutTarget:
 
 
 def test_missing_mirror_branch_is_unresolved() -> None:
-    """Avoid using the stdout of a failed mirror rev-parse as a commit."""
+    """Reject the stdout of a failed mirror ref lookup.
+
+    Given: The mirror fetch succeeds but its master ref cannot be resolved.
+    When: The owner requests mirror alignment.
+    Then: The unresolved mirror is reported without pushing.
+    """
     with (
         patch.object(sync, "mirror_remotes", return_value=["mirror"]),
         patch.object(sync, "_git", side_effect=[_OK, (1, "mirror/master")]),
@@ -403,13 +412,18 @@ def test_missing_mirror_branch_is_unresolved() -> None:
 def test_reports_partial_failure_and_continues(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Keep later modules eligible while making the overall failure explicit."""
+    """Report partial failure after processing the remaining submodules.
+
+    Given: The first of two declared modules has local changes.
+    When: The command synchronizes both modules.
+    Then: The second module is processed and the command returns a failure.
+    """
     (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
     with (
         patch.object(sync, "_default_root", return_value=tmp_path),
         patch.object(sync, "sync_submodule", side_effect=[SyncError("dirty"), True]) as run,
     ):
-        assert main() == 1
+        assert main([]) == 1
     assert run.call_count == 2
     output = capsys.readouterr().out
     assert "frontend: unresolved" in output
