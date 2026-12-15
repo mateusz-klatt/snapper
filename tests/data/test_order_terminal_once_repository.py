@@ -126,9 +126,9 @@ async def test_independent_engines_race_on_one_file(
     release = asyncio.Event()
     begin = repository._begin_order_terminal_transaction
 
-    async def held_begin(session: AsyncSession, client_order_id: str) -> None:
+    async def held_begin(session: AsyncSession, wallet: str, client_order_id: str) -> None:
         """Open the transaction, then wait inside it until released."""
-        await begin(session, client_order_id)
+        await begin(session, wallet, client_order_id)
         entered.set()
         await release.wait()
 
@@ -201,20 +201,20 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
 
     Given: a PostgreSQL repository and a fresh session,
     When: the record-once transaction is opened for an order,
-    Then: READ COMMITTED is set first and the advisory lock is keyed by the
-        full client order id.
+    Then: READ COMMITTED is set first and the advisory lock is the shared
+        order lock, keyed by the wallet and the full client order id.
     """
     repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
     session = AsyncMock(spec=AsyncSession)
     with patch.object(
         SQLAlchemyRepository, "dialect_name", new_callable=PropertyMock, return_value="postgresql"
     ):
-        await repository._begin_order_terminal_transaction(session, "cid-7")
+        await repository._begin_order_terminal_transaction(session, "wallet-1", "cid-7")
 
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     assert statements[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
-    assert "hashtextextended('order_terminal:' || :client_order_id, 0)" in statements[1]
-    assert session.execute.await_args_list[1].args[1] == {"client_order_id": "cid-7"}
+    assert "hashtextextended(:name, 0)" in statements[1]
+    assert session.execute.await_args_list[1].args[1] == {"name": "order_resolution:wallet-1:cid-7"}
 
 
 @pytest.mark.asyncio
@@ -233,7 +233,7 @@ async def test_unsupported_dialect_fails_closed() -> None:
         ),
         pytest.raises(NotImplementedError, match="dialect=oracle"),
     ):
-        await repository._begin_order_terminal_transaction(session, "cid-7")
+        await repository._begin_order_terminal_transaction(session, "wallet-1", "cid-7")
     session.execute.assert_not_awaited()
 
 

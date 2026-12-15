@@ -1,11 +1,14 @@
-"""Opt-in PostgreSQL witness of the booked-fill unique key and the guard lock.
+"""Opt-in PostgreSQL witness of the booked-fill unique key and the single lock order.
 
 Skips unless ``PNL_TEST_POSTGRES_URL`` names a PostgreSQL server; each run
 creates and drops its own database.
 """
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
+from collections.abc import Awaitable
+from typing import Final
 from uuid import uuid4
 
 import pytest
@@ -16,15 +19,23 @@ from sqlalchemy.exc import IntegrityError
 
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.order_locks import begin_order_transaction
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import ResolutionProof
+from snapper.data.order_resolution_store import list_open_guards
+from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import VenueEventInsertRow
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import guard_row
+
+_PARK_SECONDS: Final = 0.5
+_WAIT_SECONDS: Final = 10.0
 
 
 def _pg_url() -> str:
@@ -106,3 +117,117 @@ async def test_pg_proof_releases_under_advisory_lock(
     )
     proof = await store.prove_and_release(GuardKey(WALLET, "kraken", "cid-1"), NOW)
     assert proof.outcome == "released"
+
+
+def _terminal_row(wallet: str) -> VenueEventInsertRow:
+    """Build the canceled order_terminal of the guarded order, with a cumulative."""
+    return VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key="kraken.BTC-USD.live",
+        exchange="kraken",
+        instrument="BTC-USD",
+        mode="live",
+        received_at=NOW,
+        session_id=str(uuid4()),
+        sequence_id=1,
+        timestamp=NOW,
+        client_order_id="cid-1",
+        exchange_order_id="O-1",
+        status="canceled",
+        cum_fill_size=0.0,
+        wallet_public_id=wallet,
+        liquidity_role="unknown",
+    )
+
+
+async def _waits_while_held(
+    repository: SQLAlchemyRepository, *, fence: bool, cids: list[str], writer: Awaitable[object]
+) -> object:
+    """Hold the documented locks in one transaction and show the writer waits on them.
+
+    Returns:
+        The writer's result once the holder committed.
+    """
+    async with repository.session() as holder:
+        await begin_order_transaction(holder, "postgresql", WALLET, cids, fence=fence)
+        task = asyncio.ensure_future(writer)
+        await asyncio.sleep(_PARK_SECONDS)
+        assert not task.done()
+        await holder.commit()
+    return await asyncio.wait_for(task, timeout=_WAIT_SECONDS)
+
+
+async def test_pg_terminal_write_waits_for_the_order_lock(
+    pg_repository: SQLAlchemyRepository,
+) -> None:
+    """The order_terminal record-once insert takes the same order lock as proof.
+
+    Given: a transaction holding the order lock of a guarded order, as proof does,
+    When: the executor records the order's terminal with the wallet in another spelling,
+    Then: the insert waits until the holder commits, then records the row.
+    """
+    writer = pg_repository.insert_order_terminal_once(_terminal_row(WALLET.upper()))
+
+    assert await _waits_while_held(pg_repository, fence=False, cids=["cid-1"], writer=writer)
+
+
+async def test_pg_proof_waits_for_a_terminal_write(pg_repository: SQLAlchemyRepository) -> None:
+    """Proof waits for the order lock a terminal writer or reset holds, then reads its result.
+
+    Given: an open guard and a transaction holding the order's lock,
+    When: proof runs,
+    Then: it waits until the holder commits.
+    """
+    store = OrderResolutionStore(pg_repository)
+    await store.open_guard(guard_row())
+    writer = store.prove_and_release(GuardKey(WALLET, "kraken", "cid-1"), NOW)
+
+    proof = await _waits_while_held(pg_repository, fence=False, cids=["cid-1"], writer=writer)
+
+    assert isinstance(proof, ResolutionProof)
+
+
+async def test_pg_late_fill_reopen_waits_for_the_wallet_fence(
+    pg_repository: SQLAlchemyRepository,
+) -> None:
+    """The late-fill reopen takes the wallet fence a live CREATE admission holds.
+
+    Given: a released guard and a transaction holding only the wallet's
+        execution fence, as an admission does,
+    When: a late fill reopens the guard,
+    Then: the reopen waits until the admission commits, then opens generation 1.
+    """
+    store = OrderResolutionStore(pg_repository)
+    await store.open_guard(guard_row())
+    async with pg_repository.session() as session:
+        await release_by_owner(session, await list_open_guards(session), ("op", "test"), NOW)
+        await session.commit()
+    writer = store.reopen_after_late_fill(GuardKey(WALLET, "kraken", "cid-1"), NOW)
+
+    reopened = await _waits_while_held(pg_repository, fence=True, cids=[], writer=writer)
+
+    assert reopened == GuardKey(WALLET, "kraken", "cid-1", 1)
+
+
+async def test_pg_order_locks_follow_one_order_without_deadlock(
+    pg_repository: SQLAlchemyRepository,
+) -> None:
+    """Two writers locking overlapping orders in the documented order never deadlock.
+
+    Given: one transaction holding the fence and the locks of cid-a and cid-b,
+    When: a second transaction asks for cid-b and cid-a in the opposite order,
+    Then: it waits, takes both in ascending order once the first commits, and finishes.
+    """
+
+    async def second() -> bool:
+        """Lock both orders in the documented order and commit."""
+        async with pg_repository.session() as session:
+            await begin_order_transaction(
+                session, "postgresql", WALLET, ["cid-b", "cid-a"], fence=True
+            )
+            await session.commit()
+        return True
+
+    assert await _waits_while_held(
+        pg_repository, fence=True, cids=["cid-a", "cid-b"], writer=second()
+    )

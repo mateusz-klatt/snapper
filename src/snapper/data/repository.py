@@ -362,6 +362,8 @@ from snapper.data.models import WalletUserReadGrant
 from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
+from snapper.data.order_locks import begin_order_transaction
+from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
@@ -32444,7 +32446,9 @@ class SQLAlchemyRepository(Repository):
                 "insert_order_terminal_once requires an order_terminal row with a client order id"
             )
         async with self.session() as s:
-            await self._begin_order_terminal_transaction(s, client_order_id)
+            await self._begin_order_terminal_transaction(
+                s, row.get("wallet_public_id") or "", client_order_id
+            )
             existing = await s.execute(
                 select(VenueEvent.id)
                 .where(
@@ -32461,43 +32465,31 @@ class SQLAlchemyRepository(Repository):
             return True
 
     async def _begin_order_terminal_transaction(
-        self, s: AsyncSession, client_order_id: str
+        self, s: AsyncSession, wallet_public_id: str, client_order_id: str
     ) -> None:
-        """Open the record-once transaction and serialise on one client order id.
+        """Open the record-once transaction under the order's shared lock.
 
-        Must be the transaction's first statement. PostgreSQL forces
-        ``READ COMMITTED`` explicitly, because an inherited ``REPEATABLE
-        READ`` snapshot taken before the lock wait would miss a row that
-        the first writer committed, then takes a transaction-scoped
-        advisory lock keyed by ``hashtextextended('order_terminal:' ||
-        client_order_id, 0)``. A 64-bit collision only serialises two
-        unrelated orders, because the existence check compares the full
-        id. SQLite takes the database write reservation with ``BEGIN
-        IMMEDIATE`` before the check. Any other dialect fails closed.
+        Must be the transaction's first statements. It takes the same order
+        lock as order-resolution proof, holds and the owner reset (see
+        :mod:`snapper.data.order_locks`): PostgreSQL forces ``READ
+        COMMITTED`` explicitly, because an inherited ``REPEATABLE READ``
+        snapshot taken before the lock wait would miss a row that the first
+        writer committed, then takes the transaction-scoped advisory lock of
+        ``order_resolution:<wallet>:<client order id>``. A 64-bit collision
+        only serialises two unrelated orders, because the existence check
+        compares the full id. SQLite takes the database write reservation
+        with ``BEGIN IMMEDIATE`` before the check. Any other dialect fails
+        closed.
 
         Args:
             s: Fresh session whose transaction this call opens.
+            wallet_public_id: Wallet of the order, as the terminal row carries it.
             client_order_id: Order whose terminal evidence is written.
 
         Raises:
             NotImplementedError: For a dialect other than PostgreSQL or SQLite.
         """
-        dialect = self.dialect_name
-        if dialect == "postgresql":
-            await s.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-            await s.execute(
-                text(
-                    "SELECT pg_advisory_xact_lock("
-                    "hashtextextended('order_terminal:' || :client_order_id, 0))"
-                ),
-                {"client_order_id": client_order_id},
-            )
-        elif dialect == "sqlite":
-            await s.execute(text("BEGIN IMMEDIATE"))
-        else:
-            raise NotImplementedError(
-                f"order terminal transaction not implemented for dialect={dialect}"
-            )
+        await begin_order_transaction(s, self.dialect_name, wallet_public_id, [client_order_id])
 
     async def get_latest_venue_event_received_at(
         self,
@@ -37465,20 +37457,7 @@ class SQLAlchemyRepository(Repository):
         serializes the read-then-write allocation across connections; any
         other dialect fails closed with ``NotImplementedError``.
         """
-        dialect = self.dialect_name
-        if dialect == "postgresql":
-            try:
-                fence_key = str(UUID(wallet_public_id))
-            except ValueError:
-                fence_key = wallet_public_id
-            await s.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))"),
-                {"wid": fence_key},
-            )
-        elif dialect == "sqlite":
-            return
-        else:
-            raise NotImplementedError(f"execution fence lock not implemented for dialect={dialect}")
+        await lock_wallet_fence(s, self.dialect_name, wallet_public_id)
 
     @staticmethod
     def _row_from_grant(grant: WalletOperatorScopeGrant) -> ScopeGrantRow:

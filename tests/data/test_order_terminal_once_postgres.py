@@ -213,9 +213,9 @@ async def test_parked_repeatable_read_writer_finds_the_first_terminal(
     release = asyncio.Event()
     begin = repository._begin_order_terminal_transaction
 
-    async def held_begin(session: AsyncSession, cid: str) -> None:
+    async def held_begin(session: AsyncSession, wallet: str, cid: str) -> None:
         """Take the lock, then wait inside the transaction until released."""
-        await begin(session, cid)
+        await begin(session, wallet, cid)
         entered.set()
         await release.wait()
 

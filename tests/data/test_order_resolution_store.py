@@ -104,15 +104,15 @@ async def test_cancelled_alone_does_not_release_unbooked_fills(
 ) -> None:
     """A cancel report does not release a guard whose fills are not all booked.
 
-    Given: a guard whose order partially filled 0.4 and was then cancelled,
-        with nothing booked yet,
+    Given: a guard whose order partially filled 0.4 and was then cancelled
+        with a venue cumulative of 0.4, with nothing booked yet,
     When: proof runs,
     Then: the guard holds (booked mismatch) until the fill is booked.
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
     await add_event(repository, "fill_observed", status="partial", fill_size=0.4, cum_fill_size=0.4)
-    await add_event(repository, "order_terminal", status="canceled")
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.4)
     proof = await store.prove_and_release(key(), NOW)
     assert (proof.outcome, proof.venue_cum, proof.booked) == ("booked_mismatch", 0.4, 0.0)
     assert [guard.key for guard in await store.list_open()] == [key()]
@@ -383,7 +383,11 @@ def test_assess_and_compare_helpers() -> None:
     Then: terminal shapes yield None and others name their reason.
     """
     assert assess_evidence(VenueEvidence(frozenset(), 0.0, False, True)) is None
-    assert assess_evidence(VenueEvidence(frozenset({"order_terminal"}), 0.0, False, False)) is None
+    terminal = frozenset({"order_terminal"})
+    assert assess_evidence(VenueEvidence(terminal, 0.0, False, False, 0.0)) is None
+    assert (
+        assess_evidence(VenueEvidence(terminal, 0.0, False, False)) == "terminal_without_cumulative"
+    )
     assert assess_evidence(VenueEvidence(frozenset(), 0.0, False, False)) == "not_terminal"
     assert quantities_match(0.30000000000000004, 0.3)
     assert not quantities_match(0.3, 0.4)
@@ -397,10 +401,12 @@ async def test_guard_transaction_dialects() -> None:
     Then: PostgreSQL issues the isolation and lock statements, others raise.
     """
     session = MagicMock(execute=AsyncMock())
-    await begin_guard_transaction(session, "postgresql", "cid-1")
+    await begin_guard_transaction(session, "postgresql", key())
     assert session.execute.await_count == 2
+    await begin_guard_transaction(session, "postgresql", key(), fence=True)
+    assert session.execute.await_count == 5
     with pytest.raises(NotImplementedError):
-        await begin_guard_transaction(session, "mysql", "cid-1")
+        await begin_guard_transaction(session, "mysql", key())
 
 
 async def _started(repository: SQLAlchemyRepository, cid: str) -> None:

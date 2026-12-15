@@ -32,7 +32,6 @@ from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import select
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.json_types import JsonObject
@@ -44,6 +43,7 @@ from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
+from snapper.data.order_locks import begin_order_transaction
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 
@@ -64,6 +64,9 @@ _REJECTION_TYPES: Final = frozenset(
 )
 _CONTRADICTING_TYPES: Final = frozenset({"order_accepted", "order_terminal", "fill_observed"})
 _NEVER_DISPATCHED_STATUSES: Final = frozenset({"expired", "cancelled"})
+_CREATE_COMMAND_TYPES: Final = frozenset({"create", "submit"})
+TERMINAL_WITHOUT_CUMULATIVE: Final = "terminal_without_cumulative"
+"""Proof outcome for a terminal report that carries no venue cumulative fill."""
 _QUANTITY_TOLERANCE: Final = 1e-9
 _CONTRADICTION_TERMS: Final = (
     "engine",
@@ -116,6 +119,7 @@ class VenueEvidence:
     venue_cum: float
     filled_terminal: bool
     never_dispatched: bool
+    terminal_cum: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,8 +127,8 @@ class ResolutionProof:
     """Outcome of one proof attempt.
 
     ``outcome`` is ``released``, ``already_released``, ``unknown_guard``,
-    ``held``, ``rejection_contradicted``, ``not_terminal`` or
-    ``booked_mismatch``.
+    ``held``, ``rejection_contradicted``, ``not_terminal``,
+    ``terminal_without_cumulative`` or ``booked_mismatch``.
     """
 
     outcome: str
@@ -158,18 +162,27 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
     order may have existed while the engine believed it refused, so the
     order stays unresolved until an audited owner reset.
 
+    A terminal report or a ``filled`` fill is terminal only with the venue's
+    cumulative fill on the same row: without it, a cancel that overtook a
+    fill would compare zero booked with zero reported and release an order
+    that filled.
+
     Args:
         evidence: Durable venue evidence for the order.
 
     Returns:
-        None when the order is terminal, otherwise ``rejection_contradicted``
-        or ``not_terminal``.
+        None when the order is terminal, otherwise ``rejection_contradicted``,
+        ``terminal_without_cumulative`` or ``not_terminal``.
     """
     types = evidence.event_types
     if types & _REJECTION_TYPES:
         return REJECTION_CONTRADICTED if types & _CONTRADICTING_TYPES else None
-    if evidence.filled_terminal or "order_terminal" in types or evidence.never_dispatched:
+    if evidence.never_dispatched:
         return None
+    if evidence.terminal_cum is not None:
+        return None
+    if evidence.filled_terminal or "order_terminal" in types:
+        return TERMINAL_WITHOUT_CUMULATIVE
     return "not_terminal"
 
 
@@ -195,34 +208,29 @@ def _fact_exists(fact: str) -> ColumnElement[bool]:
 
 
 async def begin_guard_transaction(
-    session: AsyncSession, dialect: str, client_order_id: str
+    session: AsyncSession, dialect: str, key: GuardKey, *, fence: bool = False
 ) -> None:
-    """Open a transaction serialised on one order, as its first statement.
+    """Open a transaction serialised on one order, as its first statements.
 
-    PostgreSQL forces ``READ COMMITTED`` so the proof reads what other
-    writers committed before the lock was granted, then takes an advisory
-    lock keyed by the order. SQLite reserves the database for writing. Any
-    other dialect fails closed.
+    Takes the documented lock order of :mod:`snapper.data.order_locks`: on
+    PostgreSQL ``READ COMMITTED``, then the wallet's execution fence when
+    ``fence`` is set, then the order lock keyed by wallet and client order
+    id. SQLite reserves the database for writing. Any other dialect fails
+    closed.
 
     Args:
         session: Fresh session whose transaction this opens.
         dialect: Repository dialect name.
-        client_order_id: Order the transaction serialises on.
+        key: Order the transaction serialises on; the generation is ignored.
+        fence: Also take the wallet's execution fence, for writers that
+            reopen exposure.
 
     Raises:
         NotImplementedError: For a dialect other than PostgreSQL or SQLite.
     """
-    if dialect == "postgresql":
-        await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended('order_resolution:' || :cid, 0))"),
-            {"cid": client_order_id},
-        )
-        return
-    if dialect == "sqlite":
-        await session.execute(text("BEGIN IMMEDIATE"))
-        return
-    raise NotImplementedError(f"order resolution transaction not implemented for {dialect}")
+    await begin_order_transaction(
+        session, dialect, key.wallet_public_id, [key.client_order_id], fence=fence
+    )
 
 
 async def booked_quantity(session: AsyncSession, key: GuardKey) -> float:
@@ -251,7 +259,9 @@ async def read_venue_evidence(
     """Read the executor's durable venue evidence for one live order.
 
     The cumulative fill is the larger of the highest reported cumulative and
-    the sum of fill deltas, so a missing cumulative never lowers it. With no
+    the sum of fill deltas, so a missing cumulative never lowers it. The
+    terminal cumulative is the highest cumulative carried by a terminal row:
+    an ``order_terminal`` or a ``filled`` fill. With no
     venue event at all, the order never reached the venue when its command
     ended before dispatch, or when the executor recorded a refusal before
     any send and no dispatch marker exists.
@@ -282,9 +292,19 @@ async def read_venue_evidence(
     fills = [row for row in rows if row.event_type == "fill_observed"]
     highest = max((float(row.cum_fill_size or 0.0) for row in rows), default=0.0)
     summed = sum(float(row.fill_size or 0.0) for row in fills)
-    filled = any(str(row.status or "").lower() == "filled" for row in fills)
+    filled_rows = [row for row in fills if str(row.status or "").lower() == "filled"]
+    terminal_rows = [row for row in rows if row.event_type == "order_terminal"] + filled_rows
+    terminal_cums = [
+        float(row.cum_fill_size) for row in terminal_rows if row.cum_fill_size is not None
+    ]
     never_dispatched = not rows and await _never_reached_venue(session, key, refused_before_send)
-    return VenueEvidence(types, max(highest, summed), filled, never_dispatched)
+    return VenueEvidence(
+        types,
+        max(highest, summed),
+        bool(filled_rows),
+        never_dispatched,
+        max(terminal_cums) if terminal_cums else None,
+    )
 
 
 async def _never_reached_venue(
@@ -313,19 +333,32 @@ async def _send_started(session: AsyncSession, key: GuardKey) -> bool:
 
 
 async def _command_never_dispatched(session: AsyncSession, key: GuardKey) -> bool:
-    """Return whether the order's command ended before it was ever dispatched."""
+    """Return whether the order's CREATE ended before it was ever dispatched.
+
+    Only the CREATE (``create`` or ``submit``) of the order counts, and only
+    without a dispatch stamp and without a venue order id: a cancel command
+    under the same client order id proves nothing about the order, and a
+    venue id means the order may exist at the venue.
+    """
     row = (
         await session.execute(
-            select(TradeCommand.status, TradeCommand.dispatched_at).where(
+            select(
+                TradeCommand.status, TradeCommand.dispatched_at, TradeCommand.exchange_order_id
+            ).where(
                 TradeCommand.client_order_id == key.client_order_id,
                 TradeCommand.exchange == key.exchange,
+                TradeCommand.command_type.in_(_CREATE_COMMAND_TYPES),
                 where_current_revision(TradeCommand.known_to),
             )
         )
     ).first()
     if row is None:
         return False
-    return str(row.status) in _NEVER_DISPATCHED_STATUSES and row.dispatched_at is None
+    return (
+        str(row.status) in _NEVER_DISPATCHED_STATUSES
+        and row.dispatched_at is None
+        and not row.exchange_order_id
+    )
 
 
 async def _guard_facts(session: AsyncSession, key: GuardKey) -> dict[str, str]:
@@ -596,9 +629,7 @@ class OrderResolutionStore:
         """
         key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session, self._repository.dialect_name, key.client_order_id
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key)
             if await _latest_guard(
                 session, key.wallet_public_id, key.exchange, key.client_order_id
             ):
@@ -649,9 +680,7 @@ class OrderResolutionStore:
             missing, released, or already held.
         """
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session, self._repository.dialect_name, key.client_order_id
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key)
             if (
                 await session.scalar(
                     select(OrderResolutionGuard.client_order_id).where(_guard_filter(key))
@@ -685,9 +714,7 @@ class OrderResolutionStore:
             The open guard's key, or None when the order has no open guard.
         """
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session, self._repository.dialect_name, key.client_order_id
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key)
             guard = await _latest_guard(
                 session, key.wallet_public_id, key.exchange, key.client_order_id
             )
@@ -705,7 +732,10 @@ class OrderResolutionStore:
         """Reopen a released guard because a fill was booked after its release.
 
         The new generation has no hold: proof releases it again once the
-        booked quantity matches the venue's cumulative fill.
+        booked quantity matches the venue's cumulative fill. The reopen takes
+        the wallet's execution fence before the order lock, the same fence a
+        live CREATE admission holds, so an admission either sees the reopened
+        guard or commits before it.
 
         Args:
             key: Wallet, exchange and order; the generation is ignored.
@@ -716,9 +746,7 @@ class OrderResolutionStore:
             or the order never had one.
         """
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session, self._repository.dialect_name, key.client_order_id
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
             guard = await _latest_guard(
                 session, key.wallet_public_id, key.exchange, key.client_order_id
             )
@@ -730,25 +758,33 @@ class OrderResolutionStore:
             return reopened
 
     async def park_for_review(
-        self, row: OrderResolutionGuardInsertRow, reason: str, now: datetime
+        self,
+        row: OrderResolutionGuardInsertRow,
+        reason: str,
+        now: datetime,
+        terms: tuple[str, str] = (RECOVERY_REVIEW, "executor"),
     ) -> GuardKey:
-        """Guard and hold an order the executor parked for recovery review.
+        """Guard and hold an order that must not trade until an owner reviews it.
 
         Opens the guard if the order has none, or the next generation after a
-        release, and holds it with kind ``recovery_review`` until an owner
-        reset.
+        release, and holds it until an owner reset. The executor parks an
+        order it could not recover (``recovery_review``); the coordinator
+        parks an order whose fill it could not book (``fill_without_exec_id``).
 
         Args:
             row: Guard row of the parked order.
-            reason: Why recovery needs review.
+            reason: Why the order needs review.
             now: Time the order was parked.
+            terms: Hold kind and the component that parks the order.
 
         Returns:
             The held guard's key.
         """
         async with self._repository.session() as session:
             await begin_guard_transaction(
-                session, self._repository.dialect_name, row["client_order_id"]
+                session,
+                self._repository.dialect_name,
+                GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"]),
             )
             guard = await _latest_guard(
                 session, row["wallet_public_id"], row["exchange"], row["client_order_id"]
@@ -757,9 +793,7 @@ class OrderResolutionStore:
                 guard = OrderResolutionGuard(**row)
                 session.add(guard)
                 await session.flush()
-            held = await _hold_open_generation(
-                session, guard, (RECOVERY_REVIEW, "executor", reason), now
-            )
+            held = await _hold_open_generation(session, guard, (*terms, reason), now)
             await session.commit()
             return held
 
@@ -774,9 +808,7 @@ class OrderResolutionStore:
             The outcome, with the quantities compared.
         """
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session, self._repository.dialect_name, key.client_order_id
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key)
             proof = await self._prove(session, key)
             if proof.outcome == RELEASED:
                 terms = (
@@ -807,9 +839,7 @@ class OrderResolutionStore:
             rejection or never had a guard.
         """
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session, self._repository.dialect_name, key.client_order_id
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key)
             evidence = await read_venue_evidence(session, key)
             held = None
             if evidence.event_types & _REJECTION_TYPES:

@@ -42,7 +42,9 @@ from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.models import Control
 from snapper.data.models import User
-from snapper.data.order_resolution_store import begin_guard_transaction
+from snapper.data.order_locks import begin_serialised
+from snapper.data.order_locks import lock_orders
+from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
@@ -106,20 +108,39 @@ def _audit_row(audit: JsonObject) -> Control:
     )
 
 
+async def _matching_guards(session: AsyncSession, request: _Request) -> list[OpenGuard]:
+    """Read the open guards the request names."""
+    guards = await list_open_guards(
+        session,
+        wallet_public_id=request.wallet_id,
+        exchange=request.exchange,
+        instrument=request.instrument,
+    )
+    if request.client_id is not None:
+        guards = [guard for guard in guards if guard.key.client_order_id == request.client_id]
+    return guards
+
+
 async def _reset(repository: SQLAlchemyRepository, request: _Request) -> JsonObject:
-    """Release and audit in one transaction, or roll the same work back for a dry run."""
-    scope = f"{request.wallet_id}:{request.exchange}:{request.instrument}"
+    """Release and audit in one transaction, or roll the same work back for a dry run.
+
+    The release takes the order lock of every guard it releases, in the
+    documented order (:mod:`snapper.data.order_locks`), then re-reads the
+    guards, so it never releases on evidence a concurrent proof, hold or
+    terminal write changed.
+    """
+    dialect = repository.dialect_name
     async with repository.session() as session:
-        await begin_guard_transaction(session, repository.dialect_name, scope)
+        await begin_serialised(session, dialect)
         operator = await _require_operator(session, request)
-        guards = await list_open_guards(
+        candidates = await _matching_guards(session, request)
+        await lock_orders(
             session,
-            wallet_public_id=request.wallet_id,
-            exchange=request.exchange,
-            instrument=request.instrument,
+            dialect,
+            request.wallet_id,
+            [guard.key.client_order_id for guard in candidates],
         )
-        if request.client_id is not None:
-            guards = [guard for guard in guards if guard.key.client_order_id == request.client_id]
+        guards = await _matching_guards(session, request)
         if not guards:
             raise ResetRefusedError("no unresolved order guard matches")
         orders: list[JsonValue] = [
