@@ -7226,24 +7226,24 @@ files = [
 
 [[package]]
 name = "tqdm"
-version = "4.70.1"
+version = "4.70.2"
 description = "Fast, Extensible Progress Meter"
 optional = false
-python-versions = ">=3.8"
+python-versions = ">=3.10"
 groups = ["dev"]
 files = [
-    {file = "tqdm-4.70.1-py3-none-any.whl", hash = "sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73"},
-    {file = "tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4"},
+    {file = "tqdm-4.70.2-py3-none-any.whl", hash = "sha256:5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e"},
+    {file = "tqdm-4.70.2.tar.gz", hash = "sha256:ade66c02b42aad5b97ae4ac56d6a3811e1bba404be081ae325e95d510f39079c"},
 ]
 
 [package.dependencies]
 colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [package.extras]
-discord = ["envwrap", "requests"]
+discord = ["envwrap (>=1.1,<2.0)", "requests"]
 notebook = ["ipywidgets (>=6)"]
-slack = ["envwrap", "slack-sdk"]
-telegram = ["envwrap", "requests"]
+slack = ["envwrap (>=1.1,<2.0)", "slack-sdk"]
+telegram = ["envwrap (>=1.1,<2.0)", "requests"]
 
 [[package]]
 name = "traitlets"
@@ -7307,26 +7307,26 @@ shellingham = ">=1.3.0"
 
 [[package]]
 name = "types-markdown"
-version = "3.11.4.20261206"
+version = "3.11.4.20261215"
 description = "Typing stubs for Markdown"
 optional = false
 python-versions = ">=3.10"
 groups = ["dev"]
 files = [
-    {file = "types_markdown-3.11.4.20261206-py3-none-any.whl", hash = "sha256:b876ec199dfa6625f81de9169467c09a1dbd74608ab258bf6d3f4ad6deab7e20"},
-    {file = "types_markdown-3.11.4.20261206.tar.gz", hash = "sha256:bcc495296258736fc66ade3b55cc1791ab8234d3de8272524c252814722c52bc"},
+    {file = "types_markdown-3.11.4.20261215-py3-none-any.whl", hash = "sha256:5a0740022b0bd495c64f05923e9abc0ecb2f9141f614efb836258bceb18e635c"},
+    {file = "types_markdown-3.11.4.20261215.tar.gz", hash = "sha256:0690c514cf6326ed6bd6e6131c802aa23e5d20df7295cfafbab59f5e631eb616"},
 ]
 
 [[package]]
 name = "types-pyyaml"
-version = "6.0.12.20261206"
+version = "6.0.12.20261215"
 description = "Typing stubs for PyYAML"
 optional = false
 python-versions = ">=3.10"
 groups = ["dev"]
 files = [
-    {file = "types_pyyaml-6.0.12.20261206-py3-none-any.whl", hash = "sha256:ff9edf01ca2e513a10bfee745e6be045dc4e835491ecb4b2c55b583bfc6675a6"},
-    {file = "types_pyyaml-6.0.12.20261206.tar.gz", hash = "sha256:1acf26554738b7149f32e6ee4337cbee0ac2223d385f8369fdfb0c2c6b70a44e"},
+    {file = "types_pyyaml-6.0.12.20261215-py3-none-any.whl", hash = "sha256:164b8caaa810f5381929361f8ae81d8b90324ae42582bd8caa7319a8d5896c3d"},
+    {file = "types_pyyaml-6.0.12.20261215.tar.gz", hash = "sha256:fe06f3a00fea10facdcfadf0acbd0ba3fe9c91e24cf1e10a6a92e95f670b563e"},
 ]
 
 [[package]]
@@ -8284,4 +8284,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "5041e0c1490abb76df0d76222f578ba166ef65588e99ffbcc8d43262ef62df2e"
+content-hash = "bf5d3cbf402dc0478470f267bceec006c52ae2ca27cd3b3fa3edc631f99126ae"
