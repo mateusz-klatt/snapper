@@ -166,6 +166,7 @@ async def reserve_wallet_order(
         terms: Exact material to reserve.
         evidence: Account quantities to check against.
     """
+    await _require_no_late_acceptance(store)
     reservations = await store.reservations()
     upper_eur = await _require_exposure(repository, store, terms, evidence, reservations.values())
     store.session.add(
@@ -203,6 +204,7 @@ async def claim_wallet_send(
     Returns:
         The deadline Kraken must enforce on this order.
     """
+    await _require_no_late_acceptance(store)
     client_id, terms = request.client_id, request.terms
     reservations = await store.reservations()
     reservation = reservations.pop(client_id, None)
@@ -228,6 +230,15 @@ async def claim_wallet_send(
         },
     )
     return deadline
+
+
+async def _require_no_late_acceptance(store: LiveWalletStore) -> None:
+    """Block new claims until an operator reconciles a premature closure."""
+    if await store.has_late_acceptance():
+        raise _refusal(
+            LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+            "Kraken late acceptance requires operator resolution",
+        )
 
 
 async def _require_exposure(

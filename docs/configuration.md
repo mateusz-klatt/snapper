@@ -751,6 +751,11 @@ Two cases need an operator: Kraken reports a finished order with an executed
 quantity that is missing or larger than reserved, or it acknowledged an order
 that it later lists nowhere.
 Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
+If Kraken reports an acceptance after a reservation closed on a negative
+result, Snapper also pages operators and blocks new submits for that wallet.
+Reconcile the order at Kraken and use the same release command for its client
+order ID. The release is audited and clears that order's submit block.
+
 The settlement delay starts when periodic reconciliation or a release attempt
 first sees the finished order, even if its executed quantity is unusable.
 The first real release attempt that sees the report saves it even when release

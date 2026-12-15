@@ -15,6 +15,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import STALLED_FILL_AFTER
 from snapper.data.live_wallet_fills import UnsentWalletOrder
 from snapper.data.live_wallet_fills import stalled_wallet_fills
+from snapper.data.live_wallet_fills import unresolved_late_acceptances
 from snapper.data.live_wallet_fills import unsent_wallet_orders
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -32,7 +33,9 @@ type LiveWalletSafetyKind = Literal[
     "conflicting_material",
     "material_unavailable",
     "claim_account_mismatch",
+    "late_acceptance",
 ]
+type _SafetyDescription = tuple[AlertType, str, str, str, JsonObject]
 
 
 class LiveWalletSafetyPage(StrictDataSchema[Literal["live_wallet_safety"]]):
@@ -45,9 +48,26 @@ class LiveWalletSafetyPage(StrictDataSchema[Literal["live_wallet_safety"]]):
     issue_kind: LiveWalletSafetyKind | None = None
 
 
-def _describe_wallet_safety_notice(
-    notice: LiveWalletSafetyPage,
-) -> tuple[AlertType, str, str, str, JsonObject]:
+def _late_acceptance_description(wallet: str, client_id: str) -> _SafetyDescription:
+    """Describe the same incident on the bus and in durable page recovery."""
+    return (
+        "order_unknown",
+        "Kraken acceptance found for a closed reservation",
+        (
+            f"Snapper found a Kraken acceptance for order {client_id} after its reservation closed."
+            " New submits are blocked. Reconcile it and use live-wallet-release."
+        ),
+        f"{LIVE_WALLET_PAGE_PREFIX}late_acceptance.{wallet}.{client_id}",
+        {
+            "live_wallet_public_id": wallet,
+            "body_suppressed": False,
+            "client_order_id": client_id,
+            "deep_link_path": f"/orders/{client_id}",
+        },
+    )
+
+
+def _describe_wallet_safety_notice(notice: LiveWalletSafetyPage) -> _SafetyDescription:
     """Select alert type, copy, dedup key and payload for one live wallet safety page."""
     wallet = notice.wallet_public_id
     client_id = notice.client_order_id
@@ -60,6 +80,8 @@ def _describe_wallet_safety_notice(
             f"{LIVE_WALLET_PAGE_PREFIX}credential.{wallet}.{notice.revision}",
             payload,
         )
+    if notice.issue_kind == "late_acceptance":
+        return _late_acceptance_description(wallet, client_id)
     payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
     if notice.issue_kind == "unreserved_command":
         return (
@@ -126,7 +148,17 @@ async def build_wallet_safety_alert_rows(
     Returns:
         One candidate alert per operator with system-status permission.
     """
-    alert_type, title, body, dedup_key, payload = _describe_wallet_safety_notice(notice)
+    return _wallet_safety_alert_rows(
+        await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT),
+        _describe_wallet_safety_notice(notice),
+    )
+
+
+def _wallet_safety_alert_rows(
+    recipients: list[str], description: _SafetyDescription
+) -> list[AlertEventInsertRow]:
+    """Build matching alert identities for bus delivery and recovery."""
+    alert_type, title, body, dedup_key, payload = description
     return [
         AlertEventInsertRow(
             user_public_id=user_id,
@@ -139,14 +171,14 @@ async def build_wallet_safety_alert_rows(
             dedup_key=dedup_key,
             source_topic=LIVE_WALLET_SAFETY_TOPIC,
         )
-        for user_id in await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
+        for user_id in recipients
     ]
 
 
 async def build_stalled_fill_alert_rows(
     repo: Repository, now: datetime
 ) -> list[AlertEventInsertRow]:
-    """Build the missing pages for every filled or unsent order that waited too long.
+    """Build pages for stalled reservations and unresolved late acceptances.
 
     Args:
         repo: Repository for the reservation and recipient reads.
@@ -158,7 +190,8 @@ async def build_stalled_fill_alert_rows(
     async with repo.session() as session:
         stalled = await stalled_wallet_fills(session, now - STALLED_FILL_AFTER)
         unsent = await unsent_wallet_orders(session, now - STALLED_FILL_AFTER)
-    if not stalled and not unsent:
+        late = (await session.execute(unresolved_late_acceptances())).all()
+    if not (stalled or unsent or late):
         return []
     recipients = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
     rows: list[AlertEventInsertRow] = []
@@ -190,7 +223,17 @@ async def build_stalled_fill_alert_rows(
                     source_topic=None,
                 )
             )
-    return rows + [_unsent_page(order, user_id) for order in unsent for user_id in recipients]
+    return (
+        rows
+        + [_unsent_page(order, user_id) for order in unsent for user_id in recipients]
+        + [
+            row
+            for wallet_id, client_id in late
+            for row in _wallet_safety_alert_rows(
+                recipients, _late_acceptance_description(wallet_id, client_id)
+            )
+        ]
+    )
 
 
 def _unsent_page(order: UnsentWalletOrder, user_id: str) -> AlertEventInsertRow:

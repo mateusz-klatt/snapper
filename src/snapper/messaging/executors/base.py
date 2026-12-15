@@ -3468,7 +3468,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Returns:
             True after terminal publication, durable recording and pending removal;
-            False when the terminal publish fails.
+            False when publication or the fenced wallet write fails.
         """
         exchange_name = self._get_exchange_name()
         logger.warning(
@@ -3484,17 +3484,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"strand that guard forever)"
             )
             return False
-        await record(
-            {
-                "event_type": "order_rejected",
-                "exchange_name": exchange_name,
-                "instrument": order.instrument,
-                "client_order_id": order.client_order_id,
-                "side": order.side,
-                "error": self._ambiguous_rejection_reason(error),
-                "strategy_tag": order.strategy_tag,
-            }
-        )
+        try:
+            await record(
+                {
+                    "event_type": "order_rejected",
+                    "exchange_name": exchange_name,
+                    "instrument": order.instrument,
+                    "client_order_id": order.client_order_id,
+                    "side": order.side,
+                    "error": self._ambiguous_rejection_reason(error),
+                    "strategy_tag": order.strategy_tag,
+                }
+            )
+        except Exception:
+            if not self._uses_kraken_wallet():
+                raise
+            logger.warning(
+                "[{}] Rejection write failed for {} after a confirmed REJECTED publish. "
+                "Keeping the entry pending for reconciliation.",
+                exchange_name,
+                order.client_order_id,
+            )
+            return False
         self._forget_pending_order(order.client_order_id)
         return True
 
@@ -4730,10 +4741,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return
         try:
             if rejection_session is not None:
-                await self.repository.insert_venue_event_in_transaction(rejection_session, row)
-                await rejection_session.commit()
+                await LiveWalletStore.record_rejection(self.repository, rejection_session, row)
             elif row["event_type"] == "order_accepted" and self._uses_kraken_wallet():
-                await LiveWalletStore.record_acceptance(self.repository, row)
+                await self._record_wallet_acceptance(self.repository, row)
             else:
                 await self.repository.insert_venue_event(row)
         except Exception:
@@ -4742,6 +4752,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"for {row['instrument']}. Durable mode requires all events persisted."
             )
             raise
+
+    async def _record_wallet_acceptance(
+        self, repository: SQLAlchemyRepository, row: VenueEventInsertRow
+    ) -> None:
+        """Page operators after committing acceptance that contradicts a closure."""
+        if await LiveWalletStore.record_acceptance(repository, row):
+            self._schedule_wallet_safety_page(
+                WalletSafetyIssue(row["client_order_id"], kind="late_acceptance")
+            )
 
     def _venue_event_row(self, params: RecordVenueEventParams) -> VenueEventInsertRow | None:
         """Build the durable venue event row for ``params``.
@@ -7470,8 +7489,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"for {client_order_id} — retrying next cycle"
             )
             pending = self.pending_orders.get(client_order_id)
-            if pending is not None and pending.deferred_wallet_acceptance is not None:
-                await self._publish_unknown_until_confirmed(pending.request, pending, exchange_name)
+            await self._retry_deferred_unknown(pending)
             return
         pending = self.pending_orders.get(client_order_id)
         if pending is not None:
@@ -7496,6 +7514,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Recon healed the durable order_accepted event for "
                 f"{client_order_id}"
             )
+
+    async def _retry_deferred_unknown(self, pending: PendingOrderState | None) -> None:
+        """Try once per reconciliation cycle to hold the engine's UNKNOWN guard."""
+        if (
+            pending is None
+            or pending.deferred_wallet_acceptance is None
+            or pending.unknown_published
+        ):
+            return
+        pending.unknown_published = await self._publish_order_status(
+            pending.request, OrderEventEnum.UNKNOWN, flags=zmq.NOBLOCK
+        )
 
     async def _reconcile_disappeared_order(
         self,
@@ -9366,6 +9396,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id: str | None = None,
         *,
         reason: str | None = None,
+        flags: int = 0,
     ) -> bool:
         """Publish order status event to the ZMQ topic.
 
@@ -9381,6 +9412,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 never populated; e.g. ``circuit_breaker_open`` lets
                 consumers distinguish an infra refusal from a venue
                 rejection without a wire-contract change).
+            flags: ZMQ send flags for the status event.
 
         Returns:
             True when the event was handed to the publisher without
@@ -9418,7 +9450,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 operator_public_id=order.operator_public_id,
                 user_public_id=order.user_public_id,
             )
-            await self.msg_publisher.send(topic, order_status)
+            await self.msg_publisher.send(topic, order_status, flags=flags)
             logger.info(
                 f"[{exchange_name}] Published order event: {order.client_order_id} - {status}"
             )

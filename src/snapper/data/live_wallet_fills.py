@@ -3,8 +3,12 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy import Select
+from sqlalchemy import String
 from sqlalchemy import and_
+from sqlalchemy import cast
 from sqlalchemy import exists
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +19,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.repository import where_current_revision
 
 
@@ -118,3 +123,24 @@ async def stalled_wallet_fills(
         for fact, intent in rows
         if wallet_decimal((fact.detail or {})["filled"])
     ]
+
+
+def unresolved_late_acceptances() -> Select[str, str]:
+    """Find negative closures contradicted by venue evidence without operator release."""
+    closed = LiveWalletReservationFact
+    fact = aliased(LiveWalletReservationFact)
+    same_order = and_(fact.wallet_id == closed.wallet_id, fact.client_id == closed.client_id)
+    accepted = exists().where(same_order, fact.fact == "accepted")
+    event = exists().where(
+        cast(VenueEvent.wallet_public_id, String) == closed.wallet_id,
+        VenueEvent.client_order_id == closed.client_id,
+        VenueEvent.exchange == ExchangeEnum.KRAKEN,
+        VenueEvent.event_type == "order_accepted",
+        VenueEvent.exchange_order_id.is_not(None),
+    )
+    return select(closed.wallet_id, closed.client_id).where(
+        closed.fact == "closed",
+        closed.detail["basis"].as_string().in_(("never_accepted", "rejected", "never_sent")),
+        or_(accepted, event),
+        ~exists().where(same_order, fact.fact == "late_resolved"),
+    )

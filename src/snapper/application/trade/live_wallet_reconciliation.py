@@ -124,6 +124,7 @@ type WalletSafetyKind = Literal[
     "conflicting_material",
     "material_unavailable",
     "claim_account_mismatch",
+    "late_acceptance",
 ]
 
 
@@ -441,7 +442,7 @@ class KrakenWalletAdmission:
             store = await self._open_current(session)
         except WalletCredentialChangedError as exc:
             raise WalletReleaseRefusedError(str(exc)) from exc
-        reservation = (await store.reservations()).get(client_id)
+        reservation = (await store.reservations(include_late=True)).get(client_id)
         if reservation is None:
             raise WalletReleaseRefusedError("no such unreleased reservation in this wallet")
         async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
@@ -484,7 +485,10 @@ class KrakenWalletAdmission:
         if report is not None:
             filled = None if report.filled is None else str(report.filled)
             evidence |= {"venue": "terminal", "exchange_id": report.exchange_id, "filled": filled}
-        store.record_fact(reservation.client_id, "closed", evidence)
+        fact = (
+            "late_resolved" if await store.has_late_acceptance(reservation.client_id) else "closed"
+        )
+        store.record_fact(reservation.client_id, fact, evidence)
         return evidence
 
     async def _open_current(self, session: AsyncSession) -> LiveWalletStore:
