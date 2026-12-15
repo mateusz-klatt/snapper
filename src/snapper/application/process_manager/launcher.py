@@ -509,6 +509,7 @@ class ProcessLauncherService:
         self._terminal_no_restart_generation: dict[str, str] = {}
         self._finalized_run_ids: dict[str, None] = {}
         self._launch_generation: dict[str, int] = {}
+        self.last_summary_ok: bool | None = None
 
     def set_msg_publisher(self, publisher: MessagePublisher | None) -> None:
         """Inject the bus publisher used for processes/strategies fanout.
@@ -674,7 +675,9 @@ class ProcessLauncherService:
                 snapshot_at=datetime.now(UTC),
             )
             await publisher.send(topic, payload)
+            self.last_summary_ok = True
         except Exception as exc:
+            self.last_summary_ok = False
             logger.exception(_BROADCAST_FAILURE_TEMPLATE, topic, exc)
 
     async def _emit_configured_snapshot(self) -> None:

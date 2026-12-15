@@ -50,6 +50,7 @@ Subscribing with validation::
 
 import contextlib
 from time import perf_counter_ns
+from typing import Final
 
 import zmq
 import zmq.asyncio
@@ -65,9 +66,13 @@ __all__ = [
     "HWM_BROKER",
     "HWM_MARKET_DATA",
     "HWM_ORDER_FLOW",
+    "SUBSCRIBER_HEARTBEAT_IVL_MS",
+    "SUBSCRIBER_HEARTBEAT_TIMEOUT_MS",
+    "SUBSCRIBER_HEARTBEAT_TTL_MS",
     "ValidatedPublisher",
     "ValidatedSubscriber",
     "apply_hwm",
+    "apply_subscriber_keepalive",
 ]
 
 HWM_ORDER_FLOW = 0
@@ -77,6 +82,10 @@ HWM_BROKER = 50_000
 HWM_MARKET_DATA = 20_000
 
 HWM_AUDIT = 10_000
+
+SUBSCRIBER_HEARTBEAT_IVL_MS: Final[int] = 15_000
+SUBSCRIBER_HEARTBEAT_TIMEOUT_MS: Final[int] = 30_000
+SUBSCRIBER_HEARTBEAT_TTL_MS: Final[int] = 45_000
 
 
 def apply_hwm(
@@ -101,6 +110,22 @@ def apply_hwm(
         socket.setsockopt(zmq.SNDHWM, sndhwm)
     if rcvhwm is not None:
         socket.setsockopt(zmq.RCVHWM, rcvhwm)
+
+
+def apply_subscriber_keepalive(socket: zmq.asyncio.Socket | zmq.Socket[bytes]) -> None:
+    """Enable ZMTP heartbeats and TCP keepalive on a ZMQ subscriber socket.
+
+    Must be called before ``connect()`` so libzmq detects dead or half-open
+    TCP connections to the broker and automatically reconnects and replays
+    subscriptions without leaving a strategy silently stalled.
+
+    Args:
+        socket: Raw ZMQ SUB socket (async or sync).
+    """
+    socket.setsockopt(zmq.HEARTBEAT_IVL, SUBSCRIBER_HEARTBEAT_IVL_MS)
+    socket.setsockopt(zmq.HEARTBEAT_TIMEOUT, SUBSCRIBER_HEARTBEAT_TIMEOUT_MS)
+    socket.setsockopt(zmq.HEARTBEAT_TTL, SUBSCRIBER_HEARTBEAT_TTL_MS)
+    socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
 
 
 class ValidatedPublisher:

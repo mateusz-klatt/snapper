@@ -98,6 +98,9 @@ either value.
 | `ZMQ_BROKER_EMBEDDED` | `true` | When `false`, this node's launcher excludes the `zmq_broker` CORE process (a dedicated `snapper-broker` container owns the bus); the dashboard shows the broker as remotely managed. |
 | `STRATEGIES_EMBEDDED` | `true` | When `false`, this node's launcher excludes role-STRATEGY processes and refuses manual local starts (a dedicated `snapper-strategies` container owns them). |
 | `STRATEGY_EXTRA_PACKAGES` | empty | Comma-separated extra top-level packages process discovery imports (fail-soft) so out-of-tree strategies (e.g. a mounted proprietary tree on `PYTHONPATH`) register their processes. |
+| `STRATEGIES_LIVENESS_FILE` | `/tmp/snapper-strategies-liveness.json` | Atomic JSON heartbeat file updated on every `strategies-engine` summary tick and checked by the `snapper-strategies` Docker healthcheck. |
+| `STRATEGIES_LIVENESS_MAX_AGE_SECONDS` | `60` | Maximum allowed age (seconds, floor `15`) of the `strategies-engine` liveness tick and last healthy summary/database broadcast before the container healthcheck exits `1`. |
+| `STRATEGY_STALL_TIMEOUT_SECONDS` | `300` | Maximum silence (seconds, floor `60`, `0` disables) on a market-subscribed strategy's ZMQ subscriber loop before it closes and reconnects its subscriber socket in place. |
 
 Bind endpoints exist because ZMQ `bind()` requires a local interface
 while cross-container clients connect through the Docker service name.
