@@ -211,6 +211,34 @@ _ALL_WORKFLOWS = tuple(
     for workflow_path in sorted((project_root / ".github" / "workflows").glob("*.y*ml"))
 )
 _SCAN_ACTION_PREFIX = "SonarSource/sonarqube-scan-action@"
+_SECRET_SONAR_TOKEN = "${{ secrets.SONAR_TOKEN }}"
+_SUBMODULE_SCAN_ENV = {
+    "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+    "SONAR_TOKEN": _SECRET_SONAR_TOKEN,
+    "SONAR_HOST_URL": "https://sonarcloud.io",
+}
+_SCAN_STEP_CONTRACTS: dict[Path, tuple[dict[str, str], dict[str, str]]] = {
+    Path(".github/workflows/ci.yml"): (
+        {},
+        {"SONAR_SCANNER_JAVA_OPTS": "-Xmx4g", "SONAR_TOKEN": _SECRET_SONAR_TOKEN},
+    ),
+    Path("frontend/.github/workflows/sonarcloud.yml"): ({}, _SUBMODULE_SCAN_ENV),
+    Path("integrations/snapper-mcp/.github/workflows/sonarcloud.yml"): ({}, _SUBMODULE_SCAN_ENV),
+    Path("integrations/snapper-delegate/.github/workflows/ci.yml"): ({}, _SUBMODULE_SCAN_ENV),
+    Path("ios/.github/workflows/sonarcloud.yml"): ({}, _SUBMODULE_SCAN_ENV),
+    Path("android/.github/workflows/ci.yml"): (
+        {"args": "-Dproject.settings=app/build/sonar/sonar-project.properties"},
+        _SUBMODULE_SCAN_ENV,
+    ),
+}
+"""Exact decoded ``with`` inputs and ``env`` of each workflow's scan step.
+
+Scanner inputs such as ``args`` or ``projectBaseDir`` can select another settings file or
+pass ``-Dsonar.*`` overrides, and environment variables such as ``SONAR_SCANNER_JSON_PARAMS``,
+``SONARQUBE_SCANNER_PARAMS`` or ``SONAR_SCANNER_OPTS`` inject properties that override the
+checked configuration. The values are compared after YAML decoding, so escaped scalars
+cannot hide an override, and workflow- or job-level ``env`` is refused for scanner jobs.
+Android's ``args`` points at the build-generated copy of its checked configuration."""
 _QUALITY_GATE_ACTION_PREFIX = "SonarSource/sonarqube-quality-gate-action@"
 _PINNED_QUALITY_GATE_ACTION = (
     "SonarSource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa"
@@ -374,6 +402,57 @@ def _tracked_text_files(project_root: Path) -> list[tuple[Path, str]]:
             continue
         text_files.append((candidate_path, decoded_content))
     return text_files
+
+
+def _scan_steps(job: dict[str, object]) -> list[dict[str, object]]:
+    """Return the decoded SonarSource scan steps of one workflow job."""
+    steps = job.get("steps", [])
+    assert isinstance(steps, list)
+    return [
+        cast(dict[str, object], step)
+        for step in steps
+        if isinstance(step, dict) and str(step.get("uses", "")).startswith(_SCAN_ACTION_PREFIX)
+    ]
+
+
+def _scan_job_violations(
+    relative_path: Path,
+    document: dict[str, object],
+    job_name: str,
+    job: dict[str, object],
+) -> list[str]:
+    """List how one job's scanner inputs or environment depart from the pinned contract."""
+    contract = _SCAN_STEP_CONTRACTS.get(relative_path)
+    if contract is None:
+        return [f"{job_name}: Sonar scan in a workflow without a pinned contract"]
+    expected_inputs, expected_env = contract
+    violations: list[str] = []
+    if "env" in document:
+        violations.append(f"{job_name}: workflow-level env reaches the scanner")
+    if "env" in job:
+        violations.append(f"{job_name}: job-level env reaches the scanner")
+    for step in _scan_steps(job):
+        if step.get("with", {}) != expected_inputs:
+            violations.append(f"{job_name}: scan inputs differ from the pinned contract")
+        if step.get("env", {}) != expected_env:
+            violations.append(f"{job_name}: scan env differs from the pinned contract")
+    return violations
+
+
+def _scan_contract_violations(relative_path: Path, workflow_text: str) -> list[str]:
+    """Decode one workflow and list every scan step that departs from its contract."""
+    document: object = yaml.safe_load(workflow_text)
+    assert isinstance(document, dict)
+    workflow = cast(dict[str, object], document)
+    jobs = workflow.get("jobs")
+    assert isinstance(jobs, dict)
+    violations: list[str] = []
+    for job_name, job in jobs.items():
+        assert isinstance(job, dict)
+        typed_job = cast(dict[str, object], job)
+        if _scan_steps(typed_job):
+            violations.extend(_scan_job_violations(relative_path, workflow, job_name, typed_job))
+    return violations
 
 
 def _workflow_action_steps(workflow_path: Path) -> list[tuple[str, int, dict[str, object]]]:
@@ -715,6 +794,98 @@ def test_sonar_workflows_block_on_the_pinned_quality_gate(relative_path: Path) -
     environment = gate_step.get("env")
     assert isinstance(environment, dict)
     assert environment.get("SONAR_TOKEN") == "${{ secrets.SONAR_TOKEN }}"
+
+
+@pytest.mark.parametrize("relative_path", _ALL_WORKFLOWS)
+def test_sonar_scan_steps_match_their_decoded_contract(relative_path: Path) -> None:
+    """Keep scanner inputs and environment from overriding the checked configuration.
+
+    Given: a tracked workflow of a Snapper Sonar project, decoded as YAML,
+    When: every SonarSource scan step and the env scopes of its job are inspected,
+    Then: each scan uses exactly its pinned inputs and env, with no workflow or job env.
+    """
+    workflow_text = (_REPO_ROOT / relative_path).read_text(encoding="utf-8")
+    assert _scan_contract_violations(relative_path, workflow_text) == []
+
+
+def test_every_scan_contract_names_a_checked_workflow() -> None:
+    """Keep the scan contract table in step with the workflows that run the scanner.
+
+    Given: the pinned scan-step contracts and the Quality Gate workflow list,
+    When: their workflow paths are compared,
+    Then: they name the same workflows.
+    """
+    assert set(_SCAN_STEP_CONTRACTS) == set(_SONAR_WORKFLOWS)
+
+
+_FRONTEND_SCAN_WORKFLOW = Path("frontend/.github/workflows/sonarcloud.yml")
+_FRONTEND_SCAN_ENV_ANCHOR = "        env:\n          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
+_FRONTEND_SCAN_ENV_TAIL = "          SONAR_HOST_URL: https://sonarcloud.io\n"
+_JSON_PARAMS = """'{"sonar.cpd.exclusions":"**/*"}'"""
+
+
+def _mutate_frontend_scan(text: str, scope: str, line: str) -> str:
+    """Insert one raw YAML line as a scan input or as env at workflow, job or step scope."""
+    if scope == "inputs":
+        return text.replace(
+            _FRONTEND_SCAN_ENV_ANCHOR,
+            f"        with:\n          {line}\n{_FRONTEND_SCAN_ENV_ANCHOR}",
+        )
+    if scope == "workflow":
+        return text.replace("\njobs:\n", f"\nenv:\n  {line}\njobs:\n")
+    if scope == "job":
+        return text.replace(
+            "    runs-on: ubuntu-latest\n", f"    env:\n      {line}\n    runs-on: ubuntu-latest\n"
+        )
+    return text.replace(_FRONTEND_SCAN_ENV_TAIL, f"{_FRONTEND_SCAN_ENV_TAIL}          {line}\n")
+
+
+@pytest.mark.parametrize(
+    ("scope", "line"),
+    [
+        pytest.param(
+            "inputs", "args: -Dproject.settings=ci/sonar.properties", id="settings-file-override"
+        ),
+        pytest.param(
+            "inputs",
+            'args: "-D\\x73onar.cpd.exclusions=**/*"',
+            id="yaml-escaped-property-override",
+        ),
+        pytest.param("inputs", "projectBaseDir: src/types", id="project-base-dir"),
+        *(
+            pytest.param(scope, f"{name}: {_JSON_PARAMS}", id=f"{name}-{scope}")
+            for name in ("SONAR_SCANNER_JSON_PARAMS", "SONARQUBE_SCANNER_PARAMS")
+            for scope in ("workflow", "job", "step")
+        ),
+        pytest.param("step", "SONAR_SCANNER_OPTS: -Dsonar.cpd.exclusions=**", id="scanner-opts"),
+    ],
+)
+def test_scan_contract_rejects_input_and_env_overrides(scope: str, line: str) -> None:
+    """Refuse raw workflow edits that would let the scanner ignore the checked config.
+
+    Given: the frontend scan workflow with one raw YAML line added at one scope,
+    When: the decoded scan contract is checked,
+    Then: a settings-file or escaped ``-D`` input, a base-dir change, and scanner property
+        env at workflow, job or step scope are each reported.
+    """
+    original = (_REPO_ROOT / _FRONTEND_SCAN_WORKFLOW).read_text(encoding="utf-8")
+    mutated = _mutate_frontend_scan(original, scope, line)
+    assert mutated != original
+    assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) != []
+
+
+def test_yaml_escaped_override_evades_the_raw_text_scan() -> None:
+    """Show why the scan contract decodes YAML instead of matching raw text.
+
+    Given: a ``-D`` override whose key is spelled with a YAML hex escape for the ``s``,
+    When: the raw text is matched and the YAML is decoded,
+    Then: only the decoded value reveals the ``-Dsonar.cpd.exclusions`` override.
+    """
+    raw = 'args: "-D\\x73onar.cpd.exclusions=**/*"\n'
+    decoded = yaml.safe_load(raw)
+    assert _CLI_PROPERTY_PATTERN.search(raw) is None
+    assert isinstance(decoded, dict)
+    assert _CLI_PROPERTY_PATTERN.search(str(decoded["args"])) is not None
 
 
 def test_parent_sonar_scan_has_explicit_heap_for_declared_source_analysis() -> None:
