@@ -12283,6 +12283,39 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
     assert identity == (oid, opid, "ex-ident", 0.0)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
+    ahead = now + timedelta(hours=1)
+    oid_ahead, opid_ahead = await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-ahead",
+        exchange_order_id="ex-ahead",
+        created_at=ahead,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="open",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=4,
+        timestamp=ahead,
+        wallet_public_id="wallet-1",
+    )
+    oid_ahead_v2 = await r.update_order(
+        order_id=oid_ahead,
+        status="partially_filled",
+        updated_at=ahead,
+        session_id="s1",
+        sequence_id=5,
+        timestamp=ahead,
+        filled_size=0.4,
+        average_price=100.0,
+    )
+    assert await r.get_order_identity_for_client_order_id("cid-ahead", now) == (
+        oid_ahead_v2,
+        opid_ahead,
+        "ex-ahead",
+        0.4,
+    )
 
 
 @pytest.mark.asyncio

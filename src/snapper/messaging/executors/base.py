@@ -877,6 +877,9 @@ class PendingOrderState:
             so live fills are kept as unresolved frames instead of recorded.
         recorded_exec_ids: Execution IDs that have a durable fill row. A
             blocked order does not record a redelivered fill a second time.
+        has_idless_recorded_fills: True when durable fill history contains an
+            id-less fill row, so blocked delta-only fills stay unresolved
+            instead of synthesizing an additive cumulative.
         published_total_record: Filled quantity on the order row at startup
             recovery. Only a successful publish writes it, so it is an
             independent record of the published total that the executions
@@ -918,6 +921,7 @@ class PendingOrderState:
     recovery_blocked: str | None = None
     recorded_plane_unread: bool = False
     recorded_exec_ids: set[str] = field(default_factory=set)
+    has_idless_recorded_fills: bool = False
     published_total_record: float | None = None
     cancel_reported_filled: float = 0.0
     cancel_event_held: bool = False
@@ -1607,6 +1611,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending.last_published_fee = dict(seeds.published_fees)
         pending.published_exec_ids = seeds.published_exec_ids
         pending.recorded_exec_ids = {row["exec_id"] for row in seeds.fill_rows if row["exec_id"]}
+        pending.has_idless_recorded_fills = any(not row["exec_id"] for row in seeds.fill_rows)
         pending.unpublished_fills = {}
         pending.unpublished_fees = {}
         pending.recovery_blocked = seeds.blocked_reason
@@ -1837,10 +1842,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 return f"an execution without an exec id published {size}"
             published[exec_id] = published.get(exec_id, 0.0) + size
         for exec_id, size in published.items():
-            if size > row_sizes.get(exec_id, 0.0) + 1e-9:
+            row_size = row_sizes.get(exec_id, 0.0)
+            if size > row_size + 1e-9 * max(1.0, size, row_size):
                 return (
                     f"execution {exec_id} published {size} against its durable row "
-                    f"of {row_sizes.get(exec_id, 0.0)}"
+                    f"of {row_size}"
                 )
         return None
 
@@ -4016,6 +4022,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._record_confirmed_cancel_terminal(cancel, None, exchange_name)
             return True
         async with holder.fill_lock:
+            tracked_before_drain = self.pending_orders.get(client_id) is holder
             holder.confirmed_requested_cancel = cancel
             holder.cancel_reported_filled = max(holder.cancel_reported_filled, reported_filled)
             if not await self._drain_unpublished_fills(
@@ -4024,6 +4031,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 holder.cancel_event_held = True
                 return False
             holder.cancel_event_held = False
+            if tracked_before_drain and self.pending_orders.get(client_id) is not holder:
+                return False
             if not await self._record_confirmed_cancel_terminal(cancel, holder, exchange_name):
                 return True
             if self.pending_orders.get(client_id) is not holder:
@@ -7725,7 +7734,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
 
-        if snapshot.filled > pending.last_seen_cum_qty or pending.recovery_blocked is not None:
+        if (
+            snapshot.filled > pending.last_seen_cum_qty
+            or pending.recovery_blocked is not None
+            or pending.unpublished_fills
+        ):
             gap_result = await self._reconcile_fill_gap(
                 exchange_name, exchange_oid, pending, snapshot
             )
@@ -7738,6 +7751,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 return
 
+        if self.pending_orders.get(pending.request.client_order_id) is not pending:
+            return
         await self._emit_disappeared_terminal(exchange_name, exchange_oid, pending, snapshot)
 
     async def _emit_disappeared_terminal(
@@ -7995,8 +8010,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Fill recovery unblocked for {pending.request.client_order_id}: the "
                 f"published prefix is now proven by exec id"
             )
-            await self._publish_queued_fills(pending, exchange_oid, exchange_name)
-        return True
+            replayed = await self._publish_queued_fills(pending, exchange_oid, exchange_name)
+        if replayed:
+            await self._retry_unresolved_fill_frames_for_order(exchange_oid)
+        return replayed
 
     async def _read_blocked_recovery_seeds(
         self, pending: PendingOrderState, exchange_name: OrderExchange
@@ -8128,9 +8145,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending, exchange_oid, exchange_order
         ):
             return "deferred"
-        if exchange_order.filled <= pending.last_seen_cum_qty:
-            self._gap_fee_deferrals.pop(exchange_oid, None)
-            return "no_gap"
         if pending.unpublished_fills:
             if not await self._replay_before_correction(pending, exchange_oid):
                 return "deferred"
@@ -8139,6 +8153,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ) is not pending or self._corrective_committed(pending, exchange_order):
                 self._gap_fee_deferrals.pop(exchange_oid, None)
                 return "emitted"
+        if exchange_order.filled <= pending.last_seen_cum_qty:
+            self._gap_fee_deferrals.pop(exchange_oid, None)
+            return "no_gap"
         gap = exchange_order.filled - pending.last_seen_cum_qty
         snapshot_has_fee = self._snapshot_has_fee(exchange_order)
         resolution = await self._resolve_fill_summary(
@@ -8781,16 +8798,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if execution.exec_type not in ("canceled", "expired"):
             return False
         pending = self.pending_orders.get(client_order_id)
-        if pending is not None:
-            pending.cancel_reported_filled = max(
-                pending.cancel_reported_filled, float(execution.cum_qty or 0.0)
-            )
-            if not await self._drain_unpublished_fills(
-                pending, exchange_order_id, exchange_name
-            ) or self._cancel_fill_unbooked(pending, exchange_name):
-                pending.stream_terminal_pending = execution
-                return True
-        pending = self.pending_orders.get(client_order_id)
+        if pending is not None and not await self._prepare_stream_cancellation(
+            execution, pending, exchange_order_id, exchange_name
+        ):
+            return True
         fallback_instrument = getattr(execution, "symbol", "") or ""
         if not fallback_instrument and pending is not None:
             fallback_instrument = pending.request.instrument or ""
@@ -8829,6 +8840,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Order {client_order_id} {execution.exec_type}, cleaned up maps"
         )
         return True
+
+    async def _prepare_stream_cancellation(
+        self,
+        execution: ExecutionUpdate,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Drain queued fills and hold stream cancel while fills remain unbooked.
+
+        Returns:
+            True when stream terminalization may continue for this holder.
+        """
+        pending.cancel_reported_filled = max(
+            pending.cancel_reported_filled, float(execution.cum_qty or 0.0)
+        )
+        if not await self._drain_unpublished_fills(
+            pending, exchange_order_id, exchange_name
+        ) or self._cancel_fill_unbooked(pending, exchange_name):
+            pending.stream_terminal_pending = execution
+            return False
+        return self.pending_orders.get(pending.request.client_order_id) is pending
 
     async def _drain_unpublished_fills(
         self,
@@ -9416,17 +9449,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _retry_unresolved_fill_frames(self) -> None:
         """Replay kept frames that carry a cumulative once their order is tracked and unblocked."""
         for exchange_order_id in tuple(self._unresolved_fill_frames):
-            client_order_id = self.client_by_exchange.get(exchange_order_id)
-            pending = self.pending_orders.get(client_order_id) if client_order_id else None
-            if pending is None or pending.recovery_blocked is not None:
-                continue
-            frames = self._unresolved_fill_frames.pop(exchange_order_id)
-            waiting = [frame for frame in frames if frame.cum_qty is None]
-            if waiting:
-                self._unresolved_fill_frames[exchange_order_id] = waiting
-            for frame in frames:
-                if frame.cum_qty is not None:
-                    await self._process_execution(frame)
+            await self._retry_unresolved_fill_frames_for_order(exchange_order_id)
+
+    async def _retry_unresolved_fill_frames_for_order(self, exchange_order_id: str) -> None:
+        """Replay kept cumulative frames for one exchange order once tracked and unblocked."""
+        if exchange_order_id not in self._unresolved_fill_frames:
+            return
+        client_order_id = self.client_by_exchange.get(exchange_order_id)
+        pending = self.pending_orders.get(client_order_id) if client_order_id else None
+        if pending is None or pending.recovery_blocked is not None:
+            return
+        frames = self._unresolved_fill_frames.pop(exchange_order_id)
+        waiting = [frame for frame in frames if frame.cum_qty is None]
+        if waiting:
+            self._unresolved_fill_frames[exchange_order_id] = waiting
+        for frame in frames:
+            if frame.cum_qty is not None:
+                await self._process_execution(frame)
 
     async def _apply_correlated_execution(
         self,
@@ -9539,7 +9578,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return
         if pending.recorded_plane_unread or (
             execution.cum_qty is None
-            and any(recorded.startswith("recon-") for recorded in pending.recorded_exec_ids)
+            and (
+                pending.has_idless_recorded_fills
+                or any(recorded.startswith("recon-") for recorded in pending.recorded_exec_ids)
+            )
         ):
             self._retain_unresolved_fill(
                 execution,

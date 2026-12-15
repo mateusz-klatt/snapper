@@ -6294,6 +6294,8 @@ class Repository(ABC):
         self,
         order_public_id: str,
         as_of: datetime,
+        *,
+        clock_free: bool = False,
     ) -> list[ExecutionRow]:
         """Return every execution row belonging to a single order.
 
@@ -6311,6 +6313,9 @@ class Repository(ABC):
         Args:
             order_public_id: UUID7 of the parent ``orders`` row.
             as_of: Point-in-time for temporal query.
+            clock_free: Select current versions by ``known_to`` sentinel and
+                ignore ``as_of`` so venue-stamped rows ahead of local clock stay
+                visible during fill recovery.
 
         Returns:
             Executions ordered by ``timestamp ASC`` (oldest first) so
@@ -17509,7 +17514,9 @@ class SQLAlchemyRepository(Repository):
         local clock behind the venue would hide published fills.
         """
 
-        def active(model: type[Any]) -> tuple[ColumnElement[bool], ...]:
+        def active(
+            model: type[Execution] | type[Order] | type[Instrument] | type[Symbol],
+        ) -> tuple[ColumnElement[bool], ...]:
             """Return the current-version filter, clock-free or at ``as_of``."""
             if clock_free:
                 return (model.known_to == KNOWN_TO_MAX,)
@@ -29493,21 +29500,26 @@ class SQLAlchemyRepository(Repository):
         identity to run dual-plane (executions vs venue_events) watermark
         seeding and to persist status updates, and the venue-id-only lookup
         cannot provide it. Only a successful publish writes ``filled_size``,
-        so adoption checks it against the executions plane.
+        so adoption checks it against the executions plane. Clock-free like
+        :meth:`get_active_orders_for_recovery`: an active row stamped by a
+        venue clock ahead of local time must still be found so adoption
+        preserves ``filled_size`` instead of colliding on insert.
 
         Args:
             client_order_id: Client-side order id.
-            as_of: Temporal point for active-version selection.
+            as_of: Kept for interface compatibility; current version is
+                selected by ``known_to == KNOWN_TO_MAX``.
 
         Returns:
             The identity and filled size, or None when no active row exists.
         """
+        del as_of
         async with self.session() as s:
             result = await s.execute(
                 select(Order.id, Order.public_id, Order.exchange_order_id, Order.filled_size)
                 .where(
                     Order.client_order_id == client_order_id,
-                    *where_active(Order, as_of),
+                    Order.known_to == KNOWN_TO_MAX,
                 )
                 .order_by(Order.created_at.desc(), Order.id.desc())
                 .limit(1)
