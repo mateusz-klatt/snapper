@@ -1773,11 +1773,15 @@ credited nor reserved. With a long of 1.0 and a sale of 0.6 that has filled
 An ended sibling claims nothing once a durable `order_terminal` event or a
 filled `fill_observed` event states its cumulative executed quantity and the
 booked fills reach it. Without that total it may still have executed its whole
-quantity, so it keeps the rest of its claim.
+quantity, so it keeps the rest of its claim for as long as no event states
+one. It never expires: once the order is older than the 15 minute settlement
+window, every check logs an error until an event states the total.
 
-A redelivered fill counts once. Fill events are matched on their execution or
-trade id, else on order, size and price, as the trader books them, so a
-duplicate row can neither settle a sibling nor shrink its claim.
+Only a fill with an execution or trade id reduces a claim, and a redelivered
+row with an id already seen counts once. A fill without an id cannot be told
+apart from a redelivery: it never reduces a claim and is logged as a warning.
+A position that such a fill helps explain proves no reduction, so exits on it
+wait as `live_halt_reduction_unproven`.
 
 A future fee ends at the venue. Kraken cannot sell more cash than the account
 holds, and it clamps a `reduce_only` order to the open position. Only gross
@@ -1801,11 +1805,18 @@ Downgrade requires exactly one current row in the released state.
 
 The same migration adds a partial index over the current live create and
 submit commands, by wallet, market, side and id, so the sibling scan never
-reads closed revisions, paper orders or other wallets. On PostgreSQL the index
-is built and dropped `CONCURRENTLY` after the latch table change commits, with
-a 5 second lock timeout and a 15 minute statement timeout. An interrupted
-concurrent build can leave an INVALID index: drop
-`ix_trade_commands_wallet_market_side` and rerun the upgrade.
+reads closed revisions, paper orders or other wallets, and a partial lookup
+index on `control`. On PostgreSQL both are built `CONCURRENTLY` after the
+latch table change commits, with a 5 second lock timeout and a 15 minute
+statement timeout. An interrupted concurrent build can leave an INVALID index.
+Rerunning the upgrade drops such an index concurrently and builds it again,
+and the upgrade fails unless both indexes are valid afterwards.
+
+Downgrade first checks the release without a lock, then drops both indexes the
+same way, and only then locks the latch table, waiting at most 5 seconds,
+checks again and drops it. A timed out index drop leaves the latch and the revision in place, so the
+downgrade can simply be rerun. If a stop is set between the two checks, the
+downgrade is refused with the latch intact and only the two indexes gone.
 
 ### Releasing the latch
 

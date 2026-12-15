@@ -26,7 +26,7 @@ from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import marked_kraken_notional
 from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
-from snapper.core.live_halt_risk import remaining_claim
+from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -39,6 +39,7 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletPendingOrder
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import pending_quantities
 from snapper.core.live_wallet_risk import uncovered_quantity
@@ -223,11 +224,11 @@ async def claim_wallet_send(
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
     others = reservations.values()
     closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
-    claims = await _exit_claims(store, snapshot.evidence, others)
+    claims = await _exit_claims(store, snapshot, others)
     if closing and uncovered_quantity(snapshot.evidence, terms, claims):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
     await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
-    await _require_exposure(repository, store, request, snapshot.evidence, others)
+    await _require_exposure(repository, store, request, snapshot, others)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
         client_id,
@@ -242,41 +243,49 @@ async def claim_wallet_send(
 
 
 async def _exit_claims(
-    store: LiveWalletStore, evidence: WalletEvidence, reservations: Iterable[WalletReservation]
+    store: LiveWalletStore,
+    account: WalletSnapshot | WalletEvidence,
+    reservations: Iterable[WalletReservation],
 ) -> list[WalletOrderTerms]:
     """Load the durable evidence of reported orders and build the coverage view.
 
-    A reported order whose venue cumulative exceeds every fill seen for it
-    keeps its claim. The terminal event often arrives just before its fills,
-    so that gap is a warning at first. It becomes an error once the terminal
-    report is older than the settlement window, because the account snapshot
-    may then reflect fills that Snapper cannot attribute.
+    A reported order keeps its claim until its identified fills and any stated
+    cumulative account for the executed quantity Kraken reported. A stated
+    total or fills beyond that report disagree with Kraken and are an error.
+    Fills still owed are a warning at first, because the terminal report often
+    arrives before its fills. They become an error once the report is older
+    than the settlement window, because the account snapshot may then reflect
+    fills that Snapper cannot attribute. Without a snapshot time, as at
+    reservation, an order that executed is never released.
     """
+    snapshot = account if isinstance(account, WalletSnapshot) else None
+    evidence = account.evidence if isinstance(account, WalletSnapshot) else account
     others = list(reservations)
-    reported = {
-        item.client_id: item.terminal.received_at for item in others if item.terminal is not None
-    }
+    reported = {item.client_id: item.terminal for item in others if item.terminal is not None}
     ended = await ended_executions(store.session, store.wallet_id, list(reported))
-    for client_id, execution in ended.items():
-        total = execution.cumulative
-        if total is None or not remaining_claim(total, execution.executed):
+    for client_id, terminal in reported.items():
+        execution = ended.get(client_id, OrderExecution(Decimal(0), None))
+        verdict = ended_evidence(terminal, execution)
+        if verdict == "accounted":
             continue
-        stale = datetime.now(UTC) - reported[client_id] >= SETTLEMENT_WINDOW
+        stale = datetime.now(UTC) - terminal.received_at >= SETTLEMENT_WINDOW
         logger.log(
-            "ERROR" if stale else "WARNING",
-            "Live order {} reports {} executed, but its fill events show {}: unaccounted fills",
+            "ERROR" if stale or verdict == "disagrees" else "WARNING",
+            "Live order {} has unaccounted executions: Kraken reported {}, its events state {} "
+            "and its identified fills show {}",
             client_id,
-            total,
+            terminal.filled,
+            execution.cumulative,
             execution.executed,
         )
-    return exit_claims(evidence, others, ended)
+    return exit_claims(evidence, others, ended, None if snapshot is None else snapshot.requested_at)
 
 
 async def _require_exposure(
     repository: Repository,
     store: LiveWalletStore,
     request: WalletSendRequest,
-    evidence: WalletEvidence,
+    account: WalletSnapshot | WalletEvidence,
     reservations: Iterable[WalletReservation],
 ) -> Decimal:
     """Admit an exit covered by held inventory, or an order whose total fits the cap.
@@ -295,9 +304,10 @@ async def _require_exposure(
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
+    evidence = account.evidence if isinstance(account, WalletSnapshot) else account
     others = list(reservations)
     counted = pending_quantities(evidence, others)
-    claims = await _exit_claims(store, evidence, others)
+    claims = await _exit_claims(store, account, others)
     covered = not uncovered_quantity(evidence, terms, claims)
     upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
     if covered:

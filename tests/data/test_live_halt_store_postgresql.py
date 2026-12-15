@@ -75,9 +75,10 @@ async def test_postgres_filters_settled_history_in_sql(
     """Drop only settled ended sales before they leave PostgreSQL.
 
     Given: Old filled sales whose fills are booked, an old filled sale without
-        a fill, and an old cancel whose reported part is not booked.
+        a fill, an old cancel whose reported part is not booked, an old cancel
+        whose total was never stated, and an old sale filled by an id-less fill.
     When: The sibling scan runs on PostgreSQL.
-    Then: Only the two unsettled commands are folded, and both still claim.
+    Then: Only the four unsettled commands are folded, and all still claim.
     """
     rows: list[TradeCommand | VenueEvent] = []
     for index in range(3):
@@ -88,6 +89,10 @@ async def test_postgres_filters_settled_history_in_sql(
     rows.append(halt_order("missing", status="filled", quantity=0.5))
     rows.append(halt_order("cancelled", status="cancelled", quantity=1))
     rows.append(halt_event("cancelled", side="sell", event_type="order_terminal", total=0.5))
+    rows.append(halt_order("unknown", status="cancelled", quantity=0.4))
+    rows.append(halt_event("unknown", side="sell", event_type="order_terminal"))
+    rows.append(halt_order("idless", status="filled", quantity=0.25))
+    rows.append(halt_event("idless", side="sell", size=0.25, exec_id=None))
     async with postgres_repo.session() as session:
         for row in rows:
             session.add(row)
@@ -106,8 +111,8 @@ async def test_postgres_filters_settled_history_in_sql(
     scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, consumed)
     async with postgres_repo.session() as session:
         claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
-    assert sorted(set(folded)) == ["cancelled", "missing"]
-    assert claim == Decimal("1.0")
+    assert sorted(set(folded)) == ["cancelled", "idless", "missing", "unknown"]
+    assert claim == Decimal("1.65")
 
 
 def _literal(value: object) -> str:
@@ -141,7 +146,7 @@ async def test_postgres_sibling_scan_reads_the_partial_index(
     """Plan the real sibling statement on PostgreSQL against the partial index.
 
     Given: A small seeded table with closed revisions, paper rows, other
-        wallets, settled cancels and one working live sale, and sequential
+        wallets, refused orders and one working live sale, and sequential
         scans disabled.
     When: PostgreSQL explains the generic plan of the captured statement, the
         plan a prepared statement settles on after a few executions.
@@ -150,7 +155,7 @@ async def test_postgres_sibling_scan_reads_the_partial_index(
     """
     rows: list[TradeCommand | VenueEvent] = []
     for index in range(20):
-        order = halt_order(f"history-{index}", status="cancelled", quantity=0.25)
+        order = halt_order(f"history-{index}", status="rejected", quantity=0.25)
         order.wallet_public_id = str(uuid4()) if index % 2 else HALT_WALLET
         order.mode = "paper" if index % 5 == 0 else "live"
         if index % 7 == 0:

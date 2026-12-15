@@ -100,6 +100,8 @@ def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
             connection.execute(row)
             with pytest.raises(RuntimeError, match="Cannot downgrade"):
                 _MIGRATION.downgrade()
+            kept = {index["name"] for index in inspect(connection).get_indexes(_SIBLING_TABLE)}
+            assert _SIBLING_INDEX in kept
             connection.execute(table.update().values(known_to=now))
             connection.execute(row.values(state="released", latched_at=None))
             _MIGRATION.downgrade()
@@ -110,16 +112,35 @@ def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
         engine.dispose()
 
 
-def _postgres_migration(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, list[str]]:
+def _postgres_migration(
+    monkeypatch: pytest.MonkeyPatch, states: dict[str, list[str]] | None = None
+) -> tuple[MagicMock, list[str]]:
     """Patch the migration onto a recorded PostgreSQL connection.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        states: Index states the validity probe answers in turn, by index
+            name. An index without answers reads as missing, then valid.
 
     Returns:
         The bind and the ordered log of autocommit, DDL and SQL steps.
     """
     steps: list[str] = []
+    answers = {} if states is None else states
     bind = MagicMock(dialect=SimpleNamespace(name="postgresql"))
     bind.scalars.return_value.all.return_value = ["released"]
-    bind.scalar.return_value = 1
+
+    def scalar(sql: sa.TextClause, parameters: dict[str, str] | None = None) -> str | int | None:
+        """Answer the validity probe from the scripted states, else a present setting."""
+        if parameters is None:
+            return 1
+        name = parameters["name"]
+        queue = answers.setdefault(name, ["missing", "valid"])
+        state = queue.pop(0) if len(queue) > 1 else queue[0]
+        steps.append(f"probe:{name}:{state}")
+        return None if state == "missing" else state
+
+    bind.scalar.side_effect = scalar
     context = MagicMock()
     context.autocommit_block.return_value.__enter__.side_effect = lambda: steps.append("commit")
     context.autocommit_block.return_value.__exit__.side_effect = lambda *_: steps.append("begin")
@@ -136,7 +157,7 @@ def _postgres_migration(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, lis
         execute=lambda sql: steps.append(str(sql)),
         create_index=record("create"),
         drop_index=record("drop"),
-        drop_table=record("drop_table"),
+        drop_table=MagicMock(side_effect=lambda name: steps.append(f"drop_table:{name}")),
         create_table=record("create_table"),
     )
     monkeypatch.setattr(_MIGRATION, "op", operations)
@@ -144,59 +165,122 @@ def _postgres_migration(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, lis
     return bind, steps
 
 
-def test_postgres_builds_the_sibling_index_concurrently_after_the_latch_commits(
+_BOUNDS = ["SET lock_timeout = '5s'", "SET statement_timeout = '15min'"]
+_RESETS = ["RESET statement_timeout", "RESET lock_timeout"]
+_SCAN_INDEXES = (("ix_control_client_message", "control"), (_SIBLING_INDEX, _SIBLING_TABLE))
+_CREATE = "['if_not_exists', 'postgresql_concurrently', 'postgresql_where']"
+_DROP = "['if_exists', 'postgresql_concurrently', 'table_name']"
+_LATCH_LOCK = [
+    "SET LOCAL lock_timeout = '5s'",
+    "LOCK TABLE live_halt_latches IN ACCESS EXCLUSIVE MODE",
+]
+
+
+def test_postgres_rebuilds_an_index_a_failed_concurrent_build_left_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Never hold a latch or table lock while the trade command index builds.
+    """Replace an INVALID index instead of letting IF NOT EXISTS keep it.
+
+    Given: A PostgreSQL migration whose earlier concurrent sibling build failed.
+    When: The upgrade reruns.
+    Then: The invalid index is dropped concurrently, built again and checked.
+    """
+    _, steps = _postgres_migration(monkeypatch, {_SIBLING_INDEX: ["invalid", "valid"]})
+    _MIGRATION._create_scan_indexes()
+    assert [step for step in steps if _SIBLING_INDEX in step] == [
+        f"probe:{_SIBLING_INDEX}:invalid",
+        f"drop:{_SIBLING_INDEX}:{_DROP}",
+        f"create:{_SIBLING_INDEX}:{_CREATE}",
+        f"probe:{_SIBLING_INDEX}:valid",
+    ]
+
+
+def test_postgres_upgrade_fails_unless_the_built_index_is_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail the upgrade when a concurrent build leaves its index unusable.
+
+    Given: A PostgreSQL migration whose control index stays invalid after its build.
+    When: The upgrade builds the scan indexes.
+    Then: It raises after resetting its timeouts, before the next index.
+    """
+    _, steps = _postgres_migration(monkeypatch, {"ix_control_client_message": ["invalid"]})
+    with pytest.raises(RuntimeError, match="not valid"):
+        _MIGRATION._create_scan_indexes()
+    assert steps[-3:] == [*_RESETS, "begin"]
+    assert not any(_SIBLING_INDEX in step for step in steps)
+
+
+def test_postgres_builds_the_scan_indexes_concurrently_after_the_latch_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never hold a latch or table lock while the control and trade command indexes build.
 
     Given: A PostgreSQL migration connection.
-    When: The sibling index is created and dropped.
-    Then: Both run concurrently in an autocommit block, with lock and statement
-        timeouts that are reset afterwards, and the drop tolerates a missing index.
+    When: The upgrade runs.
+    Then: After the latch table and seeds, both indexes are built concurrently
+        in one autocommit block, with lock and statement timeouts reset afterwards.
     """
     _, steps = _postgres_migration(monkeypatch)
-    _MIGRATION._create_sibling_index()
-    _MIGRATION._drop_sibling_index()
-    bounds = [
-        "SET lock_timeout = '5s'",
-        "SET statement_timeout = '15min'",
+    inspector = SimpleNamespace(has_table=lambda _name: True)
+    monkeypatch.setattr(_MIGRATION.sa, "inspect", lambda _bind: inspector)
+    _MIGRATION.upgrade()
+    creates = [
+        step
+        for name, _ in _SCAN_INDEXES
+        for step in (f"probe:{name}:missing", f"create:{name}:{_CREATE}", f"probe:{name}:valid")
     ]
-    resets = ["RESET statement_timeout", "RESET lock_timeout"]
-    create = (
-        f"create:{_SIBLING_INDEX}:['if_not_exists', 'postgresql_concurrently', 'postgresql_where']"
-    )
-    drop = f"drop:{_SIBLING_INDEX}:['if_exists', 'postgresql_concurrently', 'table_name']"
-    assert steps == [
-        "commit",
-        *bounds,
-        create,
-        *resets,
-        "begin",
-        "commit",
-        *bounds,
-        drop,
-        *resets,
-        "begin",
-    ]
+    assert steps[steps.index("commit") :] == ["commit", *_BOUNDS, *creates, *_RESETS, "begin"]
+    assert not any(step.startswith("create:ix_control") for step in steps[: steps.index("commit")])
 
 
-def test_postgres_downgrade_drops_the_sibling_index_after_the_latch_lock_ends(
+def test_postgres_downgrade_drops_the_scan_indexes_before_the_latch_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Release the latch table lock before any trade command index DDL.
+    """Check the release, drop the scan indexes, then lock and drop the latch.
 
     Given: A PostgreSQL migration connection with a released latch.
     When: Downgrade runs.
-    Then: The latch table is locked and dropped, and only after the
-        autocommit block commits that transaction is the index dropped.
+    Then: Both scan indexes are dropped concurrently and bounded before the
+        latch table lock, whose wait is bounded too, and which then guards
+        the second check and the drop.
     """
     _, steps = _postgres_migration(monkeypatch)
     _MIGRATION.downgrade()
-    lock = next(i for i, step in enumerate(steps) if "ACCESS EXCLUSIVE" in step)
-    commit = steps.index("commit")
-    sibling = next(i for i, step in enumerate(steps) if step.startswith(f"drop:{_SIBLING_INDEX}"))
-    assert lock < steps.index(f"drop_table:{_MIGRATION._TABLE}:[]") < commit < sibling
-    assert all(step.split(":")[2].count("if_exists") for step in steps if step.startswith("drop:"))
+    drops = [f"drop:{name}:{_DROP}" for name, _ in _SCAN_INDEXES]
+    lock = steps.index(_LATCH_LOCK[1])
+    assert steps[: lock + 1] == ["commit", *_BOUNDS, *drops, *_RESETS, "begin", *_LATCH_LOCK]
+    assert steps[-1] == f"drop_table:{_MIGRATION._TABLE}"
+
+
+def test_postgres_downgrade_retries_after_a_failed_concurrent_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave a retryable schema when a concurrent index drop times out.
+
+    Given: A PostgreSQL migration connection whose sibling index drop times out once.
+    When: Downgrade runs, fails, and runs again.
+    Then: The failed run resets its timeouts and never touches the latch
+        table, and the retry completes the downgrade.
+    """
+    _, steps = _postgres_migration(monkeypatch)
+    drop = _MIGRATION.op.drop_index
+    failures = [sa.exc.OperationalError("DROP INDEX", {}, Exception("lock timeout"))]
+
+    def flaky(name: str, **kwargs: str | bool) -> None:
+        """Fail the first sibling index drop, as a lock timeout would."""
+        if name == _SIBLING_INDEX and failures:
+            raise failures.pop()
+        drop(name, **kwargs)
+
+    monkeypatch.setattr(_MIGRATION.op, "drop_index", flaky)
+    with pytest.raises(sa.exc.OperationalError, match="lock timeout"):
+        _MIGRATION.downgrade()
+    assert steps[-3:] == [*_RESETS, "begin"]
+    assert not any("live_halt_latches" in step for step in steps)
+    steps.clear()
+    _MIGRATION.downgrade()
+    assert steps[-1] == f"drop_table:{_MIGRATION._TABLE}"
 
 
 def test_postgres_downgrade_checks_the_open_timestamp(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,15 +288,14 @@ def test_postgres_downgrade_checks_the_open_timestamp(monkeypatch: pytest.Monkey
 
     Given: A PostgreSQL migration connection with a still-active halt.
     When: Downgrade checks the active version.
-    Then: It includes the PostgreSQL sentinel and refuses to drop the table.
+    Then: It includes the PostgreSQL sentinel and refuses before any lock or DDL.
     """
     bind = MagicMock(dialect=SimpleNamespace(name="postgresql"))
     bind.scalars.return_value.all.return_value = ["latched"]
     monkeypatch.setattr(_MIGRATION, "op", SimpleNamespace(get_bind=lambda: bind))
     with pytest.raises(RuntimeError, match="Cannot downgrade"):
         _MIGRATION.downgrade()
-    assert [call[0] for call in bind.method_calls] == ["execute", "scalars"]
-    assert "ACCESS EXCLUSIVE" in str(bind.execute.call_args.args[0])
+    assert [call[0] for call in bind.method_calls] == ["scalars"]
     assert "9999-12-31T23:59:59+00:00" in str(bind.scalars.call_args.args[0])
 
 
@@ -229,11 +312,6 @@ async def test_postgres_downgrade_waits_for_uncommitted_stop() -> None:
     """
     engine = create_async_engine(os.environ["PNL_TEST_POSTGRES_URL"])
     schema = f"halt_{uuid7().hex}"
-
-    def downgrade(connection: Connection) -> None:
-        """Exercise the migration on a private clone of the latch table."""
-        with Operations.context(MigrationContext.configure(connection)):
-            _MIGRATION.downgrade()
 
     try:
         async with engine.begin() as setup:
@@ -254,7 +332,7 @@ async def test_postgres_downgrade_waits_for_uncommitted_stop() -> None:
             )
             await setup.execute(initial)
         async with engine.connect() as writer, engine.connect() as reader:
-            await reader.execute(text(f"SET LOCAL search_path TO {schema}"))
+            await reader.execute(text(f"SET search_path TO {schema}"))
             await writer.execute(text(f"SET LOCAL search_path TO {schema}"))
             pid = await reader.scalar(text("SELECT pg_backend_pid()"))
             now = datetime.now(UTC)
@@ -268,7 +346,8 @@ async def test_postgres_downgrade_waits_for_uncommitted_stop() -> None:
                     sequence_id=2,
                 )
             )
-            task = asyncio.create_task(reader.run_sync(downgrade))
+            await reader.commit()
+            task = asyncio.create_task(reader.run_sync(_downgrade_in_migration_transaction))
             async with asyncio.timeout(10):
                 while not await writer.scalar(
                     text(
@@ -287,6 +366,142 @@ async def test_postgres_downgrade_waits_for_uncommitted_stop() -> None:
                 )
                 == 1
             )
+    finally:
+        async with engine.begin() as cleanup:
+            await cleanup.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await engine.dispose()
+
+
+def _downgrade_in_migration_transaction(connection: Connection) -> None:
+    """Run the downgrade inside a transaction that the migration context owns."""
+    context = MigrationContext.configure(connection)
+    with context.begin_transaction(), Operations.context(context):
+        _MIGRATION.downgrade()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not os.environ.get("PNL_TEST_POSTGRES_URL"), reason="requires scratch PostgreSQL"
+)
+async def test_postgres_downgrade_survives_a_timed_out_index_drop() -> None:
+    """Leave a retryable schema when the concurrent sibling index drop times out.
+
+    Given: A private schema with a released latch and both scan indexes, and
+        an open transaction holding a SHARE lock on the trade commands.
+    When: Downgrade runs until its bounded concurrent drop times out, the lock
+        is released, and downgrade runs again.
+    Then: The failed run keeps the latch table, its release and the sibling
+        index, and the retry removes all of them.
+    """
+    engine = create_async_engine(os.environ["PNL_TEST_POSTGRES_URL"])
+    schema = f"halt_{uuid7().hex}"
+    names = ("live_halt_latches", "ix_control_client_message", _SIBLING_INDEX)
+
+    async def present() -> tuple[bool, ...]:
+        """Tell which of the latch table and scan indexes still exist."""
+        async with engine.connect() as probe:
+            return tuple(
+                [
+                    await probe.scalar(text(f"SELECT to_regclass('{schema}.{name}') IS NOT NULL"))
+                    for name in names
+                ]
+            )
+
+    try:
+        async with engine.begin() as setup:
+            await setup.execute(text(f"CREATE SCHEMA {schema}"))
+            await setup.execute(text(f"SET LOCAL search_path TO {schema}"))
+            await setup.run_sync(LiveHaltLatch.__table__.create)
+            await setup.execute(
+                insert(LiveHaltLatch).values(
+                    public_id=str(uuid7()),
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=datetime.now(UTC),
+                    known_to=KNOWN_TO_MAX,
+                    scope="live",
+                    state="released",
+                    reason="fixture",
+                    actor_kind="system",
+                    actor="test",
+                )
+            )
+            for table, index in (("control", names[1]), ("trade_commands", names[2])):
+                await setup.execute(text(f"CREATE TABLE {table} (id integer)"))
+                await setup.execute(text(f"CREATE INDEX {index} ON {table} (id)"))
+        async with engine.connect() as blocker:
+            await blocker.execute(text(f"LOCK TABLE {schema}.trade_commands IN SHARE MODE"))
+            async with engine.connect() as migrator:
+                await migrator.execute(text(f"SET search_path TO {schema}"))
+                await migrator.commit()
+                with pytest.raises(sa.exc.DBAPIError, match="lock timeout"):
+                    await migrator.run_sync(_downgrade_in_migration_transaction)
+            assert await present() == (True, False, True)
+            await blocker.rollback()
+        async with engine.connect() as migrator:
+            await migrator.execute(text(f"SET search_path TO {schema}"))
+            await migrator.commit()
+            await migrator.run_sync(_downgrade_in_migration_transaction)
+            await migrator.commit()
+        assert await present() == (False, False, False)
+    finally:
+        async with engine.begin() as cleanup:
+            await cleanup.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await engine.dispose()
+
+
+def _create_in_migration_transaction(connection: Connection) -> None:
+    """Build the scan indexes inside a transaction that the migration context owns."""
+    context = MigrationContext.configure(connection)
+    with context.begin_transaction(), Operations.context(context):
+        _MIGRATION._create_scan_indexes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not os.environ.get("PNL_TEST_POSTGRES_URL"), reason="requires scratch PostgreSQL"
+)
+async def test_postgres_upgrade_replaces_an_invalid_index() -> None:
+    """Rebuild a scan index that an interrupted concurrent build left INVALID.
+
+    Given: A private schema with the control and trade command tables and an
+        INVALID sibling index of the wrong shape, as a failed build leaves it.
+    When: The upgrade builds the scan indexes again.
+    Then: Both indexes are valid, and the sibling index is the partial one.
+    """
+    engine = create_async_engine(os.environ["PNL_TEST_POSTGRES_URL"])
+    schema = f"halt_{uuid7().hex}"
+    query = (
+        "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i "
+        "WHERE i.indexrelid = to_regclass(:name)"
+    )
+    try:
+        async with engine.begin() as setup:
+            await setup.execute(text(f"CREATE SCHEMA {schema}"))
+            for table in ("control", _SIBLING_TABLE):
+                await setup.execute(
+                    text(f"CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING DEFAULTS)")
+                )
+            await setup.execute(
+                text(f"CREATE INDEX {_SIBLING_INDEX} ON {schema}.trade_commands (id)")
+            )
+            await setup.execute(
+                text(
+                    "UPDATE pg_index SET indisvalid = false "
+                    f"WHERE indexrelid = '{schema}.{_SIBLING_INDEX}'::regclass"
+                )
+            )
+        async with engine.connect() as migrator:
+            await migrator.execute(text(f"SET search_path TO {schema}"))
+            await migrator.commit()
+            await migrator.run_sync(_create_in_migration_transaction)
+            await migrator.commit()
+            rows = [
+                (await migrator.execute(text(query), {"name": name})).one()
+                for name, _ in _SCAN_INDEXES
+            ]
+        assert [valid for valid, _ in rows] == [True, True]
+        assert "WHERE" in rows[1][1] and "wallet_public_id" in rows[1][1]
     finally:
         async with engine.begin() as cleanup:
             await cleanup.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))

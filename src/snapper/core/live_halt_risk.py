@@ -203,22 +203,6 @@ def ended_remainder(quantity: Decimal, execution: OrderExecution) -> Decimal:
     return remaining_claim(total, execution.executed)
 
 
-def ended_without_claim(quantity: Decimal, execution: OrderExecution | None) -> bool:
-    """Return whether durable evidence proves an ended order can take nothing more.
-
-    Args:
-        quantity: Ordered quantity.
-        execution: Durable execution evidence, or None when there is none.
-
-    Returns:
-        True only with a stated venue cumulative that the accounted
-        executions reach.
-    """
-    if execution is None or execution.cumulative is None:
-        return False
-    return not ended_remainder(quantity, execution)
-
-
 def _exceeds(quantity: Decimal, available: Decimal) -> bool:
     """Ignore only the float projection error tolerated by live close sizing."""
     return quantity > available and not within_close_noise(available, quantity)

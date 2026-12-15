@@ -1458,42 +1458,66 @@ async def _record_executions(
         await session.commit()
 
 
+@dataclass(frozen=True)
+class _EndedCase:
+    """Durable events, Kraken's report and the expected send outcome of one ended sibling."""
+
+    fills: tuple[str, ...]
+    cumulative: str | None
+    reported: str
+    settle: bool
+    admitted: bool
+    levels: frozenset[str] = frozenset()
+
+
 @pytest.mark.parametrize(
-    ("fills", "cumulative", "admitted"),
+    "case",
     [
-        (("0.1", "0.2"), "0.3", True),
-        (("0.3",), None, False),
-        (("0.2",), "0.3", False),
-        (("0.15=E1", "0.15=E1"), "0.3", False),
+        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.3", settle=True, admitted=True),
+        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.3", settle=False, admitted=False),
+        _EndedCase(("0.3=E1",), None, "0.3", settle=True, admitted=True),
+        _EndedCase((), None, "0", settle=False, admitted=True),
+        _EndedCase(("0.2=E1",), "0.3", "0.3", True, False, frozenset({"WARNING"})),
+        _EndedCase(("0.15=E1", "0.15=E1"), "0.3", "0.3", True, False, frozenset({"WARNING"})),
+        _EndedCase(("0.15", "0.15"), "0.3", "0.3", True, False, frozenset({"WARNING"})),
+        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.25", True, False, frozenset({"ERROR"})),
+        _EndedCase((), "0.1", "0", False, False, frozenset({"ERROR"})),
     ],
 )
-async def test_ended_exit_claims_nothing_only_with_a_complete_durable_total(
-    wallet_case: WalletCase, fills: tuple[str, ...], cumulative: str | None, admitted: bool
+async def test_ended_exit_claims_nothing_only_against_a_snapshot_that_includes_it(
+    wallet_case: WalletCase, case: _EndedCase
 ) -> None:
-    """Release an ended sibling's claim only when its venue total is fully accounted.
+    """Release an ended sibling's claim only when balances must include its executions.
 
     Given: A long of one and an exit of 0.6 that Kraken reports cancelled after
-        0.3 executed, before the settlement delay, while the account holds 0.7.
-    When: A stop of 0.4 reaches the send boundary, with durable events whose
-        total is complete, missing, larger than the fills seen, or reached
-        only by a redelivered duplicate fill.
-    Then: Only the complete total frees the sibling's claim. A total above the
-        fills keeps the claim and is logged as a warning at first.
+        an executed quantity, while the account holds 0.7.
+    When: A stop of 0.7 reaches the send boundary before or after the
+        settlement delay, on a snapshot that moved, so the reservation is
+        settled but not closed, with durable events that account for Kraken's
+        report, are missing, short, redelivered or id-less, or disagree.
+    Then: A sibling that executed nothing frees its claim at once. One that
+        executed frees it only when settled and its identified fills account
+        for Kraken's report, because Kraken's balance can trail its
+        executions. Fills still owed are a warning at first, a disagreement
+        with Kraken's report an error.
     """
-    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
     await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
     await wallet_case.observation("1")
     sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
     txid = await wallet_case.place(sibling)
-    wallet_case.venue.finish(txid, "0.3", "canceled")
+    wallet_case.venue.finish(txid, case.reported, "canceled")
     await wallet_case.observation("0.7")
-    await _record_executions(wallet_case, sibling.client_order_id, fills, cumulative)
-    stop_exit = wallet_case.request(0.4, OrderSideEnum.SELL)
+    await _record_executions(wallet_case, sibling.client_order_id, case.fills, case.cumulative)
+    stop_exit = wallet_case.request(0.7, OrderSideEnum.SELL)
     await wallet_case.command(stop_exit)
-    assert await _send_levels(wallet_case, stop_exit, admitted) == (
-        {"WARNING"} if cumulative is not None and not admitted else set()
-    )
-    assert (wallet_case.venue.sent().client_order_id == stop_exit.client_order_id) is admitted
+    if case.settle:
+        await wallet_case.refresh_after(120)
+        assert "settled" in await wallet_case.facts(sibling.client_order_id)
+        wallet_case.venue.balances = {"XXBT": "0.71", "ZEUR": "500"}
+    assert await _send_levels(wallet_case, stop_exit, case.admitted) == case.levels
+    sent = wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
+    assert sent is case.admitted
 
 
 async def test_unaccounted_total_escalates_after_the_settlement_window(
@@ -1514,7 +1538,7 @@ async def test_unaccounted_total_escalates_after_the_settlement_window(
     txid = await wallet_case.place(sibling)
     wallet_case.venue.finish(txid, "0.3", "canceled")
     await wallet_case.observation("0.7")
-    await _record_executions(wallet_case, sibling.client_order_id, ("0.2",), "0.3")
+    await _record_executions(wallet_case, sibling.client_order_id, ("0.2=E1",), "0.3")
     stop_exit = wallet_case.request(0.4, OrderSideEnum.SELL)
     await wallet_case.command(stop_exit)
     assert await _send_levels(wallet_case, stop_exit, False) == {"WARNING"}

@@ -133,43 +133,6 @@ class FillProjection(TypedDict):
     last_venue_event_id: int
 
 
-@dataclass(frozen=True, slots=True)
-class FillIdentity:
-    """The fields that identify one redelivered fill_observed row.
-
-    Attributes:
-        exec_id: Venue execution id.
-        trade_id: Venue trade id.
-        client_order_id: Client order id of the order that filled.
-        fill_size: Fill size.
-        fill_price: Fill price.
-    """
-
-    exec_id: str | None
-    trade_id: str | None
-    client_order_id: str | None
-    fill_size: float | None
-    fill_price: float | None
-
-
-def fill_identity_keys(fill: FillIdentity) -> list[str]:
-    """Return the identity keys under which a fill is a duplicate of an earlier one.
-
-    A fill matches on its exec id or its trade id. A fill with neither falls
-    back to its client order id, size and price.
-
-    Args:
-        fill: Identifying fields of one fill_observed row.
-
-    Returns:
-        One or two keys. A fill is a duplicate when any key was seen before.
-    """
-    keys = [key for key in (fill.exec_id, fill.trade_id) if key]
-    if keys:
-        return keys
-    return [f"fallback-{fill.client_order_id}-{fill.fill_size}-{fill.fill_price}"]
-
-
 class TradeService:
     """In-memory trade runtime projection service.
 
@@ -402,15 +365,16 @@ class TradeService:
             if event["event_type"] != "fill_observed":
                 result.append(event)
                 continue
-            keys = fill_identity_keys(
-                FillIdentity(
-                    event.get("exec_id"),
-                    event.get("trade_id"),
-                    event.get("client_order_id"),
-                    event.get("fill_size"),
-                    event.get("fill_price"),
-                )
-            )
+            exec_id = event.get("exec_id")
+            trade_id = event.get("trade_id")
+            keys = [key for key in (exec_id, trade_id) if key]
+            if not keys:
+                keys = [
+                    (
+                        f"fallback-{event.get('client_order_id')}"
+                        f"-{event.get('fill_size')}-{event.get('fill_price')}"
+                    )
+                ]
             if any(key in seen for key in keys):
                 continue
             seen.update(keys)

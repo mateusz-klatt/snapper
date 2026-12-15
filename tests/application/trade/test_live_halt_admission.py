@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 from sqlalchemy import delete
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -671,9 +672,11 @@ async def test_settled_history_is_filtered_before_it_leaves_the_database(
     """Keep the sibling scan independent of settled history.
 
     Given: Old filled sales whose fills reached the position, one old filled sale
-        whose fill is missing, and an old cancel with a reported unbooked part.
+        whose fill is missing, an old cancel with a reported unbooked part, an
+        old cancel that executed nothing, an old rejection, and an old cancel
+        whose executed total was never stated.
     When: A sale asks for admission under a set latch.
-    Then: Only the two unsettled commands are folded, and both still claim.
+    Then: Only the three unsettled commands are folded, and all still claim.
     """
     await seed_position(halt_repo, 3)
     rows: list[TradeCommand | VenueEvent] = []
@@ -685,6 +688,11 @@ async def test_settled_history_is_filtered_before_it_leaves_the_database(
     rows.append(halt_order("missing", status="filled", quantity=0.5))
     rows.append(halt_order("cancelled", status="cancelled", quantity=1))
     rows.append(halt_event("cancelled", side="sell", event_type="order_terminal", total=0.5))
+    rows.append(halt_order("nothing", status="cancelled", quantity=1))
+    rows.append(halt_event("nothing", side="sell", event_type="order_terminal", total=0))
+    rows.append(halt_order("refused", status="rejected", quantity=1))
+    rows.append(halt_order("unknown", status="cancelled", quantity=0.4))
+    rows.append(halt_event("unknown", side="sell", event_type="order_terminal"))
     await add_rows(halt_repo, *rows)
     await _project(halt_repo, 2.25, rows[-1].id)
     await stop(halt_repo)
@@ -697,9 +705,9 @@ async def test_settled_history_is_filtered_before_it_leaves_the_database(
         return original(command, events)
 
     monkeypatch.setattr(live_halt_store, "_unsettled_quantity", spy)
-    assert await _refusal(halt_repo, replace(_SELL, quantity=1.25)) is None
-    assert sorted(set(folded)) == ["cancelled", "missing"]
-    assert await _refusal(halt_repo, replace(_SELL, quantity=1.26)) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _refusal(halt_repo, replace(_SELL, quantity=0.85)) is None
+    assert sorted(set(folded)) == ["cancelled", "missing", "unknown"]
+    assert await _refusal(halt_repo, replace(_SELL, quantity=0.86)) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
 async def test_filled_fill_event_states_the_final_total(halt_repo: SQLAlchemyRepository) -> None:
@@ -741,6 +749,91 @@ async def test_redelivered_fill_counts_once(halt_repo: SQLAlchemyRepository, sta
         assert await committed_same_side_quantity(session, scope, datetime.now(UTC)) == Decimal(
             "0.5"
         )
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.0)) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def _claim_and_levels(
+    repository: SQLAlchemyRepository, consumed: int, phrase: str
+) -> tuple[Decimal, set[str]]:
+    """Return the sibling claim of the sale side and the levels of messages naming a phrase."""
+    levels: set[str] = set()
+
+    def keep(message: str) -> None:
+        """Remember the level of a matching message."""
+        level, _, text = message.partition("|")
+        if phrase in text:
+            levels.add(level)
+
+    sink = logger.add(keep, level="WARNING", format="{level.name}|{message}")
+    try:
+        scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, consumed)
+        async with repository.session() as session:
+            claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
+    finally:
+        logger.remove(sink)
+    return claim, levels
+
+
+@pytest.mark.parametrize("status", ["partially_filled", "filled"])
+async def test_id_less_fills_never_reduce_a_claim(
+    halt_repo: SQLAlchemyRepository, status: str
+) -> None:
+    """Keep the whole claim of an order whose fills carry no execution or trade id.
+
+    Given: A sale of one, working or long since filled, with two identical
+        fills of 0.5 that carry no id.
+    When: The sibling scan runs.
+    Then: Neither fill is merged with the other or subtracted, so the sale
+        claims all of its quantity, and the fills are reported.
+    """
+    first, second = (halt_event("sibling", side="sell", size=0.5, exec_id=None) for _ in "ab")
+    await add_rows(halt_repo, halt_order("sibling", status=status), first, second)
+    claim, levels = await _claim_and_levels(halt_repo, second.id, "without an id")
+    assert claim == Decimal(1)
+    assert levels == {"WARNING"}
+
+
+async def test_id_less_fills_cannot_certify_an_oversell(halt_repo: SQLAlchemyRepository) -> None:
+    """Refuse a proof whose position the trader built from id-less fills.
+
+    Given: A long of one and a filled sale with a stated total of 0.5, made of
+        two genuine fills of 0.25 without an id, each paying 0.001 BTC. The
+        trader merges them and projects 0.749, while 0.498 is held.
+    When: A sale of 0.499 asks for admission and for the cap proof.
+    Then: Both refuse, because an id-less fill helps explain the position.
+    """
+    await seed_position(halt_repo, 1)
+    fills = [halt_event("sibling", side="sell", size=0.25, exec_id=None) for _ in "ab"]
+    for fill in fills:
+        fill.fee, fill.fee_asset = 0.001, "BTC"
+    terminal = halt_event("sibling", side="sell", event_type="order_terminal", total=0.5)
+    sibling = halt_order("sibling", quantity=0.5, status="filled")
+    await add_rows(halt_repo, sibling, *fills, terminal)
+    assert await _book_fills(halt_repo, fills[0].shard_key) == pytest.approx(0.749)
+    await stop(halt_repo)
+    sale = replace(_SELL, quantity=0.499)
+    assert await _refusal(halt_repo, sale) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert not await _proven(halt_repo, sale)
+
+
+async def test_unknown_terminal_total_never_expires(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep an ended order's claim while the venue never stated what executed.
+
+    Given: A long of two and a sale of one, cancelled long ago after an
+        execution whose fill is missing, with a terminal event without a total.
+    When: Sales of the free 1.0 and just above it arrive under a set latch.
+    Then: The sale still claims its whole quantity, which is reported as an
+        error, so only the free quantity passes.
+    """
+    await seed_position(halt_repo, 2)
+    terminal = halt_event("sibling", side="sell", event_type="order_terminal")
+    sibling = halt_order("sibling", status="cancelled", age=timedelta(days=2))
+    await add_rows(halt_repo, sibling, terminal)
+    consumed = terminal.id
+    claim, levels = await _claim_and_levels(halt_repo, consumed, "without a stated executed total")
+    assert (claim, levels) == (Decimal(1), {"ERROR"})
     await stop(halt_repo)
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.0)) is None
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN

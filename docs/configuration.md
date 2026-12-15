@@ -724,13 +724,20 @@ with `reduce_only` against the opposite side of the same pair, or a limit buy of
 the held quantity covers it, after every other working or unsettled order that
 can use up the same holding is subtracted. An order that Kraken lists as partly
 executed is subtracted only by its remainder, because its executed part already
-left the held quantity. An order that Kraken reported ended is subtracted by nothing
-once a durable `order_terminal` event or a filled `fill_observed` event states
-its cumulative executed quantity and its fill events account for all of it.
-A redelivered fill event counts once. Otherwise it keeps its whole claim. A cumulative above its fill events is
-logged as a warning, because the terminal event often arrives just before its
-fills, and as an error once the terminal report is older than the 15 minute
-settlement window. Cash and margin do not cover each
+left the held quantity. An order that Kraken reported ended is compared with
+its durable fill events. Only fill events with an execution or trade id count,
+a redelivered one once, and the expected total is the larger of the executed
+quantity Kraken reported and any cumulative an `order_terminal` event or a
+filled `fill_observed` event states. An order that executed nothing, with no
+fills and no larger total, is subtracted by nothing at once. Kraken's balances
+can trail its executions, so an order that executed is subtracted by nothing
+only when its identified fills account for the expected total, its
+reservation is settled, and the snapshot was requested after Kraken's report.
+Otherwise it keeps its claim: what was sent before settlement, what executed
+after. Fills still owed are logged as a warning, because the terminal event
+often arrives just before its fills, and as an error once the terminal report
+is older than the 15 minute settlement window. A stated total or fills beyond
+Kraken's report are an error at once. Cash and margin do not cover each
 other. A margin order without `reduce_only` could open the opposite side, so it
 counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
 in full too. At the send boundary a cash sell or reduce-only order that is not

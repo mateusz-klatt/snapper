@@ -14,9 +14,11 @@ from decimal import Decimal
 from itertools import groupby
 from typing import Final
 
+from loguru import logger
 from sqlalchemy import String
 from sqlalchemy import and_
 from sqlalchemy import cast
+from sqlalchemy import false
 from sqlalchemy import func
 from sqlalchemy import literal_column
 from sqlalchemy import not_
@@ -24,12 +26,11 @@ from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import ScalarSelect
 
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
-from snapper.application.trade.trade_service import FillIdentity
-from snapper.application.trade.trade_service import fill_identity_keys
 from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
@@ -291,10 +292,13 @@ async def position_product(
 ) -> PositionProduct | None:
     """Attribute the current spot position cycle to cash inventory or margin.
 
-    Walks the distinct fills back from the newest one until they explain the
-    whole position, skipping redelivered rows as the trader does. Every one of them must belong to exactly one stored order
-    command, and those commands must agree on borrowing: no leverage is cash,
-    any leverage is margin.
+    Walks the fills back from the newest one until they explain the whole
+    position, skipping a row whose execution or trade id was already seen, as
+    the trader does. Every one of them must carry such an id, belong to exactly
+    one stored order command, and those commands must agree on borrowing: no
+    leverage is cash, any leverage is margin. The trader merges id-less rows
+    of one order by size and price, which can drop a real execution, so a
+    position that one of them helps explain proves nothing.
 
     Args:
         session: Caller-owned session.
@@ -303,8 +307,8 @@ async def position_product(
         position: Signed position quantity.
 
     Returns:
-        The product, or None when the fills are mixed, unattributed or do not
-        add up to the position.
+        The product, or None when the fills are mixed, unattributed, without
+        an id or do not add up to the position.
     """
     fills = (
         await session.scalars(
@@ -319,7 +323,7 @@ async def position_product(
         if abs(remaining) <= _QUANTITY_TOLERANCE:
             break
         direction = (fill.side or "").lower()
-        if direction not in ("buy", "sell"):
+        if direction not in ("buy", "sell") or not _fill_keys(fill):
             return None
         signed = booked_signed_quantity(
             direction, fill.fill_size or 0.0, fill.fee or 0.0, fill.fee_asset, base, unit
@@ -377,12 +381,11 @@ async def committed_same_side_quantity(
     totals remain outstanding until matched by gross executions, even when an
     unrelated fill advances the watermark.
 
-    An ended order outside the settlement window is dropped in the database
-    only when its one booked execution reaches its final or ordered total. One
-    float comparison orders exactly like the decimal fold, so that drop is
-    exact. An order with several executions stays a candidate, because a float
-    sum can round a real remainder away. The decimal fold decides every row
-    that leaves the database.
+    An ended order is dropped in the database only where the decimal fold
+    would count nothing for it, see :func:`_unsettled_history`. Every other
+    row leaves the database and the fold decides it. An ended order without a
+    stated total keeps its claim until a later event states one, and is
+    reported as an error once it is older than the settlement window.
 
     Args:
         session: Caller-owned session.
@@ -404,22 +407,19 @@ async def committed_same_side_quantity(
         VenueEvent.event_type == _FILL_EVENT,
         VenueEvent.id <= scope.consumed_event_id,
     )
+    joined = (
+        *same_order,
+        VenueEvent.event_type.in_(_SETTLEMENT_EVENTS),
+        or_(VenueEvent.event_type != _FILL_EVENT, VenueEvent.id <= scope.consumed_event_id),
+    )
     query = (
         select(TradeCommand, VenueEvent)
-        .outerjoin(
-            VenueEvent,
-            and_(
-                *same_order,
-                VenueEvent.event_type.in_(_SETTLEMENT_EVENTS),
-                or_(VenueEvent.event_type != _FILL_EVENT, VenueEvent.id <= scope.consumed_event_id),
-            ),
-        )
+        .outerjoin(VenueEvent, and_(*joined))
         .where(
             *_open_intents(scope, session.get_bind().dialect.name),
             or_(
                 TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
-                TradeCommand.timestamp >= now - SETTLEMENT_WINDOW,
-                _unsettled_history(same_order, booked_fill),
+                _unsettled_history(joined, booked_fill),
             ),
         )
         .order_by(TradeCommand.id, VenueEvent.id)
@@ -430,8 +430,24 @@ async def committed_same_side_quantity(
     rows = await session.execute(query)
     for command, group in groupby(rows, key=lambda row: row[0]):
         events = [event for _, event in group if event is not None]
-        total += _unsettled_quantity(command, events)
+        claim = _unsettled_quantity(command, events)
+        if claim and now - command.timestamp >= SETTLEMENT_WINDOW:
+            _report_unknown_total(command, events, claim)
+        total += claim
     return total
+
+
+def _report_unknown_total(
+    command: TradeCommand, events: Sequence[VenueEvent], claim: Decimal
+) -> None:
+    """Report an ended order that still claims because the venue never stated its total."""
+    if command.status in TERMINAL_COMMAND_STATUSES and not any(map(_states_cumulative, events)):
+        logger.error(
+            "Live order {} ended without a stated executed total: it keeps a claim of {} "
+            "until a venue event states one",
+            command.client_order_id,
+            claim,
+        )
 
 
 def _open_intents(scope: SiblingScope, dialect: str) -> tuple[ColumnElement[bool], ...]:
@@ -460,30 +476,27 @@ def _open_intents(scope: SiblingScope, dialect: str) -> tuple[ColumnElement[bool
 
 
 def _unsettled_history(
-    same_order: tuple[ColumnElement[bool], ...], booked_fill: tuple[ColumnElement[bool], ...]
+    joined: tuple[ColumnElement[bool], ...], booked_fill: tuple[ColumnElement[bool], ...]
 ) -> ColumnElement[bool]:
-    """Match an ended order that the venue reports filled and that is not yet settled.
+    """Match an ended order unless the decimal fold would count nothing for it.
 
-    The order is filled, or the venue reported a positive final total. Its
-    expected total is the largest reported one, else the ordered quantity. It
-    is dropped only when it has exactly one booked fill row, with a finite size
-    that reaches the expected total. Comparing two floats orders them exactly
-    as their decimal forms, so the decimal fold would count nothing for such a
-    row. No float is summed. An order with several fill rows always passes,
-    so a redelivered duplicate or an id-less fill is always folded in Python
-    after deduplication, and so does a missing, infinite or NaN size.
+    The order is dropped only when one of these holds:
+
+    - it was refused and has no venue event that could show a trade
+    - the venue stated a final executed total of zero
+    - it has exactly one booked fill row, that row carries an execution or
+      trade id, and its finite size reaches the expected total
+
+    The expected total is the largest stated one, else the ordered quantity,
+    as in the fold. Comparing two floats orders them exactly as their decimal
+    forms. No float is summed, so an order with several fill rows, an id-less
+    fill, or a missing, infinite or NaN size always reaches the fold. So does
+    an order whose total was never stated, which therefore never expires.
     """
-    terminal = (*same_order, VenueEvent.event_type == _TERMINAL_EVENT)
-    reported_filled = (
-        select(VenueEvent.id)
-        .where(*terminal, VenueEvent.cum_fill_size > 0)
-        .correlate(TradeCommand)
-        .exists()
-    )
     reported_total = (
         select(func.max(VenueEvent.cum_fill_size))
         .where(
-            *same_order,
+            *joined,
             VenueEvent.cum_fill_size.is_not(None),
             or_(
                 VenueEvent.event_type == _TERMINAL_EVENT,
@@ -493,25 +506,35 @@ def _unsettled_history(
         .correlate(TradeCommand)
         .scalar_subquery()
     )
-    booked = (*same_order, *booked_fill)
-    booked_count = (
-        select(func.count(VenueEvent.id)).where(*booked).correlate(TradeCommand).scalar_subquery()
+    booked = (*joined, *booked_fill)
+    identified = or_(
+        and_(VenueEvent.exec_id.is_not(None), VenueEvent.exec_id != ""),
+        and_(VenueEvent.trade_id.is_not(None), VenueEvent.trade_id != ""),
     )
-    booked_size = (
-        select(func.max(VenueEvent.fill_size))
-        .where(*booked)
-        .correlate(TradeCommand)
-        .scalar_subquery()
+    booked_count = _correlated(func.count(VenueEvent.id), *booked)
+    identified_count = _correlated(func.count(VenueEvent.id), *booked, identified)
+    booked_size = _correlated(func.max(VenueEvent.fill_size), *booked)
+    expected = func.coalesce(reported_total, TradeCommand.quantity)
+    refused = and_(
+        TradeCommand.status.in_(_REFUSED_COMMAND_STATUSES),
+        not_(select(VenueEvent.id).where(*joined).correlate(TradeCommand).exists()),
     )
-    return and_(
-        or_(TradeCommand.status == TradeCommandStatusEnum.FILLED.value, reported_filled),
-        or_(
-            booked_count != 1,
-            booked_size.is_(None),
-            booked_size < func.coalesce(reported_total, TradeCommand.quantity),
-            not_(booked_size < math.inf),
+    settled = or_(
+        refused,
+        expected <= 0,
+        and_(
+            booked_count == 1,
+            identified_count == 1,
+            booked_size >= expected,
+            booked_size < math.inf,
         ),
     )
+    return not_(func.coalesce(settled, false()))
+
+
+def _correlated[T](aggregate: ColumnElement[T], *where: ColumnElement[bool]) -> ScalarSelect[T]:
+    """Aggregate the venue events of the outer order command."""
+    return select(aggregate).where(*where).correlate(TradeCommand).scalar_subquery()
 
 
 def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> Decimal:
@@ -519,14 +542,10 @@ def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> 
 
     A working order may fill completely. An ended order can release the
     unfilled part if the venue gave a final total. Fees already debited by
-    the projection never settle a missing execution.
+    the projection never settle a missing execution. A refused order without
+    any venue event never gets here, see :func:`_unsettled_history`.
     """
-    if command.status in _REFUSED_COMMAND_STATUSES and not events:
-        return Decimal(0)
-    events = _distinct_fills(events)
-    recorded_gross = sum(
-        (Decimal(str(e.fill_size or 0)) for e in events if e.event_type == _FILL_EVENT), Decimal(0)
-    )
+    recorded_gross = _executed(command.client_order_id, events)
     reported = [Decimal(str(e.cum_fill_size)) for e in events if _states_cumulative(e)]
     cumulative = max(reported) if reported and command.status in TERMINAL_COMMAND_STATUSES else None
     quantity = Decimal(str(command.quantity))
@@ -534,29 +553,42 @@ def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> 
 
 
 def _distinct_fills(events: Sequence[VenueEvent]) -> list[VenueEvent]:
-    """Drop redelivered fill rows of one order, keeping the first, as the trader does.
+    """Drop fill rows whose execution or trade id was already seen, keeping the first.
 
-    The identity is that of :meth:`TradeService.dedup_fill_events`, so a fill
-    that the position booked once is subtracted once.
+    This is the identity of :meth:`TradeService.dedup_fill_events` for fills
+    that carry an id. A fill without one is never merged with another here.
     """
     seen: set[str] = set()
     distinct: list[VenueEvent] = []
     for event in sorted(events, key=lambda item: item.id):
-        if event.event_type == _FILL_EVENT:
-            keys = fill_identity_keys(
-                FillIdentity(
-                    event.exec_id,
-                    event.trade_id,
-                    event.client_order_id,
-                    event.fill_size,
-                    event.fill_price,
-                )
-            )
-            if any(key in seen for key in keys):
-                continue
-            seen.update(keys)
+        keys = _fill_keys(event) if event.event_type == _FILL_EVENT else ()
+        if any(key in seen for key in keys):
+            continue
+        seen.update(keys)
         distinct.append(event)
     return distinct
+
+
+def _fill_keys(event: VenueEvent) -> tuple[str, ...]:
+    """Return the execution and trade ids that identify a fill row."""
+    return tuple(key for key in (event.exec_id, event.trade_id) if key)
+
+
+def _executed(client_order_id: str | None, events: Sequence[VenueEvent]) -> Decimal:
+    """Sum the gross size of the distinct identified fills of one order.
+
+    A fill without an execution or trade id cannot be told apart from a
+    redelivery, so it never reduces a claim and is reported.
+    """
+    fills = [event for event in _distinct_fills(events) if event.event_type == _FILL_EVENT]
+    unidentified = sum(1 for event in fills if not _fill_keys(event))
+    if unidentified:
+        logger.warning(
+            "Live order {} has {} fill events without an id: they do not reduce its claim",
+            client_order_id,
+            unidentified,
+        )
+    return sum((Decimal(str(e.fill_size or 0)) for e in fills if _fill_keys(e)), Decimal(0))
 
 
 def _states_cumulative(event: VenueEvent) -> bool:
@@ -573,9 +605,9 @@ async def ended_executions(
 ) -> dict[str, OrderExecution]:
     """Read the durable execution evidence of ended Kraken orders for the send boundary.
 
-    Every current fill event counts as seen, whether or not the position
-    consumed it yet, because the send boundary compares with the account
-    snapshot and not with the projection.
+    Every current fill event with an execution or trade id counts as seen,
+    once, whether or not the position consumed it yet, because the send
+    boundary compares with the account snapshot and not with the projection.
 
     Args:
         session: Caller-owned session.
@@ -607,10 +639,7 @@ async def ended_executions(
 
 def _execution(events: Sequence[VenueEvent]) -> OrderExecution:
     """Fold one order's events into its seen executions and stated cumulative."""
-    events = _distinct_fills(events)
-    executed = sum(
-        (Decimal(str(e.fill_size or 0)) for e in events if e.event_type == _FILL_EVENT), Decimal(0)
-    )
+    executed = _executed(events[0].client_order_id, events)
     reported = [Decimal(str(e.cum_fill_size)) for e in events if _states_cumulative(e)]
     return OrderExecution(executed, max(reported) if reported else None)
 

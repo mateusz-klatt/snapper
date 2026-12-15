@@ -12,10 +12,13 @@ id. Every admission under a set latch sums the other orders of one wallet on
 one market and side, inside a two second bound and under the shared latch
 lock. The partial index holds only current revisions of live create and
 submit commands, so that scan never reads closed revisions or other wallets.
-On PostgreSQL it is built and dropped ``CONCURRENTLY`` in an autocommit block
-after the latch transaction commits, with lock and statement timeouts. An
-interrupted concurrent build can leave an INVALID index, which must be
-dropped before the upgrade is rerun.
+On PostgreSQL it and the control lookup index are built ``CONCURRENTLY`` in an
+autocommit block after the latch transaction commits, and dropped the same way
+before the downgrade locks the latch table, with lock and statement timeouts.
+An interrupted concurrent build can leave an INVALID index. A rerun of the
+upgrade drops it concurrently and builds it again, and the upgrade fails unless
+each index is valid afterwards. An interrupted drop is simply retried. The
+downgrade waits at most 5 seconds for the latch table lock.
 """
 
 from collections.abc import Iterator
@@ -87,58 +90,81 @@ def upgrade() -> None:
             postgresql_where=sa.text(_KNOWN_TO_ACTIVE_PG),
             if_not_exists=True,
         )
-    op.create_index(
-        "ix_control_client_message",
-        "control",
-        ["client_public_id", "message_type", "id"],
-        sqlite_where=sa.text("client_public_id IS NOT NULL"),
-        postgresql_where=sa.text("client_public_id IS NOT NULL"),
-        if_not_exists=True,
-    )
     if not installed:
         _seed_released()
     _seed_cap_exemption()
-    _create_sibling_index()
+    _create_scan_indexes()
 
 
-def _create_sibling_index() -> None:
-    """Build the sibling scan index, concurrently and bounded on PostgreSQL.
+def _scan_indexes(postgres: bool) -> tuple[tuple[str, str, tuple[str, ...], str], ...]:
+    """Name, table, columns and predicate of each partial index on a busy table."""
+    active = _KNOWN_TO_ACTIVE_PG if postgres else _KNOWN_TO_ACTIVE_SQLITE
+    return (
+        (
+            "ix_control_client_message",
+            "control",
+            ("client_public_id", "message_type", "id"),
+            "client_public_id IS NOT NULL",
+        ),
+        (_SIBLING_INDEX, "trade_commands", _SIBLING_COLUMNS, f"{active} AND {_OPEN_INTENT}"),
+    )
+
+
+def _create_scan_indexes() -> None:
+    """Build the control and sibling scan indexes, concurrently and bounded on PostgreSQL.
 
     The latch table and seeds commit first, so no latch lock is held during the
-    build, and trade command writes continue while it runs.
+    builds, and writes to both tables continue while they run.
     """
     if op.get_bind().dialect.name != "postgresql":
-        op.create_index(
-            _SIBLING_INDEX,
-            "trade_commands",
-            list(_SIBLING_COLUMNS),
-            sqlite_where=sa.text(f"{_KNOWN_TO_ACTIVE_SQLITE} AND {_OPEN_INTENT}"),
-            if_not_exists=True,
-        )
+        for name, table, columns, where in _scan_indexes(postgres=False):
+            op.create_index(
+                name, table, list(columns), sqlite_where=sa.text(where), if_not_exists=True
+            )
         return
     with op.get_context().autocommit_block(), _bounded_ddl():
-        op.create_index(
-            _SIBLING_INDEX,
-            "trade_commands",
-            list(_SIBLING_COLUMNS),
-            postgresql_where=sa.text(f"{_KNOWN_TO_ACTIVE_PG} AND {_OPEN_INTENT}"),
-            postgresql_concurrently=True,
-            if_not_exists=True,
-        )
+        for name, table, columns, where in _scan_indexes(postgres=True):
+            if _index_state(name) == "invalid":
+                op.drop_index(name, table_name=table, postgresql_concurrently=True, if_exists=True)
+            op.create_index(
+                name,
+                table,
+                list(columns),
+                postgresql_where=sa.text(where),
+                postgresql_concurrently=True,
+                if_not_exists=True,
+            )
+            if _index_state(name) != "valid":
+                raise RuntimeError(f"Index {name} is not valid after its concurrent build")
 
 
-def _drop_sibling_index() -> None:
-    """Drop the sibling scan index after the latch transaction has committed."""
-    if op.get_bind().dialect.name != "postgresql":
-        op.drop_index(_SIBLING_INDEX, table_name="trade_commands", if_exists=True)
+def _index_state(name: str) -> str:
+    """Tell whether a PostgreSQL index is missing, valid, or left INVALID by a failed build."""
+    state = op.get_bind().scalar(
+        sa.text(
+            "SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END "
+            "FROM pg_index WHERE indexrelid = to_regclass(:name)"
+        ),
+        {"name": name},
+    )
+    return "missing" if state is None else str(state)
+
+
+def _drop_scan_indexes() -> None:
+    """Drop the control and sibling scan indexes before the latch is touched.
+
+    On PostgreSQL the drops run concurrently and bounded in their own
+    autocommit block. A timeout there leaves the latch table and the revision
+    in place, and a retry skips what is already gone.
+    """
+    postgres = op.get_bind().dialect.name == "postgresql"
+    if not postgres:
+        for name, table, _, _ in _scan_indexes(postgres):
+            op.drop_index(name, table_name=table, if_exists=True)
         return
     with op.get_context().autocommit_block(), _bounded_ddl():
-        op.drop_index(
-            _SIBLING_INDEX,
-            table_name="trade_commands",
-            postgresql_concurrently=True,
-            if_exists=True,
-        )
+        for name, table, _, _ in _scan_indexes(postgres):
+            op.drop_index(name, table_name=table, postgresql_concurrently=True, if_exists=True)
 
 
 @contextmanager
@@ -199,23 +225,37 @@ def _seed_released() -> None:
 def downgrade() -> None:
     """Require one explicit, current release while excluding concurrent stops.
 
+    The release is checked first without a lock, so a refused downgrade
+    changes nothing. The scan indexes are then dropped outside any latch lock.
+    Finally the latch table is locked, the release is checked again, and the
+    table is dropped in one transaction. If a stop wins between the two
+    checks, the downgrade is refused with the latch intact and only the scan
+    indexes gone.
+
     Raises:
         RuntimeError: When the current latch is missing, ambiguous or set.
     """
-    latches = _latches()
+    _require_released()
+    _drop_scan_indexes()
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
+        bind.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
         bind.execute(sa.text("LOCK TABLE live_halt_latches IN ACCESS EXCLUSIVE MODE"))
     else:
         bind.execute(sa.text("UPDATE live_halt_latches SET state = state WHERE 0 = 1"))
-    states = bind.scalars(sa.select(latches.c.state).where(_active(bind))).all()
-    if states != ["released"]:
-        raise RuntimeError("Cannot downgrade without a single released live halt latch")
+    _require_released()
     op.drop_index("uq_live_halt_latches_scope", table_name=_TABLE, if_exists=True)
     op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE, if_exists=True)
     op.drop_table(_TABLE)
-    op.drop_index("ix_control_client_message", table_name="control", if_exists=True)
-    _drop_sibling_index()
+
+
+def _require_released() -> None:
+    """Refuse unless exactly one current latch row exists and it is released."""
+    bind = op.get_bind()
+    latches = _latches()
+    states = bind.scalars(sa.select(latches.c.state).where(_active(bind))).all()
+    if states != ["released"]:
+        raise RuntimeError("Cannot downgrade without a single released live halt latch")
 
 
 def _seed_cap_exemption() -> None:
