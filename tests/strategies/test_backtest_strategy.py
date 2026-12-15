@@ -146,14 +146,21 @@ class TestStrategyFactory:
 
     @pytest.mark.timeout(15)
     async def test_start_skips_heartbeat_and_uses_local_endpoints(self) -> None:
-        """start() must not create a heartbeat task or touch the live broker."""
+        """Replay starts without live monitoring.
+
+        Given: A replay strategy with the candle alert enabled.
+        When: The replay strategy starts.
+        Then: It connects to the local endpoints with no tracker or heartbeat task.
+        """
         broker, endpoints = await allocate_replay_endpoints()
         try:
             state = _make_state(expected_topics=frozenset({"market.kraken.BTC-USD.candles.1h"}))
             drain = DrainCoordinator()
+            config = _strategy_config(inputs=["market.kraken.BTC-USD.candles.1h"])
+            config.params["missing_candle_alert"] = True
             strategy = make_backtest_replay_strategy(
                 inner_class=_NoopStrategy,
-                inner_config=_strategy_config(inputs=["market.kraken.BTC-USD.candles.1h"]),
+                inner_config=config,
                 state=state,
                 drain=drain,
                 local_xsub=endpoints.xsub,
@@ -162,6 +169,7 @@ class TestStrategyFactory:
             await strategy.start()
             try:
                 assert strategy._heartbeat_task is None
+                assert strategy._missing_candles is None
                 assert strategy._listen_task is not None
                 assert strategy.subscriber is not None
                 assert strategy.publisher is not None

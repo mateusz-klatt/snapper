@@ -140,6 +140,40 @@ concurrent workers do not race on the registry setting rows.
 | `SNAPPER_COORDINATOR_INSTANCE_COUNT` | `1` | Total number of instances in the cluster |
 | `SNAPPER_COORDINATOR_OUTBOX_MAX_SCAN_ROWS` | `1000` | Per-tick upper bound on outbox rows scanned by this shard; set to `unbounded`, `none`, or an empty value to disable the cap. Positive integers are accepted. |
 
+### Paper trading fees
+
+The trader reads `PAPER_FEE_BPS` to size paper orders, and the paper
+executor reads it to charge fees on fills. After changing it in `.env`,
+restart both services together. If you restart only one, the fee used
+for sizing can differ from the fee charged on fills.
+
+The default is 80 basis points (0.80%) per side. Set it to `0` for
+fee-free fills. The rate must be finite and non-negative. Changing it
+leaves earlier trades and live orders unchanged.
+
+The simulator charges the same rate on market and limit orders because
+it cannot tell whether a limit order rested on the book. Each fill costs
+`filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
+currency. For example, buying and selling the same amount of BTC for
+1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
+net P&L both fall by 16 EUR.
+
+Derivative fees follow the same paper cash model as order sizing and
+portfolio accounting. Paper trading values both linear and inverse
+contracts at quantity times price, with a multiplier of one. It does
+not use the venue's contract notional or simulate margin or settlement.
+
+Snapper looks up the quote currency by native symbol, then by registered
+alias. This works for tickers such as `AAPL` and contracts such as
+`MNQH7-CME`, where `CME` names the venue. A shared alias such as `EURPLN`
+can supply the quote when the matching venues agree. If the catalog is
+unavailable or has no quote, Snapper accepts a recognized currency in the
+second half of a simple pair such as `EUR-PLN` or `BTC/USD`. If quotes
+conflict or the currency remains unknown, the order fills without a fee.
+The paper client logs one warning per symbol and retries on later fills.
+It also warns on the first failed lookup of each catalog outage. Further
+failures log at debug level until a lookup succeeds.
+
 ### Trade Runtime Safety
 
 These bootstrap variables gate stale trade dispatch and live multi-leg

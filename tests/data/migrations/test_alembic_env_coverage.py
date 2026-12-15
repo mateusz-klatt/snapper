@@ -54,7 +54,7 @@ def _load_environment(
     if config_file_name is None:
         file_config.assert_not_called()
     else:
-        file_config.assert_called_once_with(config_file_name)
+        file_config.assert_called_once_with(config_file_name, disable_existing_loggers=False)
     return module
 
 
@@ -144,8 +144,13 @@ def test_environment_load_without_logging_config_runs_offline() -> None:
     assert migration_env.config.config_file_name is None
 
 
-def test_environment_load_with_logging_config_runs_online() -> None:
-    """The import-time dispatcher configures logging and runs a sync engine."""
+def test_environment_load_with_logging_config_preserves_existing_loggers() -> None:
+    """The import-time dispatcher preserves application loggers.
+
+    Given: An Alembic configuration with an ini filename.
+    When: The environment configures logging and runs migrations online.
+    Then: Logging configuration leaves existing loggers enabled.
+    """
     migration_env = _load_environment(offline=False, config_file_name="alembic.ini")
 
     assert migration_env.config.config_file_name == "alembic.ini"

@@ -181,6 +181,7 @@ class BootstrapSettingsLoader(BaseSettings):
         paired_execution_fill_timeout_s: Seconds an armed paired-execution
             group waits for its legs to fill before the guard treats a
             laggard as a breakage. Sets ``fill_deadline = created_at + this``.
+        paper_fee_bps: Fee in basis points on each simulated fill. Zero disables fees.
         trade_command_dispatch_ttl_s: Maximum command age before outbox
             dispatch and executor order processing refuse a stale trade
             command. ``<= 0`` disables both gates.
@@ -271,6 +272,7 @@ class BootstrapSettingsLoader(BaseSettings):
         allow_inf_nan=False,
         alias="PAIRED_EXECUTION_FILL_TIMEOUT_S",
     )
+    paper_fee_bps: float = Field(default=80.0, ge=0.0, allow_inf_nan=False, alias="PAPER_FEE_BPS")
     trade_command_dispatch_ttl_s: float = Field(
         default=30.0,
         allow_inf_nan=False,
@@ -382,6 +384,15 @@ class BootstrapSettingsLoader(BaseSettings):
                 "is not implemented; provision the client with the operator CLI"
             )
         return self
+
+    @property
+    def paper_fee_rate(self) -> float:
+        """Convert the configured paper fee from basis points.
+
+        Returns:
+            Fraction of filled notional charged on each paper trade.
+        """
+        return self.paper_fee_bps / 10_000.0
 
     @property
     def requires_explicit_secrets(self) -> bool:
