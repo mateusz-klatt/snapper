@@ -73,115 +73,90 @@ output whose repeated operation shapes are not maintainable duplication, and eve
 endpoint would otherwise re-trigger the new-code duplication gate. The files stay analysed
 for issues, coverage and security; only copy-paste detection is narrowed, and only to these
 exact generated globs."""
-_SCOPE_KEYS = frozenset(
-    {"sonar.sources", "sonar.tests", "sonar.test.inclusions", "sonar.inclusions"}
-)
-_ALLOWED_PROPERTY_KEYS: dict[Path, frozenset[str]] = {
-    _PARENT_CONFIG_PATH: frozenset(
-        {
-            "sonar.projectKey",
-            "sonar.organization",
-            "sonar.sources",
-            "sonar.tests",
-            "sonar.python.coverage.reportPaths",
-            "sonar.test.inclusions",
-            "sonar.exclusions",
-            "sonar.python.version",
-            "sonar.sourceEncoding",
-        }
-    ),
-    _FRONTEND_CONFIG_PATH: frozenset(
-        {
-            "sonar.projectKey",
-            "sonar.organization",
-            "sonar.host.url",
-            "sonar.sources",
-            "sonar.tests",
-            "sonar.test.inclusions",
-            "sonar.cpd.exclusions",
-            "sonar.typescript.tsconfigPaths",
-            "sonar.javascript.environments",
-            "sonar.javascript.lcov.reportPaths",
-            "sonar.typescript.lcov.reportPaths",
-            "sonar.sourceEncoding",
-        }
-    ),
-    Path("integrations/snapper-mcp/sonar-project.properties"): frozenset(
-        {
-            "sonar.projectKey",
-            "sonar.organization",
-            "sonar.host.url",
-            "sonar.sources",
-            "sonar.tests",
-            "sonar.test.inclusions",
-            "sonar.typescript.tsconfigPaths",
-            "sonar.javascript.environments",
-            "sonar.javascript.lcov.reportPaths",
-            "sonar.typescript.lcov.reportPaths",
-            "sonar.sourceEncoding",
-        }
-    ),
-    Path("integrations/snapper-delegate/sonar-project.properties"): frozenset(
-        {
-            "sonar.projectKey",
-            "sonar.organization",
-            "sonar.host.url",
-            "sonar.sources",
-            "sonar.tests",
-            "sonar.test.inclusions",
-            "sonar.python.version",
-            "sonar.python.coverage.reportPaths",
-            "sonar.sourceEncoding",
-        }
-    ),
-    Path("ios/sonar-project.properties"): frozenset(
-        {
-            "sonar.projectKey",
-            "sonar.organization",
-            "sonar.host.url",
-            "sonar.sources",
-            "sonar.tests",
-            "sonar.test.inclusions",
-            "sonar.coverageReportPaths",
-            "sonar.sourceEncoding",
-            "sonar.python.version",
-        }
-    ),
-    Path("android/sonar-project.properties"): frozenset(
-        {
-            "sonar.projectKey",
-            "sonar.organization",
-            "sonar.sourceEncoding",
-            "sonar.kotlin.source.version",
-            "sonar.java.source",
-            "sonar.sources",
-            "sonar.tests",
-            "sonar.test.inclusions",
-            "sonar.coverage.jacoco.xmlReportPaths",
-        }
-    ),
-}
-"""Every key each Sonar config may set. Any other key, including a tuning key such as
-``sonar.cpd.<language>.minimumTokens`` or a per-language exclusion, fails, so a new key is
-a reviewed change to this table rather than a silent widening of what the scanner skips."""
-_PINNED_SCOPE_VALUES: dict[Path, dict[str, str | frozenset[str]]] = {
-    relative_path: {
+_PINNED_PROPERTY_VALUES: dict[Path, dict[str, str | frozenset[str]]] = {
+    _PARENT_CONFIG_PATH: {
+        "sonar.projectKey": "mateusz-klatt_snapper",
+        "sonar.organization": "mateusz-klatt",
         "sonar.sources": ".",
         "sonar.tests": ".",
-        "sonar.test.inclusions": test_inclusions,
-        **(
-            {"sonar.exclusions": _PARENT_EXCLUSIONS} if relative_path == _PARENT_CONFIG_PATH else {}
+        "sonar.python.coverage.reportPaths": "coverage.xml",
+        "sonar.test.inclusions": "tests/**",
+        "sonar.exclusions": _PARENT_EXCLUSIONS,
+        "sonar.python.version": "3.14",
+        "sonar.sourceEncoding": "UTF-8",
+    },
+    _FRONTEND_CONFIG_PATH: {
+        "sonar.projectKey": "mateusz-klatt_snapper-frontend",
+        "sonar.organization": "mateusz-klatt",
+        "sonar.host.url": "https://sonarcloud.io",
+        "sonar.sources": ".",
+        "sonar.tests": ".",
+        "sonar.test.inclusions": (
+            "e2e/**,src/test/**,**/*.test.mjs,**/*.test.ts,**/*.test.tsx,"
+            "**/*.spec.ts,**/*.spec.tsx"
         ),
-        **(
-            dict([_FRONTEND_GENERATED_CPD_EXCLUSION])
-            if relative_path == _FRONTEND_CONFIG_PATH
-            else {}
+        "sonar.cpd.exclusions": _FRONTEND_GENERATED_CPD_EXCLUSION[1],
+        "sonar.typescript.tsconfigPaths": "tsconfig.json",
+        "sonar.javascript.environments": "browser,node",
+        "sonar.javascript.lcov.reportPaths": "coverage/lcov.info",
+        "sonar.typescript.lcov.reportPaths": "coverage/lcov.info",
+        "sonar.sourceEncoding": "UTF-8",
+    },
+    Path("integrations/snapper-mcp/sonar-project.properties"): {
+        "sonar.projectKey": "mateusz-klatt_snapper-mcp",
+        "sonar.organization": "mateusz-klatt",
+        "sonar.host.url": "https://sonarcloud.io",
+        "sonar.sources": ".",
+        "sonar.tests": ".",
+        "sonar.test.inclusions": "test/**",
+        "sonar.typescript.tsconfigPaths": "tsconfig.json",
+        "sonar.javascript.environments": "node",
+        "sonar.javascript.lcov.reportPaths": "coverage/lcov.info",
+        "sonar.typescript.lcov.reportPaths": "coverage/lcov.info",
+        "sonar.sourceEncoding": "UTF-8",
+    },
+    Path("integrations/snapper-delegate/sonar-project.properties"): {
+        "sonar.projectKey": "mateusz-klatt_snapper-delegate",
+        "sonar.organization": "mateusz-klatt",
+        "sonar.host.url": "https://sonarcloud.io",
+        "sonar.sources": ".",
+        "sonar.tests": ".",
+        "sonar.test.inclusions": "tests/**",
+        "sonar.python.version": "3.14",
+        "sonar.python.coverage.reportPaths": "coverage.xml",
+        "sonar.sourceEncoding": "UTF-8",
+    },
+    Path("ios/sonar-project.properties"): {
+        "sonar.projectKey": "mateusz-klatt_snapper-ios",
+        "sonar.organization": "mateusz-klatt",
+        "sonar.host.url": "https://sonarcloud.io",
+        "sonar.sources": ".",
+        "sonar.tests": ".",
+        "sonar.test.inclusions": "SnapperTests/**,SnapperUITests/**",
+        "sonar.coverageReportPaths": "build/sonarqube-generic-coverage.xml",
+        "sonar.sourceEncoding": "UTF-8",
+        "sonar.python.version": "3",
+    },
+    Path("android/sonar-project.properties"): {
+        "sonar.projectKey": "mateusz-klatt_snapper-android",
+        "sonar.organization": "mateusz-klatt",
+        "sonar.sourceEncoding": "UTF-8",
+        "sonar.kotlin.source.version": "2.4",
+        "sonar.java.source": "17",
+        "sonar.sources": ".",
+        "sonar.tests": ".",
+        "sonar.test.inclusions": "app/src/test/**,app/src/androidTest/**",
+        "sonar.coverage.jacoco.xmlReportPaths": (
+            "app/build/reports/jacoco/combinedDebugCoverageReport/"
+            "combinedDebugCoverageReport.xml"
         ),
-    }
-    for relative_path, _project_root, test_inclusions in _PROJECT_SCOPES
+    },
 }
-"""Exact values of the keys that decide what is analysed. A string must match verbatim; a
-set must equal the comma-separated items, each listed once."""
+"""Exact key-value contract of every Snapper ``sonar-project.properties`` file.
+
+Every key in each configuration is both required and pinned to its exact value (or exact
+comma-separated item set for ``sonar.exclusions``). Any extra, missing or altered key—including
+coverage report paths, TypeScript tsconfig paths, project targets or tuning exclusions—fails."""
 _FRONTEND_GENERATOR_OUTPUTS = frozenset(
     path.relative_to(_REPO_ROOT / "frontend").as_posix()
     for path in get_files_to_check(_REPO_ROOT)
@@ -271,6 +246,14 @@ pass ``-Dsonar.*`` overrides, and environment variables such as ``SONAR_SCANNER_
 checked configuration. The values are compared after YAML decoding, so escaped scalars
 cannot hide an override, and workflow- or job-level ``env`` is refused for scanner jobs.
 Android's ``args`` points at the build-generated copy of its checked configuration."""
+_PINNED_SCAN_JOB_CONDITIONS: dict[Path, str] = {
+    Path("android/.github/workflows/ci.yml"): "${{ !cancelled() }}",
+}
+"""Exact ``if`` expressions allowed on a scanner job.
+
+Android's ``build-test`` job depends on ``device-test`` and sets ``${{ !cancelled() }}`` so
+the required check runs and fails instead of being skipped when an emulator shard fails. Every
+other scanner job must omit ``if``."""
 _QUALITY_GATE_ACTION_PREFIX = "SonarSource/sonarqube-quality-gate-action@"
 _PINNED_QUALITY_GATE_ACTION = (
     "SonarSource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa"
@@ -350,15 +333,6 @@ def _is_suppressive_property(key: str) -> bool:
     )
 
 
-def _is_scope_property(key: str) -> bool:
-    """Return whether a key decides what is analysed or how duplication is detected."""
-    return (
-        key in _SCOPE_KEYS
-        or key.casefold().startswith("sonar.cpd.")
-        or _is_suppressive_property(key)
-    )
-
-
 def _matches_pinned(value: str | None, expected: str | frozenset[str]) -> bool:
     """Return whether a property value equals its pinned string or item set."""
     if value is None:
@@ -370,22 +344,13 @@ def _matches_pinned(value: str | None, expected: str | frozenset[str]) -> bool:
 
 
 def _policy_violations(relative_path: Path, properties: dict[str, str]) -> list[str]:
-    """List every way one config departs from its allowed keys and pinned scope.
+    """List every way one config departs from its exact pinned key-value contract.
 
-    Only the parent's exact ``sonar.exclusions`` and the frontend's exact generated-code
-    ``sonar.cpd.exclusions`` are pinned suppressions, so either value changed, or either
-    key in any other config, is a violation.
+    Every key in ``_PINNED_PROPERTY_VALUES[relative_path]`` is required with its exact pinned
+    value, and no extra keys are permitted.
     """
-    pinned = _PINNED_SCOPE_VALUES[relative_path]
-    violations = [
-        f"unexpected key {key}"
-        for key in sorted(properties.keys() - _ALLOWED_PROPERTY_KEYS[relative_path])
-    ]
-    violations.extend(
-        f"unpinned scope key {key}"
-        for key in sorted(properties)
-        if _is_scope_property(key) and key not in pinned
-    )
+    pinned = _PINNED_PROPERTY_VALUES[relative_path]
+    violations = [f"unexpected key {key}" for key in sorted(properties.keys() - pinned.keys())]
     violations.extend(
         f"{key} differs from its pinned value"
         for key, expected in sorted(pinned.items())
@@ -468,13 +433,51 @@ def _pre_scan_violations(relative_path: Path, job_name: str, job: dict[str, obje
     return violations
 
 
+def _scan_step_violations(
+    job_name: str,
+    steps: list[dict[str, object]],
+    expected_inputs: dict[str, str],
+    expected_env: dict[str, str],
+) -> list[str]:
+    """List how scanner steps in one job depart from their unconditional pinned contract."""
+    violations: list[str] = []
+    for step in steps:
+        if "if" in step:
+            violations.append(f"{job_name}: scan step must not be conditional")
+        if "continue-on-error" in step:
+            violations.append(f"{job_name}: scan step must not set continue-on-error")
+        if step.get("with", {}) != expected_inputs:
+            violations.append(f"{job_name}: scan inputs differ from the pinned contract")
+        if step.get("env", {}) != expected_env:
+            violations.append(f"{job_name}: scan env differs from the pinned contract")
+    return violations
+
+
+def _quality_gate_step_violations(job_name: str, gate_step: dict[str, object]) -> list[str]:
+    """List how one Quality Gate step departs from its blocking pinned contract."""
+    violations: list[str] = []
+    if gate_step.get("uses") != _PINNED_QUALITY_GATE_ACTION:
+        violations.append(f"{job_name}: quality gate action differs from the pinned SHA")
+    if gate_step.get("timeout-minutes") != 5:
+        violations.append(f"{job_name}: quality gate timeout must be 5 minutes")
+    if "if" in gate_step:
+        violations.append(f"{job_name}: quality gate step must not be conditional")
+    if "continue-on-error" in gate_step:
+        violations.append(f"{job_name}: quality gate step must not set continue-on-error")
+    if "with" in gate_step:
+        violations.append(f"{job_name}: quality gate step must not set with inputs")
+    if gate_step.get("env") != {"SONAR_TOKEN": _SECRET_SONAR_TOKEN}:
+        violations.append(f"{job_name}: quality gate env must contain only SONAR_TOKEN")
+    return violations
+
+
 def _scan_job_violations(
     relative_path: Path,
     document: dict[str, object],
     job_name: str,
     job: dict[str, object],
 ) -> list[str]:
-    """List how one job's scanner inputs or environment depart from the pinned contract."""
+    """List how one job's scanner inputs, gate or environment depart from the pinned contract."""
     contract = _SCAN_STEP_CONTRACTS.get(relative_path)
     if contract is None:
         return [f"{job_name}: Sonar scan in a workflow without a pinned contract"]
@@ -484,11 +487,16 @@ def _scan_job_violations(
         violations.append(f"{job_name}: workflow-level env reaches the scanner")
     if "env" in job:
         violations.append(f"{job_name}: job-level env reaches the scanner")
-    for step in _scan_steps(job):
-        if step.get("with", {}) != expected_inputs:
-            violations.append(f"{job_name}: scan inputs differ from the pinned contract")
-        if step.get("env", {}) != expected_env:
-            violations.append(f"{job_name}: scan env differs from the pinned contract")
+    expected_condition = _PINNED_SCAN_JOB_CONDITIONS.get(relative_path)
+    if expected_condition is None and "if" in job:
+        violations.append(f"{job_name}: scan job must not be conditional")
+    elif expected_condition is not None and job.get("if") != expected_condition:
+        violations.append(f"{job_name}: scan job condition differs from the pinned contract")
+    if "continue-on-error" in job:
+        violations.append(f"{job_name}: scan job must not set continue-on-error")
+    violations.extend(
+        _scan_step_violations(job_name, _scan_steps(job), expected_inputs, expected_env)
+    )
     violations.extend(_pre_scan_violations(relative_path, job_name, job))
     return violations
 
@@ -755,34 +763,84 @@ _MCP_CONFIG_PATH = Path("integrations/snapper-mcp/sonar-project.properties")
             {"sonar.cpd.typescript.minimumTokens": "999999"},
             id="mcp-cpd-minimum-tokens",
         ),
+        pytest.param(
+            _PARENT_CONFIG_PATH,
+            {"sonar.python.coverage.reportPaths": "fake-coverage.xml"},
+            id="parent-changed-coverage-path",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.typescript.tsconfigPaths": "tsconfig.empty.json"},
+            id="frontend-changed-tsconfig-path",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.typescript.lcov.reportPaths": "fake/lcov.info"},
+            id="frontend-changed-lcov-path",
+        ),
+        pytest.param(
+            _MCP_CONFIG_PATH,
+            {"sonar.projectKey": "other_project"},
+            id="mcp-changed-project-key",
+        ),
+        pytest.param(
+            Path("ios/sonar-project.properties"),
+            {"sonar.coverageReportPaths": "fake.xml"},
+            id="ios-changed-coverage-path",
+        ),
+        pytest.param(
+            Path("android/sonar-project.properties"),
+            {"sonar.coverage.jacoco.xmlReportPaths": "fake.xml"},
+            id="android-changed-jacoco-path",
+        ),
     ],
 )
 def test_policy_rejects_keys_and_values_outside_the_allowlist(
     relative_path: Path,
     overrides: dict[str, str],
 ) -> None:
-    """Approve only the pinned scope of each config and nothing near it.
+    """Approve only the pinned key-value contract of each config and nothing near it.
 
     Given: the checked-out properties of one config with one key added or changed,
     When: its policy violations are computed,
-    Then: an extra or different glob, a tuning or suppressive key, a changed scope value,
-        an unknown key, or the frontend's property in any other config is a violation.
+    Then: an extra or different glob, a tuning or suppressive key, a changed scope,
+        coverage, tsconfig or target value, an unknown key, or the frontend's property
+        in any other config is a violation.
     """
     properties = {**_read_properties(_REPO_ROOT / relative_path), **overrides}
     assert _policy_violations(relative_path, properties) != []
 
 
-def test_policy_requires_every_pinned_scope_key() -> None:
-    """Fail when a pinned scope key, such as the approved exclusion, is removed.
+@pytest.mark.parametrize(
+    ("relative_path", "missing_key"),
+    [
+        pytest.param(_FRONTEND_CONFIG_PATH, "sonar.cpd.exclusions", id="frontend-cpd"),
+        pytest.param(
+            _PARENT_CONFIG_PATH,
+            "sonar.python.coverage.reportPaths",
+            id="parent-coverage-path",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            "sonar.typescript.tsconfigPaths",
+            id="frontend-tsconfig-path",
+        ),
+    ],
+)
+def test_policy_requires_every_pinned_property_key(
+    relative_path: Path,
+    missing_key: str,
+) -> None:
+    """Fail when any pinned property key is removed from a Sonar config.
 
-    Given: the frontend properties without the generated-code duplication exclusion,
+    Given: a checked-out Sonar configuration with one pinned key deleted,
     When: its policy violations are computed,
     Then: the missing pinned key is reported.
     """
-    properties = _read_properties(_REPO_ROOT / _FRONTEND_CONFIG_PATH)
-    del properties["sonar.cpd.exclusions"]
-    assert _policy_violations(_FRONTEND_CONFIG_PATH, properties) == [
-        "sonar.cpd.exclusions differs from its pinned value"
+    properties = _read_properties(_REPO_ROOT / relative_path)
+    del properties[missing_key]
+    assert _policy_violations(relative_path, properties) == [
+        f"{missing_key} differs from its pinned value"
     ]
 
 
@@ -841,13 +899,7 @@ def test_sonar_workflows_block_on_the_pinned_quality_gate(relative_path: Path) -
     scan_job, scan_index, _scan_step = scans[0]
     gate_job, gate_index, gate_step = gates[0]
     assert (gate_job, gate_index) == (scan_job, scan_index + 1)
-    assert gate_step["uses"] == _PINNED_QUALITY_GATE_ACTION
-    assert gate_step["timeout-minutes"] == 5
-    assert "if" not in gate_step
-    assert gate_step.get("continue-on-error", False) is False
-    environment = gate_step.get("env")
-    assert isinstance(environment, dict)
-    assert environment.get("SONAR_TOKEN") == "${{ secrets.SONAR_TOKEN }}"
+    assert _quality_gate_step_violations(gate_job, gate_step) == []
 
 
 @pytest.mark.parametrize("relative_path", _ALL_WORKFLOWS)
@@ -927,6 +979,99 @@ def test_scan_contract_rejects_input_and_env_overrides(scope: str, line: str) ->
     mutated = _mutate_frontend_scan(original, scope, line)
     assert mutated != original
     assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) != []
+
+
+@pytest.mark.parametrize(
+    ("anchor", "insertion"),
+    [
+        pytest.param(
+            "    runs-on: ubuntu-latest\n",
+            "    if: false\n",
+            id="scan-job-if",
+        ),
+        pytest.param(
+            "    runs-on: ubuntu-latest\n",
+            "    continue-on-error: true\n",
+            id="scan-job-continue-on-error",
+        ),
+        pytest.param(
+            _FRONTEND_SCAN_ENV_ANCHOR,
+            "        if: false\n",
+            id="scan-step-if",
+        ),
+        pytest.param(
+            _FRONTEND_SCAN_ENV_ANCHOR,
+            "        continue-on-error: true\n",
+            id="scan-step-continue-on-error",
+        ),
+    ],
+)
+def test_scan_contract_rejects_conditional_or_soft_failing_scan(
+    anchor: str,
+    insertion: str,
+) -> None:
+    """Refuse ``if`` or ``continue-on-error`` on the scan job or scan step.
+
+    Given: the frontend scan workflow with ``if`` or ``continue-on-error`` added to the
+        scan job or scan step,
+    When: the decoded scan contract is checked,
+    Then: the bypass is reported.
+    """
+    original = (_REPO_ROOT / _FRONTEND_SCAN_WORKFLOW).read_text(encoding="utf-8")
+    mutated = original.replace(anchor, f"{insertion}{anchor}", 1)
+    assert mutated != original
+    assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) != []
+
+
+def test_scan_contract_rejects_altered_android_job_condition() -> None:
+    """Refuse changing Android's pinned ``!cancelled()`` scan job condition.
+
+    Given: the Android CI workflow with ``build-test`` narrowed to ``if: false``,
+    When: the decoded scan contract is checked,
+    Then: the altered condition is reported.
+    """
+    android_workflow = Path("android/.github/workflows/ci.yml")
+    original = (_REPO_ROOT / android_workflow).read_text(encoding="utf-8")
+    mutated = original.replace("    if: ${{ !cancelled() }}\n", "    if: false\n", 1)
+    assert mutated != original
+    assert _scan_contract_violations(android_workflow, mutated) != []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"if": "false"}, id="gate-if"),
+        pytest.param({"continue-on-error": True}, id="gate-continue-on-error"),
+        pytest.param(
+            {"with": {"scanMetadataReportFile": "ci/report-task.txt"}},
+            id="gate-with-input",
+        ),
+        pytest.param(
+            {
+                "env": {
+                    "SONAR_TOKEN": _SECRET_SONAR_TOKEN,
+                    "SONAR_HOST_URL": "https://example.test",
+                }
+            },
+            id="gate-extra-env",
+        ),
+        pytest.param({"env": {}}, id="gate-missing-sonar-token"),
+    ],
+)
+def test_quality_gate_contract_rejects_bypass_fields(overrides: dict[str, object]) -> None:
+    """Refuse ``if``, ``continue-on-error``, ``with`` or non-exact ``env`` on Quality Gate.
+
+    Given: a valid pinned Quality Gate step mutated with one disallowed field or env change,
+    When: its Quality Gate contract violations are computed,
+    Then: the bypass is reported.
+    """
+    valid_gate: dict[str, object] = {
+        "uses": _PINNED_QUALITY_GATE_ACTION,
+        "timeout-minutes": 5,
+        "env": {"SONAR_TOKEN": _SECRET_SONAR_TOKEN},
+    }
+    assert _quality_gate_step_violations("scan", valid_gate) == []
+    assert _quality_gate_step_violations("scan", {**valid_gate, **overrides}) != []
 
 
 @pytest.mark.parametrize(
