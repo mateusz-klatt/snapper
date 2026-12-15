@@ -1754,7 +1754,8 @@ with the latch released. Cancels and paper trading remain available.
 A Kraken spot order passes a set latch only when durable evidence proves all of the following:
 
 - it trades the product that holds the position: an unlevered sell against
-    owned coins, or a `reduce_only` order against a margin position
+    owned inventory other than the wallet's EUR settlement balance, or a
+    `reduce_only` order against a margin position
 - its quantity, plus every other active claim on that side for the same
     base asset, fits inside the position
 - the position already contains every stored fill for that pair
@@ -1768,8 +1769,10 @@ remains available to another sale. An exit of 0.9 BTC waits and can retry as
 
 The claim ends when wallet reconciliation closes the reservation. That
 requires two complete account snapshots that agree after the settlement delay
-and durable fills that account for Kraken's reported execution. A
-contradiction keeps the whole claim. The next notification scan sends a
+and durable fills that account for Kraken's reported execution. Terminal
+quantities, including an explicit zero, must agree on the market's quantity
+step. A contradiction keeps the full claim or restores it if the reservation
+already closed. The next notification scan sends a
 safety-critical `live_halt_latched` alert at ERROR severity to the order's
 wallet owners and users with `reset:live_halt`. Each recipient sees one
 contradiction alert per order per episode.
@@ -1817,6 +1820,8 @@ downgrade is refused with the latch intact and only the two indexes gone.
     under normal operation. It depends on when reconciliation sees the report,
     the configured settlement delay and when two complete snapshots agree.
     Failed reads, changing balances and several pending fills can extend it.
+    The executor retries within the original dispatch TTL. A protective order
+    already dispatched when settlement started may expire before the claim clears.
 3. If contradictory or incomplete evidence keeps an urgent exit waiting, use
     the existing owner manual stop path. Keep the latch set, confirm the
     sibling orders and position at Kraken, and close the remaining position
@@ -1828,10 +1833,11 @@ downgrade is refused with the latch intact and only the two indexes gone.
     `"override_unresolved": true`, which the reset audit records.
 
 Use [`live-wallet-release`](cli.md#live-wallet-release) for the documented
-operator release cases. The claim stays in place until the last two complete
-account snapshots were requested after the operator close and agree on the
-order's position. Contradictory fills keep the claim in place even after an
-operator close.
+operator release cases. The claim stays in place until two consecutive,
+unused account snapshots taken after the operator close agree on the position
+at the account that sent the order. The explicit
+old-account-unreachable override releases that account's claims. Contradictory
+fills keep an ordinary release claimed and remain visible to the halt pager.
 
 ### Releasing the latch
 

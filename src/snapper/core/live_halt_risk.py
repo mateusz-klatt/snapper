@@ -171,7 +171,7 @@ class OrderExecution:
 
     Attributes:
         executed: Exact gross executions accounted for the order.
-        cumulative: The venue's cumulative executed quantity from a durable
+        cumulative: The largest cumulative executed quantity from a durable
             ``order_terminal`` event or a filled ``fill_observed`` event, or
             None when no such event states one.
         floor: The least the venue must have executed by any fill row,
@@ -180,12 +180,33 @@ class OrderExecution:
         step: The venue's quantity step of the instrument, or None when the
             catalog does not know it. Totals that float rows carry are
             compared on this step, see :func:`on_step`.
+        final_totals: All final cumulative statements, including explicit zeros.
     """
 
     executed: Decimal
     cumulative: Decimal | None
     floor: Decimal = Decimal(0)
     step: Decimal | None = None
+    final_totals: tuple[Decimal, ...] = ()
+
+    def conflicting_total(self, reported: Decimal) -> Decimal | None:
+        """Find a final statement that disagrees with the terminal report.
+
+        Args:
+            reported: Finite cumulative quantity from the terminal report.
+
+        Returns:
+            The first contradictory statement, or None when every final agrees.
+        """
+        expected = on_step(reported, self.step)
+        return next(
+            (
+                value
+                for value in self.final_totals or (self.cumulative,)
+                if value is not None and on_step(value, self.step) != expected
+            ),
+            None,
+        )
 
 
 def on_step(quantity: Decimal, step: Decimal | None) -> Decimal:

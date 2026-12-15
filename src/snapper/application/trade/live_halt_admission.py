@@ -32,6 +32,7 @@ from snapper.core.live_halt_risk import PositionProduct
 from snapper.core.live_halt_risk import ReductionEvidence
 from snapper.core.live_halt_risk import ReductionVerdict
 from snapper.core.live_halt_risk import reduction_verdict
+from snapper.core.live_wallet_risk import is_settlement_currency_base
 from snapper.core.types import ExchangeEnum
 from snapper.data.live_halt_store import SiblingScope
 from snapper.data.live_halt_store import committed_same_side_quantity
@@ -230,6 +231,12 @@ async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reducti
         instrument_id, native = await instrument_identity(
             session, order.exchange, order.instrument_public_id, order.native_instrument
         )
+        if (
+            order.exchange == ExchangeEnum.KRAKEN
+            and product == "cash"
+            and is_settlement_currency_base(native)
+        ):
+            return "increases"
         market = (order.exchange, native)
         position = await live_position_quantity(session, wallet, instrument_id, market)
         evidence = ReductionEvidence(

@@ -29,6 +29,7 @@ from datetime import timedelta
 from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
+from decimal import InvalidOperation
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
@@ -82,6 +83,18 @@ def wallet_decimal(value: object) -> Decimal:
     return result
 
 
+def is_settlement_currency_base(instrument: str) -> bool:
+    """Identify a pair that trades the wallet's settlement currency as its base.
+
+    Args:
+        instrument: Native venue symbol.
+
+    Returns:
+        Whether the pair's base is the wallet's settlement currency.
+    """
+    return instrument.startswith(f"{SETTLEMENT_CURRENCY}-")
+
+
 @dataclass(frozen=True)
 class WalletOrderTerms:
     """The executable material of one spot or margin order.
@@ -129,7 +142,7 @@ class WalletOrderTerms:
         """
         if self.leverage is not None:
             return self.instrument, "short" if self.side == "buy" else "long"
-        if self.instrument.startswith(f"{SETTLEMENT_CURRENCY}-"):
+        if is_settlement_currency_base(self.instrument):
             paying = self.side == "buy" and self.price is not None
             return (self.asset, "spot") if paying else None
         return None if self.side == "buy" else (self.asset, "spot")
@@ -550,9 +563,8 @@ def exit_claims(
 def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
     """Compare Kraken's report of an ended order with its durable fill events.
 
-    The expected total is the larger of the executed quantity Kraken reported
-    and any cumulative a durable event states. Only identified fills account
-    for it, but any fill row that shows more than Kraken reported disagrees.
+    Every stated final must match Kraken's report. Only identified fills account
+    for the total, but any fill row that shows more than the report disagrees.
     Every total is compared on the instrument's quantity step, see
     :func:`snapper.core.live_halt_risk.on_step`.
 
@@ -562,22 +574,27 @@ def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
 
     Returns:
         ``accounted`` when both totals agree and the fills reach them,
-        ``disagrees`` when the stated cumulative or any fill row exceeds
-        Kraken's report, else ``missing``, while fills are still owed.
+        ``disagrees`` when any final differs or a fill row exceeds Kraken's
+        report, else ``missing``, while fills are still owed.
     """
     sizes = (terminal.filled, execution.executed, execution.cumulative, execution.floor)
-    if any(size is not None and (not size.is_finite() or size < 0) for size in sizes):
+    if any(
+        size is not None and (not size.is_finite() or size < 0)
+        for size in (*sizes, *execution.final_totals)
+    ):
         return "disagrees"
     step = execution.step
-    reported = on_step(terminal.filled, step)
-    stated = reported if execution.cumulative is None else on_step(execution.cumulative, step)
-    expected = max(reported, stated)
-    seen = on_step(max(execution.executed, execution.floor), step)
-    if stated != reported or remaining_claim(seen, expected):
+    try:
+        reported = on_step(terminal.filled, step)
+        seen = on_step(max(execution.executed, execution.floor), step)
+        if execution.conflicting_total(terminal.filled) is not None or remaining_claim(
+            seen, reported
+        ):
+            return "disagrees"
+        missing = remaining_claim(reported, on_step(execution.executed, step))
+    except InvalidOperation:
         return "disagrees"
-    return (
-        "missing" if remaining_claim(expected, on_step(execution.executed, step)) else "accounted"
-    )
+    return "missing" if missing else "accounted"
 
 
 def uncovered_quantity(

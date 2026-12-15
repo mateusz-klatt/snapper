@@ -102,18 +102,24 @@ async def _reserve(
         await session.commit()
 
 
-async def _observe(repository: SQLAlchemyRepository, *held: str, age: timedelta) -> None:
-    """Store complete account reads that held these BTC balances, the oldest first."""
+async def _observe(
+    repository: SQLAlchemyRepository,
+    *held: str | None,
+    age: timedelta,
+    account: str = "acct",
+    spent: bool = False,
+) -> None:
+    """Store consecutive observations, using None for a failed read."""
     async with repository.session() as session:
         for index, balance in enumerate(held):
-            evidence = WalletEvidence({"BTC": Decimal(balance)}, {})
+            evidence = None if balance is None else WalletEvidence({"BTC": Decimal(balance)}, {})
             session.add(
                 LiveWalletObservation(
                     wallet_id=HALT_WALLET,
                     observed_at=datetime.now(UTC) - age + timedelta(seconds=index),
-                    account_id="acct",
-                    evidence=evidence.document(),
-                    spent=False,
+                    account_id=None if evidence is None else account,
+                    evidence=None if evidence is None else evidence.document(),
+                    spent=spent,
                 )
             )
             await session.flush()
@@ -239,6 +245,123 @@ async def test_late_contradiction_retains_an_operator_released_claim(
     assert [order.client_order_id for order in orders] == ["operator"]
 
 
+@pytest.mark.parametrize("basis", ["snapshot", "operator"])
+async def test_delayed_identified_fill_restores_full_claim(
+    halt_repo: SQLAlchemyRepository, basis: str
+) -> None:
+    """Restore the claim and alert after durable evidence arrives after the close."""
+    await _reserve(
+        halt_repo,
+        "late",
+        _sell(HALT_MARKET, "0.6"),
+        _Facts((("terminal", {"filled": "0"}), ("closed", {"basis": basis}))),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1))
+    assert await _claim(halt_repo) == 0
+    await add_rows(halt_repo, halt_event("late", side="sell", size=0.1))
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    assert [order.client_order_id for order in orders] == ["late"]
+    assert await _claim(halt_repo) == Decimal("0.6")
+
+
+@pytest.mark.parametrize("override", [False, True])
+async def test_operator_release_checks_the_sent_account(
+    halt_repo: SQLAlchemyRepository, override: bool
+) -> None:
+    """Keep account A's claim through account B reads unless the owner overrode it."""
+    venue = "account_unreachable" if override else "absent"
+    await _reserve(
+        halt_repo,
+        "switched",
+        _sell(HALT_MARKET, "0.6"),
+        _Facts((("closed", {"basis": "operator", "venue": venue}),)),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=3), account="other")
+    assert await _claim(halt_repo) == (0 if override else Decimal("0.6"))
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=2))
+    assert await _claim(halt_repo) == 0
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1), account="other")
+    assert await _claim(halt_repo) == 0
+
+
+async def test_operator_confirmation_survives_later_failed_or_moving_reads(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep agreement durable through normal observations, and independently detect contradictions."""
+    await _reserve(
+        halt_repo,
+        "confirmed",
+        _sell(HALT_MARKET, "0.6"),
+        _Facts((("terminal", {"filled": "0"}), ("closed", {"basis": "operator"}))),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=3))
+    assert await _claim(halt_repo) == 0
+    await _observe(halt_repo, None, "1.1", "1.2", age=timedelta(minutes=2))
+    assert await _claim(halt_repo) == 0
+    await add_rows(halt_repo, halt_event("confirmed", side="sell", size=0.1))
+    assert await _claim(halt_repo) == Decimal("0.6")
+
+
+async def test_spent_snapshot_cannot_confirm_an_operator_release(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Require a consecutive pair that has not already settled a different order."""
+    await _reserve(
+        halt_repo,
+        "waiting",
+        _sell(HALT_MARKET, "0.6"),
+        _Facts((("closed", {"basis": "operator"}),)),
+    )
+    await _observe(halt_repo, "1", age=timedelta(minutes=3), spent=True)
+    await _observe(halt_repo, "1", age=timedelta(minutes=2))
+    assert await _claim(halt_repo) == Decimal("0.6")
+    await _observe(halt_repo, "1", age=timedelta(minutes=1))
+    assert await _claim(halt_repo) == 0
+
+
+async def test_operator_close_keeps_an_unusable_terminal_total(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Treat an operator's 0.3 terminal statement for a 0.2 send as contradictory."""
+    await _reserve(
+        halt_repo,
+        "oversized",
+        _sell(HALT_MARKET, "0.2"),
+        _Facts(
+            (
+                ("unusable_report", None),
+                ("closed", {"basis": "operator", "venue": "terminal", "filled": "0.3"}),
+            )
+        ),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1))
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    assert [order.reported for order in orders] == [Decimal("0.3")]
+    assert await _claim(halt_repo) == Decimal("0.2")
+
+
+@pytest.mark.parametrize("low_first", [False, True])
+async def test_every_final_total_must_agree_with_the_venue_report(
+    halt_repo: SQLAlchemyRepository, low_first: bool
+) -> None:
+    """An explicit zero final contradicts an otherwise accounted positive fill in either order."""
+    partial = halt_event("conflict", side="sell", size=0.2, total=0.2)
+    high = halt_event("conflict", side="sell", size=0.4, total=0.6)
+    high.status = "filled"
+    low = halt_event("conflict", side="sell", event_type="order_terminal", total=0)
+    await add_rows(halt_repo, partial, *((low, high) if low_first else (high, low)))
+    await _reserve(halt_repo, "conflict", _sell(HALT_MARKET, "0.8"), _Facts((_REPORTED,)))
+    async with halt_repo.session() as session:
+        execution = (await ended_executions(session, HALT_WALLET, ["conflict"]))["conflict"]
+        terminal = WalletTerminal(datetime.now(UTC), Decimal("0.6"))
+        assert ended_evidence(terminal, execution) == "disagrees"
+        orders = await contradicted_orders(session)
+    assert [order.stated for order in orders] == [Decimal(0)]
+    assert await _claim(halt_repo) == Decimal("0.8")
+
+
 async def test_an_unreserved_order_claims_only_while_it_works(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
@@ -279,13 +402,13 @@ async def test_an_operator_release_never_claims_against_itself(
 
 
 async def test_contradicted_reservations_are_listed(halt_repo: SQLAlchemyRepository) -> None:
-    """List an open reservation whose fills contradict Kraken's report, and nothing else.
+    """List open and closed reservations whose fills contradict Kraken's report.
 
     Given: A sale Kraken reported at 0.1 whose fills show 0.6, a sale whose
         fills account for Kraken's 0.6, a sale reported without any event,
         and a closed contradicted sale.
     When: The contradiction scan runs.
-    Then: Only the open contradicted sale is listed, with both quantities.
+    Then: Both contradicted sales are listed with their quantities.
     """
     await add_rows(
         halt_repo,
@@ -312,7 +435,8 @@ async def test_contradicted_reservations_are_listed(halt_repo: SQLAlchemyReposit
     async with halt_repo.session() as session:
         listed = await contradicted_orders(session)
     assert listed == [
-        ContradictedOrder(HALT_WALLET, "contradicted", Decimal("0.1"), None, Decimal("0.6"))
+        ContradictedOrder(HALT_WALLET, "contradicted", Decimal("0.1"), None, Decimal("0.6")),
+        ContradictedOrder(HALT_WALLET, "closed", Decimal("0.1"), None, Decimal("0.6")),
     ]
 
 
@@ -357,11 +481,18 @@ async def test_ended_evidence_carries_the_catalog_lot_step(
                 )
             )
         await session.commit()
-    fill: VenueEvent = halt_event("ended", side="sell", size=0.4)
-    await add_rows(halt_repo, fill)
+    fill: VenueEvent = halt_event("ended", side="sell", size=0.4, total=0.4)
+    final = halt_event("ended", side="sell", size=0.2, total=0.6)
+    final.status = "filled"
+    terminal = halt_event(
+        "ended", side="sell", event_type="order_terminal", total=0.6000000000000001
+    )
+    await add_rows(halt_repo, fill, final, terminal)
     async with halt_repo.session() as session:
         evidence = await ended_executions(session, HALT_WALLET, ["ended"])
     assert evidence["ended"].step == step
+    report = WalletTerminal(now, Decimal("0.6"))
+    assert ended_evidence(report, evidence["ended"]) == ("accounted" if step else "disagrees")
 
 
 async def test_durable_execution_does_not_round_away_a_split_fill_shortfall(

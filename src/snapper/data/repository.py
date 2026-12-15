@@ -29521,12 +29521,32 @@ class SQLAlchemyRepository(Repository):
         that have not migrated to providing one.
         """
         async with self.session() as s:
+            await self._fence_live_wallet_execution_evidence(s, row)
             row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
             ve = VenueEvent(**row_with_defaults)
             s.add(ve)
             await s.commit()
             await s.refresh(ve)
             return ve.id
+
+    async def _fence_live_wallet_execution_evidence(
+        self, session: AsyncSession, row: VenueEventInsertRow
+    ) -> None:
+        """Serialize live Kraken fill evidence with reservation settlement and send claims.
+
+        SQLite serializes the event insert with the ledger's write transaction.
+        PostgreSQL uses the same wallet lock as the ledger. A send sees the
+        evidence committed before its claim, and later reads see new evidence.
+        """
+        wallet_id = row.get("wallet_public_id")
+        if (
+            wallet_id
+            and row.get("exchange") == ExchangeEnum.KRAKEN.value
+            and row.get("mode") == "live"
+            and row.get("event_type") in {"fill_observed", "order_terminal"}
+            and self.dialect_name == "postgresql"
+        ):
+            await self._acquire_execution_fence_lock(session, wallet_id)
 
     async def insert_venue_event_in_transaction(
         self, session: AsyncSession, row: VenueEventInsertRow
@@ -32425,6 +32445,7 @@ class SQLAlchemyRepository(Repository):
             )
         async with self.session() as s:
             await self._begin_order_terminal_transaction(s, client_order_id)
+            await self._fence_live_wallet_execution_evidence(s, row)
             existing = await s.execute(
                 select(VenueEvent.id)
                 .where(

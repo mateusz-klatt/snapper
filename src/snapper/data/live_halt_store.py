@@ -7,6 +7,7 @@ working order. Callers own the session and its transaction.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
@@ -40,6 +41,7 @@ from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import operator_releases
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
@@ -390,7 +392,7 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     because the position may not show them yet. An exit larger than the rest
     is deferred until the reservation closes. An operator close counts only
     once two complete snapshots after it agree, see
-    :func:`unconfirmed_releases`. An order
+    :func:`wallet_reservation_claims`. An order
     stored without a wallet reservation predates the wallet and claims while
     it works.
 
@@ -440,7 +442,8 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
         for client_id, instrument, quantity, detail in await session.execute(query)
         if native_base_asset(instrument) == base
     }
-    for reservation in await unconfirmed_releases(session, wallet):
+    contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
+    for reservation in (*contradicted.values(), *unconfirmed):
         terms = reservation.terms
         if (
             terms.side == scope.side
@@ -452,33 +455,27 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     return sum(claims.values(), Decimal(0))
 
 
-async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[WalletReservation]:
-    """Keep operator releases claimed until snapshots agree and evidence has no contradiction.
+async def wallet_reservation_claims(
+    session: AsyncSession, wallet_id: str
+) -> tuple[dict[str, WalletReservation], list[WalletReservation]]:
+    """Read full contradictory claims and operator releases still awaiting confirmation.
 
-    Args:
-        session: Caller-owned session.
-        wallet_id: Canonical public ID of the wallet.
-
-    Returns:
-        Released reservations that still claim their sent quantity.
+    Re-evaluate the evidence on every read so a fill that arrived during or
+    after a close restores the claim without rewriting the append-only ledger.
     """
+    conflicts = await contradicted_orders(session, wallet_id=wallet_id)
+    reservations = await LiveWalletStore(session, wallet_id).reservations_by_client(
+        [order.client_order_id for order in conflicts]
+    )
     releases = await operator_releases(session, wallet_id)
-    clients = [
-        item.client_id for item, confirmed in releases if confirmed and item.terminal is not None
-    ]
-    executions = await ended_executions(session, wallet_id, clients)
-    return [
-        item
-        for item, confirmed in releases
-        if not confirmed
-        or (
-            item.terminal is not None
-            and ended_evidence(
-                item.terminal, executions.get(item.client_id, OrderExecution(Decimal(0), None))
-            )
-            == "disagrees"
-        )
-    ]
+    return (
+        {client_id: replace(item, settled=False) for client_id, item in reservations.items()},
+        [
+            item
+            for item, confirmed in releases
+            if not confirmed and item.client_id not in reservations
+        ],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,54 +499,97 @@ class ContradictedOrder:
     shown: Decimal
 
 
-async def contradicted_orders(session: AsyncSession) -> list[ContradictedOrder]:
-    """List contradictory fills for open reservations and operator releases.
+async def contradicted_orders(
+    session: AsyncSession, *, wallet_id: str | None = None
+) -> list[ContradictedOrder]:
+    """Find contradictory execution evidence even after the reservation closed.
 
-    Args:
-        session: Caller-owned session.
-
-    Returns:
-        The contradicted orders, oldest report first.
+    The pager reads every wallet. Admission uses a wallet-scoped read and
+    honors that wallet's explicit account-lost overrides.
     """
-    closed = aliased(LiveWalletReservationFact)
-    rows = await session.scalars(
-        select(LiveWalletReservationFact)
-        .where(
-            LiveWalletReservationFact.fact == "terminal",
-            ~exists().where(
-                closed.wallet_id == LiveWalletReservationFact.wallet_id,
-                closed.client_id == LiveWalletReservationFact.client_id,
-                closed.fact == "closed",
-                func.coalesce(closed.detail["basis"].as_string(), "") != "operator",
-            ),
-        )
-        .order_by(LiveWalletReservationFact.recorded_at)
-    )
-    reported = list(rows)
+    rows = await _terminal_reports(session, wallet_id)
     ended: dict[tuple[str, str], OrderExecution] = {}
-    for wallet in {fact.wallet_id for fact in reported}:
-        clients = [fact.client_id for fact in reported if fact.wallet_id == wallet]
+    for wallet in {fact.wallet_id for fact, _ in rows}:
+        clients = [fact.client_id for fact, _ in rows if fact.wallet_id == wallet]
         found = await ended_executions(session, wallet, clients)
         ended |= {(wallet, client): execution for client, execution in found.items()}
-    contradicted: list[ContradictedOrder] = []
-    for fact in reported:
-        terminal = WalletTerminal(fact.recorded_at, _reported_quantity(fact))
-        execution = ended.get((fact.wallet_id, fact.client_id), OrderExecution(Decimal(0), None))
-        if ended_evidence(terminal, execution) == "disagrees":
-            contradicted.append(
-                ContradictedOrder(
-                    fact.wallet_id,
-                    fact.client_id,
-                    terminal.filled,
-                    execution.cumulative,
-                    (
-                        max(execution.executed, execution.floor)
-                        if execution.executed.is_finite()
-                        else execution.executed
+    contradicted: dict[tuple[str, str], ContradictedOrder] = {}
+    for fact, sent in rows:
+        key = (fact.wallet_id, fact.client_id)
+        execution = ended.get(key, OrderExecution(Decimal(0), None))
+        order = _contradiction(fact, sent, execution)
+        if order is not None:
+            contradicted.setdefault(key, order)
+    return list(contradicted.values())
+
+
+async def _terminal_reports(
+    session: AsyncSession, wallet_id: str | None
+) -> list[tuple[LiveWalletReservationFact, str | None]]:
+    """Read usable and unusable terminal reports, including old operator close evidence."""
+    fact = LiveWalletReservationFact
+    closed, started = aliased(fact), aliased(fact)
+    query = (
+        select(fact, started.detail["quantity"].as_string())
+        .outerjoin(
+            started,
+            and_(
+                started.wallet_id == fact.wallet_id,
+                started.client_id == fact.client_id,
+                started.fact == "started",
+            ),
+        )
+        .where(
+            or_(
+                fact.fact == "terminal",
+                and_(
+                    fact.detail["filled"].as_string().is_not(None),
+                    or_(
+                        fact.fact == "unusable_report",
+                        and_(fact.fact == "closed", fact.detail["basis"].as_string() == "operator"),
                     ),
-                )
+                ),
             )
-    return contradicted
+        )
+        .order_by(fact.recorded_at)
+    )
+    if wallet_id is not None:
+        query = query.where(
+            fact.wallet_id == wallet_id,
+            ~exists().where(
+                closed.wallet_id == fact.wallet_id,
+                closed.client_id == fact.client_id,
+                closed.fact == "closed",
+                closed.detail["basis"].as_string() == "operator",
+                closed.detail["venue"].as_string() == "account_unreachable",
+            ),
+        )
+    return [(fact, sent) for fact, sent in await session.execute(query)]
+
+
+def _contradiction(
+    fact: LiveWalletReservationFact, sent: str | None, execution: OrderExecution
+) -> ContradictedOrder | None:
+    """Recognize conflicting statements, excess executions and impossible terminal reports."""
+    terminal = WalletTerminal(fact.recorded_at, _reported_quantity(fact))
+    reported = terminal.filled
+    oversized = sent is not None and reported.is_finite() and reported > wallet_decimal(sent)
+    if not oversized and ended_evidence(terminal, execution) != "disagrees":
+        return None
+    try:
+        stated = execution.conflicting_total(reported) if reported.is_finite() else None
+    except InvalidOperation:
+        stated = None
+    shown = execution.executed
+    if shown.is_finite() and shown >= 0:
+        shown = max(shown, execution.floor)
+    return ContradictedOrder(
+        fact.wallet_id,
+        fact.client_id,
+        reported,
+        execution.cumulative if stated is None else stated,
+        shown,
+    )
 
 
 def _reported_quantity(fact: LiveWalletReservationFact) -> Decimal:
@@ -717,7 +757,11 @@ def _execution(events: Sequence[VenueEvent], step: Decimal | None = None) -> Ord
         if value is not None
     ]
     return OrderExecution(
-        executed, max(reported) if reported else None, max(shown, default=executed), step
+        executed,
+        max(reported) if reported else None,
+        max(shown, default=executed),
+        step,
+        tuple(reported),
     )
 
 

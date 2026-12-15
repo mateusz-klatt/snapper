@@ -15,6 +15,7 @@ from datetime import timedelta
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
 from sqlalchemy import exists
+from sqlalchemy import func
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -153,6 +154,26 @@ class LiveWalletStore:
                 ),
             )
         )
+        return await self._decode_reservations(rows.all())
+
+    async def reservations_by_client(
+        self, client_ids: Sequence[str]
+    ) -> dict[str, WalletReservation]:
+        """Load the selected reservations, including those with a close fact."""
+        if not client_ids:
+            return {}
+        rows = await self.session.scalars(
+            select(LiveWalletReservation).where(
+                LiveWalletReservation.wallet_id == self.wallet_id,
+                LiveWalletReservation.client_id.in_(client_ids),
+            )
+        )
+        return await self._decode_reservations(rows.all())
+
+    async def _decode_reservations(
+        self, rows: Sequence[LiveWalletReservation]
+    ) -> dict[str, WalletReservation]:
+        """Load each selected reservation's facts and reconstruct its state."""
         reserved = {row.client_id: row for row in rows}
         facts: dict[str, dict[str, LiveWalletReservationFact]] = {key: {} for key in reserved}
         for fact in await self.session.scalars(
@@ -422,9 +443,10 @@ async def operator_releases(
 ) -> list[tuple[WalletReservation, bool]]:
     """Load operator-released reservations with their account snapshot confirmation.
 
-    An operator close is confirmed only when the last two complete snapshots
-    of one account were both requested after the close and agree on the
-    order's position.
+    An ordinary release is confirmed by two consecutive unspent snapshots of
+    the account that sent the order, requested after the close and agreeing on
+    its position. Later observations cannot invalidate the pair. The explicit
+    account-lost override releases the claim without confirmation.
 
     Args:
         session: Caller-owned session.
@@ -434,7 +456,7 @@ async def operator_releases(
         Released reservations paired with whether their snapshots confirm the close.
     """
     closed = {
-        fact.client_id: fact.recorded_at
+        fact.client_id: fact
         for fact in await session.scalars(
             select(LiveWalletReservationFact).where(
                 LiveWalletReservationFact.wallet_id == wallet_id,
@@ -445,53 +467,87 @@ async def operator_releases(
     }
     if not closed:
         return []
-    facts: dict[str, dict[str, LiveWalletReservationFact]] = {}
-    for fact in await session.scalars(
-        select(LiveWalletReservationFact).where(
-            LiveWalletReservationFact.wallet_id == wallet_id,
-            LiveWalletReservationFact.client_id.in_(closed),
-        )
-    ):
-        facts.setdefault(fact.client_id, {})[fact.fact] = fact
-    pair = await _last_pair(session, wallet_id)
-    releases: list[tuple[WalletReservation, bool]] = []
-    for row in await session.scalars(
-        select(LiveWalletReservation).where(
-            LiveWalletReservation.wallet_id == wallet_id,
-            LiveWalletReservation.client_id.in_(closed),
-        )
-    ):
-        reservation = _reservation(row, facts[row.client_id])
-        at = closed[row.client_id]
-        confirmed = (
-            pair is not None
-            and min(snapshot.requested_at for snapshot in pair) > at
-            and pair[0].evidence.agrees(pair[1].evidence, reservation.terms)
-        )
-        releases.append((reservation, confirmed))
-    return releases
-
-
-async def _last_pair(
-    session: AsyncSession, wallet_id: str
-) -> tuple[WalletSnapshot, WalletSnapshot] | None:
-    """Read the last two reads of a wallet when both are complete and of one account."""
-    rows = (
-        await session.scalars(
-            select(LiveWalletObservation)
-            .where(LiveWalletObservation.wallet_id == wallet_id)
-            .order_by(LiveWalletObservation.id.desc())
-            .limit(2)
-        )
-    ).all()
-    snapshots = [
-        WalletSnapshot(row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence))
-        for row in rows
-        if row.account_id is not None and row.evidence is not None
+    reservations = await LiveWalletStore(session, wallet_id).reservations_by_client(list(closed))
+    ordinary = {
+        client_id: closed[client_id].recorded_at
+        for client_id in reservations
+        if (closed[client_id].detail or {}).get("venue") != "account_unreachable"
+    }
+    confirmed = await _confirmed_releases(session, wallet_id, reservations, ordinary)
+    return [
+        (reservation, client_id not in ordinary or client_id in confirmed)
+        for client_id, reservation in reservations.items()
     ]
-    if len(snapshots) < 2 or snapshots[0].account_id != snapshots[1].account_id:
+
+
+async def _confirmed_releases(
+    session: AsyncSession,
+    wallet_id: str,
+    reservations: dict[str, WalletReservation],
+    closed_at: dict[str, datetime],
+) -> set[str]:
+    """Recover confirmation from the append-only observation history."""
+    if not closed_at:
+        return set()
+    earliest = (
+        select(func.min(LiveWalletObservation.id))
+        .where(
+            LiveWalletObservation.wallet_id == wallet_id,
+            LiveWalletObservation.observed_at > min(closed_at.values()),
+        )
+        .scalar_subquery()
+    )
+    observations = await session.stream_scalars(
+        select(LiveWalletObservation)
+        .where(
+            LiveWalletObservation.wallet_id == wallet_id,
+            LiveWalletObservation.id >= earliest,
+        )
+        .order_by(LiveWalletObservation.id)
+    )
+    pending = set(closed_at)
+    previous = None
+    try:
+        async for row in observations:
+            current = _unused_snapshot(row)
+            if previous is not None and current is not None:
+                pending -= {
+                    client_id
+                    for client_id in pending
+                    if _release_confirmed(
+                        reservations[client_id], closed_at[client_id], previous, current
+                    )
+                }
+                if not pending:
+                    break
+            previous = current
+    finally:
+        await observations.close()
+    return closed_at.keys() - pending
+
+
+def _unused_snapshot(row: LiveWalletObservation) -> WalletSnapshot | None:
+    """Decode a complete snapshot that has not already closed a filled order."""
+    if row.spent or row.account_id is None or row.evidence is None:
         return None
-    return snapshots[0], snapshots[1]
+    return WalletSnapshot(
+        row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence)
+    )
+
+
+def _release_confirmed(
+    reservation: WalletReservation,
+    closed_at: datetime,
+    previous: WalletSnapshot,
+    current: WalletSnapshot,
+) -> bool:
+    """Check that the two adjacent reads of the sending account confirm the release."""
+    return (
+        previous.account_id == current.account_id
+        and (reservation.send is None or current.account_id == reservation.send.account_id)
+        and min(previous.requested_at, current.requested_at) > closed_at
+        and previous.evidence.agrees(current.evidence, reservation.terms)
+    )
 
 
 def _reservation(

@@ -213,6 +213,28 @@ async def test_booked_inventory_bounds_halt_and_cap_exemption(
         await commit_exemption(halt_repo, excess, refusal)
 
 
+@pytest.mark.parametrize("check", ["halt", "cap"])
+async def test_cash_eur_sale_cannot_reduce_wallet_exposure(
+    halt_repo: SQLAlchemyRepository, check: str
+) -> None:
+    """Refuse to treat selling EUR as a wallet reduction.
+
+    Given: A projected EUR-USD spot long of 30 and no siblings.
+    When: A spot sell of 10 seeks halt admission or a cap exemption.
+    Then: Both paths refuse it because the order spends settlement currency.
+    """
+    await seed_position(halt_repo, 30, market="EUR-USD")
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await stop(halt_repo)
+    sale = replace(_SELL, quantity=10)
+    if check == "halt":
+        assert await _refusal(halt_repo, sale) == LIVE_HALT_LATCHED
+    else:
+        refusal = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+            await commit_exemption(halt_repo, sale, refusal)
+
+
 async def test_unknown_fill_side_cannot_prove_inventory(halt_repo: SQLAlchemyRepository) -> None:
     """Prevent malformed fill evidence from being interpreted as a sale.
 

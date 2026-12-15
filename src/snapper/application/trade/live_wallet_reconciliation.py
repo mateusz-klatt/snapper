@@ -422,7 +422,12 @@ class KrakenWalletAdmission:
         if report.filled is None or report.filled > reservation.counted:
             if reservation.unusable_report_at is not None:
                 return False
-            store.record_fact(reservation.client_id, "unusable_report", recorded_at=received_at)
+            detail: JsonObject | None = (
+                None if report.filled is None else {"filled": str(report.filled)}
+            )
+            store.record_fact(
+                reservation.client_id, "unusable_report", detail, recorded_at=received_at
+            )
             return True
         store.record_fact(
             reservation.client_id,

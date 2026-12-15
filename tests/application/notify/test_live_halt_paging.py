@@ -394,10 +394,21 @@ async def test_loop_survives_a_failed_scan(
 
 
 @pytest.mark.parametrize(
-    ("reported", "shown"), [("0.1", "0.6"), ("NaN", "0.6"), ("0.1", "Infinity")]
+    "case",
+    [
+        ("0.1", "0.6", (), False),
+        ("NaN", "0.6", (), False),
+        ("0.1", "Infinity", (), False),
+        ("0.1", "-0.6", (), False),
+        ("0.6", "0.6", (0.0, 0.6), False),
+        ("0.6", "0.6", (0.6, 0.0), False),
+        ("0", "0.6", (), True),
+    ],
 )
 async def test_contradiction_pages_only_wallet_owners_and_resetters(
-    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, reported: str, shown: str
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str, tuple[float, ...], bool],
 ) -> None:
     """Page contradictory evidence immediately and keep it within its wallet scope.
 
@@ -405,6 +416,7 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
     When: The scanner runs twice before the settlement delay.
     Then: The affected wallet owner and the resetter each get one ERROR page.
     """
+    reported, shown, finals, closed = case
     emit = AsyncMock()
     scanner = _scanner(halt_repo, monkeypatch, emit)
     recipients = _USERS | {"other-wallet-owner": "other-operator"}
@@ -442,7 +454,22 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
                     detail={"filled": filled},
                 )
             )
+        if closed:
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id="contradicted",
+                    fact="closed",
+                    recorded_at=now,
+                    detail={"basis": "snapshot"},
+                )
+            )
         await session.commit()
+    for total in finals:
+        await add_rows(
+            halt_repo,
+            halt_event("contradicted", side="sell", event_type="order_terminal", total=total),
+        )
     await scanner.run_once()
     await scanner.run_once()
     rows: list[AlertEventInsertRow] = [call.args[0] for call in emit.await_args_list]
@@ -461,6 +488,8 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
         assert payload["client_order_id"] == "contradicted"
         assert payload["reported"] == reported
         assert payload["shown"] == shown
+        if finals:
+            assert float(str(payload["stated"])) == 0
         assert payload["severity"] == "ERROR"
         assert row["is_safety_critical"] is True
         assert row["priority"] == "high"

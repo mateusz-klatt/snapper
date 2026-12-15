@@ -91,6 +91,7 @@ _STEP = Decimal("0.00000001")
         ("0.3", "NaN", "0.3", _STEP, "disagrees"),
         ("0.3", "0.3", "Infinity", _STEP, "disagrees"),
         ("NaN", "0.3", "0.3", _STEP, "disagrees"),
+        ("0.3", "0.3", "1e100", _STEP, "disagrees"),
     ],
 )
 def test_durable_totals_are_compared_on_the_lot_step(

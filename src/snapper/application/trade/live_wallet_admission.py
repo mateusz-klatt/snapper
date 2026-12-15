@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -45,7 +44,7 @@ from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
-from snapper.data.live_halt_store import unconfirmed_releases
+from snapper.data.live_halt_store import wallet_reservation_claims
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
 from snapper.data.repository import Repository
@@ -69,6 +68,30 @@ class WalletSendRequest:
 
     client_id: str
     terms: WalletOrderTerms
+
+
+@dataclass(frozen=True)
+class _ReservationClaims:
+    """Reservations counted towards exposure and additional exit claims awaiting confirmation."""
+
+    counted: list[WalletReservation]
+    unconfirmed: list[WalletReservation]
+
+    def exits(self, evidence: WalletEvidence) -> list[WalletOrderTerms]:
+        """Return full exit claims from held reservations and unreserved open orders."""
+        return exit_claims(evidence, [*self.counted, *self.unconfirmed])
+
+
+async def _reservation_claims(
+    store: LiveWalletStore, reservations: dict[str, WalletReservation], candidate: str
+) -> _ReservationClaims:
+    """Apply late contradictions to the counted reservations, excluding the current order."""
+    contradicted, unconfirmed = await wallet_reservation_claims(store.session, store.wallet_id)
+    counted = reservations | contradicted
+    counted.pop(candidate, None)
+    return _ReservationClaims(
+        list(counted.values()), [item for item in unconfirmed if item.client_id != candidate]
+    )
 
 
 async def insert_wallet_admitted_command(
@@ -179,7 +202,8 @@ async def reserve_wallet_order(
     intent = terms.document()
     if episode is not None:
         intent["halt_episode_id"] = episode
-    upper_eur = await _require_exposure(repository, store, request, evidence, reservations.values())
+    claims = await _reservation_claims(store, reservations, client_id)
+    upper_eur = await _require_exposure(repository, store, request, evidence, claims)
     store.session.add(
         LiveWalletReservation(
             wallet_id=store.wallet_id,
@@ -225,20 +249,17 @@ async def claim_wallet_send(
     reservation = reservations.pop(client_id, None)
     if reservation is None or not reservation.terms.covers(terms):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
-    others = reservations.values()
     closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
     episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
-    claims = exit_claims(
-        snapshot.evidence, [*others, *await unconfirmed_releases(store.session, store.wallet_id)]
-    )
-    if closing and uncovered_quantity(snapshot.evidence, terms, claims):
+    claims = await _reservation_claims(store, reservations, client_id)
+    if closing and uncovered_quantity(snapshot.evidence, terms, claims.exits(snapshot.evidence)):
         held = not uncovered_quantity(snapshot.evidence, terms, [])
         raise LiveSubmitRefusalError(
             LIVE_HALT_REDUCTION_UNPROVEN
             if episode is not None and held
             else LIVE_WALLET_EXIT_NOT_COVERED
         )
-    await _require_exposure(repository, store, request, snapshot.evidence, others)
+    await _require_exposure(repository, store, request, snapshot.evidence, claims)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
         client_id,
@@ -257,7 +278,7 @@ async def _require_exposure(
     store: LiveWalletStore,
     request: WalletSendRequest,
     evidence: WalletEvidence,
-    reservations: Iterable[WalletReservation],
+    claims: _ReservationClaims,
 ) -> Decimal:
     """Admit an exit covered by held inventory, or an order whose total fits the cap.
 
@@ -274,12 +295,8 @@ async def _require_exposure(
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
-    others = list(reservations)
-    counted = pending_quantities(evidence, others)
-    claims = exit_claims(
-        evidence, [*others, *await unconfirmed_releases(store.session, store.wallet_id)]
-    )
-    covered = not uncovered_quantity(evidence, terms, claims)
+    counted = pending_quantities(evidence, claims.counted)
+    covered = not uncovered_quantity(evidence, terms, claims.exits(evidence))
     upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
     if covered:
         return upper_eur

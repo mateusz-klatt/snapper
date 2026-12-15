@@ -169,6 +169,7 @@ async def seed_position(
     *,
     leverage: int | None = None,
     exchange: OrderExchange = "kraken",
+    market: str = HALT_MARKET,
 ) -> None:
     """Open a live position through one order, its fill and the projected position.
 
@@ -177,6 +178,7 @@ async def seed_position(
         quantity: Signed position.
         leverage: Leverage of the opening order.
         exchange: Execution venue.
+        market: Native market symbol.
     """
     side = "buy" if quantity > 0 else "sell"
     opening = halt_order(
@@ -188,17 +190,19 @@ async def seed_position(
         leverage=leverage,
     )
     fill = halt_event("opening", side=side, size=abs(quantity), exchange=exchange)
+    opening.instrument = fill.instrument = market
     await add_rows(repository, opening, fill)
     now = datetime.now(UTC)
+    base, quote = market.split("-")
     symbol_id, session_id = str(uuid7()), str(uuid7())
     async with repository.session() as session:
         session.add_all(
             (
                 Symbol(
                     public_id=symbol_id,
-                    native_symbol=HALT_MARKET,
-                    base="BTC",
-                    quote="USD",
+                    native_symbol=market,
+                    base=base,
+                    quote=quote,
                     created_at=now,
                     timestamp=now,
                     session_id=session_id,

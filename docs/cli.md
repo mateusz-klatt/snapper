@@ -1343,10 +1343,11 @@ Errors are printed to stderr.
 
 Releases one reservation of a live Kraken wallet that Kraken's own evidence
 cannot settle. This happens when Kraken reports a finished order without an
-executed quantity, or acknowledged an order that it later lists nowhere. After
-the release the order no longer counts towards
-[`live_wallet_max_exposure_eur`](configuration.md#live-trading-interlock-kill-switch),
-so check the account at Kraken first.
+executed quantity, or acknowledged an order that it later lists nowhere.
+Even after release, contradictory evidence keeps the full claim under
+[`live_wallet_max_exposure_eur`](configuration.md#live-trading-interlock-kill-switch).
+An ordinary release keeps its exit claim until two consecutive, unused
+snapshots of the account that sent the order agree after the close.
 
 The operator must be an active user whose role has `configure:system`, which
 only `admin` has. The command reads Kraken under the wallet fence. It refuses
