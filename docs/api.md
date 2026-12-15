@@ -4926,7 +4926,7 @@ triage, manual venue resolution, attestation — is documented in
 | --- | --- | --- |
 | `GET /api/live-loss/status` | `stop:live_trading` | Array of wallet statuses |
 | `POST /api/live-loss/seal` | `reset:live_halt` | `wallet_public_id` (UUID), `reason` (1–256 characters) and `confirm_no_pending_withdrawals` set to `true` |
-| `POST /api/live-loss/confirm-funding` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id` (UUID) and nonempty `ledger_ids` array of pending Kraken ledger IDs |
+| `POST /api/live-loss/confirm-funding` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id` (UUID) and `ledger_ids` with 1–100 pending Kraken ledger IDs, each 1–64 characters |
 | `POST /api/live-loss/re-anchor` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id`, `confirm_no_pending_withdrawals` and `confirm_new_budget` both set to `true` |
 
 Writes require an active human administrator and CSRF validation for cookie
@@ -4943,8 +4943,12 @@ still show `breach: true` based on the priced inflows alone. Disputed fresh
 valuations must both support a breach. Only Kraken counts if local marks
 are stale. An invalid sample showing a possible or corroborated breach,
 or an unvalued incoming payment, blocks increased
-exposure and reset immediately. The halt latches if no valid sample follows
-within two minutes, even if the account was flat.
+exposure and reset immediately. If priced pending Earn credits could bring an
+apparent breach below the limit, the sample records a possible breach and the
+watch latches after two minutes without a valid recovery sample, even if the
+account was flat. Unpriced Earn credits provide zero cover. A breach
+that still reaches the limit after allowing for priced Earn credits can count
+toward the normal two-sample latch.
 
 Before seal or re-anchor, check Kraken for pending withdrawals. Both requests
 require `"confirm_no_pending_withdrawals": true`. Omitting the field or using
@@ -4952,10 +4956,13 @@ a string or number returns 422. A visible pending withdrawal, an unidentified
 latest attempt or missing ledger coverage returns 409. Re-anchoring requires
 a new sample. Each funding item includes a ledger-derived `proposed_eur`
 adjustment and its conservative `minimum_eur`. A credit awaiting a usable
-price reports `proposed_eur` as null and stays pending. Confirmation uses
+price reports both fields as null and stays pending. Confirmation uses
 the ledger units and stored prices for every selected entry. An unknown,
 duplicate or already confirmed ID, or a credit without a usable price,
-causes an atomic refusal and a `live-loss-funding-refused` control audit. The latch
+causes an atomic refusal and a `live-loss-funding-refused` control audit.
+An authenticated, validated funding request refused with HTTP 403 for
+insufficient permission or an inactive or delegated principal writes the
+same audit. The latch
 remains set until a separate owner reset passes the usual loss and order
 checks. See [Confirming ledger funding](operations.md#confirming-ledger-funding).
 
@@ -4976,6 +4983,13 @@ After review, a caller with reset permission can include the optional boolean
 `override_unresolved` set to `true`. The audit records the flag and unresolved
 command or venue order identities. Episode, mode and loss checks still apply. A stale
 sample or a loss at the limit returns HTTP 409 even with this override.
+
+A successful reset by an active human administrator closes any orphaned Kraken
+loss budget whose wallet is no longer live on that account. The
+`live-loss-orphan-closed` audit records the old anchor, last measurable loss,
+and any pending ledger IDs moved to baseline. Funding stays pending if a
+current anchor still guards the account. A replacement wallet needs a fresh
+seal in halted mode. See [Releasing the latch](operations.md#releasing-the-latch).
 
 The protection report remains pending or unknown until all exposed wallets
 have a successful venue inventory after the stop and protective outcomes are

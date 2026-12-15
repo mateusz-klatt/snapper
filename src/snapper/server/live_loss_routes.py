@@ -26,10 +26,13 @@ from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_loss_admin import LiveLossStatus
 from snapper.application.trade.live_loss_admin import LossAdminRequest
+from snapper.application.trade.live_loss_admin import audit_funding_refusal
 from snapper.application.trade.live_loss_admin import confirm_funding
 from snapper.application.trade.live_loss_admin import live_loss_status
 from snapper.application.trade.live_loss_admin import re_anchor
 from snapper.application.trade.live_loss_admin import seal_anchor
+from snapper.auth.dependencies import enforce_permission
+from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
@@ -44,6 +47,7 @@ router = APIRouter(prefix="/live-loss", tags=["live-loss"])
 
 _ReadPrincipal = Annotated[AuthPrincipal, Depends(require_permission(Permission.STOP_LIVE_TRADING))]
 _AdminPrincipal = Annotated[AuthPrincipal, Depends(require_permission(Permission.RESET_LIVE_HALT))]
+_FundingPrincipal = Annotated[AuthPrincipal, Depends(require_authentication)]
 _Repository = Annotated[Repository, Depends(get_repository_dependency)]
 
 
@@ -91,7 +95,41 @@ class LiveLossFundingRequest(_LossRequest):
     """Confirm the server-valued funding of pending Kraken ledger entries."""
 
     anchor_id: UUID = Field(strict=False, description="Anchor returned by the live loss status")
-    ledger_ids: list[str] = Field(description="Pending Kraken ledger IDs, each listed once")
+    ledger_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        min_length=1, max_length=100, description="Pending Kraken ledger IDs, each listed once"
+    )
+
+
+def _require_active_admin(principal: AuthPrincipal) -> None:
+    """Require an active human after enforcing the owner's permission."""
+    if not principal.is_active or principal.delegate_public_id is not None:
+        raise HTTPException(
+            403, detail="Only an active human administrator can change the loss budget"
+        )
+
+
+async def _authorize_funding(
+    repository: Repository,
+    request: LossAdminRequest,
+    body: LiveLossFundingRequest,
+    principal: AuthPrincipal,
+) -> None:
+    """Check the funding permission and commit authenticated refusals."""
+    try:
+        enforce_permission(principal, Permission.RESET_LIVE_HALT)
+        _require_active_admin(principal)
+    except HTTPException as exc:
+        await commit_live_halt_write(
+            repository,
+            partial(
+                audit_funding_refusal,
+                request=request,
+                ledger_ids=body.ledger_ids,
+                anchor_id=str(body.anchor_id),
+                error=LiveHaltRequestError("live_loss_human_only", str(exc.detail)),
+            ),
+        )
+        raise
 
 
 async def _run(
@@ -101,10 +139,6 @@ async def _run(
     principal: AuthPrincipal,
 ) -> LiveLossStatus:
     """Commit one admin action and translate its refusals."""
-    if not principal.is_active or principal.delegate_public_id is not None:
-        raise HTTPException(
-            403, detail="Only an active human administrator can change the loss budget"
-        )
     actor = LiveHaltActor("owner", principal.user_public_id or principal.username, "rest")
     request = LossAdminRequest(
         str(body.wallet_public_id),
@@ -113,6 +147,10 @@ async def _run(
         isinstance(body, LiveLossSealRequest) and body.confirm_no_pending_withdrawals,
     )
     try:
+        if isinstance(body, LiveLossFundingRequest):
+            await _authorize_funding(repository, request, body, principal)
+        else:
+            _require_active_admin(principal)
         return await commit_live_halt_write(repository, lambda session: action(session, request))
     except LiveHaltRequestError as exc:
         raise HTTPException(409, detail={"error_code": exc.code, "message": str(exc)}) from exc
@@ -172,7 +210,7 @@ async def seal_live_loss_anchor(
 async def confirm_live_loss_funding(
     body: LiveLossFundingRequest,
     repository: _Repository,
-    principal: _AdminPrincipal,
+    principal: _FundingPrincipal,
 ) -> LiveLossStatus:
     """Move the anchor by confirmed funding. The accumulated loss stays.
 

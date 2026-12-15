@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from uuid import UUID
 from uuid import uuid7
 
 from loguru import logger
@@ -29,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import BREACH_WINDOW
 from snapper.core.live_loss_risk import CLOCK_SKEW
+from snapper.core.live_loss_risk import LEDGER_OVERLAP
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_loss_risk import FundingClaim
 from snapper.core.live_loss_risk import effective_loss_limit
@@ -54,8 +56,6 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SEQUENCE: Final[str] = "live_loss"
 FUNDING_UNVALUED: Final[str] = "funding_unvalued"
-_SEEN_DEBIT_SAMPLES: Final[int] = 200
-"""More samples than the 30 minute ledger overlap holds, retakes included."""
 
 
 def _listed(value: object) -> list[object]:
@@ -322,16 +322,27 @@ async def current_anchors(session: AsyncSession) -> list[LiveLossAnchor]:
     Returns:
         Current anchors, retaining an active wallet when its sample evidence is missing.
     """
+    current, _ = await partition_anchors(session)
+    return current
+
+
+async def partition_anchors(
+    session: AsyncSession,
+) -> tuple[list[LiveLossAnchor], list[LiveLossAnchor]]:
+    """Split open budgets into current and orphaned budgets for an owner reset."""
     anchors = await open_anchors(session)
     active = set(await live_kraken_wallet_ids(session)) if anchors else set()
     current = []
+    orphaned = []
     for anchor in anchors:
         newest = await LiveLossStore(session, anchor.wallet_id).newest_sample()
         if anchor.wallet_id in active and (
             newest is None or newest.account_id == anchor.account_id
         ):
             current.append(anchor)
-    return current
+        else:
+            orphaned.append(anchor)
+    return current, orphaned
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,9 +498,13 @@ class LiveLossStore:
             sample_id: Public ID recorded with a funding entry.
 
         Returns:
-            The sample, or None when it is missing, invalid, on another
-            account or older than the sample that started the budget.
+            The sample, or None for a malformed ID or a missing, invalid,
+            out-of-account or pre-budget sample.
         """
+        try:
+            reference_id = str(UUID(sample_id))
+        except ValueError:
+            return None
         start = (
             select(LiveLossSample.id)
             .where(LiveLossSample.public_id == anchor.sample_id)
@@ -497,7 +512,7 @@ class LiveLossStore:
         )
         return await self.session.scalar(
             select(LiveLossSample).where(
-                LiveLossSample.public_id == sample_id,
+                LiveLossSample.public_id == reference_id,
                 LiveLossSample.wallet_id == self.wallet_id,
                 LiveLossSample.account_id == anchor.account_id,
                 LiveLossSample.valid,
@@ -508,21 +523,24 @@ class LiveLossStore:
     async def seen_earn_debits(self, sample: LiveLossSample) -> frozenset[str]:
         """Collect the Earn debits that walks had read by a sample's commit.
 
+        Keep the reference sample's own ledger evidence. Its walk follows
+        the balance read, but a debit it sees may already be reflected in the
+        balances. Keeping the debit pending when that ordering is unclear
+        avoids treating an unproven credit as equity.
+
         Args:
             sample: Reference sample.
 
         Returns:
-            Venue ledger IDs from that sample and the samples just before it.
+            Venue ledger IDs through that sample, within the ledger overlap.
         """
         rows = await self.session.scalars(
-            select(LiveLossSample.evidence)
-            .where(
+            select(LiveLossSample.evidence).where(
                 LiveLossSample.wallet_id == self.wallet_id,
                 LiveLossSample.account_id == sample.account_id,
                 LiveLossSample.id <= sample.id,
+                LiveLossSample.timestamp >= sample_read_window(sample)[0] - LEDGER_OVERLAP,
             )
-            .order_by(LiveLossSample.id.desc())
-            .limit(_SEEN_DEBIT_SAMPLES)
         )
         return frozenset(
             str(ledger_id)
@@ -759,6 +777,19 @@ class LiveLossStore:
         await self._revise_funding(
             row, clock, {"state": "confirmed", "confirmed_eur": str(confirmed_eur), "actor": actor}
         )
+
+    async def close_orphan_budget(
+        self, anchor: LiveLossAnchor, pending: Sequence[LiveLossFunding], clock: StoreClock
+    ) -> None:
+        """Close the anchor and preserve funding as baseline for a future seal.
+
+        The reset owns the writer lock. Keep each ledger ID current so an
+        overlapping walk cannot classify it again under the next budget.
+        """
+        require_clock(clock, anchor.timestamp)
+        anchor.known_to = max(clock.now, anchor.timestamp)
+        for row in pending:
+            await self._revise_funding(row, clock, {"state": "baseline"})
 
     async def release_credit(self, row: LiveLossFunding, clock: StoreClock) -> None:
         """Turn a pending Earn credit into baseline once a complete walk pairs it.

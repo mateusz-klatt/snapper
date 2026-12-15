@@ -91,8 +91,8 @@ class LossFundingStatus:
     detected_at: datetime
     proposed_eur: str | None
     """Ledger-derived anchor adjustment, or None for a credit still waiting for a price."""
-    minimum_eur: str
-    """Conservative signed adjustment, shown as zero while a credit waits for a price."""
+    minimum_eur: str | None
+    """Conservative signed adjustment, absent while a credit waits for a price."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,22 +239,10 @@ async def confirm_funding(
         amounts = await _checked_funding(work, anchor, pending, ledger_ids)
         equity = _adjusted_anchor(Decimal(anchor.equity_eur), amounts.values())
     except LiveHaltRequestError as exc:
-        audit: JsonObject = {
-            "reviewed_anchor_id": anchor_id,
-            "ledger_ids": list(ledger_ids),
-            "error": exc.code,
-            "message": str(exc),
-        }
         if work is None:
-            await reserve_live_halt_write(session)
-            audit_live_halt(
-                session,
-                "live-loss-funding-refused",
-                {"wallet_public_id": request.wallet_id, "reason": request.reason.strip(), **audit},
-                HaltWrite(request.actor, datetime.now(UTC), SequenceTracker()),
-            )
+            await audit_funding_refusal(session, request, ledger_ids, anchor_id, exc)
         else:
-            work.audit("live-loss-funding-refused", audit)
+            work.audit("live-loss-funding-refused", _funding_refusal(ledger_ids, anchor_id, exc))
         raise LiveHaltAuditedRefusalError(exc.code, str(exc)) from exc
     for ledger_id, amount in amounts.items():
         await work.store.confirm_funding(pending[ledger_id], amount, request.actor.name, work.clock)
@@ -269,6 +257,47 @@ async def confirm_funding(
         },
         {"confirmed": {ledger_id: str(amount) for ledger_id, amount in amounts.items()}},
     )
+
+
+async def audit_funding_refusal(
+    session: AsyncSession,
+    request: LossAdminRequest,
+    ledger_ids: Collection[str],
+    anchor_id: str,
+    error: LiveHaltRequestError,
+) -> None:
+    """Record a funding refusal before any action has loaded the account.
+
+    Args:
+        session: Caller-owned audit transaction.
+        request: Wallet, actor and reason.
+        ledger_ids: Ledger entries named in the refused request.
+        anchor_id: Anchor the caller reviewed.
+        error: Refusal code and message to record.
+    """
+    await reserve_live_halt_write(session)
+    audit_live_halt(
+        session,
+        "live-loss-funding-refused",
+        {
+            "wallet_public_id": request.wallet_id,
+            "reason": request.reason.strip(),
+            **_funding_refusal(ledger_ids, anchor_id, error),
+        },
+        HaltWrite(request.actor, datetime.now(UTC), SequenceTracker()),
+    )
+
+
+def _funding_refusal(
+    ledger_ids: Collection[str], anchor_id: str, error: LiveHaltRequestError
+) -> JsonObject:
+    """Build the evidence shared by authorization and funding validation refusals."""
+    return {
+        "reviewed_anchor_id": anchor_id,
+        "ledger_ids": list(ledger_ids),
+        "error": error.code,
+        "message": str(error),
+    }
 
 
 async def _checked_funding(
@@ -618,6 +647,7 @@ def _sample_status(sample: LiveLossSample | None, now: datetime) -> LossSampleSt
 
 def _funding_status(row: LiveLossFunding, amount: Decimal | None) -> LossFundingStatus:
     """Project one pending entry and its current ledger-derived adjustment."""
+    priced = None if amount is None else str(amount)
     return LossFundingStatus(
         ledger_id=row.ledger_id,
         entry_type=row.entry_type,
@@ -627,6 +657,6 @@ def _funding_status(row: LiveLossFunding, amount: Decimal | None) -> LossFunding
         fee=row.fee,
         ledger_time=row.ledger_time,
         detected_at=row.detected_at,
-        proposed_eur=None if amount is None else str(amount),
-        minimum_eur="0" if amount is None else str(amount),
+        proposed_eur=priced,
+        minimum_eur=priced,
     )

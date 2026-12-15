@@ -10,6 +10,7 @@ import json
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import asdict
+from dataclasses import dataclass
 from functools import partial
 from typing import Annotated
 
@@ -17,11 +18,13 @@ import typer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltAuditedRefusalError
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_loss_admin import LiveLossStatus
 from snapper.application.trade.live_loss_admin import LossAdminRequest
+from snapper.application.trade.live_loss_admin import audit_funding_refusal
 from snapper.application.trade.live_loss_admin import confirm_funding
 from snapper.application.trade.live_loss_admin import live_loss_status
 from snapper.application.trade.live_loss_admin import re_anchor
@@ -53,6 +56,17 @@ _Settled = Annotated[
 _Anchor = Annotated[str, typer.Option(help="Anchor id shown by the status")]
 
 type _Action = Callable[[AsyncSession, LossAdminRequest], Awaitable[LiveLossStatus]]
+type _AuditRefusal = Callable[
+    [AsyncSession, LossAdminRequest, LiveHaltRequestError], Awaitable[None]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _ChangeOptions:
+    """Settlement and refusal handling for one CLI action."""
+
+    settled: bool = False
+    audit_refusal: _AuditRefusal | None = None
 
 
 def _run(read: Callable[[Repository], Awaitable[list[LiveLossStatus]]]) -> None:
@@ -77,7 +91,7 @@ def _run(read: Callable[[Repository], Awaitable[list[LiveLossStatus]]]) -> None:
 
 
 def _change(
-    action: _Action, wallet: str, reason: str, operator: str, *, settled: bool = False
+    action: _Action, wallet: str, reason: str, operator: str, options: _ChangeOptions
 ) -> None:
     """Authorize the operator and commit one action in the same transaction."""
     wallet_id = parse_public_id(wallet.strip())
@@ -87,13 +101,19 @@ def _change(
     async def act(session: AsyncSession) -> LiveLossStatus:
         """Resolve the operator under the writer lock, then act."""
         await reserve_live_halt_write(session)
-        user = await resolve_active_user(session, operator.strip(), lock=True)
+        name = operator.strip()
+        user = await resolve_active_user(session, name, lock=True)
+        actor = LiveHaltActor("operator", name if user is None else user.public_id, "cli")
+        request = LossAdminRequest(wallet_id, reason, actor, options.settled)
         if user is None or not _may_reset(user.role):
-            raise LiveHaltRequestError(
+            error = LiveHaltRequestError(
                 "live_loss_human_only", "The operator must be an active administrator"
             )
-        actor = LiveHaltActor("operator", user.public_id, "cli")
-        return await action(session, LossAdminRequest(wallet_id, reason, actor, settled))
+            if options.audit_refusal is not None:
+                await options.audit_refusal(session, request, error)
+                raise LiveHaltAuditedRefusalError(error.code, str(error))
+            raise error
+        return await action(session, request)
 
     async def commit(repository: Repository) -> list[LiveLossStatus]:
         """Commit the action and return its status as a list."""
@@ -135,7 +155,7 @@ def seal(wallet: _Wallet, reason: _Reason, operator: _Operator, settled: _Settle
         operator: Public id or username of an admin.
         settled: No pending withdrawals, as verified by the operator.
     """
-    _change(seal_anchor, wallet, reason, operator, settled=settled)
+    _change(seal_anchor, wallet, reason, operator, _ChangeOptions(settled=settled))
 
 
 @live_loss_app.command("confirm-funding")
@@ -155,8 +175,16 @@ def confirm(
         anchor_id: Anchor id shown by the status.
         ledger_id: Reviewed pending Kraken ledger IDs.
     """
-    action = partial(confirm_funding, ledger_ids=ledger_id, anchor_id=anchor_id.strip())
-    _change(action, wallet, reason, operator)
+    reviewed = anchor_id.strip()
+    action = partial(confirm_funding, ledger_ids=ledger_id, anchor_id=reviewed)
+
+    async def audit(
+        session: AsyncSession, request: LossAdminRequest, error: LiveHaltRequestError
+    ) -> None:
+        """Record why the operator could not confirm the requested IDs."""
+        await audit_funding_refusal(session, request, ledger_id, reviewed, error)
+
+    _change(action, wallet, reason, operator, _ChangeOptions(audit_refusal=audit))
 
 
 @live_loss_app.command(
@@ -195,5 +223,5 @@ def replace_anchor(ctx: typer.Context) -> None:
         args.wallet,
         args.reason,
         args.operator,
-        settled=args.confirm_no_pending_withdrawals,
+        _ChangeOptions(settled=args.confirm_no_pending_withdrawals),
     )

@@ -1307,12 +1307,12 @@ async def test_unmatched_staking_cannot_cover_loss(
 ) -> None:
     """Require a real reference and matching quantities to discharge a credit.
 
-    Given a debit of at least 50 EUR including trading losses,
+    Given a 50 EUR loss even if the credit is treated as internal,
     When a staking credit lacks a reference or exceeds its debit,
-    Then the credit stays pending and the possible loss remains armed for the watch deadline.
+    Then the credit stays pending and the second breach latches the halt.
     """
-    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
-    cost = _entry("cost", "fee", str(D(amount) - 80), str(20 + D(amount)))
+    await seed_loss_anchor(halt_repo, HALT_WALLET, "150", age=90)
+    cost = _entry("cost", "fee", str(D(amount) - 130), str(20 + D(amount)))
     debit = replace(
         _entry("out", "transfer", f"-{amount}", "20"), subtype="spottostaking", refid=refid
     )
@@ -1324,10 +1324,10 @@ async def test_unmatched_staking_cannot_cover_loss(
         reading=AccountReading({"EUR": D(20), "EUR.S": D(80)}, D(100), D(0), False),
         marks={"EUR.S": AssetMark(D(1))},
     )
-    assert await _record(halt_repo, seen) == "uncertain"
-    assert await _record(halt_repo, seen) == "uncertain"
-    assert not (await _state(halt_repo)).latched
-    assert (await _last(halt_repo)).loss_eur == "80"
+    assert await _record(halt_repo, seen) == "breach"
+    assert await _record(halt_repo, seen) == "latched"
+    assert (await _state(halt_repo)).latched
+    assert (await _last(halt_repo)).loss_eur == "130"
 
 
 def test_empty_trade_reference_is_absent() -> None:
@@ -1681,7 +1681,9 @@ async def test_complete_walk_pairs_credits_left_by_an_incomplete_one(
     assert seen.ledger
     partial_walk = replace(seen, ledger=replace(seen.ledger, complete=False))
     assert await _record(halt_repo, partial_walk) == "uncertain"
+    assert await _record(halt_repo, partial_walk) == "uncertain"
     assert await _pending_ids(halt_repo) == ["home", "in"]
+    assert not (await _state(halt_repo)).latched
     if not reference:
         async with halt_repo.session() as session:
             await session.execute(
@@ -1694,6 +1696,87 @@ async def test_complete_walk_pairs_credits_left_by_an_incomplete_one(
     assert await _record(halt_repo, complete) == ("valid" if reference else "uncertain")
     assert await _pending_ids(halt_repo) == ([] if reference else ["home", "in"])
     assert (await _last(halt_repo)).loss_eur == ("0" if reference else "120")
+
+
+async def test_unpriced_earn_credit_cannot_defer_breach(halt_repo: SQLAlchemyRepository) -> None:
+    """Prove a loss independently of unpriced Earn funding.
+
+    Given a pending Earn credit that has no EUR mark,
+    When the observed loss reaches the limit twice without deducting that credit,
+    Then the second breach latches and the credit remains pending.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    credit = _earn("unpriced", ("BTC", "1", "1"), ("A", "deallocation"), datetime.now(UTC))
+    for age, expected in ((4, "breach"), (0, "latched")):
+        assert await _record(halt_repo, _seen("50", credit, age=age)) == expected
+    assert await _pending_ids(halt_repo) == ["unpriced"]
+    row = await _last(halt_repo)
+    assert row.invalid_reason == "funding_unvalued" and row.loss_eur == "50"
+
+
+async def test_null_earn_reference_skips_budget_lookup(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep legacy funding pending without passing a missing ID to SQL.
+
+    Given an Earn credit with no reference sample,
+    When the sampler completes a walk that sees the credit,
+    Then it stores the sample and leaves the credit pending without querying for a reference.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    credit = _earn("legacy", ("EUR", "20", "100"), ("A", "deallocation"), datetime.now(UTC))
+    pending = loss_funding(HALT_WALLET)
+    pending.ledger_id, pending.entry_type, pending.subtype = "legacy", "earn", "deallocation"
+    async with halt_repo.session() as session:
+        session.add(pending)
+        await session.commit()
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(LiveLossStore, "budget_reference", lookup)
+    assert await _record(halt_repo, _seen("100", credit)) == "valid"
+    lookup.assert_not_awaited()
+    assert await _pending_ids(halt_repo) == ["legacy"]
+
+
+@pytest.mark.parametrize("sample_id", ["", "invalid"])
+async def test_budget_reference_rejects_invalid_id(sample_id: str) -> None:
+    """Validate persisted IDs before a native UUID column can see them.
+
+    Given a malformed reference,
+    When the funding store resolves it,
+    Then it returns no sample without querying.
+    """
+    sample = loss_sample(HALT_WALLET)
+    session = MagicMock(spec=AsyncSession)
+    assert (
+        await LiveLossStore(session, HALT_WALLET).budget_reference(loss_anchor(sample), sample_id)
+        is None
+    )
+    session.scalar.assert_not_awaited()
+
+
+async def test_seen_debits_cover_the_ledger_overlap(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep debit evidence throughout the overlap even at the fast retake cadence.
+
+    Given more than 200 samples within the ledger overlap,
+    When a reference loads debit IDs a prior walk had seen,
+    Then it retains evidence inside the overlap and drops older evidence.
+    """
+    reference = loss_sample(HALT_WALLET, age=60)
+    samples = [loss_sample(HALT_WALLET) for _ in range(451)]
+    for index, sample in enumerate(samples):
+        sample.timestamp = sample.requested_at = reference.requested_at - timedelta(
+            seconds=4 * (451 - index)
+        )
+    samples[0].timestamp -= timedelta(seconds=10)
+    samples[0].requested_at = samples[0].timestamp
+    samples[0].evidence = {"earn_debits": ["too-old"]}
+    samples[1].evidence = {"earn_debits": ["overlap-edge"]}
+    async with halt_repo.session() as session:
+        session.add_all([*samples, reference])
+        await session.flush()
+        assert await LiveLossStore(session, HALT_WALLET).seen_earn_debits(reference) == {
+            "overlap-edge"
+        }
 
 
 async def test_skewed_funding_version_keeps_the_sample(halt_repo: SQLAlchemyRepository) -> None:

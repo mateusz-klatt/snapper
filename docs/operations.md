@@ -1672,8 +1672,9 @@ requires fresh marks for all pending orders. FX must always be fresh.
 
 Treat this as a cumulative loss budget for a dedicated Kraken account.
 A 50 EUR loss on a 100 EUR anchor reaches the default limit. A recovery in
-market value can reduce the measured loss. Restarting, rotating a key on
-the same account or releasing the halt leaves the anchor in place.
+market value can reduce the measured loss. Restarting and rotating a key on
+the same account preserve the anchor. Releasing the halt preserves each
+anchor whose wallet still guards the account.
 
 Use one live wallet per Kraken account. If wallet reconciliation assigns the
 account to another wallet, or another wallet holds an open loss anchor for
@@ -1789,17 +1790,22 @@ the sample's start and its commit, each widened by five seconds of clock
 skew, at which every walked balance equals the sample. Clock skew therefore
 neither admits an earlier debit nor drops a later move. A round trip back to
 the same balances within those few seconds stays pending.
-An Earn debit that any walk had read by the reference sample's commit never
-pairs, and neither does a leg that shares its posting time with another entry
-inside those bounds. Both stay pending.
+Keep seen debit IDs throughout the 30-minute ledger overlap, with allowance
+for clock skew. A debit read by the reference sample's own ledger walk stays
+ineligible because it may already be reflected in the reference balances.
+A leg that shares its posting time with another entry inside the read
+bounds also stays pending.
 An incomplete walk cannot prove a move, so its Earn credits are stored as
 pending. Each pass advances an unfinished walk or checks for evidence of
 pending Earn moves, even when balances have returned to their prior values.
 A complete walk reviews each credit against the valid sample recorded when
 it was detected, never one older than the budget, and returns proven internal
-credits to baseline. An apparent breach while an Earn credit is pending
-blocks new exposure and starts or preserves the two-minute deadline. It
-cannot count as one of the two samples that latch immediately.
+credits to baseline. A legacy credit without a reference stays pending for
+owner review. An apparent breach defers to the two-minute watch only when
+allowing for the priced pending Earn credits would put the loss below the
+limit. Otherwise it counts toward the normal two-sample latch. Unpriced
+Earn credits provide zero cover. A complete walk can lack the evidence
+needed to prove a pair, so walk completeness alone does not decide the latch.
 A walk is complete only at a short page and with at least as many distinct
 entries as Kraken's reported `count`. Otherwise it starts over and coverage
 does not advance.
@@ -1849,6 +1855,7 @@ you select. Snapper computes signed EUR adjustments from Kraken ledger units
 and stored prices. For a non-EUR credit it retains the highest fresh valuation
 since detection, even from an invalid sample. If a selected credit has no
 usable price, it stays pending and the whole confirmation is refused.
+Both `proposed_eur` and `minimum_eur` are null until a price is available.
 Restore pricing and retry with the current anchor ID.
 
 A withdrawal or transfer out can reduce the anchor only when it was posted
@@ -1904,7 +1911,9 @@ anchor. Do not remove history to force a downgrade.
 3. Verify the new anchor and the `live-loss-funding` control audit. It records
     the owner, reason, ledger IDs, adjustments and both anchor versions. A
     refused confirmation, including an unknown or already confirmed ID,
-    writes `live-loss-funding-refused`. The budget start and latch state stay
+    writes `live-loss-funding-refused`. CLI operator authorization refusals
+    and REST funding authorization refusals with a validated request also
+    write this audit. The budget start and latch state stay
     in effect.
     Wait for a new valid sample and reconcile the reported loss. Resolve any
     remaining disagreement between Kraken and local holdings first. If the loss
@@ -2129,8 +2138,19 @@ A breach, possible breach or unvalued credit since the last valid sample below
 the limit also refuses reset with `live_loss_limit_reached`, even after a
 confirmation or a higher limit brings the measured loss below it. Wait for the
 next valid sample. Otherwise the watch would latch again on the same deadline.
-`override_unresolved` cannot bypass this check. Reset preserves the anchor
-and leaves the mode halted. Only a reviewed `re-anchor` with a reason,
-the current anchor ID and explicit confirmation grants a new loss budget.
-It requires the same halted, settled state as sealing. Review the
-[loss commands](cli.md#live-loss) before taking that action.
+`override_unresolved` cannot bypass this check. Reset preserves current anchors
+and leaves the mode halted. A reviewed `re-anchor` with a reason, the current
+anchor ID and explicit confirmation starts a new budget for a current wallet.
+It requires the same halted, settled state as sealing.
+
+An anchor stays open when its wallet is deactivated or identified on a
+different Kraken account. It blocks other wallets from starting a budget on
+the original account until an active human administrator resets the halt.
+Review the old account and record the reason in the reset. A successful reset
+closes orphaned budgets and keeps their history. The `live-loss-orphan-closed`
+audit records the prior anchor, its last measurable loss, and the ledger IDs
+recorded as baseline. Baseline entries retain their IDs so the next ledger
+walk cannot count them twice. Pending funding stays with the account if a
+current anchor still guards it. After closure, the replacement wallet must
+pass the normal fresh-sample, settlement and seal checks before it receives a
+new budget. See the [loss commands](cli.md#live-loss).

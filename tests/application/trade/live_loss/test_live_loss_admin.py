@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_halt import LiveHaltRequestError
+from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_halt import reset_live_halt
@@ -36,6 +37,7 @@ from snapper.application.trade.live_loss_admin import seal_anchor
 from snapper.application.trade.live_loss_admin import wallet_loss_status
 from snapper.application.trade.live_loss_sampler import store_observation
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.auth.dependencies import get_current_user
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
@@ -76,6 +78,7 @@ from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_loss import loss_funding
 from tests.helpers.live_loss import loss_sample
+from tests.helpers.live_loss import seed_loss_anchor
 
 
 def _request(case: WalletCase) -> LossAdminRequest:
@@ -358,12 +361,13 @@ async def test_only_humans_write(
     When a budget changes,
     Then refuse every write.
     """
+    reviewed = str(uuid7())
     async with _client(halt_repo, principal) as client:
         if principal is None or principal.role != UserRole.ADMIN:
             assert (await client.get("status")).status_code == (401 if principal is None else 403)
         for path, fields in (
             ("seal", {"confirm_no_pending_withdrawals": True}),
-            ("confirm-funding", {"ledger_ids": ["d"], "anchor_id": str(uuid7())}),
+            ("confirm-funding", {"ledger_ids": ["d"], "anchor_id": reviewed}),
             (
                 "re-anchor",
                 {
@@ -377,6 +381,37 @@ async def test_only_humans_write(
                 path, json={"wallet_public_id": HALT_WALLET, "reason": "audit", **fields}
             )
             assert response.status_code == (401 if principal is None else 403)
+    async with halt_repo.session() as session:
+        rows = (await session.scalars(select(Control))).all()
+    if principal is None:
+        assert not rows
+    else:
+        (audit,) = rows
+        assert audit.message_type == "live-loss-funding-refused"
+        assert audit.transport == "rest" and audit.outcome == "error"
+        payload = json.loads(audit.payload or "{}")
+        assert payload["actor"] == principal.user_public_id
+        assert payload["reviewed_anchor_id"] == reviewed and payload["ledger_ids"] == ["d"]
+
+
+@pytest.mark.parametrize("ids", [[], [""], ["x" * 65], ["x"] * 101])
+async def test_rest_funding_id_limits(halt_repo: SQLAlchemyRepository, ids: list[str]) -> None:
+    """Reject malformed funding requests at the API boundary.
+
+    Given missing or oversized ledger IDs,
+    When the owner submits a confirmation,
+    Then REST returns a validation error before the funding action runs.
+    """
+    payload = {
+        "wallet_public_id": HALT_WALLET,
+        "reason": "review",
+        "anchor_id": str(uuid7()),
+        "ledger_ids": ids,
+    }
+    async with _client(halt_repo, _OWNER) as client:
+        response = await client.post("confirm-funding", json=payload)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][:2] == ["body", "ledger_ids"]
 
 
 async def test_browser_and_unavailable_database(
@@ -472,6 +507,157 @@ async def test_rotation_and_changed_account(wallet_case: WalletCase) -> None:
         await session.commit()
     assert (await _status(case)).exposure_block == "live_loss_anchor_missing"
     assert not (await _reset(case.primary, episode)).latched
+
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_owner_reset_closes_orphaned_budget(wallet_case: WalletCase, moved: bool) -> None:
+    """The owner can explicitly close the old budget through the halt reset.
+
+    Given an account with losses and pending funding whose wallet stops using it,
+    When the owner resets the halt and then seals the replacement wallet,
+    Then the former budget is closed with an audit and ledger IDs remain accounted for.
+    """
+    case = wallet_case
+    await case.set_value("live_trading_mode", "halted")
+    old_wallet = case.credential.wallet_public_id
+    latest = _seen("40")
+    funding = loss_funding(old_wallet, "20")
+    assert await _record(case.primary, latest, case.credential) == "breach"
+    async with case.primary.session() as session:
+        session.add(funding)
+        if moved:
+            sample = loss_sample(old_wallet)
+            sample.account_id = ACCOUNT_B
+            session.add(sample)
+        else:
+            await session.execute(
+                update(WalletCredential)
+                .where(WalletCredential.public_id == case.credential.public_id)
+                .values(known_to=datetime.now(UTC))
+            )
+        await session.commit()
+    replacement = await _add_wallet(case.primary, "replacement")
+    await KrakenWalletAdmission(case.primary, case.client, replacement).refresh()
+    entry = _entry(funding.ledger_id, amount="20", balance="40")
+    seen = _seen("40", entry)
+    assert await _record(case.primary, seen, replacement) == "invalid"
+    episode = (await _latch(case.primary)).state.episode_id
+    with pytest.raises(LiveHaltRequestError, match="Only the owner"):
+        await _reset(case.primary, episode, SYSTEM_ACTOR)
+    assert await _record(case.primary, seen, replacement) == "invalid"
+    assert not (await _reset(case.primary, episode)).latched
+    assert await _record(case.primary, _seen("40", entry), replacement) == "valid"
+    request = replace(_request(case), wallet_id=replacement.wallet_public_id)
+    sealed = await commit_live_halt_write(case.primary, partial(seal_anchor, request=request))
+    assert sealed.anchor is not None and sealed.anchor.equity_eur == "40"
+    assert sealed.loss_eur == "0" and not sealed.pending_funding
+    async with case.primary.session() as session:
+        old = await session.scalar(
+            select(LiveLossAnchor).where(LiveLossAnchor.wallet_id == old_wallet)
+        )
+        audit = await session.scalar(
+            select(Control).where(Control.message_type == "live-loss-orphan-closed")
+        )
+        revisions = (
+            await session.scalars(
+                select(LiveLossFunding)
+                .where(LiveLossFunding.ledger_id == funding.ledger_id)
+                .order_by(LiveLossFunding.id)
+            )
+        ).all()
+    assert old is not None and old.known_to.year < 9999
+    assert [row.state for row in revisions] == ["pending", "baseline"]
+    assert audit is not None and audit.outcome == "ok"
+    payload = json.loads(audit.payload or "{}")
+    assert payload["episode_id"] == episode and payload["reason"] == "Reviewed"
+    assert payload["actor"] == OWNER_ACTOR.name
+    assert payload["anchor_id"] == old.anchor_id and payload["loss_eur"] == "80"
+    assert payload["ledger_ids"] == [funding.ledger_id]
+
+
+async def test_owner_reset_preserves_funding_for_a_current_budget(wallet_case: WalletCase) -> None:
+    """Keep account-wide pending entries when a legacy orphan shares the account.
+
+    Given a current anchor and an orphaned anchor for the same account,
+    When the owner resets the halt,
+    Then only the orphan closes and the funding remains pending for the current anchor.
+    """
+    case = wallet_case
+    await case.set_value("live_trading_mode", "halted")
+    orphan = await seed_loss_anchor(case.primary, str(uuid7()))
+    pending = loss_funding(orphan.wallet_id, "20")
+    async with case.primary.session() as session:
+        session.add(pending)
+        await session.commit()
+    before = await _status(case)
+    episode = (await _latch(case.primary)).state.episode_id
+    assert not (await _reset(case.primary, episode)).latched
+    after = await _status(case)
+    assert after.anchor == before.anchor
+    assert after.pending_funding == before.pending_funding and after.pending_funding
+    async with case.primary.session() as session:
+        assert await LiveLossStore(session, orphan.wallet_id).anchor(ACCOUNT_A) is None
+
+
+async def test_owner_reset_rolls_back_a_budget_ahead_of_its_clock(wallet_case: WalletCase) -> None:
+    """Roll back every reset write if an orphan cannot be versioned safely.
+
+    Given an orphan with unpriced funding and a funding revision ahead of the reset host,
+    When the owner resets before and after the host clock catches up,
+    Then the first attempt retains both the budget and latch, and the retry audits unknown loss.
+    """
+    case = wallet_case
+    await case.set_value("live_trading_mode", "halted")
+    orphan = await seed_loss_anchor(case.primary, str(uuid7()), account_id=ACCOUNT_B)
+    pending = loss_funding(orphan.wallet_id, "1", asset="NEW")
+    pending.account_id = ACCOUNT_B
+    pending.timestamp += timedelta(seconds=60)
+    async with case.primary.session() as session:
+        session.add(pending)
+        await session.commit()
+    episode = (await _latch(case.primary)).state.episode_id
+    async with case.primary.session() as session:
+        store = LiveLossStore(session, orphan.wallet_id)
+        with pytest.raises(LiveHaltStateError, match="ahead of this host"):
+            await _reset(case.primary, episode)
+        assert (await _state(case.primary)).latched
+        assert await store.anchor(ACCOUNT_B) is not None
+        await session.execute(
+            update(LiveLossFunding)
+            .where(LiveLossFunding.id == pending.id)
+            .values(timestamp=pending.detected_at)
+        )
+        await session.commit()
+    assert not (await _reset(case.primary, episode)).latched
+    async with case.primary.session() as session:
+        audit = await session.scalar(
+            select(Control).where(Control.message_type == "live-loss-orphan-closed")
+        )
+    assert audit is not None and json.loads(audit.payload or "{}")["loss_eur"] is None
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_null_earn_reference_keeps_pending_funding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the nullable reference against the native PostgreSQL UUID column.
+
+    Given a legacy pending Earn credit with a NULL sample reference,
+    When the sampler sees that credit in a complete ledger walk,
+    Then the transaction commits and the credit remains pending.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        wallet = case.credential.wallet_public_id
+        pending = loss_funding(wallet)
+        pending.ledger_id, pending.entry_type, pending.subtype = "legacy", "earn", "deallocation"
+        async with case.primary.session() as session:
+            session.add(pending)
+            await session.commit()
+        entry = replace(_entry("legacy", "earn", "20", "100"), subtype="deallocation")
+        assert await _record(case.primary, _seen("100", entry), case.credential) == "valid"
+        status = await _status(case)
+        assert [row.ledger_id for row in status.pending_funding] == ["legacy"]
+        assert status.loss_eur == "20"
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
@@ -603,6 +789,11 @@ async def test_unpriced_deposit_stays_pending(wallet_case: WalletCase) -> None:
         await session.commit()
     status = await _status(case)
     assert status.anchor
+    async with _client(case.primary, _OWNER) as client:
+        response = await client.get("status")
+    assert response.status_code == 200
+    (pending,) = response.json()[0]["pending_funding"]
+    assert pending["proposed_eur"] is None and pending["minimum_eur"] is None
     with pytest.raises(LiveHaltRequestError):
         await commit_live_halt_write(
             case.primary,
@@ -978,7 +1169,7 @@ async def test_pre_detection_price_cannot_value_new_credit(wallet_case: WalletCa
     )
     assert await _record(case.primary, seen, case.credential) == "invalid"
     status = await _status(case)
-    assert status.loss_eur is None and status.pending_funding[0].minimum_eur == "0"
+    assert status.loss_eur is None and status.pending_funding[0].minimum_eur is None
 
 
 _LONG_EQUITY = "10367.0028047347051767094214270204842"

@@ -125,6 +125,8 @@ async def reset_live_trading(
     Returns:
         The committed released latch state.
     """
+    if not principal.is_active or principal.delegate_public_id is not None:
+        raise HTTPException(403, detail="Only an active human administrator can reset the halt")
     try:
         return await commit_live_halt_write(
             repository,

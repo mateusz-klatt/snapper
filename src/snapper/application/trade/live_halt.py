@@ -37,6 +37,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_halt_protection import unresolved_halt_orders
+from snapper.application.trade.live_loss_reset import close_orphan_loss_budgets
 from snapper.application.trade.live_loss_reset import live_loss_reset_refusal
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
@@ -45,6 +46,9 @@ from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
 from snapper.core.live_halt_risk import LiveHaltActorKind
 from snapper.core.live_halt_risk import LiveHaltTransport
 from snapper.data.live_halt_store import open_latch_versions
+from snapper.data.live_loss_store import LiveLossClockError
+from snapper.data.live_loss_store import StoreClock
+from snapper.data.live_loss_store import partition_anchors
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Setting
@@ -254,7 +258,7 @@ async def reset_live_halt(
 ) -> LiveHaltState:
     """Release one latch episode for the owner while live mode stays halted.
 
-    Runs in the caller's transaction and does not commit.
+    Close orphaned loss budgets and audit them in the caller's transaction.
 
     Args:
         session: Caller-owned session.
@@ -288,7 +292,8 @@ async def reset_live_halt(
             "live_halt_episode_mismatch", "A different stop is active. Read its status first"
         )
     await _require_halted_mode(session)
-    if refusal := await live_loss_reset_refusal(session):
+    current, orphaned = await partition_anchors(session)
+    if refusal := await live_loss_reset_refusal(session, current):
         raise LiveHaltRequestError(*refusal)
     assert previous.latched_at is not None
     unresolved = await unresolved_halt_orders(session, episode_id, previous.latched_at)
@@ -296,6 +301,19 @@ async def reset_live_halt(
         raise LiveHaltRequestError(
             "live_halt_unresolved_orders",
             "Stop targets remain unresolved. Review the orders before overriding.",
+        )
+    try:
+        closed = await close_orphan_loss_budgets(
+            session, orphaned, current, StoreClock(write.now, write.tracker)
+        )
+    except LiveLossClockError as exc:
+        raise LiveHaltStateError("Orphaned loss budget is ahead of this host") from exc
+    for document in closed:
+        audit_live_halt(
+            session,
+            "live-loss-orphan-closed",
+            {**document, "reason": reason, "episode_id": episode_id},
+            write,
         )
     state = await _write_state(session, LIVE_HALT_STATE_RELEASED, reason, episode_id, write)
     audit_live_halt(

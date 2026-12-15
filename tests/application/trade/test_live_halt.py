@@ -395,6 +395,31 @@ async def test_rest_requires_csrf_for_browser_sessions(halt_repo: SQLAlchemyRepo
     assert not (await _state(halt_repo)).latched
 
 
+@pytest.mark.parametrize(
+    "principal",
+    [
+        _OWNER.model_copy(update={"is_active": False}),
+        _OWNER.model_copy(update={"delegate_public_id": "delegate-id"}),
+    ],
+)
+async def test_rest_reset_requires_active_human(
+    halt_repo: SQLAlchemyRepository, principal: AuthPrincipal
+) -> None:
+    """Keep human-only reset authority when a reset can close orphaned budgets.
+
+    Given a valid administrator grant attached to an inactive or delegated principal,
+    When the principal calls the reset endpoint for a reviewed episode,
+    Then REST refuses the request and preserves the latch.
+    """
+    episode = (await _latch(halt_repo)).state.episode_id
+    async with _client(halt_repo, principal) as client:
+        response = await client.post(
+            "/api/live-halt/reset", json={"reason": "review", "episode_id": episode}
+        )
+    assert response.status_code == 403
+    assert (await _state(halt_repo)).latched
+
+
 async def test_rest_reports_unavailable_latch(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

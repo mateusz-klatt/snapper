@@ -460,6 +460,9 @@ async def _release_paired_credits(
     one. It must not precede the sample that started the budget: a debit
     after its balance read then left value inside the budget, and the
     credit only brings it back.
+
+    A legacy credit without a reference stays pending for owner review.
+    No other sample can prove which balance read preceded that credit.
     """
     ledger = seen.ledger
     if ledger is None or not ledger.complete or seen.reading is None:
@@ -470,7 +473,9 @@ async def _release_paired_credits(
         for row in await store.pending(anchor.account_id)
         if row.ledger_id in ids and is_earn_move(row.entry_type, row.subtype)
     ]
-    for sample_id in sorted({row.reference_sample_id or "" for row in rows}):
+    for sample_id in sorted(
+        {row.reference_sample_id for row in rows if row.reference_sample_id is not None}
+    ):
         reference = await store.budget_reference(anchor, sample_id)
         if reference is None:
             continue
@@ -504,6 +509,21 @@ def _is_earn_credit(row: LiveLossFunding) -> bool:
     return is_earn_move(row.entry_type, row.subtype) and Decimal(row.amount) > 0
 
 
+def _pending_earn_cover(row: LiveLossSample, position: LossPosition) -> Decimal:
+    """Value Earn credits already deducted from equity that could still prove internal.
+
+    Use the same highest known values as the loss calculation. An unpriced
+    credit provides zero cover. A complete walk can lack the debit or the
+    balance evidence needed to prove a pair, so completeness alone does not
+    establish that a credit was external.
+    """
+    prices = sample_prices(row)
+    claims = (marked_funding(item, prices) for item in position.pending if _is_earn_credit(item))
+    cover = pending_incoming_eur(claim for claim in claims if claim.known_values)
+    assert cover is not None
+    return cover
+
+
 async def _measure_loss(
     store: LiveLossStore,
     anchor: LiveLossAnchor,
@@ -525,7 +545,7 @@ async def _measure_loss(
             return "uncertain"
         return "invalid"
     row.loss_eur = str(loss)
-    if loss >= position.limit and any(_is_earn_credit(item) for item in position.pending):
+    if loss >= position.limit > loss_eur(loss, _pending_earn_cover(row, position), Decimal(0)):
         assert row.evidence is not None
         row.evidence["possible_breach"] = True
         row.valid = False

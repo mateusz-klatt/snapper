@@ -124,6 +124,60 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert renewed.exit_code == 0 and json.loads(renewed.stdout)[0]["loss_eur"] == "0"
 
 
+@pytest.mark.parametrize("operator", ["ai_delegate", "missing"])
+def test_non_admin_funding_refusal_is_audited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator: str
+) -> None:
+    """Keep the CLI funding authorization decision in the audit history.
+
+    Given a non-admin or unknown operator,
+    When the operator attempts to confirm funding,
+    Then the CLI refuses and commits the refusal audit.
+    """
+    url = f"sqlite+aiosqlite:///{tmp_path/'refusal.db'}"
+    wallet = asyncio.run(_prepare(url, monkeypatch))
+    monkeypatch.setattr(live_loss, "get_bootstrap_settings", lambda: MagicMock(db_url=url))
+    reviewed = str(uuid7())
+    result = CliRunner().invoke(
+        app,
+        [
+            "live-loss",
+            "confirm-funding",
+            "--wallet",
+            wallet,
+            "--reason",
+            "review",
+            "--operator",
+            operator,
+            "--anchor-id",
+            reviewed,
+            "--ledger-id",
+            "deposit",
+        ],
+    )
+    assert result.exit_code == 1 and "live_loss_human_only" in result.output
+
+    async def verify() -> None:
+        """Check the committed audit and its attribution."""
+        repo = SQLAlchemyRepository(url)
+        try:
+            async with repo.session() as session:
+                audit = (await session.scalars(select(Control))).one()
+                user_id = await session.scalar(
+                    select(User.public_id).where(User.username == operator)
+                )
+        finally:
+            await repo.engine.dispose()
+        assert audit.message_type == "live-loss-funding-refused"
+        assert audit.transport == "cli" and audit.outcome == "error"
+        payload = json.loads(audit.payload or "{}")
+        assert payload["actor"] == (user_id or operator)
+        assert payload["error"] == "live_loss_human_only"
+        assert payload["reviewed_anchor_id"] == reviewed and payload["ledger_ids"] == ["deposit"]
+
+    asyncio.run(verify())
+
+
 def test_cli_rejects_operator_amount() -> None:
     """Reject the former amount option before opening a database.
 

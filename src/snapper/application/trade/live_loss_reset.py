@@ -3,34 +3,41 @@
 A reset is refused while the account still shows a loss at the limit, while
 nobody can see the account, or until a valid sample below the limit resolves a
 breach or possible loss. The watch would otherwise latch again on that
-unresolved deadline at once. Only an anchor of the account that a live wallet
-trades on now counts, so a wallet that moved to another Kraken account, or was
-removed, cannot keep the halt set forever.
+unresolved deadline at once. After a successful owner review, the same
+transaction closes budgets whose wallet left the account. The old loss
+stays in history and the reset records the closure. A replacement wallet
+needs a fresh seal while trading is still halted.
 """
 
+from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_loss_risk import LIVE_LOSS_SAMPLE_STALE
 from snapper.core.live_loss_risk import outage_stage
 from snapper.data.live_loss_store import LiveLossStore
-from snapper.data.live_loss_store import current_anchors
+from snapper.data.live_loss_store import StoreClock
+from snapper.data.models import LiveLossAnchor
 
 
-async def live_loss_reset_refusal(session: AsyncSession) -> tuple[str, str] | None:
+async def live_loss_reset_refusal(
+    session: AsyncSession, current: Sequence[LiveLossAnchor]
+) -> tuple[str, str] | None:
     """Check every current anchor before a halt is reset.
 
     Args:
         session: Transaction that holds the live halt writer lock.
+        current: Budgets whose wallets still guard their Kraken accounts.
 
     Returns:
         A stable code and an explanation, or None when the reset may proceed.
     """
     now = datetime.now(UTC)
-    for anchor in await current_anchors(session):
+    for anchor in current:
         store = LiveLossStore(session, anchor.wallet_id)
         position = await store.position(anchor)
         loss = position.loss
@@ -50,3 +57,48 @@ async def live_loss_reset_refusal(session: AsyncSession) -> tuple[str, str] | No
                 "A possible loss at the limit is unresolved. Wait for a valid sample below it",
             )
     return None
+
+
+async def close_orphan_loss_budgets(
+    session: AsyncSession,
+    orphaned: Sequence[LiveLossAnchor],
+    current: Sequence[LiveLossAnchor],
+    clock: StoreClock,
+) -> list[JsonObject]:
+    """Close orphaned budgets and return their evidence for the reset audit.
+
+    Pending funding belongs to the account. Preserve it for any current budget.
+    Snapshot losses before closing any entries in case older data contains
+    several orphaned budgets for the same account.
+
+    Args:
+        session: Transaction that holds the live halt writer lock.
+        orphaned: Open anchors whose wallets no longer guard the account.
+        current: Open anchors that still guard their accounts.
+        clock: Reset time and provenance.
+
+    Returns:
+        One audit document per closed budget.
+    """
+    positions = [
+        await LiveLossStore(session, anchor.wallet_id).position(anchor) for anchor in orphaned
+    ]
+    accounted = {anchor.account_id for anchor in current}
+    closed: list[JsonObject] = []
+    for position in positions:
+        anchor = position.anchor
+        store = LiveLossStore(session, anchor.wallet_id)
+        loss = position.loss
+        pending = () if anchor.account_id in accounted else position.pending
+        await store.close_orphan_budget(anchor, pending, clock)
+        accounted.add(anchor.account_id)
+        closed.append(
+            {
+                "wallet_public_id": anchor.wallet_id,
+                "account_id": anchor.account_id,
+                "anchor_id": anchor.anchor_id,
+                "loss_eur": None if loss is None else str(loss),
+                "ledger_ids": [row.ledger_id for row in pending],
+            }
+        )
+    return closed

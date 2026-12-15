@@ -2208,15 +2208,24 @@ snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason 
 snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget --confirm-no-pending-withdrawals
 ```
 
-Re-anchoring forgets the accumulated loss. Sealing and re-anchoring require
+Re-anchoring starts a fresh loss budget. Sealing and re-anchoring require
 halted mode, fresh evidence and a settled wallet. Check Kraken for pending
 withdrawals before passing `--confirm-no-pending-withdrawals`. Omitting that
 flag refuses both commands. The current balance alone cannot prove settlement.
 Wait for the latest attempt to identify the account and include a valid
 ledger-covered sample. Re-anchoring requires a new sample. Neither action
-releases a stop. A credit without a usable price stays pending. Restore
-pricing before confirming the entry. See
+releases a stop. A credit without a usable price stays pending and shows
+`null` in both `proposed_eur` and `minimum_eur`. Restore pricing before
+confirming the entry. A funding confirmation refused because the CLI operator
+is missing or lacks administrator permission writes a
+`live-loss-funding-refused` audit. See
 [Confirming ledger funding](operations.md#confirming-ledger-funding).
+
+A replacement wallet on the same Kraken account remains blocked while the old
+wallet's anchor is open. An active human administrator can close that budget
+through the [halt reset](operations.md#releasing-the-latch). The reset records
+the old loss and closes its budget. Wait for fresh samples from the replacement
+wallet, then use `live-loss seal` while the mode is still halted.
 
 ## Data Archive
 
