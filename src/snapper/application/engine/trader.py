@@ -3564,6 +3564,7 @@ class TraderCoordinator(RegisterableProcess):
             return await self.repository.get_active_orders_for_recovery(
                 exchange=None,
                 as_of=now,
+                include_terminal_gaps=True,
             )
         except Exception as e:
             if isinstance(

@@ -1510,12 +1510,19 @@ venue type without a core equivalent, the executor preserves the venue
 type on the terminal and logs a warning. Only the internal request uses a
 `market` placeholder. Recovery never submits this request to the venue.
 A malformed terminal is logged separately so the remaining orders can recover.
-If the startup query fails, Futures retries it on the next inventory cycle.
-After a successful query, only failed startup identities still present in
-the latest active rows qualify for another attempt. The executor holds the
-order's fill lock across replay and terminal handling. A failed replay
-removes its own registration. A settled order leaves the retry set.
-Inventory absence alone cannot establish terminal status.
+Spot and Futures retry an unavailable startup snapshot during reconciliation.
+Once the snapshot succeeds, only failed startup identities still present in
+a fresh snapshot qualify for retry. The executor holds the order's fill lock
+through replay and terminal handling. A failed replay removes its own
+registration. A settled or replaced order leaves the retry set.
+
+The executor logs the first failure for each order. After three failed
+attempts, it checks ownership and terminal evidence once more. A confirmed
+cancel or expiry closes the order without changing its fill total. If the
+evidence remains unavailable, the executor leaves the status alone. In
+either case an error requests manual reconciliation. Check the venue fill
+history and the recorded position before resuming trading. Missing inventory
+alone cannot establish terminal status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
@@ -1553,8 +1560,9 @@ Unless a requested cancel and a private stream terminal have both arrived,
 the executor keeps the order active for review for 60 seconds after the
 reported amount is booked. For a zero, missing or already booked quantity
 the review starts at confirmation. Neither a REST poll nor a durable replay
-counts as private stream confirmation. Polls still try to recover missing
-trades, but only a higher cumulative warrants another terminal report.
+counts as private stream confirmation. This includes Walutomat cancellation
+frames from its polling adapter. Polls still try to recover missing trades,
+but only a higher cumulative warrants another terminal report.
 Reconciliation reads the venue order during review and checks it before
 closing the row, even if its first poll comes after the interval. This
 preserves the original fill watermarks for a higher report or missed trade.
@@ -1573,11 +1581,21 @@ evidence. Duplicate reports and deferred corrections do not reset the
 deadline. A fill already waiting on the order lock when cleanup wins
 uses the original order's published quantity and fees to book only the
 missing delta. The updated row keeps its terminal status. A higher
-terminal quantity waiting on the same lock restores the route, reopens
-the row for any missing fill and publishes the new target. If the budget
-has expired, the executor makes one final venue read on reconciliation
-without restarting the trader's guard.
-Both handlers discard stale work if another order has taken the client ID.
+terminal quantity waiting on the same lock restores the route and publishes
+the new target. A REST response arriving after cleanup can also recover
+the original route from the executor's last 1,024 live terminals for up
+to 420 seconds. This preserves the first deadline. If the budget has
+expired, the executor makes one final venue read on reconciliation
+without restarting the trader's guard. Both handlers discard stale work
+if another order has taken the client ID.
+
+A higher report after closure marks its `order_terminal_quantity` event
+with `after_terminal_projection`. Only trader and executor startup include
+these terminal orders, and only while the increase is at most 420 seconds
+old and exceeds the recorded fill. The API continues to show the canceled
+or expired status. Working-order queries and wallet admission exclude the
+closed row. Booking the missing quantity removes it from subsequent recovery
+snapshots.
 
 An untracked cancel or an id-less fill discarded as a duplicate can leave
 the engine waiting the full 420 seconds. Both processes log an error on
