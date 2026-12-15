@@ -23,6 +23,7 @@ CSV-write + DB-purge integration is already covered by
 
 import asyncio
 import importlib
+import os
 import time as _time
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -134,12 +135,18 @@ def _build_service_with_fake(
 
 @pytest.fixture(autouse=True)
 def _clear_wallet_cleanup_switch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Start every test with the wallet cleanup switch unset, in an empty directory.
+    """Start every test with the wallet opt-in and both vetoes unset, in an empty directory.
 
-    Retention also reads ``.env`` from the working directory, so the developer's
-    own file must not leak into the defaults these tests pin.
+    Retention also reads ``.env`` from the working directory, and an exported
+    ``RETENTION_DRY_RUN`` or ``RETENTION_DISABLED`` vetoes the wallet cleanup, so
+    neither the developer's file nor their shell may leak into these tests.
     """
-    monkeypatch.delenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", raising=False)
+    for key in (
+        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
+        "RETENTION_DRY_RUN",
+        "RETENTION_DISABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
     workdir = tmp_path / "cwd"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
@@ -153,6 +160,21 @@ def test_tests_run_in_an_empty_working_directory() -> None:
     Then: Its working directory is empty, so no ``.env`` is read.
     """
     assert list(Path.cwd().iterdir()) == []
+
+
+def test_tests_start_without_retention_switches() -> None:
+    """Keep an exported opt-in or veto out of the service tests.
+
+    Given: The module's autouse fixture.
+    When: A test runs.
+    Then: None of the wallet decision's settings is set in the environment.
+    """
+    for key in (
+        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
+        "RETENTION_DRY_RUN",
+        "RETENTION_DISABLED",
+    ):
+        assert key not in os.environ
 
 
 @pytest.fixture
@@ -632,6 +654,35 @@ class TestRunOnce:
         assert archiver.export.called
         purge_wallet.assert_called_once()
         assert summary["wallet_observations"]["ran"] is True
+
+    @pytest.mark.asyncio
+    async def test_settings_failure_skips_wallet_cleanup_and_keeps_archiving(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep archiving when the settings cannot be loaded, without deleting wallet rows.
+
+        Given: ``.env`` opts in but also holds an invalid, unrelated ``SERVER_PORT``.
+        When: The service runs a retention tick.
+        Then: The load failure is logged, the wallet cleanup is off for the tick, and the
+            archive policies still run and purge.
+        """
+        logger = MagicMock()
+        monkeypatch.setattr(service_module, "logger", logger)
+        Path(".env").write_text("RETENTION_WALLET_OBSERVATIONS_ENABLED=true\nSERVER_PORT=nope\n")
+        purge_wallet = MagicMock(return_value=0)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        fake = _FakeArchiver()
+        service = _build_service_with_fake(fake)
+
+        summary = await service.run_once()
+
+        assert fake.calls
+        assert all(call.purge is True for call in fake.calls)
+        purge_wallet.assert_not_called()
+        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
+        logger.exception.assert_called_once_with(
+            "RetentionService: settings could not be loaded; skipping wallet observation cleanup"
+        )
 
     @pytest.mark.asyncio
     async def test_wallet_purge_decision_reads_one_settings_snapshot(
