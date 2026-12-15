@@ -33,7 +33,9 @@ from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.application.trade.trade_service import TradeService
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -354,6 +356,32 @@ class TestEngineConfigModelDefaults:
         assert cfg.leverage == 3
 
 
+@pytest.mark.parametrize(
+    ("exchange", "paper_fee_bps", "expected_rate"),
+    [
+        (ExchangeEnum.PAPER, 80.0, 0.008),
+        (ExchangeEnum.PAPER, 0.0, 0.0002),
+        (ExchangeEnum.KRAKEN, 80.0, 0.0002),
+    ],
+)
+def test_opening_cash_cap_reserves_paper_fee(
+    exchange: OrderExchange,
+    paper_fee_bps: float,
+    expected_rate: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reserve enough cash for a simulated buy without changing live sizing.
+
+    Given: A buy that would use all available cash,
+    When: The engine caps its size,
+    Then: The paper fee can increase the existing fee reserve only for paper.
+    """
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", paper_fee_bps)
+    engine = TradingEngineService("BTC-USD", execution_socket=MagicMock(), exchange=exchange)
+    quantity = engine._cap_opening_size(100, 100.0)
+    assert quantity * 100.0 * (1 + expected_rate) == pytest.approx(9990.0)
+
+
 class TestEngineExecuteDesiredUnits:
     """Tests for TradingEngineService execute_desired_units method."""
 
@@ -559,6 +587,26 @@ class TestExecuteDesiredUnitsShortSelling:
             exchange="paper",
         )
         return engine, mock_socket
+
+    @pytest.mark.asyncio
+    async def test_flip_reserves_fee_on_cover_and_open(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Charge the closing portion against the cash available to open long.
+
+        Given: A short position and an 80 basis point paper fee,
+        When: A buy covers the short and spends all available cash going long,
+        Then: The whole buy including both portions of the fee is affordable.
+        """
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+        engine, socket = self._make_engine()
+        engine.position_qty = -0.1
+        engine.entry_price = 50_000.0
+        engine.portfolio.update_fill("BTC-USD", "sell", 0.1, 50_000.0, 40.0)
+        await engine.execute_desired_units(1.0, current_price=50_000.0)
+        order = socket.send.await_args.args[1]
+        assert order.quantity > 0.1
+        assert order.quantity * 50_000.0 * 1.008 <= engine.portfolio.cash
 
     @pytest.mark.asyncio
     async def test_open_short_from_flat(self) -> None:

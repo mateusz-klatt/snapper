@@ -36,10 +36,12 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import cached_property
 from typing import Any
 
 from loguru import logger
 
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.candle_price import candle_mark
 from snapper.core.candle_price import mark_is_stale
 from snapper.core.types import AllExchange
@@ -55,6 +57,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import OhlcvSnapshot
@@ -62,6 +65,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.paper_fees import paper_fee
 
 _NOT_CONNECTED_MSG = "PaperExchangeClient not connected"
 _REPO_REQUIRED_MSG = "Repository required for paper market data"
@@ -344,6 +348,34 @@ class PaperExchangeClient(ExchangeClientBase):
             and order.status is ExchangeOrderStatusEnum.OPEN
         )
 
+    @cached_property
+    def _warned_fee_symbols(self) -> set[str]:
+        """Track missing currency warnings across reconnects without caching failed lookups."""
+        return set()
+
+    def _apply_paper_fee(
+        self,
+        order: ExchangeOrderSnapshot,
+        execution: ExecutionUpdate,
+        fee: ExecutionFeeBreakdown | None,
+        rate: float,
+    ) -> None:
+        """Expose the same price and fee for corrective fills as for the original fill."""
+        order.price = execution.last_price
+        if fee is None:
+            execution.fee_usd_equiv = 0.0
+            if rate and order.symbol not in self._warned_fee_symbols:
+                self._warned_fee_symbols.add(order.symbol)
+                logger.warning(
+                    "PAPER FEE: cannot determine fee currency or amount for {}, filling without a fee",
+                    order.symbol,
+                )
+            return
+        execution.fees = [fee]
+        execution.fee_usd_equiv = fee.quantity if fee.asset == "USD" else None
+        order.fee = fee.quantity
+        order.fee_currency = fee.asset
+
     async def _simulate_fill(self, order: ExchangeOrderSnapshot) -> None:
         """Fill the order after ``fill_delay``, or cancel it when unpriceable.
 
@@ -395,6 +427,10 @@ class PaperExchangeClient(ExchangeClientBase):
                     f"market order unpriceable, refusing a 0.0 fill"
                 )
                 return
+            rate = get_bootstrap_settings().paper_fee_rate
+            fee = await paper_fee(self.repository, self.source_exchange, order, fill_price, rate)
+            if not self._order_still_fillable(order):
+                return
             execution = ExecutionUpdate(
                 order_id=order.id,
                 exec_type="trade",
@@ -408,8 +444,8 @@ class PaperExchangeClient(ExchangeClientBase):
                 last_qty=order.amount,
                 average_price=fill_price,
                 last_price=fill_price,
-                fee_usd_equiv=0.0,
             )
+            self._apply_paper_fee(order, execution, fee, rate)
             order.status = ExchangeOrderStatusEnum.CLOSED
             order.filled = order.amount
             order.remaining = 0.0
