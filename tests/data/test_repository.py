@@ -12211,6 +12211,42 @@ async def test_get_accepted_commands_without_order_rows_evidence_rules(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_get_accepted_commands_without_order_rows_follows_later_live_evidence(
+    tmp_path: Path,
+) -> None:
+    """A rejection excludes recovery only until live evidence supersedes it.
+
+    Given: commands rejected and then accepted or filled, accepted and then rejected,
+        and rejected, accepted and then terminal, none with an orders row,
+    When: get_accepted_commands_without_order_rows runs,
+    Then: only the commands whose latest rejection a later acceptance or fill
+        supersedes, and that never ended, return.
+    """
+    r, _, _ = await _seed_full_repo(tmp_path)
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    cases: list[tuple[str, tuple[str, ...]]] = [
+        ("cid-revived", ("order_rejected", "order_accepted")),
+        ("cid-revived-fill", ("order_rejected", "fill_observed")),
+        ("cid-rejected-last", ("order_accepted", "order_rejected")),
+        ("cid-revived-ended", ("order_rejected", "order_accepted", "order_terminal")),
+        ("cid-rejected-again", ("order_rejected", "order_accepted", "order_rejected")),
+    ]
+    sequence = 0
+    for offset, (cid, events) in enumerate(cases):
+        await r.insert_trade_command(
+            _phase_e_command(
+                f"cmd-{cid}", cid, status="accepted", created_at=old + timedelta(seconds=offset)
+            )
+        )
+        for event_type in events:
+            sequence += 1
+            await r.insert_venue_event(_phase_e_event(cid, event_type, sequence))
+    cutoff = datetime.now(UTC) - timedelta(seconds=120)
+    rows = await r.get_accepted_commands_without_order_rows("kraken", "wallet-1", cutoff)
+    assert [row["client_order_id"] for row in rows] == ["cid-revived", "cid-revived-fill"]
+
+
+@pytest.mark.asyncio
 async def test_advance_trade_command_lifecycle_clears_terminal_at(tmp_path: Path) -> None:
     """The restore path can NULL a stale terminal stamp.
 

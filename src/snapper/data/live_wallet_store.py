@@ -19,6 +19,7 @@ from sqlalchemy import exists
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
@@ -32,6 +33,7 @@ from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_wallet_fills import VENUE_ORDER_EVENT_TYPES
 from snapper.data.live_wallet_fills import unresolved_late_acceptances
 from snapper.data.models import Instrument
 from snapper.data.models import LiveWalletObservation
@@ -51,7 +53,8 @@ from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _SNAPSHOT_MAX_AGE = timedelta(seconds=90)
 _VENUE = ExchangeEnum.KRAKEN
-_VENUE_ORDER_EVENT_TYPES = ("order_accepted", "fill_observed", "order_terminal")
+_REJECTION_QUEUED = "reject_queued"
+_REJECTION_PUBLISHED = "reject_published"
 
 
 class WalletAccountSharedError(ValueError):
@@ -370,12 +373,14 @@ class LiveWalletStore:
     async def require_resolved_account(self, account_id: str) -> None:
         """Refuse a new account while orders sent to another one are unresolved.
 
+        A late acceptance counts as unresolved until an operator releases it.
+
         Args:
             account_id: Account identity reported by Kraken for the current key.
         """
         mismatched = tuple(
             client_id
-            for client_id, item in (await self.reservations()).items()
+            for client_id, item in (await self.reservations(include_late=True)).items()
             if item.send is not None and item.send.account_id != account_id
         )
         if mismatched:
@@ -404,7 +409,10 @@ class LiveWalletStore:
                 raise WalletAccountSharedError("Kraken account already backs another live wallet")
 
     async def _uses_account(self, account_id: str) -> bool:
-        """Check whether this wallet can still add exposure to an account."""
+        """Check whether this wallet can still add exposure to an account.
+
+        An unreleased late acceptance keeps the account, as an open order does.
+        """
         latest = await self.session.scalar(
             select(LiveWalletObservation.account_id)
             .where(
@@ -420,7 +428,7 @@ class LiveWalletStore:
             return True
         return any(
             item.send is not None and item.send.account_id == account_id
-            for item in (await self.reservations()).values()
+            for item in (await self.reservations(include_late=True)).values()
         )
 
     def _accepted_event(self, client_id: str) -> ColumnElement[bool]:
@@ -491,16 +499,91 @@ class LiveWalletStore:
     async def record_rejection(
         repository: SQLAlchemyRepository, session: AsyncSession, row: VenueEventInsertRow
     ) -> None:
-        """Commit the first rejection under the caller's absence fence."""
+        """Commit the first rejection under the caller's absence fence.
+
+        The same transaction queues its REJECTED publication as the
+        ``reject_queued`` fact, so a crash or a lost commit reply cannot lose
+        it: :meth:`unpublished_rejections` finds it until
+        :meth:`record_rejection_published` marks it delivered. The caller's
+        fence guarantees a send claim, so the reservation exists.
+        """
+        wallet_id = str(UUID(row["wallet_public_id"]))
+        row = {**row, "wallet_public_id": wallet_id}
         rejected = exists().where(
-            VenueEvent.wallet_public_id == row["wallet_public_id"],
+            VenueEvent.wallet_public_id == wallet_id,
             VenueEvent.exchange == row["exchange"],
             VenueEvent.client_order_id == row["client_order_id"],
             VenueEvent.event_type == "order_rejected",
         )
         if not await session.scalar(select(rejected)):
+            client_id = row["client_order_id"]
+            if client_id is None:
+                raise ValueError("Kraken rejection requires a client order ID")
+            LiveWalletStore(session, wallet_id).record_fact(client_id, _REJECTION_QUEUED)
             await repository.insert_venue_event_in_transaction(session, row)
         await session.commit()
+
+    async def unpublished_rejections(self, client_id: str | None = None) -> list[str]:
+        """List committed rejections whose REJECTED publication is not confirmed.
+
+        Args:
+            client_id: Only check this client order ID.
+
+        Returns:
+            Client order IDs, oldest rejection first.
+        """
+        queued = aliased(LiveWalletReservationFact)
+        published = exists().where(
+            LiveWalletReservationFact.wallet_id == queued.wallet_id,
+            LiveWalletReservationFact.client_id == queued.client_id,
+            LiveWalletReservationFact.fact == _REJECTION_PUBLISHED,
+        )
+        query = select(queued.client_id).where(
+            queued.wallet_id == self.wallet_id,
+            queued.fact == _REJECTION_QUEUED,
+            ~published,
+        )
+        if client_id is not None:
+            query = query.where(queued.client_id == client_id)
+        return list(await self.session.scalars(query.order_by(queued.recorded_at)))
+
+    async def has_terminal_report(self, client_id: str) -> bool:
+        """Check for Kraken's terminal report or a recorded terminal event.
+
+        Args:
+            client_id: Client order ID.
+
+        Returns:
+            Whether the order is known to be finished at the venue.
+        """
+        terminal = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "terminal")
+        )
+        if terminal is not None:
+            return True
+        return bool(
+            await self.session.scalar(
+                select(exists().where(self._venue_order_event(client_id, ("order_terminal",))))
+            )
+        )
+
+    @classmethod
+    async def record_rejection_published(
+        cls, repository: SQLAlchemyRepository, wallet_id: str, client_id: str
+    ) -> None:
+        """Mark a queued rejection delivered, for an active or a retired wallet.
+
+        Args:
+            repository: Executor repository supplying the wallet writer.
+            wallet_id: Canonical public ID of the wallet.
+            client_id: Client order ID with a ``reject_queued`` fact.
+        """
+        async with repository.live_wallet_writer(wallet_id) as session:
+            await session.execute(select(LiveWalletReservation.wallet_id).limit(1))
+            key = (wallet_id, client_id, _REJECTION_PUBLISHED)
+            if await session.get(LiveWalletReservationFact, key) is None:
+                cls(session, wallet_id).record_fact(client_id, _REJECTION_PUBLISHED)
+            await session.commit()
 
     async def has_venue_order(self, client_id: str) -> bool:
         """Check whether the executor ever stored a venue order ID for this client ID.
@@ -519,9 +602,7 @@ class LiveWalletStore:
             await self.session.scalar(
                 select(
                     or_(
-                        exists().where(
-                            self._venue_order_event(client_id, _VENUE_ORDER_EVENT_TYPES)
-                        ),
+                        exists().where(self._venue_order_event(client_id, VENUE_ORDER_EVENT_TYPES)),
                         *(
                             exists().where(
                                 model.wallet_public_id == self.wallet_id,
@@ -551,7 +632,7 @@ class LiveWalletStore:
             return str((accepted.detail or {})["exchange_id"])
         named = (
             select(VenueEvent.exchange_order_id).where(
-                self._venue_order_event(client_id, _VENUE_ORDER_EVENT_TYPES)
+                self._venue_order_event(client_id, VENUE_ORDER_EVENT_TYPES)
             ),
             *(
                 select(model.exchange_order_id).where(

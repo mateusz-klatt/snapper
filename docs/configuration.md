@@ -737,7 +737,8 @@ Notify logs errors handling a safety notice and keeps listening. It records
 one alert per user with `read:system_status` for each stale credential revision
 or order ID.
 A key of another Kraken account is refused while orders sent to the old
-account are unresolved.
+account are unresolved, including a late acceptance that no operator has
+released. Such an order also keeps its account from backing another live wallet.
 Put the old key back to let them settle. If that account is unreachable, an
 administrator can release them one by one with
 `snapper live-wallet-release --old-account-unreachable`.
@@ -753,6 +754,8 @@ that it later lists nowhere.
 Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
 If Kraken reports an acceptance after a reservation closed on a negative
 result, Snapper also pages operators and blocks new submits for that wallet.
+A late fill or terminal event, or an order or command row, that names a Kraken
+order counts as such an acceptance.
 Reconcile the order at Kraken and use the same release command for its client
 order ID. The release is audited and clears that order's submit block.
 

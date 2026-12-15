@@ -224,8 +224,10 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
 
         The writer that ruled out acceptance commits ``order_rejected`` first,
         so an adopter waiting on the fence sees it and gets a later event ID.
-        REJECTED then goes out with no lock held. A failed publish keeps the
-        committed rejection queued for reconciliation, and nothing rolls back.
+        REJECTED then goes out with no lock held, decided by what is durable:
+        a commit whose reply was lost still publishes, a rolled-back one does
+        not. A failed publish keeps the committed rejection queued for
+        reconciliation, and nothing rolls back.
         """
         if not self._uses_kraken_wallet():
             yield self._record_venue_event
@@ -236,14 +238,19 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             return
         async with admission.guard_absence(order.client_order_id) as session:
             yield None if session is None else partial(self._commit_rejection, order, session)
-        await self._publish_committed_rejection(order.client_order_id)
+        if order.client_order_id in self._unpublished_rejections:
+            await self._publish_committed_rejection(order.client_order_id)
 
     async def _commit_rejection(
         self, order: OrderRequestData, session: AsyncSession, params: RecordVenueEventParams
     ) -> None:
-        """Commit the fenced rejection and queue its publication."""
-        await self._record_venue_event(params, rejection_session=session)
+        """Remember the order, then commit the fenced rejection and its queued publication.
+
+        The order is remembered first, so a commit whose reply is lost still
+        reaches the durable check after the fence is released.
+        """
         self._unpublished_rejections[order.client_order_id] = order
+        await self._record_venue_event(params, rejection_session=session)
 
     async def _publish_absence_rejection(self, order: OrderRequestData) -> bool:
         """Leave a wallet rejection's publication until after its fenced commit."""
@@ -252,47 +259,108 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         return await super()._publish_absence_rejection(order)
 
     async def _retry_unpublished_rejections(self) -> None:
-        """Retry each committed rejection whose publication has not been confirmed."""
-        for client_id in tuple(self._unpublished_rejections):
+        """Publish every durably queued rejection, including those queued before a restart."""
+        if not self._uses_kraken_wallet():
+            return
+        try:
+            durable = await self._queued_rejections(None)
+        except Exception as exc:
+            logger.warning("Cannot read queued Kraken rejections: {}", exc)
+            return
+        for client_id in dict.fromkeys((*durable, *self._unpublished_rejections)):
             await self._publish_committed_rejection(client_id)
 
     async def _publish_committed_rejection(self, client_id: str) -> None:
-        """Publish a committed rejection unless acceptance has been recorded since.
+        """Publish a durably queued rejection unless acceptance has been recorded since.
 
+        Only the ``reject_queued`` fact decides: a rolled-back commit has none
+        and a delivered one is marked published, so both leave nothing to send.
         The fenced rejection found no acceptance. Any venue ID read now arrived
-        later, so the order is live: the engine then gets the adopted ACCEPTED
-        re-arm, after any REJECTED this executor sent, instead of a rejection.
-        Duplicate REJECTED and ACCEPTED publishes are idempotent for the engine.
+        later, so the engine gets the adopted ACCEPTED re-arm instead, unless
+        the order is already terminal. Duplicate REJECTED and ACCEPTED
+        publishes are idempotent for the engine.
 
         Args:
-            client_id: Client order ID with a committed ``order_rejected`` event.
+            client_id: Client order ID whose rejection may have committed.
         """
-        order = self._unpublished_rejections.get(client_id)
-        if order is None:
+        try:
+            if not await self._queued_rejections(client_id):
+                self._unpublished_rejections.pop(client_id, None)
+                return
+            order = await self._rejected_order(client_id)
+            delivered = order is not None and await self._deliver_rejection(order)
+        except Exception as exc:
+            logger.warning("Cannot publish the Kraken rejection of {}: {}", client_id, exc)
+            return
+        if not delivered:
             return
         try:
-            venue_id = await self._venue_id_since_rejection(client_id)
-            if venue_id is None:
-                rejected = self._publish_order_status(order, OrderEventEnum.REJECTED)
-                if not await self._publish_bounded(client_id, rejected):
-                    return
-                venue_id = await self._venue_id_since_rejection(client_id)
-        except Exception as exc:
-            logger.warning("Cannot read Kraken acceptance for rejected {}: {}", client_id, exc)
-            return
-        if venue_id is not None:
-            accepted = self._publish_order_status(
-                order, OrderEventEnum.ACCEPTED, venue_id, reason=_ADOPTED_REARM_REASON
+            await LiveWalletStore.record_rejection_published(
+                self._require_sqlalchemy_repository(), self._wallet_key(), client_id
             )
-            if not await self._publish_bounded(client_id, accepted):
-                return
+        except Exception as exc:
+            logger.warning("Cannot mark the Kraken rejection of {} published: {}", client_id, exc)
+            return
         self._unpublished_rejections.pop(client_id, None)
+
+    async def _deliver_rejection(self, order: OrderRequestData) -> bool:
+        """Send REJECTED, or the re-arm for a venue ID that arrived after the rejection."""
+        client_id = order.client_order_id
+        venue_id = await self._venue_id_since_rejection(client_id)
+        if venue_id is None:
+            rejected = self._publish_order_status(order, OrderEventEnum.REJECTED)
+            if not await self._publish_bounded(client_id, rejected):
+                return False
+            venue_id = await self._venue_id_since_rejection(client_id)
+        if venue_id is None:
+            return True
+        if await self._has_terminal_report(client_id):
+            logger.critical(
+                "Rejected Kraken order {} was accepted as {} and is already terminal. "
+                "No re-arm is sent; reconcile its fills with the operator release.",
+                client_id,
+                venue_id,
+            )
+            self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, kind="late_acceptance"))
+            return True
+        accepted = self._publish_order_status(
+            order, OrderEventEnum.ACCEPTED, venue_id, reason=_ADOPTED_REARM_REASON
+        )
+        return await self._publish_bounded(client_id, accepted)
+
+    async def _rejected_order(self, client_id: str) -> OrderRequestData | None:
+        """Use the remembered order, or rebuild it from its command after a restart."""
+        order = self._unpublished_rejections.get(client_id)
+        if order is not None:
+            return order
+        exchange_name = self._get_exchange_name()
+        command = await self._require_sqlalchemy_repository().get_active_create_command_by_client_order_id(
+            client_id, exchange_name
+        )
+        if command is None:
+            logger.error("Queued Kraken rejection {} has no command to publish", client_id)
+            return None
+        return self._reconstruct_dispatched_order(command, client_id, exchange_name)
+
+    def _wallet_key(self) -> str:
+        """Return the canonical wallet ID that keys the wallet ledger."""
+        return str(UUID(self.wallet_public_id))
+
+    async def _queued_rejections(self, client_id: str | None) -> list[str]:
+        """Read durably queued rejections that are not yet published."""
+        async with self._require_sqlalchemy_repository().session() as session:
+            store = LiveWalletStore(session, self._wallet_key())
+            return await store.unpublished_rejections(client_id)
+
+    async def _has_terminal_report(self, client_id: str) -> bool:
+        """Read whether Kraken already finished the order."""
+        async with self._require_sqlalchemy_repository().session() as session:
+            return await LiveWalletStore(session, self._wallet_key()).has_terminal_report(client_id)
 
     async def _venue_id_since_rejection(self, client_id: str) -> str | None:
         """Read a venue ID recorded for an order after its fenced rejection."""
-        repository = self._require_sqlalchemy_repository()
-        async with repository.session() as session:
-            store = LiveWalletStore(session, str(UUID(self.wallet_public_id)))
+        async with self._require_sqlalchemy_repository().session() as session:
+            store = LiveWalletStore(session, self._wallet_key())
             return await store.venue_order_id(client_id)
 
     async def _publish_bounded(self, client_id: str, publication: Awaitable[bool]) -> bool:

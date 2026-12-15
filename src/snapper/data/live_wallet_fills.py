@@ -18,9 +18,13 @@ from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import Order
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.repository import where_current_revision
+
+VENUE_ORDER_EVENT_TYPES = ("order_accepted", "fill_observed", "order_terminal")
+"""Kraken venue events that name a venue order and so prove the venue accepted it."""
 
 
 @dataclass(frozen=True)
@@ -126,7 +130,13 @@ async def stalled_wallet_fills(
 
 
 def unresolved_late_acceptances() -> Select[str, str]:
-    """Find negative closures contradicted by venue evidence without operator release."""
+    """Find negative closures contradicted by venue evidence without operator release.
+
+    The evidence is the same as ``LiveWalletStore.has_venue_order`` accepts: the
+    ``accepted`` fact, an accepted, fill or terminal event that names a venue
+    order, or an order or command row with a venue ID. A late fill alone
+    therefore blocks admission just as a late acceptance does.
+    """
     closed = LiveWalletReservationFact
     fact = aliased(LiveWalletReservationFact)
     same_order = and_(fact.wallet_id == closed.wallet_id, fact.client_id == closed.client_id)
@@ -135,12 +145,20 @@ def unresolved_late_acceptances() -> Select[str, str]:
         cast(VenueEvent.wallet_public_id, String) == closed.wallet_id,
         VenueEvent.client_order_id == closed.client_id,
         VenueEvent.exchange == ExchangeEnum.KRAKEN,
-        VenueEvent.event_type == "order_accepted",
+        VenueEvent.event_type.in_(VENUE_ORDER_EVENT_TYPES),
         VenueEvent.exchange_order_id.is_not(None),
+    )
+    records = (
+        exists().where(
+            cast(model.wallet_public_id, String) == closed.wallet_id,
+            model.client_order_id == closed.client_id,
+            model.exchange_order_id.is_not(None),
+        )
+        for model in (Order, TradeCommand)
     )
     return select(closed.wallet_id, closed.client_id).where(
         closed.fact == "closed",
         closed.detail["basis"].as_string().in_(("never_accepted", "rejected", "never_sent")),
-        or_(accepted, event),
+        or_(accepted, event, *records),
         ~exists().where(same_order, fact.fact == "late_resolved"),
     )

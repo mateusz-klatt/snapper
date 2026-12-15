@@ -402,6 +402,14 @@ only on publish success), so a swallowed corrective publish failure
 also reports ``deferred``; ``no_gap`` is the ordinary clean outcome."""
 
 _RecoveryWatermarks = tuple[float, float, list[VenueEventRow], dict[str, float]]
+_VENUE_TERMINAL_STATUSES = frozenset(
+    (
+        ExchangeOrderStatusEnum.CLOSED,
+        ExchangeOrderStatusEnum.CANCELED,
+        ExchangeOrderStatusEnum.EXPIRED,
+    )
+)
+"""Venue statuses after which an order can no longer fill."""
 _PortfolioReconciliationKey = tuple[str, str, str, str, int]
 _SpotPrecisionEvidenceWork = tuple[SQLAlchemyRepository, VenueAccountAttemptRow]
 
@@ -809,6 +817,7 @@ class PendingOrderState:
             the next lookup can classify the order.
         wallet_claim_committed: This attempt owns the send even if the response is lost.
         deferred_wallet_acceptance: Publication awaiting a durable Kraken acceptance.
+        adoption_fill_rows: Durable fills that adoption republishes under their own exec IDs.
         wallet_claim_refused: The adapter definitively refused this attempt after it
             claimed the send. A competing executor's claim cannot set this flag.
     """
@@ -839,6 +848,7 @@ class PendingOrderState:
     wallet_claim_committed: bool = False
     wallet_claim_refused: bool = False
     deferred_wallet_acceptance: Literal["ordinary", "adopted"] | None = None
+    adoption_fill_rows: list[VenueEventRow] = field(default_factory=list)
 
     def mark_wallet_claim_committed(self) -> None:
         """Distinguish a failed attempt after claim from a competing delivery."""
@@ -1484,7 +1494,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             client_order_id, pending, fill_rows, exchange_name
         )
         await self._republish_recovery_fill_rows(
-            fill_rows, last_seen, exchange_order_id, db_order, exchange_name
+            fill_rows, last_seen, exchange_order_id, pending.request, exchange_name
         )
         return await self._finish_recovered_order(
             client_order_id,
@@ -1565,7 +1575,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         fill_rows: list[VenueEventRow],
         last_seen: float,
         exchange_order_id: str,
-        db_order: OrderRow,
+        request: OrderRequestData,
         exchange_name: OrderExchange,
     ) -> None:
         """Republish id-bearing recovered rows beyond the shown cumulative."""
@@ -1576,7 +1586,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if row_cum <= last_seen + 1e-12:
                 self._register_seen_exec_id(row["exec_id"])
             else:
-                await self._republish_recorded_fill(row, exchange_order_id, db_order, exchange_name)
+                await self._republish_recorded_fill(row, exchange_order_id, request, exchange_name)
 
     async def _finish_recovered_order(
         self,
@@ -1860,10 +1870,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self,
         row: VenueEventRow,
         exchange_order_id: str,
-        db_order: OrderRow,
+        request: OrderRequestData,
         exchange_name: OrderExchange,
     ) -> None:
-        """Republish one recorded-but-unpublished fill row at recovery.
+        """Republish one recorded-but-unpublished fill row at recovery or adoption.
 
         The frame carries the row's ORIGINAL exec id, cumulative, size,
         price, and fee, and routes through :meth:`_process_execution` —
@@ -1876,7 +1886,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             row: The recorded fill_observed venue event.
             exchange_order_id: Venue order id of the recovering order.
-            db_order: DB order row for instrument/side context.
+            request: The order's request, for instrument and side.
             exchange_name: Exchange identifier (logging).
         """
         fees = None
@@ -1887,8 +1897,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             order_id=exchange_order_id,
             exec_type="trade",
             exec_id=row["exec_id"],
-            symbol=db_order["instrument"],
-            side=OrderSideEnum(db_order["side"]),
+            symbol=request.instrument,
+            side=OrderSideEnum(request.side),
             order_type=ExchangeOrderTypeEnum.MARKET,
             order_status=ExchangeOrderStatusEnum.OPEN,
             timestamp=row["venue_timestamp"] or row["timestamp"],
@@ -3646,9 +3656,38 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._finalize_accepted_submit(
             order, snapshot.id, flush_orphans=is_live, adopted=is_live
         )
+        await self._republish_adoption_fill_rows(order.client_order_id, pending, snapshot.id)
         if not is_live:
             await self._flush_orphaned_inline(snapshot.id)
             await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
+
+    async def _republish_adoption_fill_rows(
+        self, client_order_id: str, pending: PendingOrderState, exchange_order_id: str
+    ) -> None:
+        """Republish an adopted order's durable fills before any venue-gap corrective.
+
+        A fill can reach the engine while its order has no ``orders`` row, so
+        no executions row proves the publish and the published seed stays
+        below it. Startup recovery republishes such rows under their own exec
+        IDs, which every consumer dedupes. Adoption does the same, so the
+        committed cumulative covers them and the later corrective carries only
+        the venue's remainder instead of booking those fills a second time.
+
+        Args:
+            client_order_id: Client ID of the adopted order.
+            pending: The adopted entry, seeded by ``_seed_adoption_watermarks``.
+            exchange_order_id: Venue order ID of the adopted order.
+        """
+        fill_rows, pending.adoption_fill_rows = pending.adoption_fill_rows, []
+        if not fill_rows:
+            return
+        exchange_name = self._get_exchange_name()
+        last_seen = self._absorb_idless_recovery_fills(
+            client_order_id, pending, fill_rows, exchange_name
+        )
+        await self._republish_recovery_fill_rows(
+            fill_rows, last_seen, exchange_order_id, pending.request, exchange_name
+        )
 
     async def _handle_ambiguous_submit(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError
@@ -7019,7 +7058,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         seeding (which needs the logical order identity for the
         executions read) can run. Best-effort like the original write:
         never raises, a miss is logged — the seeding step then defers
-        the adoption rather than guessing watermarks.
+        the adoption rather than guessing watermarks. The row is written
+        OPEN for a venue-terminal order: start-up recovery reads only
+        active rows, so a terminal row written before its fills and terminal
+        are booked would hide the order for good after a crash or a deferred
+        fill. The terminal execution closes the row once they are booked.
 
         Args:
             order: The reconstructed original request.
@@ -7037,9 +7080,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 return
             request = _exchange_order_request_from_core(order, self.wallet_public_id)
             durable_snapshot = snapshot
+            if snapshot.status in _VENUE_TERMINAL_STATUSES:
+                durable_snapshot = replace(snapshot, status=ExchangeOrderStatusEnum.OPEN)
             if not snapshot.amount_is_order_size:
                 durable_snapshot = replace(
-                    snapshot,
+                    durable_snapshot,
                     amount=order.quantity,
                     amount_decimal=str(order.quantity),
                 )
@@ -7113,6 +7158,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending.last_recorded_cum_qty = durable_max
         pending.last_recorded_fee = self._sum_row_fees(fill_rows)
         pending.last_published_fee = exec_fees
+        pending.adoption_fill_rows = fill_rows
         return True
         try:
             fill_rows = await self.repository.get_fill_venue_events_for_order(cid)

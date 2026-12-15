@@ -29420,8 +29420,12 @@ class SQLAlchemyRepository(Repository):
         commands with acceptance evidence, so a command whose ``order_accepted``
         or ``fill_observed`` event committed while its ``orders`` row write
         failed has no owner after a restart. So does an ``order_submit_unknown``
-        command that is no longer dispatched. A terminal event ends the search.
-        Ordered ``(created_at, id)`` for stable rotation.
+        command that is no longer dispatched. A terminal, breaker or interlock
+        event ends the search. A rejection ends it only while no acceptance or
+        fill was recorded after the latest rejection: such later evidence
+        supersedes a false absence rejection, as in
+        ``get_rejected_commands_with_later_live_evidence``. Ordered
+        ``(created_at, id)`` for stable rotation.
 
         Args:
             exchange: The executor's exchange name.
@@ -29439,6 +29443,23 @@ class SQLAlchemyRepository(Repository):
                 VenueEvent.event_type.in_(event_types),
             )
 
+        latest_rejection = (
+            select(func.coalesce(func.max(VenueEvent.id), 0))
+            .where(
+                VenueEvent.client_order_id == TradeCommand.client_order_id,
+                VenueEvent.event_type == "order_rejected",
+            )
+            .correlate(TradeCommand)
+            .scalar_subquery()
+        )
+        superseded_rejection = exists().where(
+            VenueEvent.client_order_id == TradeCommand.client_order_id,
+            VenueEvent.event_type.in_(_ORDER_LIVE_EVENT_TYPES),
+            VenueEvent.id > latest_rejection,
+        )
+        ending = tuple(
+            event_type for event_type in _ORDER_ENDING_EVENT_TYPES if event_type != "order_rejected"
+        )
         dispatched = (TradeCommandStatusEnum.DISPATCHED, TradeCommandStatusEnum.DIRECT_DISPATCHED)
         live = (TradeCommandStatusEnum.ACCEPTED, TradeCommandStatusEnum.PARTIALLY_FILLED)
         order_row = exists().where(
@@ -29462,7 +29483,8 @@ class SQLAlchemyRepository(Repository):
                             evidence(("order_submit_unknown",)),
                         ),
                     ),
-                    ~evidence(_ORDER_ENDING_EVENT_TYPES),
+                    ~evidence(ending),
+                    or_(~evidence(("order_rejected",)), superseded_rejection),
                     ~order_row,
                 )
                 .order_by(TradeCommand.created_at, TradeCommand.id)

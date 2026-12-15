@@ -930,16 +930,20 @@ acceptance. After a negative lookup, the executor rechecks the claim under
 the wallet fence and discards the absence count if eligibility changed.
 A young dispatch or unavailable ledger cannot contribute an absence.
 The executor commits `order_rejected` in the same transaction that checked
-for acceptance, so a waiting adopter records a later event ID. It publishes
-REJECTED only after releasing the fence and the credential lock, allowing one
-second per attempt. A failed or timed-out publish never undoes the committed
-rejection; reconciliation retries it every cycle until confirmed. Before each
-attempt, and after a confirmed one, the executor reads the wallet for a venue
-ID recorded since the rejection. If one exists, it publishes the adopted
-ACCEPTED re-arm instead of, or after, REJECTED, so the engine's last message
-matches Kraken. The retry queue lives in memory: if the executor restarts
-between the commit and a confirmed publish, the engine keeps its UNKNOWN guard
-and an operator must clear it. An expired, unaccepted send claim on the current
+for acceptance, so a waiting adopter records a later event ID. The same
+transaction appends the `reject_queued` reservation fact, which queues the
+publication durably. After releasing the fence and the credential lock, the
+executor publishes REJECTED only if that fact committed, allowing one second
+per attempt. A commit whose reply was lost therefore still publishes, and a
+rolled-back one does not. A failed or timed-out publish never undoes the
+committed rejection. Reconciliation, including the first cycle after a
+restart, retries every `reject_queued` fact that has no `reject_published`
+fact until a publish is confirmed. Before each attempt, and after a confirmed
+one, the executor reads the wallet for a venue ID recorded since the
+rejection. If one exists, it publishes the adopted ACCEPTED re-arm instead of,
+or after, REJECTED, so the engine's last message matches Kraken. If Kraken has
+already reported that order terminal, no re-arm is sent. The executor then logs
+`CRITICAL` and pages operators to reconcile the order's fills. An expired, unaccepted send claim on the current
 account counts absence even when the dispatch TTL is disabled, because its only
 send is spent and no late frame can place it.
 
@@ -961,10 +965,17 @@ evidence, so after a restart such an order would have no owner. Both start-up
 and every reconciliation cycle therefore look up, by client ID, each open
 create or submit command older than 120 s with `order_accepted` or
 `fill_observed` evidence (or `order_submit_unknown` once the command is
-accepted), no terminal event and no `orders` row. A found order, open or
-closed, is adopted: its row is repaired, its fills are booked and the engine
-guard resolves. Venue absence never rejects such an acknowledged order. It is
-logged every cycle for an operator to reconcile.
+accepted), no terminal, breaker or interlock event and no `orders` row. A
+rejection excludes the command only while no acceptance or fill was recorded
+after the latest rejection. A found order, open or closed, is adopted. Its row
+is repaired as open, so a crash or a deferred fill before the terminal is
+booked leaves it for the next start-up recovery. The terminal execution closes
+the row. Fills already recorded are republished under their own execution IDs,
+which the engine deduplicates, before the corrective for the venue's
+remainder. A fill that reached the engine before the row existed is therefore
+not booked twice. The engine guard then resolves. Venue absence never rejects
+such an acknowledged order. It is logged every cycle for an operator to
+reconcile.
 
 If the current account differs from the one that claimed the order, check the
 reservation status and verify the original account before releasing any
