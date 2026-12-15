@@ -232,6 +232,7 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
+from snapper.strategies.base import BaseStrategy
 from snapper.strategies.cointegration import CointegrationPairs
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
 from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
@@ -895,7 +896,41 @@ async def _run_summary_tick(launcher: ProcessLauncherService) -> bool:
     except Exception as exc:
         _cli_logger.warning("Strategies summary snapshot failed: %s", exc)
         return False
-    return getattr(launcher, "last_summary_ok", True) is True
+    return getattr(launcher, "last_summary_ok", False) is True
+
+
+def _max_live_strategy_silence(
+    launcher: ProcessLauncherService,
+    now: float,
+) -> float | None:
+    """Return the longest frame silence across running live-market strategies."""
+    started = getattr(launcher, "started_processes", None)
+    if not isinstance(started, Mapping):
+        return None
+    oldest_ts: float | None = None
+    for process in started.values():
+        if not isinstance(process, BaseStrategy) or process._is_paper_input:
+            continue
+        if not any(topic.startswith("market.") for topic in process.inputs):
+            continue
+        ts = process.last_data_timestamp
+        if oldest_ts is None or ts < oldest_ts:
+            oldest_ts = ts
+    if oldest_ts is None:
+        return None
+    return max(0.0, now - oldest_ts)
+
+
+def _record_liveness_tick(
+    liveness_path: Path,
+    launcher: ProcessLauncherService,
+    snapshot: StrategiesLivenessSnapshot,
+    *,
+    previously_failed: bool,
+) -> bool:
+    """Persist one liveness snapshot and return whether the filesystem write failed."""
+    del launcher
+    return not write_liveness_snapshot(liveness_path, snapshot, log_error=not previously_failed)
 
 
 async def _engine_summary_loop(
@@ -914,6 +949,7 @@ async def _engine_summary_loop(
     """
     last_summary_ok_at: float | None = None
     consecutive_failures = 0
+    liveness_write_failed = False
     try:
         while True:
             ok = await _run_summary_tick(launcher)
@@ -930,15 +966,20 @@ async def _engine_summary_loop(
                 consecutive_failures += 1
             if liveness_path is not None:
                 started = getattr(launcher, "started_processes", ())
-                write_liveness_snapshot(
+                snapshot = StrategiesLivenessSnapshot(
+                    updated_at=now,
+                    last_summary_ok_at=last_summary_ok_at,
+                    summary_ok=ok,
+                    publisher_attached=bool(getattr(launcher, "has_msg_publisher", False)),
+                    summary_consecutive_failures=consecutive_failures,
+                    running_strategies=len(started),
+                    max_live_strategy_silence_seconds=_max_live_strategy_silence(launcher, now),
+                )
+                liveness_write_failed = _record_liveness_tick(
                     liveness_path,
-                    StrategiesLivenessSnapshot(
-                        updated_at=now,
-                        last_summary_ok_at=last_summary_ok_at,
-                        summary_ok=ok,
-                        summary_consecutive_failures=consecutive_failures,
-                        running_strategies=len(started),
-                    ),
+                    launcher,
+                    snapshot,
+                    previously_failed=liveness_write_failed,
                 )
             await asyncio.sleep(_SUMMARY_INTERVAL_SECONDS)
     finally:

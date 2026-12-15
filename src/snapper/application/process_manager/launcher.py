@@ -520,6 +520,11 @@ class ProcessLauncherService:
         self._launch_generation: dict[str, int] = {}
         self.last_summary_ok: bool | None = None
 
+    @property
+    def has_msg_publisher(self) -> bool:
+        """Return whether a bus message publisher is currently attached."""
+        return self._msg_publisher is not None
+
     def set_msg_publisher(self, publisher: MessagePublisher | None) -> None:
         """Inject the bus publisher used for processes/strategies fanout.
 

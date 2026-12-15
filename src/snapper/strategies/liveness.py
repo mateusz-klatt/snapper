@@ -6,20 +6,22 @@ strategy runtime, SQLAlchemy, or FastAPI into memory.
 
 Environment variables registered in :data:`ENV_VARS`:
 
-- ``STRATEGIES_LIVENESS_FILE`` (default ``/tmp/snapper-strategies-liveness.json``):
+- ``STRATEGIES_LIVENESS_FILE`` (default ``/run/snapper/strategies-liveness.json``):
   atomic JSON heartbeat file updated on every strategies-engine summary tick.
-- ``STRATEGIES_LIVENESS_MAX_AGE_SECONDS`` (default ``60``, floor ``15``):
-  maximum age of the liveness snapshot and of the last healthy DB/summary
-  broadcast before the container healthcheck returns exit code ``1``.
+- ``STRATEGIES_LIVENESS_MAX_AGE_SECONDS`` (default ``60``, floor ``30``):
+  maximum age of the liveness snapshot before the container healthcheck returns
+  exit code ``1``.
 - ``STRATEGY_STALL_TIMEOUT_SECONDS`` (default ``300``, floor ``60``, ``0`` disables):
-  maximum silence on a market-subscribed strategy's ZMQ subscriber loop before
-  it reconnects its subscriber socket in place.
+  maximum silence on a live market-subscribed strategy's ZMQ subscriber loop before
+  it reconnects its subscriber socket in place and before the container healthcheck
+  flags a stuck live-market strategy.
 """
 
 import json
 import logging
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,9 +30,9 @@ from typing import TypeGuard
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LIVENESS_FILE: Final[str] = "/tmp/snapper-strategies-liveness.json"
+DEFAULT_LIVENESS_FILE: Final[str] = "/run/snapper/strategies-liveness.json"
 DEFAULT_LIVENESS_MAX_AGE_SECONDS: Final[float] = 60.0
-MIN_LIVENESS_MAX_AGE_SECONDS: Final[float] = 15.0
+MIN_LIVENESS_MAX_AGE_SECONDS: Final[float] = 30.0
 DEFAULT_STALL_TIMEOUT_SECONDS: Final[float] = 300.0
 MIN_STALL_TIMEOUT_SECONDS: Final[float] = 60.0
 
@@ -51,8 +53,21 @@ class StrategiesLivenessSnapshot:
     updated_at: float
     last_summary_ok_at: float | None
     summary_ok: bool
+    publisher_attached: bool
     summary_consecutive_failures: int
     running_strategies: int
+    max_live_strategy_silence_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedLiveness:
+    """Validated liveness fields decoded from disk."""
+
+    updated_at: float
+    last_summary_ok_at: float | None
+    summary_ok: bool
+    publisher_attached: bool
+    max_live_strategy_silence_seconds: float | None
 
 
 def resolve_liveness_file(env_value: str | None) -> Path:
@@ -91,8 +106,20 @@ def resolve_liveness_max_age(env_value: str | None) -> float:
     try:
         parsed = float(env_value)
     except ValueError:
+        logger.warning(
+            "Invalid %s=%r; using default %.0fs",
+            LIVENESS_MAX_AGE_ENV_VAR,
+            env_value,
+            DEFAULT_LIVENESS_MAX_AGE_SECONDS,
+        )
         return DEFAULT_LIVENESS_MAX_AGE_SECONDS
     if not math.isfinite(parsed) or parsed <= 0.0:
+        logger.warning(
+            "Non-positive %s=%r; using default %.0fs",
+            LIVENESS_MAX_AGE_ENV_VAR,
+            env_value,
+            DEFAULT_LIVENESS_MAX_AGE_SECONDS,
+        )
         return DEFAULT_LIVENESS_MAX_AGE_SECONDS
     return max(parsed, MIN_LIVENESS_MAX_AGE_SECONDS)
 
@@ -120,10 +147,22 @@ def resolve_stall_timeout(env_value: str | None) -> float:
     try:
         parsed = float(env_value)
     except ValueError:
+        logger.warning(
+            "Invalid %s=%r; using default %.0fs",
+            STALL_TIMEOUT_ENV_VAR,
+            env_value,
+            DEFAULT_STALL_TIMEOUT_SECONDS,
+        )
         return DEFAULT_STALL_TIMEOUT_SECONDS
     if not math.isfinite(parsed) or parsed < 0.0:
+        logger.warning(
+            "Invalid negative/non-finite %s=%r; using default %.0fs",
+            STALL_TIMEOUT_ENV_VAR,
+            env_value,
+            DEFAULT_STALL_TIMEOUT_SECONDS,
+        )
         return DEFAULT_STALL_TIMEOUT_SECONDS
-    if parsed == 0.0:
+    if math.isclose(parsed, 0.0, abs_tol=1e-9):
         return 0.0
     return max(parsed, MIN_STALL_TIMEOUT_SECONDS)
 
@@ -137,7 +176,12 @@ def stall_timeout_from_env() -> float:
     return resolve_stall_timeout(os.getenv(STALL_TIMEOUT_ENV_VAR))
 
 
-def write_liveness_snapshot(path: Path, snapshot: StrategiesLivenessSnapshot) -> bool:
+def write_liveness_snapshot(
+    path: Path,
+    snapshot: StrategiesLivenessSnapshot,
+    *,
+    log_error: bool = True,
+) -> bool:
     """Atomically persist one strategies-engine liveness snapshot.
 
     Writes to a sibling temporary file and replaces the target path so a
@@ -146,6 +190,7 @@ def write_liveness_snapshot(path: Path, snapshot: StrategiesLivenessSnapshot) ->
     Args:
         path: Target liveness JSON file path.
         snapshot: Current liveness state.
+        log_error: Whether to log an ``OSError`` failure at warning level.
 
     Returns:
         ``True`` on success, ``False`` if the filesystem write failed.
@@ -155,8 +200,10 @@ def write_liveness_snapshot(path: Path, snapshot: StrategiesLivenessSnapshot) ->
             "updated_at": snapshot.updated_at,
             "last_summary_ok_at": snapshot.last_summary_ok_at,
             "summary_ok": snapshot.summary_ok,
+            "publisher_attached": snapshot.publisher_attached,
             "summary_consecutive_failures": snapshot.summary_consecutive_failures,
             "running_strategies": snapshot.running_strategies,
+            "max_live_strategy_silence_seconds": snapshot.max_live_strategy_silence_seconds,
         },
         sort_keys=True,
     )
@@ -165,7 +212,8 @@ def write_liveness_snapshot(path: Path, snapshot: StrategiesLivenessSnapshot) ->
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, path)
     except OSError as exc:
-        logger.warning("Strategies liveness snapshot write failed at %s: %s", path, exc)
+        if log_error:
+            logger.warning("Strategies liveness snapshot write failed at %s: %s", path, exc)
         return False
     return True
 
@@ -187,7 +235,16 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _parse_liveness_payload(raw_text: str) -> tuple[float, float | None, bool] | None:
+def _parse_optional_number(value: object) -> tuple[bool, float | None]:
+    """Validate an optional finite float field from decoded JSON."""
+    if value is None:
+        return True, None
+    if _is_finite_number(value):
+        return True, float(value)
+    return False, None
+
+
+def _parse_liveness_payload(raw_text: str) -> _ParsedLiveness | None:
     """Decode and validate the required fields of a liveness snapshot file."""
     try:
         data: object = json.loads(raw_text)
@@ -196,16 +253,26 @@ def _parse_liveness_payload(raw_text: str) -> tuple[float, float | None, bool] |
     if not isinstance(data, dict):
         return None
     updated_at = data.get("updated_at")
-    last_summary_ok_at = data.get("last_summary_ok_at")
     summary_ok = data.get("summary_ok")
-    if not _is_finite_number(updated_at) or not isinstance(summary_ok, bool):
+    publisher_attached = data.get("publisher_attached")
+    if (
+        not _is_finite_number(updated_at)
+        or not isinstance(summary_ok, bool)
+        or not isinstance(publisher_attached, bool)
+    ):
         return None
-    if last_summary_ok_at is not None and not _is_finite_number(last_summary_ok_at):
+    last_ok_valid, last_summary_ok_at = _parse_optional_number(data.get("last_summary_ok_at"))
+    silence_valid, max_silence = _parse_optional_number(
+        data.get("max_live_strategy_silence_seconds")
+    )
+    if not last_ok_valid or not silence_valid:
         return None
-    return (
-        float(updated_at),
-        float(last_summary_ok_at) if last_summary_ok_at is not None else None,
-        summary_ok,
+    return _ParsedLiveness(
+        updated_at=float(updated_at),
+        last_summary_ok_at=last_summary_ok_at,
+        summary_ok=summary_ok,
+        publisher_attached=publisher_attached,
+        max_live_strategy_silence_seconds=max_silence,
     )
 
 
@@ -213,18 +280,29 @@ def evaluate_liveness_file(
     path: Path,
     *,
     max_age_seconds: float,
+    stall_timeout_seconds: float = 0.0,
     now: float | None = None,
 ) -> tuple[bool, str]:
     """Evaluate whether a strategies-engine liveness snapshot is healthy.
 
-    A brief transient PostgreSQL restart (shorter than ``max_age_seconds``)
-    keeps the container healthy while the summary loop continues ticking and
-    recovers on its own. A frozen event loop or a persistent DB/summary outage
-    exceeding ``max_age_seconds`` fails the check.
+    Separates engine-local failure modes from transient external PostgreSQL
+    outages:
+
+    - Fails unhealthy if the snapshot is missing, malformed, or older than
+      ``max_age_seconds`` (event loop frozen).
+    - Fails unhealthy if no summary bus publisher is attached or if summary
+      broadcast has never succeeded since startup.
+    - Fails unhealthy if ``stall_timeout_seconds > 0`` and any running
+      live-market strategy has been silent longer than ``stall_timeout_seconds``.
+    - Remains healthy across a transient PostgreSQL outage after healthy
+      startup while the engine event loop continues ticking and live strategies
+      continue receiving frames.
 
     Args:
         path: Path to the JSON liveness snapshot file.
-        max_age_seconds: Maximum allowed age for the tick and last healthy summary.
+        max_age_seconds: Maximum allowed age for the engine tick.
+        stall_timeout_seconds: Maximum allowed live-market strategy silence
+            (``0.0`` disables the strategy-silence check).
         now: Optional current epoch timestamp override for deterministic tests.
 
     Returns:
@@ -238,21 +316,32 @@ def evaluate_liveness_file(
     parsed = _parse_liveness_payload(raw_text)
     if parsed is None:
         return False, "liveness file payload is malformed"
-    updated_at, last_summary_ok_at, summary_ok = parsed
-    if current_time - updated_at > max_age_seconds:
+    if current_time - parsed.updated_at > max_age_seconds:
         return (
             False,
-            f"liveness snapshot stale ({current_time - updated_at:.1f}s > {max_age_seconds:.1f}s)",
+            f"liveness snapshot stale ({current_time - parsed.updated_at:.1f}s > {max_age_seconds:.1f}s)",
         )
-    if not summary_ok and (
-        last_summary_ok_at is None or current_time - last_summary_ok_at > max_age_seconds
+    if not parsed.publisher_attached:
+        return False, "summary publisher unavailable"
+    if not parsed.summary_ok and parsed.last_summary_ok_at is None:
+        return False, "summary broadcast has never succeeded"
+    if (
+        stall_timeout_seconds > 0.0
+        and parsed.max_live_strategy_silence_seconds is not None
+        and parsed.max_live_strategy_silence_seconds > stall_timeout_seconds
     ):
-        return False, "summary/database broadcast unhealthy beyond max age"
+        return (
+            False,
+            f"live market strategy silent ({parsed.max_live_strategy_silence_seconds:.1f}s > {stall_timeout_seconds:.1f}s)",
+        )
     return True, "ok"
 
 
 def run_healthcheck(*, now: float | None = None) -> int:
     """Run the container healthcheck against the configured liveness file.
+
+    Prints the failure reason to ``stderr`` when unhealthy so ``docker inspect``
+    surfaces diagnostic context.
 
     Args:
         now: Optional epoch timestamp override for deterministic tests.
@@ -260,9 +349,13 @@ def run_healthcheck(*, now: float | None = None) -> int:
     Returns:
         ``0`` when healthy, ``1`` when unhealthy.
     """
-    healthy, _reason = evaluate_liveness_file(
+    healthy, reason = evaluate_liveness_file(
         liveness_file_from_env(),
         max_age_seconds=liveness_max_age_from_env(),
+        stall_timeout_seconds=stall_timeout_from_env(),
         now=now,
     )
-    return 0 if healthy else 1
+    if not healthy:
+        print(reason, file=sys.stderr)
+        return 1
+    return 0

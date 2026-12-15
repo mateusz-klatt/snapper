@@ -852,8 +852,10 @@ class BaseStrategy(ABC):
         if not self.subscriber:
             logger.error(f"Strategy {self.name}: No subscriber socket in listen loop")
             return
-        has_market_inputs = any(topic.startswith(_MARKET_TOPIC_PREFIX) for topic in self.inputs)
-        stall_timeout = stall_timeout_from_env() if has_market_inputs else 0.0
+        has_live_market_inputs = not self._is_paper_input and any(
+            topic.startswith(_MARKET_TOPIC_PREFIX) for topic in self.inputs
+        )
+        stall_timeout = stall_timeout_from_env() if has_live_market_inputs else 0.0
         logger.info(f"Strategy {self.name}: Starting listen loop")
         try:
             while self._running:
@@ -861,6 +863,8 @@ class BaseStrategy(ABC):
                 if frame is None:
                     if not self._running:
                         break
+                    if self.subscriber.has_pending():
+                        continue
                     logger.warning(
                         f"Strategy {self.name}: No bus frames received for "
                         f"{stall_timeout:.0f}s; reconnecting subscriber socket"

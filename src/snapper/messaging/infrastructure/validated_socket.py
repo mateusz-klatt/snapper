@@ -66,9 +66,9 @@ __all__ = [
     "HWM_BROKER",
     "HWM_MARKET_DATA",
     "HWM_ORDER_FLOW",
-    "SUBSCRIBER_HEARTBEAT_IVL_MS",
-    "SUBSCRIBER_HEARTBEAT_TIMEOUT_MS",
-    "SUBSCRIBER_HEARTBEAT_TTL_MS",
+    "SUBSCRIBER_TCP_KEEPALIVE_CNT",
+    "SUBSCRIBER_TCP_KEEPALIVE_IDLE_S",
+    "SUBSCRIBER_TCP_KEEPALIVE_INTVL_S",
     "ValidatedPublisher",
     "ValidatedSubscriber",
     "apply_hwm",
@@ -83,9 +83,9 @@ HWM_MARKET_DATA = 20_000
 
 HWM_AUDIT = 10_000
 
-SUBSCRIBER_HEARTBEAT_IVL_MS: Final[int] = 15_000
-SUBSCRIBER_HEARTBEAT_TIMEOUT_MS: Final[int] = 30_000
-SUBSCRIBER_HEARTBEAT_TTL_MS: Final[int] = 45_000
+SUBSCRIBER_TCP_KEEPALIVE_IDLE_S: Final[int] = 60
+SUBSCRIBER_TCP_KEEPALIVE_INTVL_S: Final[int] = 15
+SUBSCRIBER_TCP_KEEPALIVE_CNT: Final[int] = 4
 
 
 def apply_hwm(
@@ -113,19 +113,24 @@ def apply_hwm(
 
 
 def apply_subscriber_keepalive(socket: zmq.asyncio.Socket | zmq.Socket[bytes]) -> None:
-    """Enable ZMTP heartbeats and TCP keepalive on a ZMQ subscriber socket.
+    """Enable bounded OS-level TCP keepalive on a ZMQ subscriber socket.
 
-    Must be called before ``connect()`` so libzmq detects dead or half-open
-    TCP connections to the broker and automatically reconnects and replays
-    subscriptions without leaving a strategy silently stalled.
+    Must be called before ``connect()`` so the kernel detects dead or
+    half-open TCP connections to the broker within roughly two minutes
+    (60s idle plus 4 probes at 15s intervals) instead of the 2-hour kernel
+    default. ZMTP heartbeats (``HEARTBEAT_IVL``/``TIMEOUT``/``TTL``) are
+    intentionally omitted on ``SUB`` sockets because under ``RCVHWM``
+    backpressure libzmq 4.3.5 stops reading TCP, lets heartbeat replies time
+    out, and can abort the process with ``Assertion failed: _input_stopped``
+    once draining resumes.
 
     Args:
         socket: Raw ZMQ SUB socket (async or sync).
     """
-    socket.setsockopt(zmq.HEARTBEAT_IVL, SUBSCRIBER_HEARTBEAT_IVL_MS)
-    socket.setsockopt(zmq.HEARTBEAT_TIMEOUT, SUBSCRIBER_HEARTBEAT_TIMEOUT_MS)
-    socket.setsockopt(zmq.HEARTBEAT_TTL, SUBSCRIBER_HEARTBEAT_TTL_MS)
     socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
+    socket.setsockopt(zmq.TCP_KEEPALIVE_IDLE, SUBSCRIBER_TCP_KEEPALIVE_IDLE_S)
+    socket.setsockopt(zmq.TCP_KEEPALIVE_INTVL, SUBSCRIBER_TCP_KEEPALIVE_INTVL_S)
+    socket.setsockopt(zmq.TCP_KEEPALIVE_CNT, SUBSCRIBER_TCP_KEEPALIVE_CNT)
 
 
 class ValidatedPublisher:
