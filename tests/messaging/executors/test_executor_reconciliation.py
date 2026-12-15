@@ -1912,7 +1912,7 @@ class TestAdoptedOrderRowRepair:
             return_value=_make_cmd_row()
         )
         ex.repository.get_order_identity_for_client_order_id = AsyncMock(
-            return_value=(5, "ord-pub-9", "ex-1")
+            return_value=(5, "ord-pub-9", "ex-1", 0.0)
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())
         ex.exchange_client._log_order_to_db.assert_not_awaited()

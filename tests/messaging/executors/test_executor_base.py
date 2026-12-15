@@ -7402,13 +7402,14 @@ async def test_handle_cancellation_records_terminal_venue_event() -> None:
         request=order_req, db_order_id=1, order_public_id="op-1"
     )
     ex.client_by_exchange["ex-1"] = "cid-1"
-    execution = SimpleNamespace(exec_type="canceled", symbol="BTC-USD")
+    execution = SimpleNamespace(exec_type="canceled", symbol="BTC-USD", cum_qty=None)
     result = await ex._handle_cancellation(execution, "ex-1", "cid-1", "kraken")
     assert result is True
     mock_repo.insert_order_terminal_once.assert_awaited_once()
     call_dict = mock_repo.insert_order_terminal_once.call_args.args[0]
     assert call_dict["event_type"] == "order_terminal"
     assert call_dict["instrument"] == "BTC-USD"
+    assert call_dict["cum_fill_size"] == 0.0
     mock_repo.insert_venue_event.assert_not_called()
 
 
@@ -11135,7 +11136,7 @@ async def test_recovery_replays_execution_insert_hole(
         db_order = _make_db_order(instrument=instrument, exchange=exchange, size=2.0)
         assert await recovered._recover_single_order(db_order, {"ex-1": snapshot}, exchange)
     else:
-        repo.get_order_identity_for_client_order_id.return_value = (1, "pub-c1", "ex-1")
+        repo.get_order_identity_for_client_order_id.return_value = (1, "pub-c1", "ex-1", 0.0)
         command = _durable_command(material={"instrument": instrument, "quantity": 2.0})
         await recovered._adopt_dispatched_snapshot(command, order, snapshot, "c1", exchange)
         adopted = recovered.pending_orders[order.client_order_id]
@@ -11794,31 +11795,38 @@ async def test_fill_waiting_on_cancel_lock_rechecks_its_holder() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execution_dropped_when_tracking_keeps_changing() -> None:
-    """Drop a frame whose tracking changes every time it reaches the fill lock.
+async def test_execution_kept_when_tracking_keeps_changing() -> None:
+    """Keep a frame whose tracking changes every time it reaches the fill lock.
 
     Given: An execution whose holder is replaced each time it acquires the fill lock,
     When: The executor processes it,
-    Then: It is dropped with an error after the bounded attempts and nothing publishes.
+    Then: After the bounded attempts it is kept for recovery with a critical alert,
+        never dropped, and nothing publishes.
     """
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live")
     executor, _, published, _ = _kraken_fee_executor(order)
     attempts = AsyncMock(return_value=False)
     executor._apply_under_current_holder = attempts
-    with patch.object(base_module.logger, "error") as error:
-        await executor._process_execution(_kraken_fee_stream(order))
+    frame = _kraken_fee_stream(order)
+    with (
+        patch.object(base_module.logger, "error") as error,
+        patch.object(base_module.logger, "critical") as critical,
+    ):
+        await executor._process_execution(frame)
 
     assert attempts.await_count == base_module._FILL_LOCK_RESOLVE_ATTEMPTS
-    assert "dropped" in error.call_args.args[0]
+    assert "unresolved fill" in critical.call_args.args[0]
+    assert not any("dropped" in entry.args[0] for entry in error.call_args_list)
+    assert executor._unresolved_fill_frames == {"ex-1": [frame]}
     published.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_unblock_replays_before_a_waiting_live_fill() -> None:
-    """Hold the fill lock from the proof through the replay.
+    """Prove outside the fill lock, then hold it from the re-check through the replay.
 
     Given: A restart blocked by an unreadable executions plane over an unpublished F1,
-    When: The read heals during a reconciliation pass while a live F2 waits on the fill lock,
+    When: The read heals and a live F2 arrives during the locked re-check of the proof,
     Then: The pass itself replays F1 before F2 runs, and each fill books once.
     """
     order = make_order(exchange="walutomat", instrument="EUR-PLN", mode="live", quantity=2.0)
@@ -11846,14 +11854,16 @@ async def test_unblock_replays_before_a_waiting_live_fill() -> None:
     executor._publish_execution = AsyncMock(side_effect=traced)
     live: list[asyncio.Task[None]] = []
 
-    async def heal(order_public_id: str, as_of: datetime) -> list[ExecutionRow]:
-        """Return a readable executions plane while a live F2 queues on the lock."""
-        if not live:
+    async def heal(order_public_id: str, as_of: datetime, **kwargs: bool) -> list[ExecutionRow]:
+        """Return a readable executions plane; a live F2 queues on the lock during the re-check."""
+        reads.append(executor.pending_orders[order.client_order_id].fill_lock.locked())
+        if len(reads) == 2:
             live_fill = _venue_fill(order, "walutomat", "F2", 0.3, 0.7)
             live.append(asyncio.create_task(executor._process_execution(live_fill)))
             await asyncio.sleep(0)
         return []
 
+    reads: list[bool] = []
     repo.get_executions_for_order.side_effect = heal
     recon = asyncio.create_task(
         executor._reconcile_fill_gap("walutomat", "ex-1", pending, _venue_snapshot(order, 0.7))
@@ -11861,6 +11871,7 @@ async def test_unblock_replays_before_a_waiting_live_fill() -> None:
     await recon
     await live[0]
 
+    assert reads == [False, True]
     assert pending.recovery_blocked is None
     assert [fill.trade_id for fill in ledger] == ["F1", "F2"]
     assert publishers[0] is recon
@@ -11886,6 +11897,629 @@ async def test_futures_redelivery_after_cache_eviction_is_not_republished() -> N
 
     assert [entry.trade_id for entry in ledger] == ["F1"]
     _assert_fill_invariants(ledger, _durable_fill_rows(recorded))
+
+
+@pytest.mark.asyncio
+async def test_adoption_blocks_on_order_row_published_total() -> None:
+    """Keep the order row's published total through ghost adoption.
+
+    Given: A legacy F1 row of 0.4 without an execution, and an active order row recording
+        0.4 filled because a corrective published it and then lost its execution insert,
+    When: Reconciliation adopts the order from the venue,
+    Then: The order is adopted blocked and F1 is not replayed under its own ID.
+    """
+    order = make_order(exchange="walutomat", instrument="EUR-PLN", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    row = _fill_row(0.4, 0.4, "F1", fee=0.04)
+    row["fee_asset"] = "PLN"
+    rows = cast(list[VenueEventRow], [row])
+    repo.get_fill_venue_events_for_order.return_value = rows
+    repo.get_executions_for_order.return_value = []
+    repo.get_order_identity_for_client_order_id.return_value = (1, "pub-c1", "ex-1", 0.4)
+    ledger: list[ExecutionData] = []
+    executor, _ = _fresh_ledger_executor(order, "walutomat", repo, [], ledger)
+    snapshot = _venue_snapshot(order, 0.4)
+    command = _durable_command(material={"instrument": "EUR-PLN", "quantity": 2.0})
+
+    await executor._adopt_dispatched_snapshot(
+        command, order, snapshot, order.client_order_id, "walutomat"
+    )
+
+    pending = executor.pending_orders[order.client_order_id]
+    assert pending.published_total_record == pytest.approx(0.4)
+    assert pending.recovery_blocked is not None
+    assert await executor._reconcile_fill_gap("walutomat", "ex-1", pending, snapshot) == "deferred"
+    assert ledger == []
+    _assert_fill_invariants(ledger, rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "walutomat"])
+async def test_unreadable_fill_rows_block_until_both_planes_read(exchange: OrderExchange) -> None:
+    """Block a restart whose durable fill rows cannot be read, whatever the venue reports.
+
+    Given: F1 published 0.4 with its execution, and a restart whose venue_events read fails
+        while the venue snapshot is stale at zero,
+    When: Reconciliation sees 0.4 while the read still fails, then both reads succeed,
+    Then: Nothing more publishes, and only the durable proof lifts the block.
+    """
+    instrument = "EUR-PLN" if exchange == "walutomat" else "BTC-EUR"
+    order = make_order(exchange=exchange, instrument=instrument, mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    ledger: list[ExecutionData] = []
+    original, _, recorded = _ledger_executor(order, exchange, repo, [], ledger)
+    await original._process_execution(_blocked_fill(order, exchange, "F1", 0.4, 0.4))
+    rows = _durable_fill_rows(recorded)
+    repo.get_fill_venue_events_for_order.side_effect = SQLAlchemyError("fill rows unreadable")
+    repo.get_executions_for_order.return_value = [
+        entry.kwargs for entry in repo.insert_execution.await_args_list
+    ]
+    executor, _ = _fresh_ledger_executor(order, exchange, repo, [], ledger)
+    db_order = _make_db_order(instrument=instrument, exchange=exchange, size=2.0, filled_size=0.4)
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._recover_single_order(
+            db_order, {"ex-1": _venue_snapshot(order, 0.0)}, exchange
+        )
+    pending = executor.pending_orders[order.client_order_id]
+    assert pending.recovery_blocked is not None
+    assert "Fill recovery BLOCKED" in critical.call_args.args[0]
+
+    snapshot = _venue_snapshot(order, 0.4)
+    assert await executor._reconcile_fill_gap(exchange, "ex-1", pending, snapshot) == "deferred"
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+
+    repo.get_fill_venue_events_for_order.side_effect = None
+    repo.get_fill_venue_events_for_order.return_value = rows
+    assert await executor._reconcile_fill_gap(exchange, "ex-1", pending, snapshot) == "no_gap"
+    assert pending.recovery_blocked is None
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+    _assert_fill_invariants(ledger, rows)
+
+
+def _held_cancel_executor(
+    order: OrderRequestData, ledger: list[ExecutionData], outcomes: list[bool] | None = None
+) -> tuple[MergedDummyExecutor, base_module.PendingOrderState, AsyncMock]:
+    """Track a Kraken order whose terminal writes succeed and whose events are captured."""
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    executor, pending, recorded = _ledger_executor(order, "kraken", repo, outcomes or [], ledger)
+    executor._record_or_hold_order_terminal = AsyncMock(return_value=order.instrument)
+    executor._publish_cancel_event = AsyncMock(return_value=None)
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    return executor, pending, recorded
+
+
+def _canceled_frame(order: OrderRequestData, cum: float | None) -> ExecutionUpdate:
+    """Build a stream cancel frame that may carry the venue's filled cumulative."""
+    return replace(
+        _kraken_fee_stream(order),
+        exec_type="canceled",
+        exec_id=None,
+        order_status=ExchangeOrderStatusEnum.CANCELED,
+        cum_qty=cum,
+        last_qty=None,
+        fees=None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["stale_read", "stream"])
+async def test_held_cancel_survives_every_terminal_path(terminal: str) -> None:
+    """Hold the terminal of a cancel that reported fills nobody booked, on every path.
+
+    Given: A confirmed cancel that reports 0.4 filled while nothing is booked,
+    When: A stale cancelled read reporting 0, or a stream cancel, arrives before the booking,
+    Then: Tracking stays and nothing terminal publishes until reconciliation books 0.4 once.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=2.0)
+    ledger: list[ExecutionData] = []
+    executor, pending, recorded = _held_cancel_executor(order, ledger)
+    canceled = replace(
+        _venue_snapshot(order, 0.4), status=ExchangeOrderStatusEnum.CANCELED, remaining=1.6
+    )
+    client = cast(AsyncMock, executor.exchange_client)
+
+    await executor._handle_cancel_result(_confirmed_cancel(order, "kraken"), canceled, "kraken")
+    if terminal == "stale_read":
+        client.get_order = AsyncMock(return_value=replace(canceled, filled=0.0))
+        await executor._reconcile_disappeared_order("kraken", "ex-1", pending)
+    else:
+        await executor._process_execution(_canceled_frame(order, None))
+
+    assert executor.pending_orders[order.client_order_id] is pending
+    cast(AsyncMock, executor._publish_cancel_event).assert_not_awaited()
+    cast(AsyncMock, executor._publish_stream_terminal_event).assert_not_awaited()
+    assert ledger == []
+
+    client.get_order = AsyncMock(return_value=canceled)
+    await executor._reconcile_disappeared_order("kraken", "ex-1", pending)
+    assert [(fill.trade_id, fill.last_size) for fill in ledger] == [
+        ("recon-ex-1-c0.4", pytest.approx(0.4))
+    ]
+    cast(AsyncMock, executor._publish_stream_terminal_event).assert_awaited_once()
+    assert order.client_order_id not in executor.pending_orders
+    _assert_fill_invariants(ledger, _durable_fill_rows(recorded))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold", ["blocked", "queued", "unbooked"])
+async def test_held_rest_cancel_publishes_no_cancelled(hold: str) -> None:
+    """Publish no CANCELLED while a confirmed cancel holds tracking for its fills.
+
+    Given: A blocked recovery, a queued unpublished fill, or a cancel reporting unbooked fill,
+    When: The venue confirms the cancel,
+    Then: Tracking stays and no CANCELLED event goes out ahead of the fills.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=2.0)
+    ledger: list[ExecutionData] = []
+    executor, pending, _ = _held_cancel_executor(order, ledger, [False, False])
+    reported = 0.0
+    if hold == "blocked":
+        pending.recovery_blocked = "the executions read failed"
+    elif hold == "queued":
+        await executor._process_execution(_blocked_fill(order, "kraken", "F1", 0.4, 0.4))
+        assert list(pending.unpublished_fills) == ["F1"]
+    else:
+        reported = 0.4
+    canceled = replace(
+        _venue_snapshot(order, reported), status=ExchangeOrderStatusEnum.CANCELED, remaining=1.6
+    )
+
+    await executor._handle_cancel_result(_confirmed_cancel(order, "kraken"), canceled, "kraken")
+
+    assert executor.pending_orders[order.client_order_id] is pending
+    assert pending.cancel_event_held
+    cast(AsyncMock, executor._publish_cancel_event).assert_not_awaited()
+    assert ledger == []
+
+
+@pytest.mark.asyncio
+async def test_stream_cancel_with_unbooked_cumulative_is_held() -> None:
+    """Hold a stream cancel whose cumulative exceeds what was booked.
+
+    Given: A tracked Kraken order with nothing booked,
+    When: A stream cancel frame reports 0.4 filled ahead of the trade frame,
+    Then: The terminal is held and tracking stays, so reconciliation can book the fill.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=2.0)
+    ledger: list[ExecutionData] = []
+    executor, pending, _ = _held_cancel_executor(order, ledger)
+
+    await executor._process_execution(_canceled_frame(order, 0.4))
+
+    assert executor.pending_orders[order.client_order_id] is pending
+    assert pending.cancel_reported_filled == pytest.approx(0.4)
+    assert pending.stream_terminal_pending is not None
+    cast(AsyncMock, executor._record_or_hold_order_terminal).assert_not_awaited()
+    cast(AsyncMock, executor._publish_stream_terminal_event).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_terminal_records_booked_cumulative() -> None:
+    """Write the booked cumulative on a confirmed cancel's order_terminal row.
+
+    Given: A tracked Kraken order with 0.4 booked,
+    When: The venue confirms a cancel that reports 0.4 filled,
+    Then: The order_terminal params carry cum_fill_size 0.4.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=2.0)
+    ledger: list[ExecutionData] = []
+    executor, pending, _ = _held_cancel_executor(order, ledger)
+    await executor._process_execution(_blocked_fill(order, "kraken", "F1", 0.4, 0.4))
+    canceled = replace(
+        _venue_snapshot(order, 0.4), status=ExchangeOrderStatusEnum.CANCELED, remaining=1.6
+    )
+
+    await executor._handle_cancel_result(_confirmed_cancel(order, "kraken"), canceled, "kraken")
+
+    params = cast(AsyncMock, executor._record_or_hold_order_terminal).await_args.args[1]
+    assert params["cum_fill_size"] == pytest.approx(0.4)
+    cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once()
+    assert order.client_order_id not in executor.pending_orders
+    assert base_module.ExchangeExecutorService._order_terminal_params(
+        "kraken", "BTC-EUR", "ex-1", "c1", "canceled", None
+    ) == {
+        "event_type": "order_terminal",
+        "exchange_name": "kraken",
+        "instrument": "BTC-EUR",
+        "exchange_order_id": "ex-1",
+        "client_order_id": "c1",
+        "status": "canceled",
+        "cum_fill_size": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_native_futures_unbooked_cancel_escalates_once() -> None:
+    """Escalate a native Futures cancel whose reported fill no corrective can book.
+
+    Given: A confirmed Kraken Futures cancel reporting 0.4 filled while nothing is booked,
+    When: Native reconciliation retries the terminal twice, then the fill is booked,
+    Then: One critical escalation keeps the order tracked, and CANCELLED publishes once after.
+    """
+    order = make_order(exchange="kraken_futures", instrument="BTC-USD", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    ledger: list[ExecutionData] = []
+    executor, pending, _ = _ledger_executor(order, "kraken_futures", repo, [], ledger)
+    executor._record_or_hold_order_terminal = AsyncMock(return_value=order.instrument)
+    executor._publish_cancel_event = AsyncMock(return_value=None)
+    canceled = replace(
+        _venue_snapshot(order, 0.4), status=ExchangeOrderStatusEnum.CANCELED, remaining=1.6
+    )
+    cancel = _confirmed_cancel(order, "kraken_futures")
+    await executor._handle_cancel_result(cancel, canceled, "kraken_futures")
+    publish_cancel = cast(AsyncMock, executor._publish_cancel_event)
+    publish_cancel.assert_not_awaited()
+
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._retry_native_confirmed_terminals("kraken_futures")
+        await executor._retry_native_confirmed_terminals("kraken_futures")
+    assert critical.call_count == 1
+    assert "cannot book" in critical.call_args.args[0]
+    assert executor.pending_orders[order.client_order_id] is pending
+    publish_cancel.assert_not_awaited()
+
+    await executor._process_execution(_venue_fill(order, "kraken_futures", "F1", 0.4, 0.4))
+    await executor._retry_native_confirmed_terminals("kraken_futures")
+    publish_cancel.assert_awaited_once()
+    assert publish_cancel.await_args.args[1] == OrderEventEnum.CANCELLED
+    assert order.client_order_id not in executor.pending_orders
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+
+
+@pytest.mark.asyncio
+async def test_fill_left_without_holder_is_kept_for_recovery() -> None:
+    """Keep a fill whose tracking ended while it waited, instead of the orphan buffer.
+
+    Given: A tracked Kraken order with nothing booked and F1 waiting on the fill lock,
+    When: Tracking ends before F1 acquires the lock,
+    Then: F1 is kept with a critical alert, and reconciliation books it once the
+        order is tracked again.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    ledger: list[ExecutionData] = []
+    executor, pending, recorded = _ledger_executor(order, "kraken", repo, [], ledger)
+    await pending.fill_lock.acquire()
+    waiting = asyncio.create_task(
+        executor._process_execution(_blocked_fill(order, "kraken", "F1", 0.4, 0.4))
+    )
+    await asyncio.sleep(0)
+    executor._forget_pending_order(order.client_order_id)
+    executor.client_by_exchange.pop("ex-1")
+    with patch.object(base_module.logger, "critical") as critical:
+        pending.fill_lock.release()
+        await waiting
+
+    assert executor.orphaned_executions == {}
+    assert ledger == []
+    assert "unresolved fill" in critical.call_args.args[0]
+    assert "unresolved fill frames: 1" in executor._heartbeat_warning_reasons(0.0, 0.0, {})
+    await executor._retry_pending_reconciliation_work()
+    assert ledger == []
+
+    tracked = base_module.PendingOrderState(
+        request=order, exchange_order_id="ex-1", order_public_id="pub-c1", oneshot=False
+    )
+    executor.pending_orders[order.client_order_id] = tracked
+    executor.client_by_exchange["ex-1"] = order.client_order_id
+    await executor._retry_pending_reconciliation_work()
+    await executor._retry_pending_reconciliation_work()
+
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+    assert executor._unresolved_fill_frames == {}
+    _assert_fill_invariants(ledger, _durable_fill_rows(recorded))
+
+
+@pytest.mark.asyncio
+async def test_delta_only_retained_frame_waits_for_operator() -> None:
+    """Never replay a retained delta-only frame, since no cumulative proves its coverage.
+
+    Given: A retained Kraken Futures delta-only fill and its order tracked again,
+    When: Reconciliation retries retained frames,
+    Then: The frame stays retained and nothing publishes.
+    """
+    order = make_order(exchange="kraken_futures", instrument="BTC-USD", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    ledger: list[ExecutionData] = []
+    executor, _, _ = _ledger_executor(order, "kraken_futures", repo, [], ledger)
+    frame = _venue_fill(order, "kraken_futures", "F1", 0.4, 0.4)
+    with patch.object(base_module.logger, "critical"):
+        executor._retain_unresolved_fill(frame, "kraken_futures", "a test")
+        executor._retain_unresolved_fill(frame, "kraken_futures", "a test")
+
+    await executor._retry_pending_reconciliation_work()
+
+    assert executor._unresolved_fill_frames == {"ex-1": [frame]}
+    assert ledger == []
+
+
+@pytest.mark.asyncio
+async def test_redelivered_fill_while_blocked_is_not_recorded_again() -> None:
+    """Record a redelivered delta-only fill once while recovery is blocked.
+
+    Given: A Kraken Futures F1 that recorded and published 0.4, and a restart blocked by an
+        unreadable executions plane,
+    When: The venue redelivers F1 while blocked and the executions read then heals,
+    Then: No second F1 row is written and the proven prefix stays at 0.4.
+    """
+    order = make_order(exchange="kraken_futures", instrument="BTC-USD", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    ledger: list[ExecutionData] = []
+    original, _, recorded = _ledger_executor(order, "kraken_futures", repo, [], ledger)
+    fill = _venue_fill(order, "kraken_futures", "F1", 0.4, 0.4)
+    await original._process_execution(fill)
+    rows = _durable_fill_rows(recorded)
+    repo.get_fill_venue_events_for_order.return_value = rows
+    repo.get_executions_for_order.side_effect = SQLAlchemyError("executions unreadable")
+    executor, live_rows = _fresh_ledger_executor(order, "kraken_futures", repo, [], ledger)
+    db_order = _make_db_order(instrument="BTC-USD", exchange="kraken_futures", size=2.0)
+    await executor._recover_single_order(
+        db_order, {"ex-1": _venue_snapshot(order, 0.4)}, "kraken_futures"
+    )
+    pending = executor.pending_orders[order.client_order_id]
+    assert pending.recovery_blocked is not None
+
+    await executor._process_execution(fill)
+
+    assert _durable_fill_rows(live_rows) == []
+    repo.get_executions_for_order.side_effect = None
+    repo.get_executions_for_order.return_value = [
+        entry.kwargs for entry in repo.insert_execution.await_args_list
+    ]
+    snapshot = _venue_snapshot(order, 0.4)
+    assert (
+        await executor._reconcile_fill_gap("kraken_futures", "ex-1", pending, snapshot) == "no_gap"
+    )
+    assert pending.recovery_blocked is None
+    assert pending.last_seen_cum_qty == pytest.approx(0.4)
+    assert [entry.trade_id for entry in ledger] == ["F1"]
+
+
+def test_published_prefix_dedupes_exec_ids_first_row_wins() -> None:
+    """Advance the proven prefix through each exec id's first row only.
+
+    Given: F1 at 0.4 and a redelivered F1 row with a fabricated cumulative of 0.8,
+    When: Recovery computes the published prefix,
+    Then: The prefix stops at 0.4.
+    """
+    rows = cast(list[VenueEventRow], [_fill_row(0.4, 0.4, "F1"), _fill_row(0.8, 0.4, "F1")])
+    assert MergedDummyExecutor._published_fill_prefix(rows, {"F1"}) == pytest.approx(0.4)
+    assert MergedDummyExecutor._durable_fill_max(rows) == pytest.approx(0.4)
+    idless = cast(list[VenueEventRow], [_fill_row(0.4, 0.4, None), _fill_row(0.8, 0.4, None)])
+    assert MergedDummyExecutor._durable_fill_max(idless) == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
+async def test_delta_only_fill_behind_blocked_corrective_is_kept_not_recorded() -> None:
+    """Refuse an additive cumulative for a delta-only fill while a corrective may cover it.
+
+    Given: A restart blocked by an unreadable executions plane over a recon corrective row of 0.4,
+    When: The real delta-only fill F1 of 0.4 arrives while blocked and the read then heals,
+    Then: F1 is kept with a critical alert, never recorded, and never published.
+    """
+    order = make_order(exchange="kraken_futures", instrument="BTC-USD", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    corrective = _fill_row(0.4, 0.4, "recon-ex-1-c0.4")
+    rows = cast(list[VenueEventRow], [corrective])
+    repo.get_fill_venue_events_for_order.return_value = rows
+    repo.get_executions_for_order.side_effect = SQLAlchemyError("executions unreadable")
+    ledger: list[ExecutionData] = []
+    executor, live_rows = _fresh_ledger_executor(order, "kraken_futures", repo, [], ledger)
+    db_order = _make_db_order(instrument="BTC-USD", exchange="kraken_futures", size=2.0)
+    await executor._recover_single_order(
+        db_order, {"ex-1": _venue_snapshot(order, 0.4)}, "kraken_futures"
+    )
+    pending = executor.pending_orders[order.client_order_id]
+
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._process_execution(_venue_fill(order, "kraken_futures", "F1", 0.4, 0.4))
+    assert "unresolved fill" in critical.call_args.args[0]
+    assert _durable_fill_rows(live_rows) == []
+
+    repo.get_executions_for_order.side_effect = None
+    repo.get_executions_for_order.return_value = [
+        {"exec_id": "recon-ex-1-c0.4", "size": 0.4, "fee": 0.0, "fee_asset": ""}
+    ]
+    snapshot = _venue_snapshot(order, 0.4)
+    assert await executor._reconcile_fill_gap("kraken_futures", "ex-1", pending, snapshot) == (
+        "no_gap"
+    )
+    await executor._retry_pending_reconciliation_work()
+    assert ledger == []
+    assert list(executor._unresolved_fill_frames) == ["ex-1"]
+
+
+@pytest.mark.asyncio
+async def test_fill_recorded_while_fill_rows_unread_is_kept() -> None:
+    """Keep a live fill instead of recording it against an unread durable watermark.
+
+    Given: A restart blocked because the venue_events read failed,
+    When: A live Kraken fill arrives, then both planes read and the block lifts,
+    Then: The fill is not recorded while blocked and books once on the next pass.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_fill_venue_events_for_order.side_effect = SQLAlchemyError("fill rows unreadable")
+    repo.get_executions_for_order.return_value = []
+    ledger: list[ExecutionData] = []
+    executor, live_rows = _fresh_ledger_executor(order, "kraken", repo, [], ledger)
+    db_order = _make_db_order(instrument="BTC-EUR", exchange="kraken", size=2.0)
+    await executor._recover_single_order(db_order, {"ex-1": _venue_snapshot(order, 0.0)}, "kraken")
+    pending = executor.pending_orders[order.client_order_id]
+
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(_blocked_fill(order, "kraken", "F1", 0.4, 0.4))
+    assert _durable_fill_rows(live_rows) == []
+
+    repo.get_fill_venue_events_for_order.side_effect = None
+    repo.get_fill_venue_events_for_order.return_value = []
+    assert (
+        await executor._reconcile_fill_gap("kraken", "ex-1", pending, _venue_snapshot(order, 0.0))
+        == "no_gap"
+    )
+    await executor._retry_pending_reconciliation_work()
+
+    assert [fill.trade_id for fill in ledger] == ["F1"]
+    assert executor._unresolved_fill_frames == {}
+    _assert_fill_invariants(ledger, _durable_fill_rows(live_rows))
+
+
+@pytest.mark.asyncio
+async def test_recovery_proof_reads_outside_the_fill_lock() -> None:
+    """Read the durable planes for a blocked order without holding its fill lock.
+
+    Given: A blocked Walutomat order whose executions read is slow,
+    When: Reconciliation retries the proof,
+    Then: The fill lock stays free during the read, and a read past the timeout defers.
+    """
+    order = make_order(exchange="walutomat", instrument="EUR-PLN", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_fill_venue_events_for_order.return_value = []
+    ledger: list[ExecutionData] = []
+    executor, pending, _ = _ledger_executor(order, "walutomat", repo, [], ledger)
+    executor.repository = repo
+    pending.recovery_blocked = "the executions read failed"
+    observed: list[bool] = []
+    release = asyncio.Event()
+
+    async def slow(order_public_id: str, as_of: datetime, **kwargs: bool) -> list[ExecutionRow]:
+        """Record whether the fill lock is held, then wait until released."""
+        observed.append(pending.fill_lock.locked())
+        await release.wait()
+        return []
+
+    repo.get_executions_for_order.side_effect = slow
+    snapshot = _venue_snapshot(order, 0.0)
+    with patch.object(base_module, "_RECOVERY_PROOF_READ_TIMEOUT_S", 0.01):
+        result = await asyncio.wait_for(
+            executor._reconcile_fill_gap("walutomat", "ex-1", pending, snapshot), 2.0
+        )
+    assert result == "deferred"
+    assert observed == [False]
+    assert pending.recovery_blocked is not None
+    release.set()
+
+    assert await executor._reconcile_fill_gap("walutomat", "ex-1", pending, snapshot) == "no_gap"
+    assert observed == [False, False, True]
+    assert pending.recovery_blocked is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_proof_that_fails_its_locked_recheck_stays_blocked() -> None:
+    """Keep the block when the proof passes without the lock but fails under it.
+
+    Given: A blocked Walutomat order whose executions read succeeds once, then fails,
+    When: Reconciliation retries the proof,
+    Then: The locked re-check fails, the order stays blocked and nothing publishes.
+    """
+    order = make_order(exchange="walutomat", instrument="EUR-PLN", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_fill_venue_events_for_order.return_value = []
+    repo.get_executions_for_order.side_effect = [[], SQLAlchemyError("executions unreadable")]
+    ledger: list[ExecutionData] = []
+    executor, pending, _ = _ledger_executor(order, "walutomat", repo, [], ledger)
+    executor.repository = repo
+    pending.recovery_blocked = "the executions read failed"
+
+    with patch.object(base_module.logger, "error") as error:
+        result = await executor._reconcile_fill_gap(
+            "walutomat", "ex-1", pending, _venue_snapshot(order, 0.4)
+        )
+
+    assert result == "deferred"
+    assert "re-checked under the fill lock" in error.call_args.args[0]
+    assert pending.recovery_blocked is not None
+    assert ledger == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unqueued", ["idless", "non_advancing"])
+async def test_published_fee_matches_durable_fee_after_unqueued_rows(unqueued: str) -> None:
+    """Count an absorbed or non-advancing row's fee as shown on both fee planes.
+
+    Given: A restart over an id-less absorbed row, or a non-advancing row behind a published F1,
+    When: The next Walutomat poll carries the cumulative fee,
+    Then: The published fee equals the fee written to its durable row.
+    """
+    order = make_order(exchange="walutomat", instrument="EUR-PLN", mode="live", quantity=2.0)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    if unqueued == "idless":
+        rows = [_fill_row(0.4, 0.4, None, fee=0.4)]
+        execs: list[dict[str, object]] = []
+    else:
+        rows = [_fill_row(0.4, 0.4, "F1", fee=0.4), _fill_row(0.4, 0.1, "F1x", fee=0.1)]
+        execs = [{"exec_id": "F1", "size": 0.4, "fee": 0.4, "fee_asset": "PLN"}]
+    for row in rows:
+        row["fee_asset"] = "PLN"
+    repo.get_fill_venue_events_for_order.return_value = rows
+    repo.get_executions_for_order.return_value = execs
+    ledger: list[ExecutionData] = []
+    executor, live_rows = _fresh_ledger_executor(order, "walutomat", repo, [], ledger)
+    db_order = _make_db_order(instrument="EUR-PLN", exchange="walutomat", size=2.0)
+    await executor._recover_single_order(
+        db_order, {"ex-1": _venue_snapshot(order, 0.4)}, "walutomat"
+    )
+    pending = executor.pending_orders[order.client_order_id]
+    assert pending.recovery_blocked is None
+
+    await executor._process_execution(_venue_fill(order, "walutomat", "W2", 0.3, 0.7))
+
+    assert [fill.trade_id for fill in ledger] == ["W2"]
+    _assert_fill_invariants(ledger, _durable_fill_rows(live_rows))
+    assert pending.last_published_fee == pending.last_recorded_fee
+
+
+@pytest.mark.asyncio
+async def test_recovery_reads_executions_clock_free(tmp_path: Path) -> None:
+    """Prove a published fill whose rows are stamped ahead of the local clock.
+
+    Given: A real SQLite repository with an order and its F1 execution stamped an hour
+        ahead of the recovering process's clock,
+    When: Recovery reads both durable planes,
+    Then: F1 is proven published and the order is not blocked.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, _, _ = _kraken_fee_executor(order)
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'skew.db'}")
+    executor.repository = repository
+    del executor._record_venue_event
+    client = KrakenExchangeClient(repository=repository)
+    client.set_tracker(executor._tracker)
+    executor.exchange_client = client
+    executor.wallet_public_id = _INTENT_WALLET
+    executor._recovered_oneshot = AsyncMock(return_value=False)
+    instrument_id = "00000000-0000-7000-8000-000000000591"
+    ahead = datetime.now(UTC) + timedelta(hours=1)
+    try:
+        await repository.create_all()
+        await seed_instrument(repository, instrument_id, order.instrument, None)
+        _, public_id = await repository.insert_order(
+            instrument_public_id=instrument_id,
+            wallet_public_id=_INTENT_WALLET,
+            client_order_id=order.client_order_id,
+            exchange_order_id="ex-1",
+            created_at=ahead,
+            side="sell",
+            order_type="limit",
+            price=100.0,
+            size=1.0,
+            status="open",
+            session_id="s1",
+            sequence_id=1,
+            timestamp=ahead,
+        )
+        pending.order_public_id = public_id
+        await executor._process_execution(replace(_kraken_fee_stream(order), timestamp=ahead))
+        executor._seen_exec_ids.clear()
+        seeds = await executor._read_recovery_watermarks(
+            order.client_order_id, public_id, "kraken", 0.4
+        )
+    finally:
+        await repository.engine.dispose()
+    assert seeds is not None
+    assert seeds.blocked_reason is None
+    assert seeds.last_seen_cum_qty == pytest.approx(0.4)
+    assert seeds.published_exec_ids == {"ws-fee"}
 
 
 @pytest.mark.asyncio
@@ -12473,13 +13107,13 @@ class TestRecoveryWatermarkSeeding:
         assert ex.pending_orders["c1"].db_order_id == 4242
 
     @pytest.mark.asyncio
-    async def test_venue_events_unreadable_falls_back_to_legacy(self) -> None:
-        """An unreadable durable plane degrades to venue-truth seeding.
+    async def test_venue_events_unreadable_blocks_the_order(self) -> None:
+        """An unreadable durable plane blocks the order instead of seeding from the venue.
 
-        Given: get_fill_venue_events_for_order raises,
+        Given: get_fill_venue_events_for_order raises and the venue reports 0.7,
         When: Recovery runs,
-        Then: Both watermarks seed from the venue snapshot (today's
-            behavior, no correctives, never a double-apply).
+        Then: The order stays tracked with fill recovery blocked, its
+            watermarks do not adopt the venue snapshot, and nothing publishes.
         """
         ex = self._executor(fill_rows=[], execs=[], snap_filled=0.7)
         ex.repository.get_fill_venue_events_for_order = AsyncMock(
@@ -12487,8 +13121,8 @@ class TestRecoveryWatermarkSeeding:
         )
         await ex._recover_pending_orders("kraken")
         pending = ex.pending_orders["c1"]
-        assert pending.last_seen_cum_qty == pytest.approx(0.7)
-        assert pending.last_recorded_cum_qty == pytest.approx(0.7)
+        assert pending.recovery_blocked is not None
+        assert pending.last_seen_cum_qty == pytest.approx(0.0)
         assert _recovery_sent_fills(ex) == []
 
     @pytest.mark.asyncio

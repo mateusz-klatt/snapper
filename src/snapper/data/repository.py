@@ -17479,35 +17479,41 @@ class SQLAlchemyRepository(Repository):
         self,
         order_public_id: str,
         as_of: datetime,
+        *,
+        clock_free: bool = False,
     ) -> list[ExecutionRow]:
-        """SQL-filtered executions for a single order; oldest-first."""
+        """SQL-filtered executions for a single order; oldest-first.
+
+        ``clock_free`` selects current versions by the ``known_to`` sentinel
+        and ignores ``as_of``, like :meth:`get_active_orders_for_recovery`.
+        Fill recovery needs it: executions carry the venue's timestamp, so a
+        local clock behind the venue would hide published fills.
+        """
+
+        def active(model: type[Any]) -> tuple[ColumnElement[bool], ...]:
+            """Return the current-version filter, clock-free or at ``as_of``."""
+            if clock_free:
+                return (model.known_to == KNOWN_TO_MAX,)
+            return where_active(model, as_of)
+
         async with self.session() as s:
             query = (
                 select(Execution, Order, Instrument, Symbol)
                 .join(
                     Order,
-                    and_(
-                        Execution.order_public_id == Order.public_id,
-                        *where_active(Order, as_of),
-                    ),
+                    and_(Execution.order_public_id == Order.public_id, *active(Order)),
                 )
                 .join(
                     Instrument,
-                    and_(
-                        Order.instrument_public_id == Instrument.public_id,
-                        *where_active(Instrument, as_of),
-                    ),
+                    and_(Order.instrument_public_id == Instrument.public_id, *active(Instrument)),
                 )
                 .join(
                     Symbol,
-                    and_(
-                        Instrument.symbol_public_id == Symbol.public_id,
-                        *where_active(Symbol, as_of),
-                    ),
+                    and_(Instrument.symbol_public_id == Symbol.public_id, *active(Symbol)),
                 )
                 .where(
                     Execution.order_public_id == order_public_id,
-                    *where_active(Execution, as_of),
+                    *active(Execution),
                 )
                 .order_by(Execution.timestamp.asc())
             )
@@ -29460,25 +29466,26 @@ class SQLAlchemyRepository(Repository):
 
     async def get_order_identity_for_client_order_id(
         self, client_order_id: str, as_of: datetime
-    ) -> tuple[int, str, str | None] | None:
-        """Return the active orders row's identity triple for a client id.
+    ) -> tuple[int, str, str | None, float] | None:
+        """Return the active orders row's identity and published total for a client id.
 
-        ``(id, public_id, exchange_order_id)`` of the newest active row —
-        the executor adoption sweeps need the logical order identity to
-        run dual-plane (executions vs venue_events) watermark seeding and
-        to persist status updates, and the venue-id-only lookup cannot
-        provide it.
+        ``(id, public_id, exchange_order_id, filled_size)`` of the newest
+        active row — the executor adoption sweeps need the logical order
+        identity to run dual-plane (executions vs venue_events) watermark
+        seeding and to persist status updates, and the venue-id-only lookup
+        cannot provide it. Only a successful publish writes ``filled_size``,
+        so adoption checks it against the executions plane.
 
         Args:
             client_order_id: Client-side order id.
             as_of: Temporal point for active-version selection.
 
         Returns:
-            The identity triple, or None when no active row exists.
+            The identity and filled size, or None when no active row exists.
         """
         async with self.session() as s:
             result = await s.execute(
-                select(Order.id, Order.public_id, Order.exchange_order_id)
+                select(Order.id, Order.public_id, Order.exchange_order_id, Order.filled_size)
                 .where(
                     Order.client_order_id == client_order_id,
                     *where_active(Order, as_of),
@@ -29489,7 +29496,7 @@ class SQLAlchemyRepository(Repository):
             row = result.first()
             if row is None:
                 return None
-            return cast(tuple[int, str, str | None], tuple(row))
+            return cast(tuple[int, str, str | None, float], tuple(row))
 
     async def insert_venue_event(self, row: VenueEventInsertRow) -> int:
         """Insert a venue event and return its local_seq.

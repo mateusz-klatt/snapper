@@ -656,9 +656,16 @@ lookback — far beyond any venue replay window — while capping memory.
 _FILL_LOCK_RESOLVE_ATTEMPTS = 3
 """Times one execution frame is correlated again after its holder changed.
 
-A frame that waited on the fill lock while tracking ended or was replaced
-is correlated again. Repeated changes are not expected; after this many the
-frame is dropped with an error and reconciliation books from the venue.
+A frame that waited on the fill lock while tracking was replaced is
+correlated again. Repeated changes are not expected; after this many the
+frame is kept as an unresolved fill with a critical alert, never dropped.
+"""
+
+_RECOVERY_PROOF_READ_TIMEOUT_S = 10.0
+"""Bound on one read of both durable planes when a blocked recovery retries its proof.
+
+The pre-check runs without the order's fill lock, and so does a read that
+times out, so a degraded database cannot stall live fills for the order.
 """
 
 _ORPHAN_MAX_FRAMES_PER_ORDER = 256
@@ -840,9 +847,15 @@ class PendingOrderState:
             order and cannot leak.
         confirmed_requested_cancel: Venue-confirmed cancel awaiting evidence
             or projection. Native Futures reconciliation retries it directly.
-        cancel_reported_filled: Filled quantity in the venue's cancel
-            response. While it exceeds the booked quantity the cancel is held
-            and tracking stays, so reconciliation can book the remainder.
+        cancel_reported_filled: Highest filled quantity that a cancel response
+            or a stream cancel or expiry reported. While it exceeds the booked
+            quantity every terminal path is held and tracking stays, so
+            reconciliation can book the remainder.
+        cancel_event_held: True while a confirmed cancel's ``CANCELLED`` event
+            is withheld because fills were not yet booked. Native Futures
+            reconciliation publishes it once the cancel can finish.
+        cancel_fill_escalated: True once native Futures reconciliation raised
+            the critical alert for a cancel fill that no corrective can book.
         recovered: True when the request was rebuilt from the Order row,
             which carries no strategy tag.
         terminal_row_projection: Result of projecting durable terminal evidence
@@ -859,6 +872,11 @@ class PendingOrderState:
         recovery_blocked: Why recovery could not prove the published prefix
             by execution ID. While set, nothing more publishes for the order:
             no replay, no corrective, and live fills are only recorded.
+        recorded_plane_unread: True while the block exists because the durable
+            fill rows could not be read. The recorded quantity is then unknown,
+            so live fills are kept as unresolved frames instead of recorded.
+        recorded_exec_ids: Execution IDs that have a durable fill row. A
+            blocked order does not record a redelivered fill a second time.
         published_total_record: Filled quantity on the order row at startup
             recovery. Only a successful publish writes it, so it is an
             independent record of the published total that the executions
@@ -898,8 +916,12 @@ class PendingOrderState:
     unpublished_fills: dict[str, ExecutionUpdate | VenueEventRow] = field(default_factory=dict)
     published_exec_ids: set[str] = field(default_factory=set)
     recovery_blocked: str | None = None
+    recorded_plane_unread: bool = False
+    recorded_exec_ids: set[str] = field(default_factory=set)
     published_total_record: float | None = None
     cancel_reported_filled: float = 0.0
+    cancel_event_held: bool = False
+    cancel_fill_escalated: bool = False
 
 
 def _ledger_boundary_mark(
@@ -1023,6 +1045,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self.orphan_ttl_seconds: float = 5.0
         self.orphan_max_frames_per_order: int = _ORPHAN_MAX_FRAMES_PER_ORDER
         self.orphan_drop_count: int = 0
+        self._unresolved_fill_frames: dict[str, list[ExecutionUpdate]] = {}
         self._unhealed_accept_events: dict[str, RecordVenueEventParams] = {}
         self._initialize_terminal_retry_state()
         self._seen_exec_ids: OrderedDict[str, None] = OrderedDict()
@@ -1545,16 +1568,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         seeds: _RecoveryWatermarks | None,
         exchange_name: OrderExchange,
     ) -> tuple[PendingOrderState, list[VenueEventRow]]:
-        """Create and register the pending state for one recovery row."""
+        """Create and register the pending state for one recovery row.
+
+        Unreadable durable fill rows block the order. A venue snapshot can be
+        stale, so seeding from it could publish a fill a second time.
+        """
         client_order_id = db_order["client_order_id"]
+        recorded_plane_unread = seeds is None
         if seeds is None:
-            venue_filled = float(snapshot.filled or 0.0) if snapshot is not None else 0.0
-            seeds = _RecoveryWatermarks(venue_filled, venue_filled, [], {}, set())
-            logger.error(
-                f"[{exchange_name}] Recovery: durable fill history unreadable for "
-                f"{client_order_id} - falling back to venue-truth seeding "
-                f"(downtime gap for this order will NOT be healed)"
-            )
+            seeds = _RecoveryWatermarks(0.0, 0.0, [], {}, set(), "the venue_events read failed")
         pending = PendingOrderState(
             request=self._build_recovered_request(db_order, client_order_id, exchange_name),
             db_order_id=db_order.get("id"),
@@ -1564,6 +1586,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             published_total_record=db_order.get("filled_size"),
         )
         self._apply_recovery_watermarks(pending, seeds, exchange_name)
+        pending.recorded_plane_unread = recorded_plane_unread
         self.pending_orders[client_order_id] = pending
         self.client_by_exchange[exchange_order_id] = client_order_id
         return pending, seeds.fill_rows
@@ -1574,16 +1597,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Restore both fee planes and queue recorded rows in cumulative order.
 
         An unproven prefix blocks the order instead: nothing is queued, so no
-        replay or corrective can publish a fill a second time.
+        replay or corrective can publish a fill a second time. A durable row
+        that is neither published nor queued counts as shown on both fee
+        planes, so the next cumulative fee publishes what its row records.
         """
         pending.last_seen_cum_qty = seeds.last_seen_cum_qty
         pending.last_recorded_cum_qty = seeds.last_recorded_cum_qty
         pending.last_recorded_fee = self._sum_row_fees(seeds.fill_rows)
-        pending.last_published_fee = seeds.published_fees
+        pending.last_published_fee = dict(seeds.published_fees)
         pending.published_exec_ids = seeds.published_exec_ids
+        pending.recorded_exec_ids = {row["exec_id"] for row in seeds.fill_rows if row["exec_id"]}
         pending.unpublished_fills = {}
         pending.unpublished_fees = {}
         pending.recovery_blocked = seeds.blocked_reason
+        pending.recorded_plane_unread = False
         if seeds.blocked_reason is not None:
             logger.critical(
                 f"[{exchange_name}] Fill recovery BLOCKED for "
@@ -1599,6 +1626,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.request.client_order_id, pending, seeds.fill_rows, exchange_name
         )
         self._seed_unpublished_fills(pending, seeds.fill_rows)
+        self._count_unqueued_row_fees(pending, seeds.fill_rows)
+
+    def _count_unqueued_row_fees(
+        self, pending: PendingOrderState, fill_rows: list[VenueEventRow]
+    ) -> None:
+        """Count each durable row's fee as published unless it is proven published or queued.
+
+        An absorbed id-less row and a non-advancing row are never replayed.
+        Their fees already count in the recorded fee plane, so they must count
+        in the published plane too, or a later cumulative fee would publish a
+        different amount than its durable row records.
+        """
+        seen: set[str] = set()
+        for row in fill_rows:
+            exec_id = row["exec_id"]
+            if exec_id:
+                if exec_id in seen:
+                    continue
+                seen.add(exec_id)
+                if exec_id in pending.published_exec_ids or exec_id in pending.unpublished_fills:
+                    continue
+            fee, asset = self._recorded_fee(row)
+            if fee:
+                pending.last_published_fee[asset] = pending.last_published_fee.get(asset, 0.0) + fee
 
     def _absorb_idless_recovery_fills(
         self,
@@ -1817,12 +1868,42 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
 
     @staticmethod
-    def _published_fill_prefix(
-        fill_rows: list[VenueEventRow], published_exec_ids: set[str]
-    ) -> float:
-        """Advance through ordered rows until the first fill without publication evidence."""
-        last_seen = 0.0
+    def _first_rows_by_exec_id(fill_rows: list[VenueEventRow]) -> list[VenueEventRow]:
+        """Keep each execution ID's first durable row and every id-less row.
+
+        A redelivered fill can write a second row under the same ID. For a
+        delta-only fill that row carries a fabricated, larger cumulative.
+        """
+        seen: set[str] = set()
+        kept: list[VenueEventRow] = []
         for row in fill_rows:
+            exec_id = row["exec_id"]
+            if exec_id:
+                if exec_id in seen:
+                    continue
+                seen.add(exec_id)
+            kept.append(row)
+        return kept
+
+    @classmethod
+    def _durable_fill_max(cls, fill_rows: list[VenueEventRow]) -> float:
+        """Return the highest recorded cumulative across first rows per execution ID."""
+        return max(
+            (
+                row["cum_fill_size"]
+                for row in cls._first_rows_by_exec_id(fill_rows)
+                if row["cum_fill_size"] is not None
+            ),
+            default=0.0,
+        )
+
+    @classmethod
+    def _published_fill_prefix(
+        cls, fill_rows: list[VenueEventRow], published_exec_ids: set[str]
+    ) -> float:
+        """Advance through ordered first rows until the first fill without publication evidence."""
+        last_seen = 0.0
+        for row in cls._first_rows_by_exec_id(fill_rows):
             cum = row["cum_fill_size"]
             if cum is None or cum <= last_seen + 1e-12:
                 continue
@@ -1883,6 +1964,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         book a fill twice. An
         unreadable durable plane returns None. Repositories without a
         durable plane use the execution size sum for both quantity seeds.
+        The executions read is clock-free, like the order and fill-row reads:
+        a venue-stamped execution ahead of the local clock still proves
+        its fill.
         """
         repository = self._require_repository()
         now = datetime.now(UTC)
@@ -1906,13 +1990,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Recovery: venue_events unreadable for {client_order_id}: {e}"
             )
             return None
-        durable_max = 0.0
-        for row in fill_rows:
-            row_cum = row["cum_fill_size"]
-            if row_cum is not None and row_cum > durable_max:
-                durable_max = row_cum
+        durable_max = self._durable_fill_max(fill_rows)
         try:
-            execs = await repository.get_executions_for_order(order_public_id, now)
+            execs = await repository.get_executions_for_order(order_public_id, now, clock_free=True)
         except Exception as e:
             execs = []
             blocked_reason: str | None = f"the executions read failed: {e}"
@@ -3888,22 +3968,25 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Once the venue has confirmed the cancel, no error leads to a
         ``REJECTED`` event: the confirmed terminal is recorded, or held
         for the reconciliation retry, and ``CANCELLED`` is published.
+        While tracking is held for fills (a blocked recovery, a queued
+        fill, or a cancel fill not yet booked) ``CANCELLED`` is withheld:
+        reconciliation books the fills and then publishes the terminal.
         """
         if result and result.status == ExchangeOrderStatusEnum.CANCELED:
-            await self._finalize_successful_cancel(
+            if await self._finalize_successful_cancel(
                 cancel, exchange_name, float(result.filled or 0.0)
-            )
-            await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
-            logger.info(
-                f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
-            )
+            ):
+                await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
+                logger.info(
+                    f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
+                )
             return
         await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
         logger.warning(f"[{exchange_name}] Cancel request for {cancel.exchange_order_id} failed")
 
     async def _finalize_successful_cancel(
         self, cancel: OrderCancelData, exchange_name: OrderExchange, reported_filled: float = 0.0
-    ) -> None:
+    ) -> bool:
         """Finalize a venue-confirmed cancel under the tracked order's fill lock.
 
         Publish queued fills first; while any stays queued, keep correlation
@@ -3920,32 +4003,37 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             cancel: The cancel request the venue confirmed.
             exchange_name: Executor exchange, for lookups and logs.
             reported_filled: Filled quantity in the venue's cancel response.
+
+        Returns:
+            False while tracking is held for fills, so ``CANCELLED`` must wait
+            and ``cancel_event_held`` is set. True when ``CANCELLED`` may
+            publish now; that clears ``cancel_event_held``.
         """
         client_id = self.client_by_exchange.get(cancel.exchange_order_id, "")
         holder = self.pending_orders.get(client_id) if client_id else None
         if holder is None:
             self.client_by_exchange.pop(cancel.exchange_order_id, None)
             await self._record_confirmed_cancel_terminal(cancel, None, exchange_name)
-            return
+            return True
         async with holder.fill_lock:
             holder.confirmed_requested_cancel = cancel
             holder.cancel_reported_filled = max(holder.cancel_reported_filled, reported_filled)
             if not await self._drain_unpublished_fills(
                 holder, cancel.exchange_order_id, exchange_name
-            ):
-                return
-            if self._cancel_fill_unbooked(holder, exchange_name):
-                return
+            ) or self._cancel_fill_unbooked(holder, exchange_name):
+                holder.cancel_event_held = True
+                return False
+            holder.cancel_event_held = False
             if not await self._record_confirmed_cancel_terminal(cancel, holder, exchange_name):
-                return
+                return True
             if self.pending_orders.get(client_id) is not holder:
-                return
-            if not await self._project_terminal_order_row(
+                return True
+            if await self._project_terminal_order_row(
                 holder, ExchangeOrderStatusEnum.CANCELED, cancel.exchange_order_id, exchange_name
             ):
-                return
-            self.client_by_exchange.pop(cancel.exchange_order_id, None)
-            self._forget_pending_order(client_id)
+                self.client_by_exchange.pop(cancel.exchange_order_id, None)
+                self._forget_pending_order(client_id)
+        return True
 
     @staticmethod
     def _cancel_fill_unbooked(holder: PendingOrderState, exchange_name: OrderExchange) -> bool:
@@ -4045,14 +4133,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             repository keeps no venue events. False when evidence is held.
         """
         client_order_id = cancel.client_order_id
-        params: RecordVenueEventParams = {
-            "event_type": "order_terminal",
-            "exchange_name": exchange_name,
-            "instrument": cancel.instrument,
-            "exchange_order_id": cancel.exchange_order_id,
-            "client_order_id": client_order_id,
-            "status": "canceled",
-        }
+        params = self._order_terminal_params(
+            exchange_name,
+            cancel.instrument,
+            cancel.exchange_order_id,
+            client_order_id,
+            "canceled",
+            holder.last_seen_cum_qty if holder is not None else None,
+        )
         instrument = await self._record_or_hold_order_terminal(
             client_order_id, params, holder, exchange_name
         )
@@ -4067,6 +4155,44 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"run G3-C repair tool (snapper repair-cancel-targets)"
             )
         return False
+
+    @staticmethod
+    def _order_terminal_params(
+        exchange_name: OrderExchange,
+        instrument: str,
+        exchange_order_id: str,
+        client_order_id: str,
+        status: str,
+        booked_cum: float | None,
+    ) -> RecordVenueEventParams:
+        """Build ``order_terminal`` params that carry the quantity booked at the terminal.
+
+        Every terminal path for a tracked order holds until the booked
+        cumulative covers what the venue reported filled, so ``cum_fill_size``
+        records the order's final booked fill. Pass the tracked order's
+        ``last_seen_cum_qty``, or None for an untracked order whose booked
+        quantity is unknown.
+
+        Args:
+            exchange_name: Executor exchange.
+            instrument: Venue symbol, which the metadata lookup may replace.
+            exchange_order_id: Venue-assigned order id.
+            client_order_id: Client-assigned order id.
+            status: Venue terminal status, such as ``canceled`` or ``expired``.
+            booked_cum: Booked cumulative fill quantity, or None when unknown.
+
+        Returns:
+            The params for :meth:`_record_or_hold_order_terminal`.
+        """
+        return {
+            "event_type": "order_terminal",
+            "exchange_name": exchange_name,
+            "instrument": instrument,
+            "exchange_order_id": exchange_order_id,
+            "client_order_id": client_order_id,
+            "status": status,
+            "cum_fill_size": booked_cum,
+        }
 
     @staticmethod
     def _order_terminal_identifiers_complete(params: RecordVenueEventParams) -> bool:
@@ -6715,6 +6841,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         The native inventory cannot infer terminal status from absence. A saved
         stream terminal or cancel confirmation authorizes the persistence retry.
+        A withheld ``CANCELLED`` publishes once the cancel can finish. Native
+        inventory sends no corrective, so a reported cancel fill that stays
+        unbooked is escalated instead of retried silently.
         """
         for client_id in tuple(self.pending_orders):
             pending = self.pending_orders.get(client_id)
@@ -6723,10 +6852,40 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if pending.stream_terminal_pending is not None:
                 await self._process_execution(pending.stream_terminal_pending)
             elif (cancel := pending.confirmed_requested_cancel) is not None:
-                await self._finalize_successful_cancel(cancel, exchange_name)
+                was_held = pending.cancel_event_held
+                if await self._finalize_successful_cancel(cancel, exchange_name) and was_held:
+                    await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
+            self._escalate_unbookable_cancel_fill(pending, exchange_name)
+
+    def _escalate_unbookable_cancel_fill(
+        self, pending: PendingOrderState, exchange_name: OrderExchange
+    ) -> None:
+        """Raise one critical alert for a native cancel fill that no corrective can book.
+
+        The order stays tracked and its terminal stays held: ending tracking
+        would drop a fill the venue reported. An operator must book the fill
+        from the venue's fill history.
+        """
+        client_order_id = pending.request.client_order_id
+        if (
+            pending.cancel_fill_escalated
+            or self.pending_orders.get(client_order_id) is not pending
+            or pending.cancel_reported_filled <= pending.last_seen_cum_qty + 1e-12
+        ):
+            return
+        pending.cancel_fill_escalated = True
+        logger.critical(
+            f"[{exchange_name}] Native reconciliation cannot book the cancel fill of "
+            f"{client_order_id}: the venue reported {pending.cancel_reported_filled} "
+            f"filled but only {pending.last_seen_cum_qty} is booked, and native "
+            f"inventory sends no corrective. The order stays tracked and its terminal "
+            f"is held; operator attention required (docs/operations.md, unbookable "
+            f"cancel fill)"
+        )
 
     async def _retry_pending_reconciliation_work(self) -> None:
         """Retry durable work that previous order/recon paths left pending."""
+        await self._retry_unresolved_fill_frames()
         for client_order_id in tuple(self._unhealed_accept_events):
             await self._retry_accept_event(client_order_id)
 
@@ -7081,9 +7240,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         the pending entry its ``db_order_id``/``order_public_id`` so
         terminal status updates persist and the dual-plane watermark
         seeding (which needs the logical order identity for the
-        executions read) can run. Best-effort like the original write:
-        never raises, a miss is logged — the seeding step then defers
-        the adoption rather than guessing watermarks.
+        executions read) can run. An existing row also supplies its filled
+        quantity as the published total that seeding must explain.
+        Best-effort like the original write: never raises, a miss is
+        logged — the seeding step then defers the adoption rather than
+        guessing watermarks.
 
         Args:
             order: The reconstructed original request.
@@ -7097,7 +7258,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 order.client_order_id, as_of=datetime.now(UTC)
             )
             if existing is not None:
-                pending.db_order_id, pending.order_public_id, _venue_id = existing
+                pending.db_order_id, pending.order_public_id, _venue_id, filled = existing
+                pending.published_total_record = filled
                 return
             request = _exchange_order_request_from_core(order, self.wallet_public_id)
             durable_snapshot = snapshot
@@ -7144,7 +7306,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Requires the repaired ``order_public_id`` (the executions plane
         is keyed by it); FAIL-CLOSED without it or on a failed fill-row
         read — adopting at untrusted watermarks is the double-booking path.
-        A failed executions read or an unproven prefix adopts the order
+        A failed executions read, an unproven prefix, or an order-row
+        published total that the executions cannot explain adopts the order
         with fill recovery blocked, so it publishes nothing more.
 
         Args:
@@ -7166,7 +7329,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"failed; retrying next cycle)"
             )
             return False
-        seeds = await self._read_recovery_watermarks(cid, pending.order_public_id, exchange_name)
+        seeds = await self._read_recovery_watermarks(
+            cid, pending.order_public_id, exchange_name, pending.published_total_record
+        )
         if seeds is None:
             logger.warning(
                 f"[{exchange_name}] Recon: durable watermark seed failed for {cid} — "
@@ -7800,43 +7965,84 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         A venue snapshot never lifts a block: a stale or zero snapshot says
         nothing about what was published. Both durable planes are read again,
-        with the order row's published total. An exact proof replaces every
-        watermark and queues unpublished rows under their own IDs. The fill
-        lock is held from the read through the replay of that queue, so no
-        live fill can land between them. The gap corrective then books only
-        the venue-ahead remainder, once, under its stable recon ID. Anything
-        less keeps the order blocked.
+        with the order row's published total, first without the fill lock
+        and within :data:`_RECOVERY_PROOF_READ_TIMEOUT_S`, so a degraded
+        database cannot stall live fills. Only a passing pre-check takes the
+        lock, reads again, and on an exact proof replaces every watermark and
+        queues unpublished rows under their own IDs. The lock is held from
+        that re-check through the replay of the queue, so no live fill can
+        land between them. The gap corrective then books only the
+        venue-ahead remainder, once, under its stable recon ID. Anything less
+        keeps the order blocked.
 
         Returns:
             True when the block was lifted.
         """
         exchange_name = self._get_exchange_name()
-        client_order_id = pending.request.client_order_id
+        if not await self._blocked_recovery_proven(pending, exchange_order, exchange_name):
+            return False
         async with pending.fill_lock:
-            seeds = None
-            if pending.order_public_id is not None:
-                seeds = await self._read_recovery_watermarks(
-                    client_order_id,
-                    pending.order_public_id,
-                    exchange_name,
-                    pending.published_total_record,
-                )
+            seeds = await self._read_blocked_recovery_seeds(pending, exchange_name)
             if seeds is None or seeds.blocked_reason is not None:
-                reason = seeds.blocked_reason if seeds is not None else "durable planes unreadable"
                 logger.error(
-                    f"[{exchange_name}] Fill recovery still BLOCKED for {client_order_id}: "
-                    f"{reason}; venue filled {exchange_order.filled}, proven "
-                    f"{pending.last_seen_cum_qty}. Nothing is published until the "
-                    f"published fills are proven by exec id"
+                    f"[{exchange_name}] Fill recovery still BLOCKED for "
+                    f"{pending.request.client_order_id}: the proof failed when re-checked "
+                    f"under the fill lock"
                 )
                 return False
             self._apply_recovery_watermarks(pending, seeds, exchange_name)
             logger.warning(
-                f"[{exchange_name}] Fill recovery unblocked for {client_order_id}: the "
+                f"[{exchange_name}] Fill recovery unblocked for {pending.request.client_order_id}: the "
                 f"published prefix is now proven by exec id"
             )
             await self._publish_queued_fills(pending, exchange_oid, exchange_name)
         return True
+
+    async def _read_blocked_recovery_seeds(
+        self, pending: PendingOrderState, exchange_name: OrderExchange
+    ) -> _RecoveryWatermarks | None:
+        """Read both durable planes for a blocked order within the proof timeout.
+
+        Returns:
+            The seeds, or None without an order identity, on an unreadable fill
+            plane, or when the read timed out.
+        """
+        if pending.order_public_id is None:
+            return None
+        try:
+            async with asyncio.timeout(_RECOVERY_PROOF_READ_TIMEOUT_S):
+                return await self._read_recovery_watermarks(
+                    pending.request.client_order_id,
+                    pending.order_public_id,
+                    exchange_name,
+                    pending.published_total_record,
+                )
+        except TimeoutError:
+            logger.warning(
+                f"[{exchange_name}] Fill recovery proof read for "
+                f"{pending.request.client_order_id} timed out after "
+                f"{_RECOVERY_PROOF_READ_TIMEOUT_S}s"
+            )
+            return None
+
+    async def _blocked_recovery_proven(
+        self,
+        pending: PendingOrderState,
+        exchange_order: ExchangeOrderSnapshot,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Pre-check the proof without the fill lock and log while the order stays blocked."""
+        seeds = await self._read_blocked_recovery_seeds(pending, exchange_name)
+        if seeds is not None and seeds.blocked_reason is None:
+            return True
+        reason = seeds.blocked_reason if seeds is not None else "durable planes unreadable"
+        logger.error(
+            f"[{exchange_name}] Fill recovery still BLOCKED for "
+            f"{pending.request.client_order_id}: {reason}; venue filled "
+            f"{exchange_order.filled}, proven {pending.last_seen_cum_qty}. Nothing is "
+            f"published until the published fills are proven by exec id"
+        )
+        return False
 
     async def _replay_before_correction(
         self, pending: PendingOrderState, exchange_oid: str
@@ -8549,7 +8755,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Queued unpublished fills publish first. While one stays queued, or
         fill recovery is blocked, the terminal is held the same way and
-        reconciliation replays the fills before it.
+        reconciliation replays the fills before it. The frame's filled
+        cumulative raises ``cancel_reported_filled``; while that exceeds the
+        booked quantity the terminal is held too, whether the frame came from
+        the stream or from reconciliation's synthetic terminal after a stale
+        read. The ``order_terminal`` row records the booked cumulative.
 
         Once evidence is recorded, attempt the ``Order`` row update before
         publishing the stream terminal. Publish even if the row update
@@ -8571,23 +8781,27 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if execution.exec_type not in ("canceled", "expired"):
             return False
         pending = self.pending_orders.get(client_order_id)
-        if pending is not None and not await self._drain_unpublished_fills(
-            pending, exchange_order_id, exchange_name
-        ):
-            pending.stream_terminal_pending = execution
-            return True
+        if pending is not None:
+            pending.cancel_reported_filled = max(
+                pending.cancel_reported_filled, float(execution.cum_qty or 0.0)
+            )
+            if not await self._drain_unpublished_fills(
+                pending, exchange_order_id, exchange_name
+            ) or self._cancel_fill_unbooked(pending, exchange_name):
+                pending.stream_terminal_pending = execution
+                return True
         pending = self.pending_orders.get(client_order_id)
         fallback_instrument = getattr(execution, "symbol", "") or ""
         if not fallback_instrument and pending is not None:
             fallback_instrument = pending.request.instrument or ""
-        params: RecordVenueEventParams = {
-            "event_type": "order_terminal",
-            "exchange_name": exchange_name,
-            "instrument": fallback_instrument,
-            "exchange_order_id": exchange_order_id,
-            "client_order_id": client_order_id,
-            "status": execution.exec_type,
-        }
+        params = self._order_terminal_params(
+            exchange_name,
+            fallback_instrument,
+            exchange_order_id,
+            client_order_id,
+            execution.exec_type,
+            pending.last_seen_cum_qty if pending is not None else None,
+        )
         instrument = await self._record_or_hold_order_terminal(
             client_order_id, params, pending, exchange_name
         )
@@ -9105,11 +9319,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             for _attempt in range(_FILL_LOCK_RESOLVE_ATTEMPTS):
                 if await self._apply_under_current_holder(execution, exchange_name):
                     return
-            logger.error(
-                f"[{exchange_name}] Execution {execution.exec_id} for order "
-                f"{execution.order_id} dropped: its tracking changed while it waited on "
-                f"the fill lock {_FILL_LOCK_RESOLVE_ATTEMPTS} times; reconciliation "
-                f"books any remainder from the venue"
+            self._retain_unresolved_fill(
+                execution,
+                exchange_name,
+                f"its tracking changed while it waited on the fill lock "
+                f"{_FILL_LOCK_RESOLVE_ATTEMPTS} times",
             )
         except Exception as e:
             logger.error(f"[{exchange_name}] Error processing execution: {e}")
@@ -9122,12 +9336,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         A frame can wait on the fill lock while a cancel or terminal ends
         tracking. Without its holder every per-order dedupe is skipped, so a
         fill already covered by a corrective would publish again. After the
-        lock is acquired the holder is checked once more. A changed holder
-        sends the frame back through correlation. A cancel or expiry frame
-        carries no quantity and keeps its record-once terminal path.
+        lock is acquired the holder is checked once more. A replaced holder
+        sends the frame back through correlation. When tracking ended, the
+        former holder decides: a frame it already covers is a duplicate, and
+        any other is kept as an unresolved fill rather than left to the orphan
+        buffer, whose TTL would drop it. A cancel or expiry frame carries no
+        quantity and keeps its record-once terminal path.
 
         Returns:
-            False when the holder changed while the frame waited.
+            False when the holder was replaced while the frame waited.
         """
         self._cleanup_expired_orphans()
         resolved = self._resolve_execution_order(execution, exchange_name)
@@ -9136,9 +9353,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id, client_order_id, original_order = resolved
         holder = self.pending_orders[client_order_id]
         async with holder.fill_lock:
-            if self.pending_orders.get(
-                client_order_id
-            ) is not holder and execution.exec_type not in ("canceled", "expired"):
+            current = self.pending_orders.get(client_order_id)
+            if current is not holder and execution.exec_type not in ("canceled", "expired"):
+                if current is None:
+                    self._settle_fill_after_tracking_ended(execution, holder, exchange_name)
+                    return True
                 logger.warning(
                     f"[{exchange_name}] Execution {execution.exec_id} for {client_order_id} "
                     f"waited on the fill lock while tracking changed; correlating it again"
@@ -9148,6 +9367,66 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 execution, exchange_order_id, client_order_id, original_order, exchange_name
             )
         return True
+
+    def _settle_fill_after_tracking_ended(
+        self, execution: ExecutionUpdate, former: PendingOrderState, exchange_name: OrderExchange
+    ) -> None:
+        """Discard a frame the former holder already booked, and keep any other.
+
+        Booked means its exec id was published, or its cumulative does not
+        exceed what was booked. A frame without quantity books nothing.
+        """
+        exec_id = execution.exec_id
+        cum = execution.cum_qty
+        if (
+            (execution.last_qty is None and cum is None)
+            or (exec_id and self._has_published_exec_id(exec_id, former))
+            or (cum is not None and cum <= former.last_seen_cum_qty + 1e-12)
+        ):
+            logger.info(
+                f"[{exchange_name}] Execution {exec_id} for {former.request.client_order_id} "
+                f"arrived after tracking ended and was already booked; not booked again"
+            )
+            return
+        self._retain_unresolved_fill(
+            execution, exchange_name, "its tracking ended while it waited on the fill lock"
+        )
+
+    def _retain_unresolved_fill(
+        self, execution: ExecutionUpdate, exchange_name: OrderExchange, reason: str
+    ) -> None:
+        """Keep a fill that cannot be booked safely now, with a critical alert.
+
+        Kept frames never expire. Reconciliation replays a frame that
+        carries a cumulative once its order is tracked and unblocked, since
+        the cumulative proves what is already booked. A delta-only frame
+        cannot be proven that way, so it waits for an operator.
+        """
+        exchange_order_id = execution.order_id or ""
+        frames = self._unresolved_fill_frames.setdefault(exchange_order_id, [])
+        if execution not in frames:
+            frames.append(execution)
+        logger.critical(
+            f"[{exchange_name}] Execution {execution.exec_id} for order {exchange_order_id} "
+            f"kept as an unresolved fill: {reason}. It is not booked or dropped; "
+            f"reconciliation replays it only when its cumulative can prove what is "
+            f"already booked (docs/operations.md, unresolved fill frames)"
+        )
+
+    async def _retry_unresolved_fill_frames(self) -> None:
+        """Replay kept frames that carry a cumulative once their order is tracked and unblocked."""
+        for exchange_order_id in tuple(self._unresolved_fill_frames):
+            client_order_id = self.client_by_exchange.get(exchange_order_id)
+            pending = self.pending_orders.get(client_order_id) if client_order_id else None
+            if pending is None or pending.recovery_blocked is not None:
+                continue
+            frames = self._unresolved_fill_frames.pop(exchange_order_id)
+            waiting = [frame for frame in frames if frame.cum_qty is None]
+            if waiting:
+                self._unresolved_fill_frames[exchange_order_id] = waiting
+            for frame in frames:
+                if frame.cum_qty is not None:
+                    await self._process_execution(frame)
 
     async def _apply_correlated_execution(
         self,
@@ -9202,13 +9481,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         pending = self.pending_orders.get(client_order_id)
         if pending is not None and pending.recovery_blocked is not None:
-            logger.error(
-                f"[{exchange_name}] Fill {execution.exec_id} for {client_order_id} "
-                f"recorded but NOT booked: fill recovery is blocked "
-                f"({pending.recovery_blocked})"
-            )
-            await self._book_single_fill(
-                execution, exchange_order_id, original_order, exchange_name, record_only=True
+            await self._record_blocked_fill(
+                execution, pending, exchange_order_id, original_order, exchange_name
             )
             return
         record_only = False
@@ -9236,6 +9510,51 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 break
         await self._book_single_fill(
             execution, exchange_order_id, original_order, exchange_name, record_only=record_only
+        )
+
+    async def _record_blocked_fill(
+        self,
+        execution: ExecutionUpdate,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+        original_order: OrderRequestData,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Record a fill for a blocked order without booking it, when that is safe.
+
+        A fill whose exec id already has a durable row is not recorded again:
+        a second row could inflate the recovered cumulative. When the durable
+        rows were unread, the recorded cumulative is unknown, so the fill is
+        kept as an unresolved frame instead. A delta-only fill gets an
+        additive cumulative, which a recorded recon corrective may already
+        cover, so it is kept as well.
+        """
+        exec_id = execution.exec_id
+        client_order_id = original_order.client_order_id
+        if exec_id and exec_id in pending.recorded_exec_ids:
+            logger.warning(
+                f"[{exchange_name}] Fill {exec_id} for {client_order_id} already has a "
+                f"durable row; not recorded again while fill recovery is blocked"
+            )
+            return
+        if pending.recorded_plane_unread or (
+            execution.cum_qty is None
+            and any(recorded.startswith("recon-") for recorded in pending.recorded_exec_ids)
+        ):
+            self._retain_unresolved_fill(
+                execution,
+                exchange_name,
+                f"fill recovery is blocked ({pending.recovery_blocked}) and its "
+                f"recorded cumulative cannot be proven",
+            )
+            return
+        logger.error(
+            f"[{exchange_name}] Fill {exec_id} for {client_order_id} "
+            f"recorded but NOT booked: fill recovery is blocked "
+            f"({pending.recovery_blocked})"
+        )
+        await self._book_single_fill(
+            execution, exchange_order_id, original_order, exchange_name, record_only=True
         )
 
     def _retire_duplicate_replay(
@@ -9520,6 +9839,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if accounting.durable_size <= 0:
             return
         if fill.trade_id:
+            durable_holder.recorded_exec_ids.add(fill.trade_id)
             durable_holder.unpublished_fees[fill.trade_id] = (
                 accounting.durable_fee,
                 fill.fee_asset,
@@ -9884,6 +10204,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         blocked = self._blocked_fill_recovery_count()
         if blocked:
             reasons.append(f"fill recovery blocked orders: {blocked}")
+        unresolved = sum(len(frames) for frames in self._unresolved_fill_frames.values())
+        if unresolved:
+            reasons.append(f"unresolved fill frames: {unresolved}")
         return reasons
 
     def _blocked_fill_recovery_count(self) -> int:

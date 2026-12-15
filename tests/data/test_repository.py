@@ -12234,11 +12234,11 @@ async def test_get_rejected_commands_with_later_live_evidence(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
-    """The identity lookup returns the newest active row's triple.
+    """The identity lookup returns the newest active row's identity and filled size.
 
     Given: an active orders row for the cid,
     When: get_order_identity_for_client_order_id runs,
-    Then: (id, public_id, exchange_order_id) returns; an unknown cid
+    Then: (id, public_id, exchange_order_id, filled_size) returns; an unknown cid
         returns None.
     """
     db_path = tmp_path / "order_identity.db"
@@ -12281,7 +12281,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident")
+    assert identity == (oid, opid, "ex-ident", 0.0)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
 
 
