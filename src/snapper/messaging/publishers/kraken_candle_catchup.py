@@ -94,7 +94,9 @@ class CatchupCallbacks:
     strategy_priority: Callable[[list[str], tuple[str, ...]], list[str]] | None = None
     refresh_strategy: Callable[[], asyncio.Task[None] | None] | None = None
     pending_identity: Callable[[CandleUpsertRow], bool] = lambda _row: False
-    interrupted_hour: Callable[[str, datetime], datetime | None] = lambda _symbol, _now: None
+    interrupted_hour: Callable[[str, datetime, set[datetime]], datetime | None] = (
+        lambda _symbol, _now, _changes: None
+    )
 
 
 @dataclass(frozen=True)
@@ -184,15 +186,25 @@ def complete_repair_windows(
 
 
 def _chunks(
-    rows: list[CandleUpsertRow], inserts: set[datetime], corrections: set[datetime]
+    rows: list[CandleUpsertRow],
+    inserts: set[datetime],
+    corrections: set[datetime],
+    *,
+    correct_first: bool,
 ) -> Iterator[tuple[list[CandleUpsertRow], list[CandleUpsertRow]]]:
-    """Split one symbol's newest-first minutes by operation, keeping transactions bounded."""
+    """Keep the last gap open until known false zeros in a priority hour are corrected.
+
+    The independent repair worker can announce a complete grid between commits
+    or after a deferral. Ordinary history retains its insert-first order.
+    """
     for offset in range(0, len(rows), 100):
         chunk = rows[offset : offset + 100]
-        yield (
-            [row for row in chunk if row["open_at"] in inserts],
-            [row for row in chunk if row["open_at"] in corrections],
-        )
+        missing = [row for row in chunk if row["open_at"] in inserts]
+        zeros = [row for row in chunk if row["open_at"] in corrections]
+        if correct_first and missing and zeros:
+            yield [], zeros
+            zeros = []
+        yield missing, zeros
 
 
 class KrakenCandleCatchup:
@@ -483,7 +495,8 @@ class KrakenCandleCatchup:
         The repository still rechecks the candidates under its writer fence.
 
         When the interrupted hour needs a write, leave other minutes for
-        later passes so the repair worker can take the same gate to publish.
+        later passes so the repair worker can take the same gate to persist
+        the aggregate before publishing it.
         A pending identity alone must never keep the rest of history waiting.
 
         Args:
@@ -512,18 +525,17 @@ class KrakenCandleCatchup:
         candidates = inserts | corrections
         if not candidates:
             return
-        hour = self._callbacks.interrupted_hour(symbol, self._callbacks.clock())
+        hour = self._callbacks.interrupted_hour(symbol, self._callbacks.clock(), changes)
         if hour is not None:
-            close = hour + timedelta(hours=1)
-            if any(hour <= minute < close for minute in changes):
-                start, end = hour, min(close, end)
-                candidates = {minute for minute in candidates if hour <= minute < close}
+            start, end = hour, min(hour + timedelta(hours=1), end)
+            candidates = {minute for minute in candidates if start <= minute < end}
         work = sorted(
             (row for row in rows if row["open_at"] in candidates),
             key=lambda row: row["open_at"],
             reverse=True,
         )
-        await self._commit_chunks(symbol, start, end, _chunks(work, inserts, corrections))
+        chunks = _chunks(work, inserts, corrections, correct_first=hour is not None)
+        await self._commit_chunks(symbol, start, end, chunks)
 
     async def _commit_chunks(
         self,

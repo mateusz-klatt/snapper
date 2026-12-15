@@ -4011,7 +4011,10 @@ def test_only_interrupted_strategy_hours_receive_priority_until_expiry() -> None
     """
     publisher, _ = _live_hour_publisher()
     publisher._strategy_symbols = _KrakenStrategySymbols(frozenset({"BTC-USD"}))
-    priority = publisher._interrupted_strategy_hour
+
+    def priority(symbol: str, now: datetime) -> datetime | None:
+        return publisher._interrupted_strategy_hour(symbol, now, {HOUR, HOUR_END})
+
     publisher._voided_candle_windows.update({HOUR_KEY, replace(HOUR_KEY, symbol="ETH-USD")})
     assert priority("ETH-USD", _settled()) is None
     assert priority("BTC-USD", HOUR + timedelta(minutes=43)) == HOUR
@@ -4041,6 +4044,134 @@ async def _hour_catchup(publisher: KrakenMarketDataPublisher) -> KrakenCandleCat
         ]
     )
     return worker
+
+
+def _mock_mixed_hour(publisher: KrakenMarketDataPublisher, failure: str) -> None:
+    """Expose the committed grid between independent writes and defer one write once."""
+    repository = cast(MagicMock, publisher.repository)
+    grid = {i: _hour_row(i) for i in range(1, 60)}
+    grid[59].update(
+        {
+            "high": 159.0,
+            "low": 159.0,
+            "close": 159.0,
+            "volume": 0.0,
+            "trades": 0,
+            "source": "synthesized",
+        }
+    )
+
+    async def read(_symbol: str, timeframe: str, *_args: object, **_kw: object) -> list[CandleRow]:
+        if timeframe == "1m":
+            return [grid[i] for i in sorted(grid)]
+        written = repository.upsert_historical_synthesized_candles.await_args.args[0][0]
+        hour = _stored_hour()
+        hour.update({"close": written["close"], "trades": written["trades"]})
+        return [hour]
+
+    async def insert(rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        nonlocal failure
+        if failure == "insert":
+            failure = ""
+            raise CatchupDeferredError("busy gate")
+        grid[0] = _hour_row(0)
+        return rows
+
+    async def correct(
+        rows: list[CandleUpsertRow], *, dry_run: bool = False
+    ) -> list[CandleUpsertRow]:
+        nonlocal failure
+        if dry_run:
+            return [rows[59]] if grid[59]["trades"] == 0 else []
+        if failure == "correct":
+            failure = ""
+            raise CatchupDeferredError("busy gate")
+        grid[59] = _hour_row(59)
+        return rows
+
+    repository.get_candles = AsyncMock(side_effect=read)
+    repository.filter_missing_candles = AsyncMock(
+        side_effect=lambda rows: [] if 0 in grid else rows[:1]
+    )
+    repository.insert_missing_candles = AsyncMock(side_effect=insert)
+    repository.correct_false_zero_candles = AsyncMock(side_effect=correct)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["correct", "insert"])
+async def test_mixed_hour_never_announces_a_false_zero_after_deferral(failure: str) -> None:
+    """Keep the minute grid incomplete until its known false zero is corrected.
+
+    Given: The first minute is absent and the last is a synthesized false zero.
+    When: One write defers and the independent repair worker runs before the retry.
+    Then: The only announcement includes the corrected close and all trades.
+    """
+    publisher, send = _live_hour_publisher()
+    worker = await _hour_catchup(publisher)
+    client = cast(MagicMock, worker._client)
+    client.get_closed_1m_candles.return_value = [_hour_minute(i) for i in range(60)]
+    _mock_mixed_hour(publisher, failure)
+    committed = AsyncMock(wraps=worker._callbacks.committed)
+    worker._callbacks = replace(worker._callbacks, committed=committed)
+    with freeze_time(_settled()):
+        publisher._recover_voided_candle_windows([HOUR_KEY])
+        with pytest.raises(CatchupDeferredError):
+            await worker._reconcile_symbol("BTC-USD", HOUR, HOUR_END)
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        send.assert_not_awaited()
+        if failure == "insert":
+            committed.assert_awaited_once_with(
+                "BTC-USD", HOUR, HOUR_END, frozenset({HOUR + timedelta(minutes=59)})
+            )
+        else:
+            committed.assert_not_awaited()
+        await worker._reconcile_symbol("BTC-USD", HOUR, HOUR_END)
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        await worker.run_pass()
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    send.assert_awaited_once()
+    assert send.await_args is not None
+    message = send.await_args.args[1]
+    assert (message.open_at, message.close, message.trades) == (HOUR, 159.5, 180)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["missing", "zero"])
+async def test_unchanged_closed_hour_cannot_mask_an_interrupted_open_hour(change: str) -> None:
+    """Select the first interrupted hour with actual work.
+
+    Given: Adjacent voided hours, a complete previous hour and hundreds of older gaps.
+    When: Only the open hour needs a new minute or a correction among the two.
+    Then: The attempt writes that minute alone and leaves older gaps for later.
+    """
+    publisher, _ = _live_hour_publisher()
+    worker = await _hour_catchup(publisher)
+    repository = cast(MagicMock, publisher.repository)
+    written: list[datetime] = []
+
+    async def insert(rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        written.extend(row["open_at"] for row in rows)
+        return rows
+
+    async def correct(
+        rows: list[CandleUpsertRow], *, dry_run: bool = False
+    ) -> list[CandleUpsertRow]:
+        if dry_run:
+            return rows[-1:] if change == "zero" else []
+        written.extend(row["open_at"] for row in rows)
+        return rows
+
+    repository.filter_missing_candles = AsyncMock(
+        side_effect=lambda rows: rows[:600] + (rows[-1:] if change == "missing" else [])
+    )
+    repository.insert_missing_candles = AsyncMock(side_effect=insert)
+    repository.correct_false_zero_candles = AsyncMock(side_effect=correct)
+    with freeze_time(_settled()):
+        publisher._recover_voided_candle_windows(
+            [HOUR_KEY, replace(HOUR_KEY, window_begin=HOUR_END)]
+        )
+        await worker.run_pass()
+    assert written == [HOUR_END]
 
 
 @pytest.mark.asyncio

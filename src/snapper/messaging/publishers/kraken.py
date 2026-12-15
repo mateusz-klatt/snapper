@@ -1113,15 +1113,25 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         key = (row["instrument_public_id"], row["timeframe"], row["open_at"])
         return key in self._pending_candle_identities
 
-    def _interrupted_strategy_hour(self, symbol: str, now: datetime) -> datetime | None:
-        """Prefer a closed hour still eligible for publication over an interrupted open one."""
+    def _interrupted_strategy_hour(
+        self, symbol: str, now: datetime, changes: set[datetime]
+    ) -> datetime | None:
+        """Prefer the oldest interrupted hour that still needs a source change.
+
+        A closed window awaiting announcement may already have every minute.
+        Pending identity readbacks alone do not count as source changes.
+        """
         if symbol not in self._strategy_symbols:
             return None
         current = now.replace(minute=0, second=0, microsecond=0)
         previous = _CandleRepairKey(symbol, "1h", current - timedelta(hours=1))
-        if self._voided_candle_announcement_expiry(previous, now) is not None:
+        if self._voided_candle_announcement_expiry(previous, now) is not None and any(
+            previous.window_begin <= minute < current for minute in changes
+        ):
             return previous.window_begin
-        if _CandleRepairKey(symbol, "1h", current) in self._voided_candle_windows:
+        if _CandleRepairKey(symbol, "1h", current) in self._voided_candle_windows and any(
+            minute >= current for minute in changes
+        ):
             return current
         return None
 
@@ -1154,9 +1164,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """Correct false zeros with the same live-writer checks and identity gate as inserts.
 
         A correction keeps the zero's public ID, so it never chooses a new
-        identity. It still waits for the live writer and takes the local gate,
-        like a native insert; a read-only preflight skips both when the chunk
-        has nothing to correct.
+        identity. The worker preflights the entire response and calls this
+        method only for candidates. A busy live writer defers the correction
+        before or after gate acquisition. The repository rechecks eligibility
+        under its writer fence.
 
         Args:
             rows: Correctable minutes selected by the window preflight.
@@ -1437,8 +1448,9 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         Args:
             symbol: Canonical symbol whose bounded acquisition completed.
-            start: Inclusive UTC start of the requested history window.
-            end: Exclusive UTC end of the requested closed-minute window.
+            start: Inclusive UTC start of the reconciled window, narrowed to
+                the interrupted hour when it takes priority.
+            end: Exclusive horizon of that window's closed minutes.
             changed: Minutes inserted or corrected by this reconciliation whose
                 commits were acknowledged. Each complete window containing one
                 of these minutes receives a new pending repair object that an

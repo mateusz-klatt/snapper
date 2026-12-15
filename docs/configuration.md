@@ -826,11 +826,13 @@ The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
-automatic recovery. For a running strategy symbol, the worker first fills gaps
-and corrects false zeros among the 60 source minutes of an hour interrupted by
-a feed break. Only closed minutes are eligible. That hour keeps priority until
-it is announced or 15 minutes have elapsed since its close. An attempt that
-needs to write those minutes leaves other gaps for later passes. Otherwise
+automatic recovery. For a running strategy symbol, the worker corrects false
+zeros before filling gaps among the 60 source minutes of an hour interrupted
+by a feed break. Only closed minutes are eligible. An interrupted hour with
+changes takes priority until it is announced or 15 minutes have elapsed since
+its close. If that hour needs no changes, an interrupted open hour can take
+priority while the closed hour awaits publication. An attempt that writes
+priority minutes leaves other gaps for later passes. Otherwise
 work runs newest first in chunks of at most 100 minutes, still subject to the
 five-second limit and live writer availability.
 
