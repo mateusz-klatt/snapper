@@ -1108,25 +1108,34 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._release_committed_candle_identities(rows)
         self._forget_acknowledged_live_identities(rows)
 
+    def _catchup_pending_identity(self, row: CandleUpsertRow) -> bool:
+        """Check whether a present minute still needs a fenced identity readback."""
+        key = (row["instrument_public_id"], row["timeframe"], row["open_at"])
+        return key in self._pending_candle_identities
+
+    def _interrupted_strategy_hour(self, symbol: str, now: datetime) -> datetime | None:
+        """Prefer a closed hour still eligible for publication over an interrupted open one."""
+        if symbol not in self._strategy_symbols:
+            return None
+        current = now.replace(minute=0, second=0, microsecond=0)
+        previous = _CandleRepairKey(symbol, "1h", current - timedelta(hours=1))
+        if self._voided_candle_announcement_expiry(previous, now) is not None:
+            return previous.window_begin
+        if _CandleRepairKey(symbol, "1h", current) in self._voided_candle_windows:
+            return current
+        return None
+
     async def _insert_catchup_candle_rows(
         self, rows: list[CandleUpsertRow]
     ) -> list[CandleUpsertRow]:
         """Serialize quiet native commits with live identity choice after REST acquisition.
 
         Args:
-            rows: Full closed native observations acquired outside the local gate.
+            rows: Missing minutes or unresolved identities selected by preflight.
 
         Returns:
             Newly inserted rows after acknowledgement and identity retirement, empty on replay.
         """
-        missing = await self._require_repository().filter_missing_candles(rows)
-        pending = any(
-            (row["instrument_public_id"], row["timeframe"], row["open_at"])
-            in self._pending_candle_identities
-            for row in rows
-        )
-        if not missing and not pending:
-            return []
         self._defer_catchup_for_live_writes()
         async with self._candle_identity_gate:
             self._defer_catchup_for_live_writes()
@@ -1150,14 +1159,12 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         has nothing to correct.
 
         Args:
-            rows: Full closed native observations acquired outside the local gate.
+            rows: Correctable minutes selected by the window preflight.
 
         Returns:
             Corrected rows after acknowledgement, empty when nothing was correctable.
         """
         repository = self._require_repository()
-        if not await repository.correct_false_zero_candles(rows, dry_run=True):
-            return []
         self._defer_catchup_for_live_writes()
         async with self._candle_identity_gate:
             self._defer_catchup_for_live_writes()
@@ -1490,6 +1497,8 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                     correct_zero=self._correct_catchup_candle_rows,
                     strategy_priority=self._catchup_strategy_priority,
                     refresh_strategy=self._refresh_catchup_strategy_symbols,
+                    pending_identity=self._catchup_pending_identity,
+                    interrupted_hour=self._interrupted_strategy_hour,
                 ),
             )
             return [asyncio.create_task(self._candle_catchup.run())]

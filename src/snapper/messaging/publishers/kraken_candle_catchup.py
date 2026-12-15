@@ -6,6 +6,7 @@ import math
 from collections import deque
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -92,6 +93,8 @@ class CatchupCallbacks:
     correct_zero: Callable[[list[CandleUpsertRow]], Awaitable[list[CandleUpsertRow]]] | None = None
     strategy_priority: Callable[[list[str], tuple[str, ...]], list[str]] | None = None
     refresh_strategy: Callable[[], asyncio.Task[None] | None] | None = None
+    pending_identity: Callable[[CandleUpsertRow], bool] = lambda _row: False
+    interrupted_hour: Callable[[str, datetime], datetime | None] = lambda _symbol, _now: None
 
 
 @dataclass(frozen=True)
@@ -178,6 +181,18 @@ def complete_repair_windows(
                 result.append(CatchupRepairWindow(timeframe, begin, minutes))
             begin += timedelta(seconds=width)
     return result
+
+
+def _chunks(
+    rows: list[CandleUpsertRow], inserts: set[datetime], corrections: set[datetime]
+) -> Iterator[tuple[list[CandleUpsertRow], list[CandleUpsertRow]]]:
+    """Split one symbol's newest-first minutes by operation, keeping transactions bounded."""
+    for offset in range(0, len(rows), 100):
+        chunk = rows[offset : offset + 100]
+        yield (
+            [row for row in chunk if row["open_at"] in inserts],
+            [row for row in chunk if row["open_at"] in corrections],
+        )
 
 
 class KrakenCandleCatchup:
@@ -462,16 +477,14 @@ class KrakenCandleCatchup:
     async def _reconcile_symbol(self, symbol: str, start: datetime, end: datetime) -> None:
         """Reconcile native minutes and schedule repairs only when a change commits.
 
-        The first repository call validates the whole response; if any row is
-        invalid, the symbol is refused before any chunk commits. Each chunk of
-        at most 100 rows then inserts its absent minutes and afterwards
-        corrects its disproved zeros, in two independent commits. Chunks run
-        newest minutes first, so an attempt deadline or a deferral leaves the
-        oldest minutes for a later pass rather than the newest ones, which
-        valuation reads first. Each commit counts as soon as it is
-        acknowledged, so repairs still follow when a later step fails or
-        defers; they receive every changed minute, so a repair that already
-        read a corrected minute's old version runs again.
+        Validate the entire response and check both operations once before
+        taking the identity gate. A single instrument and timeframe make the
+        opening minute sufficient to identify candidates within this response.
+        The repository still rechecks the candidates under its writer fence.
+
+        When the interrupted hour needs a write, leave other minutes for
+        later passes so the repair worker can take the same gate to publish.
+        A pending identity alone must never keep the rest of history waiting.
 
         Args:
             symbol: Canonical native symbol selected by persistence policy.
@@ -490,16 +503,45 @@ class KrakenCandleCatchup:
             raise ValueError("Kraken catchup symbol left the permitted persistence roster")
         author = self._callbacks.clock()
         rows = [self._row(candle, instrument, author) for candle in candles]
-        await self._repository.filter_missing_candles(rows)
+        missing = await self._repository.filter_missing_candles(rows)
+        zeros = await self._repository.correct_false_zero_candles(rows, dry_run=True)
+        inserts = {row["open_at"] for row in missing}
+        corrections = {row["open_at"] for row in zeros}
+        changes = inserts | corrections
+        inserts.update(row["open_at"] for row in rows if self._callbacks.pending_identity(row))
+        candidates = inserts | corrections
+        if not candidates:
+            return
+        hour = self._callbacks.interrupted_hour(symbol, self._callbacks.clock())
+        if hour is not None:
+            close = hour + timedelta(hours=1)
+            if any(hour <= minute < close for minute in changes):
+                start, end = hour, min(close, end)
+                candidates = {minute for minute in candidates if hour <= minute < close}
+        work = sorted(
+            (row for row in rows if row["open_at"] in candidates),
+            key=lambda row: row["open_at"],
+            reverse=True,
+        )
+        await self._commit_chunks(symbol, start, end, _chunks(work, inserts, corrections))
+
+    async def _commit_chunks(
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+        chunks: Iterator[tuple[list[CandleUpsertRow], list[CandleUpsertRow]]],
+    ) -> None:
+        """Notify repairs of acknowledged changes even if a later commit fails or defers."""
         changed: set[datetime] = set()
         insert = self._callbacks.insert_missing or self._repository.insert_missing_candles
         correct = self._callbacks.correct_zero or self._repository.correct_false_zero_candles
-        newest_first = sorted(rows, key=lambda row: row["open_at"], reverse=True)
         try:
-            for offset in range(0, len(newest_first), 100):
-                chunk = newest_first[offset : offset + 100]
-                changed.update(row["open_at"] for row in await insert(chunk))
-                changed.update(row["open_at"] for row in await correct(chunk))
+            for missing, zeros in chunks:
+                if missing:
+                    changed.update(row["open_at"] for row in await insert(missing))
+                if zeros:
+                    changed.update(row["open_at"] for row in await correct(zeros))
                 await asyncio.sleep(0)
         finally:
             if changed:

@@ -826,9 +826,13 @@ The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
-automatic recovery. A response is committed in chunks of at most 100 minutes,
-newest first, so an attempt that runs out of its five seconds or defers to the
-live writer leaves the oldest minutes, not the newest, for a later pass.
+automatic recovery. For a running strategy symbol, the worker first fills gaps
+and corrects false zeros among the 60 source minutes of an hour interrupted by
+a feed break. Only closed minutes are eligible. That hour keeps priority until
+it is announced or 15 minutes have elapsed since its close. An attempt that
+needs to write those minutes leaves other gaps for later passes. Otherwise
+work runs newest first in chunks of at most 100 minutes, still subject to the
+five-second limit and live writer availability.
 
 The fair slot of each regular pass cannot cover a large wildcard roster: 1,500
 nonpriority instruments need at least 1,500 passes, far beyond the 120-minute
@@ -871,7 +875,9 @@ introduced. The live builder resets its observation boundary on connection
 breaks and keeps refusing unproven leading minutes, including a late first event
 received after its minute elapsed.
 
-Recovered history is not published as fresh live strategy input. A symbol's
+Historical repairs normally stay off the live bus. When a feed break prevented
+live publication, the repair worker announces the stored candle once if it
+closed less than one timeframe and less than 15 minutes ago. A symbol's
 catchup schedules higher-timeframe repairs only when an insertion or a zero
 correction commits; a replay that changes nothing schedules no repairs, while
 identity reservation retirement still runs. Each repair requires a complete set

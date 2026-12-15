@@ -1405,10 +1405,17 @@ keys, those rows keep the sequential close+insert path because an
 earlier row in that group can create the version a later row must close.
 Lookup batches are chunked to stay below SQLite parameter limits.
 
-Native minute catchup validates the entire response before committing independent
-chunks of at most 100 rows, newest minutes first, so an attempt deadline or a
-deferral leaves the oldest minutes for a later pass. A read-only preflight checks all stored versions of
-each candidate minute before acquiring the publisher's local identity gate. The
+Native minute catchup validates the entire response and checks for missing
+minutes and correctable zeros once each across the window. It reuses the two
+results only for that attempt. If an interrupted strategy hour needs a write,
+the attempt commits just that hour's available source minutes and notifies the
+repair worker. This leaves the shared identity gate free for the hourly repair.
+A closed hour takes priority while it can still be announced, even if a second
+break has interrupted the next hour. When the hour needs no further changes,
+later passes commit remaining candidates newest first in independent chunks
+of at most 100 minutes.
+
+Both preflight reads run outside the publisher's local identity gate. The
 gate orders candle identity choices inside the publisher; the database writer
 fence orders concurrent candle writes. A replay with no absent minute, no
 correctable zero and no pending publication identity takes neither the local gate
