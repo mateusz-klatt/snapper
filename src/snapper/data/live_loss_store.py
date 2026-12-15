@@ -4,6 +4,11 @@ Every transaction that touches these tables reads ``live_loss_anchors`` first,
 which is the order migration 0084 locks them in on a downgrade. Writers hold
 the live halt writer lock, so a sample, a seal, a confirmation and a reset
 never interleave.
+
+Funding is scoped to the Kraken account and ledger ID, matching the unique
+index and each version's lookup key. Pending funding must be visible to the
+wallet guarding the account even if another wallet originally observed it.
+The recorded wallet is provenance for the funding, never its lookup scope.
 """
 
 from collections.abc import Iterable
@@ -17,6 +22,7 @@ from uuid import uuid7
 from loguru import logger
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy import tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +45,7 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Setting
 from snapper.data.repository import Scd2UpsertSpec
+from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import upsert_scd2
 from snapper.data.repository import where_current_revision
 from snapper.data.repository import where_open_setting
@@ -193,6 +200,19 @@ def sample_prices(sample: LiveLossSample | None) -> dict[str, Decimal]:
     }
 
 
+def sample_read_window(sample: LiveLossSample) -> tuple[datetime, datetime]:
+    """Bracket a balance read by both clocks, even after a backward step.
+
+    Args:
+        sample: Stored balance evidence.
+
+    Returns:
+        The ordered read bounds, widened by the allowed clock skew.
+    """
+    start, end = sorted((sample.requested_at, sample.timestamp))
+    return start - CLOCK_SKEW, end + CLOCK_SKEW
+
+
 def sample_holdings(sample: LiveLossSample | None) -> dict[str, JsonObject]:
     """Read the latest balance evidence for funding valuation and status.
 
@@ -230,14 +250,14 @@ def funding_claim(
     row: LiveLossFunding,
     *,
     current_eur: Decimal | None = None,
-    budget_start: datetime | None = None,
+    before_anchor: bool = False,
 ) -> FundingClaim:
     """Express a stored entry for the valuation rules.
 
     Args:
         row: Stored funding entry.
         current_eur: Signed value at the current mark, if known.
-        budget_start: Start of the sealed sample, when the entry is to be confirmed.
+        before_anchor: Whether the sealed balance may already include the entry.
 
     Returns:
         The entry with its known values.
@@ -247,7 +267,7 @@ def funding_claim(
         amount=Decimal(row.amount),
         detected_eur=None if row.detected_eur is None else Decimal(row.detected_eur),
         current_eur=current_eur,
-        before_anchor=budget_start is not None and row.ledger_time <= budget_start + CLOCK_SKEW,
+        before_anchor=before_anchor,
     )
 
 
@@ -320,6 +340,43 @@ class LiveLossStore:
 
     session: AsyncSession
     wallet_id: str
+
+    async def lock_account(self, account_id: str) -> None:
+        """Take the reconciliation account fence before the halt writer lock.
+
+        Reconciliation can take a shared halt lock while holding this fence.
+        SQLite serializes both writers with its database write reservation.
+
+        Args:
+            account_id: Canonical account identity reported by Kraken.
+        """
+        if self.session.get_bind().dialect.name == "postgresql":
+            await begin_scd2_write(self.session)
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))"),
+                {"wid": account_id},
+            )
+
+    async def has_other_account_anchor(self, account_id: str) -> bool:
+        """Check whether another wallet already protects this account with a budget.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+
+        Returns:
+            Whether the account has another wallet's open anchor.
+        """
+        return (
+            await self.session.scalar(
+                select(LiveLossAnchor.id)
+                .where(
+                    LiveLossAnchor.account_id == account_id,
+                    LiveLossAnchor.wallet_id != self.wallet_id,
+                    where_current_revision(LiveLossAnchor.known_to),
+                )
+                .limit(1)
+            )
+        ) is not None
 
     async def anchor(self, account_id: str) -> LiveLossAnchor | None:
         """Read the open anchor of this wallet on one Kraken account.
@@ -539,7 +596,6 @@ class LiveLossStore:
         rows = await self.session.scalars(
             select(LiveLossFunding)
             .where(
-                LiveLossFunding.wallet_id == self.wallet_id,
                 LiveLossFunding.account_id == account_id,
                 LiveLossFunding.state == "pending",
                 where_current_revision(LiveLossFunding.known_to),

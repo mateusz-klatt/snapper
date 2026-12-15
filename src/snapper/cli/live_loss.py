@@ -10,8 +10,6 @@ import json
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import asdict
-from decimal import Decimal
-from decimal import InvalidOperation
 from functools import partial
 from typing import Annotated
 
@@ -113,21 +111,6 @@ def _may_reset(role: str) -> bool:
     return has_effective_permission(named, None, None, Permission.RESET_LIVE_HALT)
 
 
-def _amounts(values: list[str]) -> dict[str, Decimal]:
-    """Parse ``LEDGER_ID=EUR`` options."""
-    amounts: dict[str, Decimal] = {}
-    for value in values:
-        ledger_id, _, text = value.partition("=")
-        try:
-            amount = Decimal(text.strip())
-        except InvalidOperation:
-            refuse(f"refused: {value!r} is not LEDGER_ID=EUR")
-        if not ledger_id or ledger_id in amounts:
-            refuse(f"refused: {value!r} does not name one ledger entry once")
-        amounts[ledger_id] = amount
-    return amounts
-
-
 @live_loss_app.command("status")
 def status() -> None:
     """Show anchor, equity, loss, limit, outage and pending funding of every live wallet."""
@@ -161,20 +144,18 @@ def confirm(
     reason: _Reason,
     operator: _Operator,
     anchor_id: _Anchor,
-    amount: Annotated[
-        list[str], typer.Option(help="LEDGER_ID=EUR, signed, once per pending entry")
-    ],
+    ledger_id: Annotated[list[str], typer.Option(help="Kraken ledger ID, once per pending entry")],
 ) -> None:
-    """Confirm the EUR value of pending ledger entries. The accumulated loss stays.
+    """Confirm funding by Kraken ledger ID. The accumulated loss stays.
 
     Args:
         wallet: Live wallet public id.
         reason: Reason recorded in the anchor and the audit.
         operator: Public id or username of an admin.
         anchor_id: Anchor id shown by the status.
-        amount: Signed EUR amount per ledger entry.
+        ledger_id: Reviewed pending Kraken ledger IDs.
     """
-    action = partial(confirm_funding, amounts=_amounts(amount), anchor_id=anchor_id.strip())
+    action = partial(confirm_funding, ledger_ids=ledger_id, anchor_id=anchor_id.strip())
     _change(action, wallet, reason, operator)
 
 

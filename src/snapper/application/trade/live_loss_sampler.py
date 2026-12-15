@@ -6,8 +6,9 @@ and decides in the same transaction. The commit of a latching sample is the
 stop: the existing sweep cancels the working orders and the existing
 ``live_halt_latched`` alert pages the owner.
 
-The task never takes the wallet fence. Its transaction takes the live halt
-writer lock first, so it is ordered against every send claim, seal and reset.
+The task takes the account fence shared with reconciliation before taking
+the live halt writer lock, which orders the sample against send claims,
+seals and resets. It never takes the wallet fence.
 """
 
 import asyncio
@@ -45,7 +46,6 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import BREACH_RETAKE_DELAY
 from snapper.core.live_loss_risk import BREACH_RETAKE_SPAN
-from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LEDGER_INTERVAL
 from snapper.core.live_loss_risk import LEDGER_MAX_AGE
 from snapper.core.live_loss_risk import SAMPLE_INTERVAL
@@ -69,7 +69,9 @@ from snapper.data.live_loss_store import LossPosition
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import marked_funding
 from snapper.data.live_loss_store import sample_prices
+from snapper.data.live_loss_store import sample_read_window
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletAccountSharedError
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
@@ -218,7 +220,7 @@ class LiveLossSampler:
                     {*history.balances, *reading.balances, *history.pending_assets},
                 )
                 seen = replace(seen, reading=reading, marks=marks)
-                if history.needs_ledger(seen):
+                if self._walker.active or history.needs_ledger(seen):
                     ledger = await self._walker.advance(reader, history.walk_from)
                     seen = replace(seen, ledger=ledger)
                     assets = {entry.asset for entry in ledger.funding().values()}
@@ -242,12 +244,14 @@ class LiveLossSampler:
             anchor = await store.anchor(account_id)
             previous = await store.last_valid(account_id)
             through = await store.ledger_through(account_id) or datetime.now(UTC)
+            pending = await store.pending(account_id)
             return _History(
                 sample_balances(previous),
-                {item.asset for item in await store.pending(account_id)},
+                {item.asset for item in pending},
                 anchor is not None,
                 through,
                 through if previous is None else min(through, previous.requested_at),
+                any(_is_earn_credit(item) for item in pending),
             )
 
 
@@ -260,11 +264,13 @@ class _History:
     anchored: bool
     ledger_through: datetime
     walk_from: datetime
+    pending_earn: bool
 
     def needs_ledger(self, seen: Observation) -> bool:
-        """Read the ledger when due, for a sudden inflow, and for every sample before a seal."""
+        """Read when due, on sudden inflows, before a seal or to resolve Earn credits."""
         return (
             not self.anchored
+            or self.pending_earn
             or datetime.now(UTC) - self.ledger_through >= LEDGER_INTERVAL
             or seen.reading is None
             or has_unexplained_inflow(self.balances, seen.reading.balances, seen.marks, None)
@@ -309,11 +315,7 @@ async def store_observation(
     Returns:
         What the sample showed.
     """
-    await reserve_live_halt_write(store.session)
-    try:
-        await LiveWalletStore.open(store.session, store.wallet_id, credential=credential)
-    except ValueError:
-        logger.warning("Discarding live loss sample after wallet or credential change")
+    if not await _admit_observation(store, seen.account_id, credential):
         return "invalid"
     clock = StoreClock(datetime.now(UTC), tracker)
     if seen.account_id is None:
@@ -334,6 +336,30 @@ async def store_observation(
         outcome = await _measure_loss(store, anchor, seen, row, clock)
     store.session.add(row)
     return outcome
+
+
+async def _admit_observation(
+    store: LiveLossStore, account_id: str | None, credential: CredentialVersion
+) -> bool:
+    """Pin the credential and forbid another wallet from classifying this account's funding."""
+    if account_id is not None:
+        await store.lock_account(account_id)
+    await reserve_live_halt_write(store.session)
+    try:
+        wallet = await LiveWalletStore.open(store.session, store.wallet_id, credential=credential)
+        if account_id is not None:
+            await wallet.require_sole_account(account_id)
+            if await store.has_other_account_anchor(account_id):
+                raise WalletAccountSharedError(
+                    "Kraken account has another wallet's open loss budget"
+                )
+    except WalletAccountSharedError as exc:
+        logger.error("Discarding live loss sample for wallet {}: {}", store.wallet_id, exc)
+        return False
+    except ValueError:
+        logger.warning("Discarding live loss sample after wallet or credential change")
+        return False
+    return True
 
 
 def _judge(
@@ -459,7 +485,7 @@ async def _release_paired_credits(
 async def _reference(store: LiveLossStore, sample: LiveLossSample) -> LedgerReference:
     """Bound a sample's balance read by its start and its commit, allowing for skew."""
     return LedgerReference(
-        (sample.requested_at - CLOCK_SKEW, sample.timestamp + CLOCK_SKEW),
+        sample_read_window(sample),
         sample_balances(sample),
         await store.seen_earn_debits(sample),
     )
@@ -471,6 +497,11 @@ def _value(asset: str, amount: Decimal, marks: dict[str, AssetMark]) -> Decimal 
         return amount
     mark = marks.get(asset)
     return None if mark is None or mark.stale else funding_value_eur(amount, mark.price_eur)
+
+
+def _is_earn_credit(row: LiveLossFunding) -> bool:
+    """Identify a credit that a later full ledger walk may prove internal."""
+    return is_earn_move(row.entry_type, row.subtype) and Decimal(row.amount) > 0
 
 
 async def _measure_loss(
@@ -494,6 +525,12 @@ async def _measure_loss(
             return "uncertain"
         return "invalid"
     row.loss_eur = str(loss)
+    if loss >= position.limit and any(_is_earn_credit(item) for item in position.pending):
+        assert row.evidence is not None
+        row.evidence["possible_breach"] = True
+        row.valid = False
+        row.invalid_reason = row.invalid_reason or "earn_funding_unproven"
+        return "uncertain"
     last = position.last_breach
     verdict = breach_verdict(loss, position.limit, row.requested_at, _prior_time(row, last))
     row.breach = verdict != "clear"

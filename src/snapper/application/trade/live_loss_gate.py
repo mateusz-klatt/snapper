@@ -86,6 +86,6 @@ def exposure_block(position: LossPosition, now: datetime) -> str | None:
     loss = position.loss
     if loss is None or outage_stage(position.seen_at, now) != "none":
         return LIVE_LOSS_SAMPLE_STALE
-    if loss >= position.limit:
+    if position.unresolved_since is not None or loss >= position.limit:
         return LIVE_LOSS_LIMIT_REACHED
     return None

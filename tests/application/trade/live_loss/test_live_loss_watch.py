@@ -860,6 +860,31 @@ async def test_latched_breaches_leave_later_outages_armed(
     assert (await _state(case.primary)).latched
 
 
+async def test_expired_breach_with_an_armed_deadline_blocks_exposure(
+    wallet_case: WalletCase,
+) -> None:
+    """Keep admission closed until a new valid sample clears the watch deadline.
+
+    Given a breach older than the confirmation window and a subsequent funding adjustment,
+    When the stored equity is within the limit but the watch deadline is still armed,
+    Then new exposure remains blocked.
+    """
+    case = wallet_case
+    first = _seen("50", age=65)
+    assert await _record(case.primary, first, case.credential) == "breach"
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossAnchor).values(equity_eur="80"))
+        await session.commit()
+        store = LiveLossStore(session, case.credential.wallet_public_id)
+        anchor = await store.anchor(ACCOUNT_A)
+        assert anchor
+        position = await store.position(anchor)
+        now = first.requested_at + timedelta(seconds=65)
+        assert position.loss == 30 < position.limit
+        assert position.unresolved_since and not position.recent_breach(now)
+        assert exposure_block(position, now) == "live_loss_limit_reached"
+
+
 async def test_new_budget_on_the_outage_sample_starts_unconsumed(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

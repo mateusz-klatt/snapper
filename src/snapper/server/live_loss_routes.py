@@ -6,7 +6,6 @@ Status requires ``stop:live_trading``. Every action requires
 
 from collections.abc import Awaitable
 from collections.abc import Callable
-from decimal import Decimal
 from functools import partial
 from typing import Annotated
 from typing import Literal
@@ -15,7 +14,6 @@ from uuid import UUID
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
-from fastapi import Request
 from pydantic import Field
 from pydantic import field_validator
 from sqlalchemy.exc import SQLAlchemyError
@@ -47,7 +45,6 @@ router = APIRouter(prefix="/live-loss", tags=["live-loss"])
 _ReadPrincipal = Annotated[AuthPrincipal, Depends(require_permission(Permission.STOP_LIVE_TRADING))]
 _AdminPrincipal = Annotated[AuthPrincipal, Depends(require_permission(Permission.RESET_LIVE_HALT))]
 _Repository = Annotated[Repository, Depends(get_repository_dependency)]
-_Amount = Annotated[str, Field(max_length=40, pattern=r"^-?\d+(\.\d+)?$")]
 
 
 class _LossRequest(StrictBody):
@@ -91,12 +88,10 @@ class LiveLossReanchorRequest(LiveLossSealRequest):
 
 
 class LiveLossFundingRequest(_LossRequest):
-    """Confirm the signed EUR value of pending ledger entries."""
+    """Confirm the server-valued funding of pending Kraken ledger entries."""
 
     anchor_id: UUID = Field(strict=False, description="Anchor returned by the live loss status")
-    amounts_eur: dict[str, _Amount] = Field(
-        min_length=1, description="Signed EUR amount by ledger ID. Outgoing funds are negative"
-    )
+    ledger_ids: list[str] = Field(description="Pending Kraken ledger IDs, each listed once")
 
 
 async def _run(
@@ -178,26 +173,18 @@ async def confirm_live_loss_funding(
     body: LiveLossFundingRequest,
     repository: _Repository,
     principal: _AdminPrincipal,
-    request: Request,
 ) -> LiveLossStatus:
     """Move the anchor by confirmed funding. The accumulated loss stays.
 
     Args:
-        body: Wallet, reason, reviewed anchor and EUR amount per ledger entry.
-        request: Optional X-Confirm-Unpriced-Episode header for owner recovery.
+        body: Wallet, reason, reviewed anchor and pending ledger IDs.
         repository: Configured repository for the transaction.
         principal: Authenticated holder of the owner-only permission.
 
     Returns:
         The wallet's status with the moved anchor.
     """
-    amounts = {ledger_id: Decimal(text) for ledger_id, text in body.amounts_eur.items()}
-    action = partial(
-        confirm_funding,
-        amounts=amounts,
-        anchor_id=str(body.anchor_id),
-        unpriced_episode_id=request.headers.get("X-Confirm-Unpriced-Episode"),
-    )
+    action = partial(confirm_funding, ledger_ids=body.ledger_ids, anchor_id=str(body.anchor_id))
     return await _run(repository, action, body, principal)
 
 

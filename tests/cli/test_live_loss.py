@@ -112,7 +112,7 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert json.loads(status.stdout)[0]["loss_eur"] == "5"
     confirm = runner.invoke(
         app,
-        ["live-loss", "confirm-funding", *args, "--anchor-id", anchor, "--amount", f"{deposit}=20"],
+        ["live-loss", "confirm-funding", *args, "--anchor-id", anchor, "--ledger-id", deposit],
     )
     assert confirm.exit_code == 0, confirm.output
     confirmed = json.loads(confirm.stdout)[0]
@@ -124,13 +124,12 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert renewed.exit_code == 0 and json.loads(renewed.stdout)[0]["loss_eur"] == "0"
 
 
-@pytest.mark.parametrize("amounts", [["bad"], ["=1"], ["d=20", "d=20"]])
-def test_bad_funding_list(amounts: list[str]) -> None:
-    """Refuse before opening a database.
+def test_cli_rejects_operator_amount() -> None:
+    """Reject the former amount option before opening a database.
 
-    Given malformed or duplicate funding entries,
-    When parsed,
-    Then refuse before opening a database.
+    Given an operator providing a EUR amount,
+    When the CLI parses the command,
+    Then it refuses the option and requires a ledger ID.
     """
     args = [
         "live-loss",
@@ -143,11 +142,11 @@ def test_bad_funding_list(amounts: list[str]) -> None:
         "review",
         "--anchor-id",
         HALT_WALLET,
+        "--amount",
+        "d=20",
     ]
-    for amount in amounts:
-        args.extend(("--amount", amount))
     result = CliRunner().invoke(app, args)
-    assert result.exit_code == 1 and "refused" in result.output
+    assert result.exit_code == 2 and "No such option: --amount" in result.output
 
 
 def test_bad_wallet_and_redacted_failure(monkeypatch: pytest.MonkeyPatch) -> None:

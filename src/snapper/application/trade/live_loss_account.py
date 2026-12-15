@@ -378,6 +378,15 @@ class LedgerWalker:
     client: KrakenAccountReader
     _walk: _Walk | None = field(default=None, init=False)
 
+    @property
+    def active(self) -> bool:
+        """Return whether the next sample must resume an unfinished walk.
+
+        Returns:
+            Whether the walk still has pages to read.
+        """
+        return self._walk is not None
+
     async def advance(self, reader: PatientReader, through: datetime) -> LedgerPass:
         """Read up to three pages.
 

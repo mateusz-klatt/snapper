@@ -1675,6 +1675,13 @@ A 50 EUR loss on a 100 EUR anchor reaches the default limit. A recovery in
 market value can reduce the measured loss. Restarting, rotating a key on
 the same account or releasing the halt leaves the anchor in place.
 
+Use one live wallet per Kraken account. If wallet reconciliation assigns the
+account to another wallet, or another wallet holds an open loss anchor for
+it, the executor logs an error and discards the duplicate wallet's
+observations and funding. Resolve the duplicate configuration and verify
+that the wallet holding the budget produces fresh samples before enabling
+live trading.
+
 ### Before first use
 
 1. Migrate through 0085 after 0083. Keep `live_trading_mode` halted. The
@@ -1701,8 +1708,8 @@ the same account or releasing the halt leaves the anchor in place.
     account and have a valid reading with complete ledger coverage. After a
     failed attempt, wait for a new one. Re-anchoring requires a different
     sample from the one that started the current budget.
-4. Save the returned anchor ID for review. A second seal is refused. Changing
-    the wallet or Kraken account requires a separate seal. A surviving
+4. Save the returned anchor ID for review. A second seal for the same Kraken
+    account is refused. A new Kraken account requires its own seal. A surviving
     `enabled` setting alone cannot authorize an exposure increase.
 
 ### What the stop measures
@@ -1741,6 +1748,10 @@ The trader checks stored evidence every five seconds and latches at the
 deadline even if the last valid sample showed no exposure. Repeated
 attempts and restarts cannot extend it. The `live_halt_latched` alert
 reports that no valid sample resolved the possible loss.
+
+New exposure stays blocked until a valid sample clears the deadline, even
+after the 60-second breach confirmation window expires or a funding
+confirmation brings the last measured loss below the limit.
 
 A first breach blocks new exposure and schedules a retake four seconds from
 the start of the sample. If a pass takes longer, the next starts immediately
@@ -1782,11 +1793,16 @@ An Earn debit that any walk had read by the reference sample's commit never
 pairs, and neither does a leg that shares its posting time with another entry
 inside those bounds. Both stay pending.
 An incomplete walk cannot prove a move, so its Earn credits are stored as
-pending. The next complete walk reviews them against the valid sample recorded
-when they were detected, never one older than the budget, and returns proven
-internal credits to baseline. A walk is complete only at a short page and with
-at least as many distinct entries as Kraken's reported `count`. Otherwise it
-starts over and coverage does not advance.
+pending. Each pass advances an unfinished walk or checks for evidence of
+pending Earn moves, even when balances have returned to their prior values.
+A complete walk reviews each credit against the valid sample recorded when
+it was detected, never one older than the budget, and returns proven internal
+credits to baseline. An apparent breach while an Earn credit is pending
+blocks new exposure and starts or preserves the two-minute deadline. It
+cannot count as one of the two samples that latch immediately.
+A walk is complete only at a short page and with at least as many distinct
+entries as Kraken's reported `count`. Otherwise it starts over and coverage
+does not advance.
 Keep each `.F`, `.S`, `.M` and bonded `.B` balance separate and use its
 underlying asset's price. A suffix alone never exempts a transfer.
 Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
@@ -1794,10 +1810,10 @@ when distinguishing an internal move from a reward or airdrop.
 
 If a valid sample falls between the legs or the debit has left the overlap,
 the credit becomes pending funding. The debit remains in the measured loss.
-Check both postings and confirm the credit by ledger ID. For an unpriced
-credit, use the owner procedure below. Confirmation preserves the loss and
-the latch. If the transfer caused a false breach, reconcile the account,
-wait for a fresh ledger-covered sample and explicitly re-anchor while halted
+Check both postings and confirm the credit by ledger ID once a price is
+available. Confirmation preserves the loss and the latch. If the transfer
+caused a false breach, reconcile the account, wait for a fresh ledger-covered
+sample and explicitly re-anchor while halted
 before requesting a separate reset. Record the transfer references and the
 reason for the new budget.
 
@@ -1827,17 +1843,20 @@ ledger and restore pricing where possible. A failed or split account read
 or negative non-EUR balance preserves any existing deadline without
 starting a new funding dispute.
 
-Check settlement and cancellations before confirming signed EUR values per
-ledger ID. EUR entries have proposed values.
-Supply the valuation for other assets. A deposit requires a positive EUR
-amount at least as large as its highest fresh valuation since detection.
-The executor retains that peak on the funding record, even from an invalid
-sample. A lower, stale or missing price cannot reduce the deduction or
-confirmation minimum. If no price has ever been available since detection,
-wait for a fresh price or follow the owner recovery procedure below.
-A pre-anchor withdrawal cannot earn credit. Confirmation versions the anchor
-and preserves the original budget start. Funding still pending after 15 minutes
-with possible exposure triggers a stop and can trigger another after release.
+Check settlement and cancellations before confirming funding. Review the
+ledger ID, asset, units and direction of each deposit, withdrawal or transfer
+you select. Snapper computes signed EUR adjustments from Kraken ledger units
+and stored prices. For a non-EUR credit it retains the highest fresh valuation
+since detection, even from an invalid sample. If a selected credit has no
+usable price, it stays pending and the whole confirmation is refused.
+Restore pricing and retry with the current anchor ID.
+
+A withdrawal or transfer out can reduce the anchor only when it was posted
+after the sealed sample's read window, including clock skew, and has a usable
+valuation. An earlier or unpriced outflow can be confirmed with a zero
+adjustment. Confirmation versions the anchor and preserves the original budget
+start. Funding still pending after 15 minutes with possible exposure triggers
+a stop and can trigger another after release.
 
 The trader checks durable samples every five seconds, independently of the
 executor. At two minutes without a valid sample, new exposure is blocked and
@@ -1860,42 +1879,33 @@ actions answer 503. Funding values use 50 digits, rounded towards a larger loss.
 Downgrade locks the loss tables before checking and refuses even a closed
 anchor. Do not remove history to force a downgrade.
 
-### Recovering an unpriced credit
+### Confirming ledger funding
 
-Use this REST procedure when the halt is latched and the asset has no
-usable price feed. Only a human owner with `reset:live_halt` can do this.
-
-1. Keep the latch set. Review cancellations and close positions as needed
-    before setting `live_trading_mode` to `halted`. Read the current
-    `state.episode_id` from `GET /api/live-halt/status`.
-2. Read `GET /api/live-loss/status`. Verify the wallet, account, anchor and
-    ledger IDs against Kraken. The latest attempt must show `funding_unvalued`.
-    Include only positive credits with `minimum_eur` zero. Confirm priced
-    entries and withdrawals separately, refreshing the anchor ID each time.
-3. Establish a conservative positive EUR value for each credit from independent
-    records. Include at least the gross proceeds if sold. Understating a credit
-    can hide a loss. The anchor keeps 50 significant digits and rounds upwards.
-    An EUR credit must be confirmed at exactly its ledger amount. Every refused
-    confirmation, including an unknown or already confirmed ledger ID, writes
-    a `live-loss-funding-refused` control audit.
-    An amount too small to move it, or longer than 80 characters, is refused.
-    If you cannot support a value, keep the halt set.
-4. Send an authenticated `POST /api/live-loss/confirm-funding` with the header
-    `X-Confirm-Unpriced-Episode: EPISODE_UUID` and the usual CSRF token for a
-    browser session. Replace the IDs, amount and reason in this example.
+1. Read `GET /api/live-loss/status` or `snapper live-loss status`. Verify
+    the wallet, account, anchor and pending ledger IDs against Kraken.
+    `proposed_eur` shows the computed adjustment. For a credit awaiting a
+    price it is null. Restore the price feed and wait for a fresh sample.
+2. With the human owner permission `reset:live_halt`, send an authenticated
+    `POST /api/live-loss/confirm-funding` with the usual CSRF token for a
+    browser session. Supply the reviewed ledger IDs, each once.
 
     ```json
     {
       "wallet_public_id": "WALLET_UUID",
       "anchor_id": "ANCHOR_UUID",
-      "amounts_eur": {"LEDGER_ID": "60.00"},
-      "reason": "Verified gross proceeds against the Kraken sale receipt"
+      "ledger_ids": ["LEDGER_ID"],
+      "reason": "Reviewed settled account funding in Kraken"
     }
     ```
 
-5. Verify the new anchor and the `live-loss-funding` control audit. It records
-    the owner, reason, episode, unpriced ledger IDs, amounts and both anchor
-    versions. Confirmation preserves the budget start and leaves the stop set.
+    In the CLI, run `snapper live-loss confirm-funding` with `--wallet`,
+    `--anchor-id`, `--operator`, `--reason` and one `--ledger-id` per entry.
+
+3. Verify the new anchor and the `live-loss-funding` control audit. It records
+    the owner, reason, ledger IDs, adjustments and both anchor versions. A
+    refused confirmation, including an unknown or already confirmed ID,
+    writes `live-loss-funding-refused`. The budget start and latch state stay
+    in effect.
     Wait for a new valid sample and reconcile the reported loss. Resolve any
     remaining disagreement between Kraken and local holdings first. If the loss
     reaches the limit, reset remains blocked. Only a separately approved

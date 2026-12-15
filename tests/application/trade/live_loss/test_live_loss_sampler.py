@@ -14,8 +14,10 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade import live_loss_sampler as sampler
+from snapper.application.trade import live_loss_watch as watch
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_account import LedgerPass
 from snapper.application.trade.live_loss_account import LedgerWalker
@@ -1307,7 +1309,7 @@ async def test_unmatched_staking_cannot_cover_loss(
 
     Given a debit of at least 50 EUR including trading losses,
     When a staking credit lacks a reference or exceeds its debit,
-    Then the credit cannot erase a loss and two readings latch the halt.
+    Then the credit stays pending and the possible loss remains armed for the watch deadline.
     """
     await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
     cost = _entry("cost", "fee", str(D(amount) - 80), str(20 + D(amount)))
@@ -1322,8 +1324,9 @@ async def test_unmatched_staking_cannot_cover_loss(
         reading=AccountReading({"EUR": D(20), "EUR.S": D(80)}, D(100), D(0), False),
         marks={"EUR.S": AssetMark(D(1))},
     )
-    assert await _record(halt_repo, seen) == "breach"
-    assert await _record(halt_repo, seen) == "latched"
+    assert await _record(halt_repo, seen) == "uncertain"
+    assert await _record(halt_repo, seen) == "uncertain"
+    assert not (await _state(halt_repo)).latched
     assert (await _last(halt_repo)).loss_eur == "80"
 
 
@@ -1447,6 +1450,160 @@ async def _pending_ids(repo: SQLAlchemyRepository) -> list[str]:
 _EUR_F = {"EUR.F": AssetMark(D(1))}
 
 
+@pytest.mark.parametrize("reconciled", [True, False])
+async def test_second_wallet_cannot_hide_a_deposit(
+    wallet_case: WalletCase, reconciled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the anchored wallet's loss visible when a duplicate wallet reads funding first.
+
+    Given two live credentials for one account with a budget of 100 EUR,
+    When the second wallet sees a deposit of 200 EUR before the first sees equity of 250 EUR,
+    Then the second writes neither sample nor funding and the first latches at a 50 EUR loss.
+    """
+    case = wallet_case
+    error = MagicMock()
+    monkeypatch.setattr(sampler.logger, "error", error)
+    if reconciled:
+        await case.observation("0")
+    duplicate = await _add_wallet(case.primary, "duplicate account")
+    deposit = _entry("shared-deposit", amount="200", balance="300")
+    fee = _entry("trading-cost", "fee", "-50", "250")
+    discarded = await _record(case.primary, _seen("300", deposit), duplicate)
+    outcomes = [
+        await _record(case.primary, _seen("250", deposit, fee, age=age), case.credential)
+        for age in (4, 0)
+    ]
+    assert outcomes == ["breach", "latched"] and (await _state(case.primary)).latched
+    assert discarded == "invalid"
+    error.assert_called_once()
+    async with case.primary.session() as session:
+        assert await LiveLossStore(session, duplicate.wallet_public_id).newest_sample() is None
+        pending = await LiveLossStore(session, case.credential.wallet_public_id).pending(ACCOUNT_A)
+        assert [(row.ledger_id, row.wallet_id) for row in pending] == [
+            ("shared-deposit", case.credential.wallet_public_id)
+        ]
+
+
+async def test_loss_sampler_takes_pg_account_fence_before_halt_writer() -> None:
+    """Use the reconciliation lock order without opening a PostgreSQL connection.
+
+    Given a PostgreSQL session entering the sampler's credential check,
+    When the sampler rejects the missing credential under the halt writer lock,
+    Then read committed and the account fence were taken first.
+    """
+    session = MagicMock(spec=AsyncSession, info={})
+    session.get_bind.return_value.dialect.name = "postgresql"
+    session.scalar.return_value = None
+    outcome = await store_observation(
+        LiveLossStore(session, HALT_WALLET), _seen("100"), SequenceTracker(), credential=_REVISION
+    )
+    assert outcome == "invalid"
+    statements = [str(call.args[0]) for call in session.execute.await_args_list]
+    assert statements[:3] == [
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SELECT pg_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))",
+        "SELECT pg_advisory_xact_lock(hashtext('snapper.live_halt'))",
+    ]
+    assert session.execute.await_args_list[1].args[1] == {"wid": ACCOUNT_A}
+
+
+async def test_earn_walk_cannot_confirm_a_breach(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an unproven Earn credit from voting for an immediate stop.
+
+    Given a large pending Earn credit and two incomplete ledger passes,
+    When the apparent loss reaches the limit twice and a complete pass cannot prove the pair,
+    Then every pass stays uncertain and the first possible breach starts the watch deadline.
+    """
+    sealed = await _seal_at(halt_repo, "100", committed=0)
+    credit = _earn(
+        "pending-earn",
+        ("EUR", "60", "100"),
+        ("A", "deallocation"),
+        sealed.timestamp + timedelta(seconds=10),
+    )
+    first = _seen("100", credit, age=10)
+    assert first.ledger
+    partial = replace(first, ledger=replace(first.ledger, complete=False))
+    outcomes = [await _record(halt_repo, item) for item in (partial, partial, first)]
+    assert outcomes == ["uncertain", "uncertain", "uncertain"]
+    async with halt_repo.session() as session:
+        store = LiveLossStore(session, HALT_WALLET)
+        anchor = await store.anchor(ACCOUNT_A)
+        assert anchor
+        position = await store.position(anchor)
+        assert position.unresolved_since == first.requested_at
+        assert position.last_breach is None and exposure_block(position, first.requested_at)
+    clock = MagicMock()
+    clock.now.return_value = first.requested_at + timedelta(seconds=120)
+    monkeypatch.setattr(watch, "datetime", clock)
+    await watch.watch_live_loss(halt_repo)
+    assert (await _state(halt_repo)).latched
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_earn_walk_continues_when_balances_are_flat(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, pending: bool
+) -> None:
+    """Advance an active walk or retry pending Earn evidence without an inflow.
+
+    Given flat balances, a recent cursor and either an in-memory walk or a pending Earn credit,
+    When the sampler reads the account,
+    Then it makes the next ledger request even though the usual interval has not elapsed.
+    """
+    await _seal_at(halt_repo, "100", committed=0)
+    venue = KrakenAccount(balances={"ZEUR": "100"})
+    client = venue.client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "read_eur_trade_balance",
+        AsyncMock(return_value=KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)),
+    )
+    pages = AsyncMock(return_value=KrakenLedgerPage((), 0))
+    monkeypatch.setattr(client, "read_venue_ledger_page", pages)
+    worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
+    if pending:
+        credit = loss_funding(HALT_WALLET, "60")
+        credit.entry_type, credit.subtype = "earn", "deallocation"
+        async with halt_repo.session() as session:
+            session.add(credit)
+            await session.commit()
+    else:
+        full = KrakenLedgerPage(tuple(_entry(str(i), "trade") for i in range(50)), 50)
+        pages.return_value = full
+        walker = LedgerWalker(client)
+        reader = PatientReader(lambda: False, asyncio.get_running_loop().time() + 10)
+        assert not (await walker.advance(reader, datetime.now(UTC))).complete
+        worker._walker, worker._ledger_account = walker, ACCOUNT_A
+        pages.reset_mock(return_value=True)
+        pages.return_value = KrakenLedgerPage((), 50)
+    await worker.sample()
+    pages.assert_awaited_once()
+    assert pages.await_args_list[0].args[2] == (0 if pending else 150)
+
+
+async def test_reference_read_window_survives_clock_rollback(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Bracket both endpoints even when the clock steps back during a read.
+
+    Given a sample committed 20 clock seconds before its request time,
+    When an Earn proof builds the sample's read window,
+    Then both endpoints remain inside the window with the usual skew allowance.
+    """
+    sample = loss_sample(HALT_WALLET)
+    sample.timestamp = sample.requested_at - timedelta(seconds=20)
+    async with halt_repo.session() as session:
+        session.add(sample)
+        await session.flush()
+        reference = await sampler._reference(LiveLossStore(session, HALT_WALLET), sample)
+    assert reference.read_between == (
+        sample.timestamp - timedelta(seconds=5),
+        sample.requested_at + timedelta(seconds=5),
+    )
+
+
 async def test_debit_inside_the_sealed_sample_cannot_pair(halt_repo: SQLAlchemyRepository) -> None:
     """Locate the sealed balances in the ledger instead of trusting the sample's start.
 
@@ -1523,7 +1680,7 @@ async def test_complete_walk_pairs_credits_left_by_an_incomplete_one(
     seen = replace(_seen("100", *entries, age=4), marks=_EUR_F)
     assert seen.ledger
     partial_walk = replace(seen, ledger=replace(seen.ledger, complete=False))
-    assert await _record(halt_repo, partial_walk) == "breach"
+    assert await _record(halt_repo, partial_walk) == "uncertain"
     assert await _pending_ids(halt_repo) == ["home", "in"]
     if not reference:
         async with halt_repo.session() as session:
@@ -1534,7 +1691,7 @@ async def test_complete_walk_pairs_credits_left_by_an_incomplete_one(
             )
             await session.commit()
     complete = replace(_seen("100", *entries), marks=_EUR_F)
-    assert await _record(halt_repo, complete) == ("valid" if reference else "latched")
+    assert await _record(halt_repo, complete) == ("valid" if reference else "uncertain")
     assert await _pending_ids(halt_repo) == ([] if reference else ["home", "in"])
     assert (await _last(halt_repo)).loss_eur == ("0" if reference else "120")
 

@@ -559,8 +559,8 @@ def adjusted_anchor_eur(anchor: Decimal, amounts: Iterable[Decimal]) -> Decimal 
 
     A sealed anchor can carry as many digits as a reading. Rounding goes
     upwards, which can only add to the loss. An amount that would vanish when
-    rounded in either direction is refused, so every confirmation moves the
-    anchor by about what the admin typed.
+    rounded in either direction is refused, so nonzero adjustments remain
+    represented in the anchor.
 
     Args:
         anchor: Current anchor equity.
@@ -706,7 +706,7 @@ def pending_incoming_eur(claims: Iterable[FundingClaim]) -> Decimal | None:
 
 
 def confirmation_floor_eur(claim: FundingClaim) -> Decimal:
-    """Return the lowest signed EUR amount an admin may confirm for an entry.
+    """Return the conservative signed EUR adjustment for a ledger entry.
 
     The amount moves the anchor, so a lower one would grant new loss budget.
     Incoming funds count at least their highest known value. Outgoing funds
@@ -717,7 +717,7 @@ def confirmation_floor_eur(claim: FundingClaim) -> Decimal:
         claim: Entry to confirm.
 
     Returns:
-        The floor. For an EUR entry it is the exact amount.
+        The adjustment. An EUR entry uses its exact units when eligible.
     """
     if claim.amount < 0 and (claim.before_anchor or not claim.known_values):
         return Decimal(0)

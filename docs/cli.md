@@ -2198,12 +2198,13 @@ and anchor before changing anything. Use the existing `snapper stop-live-trading
 
 The following are independent examples. Replace the placeholders with reviewed
 IDs. The operator must be an active administrator. Each change writes an audit
-record. A confirmation returns a new anchor ID. Repeat `--amount` once per
-reviewed entry and use signed EUR values, including for non-EUR assets.
+record. A confirmation returns a new anchor ID. Repeat `--ledger-id` once
+per reviewed entry. Snapper computes the EUR adjustment from the stored
+Kraken ledger entry and price evidence.
 
 ```shell
 snapper live-loss seal --wallet WALLET_UUID --operator NAME --reason "Opening equity verified" --confirm-no-pending-withdrawals
-snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason "Deposit settled" --anchor-id ANCHOR_UUID --amount LEDGER_ID=20.00
+snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason "Deposit settled" --anchor-id ANCHOR_UUID --ledger-id LEDGER_ID
 snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget --confirm-no-pending-withdrawals
 ```
 
@@ -2213,9 +2214,9 @@ withdrawals before passing `--confirm-no-pending-withdrawals`. Omitting that
 flag refuses both commands. The current balance alone cannot prove settlement.
 Wait for the latest attempt to identify the account and include a valid
 ledger-covered sample. Re-anchoring requires a new sample. Neither action
-releases a stop. The CLI requires a known EUR valuation for positive
-deposits. For a credit without a usable price feed, follow the
-[REST owner recovery procedure](operations.md#recovering-an-unpriced-credit).
+releases a stop. A credit without a usable price stays pending. Restore
+pricing before confirming the entry. See
+[Confirming ledger funding](operations.md#confirming-ledger-funding).
 
 ## Data Archive
 
