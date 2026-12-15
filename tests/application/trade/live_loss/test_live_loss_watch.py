@@ -19,6 +19,7 @@ from snapper.application.notify import live_halt_paging as halt_paging
 from snapper.application.notify import live_loss_paging as paging
 from snapper.application.trade import live_loss_watch as watch
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_gate import exposure_block
@@ -42,6 +43,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from tests.application.trade.live_loss.test_live_loss_sampler import _entry
 from tests.application.trade.live_loss.test_live_loss_sampler import _record
 from tests.application.trade.live_loss.test_live_loss_sampler import _seen
+from tests.application.trade.test_live_halt import _reset
 from tests.application.trade.test_live_halt import _state
 from tests.application.trade.test_live_halt_sweep import _cancels
 from tests.application.trade.test_live_wallet_admission import OrderSideEnum
@@ -170,7 +172,6 @@ async def test_two_outages_one_stop_and_repair(
         assert sorted(await session.scalars(select(LiveLossOutage.step))) == [
             "blind",
             "blind",
-            "latched",
             "latched",
         ]
 
@@ -807,3 +808,52 @@ async def test_valid_breach_cleared_before_deadline(
     clock.now.return_value = first.requested_at + timedelta(seconds=120)
     await watch.watch_live_loss(case.rival)
     assert not (await _state(case.primary)).latched
+
+
+async def _outage_steps(case: WalletCase) -> list[str]:
+    """Read every recorded outage step."""
+    async with case.primary.session() as session:
+        return sorted(await session.scalars(select(LiveLossOutage.step)))
+
+
+async def test_latched_breaches_leave_later_outages_armed(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record a latch only where one happens, and reset only after a valid clearance.
+
+    Given a valid breach that latched at its two-minute deadline,
+    When further breaches arrive while latched and the loss is then resolved,
+    Then no outage step is added, reset waits for a valid sample below the limit,
+    and a later blind outage with exposure still latches.
+    """
+    case = wallet_case
+    await case.set_value("live_trading_mode", "halted")
+    first = _seen("50", age=200)
+    assert await _record(case.primary, first, case.credential) == "breach"
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = first.requested_at + timedelta(seconds=120)
+    await watch.watch_live_loss(case.rival)
+    episode = (await _state(case.primary)).episode_id
+    assert episode and await _outage_steps(case) == ["blind", "latched"]
+    for age in (60, 40):
+        later = _seen("50", age=age)
+        assert await _record(case.primary, later, case.credential) in ("breach", "latched")
+        clock.now.return_value = later.requested_at + timedelta(seconds=2)
+        await watch.watch_live_loss(case.rival)
+    assert await _outage_steps(case) == ["blind", "latched"]
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossAnchor).values(equity_eur="90"))
+        await session.commit()
+    with pytest.raises(LiveHaltRequestError, match="unresolved") as raised:
+        await _reset(case.primary, episode)
+    assert raised.value.code == "live_loss_limit_reached"
+    cleared = _seen("50")
+    assert await _record(case.primary, cleared, case.credential) == "valid"
+    assert not (await _reset(case.primary, episode)).latched
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossSample).values(exposure=True))
+        await session.commit()
+    clock.now.return_value = cleared.requested_at + timedelta(seconds=901)
+    await watch.watch_live_loss(case.rival)
+    assert (await _state(case.primary)).latched

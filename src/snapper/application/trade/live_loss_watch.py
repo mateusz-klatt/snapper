@@ -5,7 +5,9 @@ the executor is dead, and a restart does not reset its clock: the outage is
 measured from the last valid sample in the database.
 
 Each outage is recorded once as ``blind``, which pages the admins, and latches
-at most once. The next outage needs a new valid sample first.
+at most once. ``latched`` is recorded only by the pass that latches, so a halt
+that is already set leaves no mark. A reset waits for a valid sample below the
+limit, so the next deadline or outage can still latch.
 """
 
 from dataclasses import dataclass
@@ -99,22 +101,22 @@ async def _judge(
     done = await store.outage_steps(position.outage_id)
     exposed = (stage == "latch" or overdue) and await _may_be_exposed(store, position)
     steps: tuple[str, ...] = () if stage == "none" or "blind" in done else ("blind",)
-    reason = None
-    if unresolved and "latched" not in done:
+    reason, latches = None, "latched" not in done and not latched
+    if unresolved and latches:
         steps += ("latched",)
         reason = "No valid equity sample for 2 minutes after a possible loss at the limit"
-    elif stage == "latch" and exposed and "latched" not in done:
+    elif stage == "latch" and exposed and latches:
         steps += ("latched",)
         reason = (
             f"No valid equity sample since {position.seen_at.isoformat(timespec='seconds')} "
             "while the account may hold exposure"
         )
-    elif overdue and exposed:
+    elif overdue and exposed and not latched:
         reason = (
             f"{len(position.pending)} account funding entries unconfirmed for 15 minutes "
             "while the account may hold exposure"
         )
-    return _Finding(position, steps, None if latched else reason)
+    return _Finding(position, steps, reason)
 
 
 async def _may_be_exposed(store: LiveLossStore, position: LossPosition) -> bool:

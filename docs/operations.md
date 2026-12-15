@@ -1772,6 +1772,15 @@ Trace Kraken collateral conversions like trades. A Spot/Earn allocation,
 return or staking migration counts as internal only when both legs share a
 nonempty reference, move equal units of the same underlying asset and
 reconcile back to the last valid sample in one complete ledger walk.
+Both legs must follow that sample's balance read. The executor finds that
+point in the ledger by its running balances: the latest posting time between
+the sample's start and its commit, each widened by five seconds of clock
+skew, at which every walked balance equals the sample. Clock skew therefore
+neither admits an earlier debit nor drops a later move. A round trip back to
+the same balances within those few seconds stays pending.
+An incomplete walk cannot prove a move, so its Earn credits are stored as
+pending. The next complete walk reviews them against the last valid sample
+before they were detected and returns proven internal credits to baseline.
 Keep each `.F`, `.S`, `.M` and bonded `.B` balance separate and use its
 underlying asset's price. A suffix alone never exempts a transfer.
 Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
@@ -1855,7 +1864,8 @@ usable price feed. Only a human owner with `reset:live_halt` can do this.
     entries and withdrawals separately, refreshing the anchor ID each time.
 3. Establish a conservative positive EUR value for each credit from independent
     records. Include at least the gross proceeds if sold. Understating a credit
-    can hide a loss. Each amount must adjust the anchor without rounding.
+    can hide a loss. The anchor keeps 50 significant digits and rounds upwards.
+    An amount too small to move it, or longer than 80 characters, is refused.
     If you cannot support a value, keep the halt set.
 4. Send an authenticated `POST /api/live-loss/confirm-funding` with the header
     `X-Confirm-Unpriced-Episode: EPISODE_UUID` and the usual CSRF token for a
@@ -2007,6 +2017,10 @@ Downgrade requires exactly one current row in the released state.
 
 For every stop, reset requires each current anchored account to have a valid
 sample less than two minutes old with measurable loss below the limit.
+A breach, possible breach or unvalued credit since the last valid sample below
+the limit also refuses reset with `live_loss_limit_reached`, even after a
+confirmation or a higher limit brings the measured loss below it. Wait for the
+next valid sample. Otherwise the watch would latch again on the same deadline.
 `override_unresolved` cannot bypass this check. Reset preserves the anchor
 and leaves the mode halted. Only a reviewed `re-anchor` with a reason,
 the current anchor ID and explicit confirmation grants a new loss budget.

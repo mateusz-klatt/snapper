@@ -52,6 +52,9 @@ from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import KrakenAccount
 from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_loss import loss_anchor
+from tests.helpers.live_loss import loss_funding
+from tests.helpers.live_loss import loss_sample
 from tests.helpers.live_loss import seed_loss_anchor
 
 D = Decimal
@@ -1197,12 +1200,21 @@ async def test_earn_deallocation_cannot_hide_missing_deposit(
 ) -> None:
     """Trace the Earn debit even when its balance ends unchanged.
 
-    Given a deposit that funded a deallocation,
+    Given a deposit that funded a deallocation after the last valid sample,
     When its posting is missing or present in the walk,
     Then the returned cash or its source deposit is deducted once and blocks exposure.
+
+    The last sample is 30 seconds old. A round trip back to its balances within
+    its own read bounds would leave the deallocation pending as well.
     """
     case = wallet_case
     wallet = case.credential.wallet_public_id
+    earlier = datetime.now(UTC) - timedelta(seconds=30)
+    async with case.primary.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(requested_at=earlier, timestamp=earlier)
+        )
+        await session.commit()
     marks = await read_marks(case.primary, wallet, {"EUR.F"})
     assert marks == {"EUR.F": AssetMark(D(1))}
     deposit = _entry("deposit", "deposit", "60", "60", "EUR.F")
@@ -1390,3 +1402,151 @@ async def test_unlinked_credit_cannot_mask_loss(halt_repo: SQLAlchemyRepository,
     async with halt_repo.session() as session:
         pending = await LiveLossStore(session, HALT_WALLET).pending(ACCOUNT_A)
         assert [row.ledger_id for row in pending] == ["credit"]
+
+
+def _earn(
+    ledger_id: str, leg: tuple[str, str, str], move: tuple[str, str], at: datetime
+) -> KrakenLedgerEntry:
+    """One Earn posting: asset, amount and balance, then reference and subtype, at a time."""
+    asset, amount, balance = leg
+    refid, subtype = move
+    return replace(
+        _entry(ledger_id, "earn", amount, balance, asset),
+        refid=refid,
+        subtype=subtype,
+        ledger_time=str(at.timestamp()),
+        ledger_second=int(at.timestamp()),
+    )
+
+
+async def _seal_at(repo: SQLAlchemyRepository, equity: str, committed: float) -> LiveLossSample:
+    """Seal a sample of 30 seconds ago that committed some seconds after it began."""
+    sample = loss_sample(HALT_WALLET, equity, age=30)
+    sample.timestamp = sample.requested_at + timedelta(seconds=committed)
+    async with repo.session() as session:
+        session.add_all((sample, loss_anchor(sample)))
+        await session.commit()
+    return sample
+
+
+async def _pending_ids(repo: SQLAlchemyRepository) -> list[str]:
+    """List the pending ledger IDs."""
+    async with repo.session() as session:
+        return [
+            row.ledger_id for row in await LiveLossStore(session, HALT_WALLET).pending(ACCOUNT_A)
+        ]
+
+
+_EUR_F = {"EUR.F": AssetMark(D(1))}
+
+
+async def test_debit_inside_the_sealed_sample_cannot_pair(halt_repo: SQLAlchemyRepository) -> None:
+    """Locate the sealed balances in the ledger instead of trusting the sample's start.
+
+    Given an allocation and a deallocation debit posted after the sample began
+    but before its balance read, so the anchor lacks the 60 EUR in flight,
+    When the deallocation credit settles,
+    Then it stays pending and cannot widen the budget by 60 EUR.
+    """
+    sealed = await _seal_at(halt_repo, "40", committed=1)
+    start = sealed.requested_at
+    allocate = ("A", "allocation")
+    release = ("B", "deallocation")
+    entries = (
+        _earn("out", ("EUR", "-60", "40"), allocate, start + timedelta(seconds=0.3)),
+        _earn("in", ("EUR.F", "60", "60"), allocate, start + timedelta(seconds=0.3)),
+        _earn("back", ("EUR.F", "-60", "0"), release, start + timedelta(seconds=0.6)),
+        _earn("home", ("EUR", "60", "100"), release, start + timedelta(seconds=20)),
+    )
+    async with halt_repo.session() as session:
+        seen_by_seal = loss_funding(HALT_WALLET, "60", asset="EUR.F", age=30)
+        seen_by_seal.ledger_id, seen_by_seal.state = "in", "baseline"
+        session.add(seen_by_seal)
+        await session.commit()
+    assert await _record(halt_repo, replace(_seen("100", *entries), marks=_EUR_F)) == "valid"
+    assert await _pending_ids(halt_repo) == ["home"]
+    assert (await _last(halt_repo)).loss_eur == "0"
+
+
+async def test_lagging_ledger_clock_still_pairs(halt_repo: SQLAlchemyRepository) -> None:
+    """Pair a move after the sample even when Kraken's clock is behind.
+
+    Given an allocation after the last valid sample that Kraken stamps two seconds before it,
+    When the next sample reads the moved balances,
+    Then the allocation is internal and shows no loss.
+    """
+    sealed = await _seal_at(halt_repo, "100", committed=1)
+    early = sealed.requested_at - timedelta(seconds=2)
+    entries = (
+        _earn("out", ("EUR", "-60", "40"), ("A", "allocation"), early),
+        _earn("in", ("EUR.F", "60", "60"), ("A", "allocation"), early),
+    )
+    seen = replace(
+        _seen("100", *entries),
+        reading=AccountReading({"EUR": D(40), "EUR.F": D(60)}, D(100), D(0), False),
+        marks=_EUR_F,
+    )
+    assert await _record(halt_repo, seen) == "valid"
+    assert await _pending_ids(halt_repo) == []
+    assert (await _last(halt_repo)).loss_eur == "0"
+
+
+@pytest.mark.parametrize("reference", [True, False])
+async def test_complete_walk_pairs_credits_left_by_an_incomplete_one(
+    halt_repo: SQLAlchemyRepository, reference: bool
+) -> None:
+    """Review pending Earn credits from the valid sample before their detection.
+
+    Given an Earn round trip that an incomplete walk stored as two pending credits,
+    When a later complete walk reads both pairs,
+    Then both credits become baseline and the phantom loss disappears, unless no
+    valid sample precedes their detection.
+    """
+    sealed = await _seal_at(halt_repo, "100", committed=0)
+    now = datetime.now(UTC)
+    allocate, release = ("A", "allocation"), ("B", "deallocation")
+    entries = (
+        _earn("out", ("EUR", "-60", "40"), allocate, now - timedelta(seconds=10)),
+        _earn("in", ("EUR.F", "60", "60"), allocate, now - timedelta(seconds=10)),
+        _earn("back", ("EUR.F", "-60", "0"), release, now - timedelta(seconds=5)),
+        _earn("home", ("EUR", "60", "100"), release, now - timedelta(seconds=5)),
+    )
+    seen = replace(_seen("100", *entries, age=4), marks=_EUR_F)
+    assert seen.ledger
+    partial_walk = replace(seen, ledger=replace(seen.ledger, complete=False))
+    assert await _record(halt_repo, partial_walk) == "breach"
+    assert await _pending_ids(halt_repo) == ["home", "in"]
+    if not reference:
+        async with halt_repo.session() as session:
+            await session.execute(
+                update(LiveLossSample)
+                .where(LiveLossSample.public_id == sealed.public_id)
+                .values(valid=False)
+            )
+            await session.commit()
+    complete = replace(_seen("100", *entries), marks=_EUR_F)
+    assert await _record(halt_repo, complete) == ("valid" if reference else "latched")
+    assert await _pending_ids(halt_repo) == ([] if reference else ["home", "in"])
+    assert (await _last(halt_repo)).loss_eur == ("0" if reference else "120")
+
+
+async def test_skewed_funding_version_keeps_the_sample(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep a breaching sample when the stored credit version is ahead of this host.
+
+    Given a pending coin credit whose last version another host stamped in the future,
+    When a fresh price raises its value and the account shows a loss,
+    Then the sample is stored as a breach and the credit keeps its higher value.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    credit = loss_funding(HALT_WALLET, "1", asset="BTC", age=30)
+    credit.detected_eur = "10"
+    credit.timestamp = datetime.now(UTC) + timedelta(seconds=3)
+    async with halt_repo.session() as session:
+        session.add(credit)
+        await session.commit()
+    seen = replace(_seen("40"), marks={"BTC": AssetMark(D(70))})
+    assert await _record(halt_repo, seen) == "breach"
+    async with halt_repo.session() as session:
+        pending = await LiveLossStore(session, HALT_WALLET).pending(ACCOUNT_A)
+        assert [row.detected_eur for row in pending] == ["70"]
+        assert pending[0].timestamp >= credit.timestamp

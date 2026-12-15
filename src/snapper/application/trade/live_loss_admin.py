@@ -9,14 +9,13 @@ Only a seal or a re-anchor starts a new loss budget. Confirming funding moves
 the anchor by the confirmed amount, so the accumulated loss stays.
 """
 
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
-from decimal import Inexact
-from decimal import localcontext
 from uuid import UUID
 
 from sqlalchemy import select
@@ -35,6 +34,7 @@ from snapper.core.live_loss_risk import LIVE_LOSS_ANCHOR_MISSING
 from snapper.core.live_loss_risk import SEAL_MAX_AGE
 from snapper.core.live_loss_risk import AnchorKind
 from snapper.core.live_loss_risk import OutageStage
+from snapper.core.live_loss_risk import adjusted_anchor_eur
 from snapper.core.live_loss_risk import confirmation_floor_eur
 from snapper.core.live_loss_risk import outage_stage
 from snapper.data.live_loss_store import FUNDING_UNVALUED
@@ -55,6 +55,8 @@ from snapper.data.repository import where_open_setting
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _MAX_REASON_LENGTH = 256
+_MAX_EUR_TEXT = 80
+"""Width of every stored EUR column."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,18 +500,15 @@ async def _require_halted(session: AsyncSession) -> None:
         )
 
 
-def _adjusted_anchor(equity: Decimal, amounts: Iterable[Decimal]) -> Decimal:
-    """Reject rounding even when a tiny credit is batched with larger amounts."""
-    with localcontext() as context:
-        context.traps[Inexact] = True
-        try:
-            for amount in amounts:
-                equity += amount
-        except Inexact as exc:
-            raise LiveHaltRequestError(
-                "live_loss_amount_refused", "Each amount must adjust the anchor without rounding"
-            ) from exc
-    return equity
+def _adjusted_anchor(equity: Decimal, amounts: Collection[Decimal]) -> Decimal:
+    """Refuse an amount that vanishes in rounding, or text that the columns cannot hold."""
+    moved = adjusted_anchor_eur(equity, amounts)
+    if moved is None or any(len(str(value)) > _MAX_EUR_TEXT for value in (moved, *amounts)):
+        raise LiveHaltRequestError(
+            "live_loss_amount_refused",
+            f"Each amount must move the anchor and fit in {_MAX_EUR_TEXT} characters",
+        )
+    return moved
 
 
 def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal, *, manual: bool) -> None:

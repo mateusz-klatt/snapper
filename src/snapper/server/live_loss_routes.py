@@ -38,6 +38,7 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.live_loss_risk import LIVE_LOSS_STATE_UNAVAILABLE
 from snapper.data.repository import Repository
+from snapper.data.repository import TemporalVersionConflictError
 from snapper.server.dependencies import get_repository_dependency
 
 router = APIRouter(prefix="/live-loss", tags=["live-loss"])
@@ -119,7 +120,7 @@ async def _run(
         return await commit_live_halt_write(repository, lambda session: action(session, request))
     except LiveHaltRequestError as exc:
         raise HTTPException(409, detail={"error_code": exc.code, "message": str(exc)}) from exc
-    except (SQLAlchemyError, LiveHaltStateError) as exc:
+    except (SQLAlchemyError, LiveHaltStateError, TemporalVersionConflictError) as exc:
         raise _unavailable(exc) from exc
 
 

@@ -12,6 +12,7 @@ writer lock first, so it is ordered against every send claim, seal and reset.
 
 import asyncio
 from collections.abc import Callable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -43,6 +44,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import BREACH_RETAKE_DELAY
 from snapper.core.live_loss_risk import BREACH_RETAKE_SPAN
+from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LEDGER_INTERVAL
 from snapper.core.live_loss_risk import LEDGER_MAX_AGE
 from snapper.core.live_loss_risk import SAMPLE_INTERVAL
@@ -54,6 +56,7 @@ from snapper.core.live_loss_risk import breach_verdict
 from snapper.core.live_loss_risk import halt_reason
 from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
+from snapper.core.live_loss_risk import is_earn_move
 from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import pending_incoming_eur
 from snapper.core.live_loss_risk import read_equity
@@ -369,7 +372,8 @@ async def _store_funding(
     """Keep the original classification across overlapping walks.
 
     Record a proven internal credit as baseline so a later walk that lacks
-    its debit cannot charge it again. Incomplete walks cannot prove a move.
+    its debit cannot charge it again. Incomplete walks cannot prove a move,
+    so a complete one reviews the Earn credits they left pending.
     """
     if seen.ledger is None:
         return
@@ -377,8 +381,9 @@ async def _store_funding(
     internal = set[str]()
     if previous is not None and seen.reading is not None:
         internal = seen.ledger.internal_credits(
-            previous.requested_at, sample_balances(previous), seen.reading.balances, seen.marks
+            _read_between(previous), sample_balances(previous), seen.reading.balances, seen.marks
         )
+    await _release_paired_credits(store, seen, funding.keys(), clock)
     known = await store.known_ledger_ids(str(seen.account_id), funding)
     for ledger_id, entry in sorted(funding.items()):
         if ledger_id in known:
@@ -411,6 +416,44 @@ async def _store_funding(
                 entry.asset,
             )
     await store.session.flush()
+
+
+async def _release_paired_credits(
+    store: LiveLossStore, seen: Observation, walked: Iterable[str], clock: StoreClock
+) -> None:
+    """Pair pending credits from the valid sample that preceded their detection.
+
+    That sample is no older than the anchor, because no budget can start
+    while funding is pending. A debit after its balance read therefore left
+    value inside the budget, and its credit only brings it back.
+    """
+    ledger = seen.ledger
+    if ledger is None or not ledger.complete or seen.reading is None:
+        return
+    ids = set(walked)
+    account_id = str(seen.account_id)
+    rows = [
+        row
+        for row in await store.pending(account_id)
+        if row.ledger_id in ids and is_earn_move(row.entry_type, row.subtype)
+    ]
+    if not rows:
+        return
+    reference = await store.last_valid_before(account_id, min(row.detected_at for row in rows))
+    if reference is None:
+        return
+    paired = ledger.internal_credits(
+        _read_between(reference), sample_balances(reference), seen.reading.balances, seen.marks
+    )
+    for row in rows:
+        if row.ledger_id in paired:
+            logger.info("Live account Earn credit {} paired after all", row.ledger_id)
+            await store.release_credit(row, clock)
+
+
+def _read_between(sample: LiveLossSample) -> tuple[datetime, datetime]:
+    """Bound a sample's balance read by its start and its commit, allowing for skew."""
+    return sample.requested_at - CLOCK_SKEW, sample.timestamp + CLOCK_SKEW
 
 
 def _value(asset: str, amount: Decimal, marks: dict[str, AssetMark]) -> Decimal | None:

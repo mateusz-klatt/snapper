@@ -50,6 +50,7 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import TemporalVersionConflictError
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server import live_loss_routes
@@ -839,7 +840,7 @@ async def test_owner_values_unpriced_credit_under_stop(wallet_case: WalletCase, 
         assert await _record(case.primary, failed, case.credential) == "invalid"
         assert (await client.post("confirm-funding", json=body, headers=headers)).status_code == 409
         assert await _record(case.primary, seen, case.credential) == "uncertain"
-        for amount in ("0", "-1", "0.00000000000000000000000000000000000001"):
+        for amount in ("0", "-1"):
             bad = {**body, "amounts_eur": {"gift": amount}}
             assert (
                 await client.post("confirm-funding", json=bad, headers=headers)
@@ -1020,3 +1021,71 @@ async def test_pre_detection_price_cannot_value_new_credit(wallet_case: WalletCa
     assert await _record(case.primary, seen, case.credential) == "invalid"
     status = await _status(case)
     assert status.loss_eur is None and status.pending_funding[0].minimum_eur == "0"
+
+
+_LONG_EQUITY = "10367.0028047347051767094214270204842"
+
+
+async def test_long_anchor_accepts_exact_funding(wallet_case: WalletCase) -> None:
+    """Confirm funding on an anchor sealed from a USD-priced reading.
+
+    Given an anchor with 37 significant digits, a pre-anchor withdrawal and a deposit,
+    When the owner confirms 0 EUR, then 10 EUR, then amounts that vanish or overflow a column,
+    Then the exact amounts move the anchor and the others are refused.
+    """
+    case = wallet_case
+    request = _request(case)
+    outgoing = loss_funding(request.wallet_id, "-25", age=10)
+    incoming = loss_funding(request.wallet_id, "10")
+    later = loss_funding(request.wallet_id, "-5", age=-10)
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossAnchor).values(equity_eur=_LONG_EQUITY))
+        session.add_all((outgoing, incoming, later))
+        await session.commit()
+
+    async def confirm(amounts: dict[str, Decimal]) -> LiveLossStatus:
+        """Confirm against the anchor in force."""
+        anchor = (await _status(case)).anchor
+        assert anchor
+        return await commit_live_halt_write(
+            case.primary,
+            partial(confirm_funding, request=request, amounts=amounts, anchor_id=anchor.anchor_id),
+        )
+
+    first = await confirm({outgoing.ledger_id: Decimal(0)})
+    assert first.anchor and first.anchor.equity_eur == _LONG_EQUITY
+    second = await confirm({incoming.ledger_id: Decimal(10)})
+    assert second.anchor and second.anchor.equity_eur == "10377.0028047347051767094214270204842"
+    for amount in (Decimal("-1E-60"), Decimal("-0." + "0" * 80 + "1")):
+        with pytest.raises(LiveHaltRequestError) as raised:
+            await confirm({later.ledger_id: amount})
+        assert raised.value.code == "live_loss_amount_refused"
+    long_amount = Decimal("-5." + "0" * 80)
+    with pytest.raises(LiveHaltRequestError, match="80 characters"):
+        await confirm({later.ledger_id: long_amount})
+    assert (await _status(case)).anchor == second.anchor
+
+
+async def test_version_conflict_is_unavailable(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report a temporal version conflict as unavailable evidence.
+
+    Given a funding version that another writer or a skewed host moved on,
+    When the owner confirms funding,
+    Then the route answers 503 without disclosing the version.
+    """
+    now = datetime.now(UTC)
+    conflict = TemporalVersionConflictError("live_loss_funding", 7, now, now)
+    monkeypatch.setattr(live_loss_routes, "confirm_funding", AsyncMock(side_effect=conflict))
+    body = {
+        "wallet_public_id": HALT_WALLET,
+        "anchor_id": str(uuid7()),
+        "amounts_eur": {"L1": "10"},
+        "reason": "audit",
+    }
+    async with _client(halt_repo, _OWNER) as client:
+        response = await client.post("confirm-funding", json=body)
+    assert response.status_code == 503
+    assert response.json()["detail"]["error_code"] == "live_loss_state_unavailable"
+    assert "live_loss_funding" not in response.text

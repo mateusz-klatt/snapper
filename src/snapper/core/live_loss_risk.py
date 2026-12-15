@@ -25,6 +25,7 @@ from decimal import ROUND_FLOOR
 from decimal import Context
 from decimal import Decimal
 from decimal import InvalidOperation
+from decimal import Overflow
 from decimal import localcontext
 from itertools import groupby
 from typing import Final
@@ -308,6 +309,63 @@ def has_unexplained_inflow(
     )
 
 
+def ledger_cut(
+    entries: tuple[LedgerBalance, ...],
+    previous: Mapping[str, Decimal],
+    marks: Mapping[str, AssetMark],
+    bounds: tuple[Decimal, Decimal],
+) -> Decimal | None:
+    """Locate the last valid sample in the ledger by its balances, not by its clock.
+
+    The sample's balance read happened somewhere between ``bounds``: its start
+    and its commit, each widened by the allowed clock skew. A posting before
+    that read is already in the sample, so it must never pair with a later
+    one. The latest ledger time within the bounds at which every balance in
+    the walk equals the sample is the cut. It is never earlier than the read
+    itself, so only postings after the read can explain a later change. A
+    round trip that returns to the same balances inside the bounds moves the
+    cut past it, which leaves its credits pending instead of exempt.
+
+    Args:
+        entries: Complete ledger walk.
+        previous: Balances of the last valid sample.
+        marks: Prices for the rounding tolerance.
+        bounds: Earliest and latest ledger time of the balance read.
+
+    Returns:
+        The cut, or None when no moment within the bounds shows those balances.
+    """
+    low, high = bounds
+    prices = _fresh_prices(marks)
+    by_asset: dict[str, list[LedgerBalance]] = {}
+    for entry in entries:
+        by_asset.setdefault(entry.asset, []).append(entry)
+    times = {entry.ledger_time for entry in entries if low <= entry.ledger_time <= high}
+    for cut in sorted({low, *times}, reverse=True):
+        if all(
+            _matches_balance(
+                previous.get(asset, Decimal(0)), prices.get(asset), _balances_at(rows, cut)
+            )
+            for asset, rows in by_asset.items()
+        ):
+            return cut
+    return None
+
+
+def _balances_at(rows: list[LedgerBalance], cut: Decimal) -> tuple[Decimal, ...]:
+    """Return what one balance may have been after every posting up to the cut.
+
+    Postings tied on time may have happened in any order, so each of them
+    offers a candidate. Accepting any candidate can only move the cut later.
+    """
+    later = [row for row in rows if row.ledger_time > cut]
+    if later:
+        first = min(row.ledger_time for row in later)
+        return tuple(row.balance - row.change for row in later if row.ledger_time == first)
+    last = max(row.ledger_time for row in rows)
+    return tuple(row.balance for row in rows if row.ledger_time == last)
+
+
 def _fresh_prices(marks: Mapping[str, AssetMark]) -> dict[str, Decimal]:
     """Only fresh marks can bound inflows or allow priced rounding."""
     prices = {asset: mark.price_eur for asset, mark in marks.items() if not mark.stale}
@@ -465,7 +523,8 @@ def loss_eur(anchor: Decimal, equity: Decimal, pending_in: Decimal) -> Decimal:
     """Return the loss since the anchor while funding is still unconfirmed.
 
     Incoming funds that no admin confirmed are taken out of the equity, so they
-    cannot hide a loss. Outgoing funds stay in the loss until confirmed.
+    cannot hide a loss. Outgoing funds stay in the loss until confirmed. Each
+    step rounds towards a larger loss at the precision of the readings.
 
     Args:
         anchor: Sealed equity.
@@ -475,7 +534,34 @@ def loss_eur(anchor: Decimal, equity: Decimal, pending_in: Decimal) -> Decimal:
     Returns:
         The loss. A gain is negative.
     """
-    return anchor - (equity - pending_in)
+    with localcontext(_UP):
+        return anchor - equity + pending_in
+
+
+def adjusted_anchor_eur(anchor: Decimal, amounts: Iterable[Decimal]) -> Decimal | None:
+    """Move an anchor by confirmed funding at the precision of the readings.
+
+    A sealed anchor can carry as many digits as a reading. Rounding goes
+    upwards, which can only add to the loss. An amount that would vanish when
+    rounded in either direction is refused, so every confirmation moves the
+    anchor by about what the admin typed.
+
+    Args:
+        anchor: Current anchor equity.
+        amounts: Signed confirmed EUR amounts.
+
+    Returns:
+        The moved anchor, or None when an amount vanishes or the sum overflows.
+    """
+    try:
+        for amount in amounts:
+            moved = _UP.add(anchor, amount)
+            if amount and anchor in (moved, _DOWN.add(anchor, amount)):
+                return None
+            anchor = moved
+    except Overflow:
+        return None
+    return anchor
 
 
 def breach_verdict(
@@ -593,12 +679,13 @@ def pending_incoming_eur(claims: Iterable[FundingClaim]) -> Decimal | None:
         The EUR total to take out of the equity, or None when one is unknown.
     """
     total = Decimal(0)
-    for claim in claims:
-        if claim.amount <= 0:
-            continue
-        if not claim.known_values:
-            return None
-        total += max(claim.known_values)
+    with localcontext(_UP):
+        for claim in claims:
+            if claim.amount <= 0:
+                continue
+            if not claim.known_values:
+                return None
+            total += max(claim.known_values)
     return total
 
 

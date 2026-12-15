@@ -13,6 +13,7 @@ from snapper.core.live_loss_risk import FundingClaim
 from snapper.core.live_loss_risk import Holding
 from snapper.core.live_loss_risk import LedgerBalance
 from snapper.core.live_loss_risk import account_holdings
+from snapper.core.live_loss_risk import adjusted_anchor_eur
 from snapper.core.live_loss_risk import breach_verdict
 from snapper.core.live_loss_risk import confirmation_floor_eur
 from snapper.core.live_loss_risk import effective_loss_limit
@@ -20,6 +21,7 @@ from snapper.core.live_loss_risk import halt_reason
 from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
 from snapper.core.live_loss_risk import is_funding
+from snapper.core.live_loss_risk import ledger_cut
 from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import outage_stage
 from snapper.core.live_loss_risk import parse_loss_limit
@@ -483,3 +485,81 @@ def test_stale_price_cannot_relax_ledger_rounding() -> None:
     marks = {"NEW": AssetMark(Decimal("0.001"), stale=True)}
     ledger = [_posting("NEW", 1, "5999", "5999")]
     assert has_unexplained_inflow({}, _balances(NEW="6000"), marks, ledger)
+
+
+_LONG_ANCHOR = Decimal("10367.0028047347051767094214270204842")
+
+
+@pytest.mark.parametrize(
+    "amounts,expected",
+    [
+        ((Decimal(0),), _LONG_ANCHOR),
+        ((Decimal(10),), Decimal("10377.0028047347051767094214270204842")),
+        ((Decimal("-1E-60"),), None),
+        ((Decimal("1E-60"),), None),
+        ((Decimal(10), Decimal("-1E-60")), None),
+        ((Decimal("9E+999999"), Decimal("9E+999999")), None),
+    ],
+)
+def test_anchor_moves_at_reading_precision(
+    amounts: tuple[Decimal, ...], expected: Decimal | None
+) -> None:
+    """Keep every digit of a reading and refuse an amount that would vanish.
+
+    Given an anchor sealed from a USD-priced reading with 37 digits,
+    When funding of nothing, of 10 EUR, of a vanishing sliver or of an overflow is confirmed,
+    Then the exact amounts move it and the others are refused.
+    """
+    assert adjusted_anchor_eur(_LONG_ANCHOR, amounts) == expected
+
+
+def test_anchor_from_a_tiny_amount_stays_adjustable() -> None:
+    """A tiny first amount cannot block every later confirmation.
+
+    Given an anchor of zero,
+    When a tiny amount is confirmed and then 10 EUR,
+    Then the second move rounds upwards instead of failing.
+    """
+    tiny = adjusted_anchor_eur(Decimal(0), (Decimal("1E-100"),))
+    assert tiny == Decimal("1E-100")
+    moved = adjusted_anchor_eur(tiny, (Decimal(10),))
+    assert moved is not None and Decimal(10) < moved < Decimal("10.0000001")
+
+
+def test_loss_keeps_reading_precision() -> None:
+    """Round the loss upwards instead of to 28 digits.
+
+    Given an anchor with 41 significant digits,
+    When the loss is measured,
+    Then no digit is lost.
+    """
+    anchor = Decimal("10000000000.000000000000000000000000000001")
+    assert loss_eur(anchor, Decimal("0.5"), Decimal(0)) == Decimal(
+        "9999999999.500000000000000000000000000001"
+    )
+
+
+def _post(asset: str, at: str, balance: str, change: str) -> LedgerBalance:
+    """One posting with the balance it left."""
+    return LedgerBalance(asset, Decimal(at), Decimal(balance), Decimal(change))
+
+
+def test_ledger_cut_follows_the_balances() -> None:
+    """Place the last valid sample after every posting it already contains.
+
+    Given a pre-sample allocation and deallocation debit, and a later credit,
+    When the sample's balances are located within its read bounds,
+    Then the cut lies after the debit, with tied postings in either order.
+    """
+    entries = (
+        _post("EUR", "100.3", "40", "-60"),
+        _post("EUR.F", "100.3", "60", "60"),
+        _post("EUR.F", "100.6", "0", "-60"),
+        _post("EUR", "120", "100", "60"),
+    )
+    previous = _balances(EUR="40")
+    assert ledger_cut(entries, previous, {}, (Decimal(95), Decimal(106))) == Decimal("100.6")
+    assert ledger_cut(entries, previous, {}, (Decimal(95), Decimal(100))) is None
+    tied = (_post("EUR", "100", "70", "-10"), _post("EUR", "100", "80", "-20"))
+    assert ledger_cut(tied, _balances(EUR="100"), {}, (Decimal(90), Decimal(99))) == 90
+    assert ledger_cut(tied, _balances(EUR="80"), {}, (Decimal(90), Decimal(101))) == 100

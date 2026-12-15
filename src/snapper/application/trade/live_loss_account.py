@@ -50,6 +50,7 @@ from snapper.core.live_loss_risk import AssetMark
 from snapper.core.live_loss_risk import LedgerBalance
 from snapper.core.live_loss_risk import is_earn_move
 from snapper.core.live_loss_risk import is_funding
+from snapper.core.live_loss_risk import ledger_cut
 from snapper.core.live_loss_risk import move_reconciled
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -170,19 +171,22 @@ class LedgerPass:
 
     def internal_credits(
         self,
-        since: datetime,
+        read_between: tuple[datetime, datetime],
         previous: dict[str, Decimal],
         current: dict[str, Decimal],
         marks: dict[str, AssetMark],
     ) -> set[str]:
-        """Exempt only paired Earn legs traced back to the last valid balances.
+        """Exempt only paired Earn legs posted after the reference balances were read.
 
-        An older posting in the overlap could otherwise undo a debit already
-        included in the last valid sample and falsely close its balance chain.
+        A posting already contained in those balances could otherwise pair
+        with a later credit and count that credit as profit. The reference is
+        found by its balances in the ledger, see
+        :func:`snapper.core.live_loss_risk.ledger_cut`, so neither the time
+        spent reading nor clock skew moves it.
 
         Args:
-            since: Start of the last valid sample.
-            previous: Last valid balances.
+            read_between: Earliest and latest time of the reference balance read.
+            previous: Reference balances.
             current: Balances being sampled.
             marks: Prices for the rounding tolerance.
 
@@ -191,8 +195,11 @@ class LedgerPass:
         """
         if not self.complete:
             return set()
-        start = Decimal(str(since.timestamp()))
-        window = [entry for entry in self.entries if Decimal(entry.ledger_time) >= start]
+        low, high = (Decimal(str(moment.timestamp())) for moment in read_between)
+        cut = ledger_cut(tuple(self.balances()), previous, marks, (low, high))
+        if cut is None:
+            return set()
+        window = [entry for entry in self.entries if Decimal(entry.ledger_time) > cut]
         groups: dict[str, list[KrakenLedgerEntry]] = {}
         for entry in window:
             if entry.refid and is_earn_move(entry.ledger_type, entry.subtype):

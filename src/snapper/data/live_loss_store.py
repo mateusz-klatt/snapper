@@ -387,6 +387,28 @@ class LiveLossStore:
             )
         ).one_or_none()
 
+    async def last_valid_before(self, account_id: str, before: datetime) -> LiveLossSample | None:
+        """Read the newest valid sample of an account stored before a moment.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+            before: Exclusive upper bound of the sample's store time.
+
+        Returns:
+            The sample, or None.
+        """
+        return await self.session.scalar(
+            select(LiveLossSample)
+            .where(
+                LiveLossSample.wallet_id == self.wallet_id,
+                LiveLossSample.account_id == account_id,
+                LiveLossSample.valid,
+                LiveLossSample.timestamp < before,
+            )
+            .order_by(LiveLossSample.id.desc())
+            .limit(1)
+        )
+
     async def newest_sample(self) -> LiveLossSample | None:
         """Read the newest attempt that identified its account, valid or not.
 
@@ -612,6 +634,15 @@ class LiveLossStore:
             row, clock, {"state": "confirmed", "confirmed_eur": str(confirmed_eur), "actor": actor}
         )
 
+    async def release_credit(self, row: LiveLossFunding, clock: StoreClock) -> None:
+        """Turn a pending Earn credit into baseline once a complete walk pairs it.
+
+        Args:
+            row: Pending credit.
+            clock: Sample time and provenance.
+        """
+        await self._revise_funding(row, clock, {"state": "baseline"})
+
     async def raise_credit_value(
         self, row: LiveLossFunding, value: Decimal, clock: StoreClock
     ) -> None:
@@ -628,7 +659,12 @@ class LiveLossStore:
     async def _revise_funding(
         self, row: LiveLossFunding, clock: StoreClock, changes: dict[str, str]
     ) -> None:
-        """Version a pending entry while retaining its ledger identity and detection time."""
+        """Version a pending entry while retaining its ledger identity and detection time.
+
+        A host clock behind the stored version, after a step back or across
+        hosts, must neither drop a sample nor refuse a confirmation, so the
+        new version never starts before the one it replaces.
+        """
         kept = {
             column: getattr(row, column)
             for column in (
@@ -653,7 +689,7 @@ class LiveLossStore:
                     LiveLossFunding.account_id == row.account_id,
                     LiveLossFunding.ledger_id == row.ledger_id,
                 ],
-                bus_time=clock.now,
+                bus_time=max(clock.now, row.timestamp),
                 decide=lambda _: {
                     **kept,
                     **changes,
