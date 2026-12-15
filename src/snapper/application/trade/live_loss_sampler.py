@@ -54,7 +54,6 @@ from snapper.core.live_loss_risk import breach_verdict
 from snapper.core.live_loss_risk import halt_reason
 from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
-from snapper.core.live_loss_risk import is_funding
 from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import pending_incoming_eur
 from snapper.core.live_loss_risk import read_equity
@@ -215,12 +214,18 @@ class LiveLossSampler:
                 )
                 seen = replace(seen, reading=reading, marks=marks)
                 if history.needs_ledger(seen):
-                    seen = replace(
-                        seen, ledger=await self._walker.advance(reader, history.walk_from)
-                    )
+                    ledger = await self._walker.advance(reader, history.walk_from)
+                    seen = replace(seen, ledger=ledger)
+                    assets = {entry.asset for entry in ledger.funding().values()}
+                    missing = assets - marks.keys() - {SETTLEMENT_CURRENCY}
+                    if missing:
+                        marks.update(await read_marks(self.repository, self.wallet_id, missing))
         except SplitReadingError:
             return replace(seen, fault="account_moved")
         except Exception as exc:
+            if seen.ledger is not None:
+                logger.warning("Live loss funding price lookup failed: {}", type(exc).__name__)
+                return seen
             logger.warning("Live loss account read failed: {}", type(exc).__name__)
             return replace(seen, fault="account_unreadable")
         return seen
@@ -357,8 +362,7 @@ async def _store_funding(
     store: LiveLossStore, seen: Observation, anchor: LiveLossAnchor | None, clock: StoreClock
 ) -> None:
     """Insert every funding entry that was not stored yet, also from an incomplete walk."""
-    entries = () if seen.ledger is None else seen.ledger.entries
-    funding = {entry.venue_ledger_id: entry for entry in entries if is_funding(entry.ledger_type)}
+    funding = {} if seen.ledger is None else seen.ledger.funding()
     known = await store.known_ledger_ids(str(seen.account_id), funding)
     for ledger_id, entry in sorted(funding.items()):
         if ledger_id in known:
@@ -393,7 +397,7 @@ def _value(asset: str, amount: Decimal, marks: dict[str, AssetMark]) -> Decimal 
     if asset == SETTLEMENT_CURRENCY:
         return amount
     mark = marks.get(asset)
-    return None if mark is None else amount * mark.price_eur
+    return None if mark is None or mark.stale else amount * mark.price_eur
 
 
 async def _measure_loss(
@@ -432,6 +436,13 @@ def _funding_adjusted_loss(
     reading checks before marking the sample invalid. Even an apparent gain
     could include proceeds from selling the credit, so start the watch deadline.
     """
+    if not row.valid and row.invalid_reason not in (
+        "stale_mark",
+        "readings_disagree",
+        "unexplained_inflow",
+        "ledger_stale",
+    ):
+        return None
     prices = sample_prices(row)
     claims = [marked_funding(item, prices) for item in position.pending]
     pending = pending_incoming_eur(claims)
@@ -455,13 +466,6 @@ def _supported_loss(
     """
     if row.valid:
         return loss_eur(sealed, Decimal(str(row.equity_eur)), pending)
-    if row.invalid_reason not in (
-        "stale_mark",
-        "readings_disagree",
-        "unexplained_inflow",
-        "ledger_stale",
-    ):
-        return None
     assert row.evidence is not None and row.own_eur is not None and row.kraken_eur is not None
     kraken = Decimal(row.kraken_eur)
     own = kraken if row.invalid_reason == "stale_mark" else Decimal(row.own_eur)
@@ -534,7 +538,7 @@ def _evidence(seen: Observation, judged: _Judgement) -> JsonObject | None:
         "other_prices_eur": {
             asset: str(mark.price_eur)
             for asset, mark in seen.marks.items()
-            if asset not in holdings
+            if asset not in holdings and not mark.stale
         },
         "unrealized_eur": str(seen.reading.unrealized_eur),
         "margin_open": seen.reading.margin_open,

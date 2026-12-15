@@ -2213,9 +2213,9 @@ withdrawals before passing `--confirm-no-pending-withdrawals`. Omitting that
 flag refuses both commands. The current balance alone cannot prove settlement.
 Wait for the latest attempt to identify the account and include a valid
 ledger-covered sample. Re-anchoring requires a new sample. Neither action
-releases a stop. A positive deposit cannot be confirmed until a known EUR
-valuation establishes the minimum amount.
-See [operations](operations.md#automatic-live-loss-halt).
+releases a stop. The CLI requires a known EUR valuation for positive
+deposits. For a credit without a usable price feed, follow the
+[REST owner recovery procedure](operations.md#recovering-an-unpriced-credit).
 
 ## Data Archive
 

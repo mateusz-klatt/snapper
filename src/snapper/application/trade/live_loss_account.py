@@ -48,6 +48,8 @@ from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LEDGER_OVERLAP
 from snapper.core.live_loss_risk import AssetMark
 from snapper.core.live_loss_risk import LedgerBalance
+from snapper.core.live_loss_risk import is_funding
+from snapper.core.live_loss_risk import is_internal_move
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import Repository
@@ -148,6 +150,18 @@ class LedgerPass:
     entries: tuple[KrakenLedgerEntry, ...]
     complete: bool
 
+    def funding(self) -> dict[str, KrakenLedgerEntry]:
+        """Select the same postings for price discovery and persistence.
+
+        Returns:
+            Funding entries by venue ledger ID, even during an incomplete walk.
+        """
+        return {
+            entry.venue_ledger_id: entry
+            for entry in self.entries
+            if is_funding(entry.ledger_type, entry.subtype)
+        }
+
     def balances(self) -> list[LedgerBalance]:
         """Project the entries onto the balances they report.
 
@@ -160,7 +174,12 @@ class LedgerPass:
                 Decimal(entry.ledger_time),
                 Decimal(entry.balance),
                 Decimal(entry.amount) - Decimal(entry.fee),
-                entry.refid if entry.ledger_type == "trade" else None,
+                (
+                    entry.refid
+                    if entry.ledger_type == "trade"
+                    or is_internal_move(entry.ledger_type, entry.subtype)
+                    else None
+                ),
             )
             for entry in self.entries
         ]
@@ -326,7 +345,19 @@ async def read_marks(
     Returns:
         A mark for every asset that has ever been priced.
     """
-    wanted = assets - {SETTLEMENT_CURRENCY}
+    bases = {
+        asset: asset[:-2] if asset.endswith((".F", ".S", ".M")) else asset
+        for asset in assets - {SETTLEMENT_CURRENCY}
+    }
+    marks = await _spot_marks(repository, wallet_id, set(bases.values()) - {SETTLEMENT_CURRENCY})
+    marks[SETTLEMENT_CURRENCY] = AssetMark(Decimal(1))
+    return {asset: marks[base] for asset, base in bases.items() if base in marks}
+
+
+async def _spot_marks(
+    repository: Repository, wallet_id: str, wanted: set[str]
+) -> dict[str, AssetMark]:
+    """Share spot prices across Earn balances without merging their ledger histories."""
     if not wanted:
         return {}
     async with repository.session() as session:

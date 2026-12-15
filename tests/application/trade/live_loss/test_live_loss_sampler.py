@@ -1067,3 +1067,168 @@ async def test_unreliable_balances_cannot_confirm_loss(
     row = await _last(halt_repo)
     assert row.invalid_reason == reason and not row.valid and not row.breach
     assert not (await _state(halt_repo)).latched
+
+
+async def test_collateral_conversion_keeps_margin_fee(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep the converted collateral inside the trading result.
+
+    Given a margin fee paid in unpriced EURC,
+    When Kraken converts EUR to pay it,
+    Then the cash loss counts once and neither leg requires confirmation.
+    """
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    seen = _seen(
+        "99.96",
+        _entry("credit", "collateralconversion", "0.040003", "0.040003", "EURC"),
+        _entry("debit", "collateralconversion", "-0.04", "99.96"),
+        replace(_entry("cost", "margin", "0", "0", "EURC"), fee="0.040003"),
+    )
+    assert await _record(halt_repo, seen) == "valid"
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert not position.pending and position.loss == D("0.04")
+
+
+@pytest.mark.parametrize(
+    "asset,kind,debit,credit",
+    [
+        ("BTC.F", "earn", "autoallocate", "autoallocate"),
+        ("BTC.S", "transfer", "spottostaking", "stakingfromspot"),
+        ("BTC.M", "earn", "allocation", "allocation"),
+    ],
+)
+async def test_earn_moves_keep_separate_balances(
+    wallet_case: WalletCase, asset: str, kind: str, debit: str, credit: str
+) -> None:
+    """Price the Earn balance while preserving the identities of ledger streams.
+
+    Given a coin split between spot and Earn,
+    When an allocation and an actual reward arrive,
+    Then only the reward becomes funding and both balances share the spot price.
+    """
+    case = wallet_case
+    wallet = case.credential.wallet_public_id
+    marks = await read_marks(case.primary, wallet, {"BTC", asset})
+    assert marks[asset] == marks["BTC"] == AssetMark(D(100))
+    purchase = _entry("buy", "trade", "1", "1", "BTC")
+    payment = _entry("pay", "trade", "-100", "0")
+    move = replace(_entry("out", kind, "-0.6", "0.4", "BTC"), subtype=debit, refid="move")
+    receive = replace(_entry("in", kind, "0.6", "0.6", asset), subtype=credit, refid="move")
+    reward = replace(_entry("bonus", "earn", "0.1", "0.7", asset), subtype="reward")
+    seen = replace(
+        _seen("0", purchase, payment, move, receive, reward),
+        reading=AccountReading({"BTC": D("0.4"), asset: D("0.7")}, D(110), D(0), False),
+        marks=marks,
+    )
+    assert await _record(case.primary, seen, case.credential) == "valid"
+    async with case.primary.session() as session:
+        pending = await LiveLossStore(session, wallet).pending(ACCOUNT_A)
+        assert [row.ledger_id for row in pending] == ["bonus"]
+        assert D(str(pending[0].detected_eur)) == 10
+    assert D(str((await _last(case.primary)).loss_eur)) == 0
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_stale_deposit_starts_deadline(halt_repo: SQLAlchemyRepository, held: bool) -> None:
+    """Refuse the stale one-euro mark on a deposit worth sixty.
+
+    Given a loss of 55 EUR and a deposit of 60 EUR,
+    When the asset is held or sold before sampling,
+    Then no stale price enters funding evidence or clears the dispute.
+    """
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    seen = replace(
+        _seen("105", _entry("coin", amount="1", balance="1", asset="NEW")),
+        marks={"NEW": AssetMark(D(1), stale=True)},
+    )
+    if held:
+        seen = replace(
+            seen, reading=AccountReading({"EUR": D(45), "NEW": D(1)}, D(105), D(0), False)
+        )
+    assert await _record(halt_repo, seen) == "uncertain"
+    row = await _last(halt_repo)
+    assert row.invalid_reason == "funding_unvalued"
+    assert row.evidence and row.evidence["other_prices_eur"] == {}
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert position.pending[0].detected_eur is None
+        assert position.unresolved_since == seen.requested_at and position.loss is None
+
+
+async def test_deposit_sold_before_first_sample(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capture a sold deposit's value when its ledger entry first appears.
+
+    Given a 55 EUR loss and an immediate sale of a 2000 EUR deposit,
+    When the coin falls before the retake,
+    Then both readings still prove the breach and the halt latches.
+    """
+    case = wallet_case
+    case.venue.balances = {"ZEUR": "2045"}
+    entries = (
+        _entry("loss", "margin", "-55", "45"),
+        _entry("credit", "deposit", "1", "1", "BTC"),
+        _entry("sold", "trade", "-1", "0", "BTC"),
+        _entry("sale", "trade", "2000", "2045"),
+    )
+    page = KrakenLedgerPage(entries, len(entries))
+    monkeypatch.setattr(case.client, "read_venue_ledger_page", AsyncMock(return_value=page))
+    trade = KrakenTradeBalance("2045", "0", "0", "0", "0", "0", None)
+    monkeypatch.setattr(case.client, "read_eur_trade_balance", AsyncMock(return_value=trade))
+    now = datetime.now(UTC)
+    candles = AsyncMock(side_effect=[{"close": price, "open_at": now} for price in (2000, 1940)])
+    monkeypatch.setattr(case.primary, "get_active_latest_1m_candle_price", candles)
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
+    assert await worker.sample() == "breach"
+    assert (await _last(case.primary)).valid
+    async with case.primary.session() as session:
+        pending = await LiveLossStore(session, worker.wallet_id).pending(ACCOUNT_A)
+        assert D(str(pending[0].detected_eur)) == 2000
+    assert await worker.sample() == "latched"
+    assert D(str((await _last(case.primary)).loss_eur)) == 55
+
+
+async def test_earn_deallocation_cannot_hide_missing_deposit(wallet_case: WalletCase) -> None:
+    """Trace the Earn debit even when its balance ends unchanged.
+
+    Given an unreported deposit that funded a deallocation,
+    When the ledger shows only the cash and Earn transfer legs,
+    Then the cash increase still needs the missing deposit to reconcile.
+    """
+    case = wallet_case
+    marks = await read_marks(case.primary, case.credential.wallet_public_id, {"EUR.F"})
+    assert marks == {"EUR.F": AssetMark(D(1))}
+    debit = replace(_entry("from", "earn", "-60", "0", "EUR.F"), subtype="deallocation")
+    credit = replace(_entry("to", "earn", "60", "160"), subtype="deallocation")
+    seen = replace(_seen("160", debit, credit), marks=marks)
+    assert await _record(case.primary, seen, case.credential) == "invalid"
+    assert (await _last(case.primary)).invalid_reason == "unexplained_inflow"
+    deposit = replace(_entry("deposit", "deposit", "60", "60", "EUR.F"), ledger_time="1")
+    covered = replace(_seen("160", deposit, debit, credit), marks=marks)
+    assert await _record(case.primary, covered, case.credential) == "valid"
+    assert (await _last(case.primary)).loss_eur == "0"
+
+
+async def test_failed_funding_lookup_retains_breach(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the completed balance and ledger reads when an extra price lookup fails.
+
+    Given a 60 EUR cash loss and a newly detected token already sold,
+    When the first funding candle query times out,
+    Then the sampler tries to price it and still records the supported breach.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    client = KrakenAccount(balances={"ZEUR": "40"}).client(monkeypatch)
+    trade = KrakenTradeBalance("40", "0", "0", "0", "0", "0", None)
+    monkeypatch.setattr(client, "read_eur_trade_balance", AsyncMock(return_value=trade))
+    page = KrakenLedgerPage((_entry("credit", amount="1", asset="NEW"),), 1)
+    monkeypatch.setattr(client, "read_venue_ledger_page", AsyncMock(return_value=page))
+    prices = AsyncMock(side_effect=[{}, TimeoutError])
+    monkeypatch.setattr(sampler, "read_marks", prices)
+    worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
+    assert await worker.sample() == "breach"
+    prices.assert_awaited_with(halt_repo, HALT_WALLET, {"NEW"})
+    row = await _last(halt_repo)
+    assert row.invalid_reason == "funding_unvalued" and row.loss_eur == "60"

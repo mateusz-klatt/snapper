@@ -4941,7 +4941,8 @@ Compare `newest_sample` and `last_valid_sample` for validity, age in seconds,
 loss is null. A sample with `invalid_reason` set to `funding_unvalued` can
 still show `breach: true` based on the priced inflows alone. Disputed fresh
 valuations must both support a breach. Only Kraken counts if local marks
-are stale. A split verdict or an unvalued incoming payment blocks increased
+are stale. An invalid sample showing a possible or corroborated breach,
+or an unvalued incoming payment, blocks increased
 exposure and reset immediately. The halt latches if no valid sample follows
 within two minutes, even if the account was flat.
 
@@ -4950,9 +4951,16 @@ require `"confirm_no_pending_withdrawals": true`. Omitting the field or using
 a string or number returns 422. A visible pending withdrawal, an unidentified
 latest attempt or missing ledger coverage returns 409. Re-anchoring requires
 a new sample. Each funding item includes `minimum_eur` and an optional
-`proposed_eur`. A zero minimum for a positive deposit means that confirmation
-must wait for a known EUR valuation.
-See the [operating procedure](operations.md#automatic-live-loss-halt).
+`proposed_eur`. Stale marks cannot establish a funding value. A positive
+credit with a zero minimum normally requires a price before confirmation.
+
+For [owner recovery](operations.md#recovering-an-unpriced-credit), send
+`X-Confirm-Unpriced-Episode` with the active halt episode ID on
+`POST /api/live-loss/confirm-funding`. This requires halted mode and a
+latest attempt showing `funding_unvalued`. Supply only unpriced credits
+and strictly positive, independently verified EUR amounts. The control audit
+records the episode and ledger IDs. The latch remains set until a separate
+owner reset passes the usual loss and order checks.
 
 ## Live halt
 

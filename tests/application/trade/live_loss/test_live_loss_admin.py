@@ -39,6 +39,7 @@ from snapper.auth.dependencies import get_current_user
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.live_loss_risk import AssetMark
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Control
@@ -775,3 +776,165 @@ async def _expect_halt(case: WalletCase, order: ExchangeOrderRequest) -> None:
     """Run the real claim and require a durable refusal before the venue call."""
     with pytest.raises(LiveSubmitRefusalError, match="live_halt_latched"):
         await case.gate(case.rival).submit(order)
+
+
+async def test_stale_withdrawal_cannot_grant_budget(wallet_case: WalletCase) -> None:
+    """Exclude stale marks from both withdrawal values.
+
+    Given a withdrawal after the anchor,
+    When only a stale high price exists,
+    Then the withdrawal cannot lower the anchor.
+    """
+    case = wallet_case
+    at = datetime.now(UTC).timestamp() + 10
+    debit = replace(_entry("out", "withdrawal", "-1", "0", "NEW"), ledger_time=str(at))
+    seen = replace(_seen("90", debit), marks={"NEW": AssetMark(Decimal(100), stale=True)})
+    assert await _record(case.primary, seen, case.credential) == "valid"
+    status = await _status(case)
+    assert status.anchor and status.pending_funding[0].minimum_eur == "0"
+    with pytest.raises(LiveHaltRequestError, match="at least 0"):
+        await commit_live_halt_write(
+            case.primary,
+            partial(
+                confirm_funding,
+                request=_request(case),
+                amounts={"out": Decimal(-100)},
+                anchor_id=status.anchor.anchor_id,
+            ),
+        )
+
+
+@pytest.mark.parametrize("value", ["0.01", "60"])
+async def test_owner_values_unpriced_credit_under_stop(wallet_case: WalletCase, value: str) -> None:
+    """Require a reviewed halt episode and preserve the measured loss.
+
+    Given a credit without a price feed,
+    When the owner confirms a positive independent valuation while stopped,
+    Then only a new valid sample below the limit permits a separate reset.
+    """
+    case = wallet_case
+    seen = _seen("100", _entry("gift", "transfer", "1", "0", "NEW"))
+    assert await _record(case.primary, seen, case.credential) == "uncertain"
+    status = await _status(case)
+    assert status.anchor and status.loss_eur is None
+    body = {
+        "wallet_public_id": status.wallet_public_id,
+        "anchor_id": status.anchor.anchor_id,
+        "amounts_eur": {"gift": value},
+        "reason": "Verified external valuation",
+    }
+    header = "X-Confirm-Unpriced-Episode"
+    async with _client(case.primary, _OWNER) as client:
+        wrong = {header: str(uuid7())}
+        assert (await client.post("confirm-funding", json=body, headers=wrong)).status_code == 409
+        episode = (await _latch(case.primary)).state.episode_id
+        assert episode
+        headers = {header: episode}
+        assert (await client.post("confirm-funding", json=body, headers=headers)).status_code == 409
+        await case.set_value("live_trading_mode", "halted")
+        assert (await client.post("confirm-funding", json=body)).status_code == 409
+        assert (await client.post("confirm-funding", json=body, headers=wrong)).status_code == 409
+        failed = replace(_seen("100"), reading=None, fault="account_moved")
+        assert await _record(case.primary, failed, case.credential) == "invalid"
+        assert (await client.post("confirm-funding", json=body, headers=headers)).status_code == 409
+        assert await _record(case.primary, seen, case.credential) == "uncertain"
+        for amount in ("0", "-1"):
+            bad = {**body, "amounts_eur": {"gift": amount}}
+            assert (
+                await client.post("confirm-funding", json=bad, headers=headers)
+            ).status_code == 409
+        response = await client.post("confirm-funding", json=body, headers=headers)
+        assert response.status_code == 200, response.text
+        assert not response.json()["pending_funding"] and response.json()["loss_eur"] is None
+    async with case.primary.session() as session:
+        audit = await session.scalar(
+            select(Control).where(Control.message_type == "live-loss-funding")
+        )
+        assert audit and audit.payload
+        payload = json.loads(audit.payload)
+        assert payload["episode_id"] == episode and payload["actor_kind"] == "owner"
+        assert payload["confirmed"] == {"gift": value} and payload["unpriced"] == ["gift"]
+        assert payload["reason"] == body["reason"]
+    assert (await _state(case.primary)).latched
+    with pytest.raises(LiveHaltRequestError, match="No valid equity"):
+        await _reset(case.primary, episode)
+    await _record(case.primary, _seen("100"), case.credential)
+    after = await _status(case)
+    assert after.anchor and after.anchor.sealed_at == status.anchor.sealed_at
+    assert after.loss_eur == value
+    if value == "60":
+        with pytest.raises(LiveHaltRequestError, match="still reaches"):
+            await _reset(case.primary, episode)
+    else:
+        assert not (await _reset(case.primary, episode)).latched
+
+
+async def test_pre_detection_mark_cannot_authorize_withdrawal(wallet_case: WalletCase) -> None:
+    """Never use a previous holding's price as a new withdrawal's current floor.
+
+    Given a valid holding before detection and only stale marks at detection,
+    When a withdrawal occurs on an invalid reading,
+    Then an older high price cannot buy loss budget.
+    """
+    case = wallet_case
+    before = loss_sample(case.credential.wallet_public_id, age=600)
+    assert before.evidence
+    before.evidence["other_prices_eur"] = {"NEW": "100"}
+    async with case.primary.session() as session:
+        session.add(before)
+        await session.commit()
+    at = datetime.now(UTC).timestamp() + 10
+    debit = replace(_entry("out", "withdrawal", "-1", "0", "NEW"), ledger_time=str(at))
+    seen = replace(_seen("130", debit), marks={"NEW": AssetMark(Decimal(100), stale=True)})
+    assert await _record(case.primary, seen, case.credential) == "invalid"
+    assert (await _status(case)).pending_funding[0].minimum_eur == "0"
+    await case.set_value("live_trading_mode", "halted")
+    episode = (await _latch(case.primary)).state.episode_id
+    credit = _entry("gift", amount="1", asset="GIFT")
+    assert await _record(case.primary, _seen("100", credit), case.credential) == "uncertain"
+    anchor = (await _status(case)).anchor
+    assert anchor
+    with pytest.raises(LiveHaltRequestError, match="Only unpriced credits"):
+        await commit_live_halt_write(
+            case.primary,
+            partial(
+                confirm_funding,
+                request=_request(case),
+                amounts={"gift": Decimal(1), "out": Decimal(0)},
+                anchor_id=anchor.anchor_id,
+                unpriced_episode_id=episode,
+            ),
+        )
+
+
+async def test_manual_recovery_cannot_discount_a_priced_credit(wallet_case: WalletCase) -> None:
+    """Apply a fresh floor even when a different credit keeps the sample invalid.
+
+    Given two unpriced credits and a halt,
+    When a price returns for just one credit,
+    Then the owner cannot confirm that credit below the new floor by either path.
+    """
+    case = wallet_case
+    seen = _seen("100", _entry("first", amount="1", asset="NEW"), _entry("second", asset="GIFT"))
+    assert await _record(case.primary, seen, case.credential) == "uncertain"
+    await case.set_value("live_trading_mode", "halted")
+    episode = (await _latch(case.primary)).state.episode_id
+    priced = replace(seen, marks={"NEW": AssetMark(Decimal(60))})
+    assert await _record(case.primary, priced, case.credential) == "breach"
+    status = await _status(case)
+    assert status.anchor and episode
+    assert {row.ledger_id: row.minimum_eur for row in status.pending_funding} == {
+        "first": "60",
+        "second": "0",
+    }
+    body = {
+        "wallet_public_id": status.wallet_public_id,
+        "anchor_id": status.anchor.anchor_id,
+        "amounts_eur": {"first": "1"},
+        "reason": "Review",
+    }
+    async with _client(case.primary, _OWNER) as client:
+        for headers in ({}, {"X-Confirm-Unpriced-Episode": episode}):
+            response = await client.post("confirm-funding", json=body, headers=headers)
+            assert response.status_code == 409
+    assert (await _status(case)).anchor == status.anchor

@@ -82,7 +82,20 @@ _MATCH_TOLERANCE_EUR: Final[Decimal] = Decimal("0.01")
 TRADING_LEDGER_TYPES: Final[frozenset[str]] = frozenset(
     {"trade", "fee", "margin", "rollover", "settled"}
 )
-"""Ledger types that are a trading result. Every other type is funding."""
+"""Trading results that never count as funding."""
+
+_EARN_MOVES: Final = frozenset(
+    {
+        "allocation",
+        "deallocation",
+        "autoallocate",
+        "migration",
+        "spottostaking",
+        "stakingfromspot",
+        "stakingtospot",
+        "spotfromstaking",
+    }
+)
 
 CK_LIVE_LOSS_ANCHOR_KIND: Final[str] = "kind IN ('seal', 'funding', 're_anchor')"
 CK_LIVE_LOSS_FUNDING_STATE: Final[str] = "state IN ('baseline', 'pending', 'confirmed')"
@@ -389,16 +402,32 @@ def _newest_balances(ledger: Iterable[LedgerBalance]) -> dict[str, tuple[Decimal
     return {asset: tuple(entry.balance for entry in held) for asset, held in newest.items()}
 
 
-def is_funding(ledger_type: str) -> bool:
-    """Return whether a ledger type moves money in or out of the trading result.
+def is_internal_move(ledger_type: str, subtype: str) -> bool:
+    """Identify transfers whose credit must trace back to another account balance.
 
     Args:
         ledger_type: Kraken's entry type.
+        subtype: Kraken's allocation or transfer detail.
 
     Returns:
-        True for every type that is not known to be a trading result.
+        Whether the posting moves existing holdings within the account.
     """
-    return ledger_type not in TRADING_LEDGER_TYPES
+    return ledger_type == "collateralconversion" or (
+        ledger_type in {"earn", "staking", "transfer"} and subtype in _EARN_MOVES
+    )
+
+
+def is_funding(ledger_type: str, subtype: str = "") -> bool:
+    """Keep unknown transfers and rewards under review even on Earn balances.
+
+    Args:
+        ledger_type: Kraken's entry type.
+        subtype: Kraken's allocation or transfer detail.
+
+    Returns:
+        True unless this is a trading result or a known internal move.
+    """
+    return ledger_type not in TRADING_LEDGER_TYPES and not is_internal_move(ledger_type, subtype)
 
 
 def loss_eur(anchor: Decimal, equity: Decimal, pending_in: Decimal) -> Decimal:

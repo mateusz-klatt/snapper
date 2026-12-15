@@ -613,7 +613,7 @@ async def test_unpriced_funding_requires_valid_recovery(
     )
     assert await _record(case.primary, first, case.credential) == "uncertain"
     split = Observation(datetime.now(UTC), first.account_id, fault="account_moved")
-    assert await _record(case.primary, split, case.credential) == "uncertain"
+    assert await _record(case.primary, split, case.credential) == "invalid"
     priced = replace(
         _seen("100", credit),
         reading=AccountReading(
@@ -676,4 +676,61 @@ async def test_straddle_allows_exit_and_clears_on_valid_sample(
     monkeypatch.setattr(watch, "datetime", clock)
     clock.now.return_value = uncertain.requested_at + timedelta(seconds=121)
     await watch.watch_live_loss(case.primary)
+    assert not (await _state(case.primary)).latched
+
+
+async def test_invalid_breach_starts_deadline(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Start the clock even if both valuations already breach.
+
+    Given a flat account whose readings fall to 40 and 45,
+    When the retake fails and the confirmation window expires,
+    Then the watch latches two minutes after the first breach.
+    """
+    case = wallet_case
+    first = replace(
+        _seen("40"), reading=AccountReading({"EUR": Decimal(40)}, Decimal(45), Decimal(0), False)
+    )
+    assert await _record(case.primary, first, case.credential) == "breach"
+    failed = Observation(datetime.now(UTC), first.account_id, fault="account_unreadable")
+    assert await _record(case.primary, failed, case.credential) == "invalid"
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    for seconds in (119, 120):
+        clock.now.return_value = first.requested_at + timedelta(seconds=seconds)
+        await watch.watch_live_loss(case.rival)
+        assert (await _state(case.primary)).latched == (seconds == 120)
+
+
+@pytest.mark.parametrize("reason", ["account_moved", "account_unreadable", "negative_balance"])
+async def test_pending_credit_does_not_replace_account_fault(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Distinguish a read outage from an unresolved credit.
+
+    Given a flat wallet whose initially unpriced credit now has a valid mark,
+    When the next read fails while confirmation is pending,
+    Then the original fault survives and the watch has no short deadline.
+    """
+    case = wallet_case
+    first = _seen("100", _entry("credit", amount="1", asset="NEW"))
+    assert await _record(case.primary, first, case.credential) == "uncertain"
+    priced = replace(_seen("100"), marks={"NEW": AssetMark(Decimal(1))})
+    assert await _record(case.primary, priced, case.credential) == "valid"
+    failed = Observation(datetime.now(UTC), first.account_id, fault=reason)
+    if reason == "negative_balance":
+        failed = replace(
+            _seen("100"),
+            reading=AccountReading({"BTC": Decimal(-1)}, Decimal(0), Decimal(0), False),
+        )
+    assert await _record(case.primary, failed, case.credential) == "invalid"
+    async with case.primary.session() as session:
+        store = LiveLossStore(session, case.credential.wallet_public_id)
+        row = await store.latest_attempt()
+        assert row and row.invalid_reason == reason
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = failed.requested_at + timedelta(seconds=121)
+    await watch.watch_live_loss(case.rival)
     assert not (await _state(case.primary)).latched

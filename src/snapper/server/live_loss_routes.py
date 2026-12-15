@@ -15,6 +15,7 @@ from uuid import UUID
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Request
 from pydantic import Field
 from pydantic import field_validator
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.api.schemas.base import StrictBody
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltRequestError
+from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_loss_admin import LiveLossStatus
 from snapper.application.trade.live_loss_admin import LossAdminRequest
@@ -117,7 +119,7 @@ async def _run(
         return await commit_live_halt_write(repository, lambda session: action(session, request))
     except LiveHaltRequestError as exc:
         raise HTTPException(409, detail={"error_code": exc.code, "message": str(exc)}) from exc
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, LiveHaltStateError) as exc:
         raise _unavailable(exc) from exc
 
 
@@ -166,12 +168,16 @@ async def seal_live_loss_anchor(
 
 @router.post("/confirm-funding", dependencies=[Depends(validate_csrf_token)])
 async def confirm_live_loss_funding(
-    body: LiveLossFundingRequest, repository: _Repository, principal: _AdminPrincipal
+    body: LiveLossFundingRequest,
+    repository: _Repository,
+    principal: _AdminPrincipal,
+    request: Request,
 ) -> LiveLossStatus:
     """Move the anchor by confirmed funding. The accumulated loss stays.
 
     Args:
         body: Wallet, reason, reviewed anchor and EUR amount per ledger entry.
+        request: Optional X-Confirm-Unpriced-Episode header for owner recovery.
         repository: Configured repository for the transaction.
         principal: Authenticated holder of the owner-only permission.
 
@@ -179,7 +185,12 @@ async def confirm_live_loss_funding(
         The wallet's status with the moved anchor.
     """
     amounts = {ledger_id: Decimal(text) for ledger_id, text in body.amounts_eur.items()}
-    action = partial(confirm_funding, amounts=amounts, anchor_id=str(body.anchor_id))
+    action = partial(
+        confirm_funding,
+        amounts=amounts,
+        anchor_id=str(body.anchor_id),
+        unpriced_episode_id=request.headers.get("X-Confirm-Unpriced-Episode"),
+    )
     return await _run(repository, action, body, principal)
 
 

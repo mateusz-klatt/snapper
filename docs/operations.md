@@ -1696,9 +1696,11 @@ four seconds from the first uncertain sample in each run. An invalid read
 between disputes lets the next dispute get its own fast retake.
 Proven reductions and cancels stay available.
 
-The first split verdict or unvalued incoming payment starts a shared
-two-minute deadline. Only a valid sample clears it. If both readings later
-show a smaller loss but the sample is still invalid, the deadline stands.
+The first invalid sample showing a possible breach or an unvalued incoming
+payment starts a shared two-minute deadline. This includes an invalid
+sample on which both readings breach. Only a valid sample clears it.
+If both readings later show a smaller loss but the sample is still invalid,
+the deadline stands.
 The trader checks stored evidence every five seconds and latches at the
 deadline even if the last valid sample showed no exposure. Repeated
 attempts and restarts cannot extend it. The `live_halt_latched` alert
@@ -1729,10 +1731,19 @@ unchanged. Priced quantities allow up to one cent of EUR rounding.
 Unpriced quantities must match exactly.
 A ledger position more than three minutes old invalidates a reading.
 
-Deposits, withdrawals, transfers, rewards and unfamiliar types require review.
-Trades, fees, margin, rollover and settled entries do not. New funding alerts
-the owner and blocks increased exposure. Pending inflows are subtracted and
-outflows receive no credit.
+Kraken collateral conversions and identified Spot/Earn allocations,
+returns and staking migrations move existing holdings. Trace each credit
+to its debit just like a trade. Keep each `.F`, `.S` and `.M` balance separate
+and use its underlying asset's price. A suffix alone never exempts a transfer.
+Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
+when distinguishing an internal move from a reward or airdrop.
+
+Deposits, withdrawals, rewards, other transfers and unfamiliar types require
+review. Trades, fees, margin, rollover and settled entries do not. New funding
+alerts the owner and blocks increased exposure. Pending inflows are subtracted
+and outflows receive no credit. The executor prices newly detected funding
+even if the asset has already been sold. Stale marks cannot value funding
+or authorize a withdrawal adjustment, even below the dust allowance.
 
 If neither the detection price nor the current price is available for a
 pending credit, the executor still subtracts every priced inflow. It applies
@@ -1747,13 +1758,17 @@ Even apparently unchanged equity may include proceeds from selling an
 unpriced deposit. Every such unvalued sample therefore counts toward the
 two-minute deadline above, including the first breach. This can stop a
 flat account over a small reward even if no money was lost. Check the
-ledger and restore pricing before attempting recovery.
+ledger and restore pricing where possible. A failed or split account read
+or negative non-EUR balance preserves any existing deadline without
+starting a new funding dispute.
 
 Check settlement and cancellations before confirming signed EUR values per
 ledger ID. EUR entries have proposed values.
 Supply the valuation for other assets. A deposit requires a positive EUR
-amount at least as large as its highest known value at detection or at the
-latest valid sample. Wait for a price if neither provides a valuation.
+amount at least as large as its highest known value across detection, the
+latest valid sample since detection and the newest reading. A fresh mark
+on an invalid reading can only raise a floor. If no price is available,
+wait for a fresh price or follow the owner recovery procedure below.
 A pre-anchor withdrawal cannot earn credit. Confirmation versions the anchor
 and preserves the original budget start. Funding still pending after 15 minutes
 with possible exposure triggers a stop and can trigger another after release.
@@ -1774,6 +1789,43 @@ each loss latch, and every sample cited by an anchor version or outage. An
 isolated breach can age out. All funding and anchor versions remain.
 Downgrade locks the loss tables before checking and refuses even a closed
 anchor. Do not remove history to force a downgrade.
+
+### Recovering an unpriced credit
+
+Use this REST procedure when the halt is latched and the asset has no
+usable price feed. Only a human owner with `reset:live_halt` can do this.
+
+1. Keep the latch set. Review cancellations and close positions as needed
+    before setting `live_trading_mode` to `halted`. Read the current
+    `state.episode_id` from `GET /api/live-halt/status`.
+2. Read `GET /api/live-loss/status`. Verify the wallet, account, anchor and
+    ledger IDs against Kraken. The latest attempt must show `funding_unvalued`.
+    Include only positive credits with `minimum_eur` zero. Confirm priced
+    entries and withdrawals separately, refreshing the anchor ID each time.
+3. Establish a conservative positive EUR value for each credit from independent
+    records. Include at least the gross proceeds if sold. Understating a credit
+    can hide a loss. If you cannot support a value, keep the halt set.
+4. Send an authenticated `POST /api/live-loss/confirm-funding` with the header
+    `X-Confirm-Unpriced-Episode: EPISODE_UUID` and the usual CSRF token for a
+    browser session. Replace the IDs, amount and reason in this example.
+
+    ```json
+    {
+      "wallet_public_id": "WALLET_UUID",
+      "anchor_id": "ANCHOR_UUID",
+      "amounts_eur": {"LEDGER_ID": "60.00"},
+      "reason": "Verified gross proceeds against the Kraken sale receipt"
+    }
+    ```
+
+5. Verify the new anchor and the `live-loss-funding` control audit. It records
+    the owner, reason, episode, unpriced ledger IDs, amounts and both anchor
+    versions. Confirmation preserves the budget start and leaves the stop set.
+    Wait for a new valid sample and reconcile the reported loss. Resolve any
+    remaining disagreement between Kraken and local holdings first. If the loss
+    reaches the limit, reset remains blocked. Only a separately approved
+    re-anchor grants a new budget. Follow [Releasing the latch](#releasing-the-latch)
+    for the separate owner reset. Live mode stays halted after reset.
 
 ## Wallet-wide live halt
 

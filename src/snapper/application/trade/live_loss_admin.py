@@ -9,6 +9,7 @@ Only a seal or a re-anchor starts a new loss budget. Confirming funding moves
 the anchor by the confirmed amount, so the accumulated loss stays.
 """
 
+from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
@@ -23,6 +24,7 @@ from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import audit_live_halt
+from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_loss_gate import exposure_block
 from snapper.core.json_types import JsonObject
@@ -33,6 +35,7 @@ from snapper.core.live_loss_risk import AnchorKind
 from snapper.core.live_loss_risk import OutageStage
 from snapper.core.live_loss_risk import confirmation_floor_eur
 from snapper.core.live_loss_risk import outage_stage
+from snapper.data.live_loss_store import FUNDING_UNVALUED
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import funding_claim
@@ -205,6 +208,7 @@ async def confirm_funding(
     amounts: Mapping[str, Decimal],
     *,
     anchor_id: str,
+    unpriced_episode_id: str | None = None,
 ) -> LiveLossStatus:
     """Move the anchor by the confirmed EUR value of pending ledger entries.
 
@@ -217,6 +221,7 @@ async def confirm_funding(
         request: Wallet, reason and actor.
         amounts: Signed EUR value by ledger ID. Outgoing funds are negative.
         anchor_id: Anchor the admin reviewed.
+        unpriced_episode_id: Active stop reviewed by the owner for a manual credit valuation.
 
     Returns:
         Status with the moved anchor.
@@ -231,9 +236,17 @@ async def confirm_funding(
         raise LiveHaltRequestError(
             "live_loss_funding_unknown", "Name at least one entry, and only entries still pending"
         )
-    prices = sample_prices(await work.store.last_valid(anchor.account_id))
+    valid = await work.store.last_valid(anchor.account_id)
+    floors = _floors(anchor, pending.values(), valid, work.newest)
+    audit: JsonObject = {"confirmed": {key: str(value) for key, value in amounts.items()}}
+    if unpriced_episode_id is not None:
+        await work.require_unpriced_recovery(unpriced_episode_id)
+        audit["episode_id"] = unpriced_episode_id
+        audit["unpriced"] = [*sorted(amounts)]
     for ledger_id, amount in amounts.items():
-        _require_amount(pending[ledger_id], amount, _floor(pending[ledger_id], anchor, prices))
+        _require_amount(
+            pending[ledger_id], amount, floors[ledger_id], manual=unpriced_episode_id is not None
+        )
     for ledger_id, amount in amounts.items():
         await work.store.confirm_funding(pending[ledger_id], amount, request.actor.name, work.clock)
     equity = Decimal(anchor.equity_eur) + sum(amounts.values())
@@ -246,7 +259,7 @@ async def confirm_funding(
             "ledger_through": anchor.ledger_through,
             "holdings": anchor.holdings,
         },
-        {"confirmed": {key: str(value) for key, value in amounts.items()}},
+        audit,
     )
 
 
@@ -281,7 +294,10 @@ async def wallet_loss_status(session: AsyncSession, wallet_id: str) -> LiveLossS
     position = None if anchor is None else await store.position(anchor)
     valid = None if account_id is None else await store.last_valid(account_id)
     loss = None if position is None else position.loss
-    prices = sample_prices(valid)
+    funding = []
+    if position is not None:
+        floors = _floors(position.anchor, position.pending, valid, newest)
+        funding = [_funding_status(row, floors[row.ledger_id]) for row in position.pending]
     return LiveLossStatus(
         wallet_public_id=wallet_id,
         account_id=account_id,
@@ -295,14 +311,7 @@ async def wallet_loss_status(session: AsyncSession, wallet_id: str) -> LiveLossS
         exposure_block=(
             LIVE_LOSS_ANCHOR_MISSING if position is None else exposure_block(position, now)
         ),
-        pending_funding=(
-            []
-            if position is None
-            else [
-                _funding_status(row, _floor(row, position.anchor, prices))
-                for row in position.pending
-            ]
-        ),
+        pending_funding=funding,
     )
 
 
@@ -315,6 +324,7 @@ class _Work:
     account_id: str
     anchor: LiveLossAnchor | None
     clock: StoreClock
+    newest: LiveLossSample
 
     @classmethod
     async def begin(cls, session: AsyncSession, request: LossAdminRequest) -> _Work:
@@ -336,7 +346,27 @@ class _Work:
             raise _unusable("The executor has not sampled this wallet's account yet")
         clock = StoreClock(datetime.now(UTC), SequenceTracker())
         account_id = newest.account_id
-        return cls(store, request, account_id, await store.anchor(account_id), clock)
+        return cls(store, request, account_id, await store.anchor(account_id), clock, newest)
+
+    async def require_unpriced_recovery(self, episode_id: str) -> None:
+        """Bind manual valuation to the owner's active stop and an unresolved credit."""
+        state = await read_live_halt(self.store.session)
+        if (
+            self.request.actor.kind != "owner"
+            or not state.latched
+            or episode_id != state.episode_id
+        ):
+            raise LiveHaltRequestError(
+                "live_loss_recovery_refused", "The owner must review the active halt episode"
+            )
+        await _require_halted(self.store.session)
+        newest = await self.store.latest_attempt()
+        if (
+            newest is None
+            or newest.account_id != self.account_id
+            or newest.invalid_reason != FUNDING_UNVALUED
+        ):
+            raise _unusable("Manual valuation requires an unresolved unpriced credit")
 
     async def start_budget(self, kind: AnchorKind) -> LiveLossStatus:
         """Anchor the equity of a fresh sample while the account is at rest."""
@@ -466,10 +496,15 @@ async def _require_halted(session: AsyncSession) -> None:
         )
 
 
-def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal) -> None:
+def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal, *, manual: bool) -> None:
     """Refuse a confirmed amount that has the wrong sign or would grant loss budget."""
-    outgoing = Decimal(row.amount) < 0
-    if Decimal(row.amount) > 0 and (floor <= 0 or amount.is_zero()):
+    units = Decimal(row.amount)
+    outgoing = units < 0
+    if manual and (units <= 0 or floor != 0):
+        raise LiveHaltRequestError(
+            "live_loss_amount_refused", "Only unpriced credits accept a manual valuation"
+        )
+    if units > 0 and ((floor <= 0 and not manual) or amount.is_zero()):
         raise LiveHaltRequestError(
             "live_loss_amount_refused",
             "A deposit needs a positive EUR valuation backed by a known price",
@@ -482,13 +517,33 @@ def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal) -> No
         )
 
 
-def _floor(row: LiveLossFunding, anchor: LiveLossAnchor, prices: dict[str, Decimal]) -> Decimal:
-    """Return the lowest amount that keeps the accumulated loss."""
-    price = prices.get(row.asset)
-    current = None if price is None else Decimal(row.amount) * price
-    return confirmation_floor_eur(
-        funding_claim(row, current_eur=current, budget_start=anchor.budget_started_at)
-    )
+def _floors(
+    anchor: LiveLossAnchor,
+    pending: Iterable[LiveLossFunding],
+    valid: LiveLossSample | None,
+    newest: LiveLossSample | None,
+) -> dict[str, Decimal]:
+    """Only post-detection prices count. An invalid reading can only raise a floor.
+
+    One unpriced asset can invalidate the whole sample even when another
+    credit has a fresh price. Never allow manual recovery to discount it.
+    """
+    prices = sample_prices(valid)
+    latest = sample_prices(newest)
+    floors = {}
+    for row in pending:
+        price = (
+            prices.get(row.asset)
+            if valid is not None and valid.timestamp >= row.detected_at
+            else None
+        )
+        current = None if price is None else Decimal(row.amount) * price
+        claim = funding_claim(row, current_eur=current, budget_start=anchor.budget_started_at)
+        floor = confirmation_floor_eur(claim)
+        if newest is not None and newest.timestamp >= row.detected_at and row.asset in latest:
+            floor = max(floor, claim.amount * latest[row.asset])
+        floors[row.ledger_id] = floor
+    return floors
 
 
 def _anchor_status(anchor: LiveLossAnchor) -> LossAnchorStatus:
