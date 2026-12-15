@@ -38,6 +38,7 @@ def _clear_retention_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "RETENTION_INTERVAL_SECONDS",
         "RETENTION_DISABLED",
         "RETENTION_DRY_RUN",
+        "RETENTION_WALLET_OBSERVATIONS_DISABLED",
         "RETENTION_OUTPUT_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -51,6 +52,7 @@ def _build_fake_summary() -> RetentionRunSummary:
         run_completed_at=now,
         dry_run=False,
         results=[],
+        wallet_observations={"ran": True, "purged_rows": 0, "error": None},
     )
 
 
@@ -352,6 +354,34 @@ class TestSchedulerProperties:
 
 class TestSchedulerEnvDefaults:
     """Constructor falls back to env-var resolvers when args are ``None``."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("env_var", "env_value"),
+        [
+            ("RETENTION_DISABLED", "on"),
+            ("RETENTION_DRY_RUN", "tru"),
+            ("RETENTION_WALLET_OBSERVATIONS_DISABLED", "yes please"),
+        ],
+    )
+    async def test_mistyped_switch_starts_no_scheduler(
+        self, monkeypatch: pytest.MonkeyPatch, env_var: str, env_value: str
+    ) -> None:
+        """Start without a retention scheduler when a deletion switch is mistyped.
+
+        Given: A retention switch set to an unrecognised value.
+        When: The server lifespan starts the retention scheduler.
+        Then: Construction fails, no eager tick runs, and no scheduler is attached.
+        """
+        monkeypatch.setenv(env_var, env_value)
+        run_once = AsyncMock()
+        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
+        app = SimpleNamespace(state=SimpleNamespace())
+
+        await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
+
+        assert not hasattr(app.state, "retention_scheduler")
+        run_once.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_constructor_reads_env_when_args_none(

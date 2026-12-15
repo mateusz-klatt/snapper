@@ -6,10 +6,17 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import Connection
+from sqlalchemy import Executable
 from sqlalchemy import event
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine.interfaces import DBAPICursor
+from sqlalchemy.engine.interfaces import ExecutionContext
+from sqlalchemy.orm import ORMExecuteState
 from sqlalchemy.orm import Session
 
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
@@ -19,6 +26,7 @@ from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data import live_wallet_retention
+from snapper.data.live_wallet_retention import WalletPurgeError
 from snapper.data.live_wallet_retention import purge_wallet_observations
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletAccountSharedError
@@ -333,3 +341,151 @@ async def _settlement_decision(
         ) == spent
         await session.rollback()
     return previous, spent
+
+
+def _seed_expired(repo: DatabaseRepository, count: int) -> None:
+    """Seed one wallet whose failed attempts are all expired, leaving the newest two."""
+    with repo.get_session() as session, session.begin():
+        session.add_all(_observation(row_id, "wallet", None) for row_id in range(1, count + 1))
+
+
+def _is_wallet_delete(statement: str) -> bool:
+    """Tell whether a DBAPI statement deletes wallet observations."""
+    return "DELETE FROM live_wallet_observations" in statement
+
+
+def test_wallet_cleanup_advances_past_batches_it_cannot_delete(
+    wallet_retention_repo: DatabaseRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Move the cursor past a batch that yields no deletion instead of selecting it again.
+
+    A PostgreSQL batch that another run holds locked is skipped by ``SKIP LOCKED``.
+    SQLite has no row locks, so the deletion statement is made to match nothing.
+
+    Given: Six expired rows in batches of two, none of which can be deleted.
+    When: The cleanup runs with a budget of ten batches.
+    Then: It visits each of the three batches once and stops at the end of the table.
+    """
+    repo = wallet_retention_repo
+    _seed_expired(repo, 8)
+    monkeypatch.setattr(live_wallet_retention, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(live_wallet_retention, "_MAX_BATCHES_PER_TICK", 10)
+    deletes: list[str] = []
+
+    @event.listens_for(repo.engine, "before_cursor_execute", retval=True)
+    def delete_nothing(
+        _conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> tuple[str, object]:
+        """Simulate a fully locked batch by making each deletion match no row."""
+        if not _is_wallet_delete(statement):
+            return statement, parameters
+        deletes.append(statement)
+        return statement.replace(" RETURNING ", " AND 0 RETURNING "), parameters
+
+    assert purge_wallet_observations(repo, _CUTOFF) == 0
+    assert len(deletes) == 3
+    event.remove(repo.engine, "before_cursor_execute", delete_nothing)
+    assert purge_wallet_observations(repo, _CUTOFF) == 6
+    assert _remaining(repo) == [7, 8]
+
+
+def _compiled(statement: Executable) -> str:
+    """Render a statement with the PostgreSQL dialect on one line."""
+    return " ".join(str(statement.compile(dialect=postgresql.dialect())).split())
+
+
+def test_wallet_cleanup_pg_dialect_statements(
+    wallet_retention_repo: DatabaseRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compile the statements the cleanup issues with the PostgreSQL dialect.
+
+    Given: Expired rows in two batches.
+    When: The cleanup runs and each ORM statement is rendered for PostgreSQL.
+    Then: Each batch lookup starts after the previous batch, and each deletion locks the
+        rechecked IDs with ``SKIP LOCKED`` in a materialized CTE and deletes only those IDs.
+    """
+    repo = wallet_retention_repo
+    _seed_expired(repo, 5)
+    monkeypatch.setattr(live_wallet_retention, "_BATCH_SIZE", 2)
+    statements: list[Executable] = []
+
+    @event.listens_for(repo.session_factory, "do_orm_execute")
+    def record(state: ORMExecuteState) -> None:
+        """Keep every statement the cleanup sends through its session."""
+        statements.append(state.statement)
+
+    assert purge_wallet_observations(repo, _CUTOFF) == 3
+    rendered = [_compiled(statement) for statement in statements]
+    lookups = [sql for sql in rendered if "ORDER BY live_wallet_observations_1.id LIMIT" in sql]
+    deletions = [sql for sql in rendered if "DELETE FROM live_wallet_observations" in sql]
+    assert len(lookups) == 2
+    for sql in lookups:
+        assert "AND live_wallet_observations_1.id > %(id_1)s::BIGINT ORDER BY" in sql
+        assert "FOR UPDATE" not in sql
+    assert len(deletions) == 2
+    for sql in deletions:
+        assert sql.startswith("WITH locked AS MATERIALIZED (SELECT ")
+        assert "FOR UPDATE OF live_wallet_observations_1 SKIP LOCKED)" in sql
+        assert sql.endswith(
+            "DELETE FROM live_wallet_observations WHERE live_wallet_observations.id "
+            "IN (SELECT locked.id FROM locked) RETURNING live_wallet_observations.id"
+        )
+
+
+def test_wallet_cleanup_reports_committed_rows_on_failure(
+    wallet_retention_repo: DatabaseRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carry the rows earlier batches committed when a later batch fails.
+
+    Given: Four expired rows in batches of two, and a second deletion that fails.
+    When: The cleanup runs.
+    Then: The error reports the first batch, which stays deleted.
+    """
+    repo = wallet_retention_repo
+    _seed_expired(repo, 6)
+    monkeypatch.setattr(live_wallet_retention, "_BATCH_SIZE", 2)
+    deletes: list[str] = []
+
+    @event.listens_for(repo.engine, "before_cursor_execute")
+    def fail_second_delete(
+        _conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        """Fail the second deletion after the first one committed."""
+        if _is_wallet_delete(statement):
+            deletes.append(statement)
+            if len(deletes) == 2:
+                raise RuntimeError("database went away")
+
+    with pytest.raises(WalletPurgeError, match="after 2 deleted rows: database went away") as err:
+        purge_wallet_observations(repo, _CUTOFF)
+    assert err.value.purged == 2
+    assert isinstance(err.value.__cause__, RuntimeError)
+    assert _remaining(repo) == [3, 4, 5, 6]
+
+
+def test_wallet_cleanup_pins_read_committed_on_pg() -> None:
+    """Start each PostgreSQL batch transaction with an explicit READ COMMITTED.
+
+    Given: A PostgreSQL session whose first batch lookup finds nothing.
+    When: The cleanup runs.
+    Then: The isolation level is set before any other statement of the transaction.
+    """
+    session = MagicMock()
+    session.get_bind.return_value.dialect.name = "postgresql"
+    session.scalars.return_value.all.return_value = []
+    repo = MagicMock(spec=DatabaseRepository)
+    repo.get_session.return_value.__enter__.return_value = session
+    assert purge_wallet_observations(repo, _CUTOFF) == 0
+    first = session.execute.call_args_list[0].args[0]
+    assert str(first) == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+    assert session.execute.call_count == 3

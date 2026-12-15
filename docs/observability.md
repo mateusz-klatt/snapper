@@ -587,8 +587,9 @@ The shipped default policy:
 | Variable | Default | Effect |
 |---|---|---|
 | `RETENTION_INTERVAL_SECONDS` | `3600` | Scheduler loop period. Parsed as a positive `float`; empty / unparseable / non-positive values silently fall back to the default. |
-| `RETENTION_DISABLED`         | `false` | Truthy (`"1"/"true"/"yes"`, case-insensitive) parks the scheduler entirely. |
-| `RETENTION_DRY_RUN`          | `false` | Truthy forces `purge=False` on every archiver call regardless of policy. Operators flip to `true` for one cycle when adding a NEW high-volume policy to verify the window before any DB row is deleted. |
+| `RETENTION_DISABLED`         | `false` | Truthy (`"1"/"true"/"yes"`, case-insensitive) parks the scheduler entirely. Falsy values are unset, empty, `"0"`, `"false"` and `"no"`; any other value stops the scheduler from starting. |
+| `RETENTION_DRY_RUN`          | `false` | Truthy forces `purge=False` on every archiver call regardless of policy and skips the wallet observation cleanup. Operators flip to `true` for one cycle when adding a NEW high-volume policy to verify the window before any DB row is deleted. Parsed like `RETENTION_DISABLED`. |
+| `RETENTION_WALLET_OBSERVATIONS_DISABLED` | `false` | Truthy skips only the live wallet observation cleanup; archive policies still archive and purge. Parsed like `RETENTION_DISABLED`. |
 | `RETENTION_OUTPUT_DIR`       | `data`  | Filesystem root passed to `EventArchiver`; matches the `snapper archive` CLI default. |
 
 ## Roll-out checklist for a new high-volume policy

@@ -24,6 +24,7 @@ CSV-write + DB-purge integration is already covered by
 import asyncio
 import importlib
 import time as _time
+from collections.abc import Callable
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC
@@ -47,9 +48,11 @@ from snapper.application.retention.policies import resolve_disabled
 from snapper.application.retention.policies import resolve_dry_run
 from snapper.application.retention.policies import resolve_interval
 from snapper.application.retention.policies import resolve_output_dir
+from snapper.application.retention.policies import resolve_wallet_observations_disabled
 from snapper.application.retention.service import RetentionService
 from snapper.application.retention.service import _failure_result
 from snapper.data.archiver import ExportResult
+from snapper.data.live_wallet_retention import WalletPurgeError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Telemetry
 
@@ -127,6 +130,12 @@ def _build_service_with_fake(
         patch.object(service_module, "DatabaseRepository", return_value=fake_repo),
     ):
         return RetentionService(db_url=db_url, base_dir=base_dir or Path("data"))
+
+
+@pytest.fixture(autouse=True)
+def _clear_wallet_cleanup_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with the wallet cleanup switch unset."""
+    monkeypatch.delenv("RETENTION_WALLET_OBSERVATIONS_DISABLED", raising=False)
 
 
 @pytest.fixture
@@ -209,7 +218,8 @@ class TestEnvVarParsers:
             ("", False),
             ("false", False),
             ("0", False),
-            ("anything", False),
+            ("no", False),
+            ("  False ", False),
             ("true", True),
             ("TRUE", True),
             ("1", True),
@@ -235,6 +245,34 @@ class TestEnvVarParsers:
     def test_resolve_dry_run(self, env_value: str | None, expected: bool) -> None:
         """Same shape as the disabled parser."""
         assert resolve_dry_run(env_value) is expected
+
+    @pytest.mark.parametrize(("env_value", "expected"), [(None, False), ("NO", False), ("1", True)])
+    def test_resolve_wallet_observations_disabled(
+        self, env_value: str | None, expected: bool
+    ) -> None:
+        """The wallet cleanup switch parses like the other retention switches."""
+        assert resolve_wallet_observations_disabled(env_value) is expected
+
+    @pytest.mark.parametrize(
+        ("resolver", "env_var"),
+        [
+            (resolve_disabled, "RETENTION_DISABLED"),
+            (resolve_dry_run, "RETENTION_DRY_RUN"),
+            (resolve_wallet_observations_disabled, "RETENTION_WALLET_OBSERVATIONS_DISABLED"),
+        ],
+    )
+    @pytest.mark.parametrize("env_value", ["on", "tru", "anything", "off", "2"])
+    def test_unrecognised_switch_fails_closed(
+        self, resolver: Callable[[str | None], bool], env_var: str, env_value: str
+    ) -> None:
+        """Refuse a mistyped switch instead of reading it as ``false``.
+
+        Given: A retention switch set to a value that is neither truthy nor falsy.
+        When: It is parsed.
+        Then: Parsing raises and names the variable, so no deletion runs on a guess.
+        """
+        with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
+            resolver(env_value)
 
     @pytest.mark.parametrize(
         ("env_value", "expected"),
@@ -413,6 +451,7 @@ class TestRunOnce:
         purge_wallet.assert_called_once_with(
             service._repo, summary["run_started_at"] - timedelta(days=30)
         )
+        assert summary["wallet_observations"] == {"ran": True, "purged_rows": 4, "error": None}
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("_frozen_now_2026_05_01")
@@ -448,16 +487,84 @@ class TestRunOnce:
         assert summary["dry_run"] is True
         assert all(call.purge is False for call in fake.calls)
         purge_wallet.assert_not_called()
+        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
+
+    @pytest.mark.asyncio
+    async def test_wallet_switch_skips_only_wallet_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Turn off the wallet cleanup without turning off telemetry archiving.
+
+        Given: Dry-run off and ``RETENTION_WALLET_OBSERVATIONS_DISABLED=true``.
+        When: The service runs a retention tick.
+        Then: The archive policies still purge and the wallet cleanup is skipped.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_DISABLED", "true")
+        purge_wallet = MagicMock()
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        fake = _FakeArchiver()
+        service = _build_service_with_fake(fake)
+
+        summary = await service.run_once()
+
+        assert fake.calls
+        assert all(call.purge is True for call in fake.calls)
+        purge_wallet.assert_not_called()
+        assert summary["dry_run"] is False
+        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
+
+    @pytest.mark.parametrize(
+        "env_var", ["RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"]
+    )
+    def test_mistyped_switch_refuses_construction(
+        self, monkeypatch: pytest.MonkeyPatch, env_var: str
+    ) -> None:
+        """Refuse to build the service while a deletion switch is mistyped.
+
+        Given: A deletion switch set to ``on``.
+        When: The service is built, as the scheduler does before its eager tick.
+        Then: Construction raises, so no tick can delete rows.
+        """
+        monkeypatch.setenv(env_var, "on")
+        with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
+            _build_service_with_fake(_FakeArchiver())
+
+    @pytest.mark.asyncio
+    async def test_wallet_purge_failure_keeps_committed_count(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report the rows earlier batches deleted when a later batch fails.
+
+        Given: A wallet purge that fails after three rows were committed.
+        When: The service runs a retention tick.
+        Then: The summary records the three rows and the error.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        failure = WalletPurgeError(3, RuntimeError("lost connection"))
+        monkeypatch.setattr(
+            service_module, "purge_wallet_observations", MagicMock(side_effect=failure)
+        )
+        service = _build_service_with_fake(_FakeArchiver())
+
+        summary = await service.run_once()
+
+        assert summary["wallet_observations"] == {
+            "ran": True,
+            "purged_rows": 3,
+            "error": "live wallet observation purge failed after 3 deleted rows: lost connection",
+        }
 
     @pytest.mark.asyncio
     async def test_wallet_purge_failure_leaves_archive_summary(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Log a failed wallet purge and preserve the archive result.
+        """Record a failed wallet purge and preserve the archive result.
 
         Given: A successful archive and a wallet purge that raises.
         When: The scheduler's service runs a retention tick.
-        Then: The archive result is still recorded and the purge error is logged.
+        Then: The archive result is still recorded, and the purge error is logged and
+            recorded in the summary.
         """
         monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
         logger = MagicMock()
@@ -470,6 +577,11 @@ class TestRunOnce:
         service = _build_service_with_fake(_FakeArchiver())
         summary = await service.run_once()
         assert summary["results"][0]["error"] is None
+        assert summary["wallet_observations"] == {
+            "ran": True,
+            "purged_rows": 0,
+            "error": "wallet purge error",
+        }
         assert service.last_run_summary == summary
         logger.exception.assert_called_once_with(
             "RetentionService: live wallet observation purge failed"

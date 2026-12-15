@@ -708,7 +708,10 @@ Business logic:
   only, 1-day residency), exporting rows under `RETENTION_OUTPUT_DIR`
   before purge. `RETENTION_DISABLED` skips the eager run and the loop
   (the `/api/metrics/retention` route stays mounted, reporting disabled);
-  `RETENTION_DRY_RUN` forces export-without-purge; `executions`
+  `RETENTION_DRY_RUN` forces export-without-purge and skips the wallet
+  observation cleanup, which `RETENTION_WALLET_OBSERVATIONS_DISABLED`
+  turns off on its own; a mistyped switch stops the scheduler from
+  starting; `executions`
   is rejected at import (append-only — the archiver refuses its purge)
 
 Migration 0076 supports `candles-audit` close-time windows with a partial

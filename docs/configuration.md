@@ -69,9 +69,15 @@ via `os.environ`. The trade-integrity watchdog reads
 are read in two places:
 `application/retention/scheduler.py` (`RETENTION_INTERVAL_SECONDS`,
 `RETENTION_DISABLED`, `RETENTION_OUTPUT_DIR`) and
-`application/retention/service.py` (`RETENTION_DRY_RUN`), with
+`application/retention/service.py` (`RETENTION_DRY_RUN`,
+`RETENTION_WALLET_OBSERVATIONS_DISABLED`), with
 fallback resolvers defined in `application/retention/policies.py`.
 The defaults shown for those rows reflect the per-module fallbacks.
+The three retention switches accept `1`, `true`, `yes`, `0`, `false`, `no`
+or an empty value, ignoring case. Any other value, such as `on` or `tru`,
+stops the retention scheduler from starting, so a mistyped switch never
+deletes rows; the server logs the error and serves the retention metrics
+route as unavailable.
 
 The repo-root `.env.example` intentionally ships with Docker-friendly
 overrides for two server values: `SERVER_HOST=0.0.0.0` (so the dev
@@ -204,6 +210,7 @@ underlying snapshots and the retention window math.
 | `RETENTION_INTERVAL_SECONDS` | `3600` | Cadence for the retention archive and purge tick, including wallet observation cleanup |
 | `RETENTION_DISABLED` | `false` | Disable the retention loop entirely (still allow on-demand archive via CLI) |
 | `RETENTION_DRY_RUN` | `false` | Export CSV archives and skip all retention deletions, including wallet observation cleanup |
+| `RETENTION_WALLET_OBSERVATIONS_DISABLED` | `false` | Skip only the wallet observation cleanup; archive policies still archive and purge |
 | `RETENTION_OUTPUT_DIR` | `data` | Base directory for archive CSV writes (matches the CLI `--output-dir` default) |
 | `DB_METRICS_INTERVAL_SECONDS` | `60` | Cadence for the per-table SCD2 row-count sampler |
 | `DB_METRICS_DISABLED` | `false` | Disable the DB stats sampler |
@@ -711,8 +718,17 @@ The retention scheduler deletes wallet observations older than 30 days in
 batches. It keeps each wallet's two newest attempts, its newest identified
 account observation, and its newest observation per account while it has a
 reservation without a closed fact. Reservation records and facts remain in the
-ledger. The scheduler logs each wallet purge count and skips the cleanup when
-`RETENTION_DISABLED` or `RETENTION_DRY_RUN` is enabled.
+ledger. The scheduler logs each wallet purge count and records it, with any
+error, in its run summary; a failure keeps the count of the batches that had
+already committed. It skips the cleanup when `RETENTION_DISABLED`,
+`RETENTION_DRY_RUN` or `RETENTION_WALLET_OBSERVATIONS_DISABLED` is enabled.
+
+On PostgreSQL each batch runs under `READ COMMITTED`. A single statement
+rechecks every protection for the selected IDs, locks the rows that pass with
+`FOR UPDATE SKIP LOCKED` in a materialized CTE, and deletes only those IDs.
+Rows that an overlapping run holds locked are left to that run, and each batch
+lookup starts after the last ID of the previous batch, so a batch that deletes
+nothing cannot be selected again in the same tick.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with
@@ -815,7 +831,9 @@ venue order is left in place for the operator. See
 
 When creating or rotating a live `kraken` wallet credential, use the
 permissions below for the wallet cap, execution and reconciliation paths you
-run. **Keep the Funds permissions – Withdraw setting off.**
+run. **Keep the Funds permissions – Withdraw setting off.** Keep Funds
+permissions – Deposit, Earn, Data – Export data and every other permission
+not listed below off as well; Snapper needs none of them.
 
 | Private endpoint | Snapper use | Kraken API key permission | Official reference |
 | --- | --- | --- | --- |
@@ -833,7 +851,7 @@ run. **Keep the Funds permissions – Withdraw setting off.**
 | `POST /0/private/Ledgers` | Read account ledger history | Data – Query ledger entries | [Get Ledgers Info](https://docs.kraken.com/api-reference/account-data/get-ledgers-info) |
 | `POST /0/private/QueryTrades` | Resolve trade IDs when verifying one-shot fees | Orders and trades – Query closed orders & trades | [Query Trades Info](https://docs.kraken.com/api-reference/account-data/query-trades-info) |
 | `POST /0/private/QueryLedgers` | Verify exact ledger entries for one-shot fees | Data – Query ledger entries | [Query Ledgers](https://docs.kraken.com/api-reference/account-data/query-ledgers) |
-| WebSocket v2 `executions` | Subscribe to order status and fills | not stated (requires an authentication token) | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
+| WebSocket v2 `executions` | Subscribe to order status and fills | Orders and trades – Query open orders & trades, with WebSocket interface – On for the authentication token | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
 
 ### Market Persist Policy
 
@@ -1086,6 +1104,7 @@ EXIT_UNSETTLED_REMINDER_SECONDS=900
 RETENTION_INTERVAL_SECONDS=3600
 RETENTION_DISABLED=false
 RETENTION_DRY_RUN=false
+RETENTION_WALLET_OBSERVATIONS_DISABLED=false
 RETENTION_OUTPUT_DIR=data
 
 # DB stats sampler (per-table row-count snapshots)
