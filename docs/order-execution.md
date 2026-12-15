@@ -232,14 +232,18 @@ in order before publishing a later stream fill or correcting a gap. Each
 retry keeps the recorded execution ID, fee amount and fee currency, even
 when a cumulative fee adjustment is tiny or zero.
 
-**Known limitation for missing trades.** The Kraken spot order snapshot
-reports a cumulative commission. The native adapter infers its currency
-from the order flags. Reconciliation has no trade or ledger entries for the
-missing quantity, and earlier executions only establish their own fees.
-If Kraken overrides `fciq` or splits a fee, a correction can therefore book
-the full EUR commission on top of a USD equivalent already booked for a
-BTC-EUR sell. Check the order's trade and ledger entries on Kraken before
-relying on the fee total in this case.
+**Known limitation for missing trades.** Both the CCXT and native Kraken
+spot snapshot parsers infer the cumulative commission's currency from
+`oflags`. They use the quote currency for `fciq` and the base currency for
+`fcib`. With neither flag, the currency is unknown and a gap correction
+books no fee.
+
+If every trade was missed and Kraken overrode the preference or split the
+fee, a correction can book the commission in the wrong currency. If earlier
+streamed fills booked a USD equivalent, a correction in a different currency
+can count those fees again. This can happen with `fcib`, with one-shot orders,
+or when the one-shot lookup failed. Check Kraken's trades and ledger entries
+for the amounts charged in each currency.
 
 ## Durable request consistency
 

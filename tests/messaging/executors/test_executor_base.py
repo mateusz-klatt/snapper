@@ -10877,25 +10877,217 @@ async def test_kraken_gap_retry_after_stream_publish_failure_preserves_fees() ->
 
 
 @pytest.mark.asyncio
-async def test_kraken_stream_waits_for_failed_replay() -> None:
-    """A second failure leaves the prefix intact until the successor is retried.
+@pytest.mark.parametrize("cum_qty", [0.8, None], ids=["stream", "orphan-delta"])
+async def test_kraken_stream_waits_for_failed_replay(cum_qty: float | None) -> None:
+    """Keep a later trade durable when replay of its predecessor fails.
 
     Given: The first trade is recorded but cannot be published,
-    When: Its replay also fails during the second trade,
-    Then: The second trade waits and both fees are booked once on retry.
+    When: Its replay also fails during a stream or buffered orphan trade,
+    Then: Recon publishes both original trades without a venue redelivery.
     """
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
     executor, pending, published, recorded = _kraken_fee_executor(order)
     published.side_effect = [False, False, True, True]
     stream = _kraken_fee_stream(order)
-    successor = replace(stream, exec_id="next", cum_qty=0.8)
+    successor = replace(
+        stream,
+        exec_id="next",
+        cum_qty=cum_qty,
+        last_price=101.0,
+        cum_fee=0.7,
+        cum_fee_currency="EUR",
+    )
+    await executor._process_execution(stream)
+    if cum_qty is None:
+        await executor._drain_orphans("ex-1", [(successor, time_module.monotonic())])
+    else:
+        await executor._process_execution(successor)
+    assert list(pending.unpublished_fills) == ["ws-fee", "next"]
+    assert pending.unpublished_fees["next"] == (0.7 - 0.4, "EUR")
+    assert pending.last_seen_cum_qty == 0.0
+    assert pending.last_published_fee == {}
+    assert pending.last_recorded_cum_qty == 0.8
+    assert pending.last_recorded_fee == {"EUR": 0.7}
+    rows = [cast(RecordVenueEventParams, c.args[0]) for c in recorded.await_args_list]
+    assert [(r["exec_id"], r["cum_fill_size"], r["fill_size"], r["fee"]) for r in rows] == [
+        ("ws-fee", 0.4, 0.4, 0.4),
+        ("next", 0.8, 0.4, 0.7 - 0.4),
+    ]
+    snapshot = replace(_kraken_fee_snapshot(order), filled=0.8, fee=0.7)
+    assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "emitted"
+    fills = [cast(ExecutionData, c.args[1]) for c in published.await_args_list]
+    assert [f.trade_id for f in fills] == ["ws-fee", "ws-fee", "ws-fee", "next"]
+    assert (fills[-1].last_size, fills[-1].last_price, fills[-1].fee, fills[-1].fee_asset) == (
+        0.4,
+        101.0,
+        0.7 - 0.4,
+        "EUR",
+    )
+    assert recorded.await_count == 2
+    assert pending.last_published_fee == pending.last_recorded_fee
+    assert pending.unpublished_fills == pending.unpublished_fees == {}
+
+
+@pytest.mark.asyncio
+async def test_failed_prefix_ignores_duplicate_deferred_trades() -> None:
+    """Keep the durable tail stable across redeliveries while publication is down.
+
+    Given: Two recorded trades still await publication,
+    When: The second delta-only trade repeats and a different ID repeats its cumulative,
+    Then: The durable quantity, fees and ordered rows stay at the second trade.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    published.return_value = False
+    stream = _kraken_fee_stream(order)
+    successor = replace(stream, exec_id="next", cum_qty=None)
     await executor._process_execution(stream)
     await executor._process_execution(successor)
-    recorded.assert_awaited_once()
-    assert pending.unpublished_fees == {"ws-fee": (0.4, "EUR")}
     await executor._process_execution(successor)
+    await executor._process_execution(replace(successor, exec_id="alias", cum_qty=0.8 + 5e-13))
+    assert recorded.await_count == 2
+    assert list(pending.unpublished_fills) == ["ws-fee", "next"]
+    assert pending.last_recorded_cum_qty == 0.8
+    assert pending.last_recorded_fee == {"EUR": 0.8}
+    assert pending.last_seen_cum_qty == 0.0
+    published.return_value = True
+    assert await executor._replay_before_correction(pending, "ex-1")
+    assert pending.last_published_fee == pending.last_recorded_fee
     assert pending.last_seen_cum_qty == 0.8
-    assert pending.last_published_fee == pending.last_recorded_fee == {"EUR": 0.8}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fee", [-0.1, 0.0, None])
+async def test_adopted_seen_fill_restores_published_watermarks(fee: float | None) -> None:
+    """Resume replay after an execution insert was lost in this process.
+
+    Given: A published fill whose execution row is missing at adoption,
+    When: A later stream fill triggers replay of the already seen ID,
+    Then: Only the later fill publishes and its quantity and fee exclude the prefix.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
+    executor, pending, published, recorded = _kraken_fee_executor(order)
+    stream = replace(
+        _kraken_fee_stream(order),
+        fees=None,
+        fee_usd_equiv=None,
+        cum_fee=fee,
+        cum_fee_currency="EUR",
+    )
+    await executor._process_execution(stream)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_fill_venue_events_for_order.return_value = [recorded.await_args_list[0].args[0]]
+    repo.get_executions_for_order.return_value = []
+    executor.repository = repo
+    pending.order_public_id = "pub-c1"
+    assert await executor._seed_adoption_watermarks(pending, order.client_order_id)
+    assert pending.last_seen_cum_qty == 0.0
+    if fee == 0.0:
+        assert await executor._replay_before_correction(pending, "ex-1")
+        assert pending.last_published_fee == {"EUR": 0.0}
+    await executor._process_execution(replace(stream, exec_id="next", cum_qty=0.8, cum_fee=0.5))
+    fills = [cast(ExecutionData, c.args[1]) for c in published.await_args_list]
+    assert [(f.trade_id, f.last_size, f.fee) for f in fills] == [
+        ("ws-fee", 0.4, fee or 0.0),
+        ("next", 0.4, 0.5 - (fee or 0.0)),
+    ]
+    assert pending.last_published_fee == pending.last_recorded_fee == {"EUR": 0.5}
+    assert pending.last_seen_cum_qty == 0.8
+    assert pending.unpublished_fills == pending.unpublished_fees == {}
+    assert recorded.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("increment", [0.0, 5e-13])
+async def test_seed_skips_nonadvancing_durable_fills(increment: float) -> None:
+    """Seed each increasing cumulative once, even under different IDs.
+
+    Given: A durable fill followed by another row within the cumulative tolerance,
+    When: Recovery seeds and republishes the tail,
+    Then: Only the advancing rows enter the queue and both publish once.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live")
+    executor, pending, published, _ = _kraken_fee_executor(order)
+    rows = [
+        _fill_row(0.4, 0.4, "first"),
+        _fill_row(0.4 + increment, 0.4, "alias"),
+        _fill_row(0.8, 0.4, "next"),
+    ]
+    pending.last_recorded_cum_qty = 0.8
+    executor._seed_unpublished_fills(pending, rows, "kraken")
+    assert list(pending.unpublished_fills) == list(pending.unpublished_fees) == ["first", "next"]
+    await executor._republish_recovery_fill_rows(rows, "ex-1", pending, "kraken")
+    assert [c.args[1].trade_id for c in published.await_args_list] == ["first", "next"]
+    assert pending.unpublished_fills == pending.unpublished_fees == {}
+
+
+@pytest.mark.asyncio
+async def test_replay_retires_fill_covered_by_published_cumulative() -> None:
+    """Retire a queued row covered by the current published cumulative.
+
+    Given: The published watermark already covers a queued execution under another ID,
+    When: Reconciliation retries that row,
+    Then: Replay finishes without publishing or increasing the fee again.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live")
+    executor, pending, published, _ = _kraken_fee_executor(order)
+    published.return_value = False
+    await executor._process_execution(replace(_kraken_fee_stream(order), exec_id="alias"))
+    published.reset_mock()
+    pending.last_seen_cum_qty = 0.4
+    pending.last_published_fee = {"EUR": 0.4}
+    assert await executor._replay_before_correction(pending, "ex-1")
+    assert pending.unpublished_fills == pending.unpublished_fees == {}
+    assert pending.last_published_fee == {"EUR": 0.4}
+    published.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fee", [0.0, 1e-12, -5e-13])
+async def test_walutomat_recovery_preserves_recorded_fee_currency(fee: float) -> None:
+    """Republish the fee exactly as stored by a cumulative-fee venue.
+
+    Given: A Walutomat trade has a zero or tiny cumulative fee in PLN,
+    When: Publication fails and startup replays its durable row,
+    Then: Its recovered amount and currency match the original row exactly.
+    """
+    order = make_order(exchange="walutomat", instrument="EUR-PLN", mode="live")
+    executor, _, published, recorded = _kraken_fee_executor(order)
+    executor._get_exchange_name = MagicMock(return_value="walutomat")
+    published.return_value = False
+    await executor._process_execution(
+        replace(_kraken_fee_stream(order), cum_fee=fee, cum_fee_currency="PLN")
+    )
+    row = recorded.await_args_list[0].args[0]
+    assert (row["fee"], row["fee_asset"]) == (fee, "PLN")
+    restarted, pending, replayed, rewrites = _kraken_fee_executor(order)
+    restarted._get_exchange_name = MagicMock(return_value="walutomat")
+    pending.last_recorded_cum_qty = 0.4
+    await restarted._republish_recovery_fill_rows([row], "ex-1", pending, "walutomat")
+    replayed.assert_awaited_once()
+    fill = cast(ExecutionData, replayed.await_args_list[0].args[1])
+    assert (fill.fee, fill.fee_asset) == (row["fee"], row["fee_asset"])
+    rewrites.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replay_stops_after_fill_removes_order() -> None:
+    """Stop recovery at a terminal fill even when the stale holder still has rows.
+
+    Given: Two recorded rows and an order completed by the first,
+    When: Reconciliation replays its prefix,
+    Then: The later row is never dispatched or buffered as an orphan.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=0.4)
+    executor, pending, published, _ = _kraken_fee_executor(order)
+    rows = [_fill_row(0.4, 0.4, "terminal"), _fill_row(0.8, 0.4, "later")]
+    executor._seed_unpublished_fills(pending, rows, "kraken")
+    snapshot = replace(_kraken_fee_snapshot(order), filled=0.8)
+    assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "emitted"
+    assert order.client_order_id not in executor.pending_orders
+    assert list(pending.unpublished_fills) == ["later"]
+    assert executor.orphaned_executions == {}
+    published.assert_awaited_once()
 
 
 async def _restart_kraken_fee_executor(
