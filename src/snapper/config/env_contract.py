@@ -40,8 +40,6 @@ import this module.
 import difflib
 from pathlib import Path
 
-from dotenv.parser import parse_stream
-
 from snapper.application.ai_research.trigger import ENV_VARS as AI_RESEARCH_TRIGGER_ENV_VARS
 from snapper.application.ai_review.maintenance import ENV_VARS as AI_REVIEW_MAINTENANCE_ENV_VARS
 from snapper.application.data_quality.trade_integrity import ENV_VARS as TRADE_INTEGRITY_ENV_VARS
@@ -70,7 +68,6 @@ __all__ = [
     "BOOTSTRAP_ENV_VARS",
     "KNOWN_ENV_KEYS",
     "UnknownEnvKeyError",
-    "malformed_env_lines",
     "parse_env_file",
     "validate_env_file",
     "validate_env_keys",
@@ -120,11 +117,7 @@ BOOTSTRAP_ENV_VARS: frozenset[str] = frozenset(
         "PLAN_RECOVERY_AUTO_SETTLE_ENABLED",
         "AWAITING_TARGET_STALE_THRESHOLD_S",
         "POSITION_DUST_NOTIONAL_THRESHOLD",
-        "RETENTION_INTERVAL_SECONDS",
-        "RETENTION_DISABLED",
-        "RETENTION_DRY_RUN",
-        "RETENTION_WALLET_OBSERVATIONS_DISABLED",
-        "RETENTION_OUTPUT_DIR",
+        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
     }
 )
 """Aliases of every field on :class:`BootstrapSettingsLoader`.
@@ -215,41 +208,6 @@ def parse_env_file(path: Path | str) -> list[str]:
         if key:
             keys.append(key.upper())
     return keys
-
-
-def malformed_env_lines(path: Path | str, prefix: str) -> list[int]:
-    """Find the lines of ``path`` that assign a ``prefix`` key python-dotenv cannot read.
-
-    pydantic-settings reads ``.env`` through python-dotenv, which drops an
-    assignment it cannot parse (``KEY="true",`` or ``KEY: true``) and reads a
-    bare ``KEY`` as no value, so the setting silently falls back to its
-    default. This uses the same parser and reports both cases: an unparseable
-    statement whose text names the prefix, and a prefix key without a value.
-    Comment lines are not statements and are never reported. Matching ignores
-    case, as the settings loader does.
-
-    Args:
-        path: Path to the ``.env`` file.
-        prefix: Key prefix to check, such as ``RETENTION_``.
-
-    Returns:
-        One-based line numbers in file order; empty when the file does not exist.
-    """
-    p = Path(path)
-    if not p.exists():
-        return []
-    marker = prefix.upper()
-    with p.open(encoding="utf-8") as stream:
-        return [
-            binding.original.line
-            for binding in parse_stream(stream)
-            if (binding.error and marker in binding.original.string.upper())
-            or (
-                binding.key is not None
-                and binding.key.upper().startswith(marker)
-                and binding.value is None
-            )
-        ]
 
 
 def validate_env_keys(keys: list[str], allowed: frozenset[str] = KNOWN_ENV_KEYS) -> None:

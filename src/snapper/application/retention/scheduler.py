@@ -19,6 +19,7 @@ Lifecycle:
 import asyncio
 import contextlib
 import logging
+import os
 from pathlib import Path
 
 from snapper.application.retention.policies import resolve_disabled
@@ -26,10 +27,12 @@ from snapper.application.retention.policies import resolve_interval
 from snapper.application.retention.policies import resolve_output_dir
 from snapper.application.retention.service import RetentionRunSummary
 from snapper.application.retention.service import RetentionService
-from snapper.application.retention.service import malformed_retention_lines
-from snapper.config.bootstrap import BootstrapSettingsLoader
 
 logger = logging.getLogger(__name__)
+
+_INTERVAL_ENV_VAR = "RETENTION_INTERVAL_SECONDS"
+_DISABLED_ENV_VAR = "RETENTION_DISABLED"
+_OUTPUT_DIR_ENV_VAR = "RETENTION_OUTPUT_DIR"
 
 
 class RetentionScheduler:
@@ -49,29 +52,21 @@ class RetentionScheduler:
         Args:
             db_url: SQLAlchemy URL for the underlying sync repository.
             base_dir: Filesystem root for archive output. ``None``
-                reads ``RETENTION_OUTPUT_DIR`` (default ``"data"``).
+                reads ``RETENTION_OUTPUT_DIR`` env var (default
+                ``"data"``).
             service: Override for tests; ``None`` builds a fresh
                 :class:`RetentionService`.
             interval_seconds: Loop period in seconds. ``None`` reads
-                ``RETENTION_INTERVAL_SECONDS`` (default 3600).
+                ``RETENTION_INTERVAL_SECONDS`` env var (default 3600).
             disabled: Disable flag override; ``None`` reads
-                ``RETENTION_DISABLED``, and a retention line in ``.env``
-                that python-dotenv cannot read disables retention.
-
-        Each setting comes from the environment, or from ``.env`` when the
-        environment does not set it, through :class:`BootstrapSettingsLoader`.
-
-        Raises:
-            ValueError: When ``RETENTION_DISABLED``, or a switch the service
-                reads, has an unrecognised value.
+                ``RETENTION_DISABLED`` env var.
         """
-        settings = BootstrapSettingsLoader()
         if base_dir is None:
-            base_dir = Path(resolve_output_dir(settings.retention_output_dir))
+            base_dir = Path(resolve_output_dir(os.environ.get(_OUTPUT_DIR_ENV_VAR)))
         if interval_seconds is None:
-            interval_seconds = resolve_interval(settings.retention_interval_seconds)
+            interval_seconds = resolve_interval(os.environ.get(_INTERVAL_ENV_VAR))
         if disabled is None:
-            disabled = _resolve_disabled(settings)
+            disabled = resolve_disabled(os.environ.get(_DISABLED_ENV_VAR))
         self._db_url = db_url
         self._base_dir = base_dir
         if service is not None:
@@ -170,27 +165,3 @@ class RetentionScheduler:
                 await service.run_once()
             except Exception:
                 logger.exception("RetentionService.run_once raised; continuing on next tick")
-
-
-def _resolve_disabled(settings: BootstrapSettingsLoader) -> bool:
-    """Read ``RETENTION_DISABLED``, disabling retention for an unreadable ``.env`` line.
-
-    python-dotenv drops an assignment it cannot parse, so its setting would fall
-    back to a default that deletes rows. Retention stays parked instead until the
-    line is fixed.
-
-    Args:
-        settings: Bootstrap settings read from the environment and ``.env``.
-
-    Returns:
-        ``True`` when retention must not run.
-    """
-    malformed = malformed_retention_lines()
-    if malformed:
-        logger.error(
-            "RetentionScheduler: .env lines %s assign retention settings that cannot be "
-            "parsed; retention is disabled",
-            malformed,
-        )
-        return True
-    return resolve_disabled(settings.retention_disabled)

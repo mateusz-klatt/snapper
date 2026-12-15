@@ -38,7 +38,6 @@ from snapper.config.delegate_profile import ENV_VARS as DELEGATE_PROFILE_ENV_VAR
 from snapper.config.env_contract import BOOTSTRAP_ENV_VARS
 from snapper.config.env_contract import KNOWN_ENV_KEYS
 from snapper.config.env_contract import UnknownEnvKeyError
-from snapper.config.env_contract import malformed_env_lines
 from snapper.config.env_contract import parse_env_file
 from snapper.config.env_contract import validate_env_file
 from snapper.config.env_contract import validate_env_keys
@@ -192,40 +191,6 @@ class TestParseEnvFile:
         env = tmp_path / ".env"
         env.write_text("DB_URL=sqlite\n")
         assert parse_env_file(str(env)) == ["DB_URL"]
-
-
-class TestMalformedEnvLines:
-    """Find the ``.env`` assignments of a key prefix that python-dotenv drops."""
-
-    def test_reports_unparseable_and_valueless_lines_of_the_prefix(self, tmp_path: Path) -> None:
-        """Report lines dotenv cannot parse or parses without a value, for one prefix only.
-
-        Given: A ``.env`` with a trailing comma, a colon assignment and a bare key for
-            ``RETENTION_``, a comment naming the prefix, valid lines, and an unparseable
-            line of another prefix.
-        When: The file is scanned for ``RETENTION_``.
-        Then: Only the three malformed retention lines are reported, by line number.
-        """
-        env = tmp_path / ".env"
-        env.write_text(
-            'RETENTION_DRY_RUN="true",\n'
-            "RETENTION_DISABLED = false\n"
-            "# RETENTION_DRY_RUN=true\n"
-            "retention_output_dir: data\n"
-            "OTHER_KEY: 1\n"
-            "RETENTION_WALLET_OBSERVATIONS_DISABLED\n"
-            "export RETENTION_INTERVAL_SECONDS=60\n"
-        )
-        assert malformed_env_lines(env, "RETENTION_") == [1, 4, 6]
-
-    def test_missing_file_has_no_malformed_lines(self, tmp_path: Path) -> None:
-        """Report nothing when the file does not exist.
-
-        Given: No ``.env`` file.
-        When: The path is scanned.
-        Then: No line is reported.
-        """
-        assert malformed_env_lines(tmp_path / ".env", "RETENTION_") == []
 
 
 class TestValidateEnvKeys:

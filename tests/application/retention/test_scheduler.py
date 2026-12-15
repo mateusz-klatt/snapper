@@ -20,13 +20,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
 
 from snapper.application.retention import scheduler as scheduler_module
+from snapper.application.retention import service as service_module
 from snapper.application.retention.scheduler import RetentionScheduler
 from snapper.application.retention.service import RetentionRunSummary
+from snapper.data.archiver import ExportResult
 from snapper.server.app import _start_retention_scheduler
 from snapper.server.app import _stop_retention_scheduler
 
@@ -35,20 +38,20 @@ from snapper.server.app import _stop_retention_scheduler
 def _clear_retention_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Start each test from defaults, in an empty directory with no ``.env``.
 
-    Retention also reads ``.env`` from the working directory, so the developer's
-    own file must not leak into the defaults these tests pin.
+    The wallet cleanup setting is also read from ``.env`` in the working
+    directory, so the developer's own file must not leak into these tests.
     """
-    workdir = tmp_path / "cwd"
-    workdir.mkdir()
-    monkeypatch.chdir(workdir)
     for key in (
         "RETENTION_INTERVAL_SECONDS",
         "RETENTION_DISABLED",
         "RETENTION_DRY_RUN",
-        "RETENTION_WALLET_OBSERVATIONS_DISABLED",
+        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
         "RETENTION_OUTPUT_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
 
 
 def test_tests_run_in_an_empty_working_directory() -> None:
@@ -69,7 +72,7 @@ def _build_fake_summary() -> RetentionRunSummary:
         run_completed_at=now,
         dry_run=False,
         results=[],
-        wallet_observations={"ran": True, "purged_rows": 0, "error": None},
+        wallet_observations={"ran": False, "purged_rows": 0, "error": None},
     )
 
 
@@ -374,115 +377,47 @@ class TestSchedulerEnvDefaults:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("env_var", "env_value"),
+        ("environment", "env_file", "runs"),
         [
-            ("RETENTION_DISABLED", "on"),
-            ("RETENTION_DRY_RUN", "tru"),
-            ("RETENTION_WALLET_OBSERVATIONS_DISABLED", "yes please"),
+            (None, None, False),
+            ("true", None, True),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true", True),
+            ("yes", None, False),
+            (None, 'RETENTION_WALLET_OBSERVATIONS_ENABLED="true",', False),
         ],
     )
-    async def test_mistyped_switch_starts_no_scheduler(
-        self, monkeypatch: pytest.MonkeyPatch, env_var: str, env_value: str
+    async def test_eager_tick_obeys_wallet_opt_in(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        environment: str | None,
+        env_file: str | None,
+        runs: bool,
     ) -> None:
-        """Start without a retention scheduler when a deletion switch is mistyped.
+        """Run the wallet cleanup in the eager startup tick only when it is enabled.
 
-        Given: A retention switch set to an unrecognised value.
+        Given: ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` absent, valid or malformed, in
+            the environment or in ``.env``.
         When: The server lifespan starts the retention scheduler.
-        Then: Construction fails, no eager tick runs, and no scheduler is attached.
+        Then: The eager tick deletes wallet observations only for ``true``.
         """
-        monkeypatch.setenv(env_var, env_value)
-        run_once = AsyncMock()
-        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
+        if environment is not None:
+            monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", environment)
+        if env_file is not None:
+            Path(".env").write_text(f"{env_file}\n")
+        archiver = MagicMock()
+        archiver.export.return_value = ExportResult(files_written=0, rows_exported=0, rows_purged=0)
+        monkeypatch.setattr(service_module, "EventArchiver", MagicMock(return_value=archiver))
+        purge_wallet = MagicMock(return_value=0)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
         app = SimpleNamespace(state=SimpleNamespace())
 
         await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
-
-        assert not hasattr(app.state, "retention_scheduler")
-        run_once.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "env_var",
-        ["RETENTION_DISABLED", "RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"],
-    )
-    async def test_mistyped_switch_in_env_file_starts_no_scheduler(
-        self, monkeypatch: pytest.MonkeyPatch, env_var: str
-    ) -> None:
-        """Skip the eager tick when only ``.env`` holds a mistyped switch.
-
-        Given: ``.env`` sets a retention switch to ``tru`` and the environment does not.
-        When: The server lifespan starts the retention scheduler from that directory.
-        Then: Construction fails, no eager tick runs, and no scheduler is attached.
-        """
-        Path(".env").write_text(f"{env_var}=tru\n")
-        run_once = AsyncMock()
-        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
-        app = SimpleNamespace(state=SimpleNamespace())
-
-        await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
-
-        assert not hasattr(app.state, "retention_scheduler")
-        run_once.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "line",
-        [
-            'RETENTION_DRY_RUN="true",',
-            "RETENTION_WALLET_OBSERVATIONS_DISABLED: true",
-            "RETENTION_DISABLED",
-        ],
-    )
-    async def test_unparseable_env_file_line_parks_the_scheduler(
-        self, monkeypatch: pytest.MonkeyPatch, line: str
-    ) -> None:
-        """Treat a retention line that dotenv cannot read as disabling retention.
-
-        Given: ``.env`` holds a retention assignment that dotenv drops or reads without a
-            value, and the environment does not set it.
-        When: The server lifespan starts the retention scheduler.
-        Then: The scheduler is attached in the disabled state and no eager tick runs.
-        """
-        Path(".env").write_text(f"{line}\n")
-        run_once = AsyncMock()
-        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
-        app = SimpleNamespace(state=SimpleNamespace())
-
-        await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
-
-        assert app.state.retention_scheduler.disabled is True
-        run_once.assert_not_awaited()
-        await _stop_retention_scheduler(app)
-
-    @pytest.mark.asyncio
-    async def test_env_file_settings_apply_with_environment_precedence(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Read every retention setting from ``.env`` unless the environment sets it.
-
-        Given: ``.env`` disables retention and sets the interval and output directory, and
-            the environment overrides only the interval.
-        When: The scheduler is built from that directory and started.
-        Then: It is disabled with the ``.env`` output directory and the environment's
-            interval, and no eager tick runs.
-        """
-        Path(".env").write_text(
-            "RETENTION_DISABLED=true\n"
-            "RETENTION_INTERVAL_SECONDS=60\n"
-            "RETENTION_OUTPUT_DIR=/srv/archive\n"
-        )
-        monkeypatch.setenv("RETENTION_INTERVAL_SECONDS", "120")
-        run_once = AsyncMock()
-        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
-
-        scheduler = RetentionScheduler(db_url="sqlite+aiosqlite:///:memory:")
-        await scheduler.start()
-        await scheduler.stop()
-
-        assert scheduler.disabled is True
-        assert scheduler.interval_seconds == 120.0
-        assert scheduler._base_dir == Path("/srv/archive")
-        run_once.assert_not_awaited()
+        try:
+            summary = app.state.retention_scheduler.last_run_summary
+            assert purge_wallet.called is runs
+            assert summary["wallet_observations"]["ran"] is runs
+        finally:
+            await _stop_retention_scheduler(app)
 
     @pytest.mark.asyncio
     async def test_constructor_reads_env_when_args_none(

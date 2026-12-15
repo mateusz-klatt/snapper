@@ -24,7 +24,6 @@ CSV-write + DB-purge integration is already covered by
 import asyncio
 import importlib
 import time as _time
-from collections.abc import Callable
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC
@@ -48,7 +47,7 @@ from snapper.application.retention.policies import resolve_disabled
 from snapper.application.retention.policies import resolve_dry_run
 from snapper.application.retention.policies import resolve_interval
 from snapper.application.retention.policies import resolve_output_dir
-from snapper.application.retention.policies import resolve_wallet_observations_disabled
+from snapper.application.retention.policies import resolve_wallet_observations_enabled
 from snapper.application.retention.service import RetentionService
 from snapper.application.retention.service import _failure_result
 from snapper.data.archiver import ExportResult
@@ -140,7 +139,7 @@ def _clear_wallet_cleanup_switch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     Retention also reads ``.env`` from the working directory, so the developer's
     own file must not leak into the defaults these tests pin.
     """
-    monkeypatch.delenv("RETENTION_WALLET_OBSERVATIONS_DISABLED", raising=False)
+    monkeypatch.delenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", raising=False)
     workdir = tmp_path / "cwd"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
@@ -236,8 +235,7 @@ class TestEnvVarParsers:
             ("", False),
             ("false", False),
             ("0", False),
-            ("no", False),
-            ("  False ", False),
+            ("anything", False),
             ("true", True),
             ("TRUE", True),
             ("1", True),
@@ -264,33 +262,33 @@ class TestEnvVarParsers:
         """Same shape as the disabled parser."""
         assert resolve_dry_run(env_value) is expected
 
-    @pytest.mark.parametrize(("env_value", "expected"), [(None, False), ("NO", False), ("1", True)])
-    def test_resolve_wallet_observations_disabled(
-        self, env_value: str | None, expected: bool
-    ) -> None:
-        """The wallet cleanup switch parses like the other retention switches."""
-        assert resolve_wallet_observations_disabled(env_value) is expected
-
     @pytest.mark.parametrize(
-        ("resolver", "env_var"),
+        ("env_value", "expected"),
         [
-            (resolve_disabled, "RETENTION_DISABLED"),
-            (resolve_dry_run, "RETENTION_DRY_RUN"),
-            (resolve_wallet_observations_disabled, "RETENTION_WALLET_OBSERVATIONS_DISABLED"),
+            ("true", True),
+            ("TRUE", True),
+            ("  True ", True),
+            (None, False),
+            ("", False),
+            ("false", False),
+            ("1", False),
+            ("yes", False),
+            ("on", False),
+            ("tru", False),
+            ("true,", False),
+            ('"true"', False),
         ],
     )
-    @pytest.mark.parametrize("env_value", ["on", "tru", "anything", "off", "2"])
-    def test_unrecognised_switch_fails_closed(
-        self, resolver: Callable[[str | None], bool], env_var: str, env_value: str
+    def test_resolve_wallet_observations_enabled(
+        self, env_value: str | None, expected: bool
     ) -> None:
-        """Refuse a mistyped switch instead of reading it as ``false``.
+        """Enable the opt-in wallet cleanup only for the value ``true``.
 
-        Given: A retention switch set to a value that is neither truthy nor falsy.
+        Given: A raw ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` value.
         When: It is parsed.
-        Then: Parsing raises and names the variable, so no deletion runs on a guess.
+        Then: Only ``true``, ignoring case and surrounding whitespace, enables the cleanup.
         """
-        with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
-            resolver(env_value)
+        assert resolve_wallet_observations_enabled(env_value) is expected
 
     @pytest.mark.parametrize(
         ("env_value", "expected"),
@@ -453,6 +451,7 @@ class TestRunOnce:
     @pytest.mark.usefixtures("_frozen_now_2026_05_01")
     async def test_collects_per_policy_results(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """One run produces one summary entry per shipped policy."""
+        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", "true")
         monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
         purge_wallet = MagicMock(return_value=4)
         monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
@@ -472,6 +471,84 @@ class TestRunOnce:
         assert summary["wallet_observations"] == {"ran": True, "purged_rows": 4, "error": None}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("environment", "env_file", "runs"),
+        [
+            (None, None, False),
+            ("true", None, True),
+            ("TRUE", None, True),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true", True),
+            ("false", None, False),
+            ("", None, False),
+            ("1", None, False),
+            ("yes", None, False),
+            ("on", None, False),
+            ("tru", None, False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=yes", False),
+            (None, 'RETENTION_WALLET_OBSERVATIONS_ENABLED="true",', False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED: true", False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED", False),
+            (None, '"RETENTION_WALLET_OBSERVATIONS_ENABLED"', False),
+            ("false", "RETENTION_WALLET_OBSERVATIONS_ENABLED=true", False),
+        ],
+    )
+    async def test_wallet_purge_is_opt_in(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        environment: str | None,
+        env_file: str | None,
+        runs: bool,
+    ) -> None:
+        """Delete wallet observations only when the opt-in setting is exactly ``true``.
+
+        Given: ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` absent, set in the environment,
+            set in ``.env`` (including lines python-dotenv cannot read), or both.
+        When: The service runs a retention tick with dry-run off.
+        Then: The wallet cleanup runs only for ``true``, the environment wins over
+            ``.env``, and the archive policies purge either way.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        if environment is not None:
+            monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", environment)
+        if env_file is not None:
+            Path(".env").write_text(f"{env_file}\n")
+        purge_wallet = MagicMock(return_value=0)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        fake = _FakeArchiver()
+        service = _build_service_with_fake(fake)
+
+        summary = await service.run_once()
+
+        assert fake.calls
+        assert all(call.purge is True for call in fake.calls)
+        assert purge_wallet.called is runs
+        assert summary["wallet_observations"]["ran"] is runs
+
+    @pytest.mark.asyncio
+    async def test_wallet_purge_decision_reads_one_settings_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decide each tick's wallet cleanup from a single settings load.
+
+        Given: The opt-in setting enabled in ``.env``.
+        When: The service runs two retention ticks.
+        Then: Each tick builds the settings loader exactly once.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        Path(".env").write_text("RETENTION_WALLET_OBSERVATIONS_ENABLED=true\n")
+        loads = MagicMock(side_effect=service_module.BootstrapSettingsLoader)
+        monkeypatch.setattr(service_module, "BootstrapSettingsLoader", loads)
+        purge_wallet = MagicMock(return_value=0)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        service = _build_service_with_fake(_FakeArchiver())
+
+        await service.run_once()
+        assert loads.call_count == 1
+        await service.run_once()
+        assert loads.call_count == 2
+        assert purge_wallet.call_count == 2
+
+    @pytest.mark.asyncio
     async def test_wallet_cursor_survives_ticks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Hand every tick the same wallet cleanup cursor so each resumes where the last stopped.
 
@@ -479,6 +556,7 @@ class TestRunOnce:
         When: The service runs two ticks.
         Then: The second tick receives the cursor the first one left behind.
         """
+        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", "true")
         monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
         seen: list[int] = []
 
@@ -495,77 +573,6 @@ class TestRunOnce:
         await service.run_once()
 
         assert seen == [0, 500]
-
-    @pytest.mark.asyncio
-    async def test_switches_set_only_in_env_file_apply(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Honour retention switches from ``.env`` while the environment wins.
-
-        Given: ``.env`` turns on dry-run and the wallet cleanup switch, and the
-            environment turns dry-run off again.
-        When: The service runs a retention tick from that directory.
-        Then: Archives purge, because the environment wins, and the wallet cleanup is
-            skipped, because only ``.env`` sets its switch.
-        """
-        Path(".env").write_text(
-            "RETENTION_DRY_RUN=true\nRETENTION_WALLET_OBSERVATIONS_DISABLED=true\n"
-        )
-        monkeypatch.setenv("RETENTION_DRY_RUN", "false")
-        purge_wallet = MagicMock()
-        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
-        fake = _FakeArchiver()
-        service = _build_service_with_fake(fake)
-
-        summary = await service.run_once()
-
-        assert fake.calls
-        assert all(call.purge is True for call in fake.calls)
-        purge_wallet.assert_not_called()
-        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
-
-    @pytest.mark.asyncio
-    async def test_unparseable_env_file_line_disables_deletion(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Treat a retention line that dotenv cannot read as turning deletion off.
-
-        Given: ``.env`` holds ``RETENTION_DRY_RUN="true",``, which dotenv drops, and the
-            environment does not set it.
-        When: The service runs a retention tick.
-        Then: It runs as a dry run: archives do not purge and the wallet cleanup is skipped.
-        """
-        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
-        purge_wallet = MagicMock()
-        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
-        fake = _FakeArchiver()
-        service = _build_service_with_fake(fake)
-        Path(".env").write_text('RETENTION_DRY_RUN="true",\n')
-
-        summary = await service.run_once()
-
-        assert fake.calls
-        assert all(call.purge is False for call in fake.calls)
-        assert summary["dry_run"] is True
-        purge_wallet.assert_not_called()
-        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
-
-    @pytest.mark.parametrize(
-        "env_var", ["RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"]
-    )
-    def test_mistyped_switch_in_env_file_refuses_construction(
-        self, monkeypatch: pytest.MonkeyPatch, env_var: str
-    ) -> None:
-        """Refuse to build the service when only ``.env`` holds a mistyped switch.
-
-        Given: ``.env`` sets a deletion switch to ``tru`` and the environment does not set it.
-        When: The service is built from that directory.
-        Then: Construction raises, so no tick can delete rows.
-        """
-        monkeypatch.delenv(env_var, raising=False)
-        Path(".env").write_text(f"{env_var}=tru\n")
-        with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
-            _build_service_with_fake(_FakeArchiver())
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("_frozen_now_2026_05_01")
@@ -590,6 +597,7 @@ class TestRunOnce:
         assert that the value present at ``run_started_at`` is the
         value reflected in the summary.
         """
+        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", "true")
         monkeypatch.setenv("RETENTION_DRY_RUN", "true")
         purge_wallet = MagicMock()
         monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
@@ -604,47 +612,6 @@ class TestRunOnce:
         assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
 
     @pytest.mark.asyncio
-    async def test_wallet_switch_skips_only_wallet_cleanup(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Turn off the wallet cleanup without turning off telemetry archiving.
-
-        Given: Dry-run off and ``RETENTION_WALLET_OBSERVATIONS_DISABLED=true``.
-        When: The service runs a retention tick.
-        Then: The archive policies still purge and the wallet cleanup is skipped.
-        """
-        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
-        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_DISABLED", "true")
-        purge_wallet = MagicMock()
-        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
-        fake = _FakeArchiver()
-        service = _build_service_with_fake(fake)
-
-        summary = await service.run_once()
-
-        assert fake.calls
-        assert all(call.purge is True for call in fake.calls)
-        purge_wallet.assert_not_called()
-        assert summary["dry_run"] is False
-        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
-
-    @pytest.mark.parametrize(
-        "env_var", ["RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"]
-    )
-    def test_mistyped_switch_refuses_construction(
-        self, monkeypatch: pytest.MonkeyPatch, env_var: str
-    ) -> None:
-        """Refuse to build the service while a deletion switch is mistyped.
-
-        Given: A deletion switch set to ``on``.
-        When: The service is built, as the scheduler does before its eager tick.
-        Then: Construction raises, so no tick can delete rows.
-        """
-        monkeypatch.setenv(env_var, "on")
-        with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
-            _build_service_with_fake(_FakeArchiver())
-
-    @pytest.mark.asyncio
     async def test_wallet_purge_failure_keeps_committed_count(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -654,6 +621,7 @@ class TestRunOnce:
         When: The service runs a retention tick.
         Then: The summary records the three rows and the error.
         """
+        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", "true")
         monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
         failure = WalletPurgeError(3, RuntimeError("lost connection"))
         monkeypatch.setattr(
@@ -680,6 +648,7 @@ class TestRunOnce:
         Then: The archive result is still recorded, and the purge error is logged and
             recorded in the summary.
         """
+        monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", "true")
         monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
         logger = MagicMock()
         monkeypatch.setattr(service_module, "logger", logger)

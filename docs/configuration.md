@@ -56,8 +56,8 @@ derived key at the next restart — see the rotation runbook in
 The `Default` column reflects the Pydantic defaults on
 `BootstrapSettingsLoader` (`src/snapper/config/bootstrap.py`) for
 the server / encryption / ZMQ / coordinator / trade-safety rows. The
-observability rows further down (`SYSTEM_METRICS_*`,
-`DB_METRICS_*`, `DB_POOL_*`, `TRADE_INTEGRITY_*`,
+observability rows further down (`SYSTEM_METRICS_*`, `RETENTION_*`
+except `RETENTION_WALLET_OBSERVATIONS_ENABLED`, `DB_METRICS_*`, `DB_POOL_*`, `TRADE_INTEGRITY_*`,
 `SNAPPER_*_PROBE`), `SNAPPER_LOG_FILE`, and the notify-sidecar
 `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` row are NOT loaded
 through that class.
@@ -65,28 +65,16 @@ through that class.
 `application/db_stats/snapshotter.py` read their env vars directly
 via `os.environ`. The trade-integrity watchdog reads
 `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` directly in
-`application/data_quality/trade_integrity.py`. The `RETENTION_*` rows are
-loaded through `BootstrapSettingsLoader` as unparsed strings, so a value in
-`.env` applies when the environment does not set it, and the environment wins
-when both do. They are read in two places:
+`application/data_quality/trade_integrity.py`. The retention env vars
+are read in two places:
 `application/retention/scheduler.py` (`RETENTION_INTERVAL_SECONDS`,
 `RETENTION_DISABLED`, `RETENTION_OUTPUT_DIR`) and
-`application/retention/service.py` (`RETENTION_DRY_RUN`,
-`RETENTION_WALLET_OBSERVATIONS_DISABLED`), with
+`application/retention/service.py` (`RETENTION_DRY_RUN`), with
 fallback resolvers defined in `application/retention/policies.py`.
 The defaults shown for those rows reflect the per-module fallbacks.
-The three retention switches accept `1`, `true`, `yes`, `0`, `false`, `no`
-or an empty value, ignoring case. Any other value, such as `on` or `tru`,
-stops the retention scheduler from starting, so a mistyped switch never
-deletes rows; the server logs the error and serves the retention metrics
-route as unavailable. A `RETENTION_*` line in `.env` that python-dotenv cannot
-parse, such as `RETENTION_DRY_RUN="true",`, `RETENTION_DRY_RUN: true` or a bare
-`RETENTION_DRY_RUN`, would otherwise be dropped silently and fall back to its
-default. Retention treats such a line as disabled instead, whether or not the
-environment also sets the key: the scheduler starts parked, the retention
-metrics route reports it disabled, and the error names the line numbers. A key
-that is absent from both the environment and `.env` keeps its documented
-default.
+`RETENTION_WALLET_OBSERVATIONS_ENABLED` is the exception: the retention service
+reads it through `BootstrapSettingsLoader` once per tick, so it applies from the
+environment or, when the environment does not set it, from `.env`.
 
 The repo-root `.env.example` intentionally ships with Docker-friendly
 overrides for two server values: `SERVER_HOST=0.0.0.0` (so the dev
@@ -219,7 +207,7 @@ underlying snapshots and the retention window math.
 | `RETENTION_INTERVAL_SECONDS` | `3600` | Cadence for the retention archive and purge tick, including wallet observation cleanup |
 | `RETENTION_DISABLED` | `false` | Disable the retention loop entirely (still allow on-demand archive via CLI) |
 | `RETENTION_DRY_RUN` | `false` | Export CSV archives and skip all retention deletions, including wallet observation cleanup |
-| `RETENTION_WALLET_OBSERVATIONS_DISABLED` | `false` | Skip only the wallet observation cleanup; archive policies still archive and purge |
+| `RETENTION_WALLET_OBSERVATIONS_ENABLED` | unset (off) | Opt in to the live wallet observation cleanup; only `true` (any case) enables it |
 | `RETENTION_OUTPUT_DIR` | `data` | Base directory for archive CSV writes (matches the CLI `--output-dir` default) |
 | `DB_METRICS_INTERVAL_SECONDS` | `60` | Cadence for the per-table SCD2 row-count sampler |
 | `DB_METRICS_DISABLED` | `false` | Disable the DB stats sampler |
@@ -729,8 +717,25 @@ account observation, and its newest observation per account while it has a
 reservation without a closed fact. Reservation records and facts remain in the
 ledger. The scheduler logs each wallet purge count and records it, with any
 error, in its run summary; a failure keeps the count of the batches that had
-already committed. It skips the cleanup when `RETENTION_DISABLED`,
-`RETENTION_DRY_RUN` or `RETENTION_WALLET_OBSERVATIONS_DISABLED` is enabled.
+already committed.
+
+The cleanup is opt-in and off by default. It runs only when
+`RETENTION_WALLET_OBSERVATIONS_ENABLED` is `true`, ignoring case and surrounding
+whitespace. An absent value, any other value such as `1`, `yes` or `on`, and a
+`.env` line that python-dotenv cannot parse, such as
+`RETENTION_WALLET_OBSERVATIONS_ENABLED="true",`, all leave it off. The
+environment wins over `.env`. Each tick reads the setting once. The cleanup also
+stays off while `RETENTION_DISABLED` or `RETENTION_DRY_RUN` is enabled.
+
+To enable it in the production compose deployment, add
+`RETENTION_WALLET_OBSERVATIONS_ENABLED=true` to the host's `.env`, which the
+`snapper` service loads through `env_file`, or to that service's `environment`
+block, and recreate only that service with `make restart-backend`
+(`docker compose up -d --no-deps --force-recreate snapper`).
+
+The next tick, including the eager tick at startup, starts deleting. Remove the
+line and recreate the service again to turn the cleanup off. The shipped compose
+files and `.env.example` leave the value unset.
 
 On PostgreSQL each batch runs under `READ COMMITTED`. A single statement
 rechecks every protection for the selected IDs, locks the rows that pass with
@@ -1119,7 +1124,6 @@ EXIT_UNSETTLED_REMINDER_SECONDS=900
 RETENTION_INTERVAL_SECONDS=3600
 RETENTION_DISABLED=false
 RETENTION_DRY_RUN=false
-RETENTION_WALLET_OBSERVATIONS_DISABLED=false
 RETENTION_OUTPUT_DIR=data
 
 # DB stats sampler (per-table row-count snapshots)

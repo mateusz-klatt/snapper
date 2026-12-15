@@ -197,18 +197,12 @@ class BootstrapSettingsLoader(BaseSettings):
             which a position is dust, as a finite non-negative decimal.
             Default ``0.50``. A position is also dust when its lot-rounded
             absolute quantity is below the venue minimum order size.
-        retention_interval_seconds: Raw ``RETENTION_INTERVAL_SECONDS``.
-        retention_disabled: Raw ``RETENTION_DISABLED``.
-        retention_dry_run: Raw ``RETENTION_DRY_RUN``.
-        retention_wallet_observations_disabled: Raw
-            ``RETENTION_WALLET_OBSERVATIONS_DISABLED``.
-        retention_output_dir: Raw ``RETENTION_OUTPUT_DIR``.
-
-    The retention fields stay unparsed strings, ``None`` when neither the
-    environment nor ``.env`` sets them. This loader only supplies the usual
-    precedence, environment over ``.env``; the resolvers in
-    :mod:`snapper.application.retention.policies` parse the values, so a
-    mistyped retention switch stops retention alone, not the whole loader.
+        retention_wallet_observations_enabled: Raw
+            ``RETENTION_WALLET_OBSERVATIONS_ENABLED``, or ``None`` when neither
+            the environment nor ``.env`` sets it. It stays an unparsed string
+            so that :func:`snapper.application.retention.policies.resolve_wallet_observations_enabled`
+            decides, and a malformed value turns the opt-in cleanup off instead
+            of failing the whole loader.
     """
 
     model_config = SettingsConfigDict(
@@ -312,13 +306,9 @@ class BootstrapSettingsLoader(BaseSettings):
         allow_inf_nan=False,
         alias="AWAITING_TARGET_STALE_THRESHOLD_S",
     )
-    retention_interval_seconds: str | None = Field(default=None, alias="RETENTION_INTERVAL_SECONDS")
-    retention_disabled: str | None = Field(default=None, alias="RETENTION_DISABLED")
-    retention_dry_run: str | None = Field(default=None, alias="RETENTION_DRY_RUN")
-    retention_wallet_observations_disabled: str | None = Field(
-        default=None, alias="RETENTION_WALLET_OBSERVATIONS_DISABLED"
+    retention_wallet_observations_enabled: str | None = Field(
+        default=None, alias="RETENTION_WALLET_OBSERVATIONS_ENABLED"
     )
-    retention_output_dir: str | None = Field(default=None, alias="RETENTION_OUTPUT_DIR")
     position_dust_notional_threshold: Decimal = Field(
         default=DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD,
         alias="POSITION_DUST_NOTIONAL_THRESHOLD",

@@ -11,8 +11,9 @@ the lifetime of the scheduler. Per-tick:
      ``rows_purged``, ``error``); a raise from one policy NEVER
      propagates — the loop continues with the next policy.
   4. Prune expired live wallet observations in bounded delete-only batches
-     unless dry-run or ``RETENTION_WALLET_OBSERVATIONS_DISABLED`` is on, and
-     record the deleted count and any error in the summary.
+     only when ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` is ``true`` and
+     dry-run is off, and record the deleted count and any error in the
+     summary.
 
 Threading contract: ONE ``to_thread`` boundary, inside
 each blocking operation. The scheduler simply awaits the result.
@@ -25,6 +26,7 @@ the underlying repo is sync.
 
 import asyncio
 import logging
+import os
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -34,11 +36,9 @@ from typing import TypedDict
 from snapper.application.retention.policies import RETENTION_POLICIES
 from snapper.application.retention.policies import RetentionPolicy
 from snapper.application.retention.policies import resolve_dry_run
-from snapper.application.retention.policies import resolve_wallet_observations_disabled
+from snapper.application.retention.policies import resolve_wallet_observations_enabled
 from snapper.application.retention.window import compute_retention_window
 from snapper.config.bootstrap import BootstrapSettingsLoader
-from snapper.config.env_contract import DEFAULT_ENV_FILE
-from snapper.config.env_contract import malformed_env_lines
 from snapper.data.archiver import EventArchiver
 from snapper.data.live_wallet_retention import WALLET_OBSERVATION_RETAIN_DAYS
 from snapper.data.live_wallet_retention import WalletPurgeCursor
@@ -47,6 +47,8 @@ from snapper.data.live_wallet_retention import purge_wallet_observations
 from snapper.data.repository import DatabaseRepository
 
 logger = logging.getLogger(__name__)
+
+_DRY_RUN_ENV_VAR = "RETENTION_DRY_RUN"
 
 
 class RetentionPolicyRunResult(TypedDict):
@@ -73,8 +75,8 @@ class RetentionPolicyRunResult(TypedDict):
 class WalletObservationPurgeResult(TypedDict):
     """Outcome of the live wallet observation cleanup in one tick.
 
-    ``ran`` is ``False`` when dry-run or
-    ``RETENTION_WALLET_OBSERVATIONS_DISABLED`` skipped the cleanup.
+    ``ran`` is ``False`` when the cleanup was skipped: it is opt-in through
+    ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` and dry-run also skips it.
     ``purged_rows`` counts the rows of every committed batch, including
     those committed before a later batch failed. ``error`` is
     ``str(exception)`` on failure and ``None`` otherwise.
@@ -109,16 +111,11 @@ class RetentionService:
     def __init__(self, *, db_url: str, base_dir: Path) -> None:
         """Build the sync repo + archiver wired to ``db_url`` + ``base_dir``.
 
-        Parses the deletion switches first, so a mistyped
-        ``RETENTION_DRY_RUN`` or ``RETENTION_WALLET_OBSERVATIONS_DISABLED``
-        fails construction before any tick can delete rows.
-
         Args:
             db_url: SQLAlchemy URL for the sync repository.
             base_dir: Filesystem root for the CSV archive layout
                 (matches the ``snapper archive`` CLI default).
         """
-        _read_switches()
         self._db_url = db_url
         self._base_dir = base_dir
         self._repo = DatabaseRepository(db_url)
@@ -174,7 +171,7 @@ class RetentionService:
             )
             return _failure_result(policy, day_start=None, day_end=None, error=str(exc))
         if dry_run is None:
-            dry_run = _read_switches()[0]
+            dry_run = resolve_dry_run(os.environ.get(_DRY_RUN_ENV_VAR))
         try:
             result = await asyncio.to_thread(
                 self._archiver.export,
@@ -232,12 +229,12 @@ class RetentionService:
             The aggregate summary, also stored on the instance.
         """
         run_started_at = datetime.now(UTC)
-        dry_run, wallet_disabled = _read_switches()
+        dry_run = resolve_dry_run(os.environ.get(_DRY_RUN_ENV_VAR))
         results: list[RetentionPolicyRunResult] = []
         for policy in RETENTION_POLICIES:
             results.append(await self.evaluate_policy(policy, dry_run=dry_run))
         wallet_observations = _SKIPPED_WALLET_PURGE
-        if not (dry_run or wallet_disabled):
+        if not dry_run and _wallet_purge_enabled():
             wallet_observations = await self._purge_wallet_observations(run_started_at)
         run_completed_at = datetime.now(UTC)
         summary = RetentionRunSummary(
@@ -282,39 +279,20 @@ class RetentionService:
         await asyncio.to_thread(self._repo.dispose)
 
 
-def malformed_retention_lines() -> list[int]:
-    """Return the ``.env`` lines that assign a ``RETENTION_`` key python-dotenv cannot read.
+def _wallet_purge_enabled() -> bool:
+    """Decide from one settings snapshot whether this tick may delete wallet observations.
+
+    A fresh :class:`BootstrapSettingsLoader` reads
+    ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` once, from the environment or,
+    when the environment does not set it, from ``.env``. Only the value
+    ``true`` enables the cleanup; an absent, malformed or any other value
+    leaves it off.
 
     Returns:
-        One-based line numbers; empty when every retention line parses or no ``.env`` exists.
+        ``True`` iff the wallet observation cleanup may run.
     """
-    return malformed_env_lines(DEFAULT_ENV_FILE, "RETENTION_")
-
-
-def _read_switches() -> tuple[bool, bool]:
-    """Read the dry-run and wallet-cleanup switches, raising on a mistyped value.
-
-    A fresh :class:`BootstrapSettingsLoader` reads each switch from the
-    environment, or from ``.env`` when the environment does not set it. A
-    retention line in ``.env`` that python-dotenv cannot read turns both
-    deletions off, because the setting it meant to carry is unknown.
-
-    Returns:
-        ``(dry_run, wallet_observations_disabled)``.
-    """
-    malformed = malformed_retention_lines()
-    if malformed:
-        logger.error(
-            "RetentionService: .env lines %s assign retention settings that cannot be "
-            "parsed; skipping all deletions",
-            malformed,
-        )
-        return True, True
     settings = BootstrapSettingsLoader()
-    return (
-        resolve_dry_run(settings.retention_dry_run),
-        resolve_wallet_observations_disabled(settings.retention_wallet_observations_disabled),
-    )
+    return resolve_wallet_observations_enabled(settings.retention_wallet_observations_enabled)
 
 
 def _failure_result(
