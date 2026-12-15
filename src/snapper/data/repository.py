@@ -14477,6 +14477,27 @@ class SQLAlchemyRepository(Repository):
         earliest, latest = _instant_span([key[2] for key in keys])
         return Candle.open_at.between(earliest, latest)
 
+    def _candle_key_membership(self, keys: Sequence[_CandleNaturalKey]) -> ColumnElement[bool]:
+        """Match exact keys without expanding a PostgreSQL replay into hundreds of tuples.
+
+        One catchup response shares its instrument and timeframe. Bind only the
+        openings as an array, preserving holes in the requested minute grid.
+        Mixed series still require correlated triples.
+        """
+        instrument, timeframe, _ = keys[0]
+        if self.dialect_name == "postgresql" and all(
+            key[:2] == (instrument, timeframe) for key in keys
+        ):
+            openings = bindparam(
+                "candle_openings", [key[2] for key in keys], type_=ARRAY(Candle.open_at.type)
+            )
+            return and_(
+                Candle.instrument_public_id == instrument,
+                Candle.timeframe == timeframe,
+                Candle.open_at == any_(openings),
+            )
+        return tuple_(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).in_(keys)
+
     async def _filter_missing_candle_rows(
         self, session: AsyncSession, rows: list[CandleUpsertRow]
     ) -> list[CandleUpsertRow]:
@@ -14486,7 +14507,7 @@ class SQLAlchemyRepository(Repository):
         keys = [self._candle_natural_key(row) for row in rows]
         result = await session.execute(
             select(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).where(
-                tuple_(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).in_(keys),
+                self._candle_key_membership(keys),
                 *self._candle_batch_bounds(rows),
             )
         )
@@ -14655,9 +14676,8 @@ class SQLAlchemyRepository(Repository):
             versions.append((cast(CandleVersionRow, version), current))
         return versions
 
-    @classmethod
     async def _false_zero_targets(
-        cls, session: AsyncSession, rows: list[CandleUpsertRow]
+        self, session: AsyncSession, rows: list[CandleUpsertRow]
     ) -> list[tuple[CandleUpsertRow, CandleVersionRow]]:
         """Pair each native row with the current flat zero it disproves.
 
@@ -14666,13 +14686,12 @@ class SQLAlchemyRepository(Repository):
         candidate minutes whose history holds a source other than synthesized,
         a nonzero volume, a nonzero trade count or an unknown trade count.
         """
-        keys = [cls._candle_natural_key(row) for row in rows]
-        natural_key = tuple_(Candle.instrument_public_id, Candle.timeframe, Candle.open_at)
+        keys = [self._candle_natural_key(row) for row in rows]
         result = await session.execute(
             select(Candle.__table__).where(
-                natural_key.in_(keys),
-                cls._candle_open_at_bounds(keys),
-                Candle.known_to == KNOWN_TO_MAX,
+                self._candle_key_membership(keys),
+                self._candle_open_at_bounds(keys),
+                where_current_revision(Candle.known_to),
                 Candle.source == "synthesized",
                 Candle.volume == 0,
                 Candle.trades == 0,
@@ -14681,19 +14700,19 @@ class SQLAlchemyRepository(Repository):
         zeros: dict[_CandleNaturalKey, CandleVersionRow] = {}
         for stored in result.mappings().all():
             existing = cast(CandleVersionRow, dict(stored))
-            zeros[cls._candle_natural_key(existing)] = existing
+            zeros[self._candle_natural_key(existing)] = existing
         targets = [
             (row, zeros[key])
             for row, key in zip(rows, keys, strict=True)
-            if key in zeros and cls._disproves_false_zero(zeros[key], row)
+            if key in zeros and self._disproves_false_zero(zeros[key], row)
         ]
         if not targets:
             return []
-        target_keys = [cls._candle_natural_key(row) for row, _ in targets]
+        target_keys = [self._candle_natural_key(row) for row, _ in targets]
         protected = await session.execute(
             select(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).where(
-                natural_key.in_(target_keys),
-                cls._candle_open_at_bounds(target_keys),
+                self._candle_key_membership(target_keys),
+                self._candle_open_at_bounds(target_keys),
                 or_(
                     Candle.source != "synthesized",
                     Candle.volume != 0,
@@ -14706,7 +14725,7 @@ class SQLAlchemyRepository(Repository):
         return [
             (row, existing)
             for row, existing in targets
-            if cls._candle_natural_key(row) not in protected_keys
+            if self._candle_natural_key(row) not in protected_keys
         ]
 
     @staticmethod

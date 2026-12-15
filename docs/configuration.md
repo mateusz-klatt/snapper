@@ -140,6 +140,40 @@ concurrent workers do not race on the registry setting rows.
 | `SNAPPER_COORDINATOR_INSTANCE_COUNT` | `1` | Total number of instances in the cluster |
 | `SNAPPER_COORDINATOR_OUTBOX_MAX_SCAN_ROWS` | `1000` | Per-tick upper bound on outbox rows scanned by this shard; set to `unbounded`, `none`, or an empty value to disable the cap. Positive integers are accepted. |
 
+### Paper trading fees
+
+The trader reads `PAPER_FEE_BPS` to size paper orders, and the paper
+executor reads it to charge fees on fills. After changing it in `.env`,
+restart both services together. If you restart only one, the fee used
+for sizing can differ from the fee charged on fills.
+
+The default is 80 basis points (0.80%) per side. Set it to `0` for
+fee-free fills. The rate must be finite and non-negative. Changing it
+leaves earlier trades and live orders unchanged.
+
+The simulator charges the same rate on market and limit orders because
+it cannot tell whether a limit order rested on the book. Each fill costs
+`filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
+currency. For example, buying and selling the same amount of BTC for
+1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
+net P&L both fall by 16 EUR.
+
+Derivative fees follow the same paper cash model as order sizing and
+portfolio accounting. Paper trading values both linear and inverse
+contracts at quantity times price, with a multiplier of one. It does
+not use the venue's contract notional or simulate margin or settlement.
+
+Snapper looks up the quote currency by native symbol, then by registered
+alias. This works for tickers such as `AAPL` and contracts such as
+`MNQH7-CME`, where `CME` names the venue. A shared alias such as `EURPLN`
+can supply the quote when the matching venues agree. If the catalog is
+unavailable or has no quote, Snapper accepts a recognized currency in the
+second half of a simple pair such as `EUR-PLN` or `BTC/USD`. If quotes
+conflict or the currency remains unknown, the order fills without a fee.
+The paper client logs one warning per symbol and retries on later fills.
+It also warns on the first failed lookup of each catalog outage. Further
+failures log at debug level until a lookup succeeds.
+
 ### Trade Runtime Safety
 
 These bootstrap variables gate stale trade dispatch and live multi-leg
@@ -826,9 +860,15 @@ The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
-automatic recovery. A response is committed in chunks of at most 100 minutes,
-newest first, so an attempt that runs out of its five seconds or defers to the
-live writer leaves the oldest minutes, not the newest, for a later pass.
+automatic recovery. For a running strategy symbol, the worker corrects false
+zeros before filling gaps among the 60 source minutes of an hour interrupted
+by a feed break. Only closed minutes are eligible. An interrupted hour with
+changes takes priority until it is announced or 15 minutes have elapsed since
+its close. If that hour needs no changes, an interrupted open hour can take
+priority while the closed hour awaits publication. An attempt that writes
+priority minutes leaves other gaps for later passes. Otherwise
+work runs newest first in chunks of at most 100 minutes, still subject to the
+five-second limit and live writer availability.
 
 The fair slot of each regular pass cannot cover a large wildcard roster: 1,500
 nonpriority instruments need at least 1,500 passes, far beyond the 120-minute
@@ -871,7 +911,9 @@ introduced. The live builder resets its observation boundary on connection
 breaks and keeps refusing unproven leading minutes, including a late first event
 received after its minute elapsed.
 
-Recovered history is not published as fresh live strategy input. A symbol's
+Historical repairs normally stay off the live bus. When a feed break prevented
+live publication, the repair worker announces the stored candle once if it
+closed less than one timeframe and less than 15 minutes ago. A symbol's
 catchup schedules higher-timeframe repairs only when an insertion or a zero
 correction commits; a replay that changes nothing schedules no repairs, while
 identity reservation retirement still runs. Each repair requires a complete set

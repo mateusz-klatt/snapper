@@ -34,6 +34,7 @@ from snapper.data.models import Candle
 from snapper.data.models import ProcessRun
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import where_current_revision
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
@@ -317,6 +318,73 @@ async def test_attempt_timeout_does_not_retry_the_same_symbol_inline() -> None:
     await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
     assert fixture.client.get_closed_1m_candles.await_count == 1
     fixture.committed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["deferred", "timeout", "transport", "shutdown"])
+async def test_regular_pass_retries_strategy_after_ordinary_slots(failure: str) -> None:
+    """Reserve regular work before giving a strategy failure one paced retry.
+
+    Given: One strategy pair and two other pairs, including a configured priority pair.
+    When: All primary requests fail and the worker may stop during retry pacing.
+    Then: The deferred or timed-out strategy pair gets one paced retry while active.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["BTC-USD", "EUR-USD", "ZZZ-USD"]
+    worker = fixture.worker(CatchupPolicy(attempt_seconds=0.005))
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: ["BTC-USD"]
+    )
+    visited: list[str] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if symbol != "BTC-USD" or failure in {"deferred", "shutdown"}:
+            raise CatchupDeferredError("live writer busy")
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        raise ConnectionError("venue unavailable")
+
+    async def pause(seconds: float) -> None:
+        assert seconds == worker._policy.sweep_spacing_seconds
+        visited.append("pause")
+        if failure == "shutdown":
+            fixture.running = False
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with patch("asyncio.sleep", side_effect=pause):
+        await worker.run_pass()
+    expected = ["BTC-USD", "EUR-USD", "ZZZ-USD"]
+    if failure != "transport":
+        expected.append("pause")
+    if failure in {"deferred", "timeout"}:
+        expected.append("BTC-USD")
+    assert visited == expected
+
+
+@pytest.mark.asyncio
+async def test_regular_pass_deadline_includes_strategy_retry_pacing() -> None:
+    """The pass deadline bounds the pause before a strategy retry.
+
+    Given: A strategy request that defers and a pacing delay beyond the pass deadline.
+    When: One regular pass runs.
+    Then: The pass expires during pacing after its first strategy attempt.
+    """
+    fixture = _Fixture()
+    worker = fixture.worker(CatchupPolicy(pass_seconds=0.01))
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: ["BTC-USD"]
+    )
+    fixture.client.get_closed_1m_candles.side_effect = CatchupDeferredError("live writer busy")
+
+    async def stall(_seconds: float) -> None:
+        await asyncio.Event().wait()
+
+    with patch("asyncio.sleep", side_effect=stall) as pause:
+        with pytest.raises(TimeoutError):
+            await worker.run_pass()
+        pause.assert_awaited_once_with(worker._policy.sweep_spacing_seconds)
+    fixture.client.get_closed_1m_candles.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -646,6 +714,7 @@ async def test_startup_background_task_never_blocks_live_consumers() -> None:
     assert catchup._callbacks.insert_missing == publisher._insert_catchup_candle_rows
     assert catchup._callbacks.correct_zero == publisher._correct_catchup_candle_rows
     assert catchup._callbacks.strategy_priority == publisher._catchup_strategy_priority
+    assert catchup._callbacks.refresh_strategy == publisher._refresh_catchup_strategy_symbols
     publisher._suspend_candle_synthesis_across_break()
     publisher._exchange_client.reset_trade_candle_epoch.assert_called_once()
 
@@ -1260,7 +1329,8 @@ async def test_historical_commit_preserves_live_identity_and_event_sequence(
             stored = (
                 await session.execute(
                     select(Candle.public_id).where(
-                        Candle.open_at == live.interval_begin, Candle.known_to == KNOWN_TO_MAX
+                        Candle.open_at == live.interval_begin,
+                        where_current_revision(Candle.known_to),
                     )
                 )
             ).scalar_one()
@@ -1419,7 +1489,8 @@ async def test_native_catchup_and_trusted_live_share_the_stored_minute_identity(
             stored_id = (
                 await session.execute(
                     select(Candle.public_id).where(
-                        Candle.open_at == candle.interval_begin, Candle.known_to == KNOWN_TO_MAX
+                        Candle.open_at == candle.interval_begin,
+                        where_current_revision(Candle.known_to),
                     )
                 )
             ).scalar_one()
@@ -2651,6 +2722,363 @@ async def test_sweep_stops_when_the_publisher_stops() -> None:
     fixture.client.get_closed_1m_candles.assert_not_awaited()
 
 
+class _SweepClock:
+    """Advance the scheduling and business clocks only at paced yields."""
+
+    def __init__(self) -> None:
+        """Start at the frozen business time with zero elapsed seconds."""
+        self.elapsed = 0.0
+
+    def monotonic(self) -> float:
+        """Return elapsed seconds for the sweep's regular pass deadline."""
+        return self.elapsed
+
+    def now(self) -> datetime:
+        """Return the business instant used for the attempt's closed-minute horizon."""
+        return NOW + timedelta(seconds=self.elapsed)
+
+    def fast_now(self) -> datetime:
+        """Close a business minute at every default paced step."""
+        return NOW + timedelta(seconds=self.elapsed * 20)
+
+    async def pause(self, seconds: float) -> None:
+        """Advance time without sleeping."""
+        self.elapsed += seconds
+
+
+@pytest.mark.asyncio
+async def test_break_refetches_ten_strategy_symbols_and_runs_a_followup_sweep() -> None:
+    """A reconnect refetches strategy history without rewinding the active roster.
+
+    Given: The sweep has already visited all ten strategy symbols and starts ordinary work.
+    When: A reconnect requests a sweep while the first ordinary request is in flight.
+    Then: All strategy refetches include the interrupted minute at 21:36, and
+        the next full sweep revisits the ordinary symbols too.
+    """
+    fixture = _Fixture()
+    strategy = [f"STR{i:02}-USD" for i in range(10)]
+    ordinary = [f"ALT{i:02}-USD" for i in range(3)]
+    fixture.symbols = [*strategy, *ordinary]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: strategy, clock=clock.now
+    )
+    visited: list[str] = []
+    times: list[float] = []
+    ends: list[datetime] = []
+    sweep_ends: list[int] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        times.append(clock.elapsed)
+        ends.append(end)
+        if len(visited) == 14:
+            worker.request()
+        return []
+
+    async def pause(seconds: float) -> None:
+        await clock.pause(seconds)
+        if seconds == worker._policy.minimum_spacing_seconds:
+            sweep_ends.append(len(visited))
+            if not worker._sweep_requested:
+                fixture.running = False
+                worker._requested.set()
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch("asyncio.sleep", side_effect=pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run()
+    replay_ends = dict(zip(visited[14 : sweep_ends[0]], ends[14 : sweep_ends[0]], strict=True))
+    assert [replay_ends[symbol] for symbol in strategy] == [NOW.replace(minute=37, second=0)] * 10
+    assert visited[:14] == [*strategy[:3], *strategy, ordinary[0]]
+    assert visited[14:19] == [*ordinary[1:], ordinary[0], *strategy[3:5]]
+    assert visited[19:29] == strategy
+    assert times[19:29] == list(range(90, 120, 3))
+    assert visited[29:] == [ordinary[1], *strategy[5:7], *strategy, *ordinary]
+
+
+@pytest.mark.asyncio
+async def test_replay_waits_for_pending_strategy_refresh_after_minute_close() -> None:
+    """The roster keeps moving while the reconnect refresh delivers a new strategy pair.
+
+    Given: A stale strategy cache and a refresh that is still in flight at minute close.
+    When: The next roster request allows the refresh to complete.
+    Then: The replay includes both strategy pairs and leaves the remaining roster work in order.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["A", "B", "C", "Y", "Z"]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    strategy = ["Y"]
+    release = asyncio.Event()
+    visited: list[str] = []
+
+    async def refresh() -> None:
+        await release.wait()
+        strategy.append("Z")
+
+    refresh_task = asyncio.create_task(refresh())
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        refresh_strategy=lambda: refresh_task,
+        clock=clock.fast_now,
+    )
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if symbol == "A":
+            worker.request()
+        if symbol == "B":
+            release.set()
+            await refresh_task
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    try:
+        with (
+            patch.object(worker, "run_pass", new=AsyncMock()),
+            patch("asyncio.sleep", side_effect=clock.pause),
+            patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+        ):
+            await worker.run_sweep()
+    finally:
+        release.set()
+        await refresh_task
+    assert visited == ["Y", "A", "B", "Y", "Z", "C"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_roster", [False, True])
+async def test_later_break_refreshes_after_empty_strategy_sweep(empty_roster: bool) -> None:
+    """A replay with no eligible symbols leaves the next break free to refresh.
+
+    Given: A break with an empty strategy cache and a roster that may also be empty.
+    When: The sweep ends, a strategy starts, and a second break arrives.
+    Then: The second break refreshes the cache and replays the newly learned symbol.
+    """
+    fixture = _Fixture()
+    fixture.symbols = [] if empty_roster else ["A"]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    subscribed: list[str] = []
+    cached: list[str] = []
+    refresh = MagicMock(side_effect=lambda: cached.extend(subscribed))
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: cached,
+        refresh_strategy=refresh,
+        clock=clock.fast_now,
+    )
+    fixture.client.get_closed_1m_candles.return_value = []
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=clock.pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        worker.request()
+        await worker.run_sweep()
+        refresh.assert_called_once_with()
+        fixture.client.get_closed_1m_candles.reset_mock()
+        fixture.symbols = ["A", "Z"]
+        subscribed.append("Z")
+        worker.request()
+        await worker.run_sweep()
+    assert refresh.call_count == 2
+    assert [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list] == [
+        "Z",
+        "Z",
+        "A",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_pass", [False, True])
+async def test_break_while_waiting_at_end_of_roster_allows_followup_sweep(
+    during_pass: bool,
+) -> None:
+    """A later break hands a pending replay to the follow-up sweep.
+
+    Given: The sweep has exhausted the roster and is waiting for the interrupted minute to close.
+    When: Another break interrupts the following minute during pacing or a regular pass.
+    Then: The follow-up sweep advances its roster promptly and replays after the later minute closes.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["A", "Z"]
+    worker = fixture.worker(CatchupPolicy(interval_seconds=30))
+    clock = _SweepClock()
+    worker._callbacks = replace(
+        worker._callbacks, strategy_priority=lambda _symbols, _configured: ["Z"], clock=clock.now
+    )
+    visited: list[tuple[str, datetime]] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append((symbol, end))
+        if len(visited) == 2:
+            worker.request()
+        return []
+
+    async def pause(seconds: float) -> None:
+        await clock.pause(seconds)
+        if not during_pass and clock.elapsed == 30:
+            worker.request()
+
+    async def run_pass() -> None:
+        if during_pass and clock.elapsed == 30:
+            worker.request()
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch.object(worker, "run_pass", side_effect=run_pass),
+        patch("asyncio.sleep", side_effect=pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run_sweep()
+        assert clock.elapsed == (33 if during_pass else 30)
+        assert [symbol for symbol, _ in visited] == ["Z", "A"]
+        await worker.run_sweep()
+    assert [symbol for symbol, _ in visited] == ["Z", "A", "Z", "A", "Z"]
+    assert visited[-1][1] == NOW.replace(minute=37, second=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "retried"),
+    [(CatchupDeferredError, True), (ConnectionError, True), (ValueError, False)],
+)
+async def test_strategy_replay_bounds_retries_with_default_priority_symbols(
+    failure: type[Exception], retried: bool
+) -> None:
+    """A strategy replay gives transient failures at most one extra paced attempt.
+
+    Given: The default priority symbols include a strategy input, alongside another strategy input.
+    When: A break interrupts the roster and the configured strategy input fails on each replay.
+    Then: Both strategy inputs are attempted, a retryable failure gets one extra
+        attempt, and the sweep visits the other configured symbols in roster order.
+    """
+    fixture = _Fixture()
+    worker = fixture.worker()
+    configured = worker._policy.priority_symbols
+    first, second = configured[0], "ZZZ-USD"
+    fixture.symbols = [*configured, "A", "B", second]
+    clock = _SweepClock()
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: [first, second],
+        clock=clock.fast_now,
+    )
+    visited: list[str] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if symbol == "A":
+            worker.request()
+        if symbol == first and len(visited) > 3:
+            raise failure("replay attempt failed")
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=clock.pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run_sweep()
+    retries = [first] if retried else []
+    assert visited == [first, second, "A", first, second, *retries, "B", *sorted(configured[1:])]
+    assert clock.elapsed == (len(visited) + 1) * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_repeated_sweep_breaks_coalesce_without_stalling_the_roster(shutdown: bool) -> None:
+    """Reconnects during a replay leave the replay's position intact.
+
+    Given: Two strategy symbols and an ordinary roster with a break at its first symbol.
+    When: More breaks arrive during each strategy refetch, and the worker may stop there.
+    Then: The replay finishes in order and the roster advances between batches while active.
+    """
+    fixture = _Fixture()
+    strategy = ["Y", "Z"]
+    fixture.symbols = ["A", "B", "C", "D", *strategy]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        clock=clock.fast_now,
+    )
+    visited: list[str] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        if len(visited) > 2:
+            worker.request()
+            worker.request()
+        if shutdown and len(visited) == 4:
+            fixture.running = False
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=clock.pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run_sweep()
+    expected = ["Y", "Z", "A", "Y", "Z", "B", "Y", "Z", "C", "Y", "Z", "D", "Y", "Z"]
+    assert visited == (expected[:4] if shutdown else expected)
+    assert clock.elapsed == (len(visited) + 1) * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reconnect", "learned"), [(False, True), (True, True), (True, False)])
+async def test_sweep_promotes_strategy_symbols_learned_mid_sweep(
+    reconnect: bool, learned: bool
+) -> None:
+    """A sweep uses new cache results as soon as they become available.
+
+    Given: An unresolved strategy lookup during a sweep, with or without a reconnect.
+    When: The cache may learn one visited and one unvisited strategy symbol.
+    Then: The unvisited symbol moves up and a reconnect also refetches the visited one.
+    """
+    fixture = _Fixture()
+    fixture.symbols = ["A", "B", "C", "Z"]
+    worker = fixture.worker()
+    clock = _SweepClock()
+    strategy: list[str] = []
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        clock=clock.fast_now,
+    )
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        if symbol == "A" and reconnect and not strategy:
+            worker.request()
+        if symbol == "B" and learned:
+            strategy.extend(("A", "Z"))
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with (
+        patch.object(worker, "run_pass", new=AsyncMock()),
+        patch("asyncio.sleep", side_effect=clock.pause),
+        patch("snapper.messaging.publishers.kraken_candle_catchup.monotonic", clock.monotonic),
+    ):
+        await worker.run_sweep()
+    calls = fixture.client.get_closed_1m_candles.await_args_list
+    if not learned:
+        assert [call.args[0] for call in calls] == fixture.symbols
+        return
+    expected = ["A", "B", "A", "Z", "C"] if reconnect else ["A", "B", "Z", "C"]
+    assert [call.args[0] for call in calls] == expected
+    assert calls[-2].args[2] - calls[-2].args[1] == timedelta(minutes=719)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("evidence", ["trades", "no_trades", "unavailable"])
 async def test_publisher_catchup_corrects_zero_only_with_trades_and_replays_quietly(
@@ -2715,7 +3143,11 @@ async def test_publisher_catchup_corrects_zero_only_with_trades_and_replays_quie
             assert versions[1].public_id == versions[0].public_id
             assert versions[1].trades == 7 and versions[1].source == "native"
         else:
-            assert versions[0].known_to == KNOWN_TO_MAX
+            async with repository.session() as session:
+                current = await session.scalar(
+                    select(Candle.id).where(where_current_revision(Candle.known_to))
+                )
+            assert current == versions[0].id
         assert fixture.committed.await_count == (1 if evidence == "trades" else 0)
         publisher._publish_message.assert_not_awaited()
         assert publisher._candle_write_queue.empty()
@@ -2733,9 +3165,10 @@ async def test_committed_insert_still_repairs_when_the_following_correction_fail
     """
     fixture = _Fixture()
     fixture.repository.insert_missing_candles.side_effect = lambda rows: list(rows)
-    fixture.repository.correct_false_zero_candles.side_effect = CatchupDeferredError(
-        "live writer outstanding=1"
-    )
+    fixture.repository.correct_false_zero_candles.side_effect = [
+        [fixture.worker()._row(_candle(), INSTRUMENT_ID, NOW)],
+        CatchupDeferredError("live writer outstanding=1"),
+    ]
     with pytest.raises(CatchupDeferredError):
         await fixture.worker()._reconcile_symbol("BTC-USD", START, NOW)
     fixture.committed.assert_awaited_once_with("BTC-USD", START, NOW, frozenset({START}))
@@ -2756,8 +3189,11 @@ async def test_default_reconciliation_inserts_before_correcting_and_repairs_a_co
         order.append("insert")
         return []
 
-    async def correct(rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
-        order.append("correct")
+    async def correct(
+        rows: list[CandleUpsertRow], *, dry_run: bool = False
+    ) -> list[CandleUpsertRow]:
+        if not dry_run:
+            order.append("correct")
         return list(rows)
 
     fixture.repository.insert_missing_candles.side_effect = insert
@@ -2995,6 +3431,22 @@ async def test_native_worker_validates_full_response_before_first_chunk() -> Non
     fixture.committed.assert_not_awaited()
 
 
+async def _reconcile_identity_minute(publisher: KrakenMarketDataPublisher) -> None:
+    """Run the worker preflight and the publisher's gated writes for one minute."""
+    fixture = _Fixture()
+    worker = KrakenCandleCatchup(
+        publisher._require_repository(),
+        fixture.client,
+        replace(
+            fixture.worker()._callbacks,
+            insert_missing=publisher._insert_catchup_candle_rows,
+            correct_zero=publisher._correct_catchup_candle_rows,
+            pending_identity=publisher._catchup_pending_identity,
+        ),
+    )
+    await worker._reconcile_symbol("BTC-USD", START, NOW)
+
+
 @pytest.mark.asyncio
 async def test_present_native_replay_avoids_local_identity_gate() -> None:
     """A fully present replay with no reservation completes while live identity owns its gate.
@@ -3008,9 +3460,7 @@ async def test_present_native_replay_avoids_local_identity_gate() -> None:
     repository.filter_missing_candles.side_effect = None
     async with publisher._candle_identity_gate:
         async with asyncio.timeout(1):
-            assert (
-                await publisher._insert_catchup_candle_rows([_native_identity_row(publisher)]) == []
-            )
+            await _reconcile_identity_minute(publisher)
     repository.insert_missing_candles.assert_not_awaited()
     repository.get_canonical_candle_public_id.assert_not_awaited()
 
@@ -3031,7 +3481,8 @@ async def test_native_preflight_runs_outside_identity_gate() -> None:
         return rows
 
     repository.filter_missing_candles.side_effect = preflight
-    await publisher._insert_catchup_candle_rows([_native_identity_row(publisher)])
+    await _reconcile_identity_minute(publisher)
+    repository.filter_missing_candles.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -3077,12 +3528,9 @@ async def test_nothing_to_correct_skips_the_identity_gate_and_the_write() -> Non
     Then: It returns at once, without a write call.
     """
     publisher, repository = _identity_publisher()
-    async with publisher._candle_identity_gate:
-        async with asyncio.timeout(1):
-            assert (
-                await publisher._correct_catchup_candle_rows([_native_identity_row(publisher)])
-                == []
-            )
+    repository.filter_missing_candles = AsyncMock(return_value=[])
+    async with publisher._candle_identity_gate, asyncio.timeout(1):
+        await _reconcile_identity_minute(publisher)
     repository.correct_false_zero_candles.assert_awaited_once()
     assert repository.correct_false_zero_candles.await_args.kwargs == {"dry_run": True}
 
@@ -3112,7 +3560,10 @@ async def test_correction_takes_the_gate_and_releases_the_corrected_identity() -
         return corrected
 
     repository.correct_false_zero_candles.side_effect = correct
-    assert await publisher._correct_catchup_candle_rows([row]) == corrected
+    repository.filter_missing_candles = AsyncMock(return_value=[])
+    await _reconcile_identity_minute(publisher)
+    repository.get_canonical_candle_public_id.assert_awaited_once_with(*key)
+    assert repository.correct_false_zero_candles.await_count == 2
     assert key not in publisher._pending_candle_identities
     assert not publisher._candle_identity_gate.locked()
 
@@ -3136,14 +3587,15 @@ async def test_correction_defers_to_live_writes_before_and_inside_the_gate(phase
         preflight_done.set()
         return list(rows)
 
+    repository.filter_missing_candles = AsyncMock(return_value=[])
     repository.correct_false_zero_candles.side_effect = correctable
     if phase == "before_gate":
         publisher._candle_write_queue.put_nowait(row)
         with pytest.raises(CatchupDeferredError, match="live writer"):
-            await publisher._correct_catchup_candle_rows([row])
+            await _reconcile_identity_minute(publisher)
     else:
         async with publisher._candle_identity_gate:
-            task = asyncio.create_task(publisher._correct_catchup_candle_rows([row]))
+            task = asyncio.create_task(_reconcile_identity_minute(publisher))
             await preflight_done.wait()
             publisher._candle_write_queue.put_nowait(row)
         with pytest.raises(CatchupDeferredError, match="live writer"):
@@ -3516,7 +3968,9 @@ def _stored_hour() -> CandleRow:
     return row
 
 
-def _live_hour_publisher() -> tuple[KrakenMarketDataPublisher, AsyncMock]:
+def _live_hour_publisher(
+    stored: set[datetime] | None = None,
+) -> tuple[KrakenMarketDataPublisher, AsyncMock]:
     """Build a live trade-built publisher with stored minutes, and its bus send."""
     publisher = _publisher()
     publisher.settings.spot_candle_source = "trade_built"
@@ -3528,7 +3982,13 @@ def _live_hour_publisher() -> tuple[KrakenMarketDataPublisher, AsyncMock]:
     publisher.running = True
 
     async def read(_symbol: str, timeframe: str, *_args: object, **_kw: object) -> list[CandleRow]:
-        return [_stored_hour()] if timeframe == "1h" else [_hour_row(i) for i in range(60)]
+        if timeframe == "1h":
+            return [_stored_hour()]
+        return [
+            _hour_row(i)
+            for i in range(60)
+            if stored is None or HOUR + timedelta(minutes=i) in stored
+        ]
 
     repository = MagicMock(spec=Repository)
     repository.upsert_historical_synthesized_candles = AsyncMock(return_value=1)
@@ -3540,6 +4000,294 @@ def _live_hour_publisher() -> tuple[KrakenMarketDataPublisher, AsyncMock]:
 def _settled() -> datetime:
     """Return an instant safely after the hour's settled close."""
     return HOUR_END + timedelta(seconds=60)
+
+
+def test_only_interrupted_strategy_hours_receive_priority_until_expiry() -> None:
+    """Use the publication deadline even across two breaks in adjacent hours.
+
+    Given: A strategy and another symbol both lost their hourly candle.
+    When: A second hour is interrupted while the previous one is still news.
+    Then: The closed hour goes first until exactly fifteen minutes after close.
+    """
+    publisher, _ = _live_hour_publisher()
+    publisher._strategy_symbols = _KrakenStrategySymbols(frozenset({"BTC-USD"}))
+
+    def priority(symbol: str, now: datetime) -> datetime | None:
+        return publisher._interrupted_strategy_hour(symbol, now, {HOUR, HOUR_END})
+
+    publisher._voided_candle_windows.update({HOUR_KEY, replace(HOUR_KEY, symbol="ETH-USD")})
+    assert priority("ETH-USD", _settled()) is None
+    assert priority("BTC-USD", HOUR + timedelta(minutes=43)) == HOUR
+    assert priority("BTC-USD", HOUR_END) == HOUR
+    expiry = HOUR_END + timedelta(minutes=15)
+    assert priority("BTC-USD", expiry) is None
+    publisher._voided_candle_windows.add(replace(HOUR_KEY, window_begin=HOUR_END))
+    assert priority("BTC-USD", expiry - timedelta(microseconds=1)) == HOUR
+    assert priority("BTC-USD", expiry) == HOUR_END
+
+
+async def _hour_catchup(publisher: KrakenMarketDataPublisher) -> KrakenCandleCatchup:
+    """Wire the real publisher callbacks without starting the background sweep."""
+    publisher.settings.timeframes = ["1m", "1h"]
+    publisher._strategy_symbols = _KrakenStrategySymbols(frozenset({"BTC-USD"}))
+    publisher._strategy_symbol_refresh_at = float("inf")
+    publisher._exchange_client = MagicMock(spec=KrakenExchangeClient)
+    with patch.object(KrakenCandleCatchup, "run", new_callable=AsyncMock):
+        await asyncio.gather(*await publisher._start_extra_background_tasks(["BTC-USD"]))
+    worker = publisher._candle_catchup
+    assert worker is not None
+    client = cast(MagicMock, worker._client)
+    client.get_closed_1m_candles = AsyncMock(
+        return_value=[
+            replace(_candle(), interval_begin=_settled() - timedelta(minutes=i))
+            for i in range(719, 0, -1)
+        ]
+    )
+    return worker
+
+
+def _mock_mixed_hour(publisher: KrakenMarketDataPublisher, failure: str) -> None:
+    """Expose the committed grid between independent writes and defer one write once."""
+    repository = cast(MagicMock, publisher.repository)
+    grid = {i: _hour_row(i) for i in range(1, 60)}
+    grid[59].update(
+        {
+            "high": 159.0,
+            "low": 159.0,
+            "close": 159.0,
+            "volume": 0.0,
+            "trades": 0,
+            "source": "synthesized",
+        }
+    )
+
+    async def read(_symbol: str, timeframe: str, *_args: object, **_kw: object) -> list[CandleRow]:
+        if timeframe == "1m":
+            return [grid[i] for i in sorted(grid)]
+        written = repository.upsert_historical_synthesized_candles.await_args.args[0][0]
+        hour = _stored_hour()
+        hour.update({"close": written["close"], "trades": written["trades"]})
+        return [hour]
+
+    async def insert(rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        nonlocal failure
+        if failure == "insert":
+            failure = ""
+            raise CatchupDeferredError("busy gate")
+        grid[0] = _hour_row(0)
+        return rows
+
+    async def correct(
+        rows: list[CandleUpsertRow], *, dry_run: bool = False
+    ) -> list[CandleUpsertRow]:
+        nonlocal failure
+        if dry_run:
+            return [rows[59]] if grid[59]["trades"] == 0 else []
+        if failure == "correct":
+            failure = ""
+            raise CatchupDeferredError("busy gate")
+        grid[59] = _hour_row(59)
+        return rows
+
+    repository.get_candles = AsyncMock(side_effect=read)
+    repository.filter_missing_candles = AsyncMock(
+        side_effect=lambda rows: [] if 0 in grid else rows[:1]
+    )
+    repository.insert_missing_candles = AsyncMock(side_effect=insert)
+    repository.correct_false_zero_candles = AsyncMock(side_effect=correct)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["correct", "insert"])
+async def test_mixed_hour_never_announces_a_false_zero_after_deferral(failure: str) -> None:
+    """Keep the minute grid incomplete until its known false zero is corrected.
+
+    Given: The first minute is absent and the last is a synthesized false zero.
+    When: One write defers and the independent repair worker runs before the retry.
+    Then: The only announcement includes the corrected close and all trades.
+    """
+    publisher, send = _live_hour_publisher()
+    worker = await _hour_catchup(publisher)
+    client = cast(MagicMock, worker._client)
+    client.get_closed_1m_candles.return_value = [_hour_minute(i) for i in range(60)]
+    _mock_mixed_hour(publisher, failure)
+    committed = AsyncMock(wraps=worker._callbacks.committed)
+    worker._callbacks = replace(worker._callbacks, committed=committed)
+    with freeze_time(_settled()):
+        publisher._recover_voided_candle_windows([HOUR_KEY])
+        with pytest.raises(CatchupDeferredError):
+            await worker._reconcile_symbol("BTC-USD", HOUR, HOUR_END)
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        send.assert_not_awaited()
+        if failure == "insert":
+            committed.assert_awaited_once_with(
+                "BTC-USD", HOUR, HOUR_END, frozenset({HOUR + timedelta(minutes=59)})
+            )
+        else:
+            committed.assert_not_awaited()
+        await worker._reconcile_symbol("BTC-USD", HOUR, HOUR_END)
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        await worker.run_pass()
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    send.assert_awaited_once()
+    assert send.await_args is not None
+    message = send.await_args.args[1]
+    assert (message.open_at, message.close, message.trades) == (HOUR, 159.5, 180)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["missing", "zero"])
+async def test_unchanged_closed_hour_cannot_mask_an_interrupted_open_hour(change: str) -> None:
+    """Select the first interrupted hour with actual work.
+
+    Given: Adjacent voided hours, a complete previous hour and hundreds of older gaps.
+    When: Only the open hour needs a new minute or a correction among the two.
+    Then: The attempt writes that minute alone and leaves older gaps for later.
+    """
+    publisher, _ = _live_hour_publisher()
+    worker = await _hour_catchup(publisher)
+    repository = cast(MagicMock, publisher.repository)
+    written: list[datetime] = []
+
+    async def insert(rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        written.extend(row["open_at"] for row in rows)
+        return rows
+
+    async def correct(
+        rows: list[CandleUpsertRow], *, dry_run: bool = False
+    ) -> list[CandleUpsertRow]:
+        if dry_run:
+            return rows[-1:] if change == "zero" else []
+        written.extend(row["open_at"] for row in rows)
+        return rows
+
+    repository.filter_missing_candles = AsyncMock(
+        side_effect=lambda rows: rows[:600] + (rows[-1:] if change == "missing" else [])
+    )
+    repository.insert_missing_candles = AsyncMock(side_effect=insert)
+    repository.correct_false_zero_candles = AsyncMock(side_effect=correct)
+    with freeze_time(_settled()):
+        publisher._recover_voided_candle_windows(
+            [HOUR_KEY, replace(HOUR_KEY, window_begin=HOUR_END)]
+        )
+        await worker.run_pass()
+    assert written == [HOUR_END]
+
+
+@pytest.mark.asyncio
+async def test_busy_gate_leaves_time_to_publish_the_interrupted_hour_first() -> None:
+    """A slow gate must not spend the remaining attempt on unrelated minutes.
+
+    Given: A voided strategy hour in a 719-minute response and 1.5 seconds of contention.
+    When: A write costs 36 ms per row, so 100 rows would exceed the five-second budget.
+    Then: The stored hour is announced before expiry and later passes finish quietly.
+    """
+    stored: set[datetime] = set()
+    publisher, send = _live_hour_publisher(stored)
+    worker = await _hour_catchup(publisher)
+    repository = cast(MagicMock, publisher.repository)
+    end = _settled()
+    start = end - timedelta(minutes=719)
+    hour = {HOUR + timedelta(minutes=i) for i in range(60)}
+
+    async def insert(rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        """Simulate transaction cost under the gate until the busy attempt ends."""
+        assert publisher._candle_identity_gate.locked()
+        if busy:
+            clock.tick(timedelta(milliseconds=36 * len(rows)))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        stored.update(row["open_at"] for row in rows)
+        return rows
+
+    repository.filter_missing_candles = AsyncMock(
+        side_effect=lambda rows: [row for row in rows if row["open_at"] not in stored]
+    )
+    repository.insert_missing_candles = AsyncMock(side_effect=insert)
+    repository.correct_false_zero_candles = AsyncMock(return_value=[])
+    with freeze_time(HOUR + timedelta(minutes=43)) as clock:
+        publisher._recover_voided_candle_windows([HOUR_KEY])
+        clock.move_to(end)
+        publisher._candle_repair_event.clear()
+        busy = True
+        async with publisher._candle_identity_gate:
+            attempt = asyncio.create_task(worker._pass_symbol("BTC-USD", start, end))
+            await asyncio.sleep(0)
+            clock.tick(timedelta(seconds=1.5))
+        timed_out = await attempt
+        assert stored == hour
+        assert not timed_out
+        assert publisher._candle_repair_event.is_set()
+        wake = asyncio.create_task(publisher._wait_for_candle_repair())
+        await asyncio.sleep(0)
+        clock.tick(timedelta(seconds=_CANDLE_REPAIR_DEBOUNCE_S, milliseconds=10))
+        await wake
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        topic, message = send.await_args.args
+        assert topic == "market.kraken.BTC-USD.candles.1h"
+        assert message.open_at == HOUR and message.timestamp < end + timedelta(seconds=5)
+        busy = False
+        await worker.run_pass()
+        assert stored == {start + timedelta(minutes=i) for i in range(719)}
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        await worker.run_pass()
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_pending_identity_alone_cannot_hold_back_older_gaps() -> None:
+    """A complete interrupted hour must not starve older minutes.
+
+    Given: One unresolved identity in the hour and one older missing minute.
+    When: Catchup finds no change to make inside the interrupted hour.
+    Then: The same pass checks the identity and writes the older minute.
+    """
+    publisher, _ = _live_hour_publisher()
+    worker = await _hour_catchup(publisher)
+    repository = cast(MagicMock, publisher.repository)
+    key = (INSTRUMENT_ID, "1m", HOUR)
+    publisher._pending_candle_identities[key] = "reserved"
+    repository.filter_missing_candles = AsyncMock(side_effect=lambda rows: rows[:1])
+    repository.correct_false_zero_candles = AsyncMock(return_value=[])
+    repository.insert_missing_candles = AsyncMock(side_effect=lambda rows: rows[1:])
+    repository.get_canonical_candle_public_id = AsyncMock(return_value="reserved")
+    with freeze_time(_settled()):
+        publisher._recover_voided_candle_windows([HOUR_KEY])
+        await worker.run_pass()
+    repository.get_canonical_candle_public_id.assert_awaited_once_with(*key)
+    assert key not in publisher._pending_candle_identities
+    repository.insert_missing_candles.assert_awaited_once()
+    written = repository.insert_missing_candles.await_args.args[0]
+    assert [row["open_at"] for row in written] == [HOUR, _settled() - timedelta(minutes=719)]
+
+
+@pytest.mark.asyncio
+async def test_unchanged_full_window_preflights_once_per_operation() -> None:
+    """A quiet replay needs only two reads even over the full priority lookback.
+
+    Given: All 719 minutes are already stored without false zeros or reservations.
+    When: The local gate is busy during a replay of a voided hour.
+    Then: Neither operation repeats its preflight or enters the gate or schedules repairs.
+    """
+    publisher, send = _live_hour_publisher()
+    worker = await _hour_catchup(publisher)
+    repository = cast(MagicMock, publisher.repository)
+    repository.filter_missing_candles = AsyncMock(return_value=[])
+    repository.correct_false_zero_candles = AsyncMock(return_value=[])
+    with freeze_time(_settled(), real_asyncio=True):
+        publisher._recover_voided_candle_windows([HOUR_KEY])
+        async with publisher._candle_identity_gate, asyncio.timeout(1):
+            await worker.run_pass()
+    repository.filter_missing_candles.assert_awaited_once()
+    rows = repository.filter_missing_candles.await_args.args[0]
+    assert len(rows) == 719
+    repository.correct_false_zero_candles.assert_awaited_once_with(rows, dry_run=True)
+    repository.insert_missing_candles.assert_not_awaited()
+    repository.get_candles.assert_not_awaited()
+    send.assert_not_awaited()
 
 
 def _process_run(
