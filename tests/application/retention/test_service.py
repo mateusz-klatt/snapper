@@ -56,6 +56,8 @@ from snapper.data.live_wallet_retention import WalletPurgeCursor
 from snapper.data.live_wallet_retention import WalletPurgeError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Telemetry
+from tests.helpers.settings_env import clear_settings_env
+from tests.helpers.settings_env import exported_settings_keys
 
 
 @dataclass(slots=True)
@@ -135,18 +137,16 @@ def _build_service_with_fake(
 
 @pytest.fixture(autouse=True)
 def _clear_wallet_cleanup_switch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Start every test with the wallet opt-in and both vetoes unset, in an empty directory.
+    """Start every test with no settings variable exported, in an empty directory.
 
-    Retention also reads ``.env`` from the working directory, and an exported
-    ``RETENTION_DRY_RUN`` or ``RETENTION_DISABLED`` vetoes the wallet cleanup, so
-    neither the developer's file nor their shell may leak into these tests.
+    Retention also reads ``.env`` from the working directory. The wallet decision
+    loads :class:`~snapper.config.bootstrap.BootstrapSettingsLoader`, which reads
+    every bootstrap variable case-insensitively: an exported ``RETENTION_DRY_RUN``
+    or ``RETENTION_DISABLED`` vetoes the cleanup, a valid ``SERVER_PORT`` hides an
+    invalid one in ``.env``, and ``SNAPPER_ENV=production`` fails the load. Neither
+    the developer's file nor their shell may leak into these tests.
     """
-    for key in (
-        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
-        "RETENTION_DRY_RUN",
-        "RETENTION_DISABLED",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    clear_settings_env(monkeypatch)
     workdir = tmp_path / "cwd"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
@@ -162,19 +162,34 @@ def test_tests_run_in_an_empty_working_directory() -> None:
     assert list(Path.cwd().iterdir()) == []
 
 
-def test_tests_start_without_retention_switches() -> None:
-    """Keep an exported opt-in or veto out of the service tests.
+def test_tests_start_without_settings_variables() -> None:
+    """Keep every exported setting out of the service tests.
 
     Given: The module's autouse fixture.
     When: A test runs.
-    Then: None of the wallet decision's settings is set in the environment.
+    Then: No variable that the bootstrap loader or retention reads is set, in any letter case.
     """
-    for key in (
-        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
-        "RETENTION_DRY_RUN",
-        "RETENTION_DISABLED",
-    ):
-        assert key not in os.environ
+    assert exported_settings_keys() == []
+
+
+def test_clearing_removes_settings_in_every_letter_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove exported settings whatever their letter case, and leave other variables alone.
+
+    Given: An exported ``SERVER_PORT``, a lowercase ``snapper_env`` and ``retention_dry_run``,
+        ``RETENTION_INTERVAL_SECONDS``, and an unrelated variable.
+    When: The settings variables are cleared.
+    Then: Only the unrelated variable is left.
+    """
+    monkeypatch.setenv("SERVER_PORT", "8000")
+    monkeypatch.setenv("snapper_env", "production")
+    monkeypatch.setenv("retention_dry_run", "true")
+    monkeypatch.setenv("RETENTION_INTERVAL_SECONDS", "5")
+    monkeypatch.setenv("SNAPPER_TEST_UNRELATED", "kept")
+
+    clear_settings_env(monkeypatch)
+
+    assert exported_settings_keys() == []
+    assert os.environ["SNAPPER_TEST_UNRELATED"] == "kept"
 
 
 @pytest.fixture
@@ -626,7 +641,8 @@ class TestRunOnce:
     ) -> None:
         """Decide the wallet cleanup once, before the awaited archive work of the tick.
 
-        Given: ``.env`` opts in, and the archive work then turns the opt-in off and dry-run on.
+        Given: ``.env`` opts in, and the archive work then turns the opt-in off and exports
+            ``RETENTION_DISABLED``.
         When: The service runs a retention tick.
         Then: The tick keeps the decision it took at its start and runs the wallet cleanup.
         """

@@ -32,6 +32,8 @@ from snapper.application.retention.service import RetentionRunSummary
 from snapper.data.archiver import ExportResult
 from snapper.server.app import _start_retention_scheduler
 from snapper.server.app import _stop_retention_scheduler
+from tests.helpers.settings_env import clear_settings_env
+from tests.helpers.settings_env import exported_settings_keys
 
 
 @pytest.fixture(autouse=True)
@@ -39,16 +41,11 @@ def _clear_retention_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     """Start each test from defaults, in an empty directory with no ``.env``.
 
     The wallet cleanup setting is also read from ``.env`` in the working
-    directory, so the developer's own file must not leak into these tests.
+    directory, so the developer's own file must not leak into these tests. The
+    settings loader also reads every bootstrap variable case-insensitively, so no
+    exported setting, in any letter case, may leak in from their shell either.
     """
-    for key in (
-        "RETENTION_INTERVAL_SECONDS",
-        "RETENTION_DISABLED",
-        "RETENTION_DRY_RUN",
-        "RETENTION_WALLET_OBSERVATIONS_ENABLED",
-        "RETENTION_OUTPUT_DIR",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    clear_settings_env(monkeypatch)
     workdir = tmp_path / "cwd"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
@@ -62,6 +59,16 @@ def test_tests_run_in_an_empty_working_directory() -> None:
     Then: Its working directory is empty, so no ``.env`` is read.
     """
     assert list(Path.cwd().iterdir()) == []
+
+
+def test_tests_start_without_settings_variables() -> None:
+    """Keep every exported setting out of the scheduler tests.
+
+    Given: The module's autouse fixture.
+    When: A test runs.
+    Then: No variable that the bootstrap loader or retention reads is set, in any letter case.
+    """
+    assert exported_settings_keys() == []
 
 
 def _build_fake_summary() -> RetentionRunSummary:
