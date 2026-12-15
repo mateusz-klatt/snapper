@@ -23,6 +23,7 @@ CSV-write + DB-purge integration is already covered by
 
 import asyncio
 import importlib
+import logging
 import os
 import time as _time
 from collections.abc import Generator
@@ -37,6 +38,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from snapper.application.retention import policies as policies_module
@@ -51,6 +53,7 @@ from snapper.application.retention.policies import resolve_output_dir
 from snapper.application.retention.policies import resolve_wallet_observations_enabled
 from snapper.application.retention.service import RetentionService
 from snapper.application.retention.service import _failure_result
+from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.data.archiver import ExportResult
 from snapper.data.live_wallet_retention import WalletPurgeCursor
 from snapper.data.live_wallet_retention import WalletPurgeError
@@ -679,8 +682,8 @@ class TestRunOnce:
 
         Given: ``.env`` opts in but also holds an invalid, unrelated ``SERVER_PORT``.
         When: The service runs a retention tick.
-        Then: The load failure is logged, the wallet cleanup is off for the tick, and the
-            archive policies still run and purge.
+        Then: The load failure is logged as an error without the exception, the wallet
+            cleanup is off for the tick, and the archive policies still run and purge.
         """
         logger = MagicMock()
         monkeypatch.setattr(service_module, "logger", logger)
@@ -696,9 +699,59 @@ class TestRunOnce:
         assert all(call.purge is True for call in fake.calls)
         purge_wallet.assert_not_called()
         assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
-        logger.exception.assert_called_once_with(
+        logger.error.assert_called_once_with(
             "RetentionService: settings could not be loaded; skipping wallet observation cleanup"
         )
+        logger.exception.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_settings_failure_log_quotes_no_setting_value(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Log a settings failure without any value that the settings loader read.
+
+        A settings validation error quotes the loaded values, so logging the exception
+        would write fragments of secrets such as ``MASTER_PASSWORD`` and the ``DB_URL``
+        password into the log.
+
+        Given: ``.env`` opts in and holds a synthetic ``MASTER_PASSWORD``, a ``DB_URL``
+            with a synthetic password, and an unknown key that fails the settings load.
+        When: The service runs a retention tick.
+        Then: The archive policies still run and purge, the wallet cleanup does not run,
+            and the formatted log holds one constant error line, with no ``input_value``
+            and no four-character fragment of either secret.
+        """
+        master_password = "Qv7Xk2Wz9Jp4Rt6Ym3Lb8Hd"
+        db_password = "Zt4Nc8Vq1Gx6Bw3Fk9Ms2Py"
+        Path(".env").write_text(
+            "RETENTION_WALLET_OBSERVATIONS_ENABLED=true\n"
+            f"MASTER_PASSWORD={master_password}\n"
+            f"DB_URL=postgresql+asyncpg://snapper:{db_password}@db.invalid/snapper\n"
+            "RETENTION_WALLET_OBSERVATIONS_ENABLD=true\n"
+        )
+        with pytest.raises(ValidationError):
+            BootstrapSettingsLoader()
+        purge_wallet = MagicMock(return_value=0)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        fake = _FakeArchiver()
+        service = _build_service_with_fake(fake)
+
+        with caplog.at_level(logging.DEBUG, logger=service_module.__name__):
+            summary = await service.run_once()
+
+        assert fake.calls
+        assert all(call.purge is True for call in fake.calls)
+        purge_wallet.assert_not_called()
+        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
+        errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+        assert [record.getMessage() for record in errors] == [
+            "RetentionService: settings could not be loaded; skipping wallet observation cleanup"
+        ]
+        assert [(record.exc_info, record.exc_text) for record in errors] == [(None, None)]
+        assert "input_value" not in caplog.text
+        for secret in (master_password, db_password):
+            fragments = {secret[start : start + 4] for start in range(len(secret) - 3)}
+            assert [fragment for fragment in fragments if fragment in caplog.text] == []
 
     @pytest.mark.asyncio
     async def test_wallet_purge_decision_reads_one_settings_snapshot(

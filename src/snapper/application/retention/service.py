@@ -292,8 +292,11 @@ def _wallet_purge_enabled() -> bool:
     it. :meth:`RetentionService.run_once` calls this once, before any archive
     work, and keeps the answer for the whole tick. When the settings cannot be
     loaded at all, for example because an unrelated ``.env`` value is invalid,
-    the failure is logged and the cleanup is off for this tick, so the archive
-    policies still run as they would without the wallet cleanup.
+    the cleanup is off for this tick, so the archive policies still run as
+    they would without the wallet cleanup. The failure is logged as one
+    constant line without the exception, its text or its traceback: a settings
+    validation error quotes the loaded values, secrets such as
+    ``MASTER_PASSWORD`` and ``DB_URL`` included, so none of it may reach a log.
 
     Returns:
         ``True`` iff the wallet observation cleanup may run.
@@ -301,7 +304,7 @@ def _wallet_purge_enabled() -> bool:
     try:
         settings = BootstrapSettingsLoader()
     except Exception:
-        logger.exception(
+        logger.error(
             "RetentionService: settings could not be loaded; skipping wallet observation cleanup"
         )
         return False
