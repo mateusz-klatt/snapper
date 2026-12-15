@@ -344,7 +344,7 @@ class TradingEngineService:
     instrument_specs: dict[str, InstrumentSpec]
     order_in_flight: bool
     last_sizing_refusal_reason: str | None = None
-    terminal_fill_release_listener: Callable[[str], None] | None = None
+    terminal_fill_release_listener: Callable[[str, float], None] | None = None
     seen_exec_ids: OrderedDict[str, None]
 
     def __init__(
@@ -737,7 +737,7 @@ class TradingEngineService:
         self.order_in_flight = bool(self.pending_intents)
         self._notify_pending_change(client_order_id, None)
         if intent.terminal_quantity is not None and self.terminal_fill_release_listener is not None:
-            self.terminal_fill_release_listener(client_order_id)
+            self.terminal_fill_release_listener(client_order_id, intent.terminal_quantity)
         return True
 
     def rearm_pending_intent(self, client_order_id: str) -> bool:

@@ -1323,7 +1323,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning(f"[{exchange_name}] No repository, skipping recovery")
             return
         if isinstance(exchange_client, KrakenFuturesExchangeClient):
-            await self._recover_native_inventory_orders(exchange_client, exchange_name)
+            await self._recover_native_inventory_orders(
+                exchange_client, exchange_name, startup=True
+            )
             return
         try:
             exchange_open = await exchange_client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
@@ -1372,9 +1374,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return CurrentFuturesInventoryRead(None, None, "inventory_read_unavailable")
 
     async def _recover_native_inventory_orders(
-        self, client: KrakenFuturesExchangeClient, exchange_name: OrderExchange
+        self,
+        client: KrakenFuturesExchangeClient,
+        exchange_name: OrderExchange,
+        *,
+        startup: bool = False,
     ) -> bool:
-        """Restore confirmed terminals and park orders with only inventory evidence.
+        """Restore confirmed terminals before starting the private stream, then only observe inventory.
 
         A qualified complete inventory proves only an observation of presence or
         absence. It cannot reconstruct the original command admission, authorize
@@ -1402,7 +1408,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             }
             logger.warning(f"[{exchange_name}] Native recovery durable orders unavailable")
             return current.available
-        rows = await self._restore_native_terminals(rows, exchange_name)
+        rows = [row for row in rows if row["client_order_id"] not in self.pending_orders]
+        if startup:
+            rows = await self._restore_native_terminals(rows, exchange_name)
         inventory = (
             current.snapshot if isinstance(current.snapshot, FuturesOpenOrdersSnapshot) else None
         )
@@ -1423,8 +1431,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Leave unconfirmed native orders parked and never reset a running deadline."""
         parked: list[OrderRow] = []
         for order in orders:
-            if order["client_order_id"] in self.pending_orders:
-                continue
             if not await self._restore_confirmed_terminal(order, exchange):
                 parked.append(order)
         return parked
@@ -1434,7 +1440,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Only the exact wallet and live shard can authorize this path. Replay
         the published and durable fill watermarks before processing the
-        terminal so a covered order closes immediately and a gap starts one
+        terminal so a covered order gets a short review and a gap starts one
         fresh deadline. An inventory observation alone never creates an order.
         """
         venue_id = order.get("exchange_order_id")
@@ -1481,7 +1487,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         async with pending.fill_lock:
             if self.pending_orders.get(client_id) is pending:
-                pending.stream_terminal_pending = update
                 await self._handle_cancellation(update, venue_id, client_id, exchange)
         return True
 
@@ -3817,11 +3822,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             holder = self.pending_orders.get(client_id)
             async with holder.fill_lock if holder is not None else nullcontext():
-                if self.pending_orders.get(client_id) is not holder:
+                reported = getattr(result, "filled", None)
+                if holder is not None and self.pending_orders.get(client_id) is not holder:
+                    await self._record_late_cancel_increase(cancel, holder, reported, exchange_name)
                     return
-                quantity = await self._terminal_reported_fill(
-                    holder, exchange_name, getattr(result, "filled", None)
-                )
+                quantity = await self._terminal_reported_fill(holder, exchange_name, reported)
                 await self._finalize_successful_cancel(cancel, exchange_name, holder, quantity)
                 await self._publish_confirmed_cancel(cancel, holder, quantity)
             logger.info(
@@ -3830,6 +3835,26 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return
         await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
         logger.warning(f"[{exchange_name}] Cancel request for {cancel.exchange_order_id} failed")
+
+    async def _record_late_cancel_increase(
+        self,
+        cancel: OrderCancelData,
+        holder: PendingOrderState,
+        reported: float | None,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Keep stronger REST evidence without publishing or modifying a successor order."""
+        quantity = await self._terminal_reported_fill(None, exchange_name, reported)
+        known = holder.terminal_filled_quantity
+        if holder.stream_terminal_pending is None and holder.confirmed_requested_cancel is None:
+            known = holder.last_seen_cum_qty
+        if (
+            quantity is not None
+            and holder.request.mode == ExecutionModeEnum.LIVE
+            and not holder.oneshot
+            and not covers_fill_quantity(known, quantity)
+        ):
+            await self._record_confirmed_cancel_terminal(cancel, None, exchange_name, quantity)
 
     async def _publish_confirmed_cancel(
         self, cancel: OrderCancelData, holder: PendingOrderState | None, quantity: float | None
@@ -6720,11 +6745,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _settle_retained_terminal(
         self, pending: PendingOrderState, exchange_name: OrderExchange
     ) -> bool:
-        """Finish a retained order without depending on another usable venue snapshot."""
+        """Read back a weak confirmation before closing, even on the first tick past review.
+
+        A corrective can take the fill lock itself. Recheck ownership under
+        that lock after polling and allow cleanup even when the read failed.
+        """
         if pending.terminal_fill_deadline is None and pending.terminal_review_at is None:
             return False
+        reviewing = pending.terminal_review_at is not None
+        if reviewing and pending.exchange_order_id:
+            await self._reconcile_disappeared_order(
+                exchange_name, pending.exchange_order_id, pending
+            )
         async with pending.fill_lock:
-            return await self._settle_retained_terminal_locked(pending, exchange_name)
+            settled = await self._settle_retained_terminal_locked(pending, exchange_name)
+            return settled or reviewing
 
     async def _settle_retained_terminal_locked(
         self, pending: PendingOrderState, exchange_name: OrderExchange
@@ -6740,6 +6775,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.terminal_review_at = None
         if pending.retain_for_terminal_fill():
             return False
+        if (
+            pending.terminal_fill_deadline is not None
+            and covers_fill_quantity(pending.last_seen_cum_qty, pending.terminal_filled_quantity)
+            and (
+                pending.stream_terminal_pending is None
+                or pending.confirmed_requested_cancel is None
+            )
+        ):
+            pending.terminal_fill_deadline = None
+            pending.terminal_review_at = time.monotonic() + _TERMINAL_REVIEW_SECONDS
         if (terminal := pending.stream_terminal_pending) is not None:
             await self._handle_cancellation(terminal, terminal.order_id, client_id, exchange_name)
         else:
@@ -7615,6 +7660,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
 
+        if pending.terminal_review_at is not None and covers_fill_quantity(
+            pending.terminal_filled_quantity, snapshot.filled
+        ):
+            return
         if not self._corrective_committed(pending, snapshot):
             gap_result = await self._reconcile_fill_gap(
                 exchange_name, exchange_oid, pending, snapshot
@@ -8987,6 +9036,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 return
             async with holder.fill_lock:
                 if self.pending_orders.get(client_order_id) is not holder:
+                    self._buffer_orphan(exchange_order_id, execution, exchange_name)
                     return
                 await self._apply_correlated_execution(
                     execution, exchange_order_id, client_order_id, original_order, exchange_name

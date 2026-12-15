@@ -226,8 +226,9 @@ When a stream cancellation or expiry is held for retry, the executor leaves
 the `Order` row non-terminal, skips the stream terminal publish, and keeps the
 order tracked. On executors that recheck disappeared orders, the next
 reconciliation cycle (about 60 s) can record the evidence and publish the
-stream terminal. Once evidence is recorded and any reported fills have
-been published, the executor attempts the `Order` row update.
+stream terminal. The executor attempts the `Order` row update after it
+records the evidence, publishes any reported fills and finishes any
+review of the terminal quantity.
 If the update fails, the executor still publishes and keeps the order tracked
 so reconciliation can retry the update. After a successful publish, later
 attempts to update that row skip the publish. After a restart that loses the
@@ -1499,9 +1500,10 @@ Reconciliation retries held evidence. For exchanges that recheck disappeared
 orders, this also retries the row update, including when terminal evidence
 was already recorded. Before observing native inventory, Kraken Futures
 reconciliation retries locally retained cancel confirmations and stream
-terminals whose evidence was recorded. On restart it restores confirmed
-terminals from the order's durable events. It parks other active orders
-because inventory absence alone cannot establish terminal status.
+terminals whose evidence was recorded. On startup, before the private
+stream starts, it restores confirmed terminals from durable events.
+Periodic inventory reads never register orders or replay fills. Inventory
+absence alone cannot establish terminal status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
@@ -1522,16 +1524,22 @@ If that read fails, the executor follows the ambiguous-cancel path.
 The 60-second submission timeout leaves the dispatch shard and full wallet
 available to identify the owner of a resting order. A later terminal blocks
 that engine from sizing new orders until it books the reported quantity.
-An already booked cumulative adds no delay. Booking the missing fill or
-reaching the 420-second timeout releases the hold and removes both routes.
+Booking the missing fill or reaching the 420-second timeout releases the
+guard. A zero, missing or already booked quantity adds no delay, including
+on trader restart. After release the trader remembers the shard, wallet
+and reported quantity for up to 420 seconds in its bounded retired-order
+index. Late fills still reach the owner. Only a higher cumulative can
+start another hold.
 
-When a confirmation reports zero, omits the quantity or reports only
-booked fills, the trader releases the guard. It remembers the shard and
-wallet in its bounded retired-order index for up to 420 seconds. The
-executor keeps live correlation until the first reconciliation at least
-60 seconds later. This lets a stronger report from the other source start
-a fill hold and lets a trailing fill use the original order's watermarks.
-Retries preserve the highest quantity and resend a failed notification.
+When only one source has reported, the executor keeps the order active
+for review for 60 seconds after the reported amount is booked. For a
+zero, missing or already booked quantity the review starts at confirmation.
+Reconciliation reads the venue order during review and checks it before
+closing the row, even if its first poll comes after the interval. This
+preserves the original fill watermarks for a higher report or missed trade.
+During review the trader can size new orders before a previously unknown
+fill is reported. Retries preserve the highest quantity and resend a
+failed notification.
 
 The executor keeps the row active for late stream fills and reconciliation.
 It closes tracking on the first reconciliation after the deadline if the

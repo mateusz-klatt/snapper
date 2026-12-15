@@ -6894,7 +6894,7 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
     started = time.monotonic()
     await coord._recover_active_orders(now)
     gap = state in {"missing-fill", "supplement"}
-    assert engine.order_in_flight is (gap or state == "unquantified")
+    assert engine.order_in_flight is gap
     intent = engine.pending_intents.get(fill.client_order_id)
     assert (intent.terminal_quantity if intent else None) == (0.5 if gap else None)
     if gap:
@@ -7224,3 +7224,64 @@ async def test_recovery_missing_venue_id_keeps_owned_evidence(
         assert coord._recent_terminal_route(fill.client_order_id) is not None
     else:
         assert engine.pending_intents[fill.client_order_id].terminal_quantity == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_late_terminal_route_keeps_owner_after_release(
+    monkeypatch: pytest.MonkeyPatch, timeout: bool
+) -> None:
+    """Restore the owner after a booked or timed-out terminal gap.
+
+    Given: A partitioned order with an unbooked quarter-unit confirmation,
+    When: The hold ends and both a duplicate and a stronger terminal arrive,
+    Then: Only the larger target can rearm and the late fill reaches its original wallet.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    coord._ownership = ShardOwnership(
+        instance_id=ShardOwnership._hash(engine._shard_key) % 2, instance_count=2
+    )
+    coord._sync_fill_to_trade_service = AsyncMock()
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    assert coord._mark_order_in_flight(engine, "order-123")
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    event = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="partial",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="order-123",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+        cumulative_filled_quantity=0.25,
+    )
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    assert engine.order_in_flight
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    fill = _make_fill(status="partial", last_size=0.25, size=0.25)
+    if timeout:
+        engine.pending_intents["order-123"].since -= 421
+        engine._check_in_flight_timeout()
+    else:
+        await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    assert not engine.order_in_flight
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    assert not engine.order_in_flight
+    if timeout:
+        await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    assert engine.booked_by_order["order-123"] == Decimal("0.25")
+    stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
+    await coord._dispatch_order_event(topic, stronger.publish_to(topic))
+    assert engine.order_in_flight
+    assert coord._order_shard_wallets["order-123"] == WALLET
+    last = fill.model_copy(update={"trade_id": "last", "size": 0.5})
+    await coord._dispatch_order_event(fill_topic, last.publish_to(fill_topic))
+    assert not engine.order_in_flight
+    assert engine.booked_by_order["order-123"] == Decimal("0.50")

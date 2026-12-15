@@ -92,6 +92,7 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.candle_price import candle_mark
+from snapper.core.numeric import covers_fill_quantity
 from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
@@ -294,6 +295,7 @@ class _RetiredOrderRoute:
     expires_at: float
     shard: str
     wallet: str
+    reported: float
 
 
 @dataclass(frozen=True)
@@ -2723,7 +2725,7 @@ class TraderCoordinator(RegisterableProcess):
 
     def _register_engine_pending_lookup(self, engine: TradingEngineService) -> None:
         """Index pending orders and retire dispatch routes when terminal holds end."""
-        engine.terminal_fill_release_listener = self._forget_terminal_order_route
+        engine.terminal_fill_release_listener = self._retire_weak_order_route
         engine.pending_coid_listener = lambda old, new: self._on_engine_pending_coid_change(
             engine, old, new
         )
@@ -3477,12 +3479,13 @@ class TraderCoordinator(RegisterableProcess):
             self._recovered_order_booked_quantity(engine, scoped),
         )
         terminal = highest_terminal(scoped)
-        if terminal is None or not is_positive_finite(quantity := terminal["cum_fill_size"]):
+        if terminal is None:
             return
         self._retire_rearmable_cid(client_id)
-        if not engine.hold_terminal_fill(client_id, quantity):
+        quantity = terminal["cum_fill_size"]
+        if not is_positive_finite(quantity) or not engine.hold_terminal_fill(client_id, quantity):
             engine.clear_pending_intent(client_id)
-            self._retire_weak_order_route(client_id, ExecutionModeEnum.LIVE)
+            self._retire_weak_order_route(client_id, quantity or 0.0)
 
     @staticmethod
     def _recovered_order_booked_quantity(
@@ -5226,6 +5229,11 @@ class TraderCoordinator(RegisterableProcess):
         """Release the matching guard or retain its route until the fill is booked."""
         client_id = event.client_order_id
         self._retire_rearmable_cid(client_id)
+        retired = self._recent_terminal_route(client_id)
+        if retired and covers_fill_quantity(
+            retired.reported, event.cumulative_filled_quantity or 0.0
+        ):
+            return False
         engine = (
             self._find_engine_for_fill(event)
             if event.cumulative_filled_quantity
@@ -5237,7 +5245,7 @@ class TraderCoordinator(RegisterableProcess):
             event.exchange != ExchangeEnum.PAPER
             and engine.hold_terminal_fill(client_id, event.cumulative_filled_quantity) is True
         ):
-            if self._recent_terminal_route(client_id):
+            if retired:
                 self._register_order_shard_key(
                     client_id, engine._shard_key, engine.wallet_public_id
                 )
@@ -5945,15 +5953,21 @@ class TraderCoordinator(RegisterableProcess):
         }
         self.trade_service.apply_venue_event(venue_event)
         if not route_held:
-            self._retire_weak_order_route(order_event.client_order_id, mode)
+            if mode == ExecutionModeEnum.LIVE:
+                self._retire_weak_order_route(
+                    order_event.client_order_id, order_event.cumulative_filled_quantity or 0.0
+                )
+            else:
+                self._forget_terminal_order_route(order_event.client_order_id)
 
-    def _retire_weak_order_route(self, client_id: str, mode: ExecutionMode) -> None:
-        """Release active routing while keeping a bounded hint for a stronger report."""
-        if mode == ExecutionModeEnum.LIVE and client_id in self._order_shard_keys:
+    def _retire_weak_order_route(self, client_id: str, reported: float) -> None:
+        """Keep routing for late fills without letting a duplicate restart an expired hold."""
+        if client_id in self._order_shard_keys:
             self._rearm_retired_cids[client_id] = _RetiredOrderRoute(
                 time.monotonic() + TERMINAL_FILL_TIMEOUT_SECONDS,
                 self._order_shard_keys[client_id],
                 self._order_wallet_map().get(client_id, ""),
+                reported,
             )
         self._forget_terminal_order_route(client_id)
 
